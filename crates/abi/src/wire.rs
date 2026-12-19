@@ -1384,7 +1384,7 @@ impl Continued {
 
 /// Versioned evidence a compiled search hands to replay, not a public report
 ///
-/// Native producers use [`ExitClaim::new`]; readers use [`ExitClaim::decode`] with
+/// Native producers use [`claim::ExitClaim::new`]; readers use [`claim::ExitClaim::decode`] with
 /// the independently supplied request. A claim proves structural consistency, not
 /// that the model actually generated these states, prints or fingerprints. Replay
 /// must still establish slot results, configured checks, omitted events, acceptance
@@ -1405,8 +1405,7 @@ pub mod claim {
         InitPrefix, VisitEnd, WalkStats, WorkerStop,
     };
     use crate::trace_recovery::{
-        EvalErrorSite, RecoveryContext, SpecFeatures, StackReplay, StateSource, StorageMode,
-        TraceDisplayPolicy, WalkExit, plan_trace_recovery, worker_replay,
+        EvalErrorSite, RecoverySequence, StackReplay, WalkExit, worker_replay,
     };
     use crate::{
         CapacityKind, DeadlockAfterError, ExpandedState, InvariantSite, RaisedKind,
@@ -2153,9 +2152,19 @@ pub mod claim {
         /// During a worker expansion
         ExpansionFailure(ExpansionExit),
         /// Finite temporal counterexample
-        SafetyTemporal(FiniteTemporalExit),
+        SafetyTemporal {
+            /// Counterexample at the liveness check
+            trace: FiniteTemporalExit,
+            /// Fingerprint recovery by the liveness worker
+            recovery: Vec<RecoveryPass>,
+        },
         /// Infinite behavior
-        Lasso(LassoExit),
+        Lasso {
+            /// Counterexample at the liveness check
+            trace: LassoExit,
+            /// Fingerprint recovery by the liveness worker
+            recovery: Vec<RecoveryPass>,
+        },
         /// Committed frontier
         Paused(Checkpoint),
     }
@@ -2177,7 +2186,7 @@ pub mod claim {
         rename_all = "snake_case"
     )]
     pub enum DfidExit {
-        /// Last completed iteration
+        /// Last completed iteration, starting at bound two
         Finished {
             bound: NonZeroU64,
             completion: Completion,
@@ -2474,7 +2483,8 @@ pub mod claim {
         pub history: History,
         /// Why the worker stopped
         pub original: ExpansionFault,
-        /// Worker trace recovery
+        /// Worker trace recovery, in order. A continued deadlock followed by a temporal
+        /// fault includes both sets of walks up to the first exit
         pub recovery: Vec<RecoveryPass>,
         /// Diagnostic expansion after recovery
         pub replay: ExpansionReplay,
@@ -3091,7 +3101,7 @@ pub mod claim {
             &mut self,
             visit: VisitInput<'a>,
             order: &mut Order,
-        ) -> ResultOf<(ExpansionDelta, Option<TraceFailure>)> {
+        ) -> ResultOf<(ExpansionDelta, Option<RecoverySequence>)> {
             let VisitInput {
                 source,
                 from,
@@ -3140,21 +3150,21 @@ pub mod claim {
                         && matches!(self.mode, CheckMode::Bfs | CheckMode::Continue)
                         && pass == Pass::Original;
                     require((*deadlock == DeadlockAfterError::Reported) == reported)?;
-                    Some(TraceFailure::EvalError(EvalErrorSite::Expansion(
-                        from, *deadlock,
+                    Some(RecoverySequence::Single(TraceFailure::EvalError(
+                        EvalErrorSite::Expansion(from, *deadlock),
                     )))
                 }
                 Some(ExpansionFault::SuccessorUnassigned { occurrence, state }) => {
                     builds.incomplete(occurrence)?;
                     self.partial(state)?;
                     placement = VisitEnd::Incomplete;
-                    Some(TraceFailure::EvalError(EvalErrorSite::SuccessorUnassigned(
-                        from,
+                    Some(RecoverySequence::Single(TraceFailure::EvalError(
+                        EvalErrorSite::SuccessorUnassigned(from),
                     )))
                 }
                 Some(ExpansionFault::Deadlock) => {
                     require(deadlocked)?;
-                    Some(TraceFailure::Deadlock(from))
+                    Some(RecoverySequence::Single(TraceFailure::Deadlock(from)))
                 }
                 Some(ExpansionFault::TemporalNext { edge, atom, fault }) => {
                     require(
@@ -3163,8 +3173,7 @@ pub mod claim {
                             && self
                                 .mode
                                 .parent_order()
-                                .contains(&ParentStep::TemporalNextAtoms)
-                            && !(self.mode == CheckMode::Bfs && deadlocked),
+                                .contains(&ParentStep::TemporalNextAtoms),
                     )?;
                     self.name(List::Atom, atom)?;
                     fault.admit(FaultContext::TemporalAction)?;
@@ -3173,10 +3182,10 @@ pub mod claim {
                         require(self.graph.transitions.contains_key(&(source, occurrence)))?
                     }
                     // Worker.run reports this through doNextFailed after the deadlock check
-                    Some(TraceFailure::EvalError(EvalErrorSite::Expansion(
-                        from,
-                        DeadlockAfterError::NotReported,
-                    )))
+                    Some(
+                        RecoverySequence::temporal_next(self.mode, from, deadlocked)
+                            .ok_or(ClaimError::Evidence)?,
+                    )
                 }
                 Some(ExpansionFault::Check(f)) => {
                     let last = &emissions.last().ok_or(ClaimError::Evidence)?.candidate;
@@ -3186,7 +3195,7 @@ pub mod claim {
                     if last.admission == Admission::New {
                         placement = VisitEnd::Inserted
                     }
-                    Some(match f {
+                    Some(RecoverySequence::Single(match f {
                         SuccessorCheck::Constraint { .. }
                         | SuccessorCheck::ActionConstraint { .. }
                         | SuccessorCheck::View { .. } => {
@@ -3202,7 +3211,7 @@ pub mod claim {
                         | SuccessorCheck::ActionProperty { .. } => {
                             TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(from))
                         }
-                    })
+                    }))
                 }
             };
             counts(
@@ -3227,7 +3236,7 @@ pub mod claim {
             h: &'a History,
             events: &'a [Event],
             end: Option<&'a ExpansionFault>,
-        ) -> ResultOf<(ClosingTotals, Option<TraceFailure>)> {
+        ) -> ResultOf<(ClosingTotals, Option<RecoverySequence>)> {
             let mut order = self.events(&h.roots, &h.rows, events, Pass::Original)?;
             for c in &h.roots {
                 self.state(&c.state)?;
@@ -3332,8 +3341,9 @@ pub mod claim {
         ) -> ResultOf<ClosingTotals> {
             let (stop, d) = self.history(history, earlier, Some(original))?;
             let parent = history.rows.last().ok_or(ClaimError::Evidence)?;
-            let failure = d.ok_or(ClaimError::Evidence)?;
-            let recovery = recover(self.mode, failure, passes)?;
+            let sequence = d.ok_or(ClaimError::Evidence)?;
+            let recovery = recover(self.mode, sequence, passes)?;
+            let failure = sequence.terminal();
             let reason = match failure {
                 TraceFailure::Invariant(_)
                 | TraceFailure::ActionProperty(_)
@@ -3492,16 +3502,27 @@ pub mod claim {
             h: &'a History,
             events: &'a [Event],
             status: &TemporalStatus,
+            recovery: &[RecoveryPass],
         ) -> ResultOf<ClosingTotals> {
             require(self.request.liveness)?;
+            recover(
+                self.mode,
+                RecoverySequence::Single(TraceFailure::Liveness),
+                recovery,
+            )?;
             let (t, _) = self.history(h, events, None)?;
             if let ClosingTotals::Bfs(b) = t {
                 counts((b.queue == 0) == (*status == TemporalStatus::Complete))?
             }
             Ok(t)
         }
-        fn cycle(&mut self, l: &'a LassoExit, events: &'a [Event]) -> ResultOf<ClosingTotals> {
-            let t = self.temporal(&l.history, events, &l.status)?;
+        fn cycle(
+            &mut self,
+            l: &'a LassoExit,
+            events: &'a [Event],
+            recovery: &[RecoveryPass],
+        ) -> ResultOf<ClosingTotals> {
+            let t = self.temporal(&l.history, events, &l.status, recovery)?;
             self.lasso(&l.lasso, Some(&l.history))?;
             Ok(t)
         }
@@ -3509,8 +3530,9 @@ pub mod claim {
             &mut self,
             f: &'a FiniteTemporalExit,
             events: &'a [Event],
+            recovery: &[RecoveryPass],
         ) -> ResultOf<ClosingTotals> {
-            let t = self.temporal(&f.history, events, &f.status)?;
+            let t = self.temporal(&f.history, events, &f.status, recovery)?;
             self.name(List::Temporal, &f.property)?;
             self.graph.path(&f.path, &f.history)?;
             Ok(t)
@@ -3550,12 +3572,10 @@ pub mod claim {
                         self.init(x, earlier)
                     }
                     (FatalEvent::SafetyTemporal(x), DiagnosticRecovery::Trace(p)) => {
-                        recover(self.mode, TraceFailure::Liveness, p)?;
-                        self.finite(x, earlier)
+                        self.finite(x, earlier, p)
                     }
                     (FatalEvent::Lasso(x), DiagnosticRecovery::Trace(p)) => {
-                        recover(self.mode, TraceFailure::Liveness, p)?;
-                        self.cycle(x, earlier)
+                        self.cycle(x, earlier, p)
                     }
                 },
             }
@@ -3766,8 +3786,10 @@ pub mod claim {
                         }
                         BfsExit::InitFailure(i) => self.init(i, &[]),
                         BfsExit::ExpansionFailure(e) => self.expansion(e, &[]),
-                        BfsExit::Lasso(l) => self.cycle(l, &[]),
-                        BfsExit::SafetyTemporal(f) => self.finite(f, &[]),
+                        BfsExit::Lasso { trace, recovery } => self.cycle(trace, &[], recovery),
+                        BfsExit::SafetyTemporal { trace, recovery } => {
+                            self.finite(trace, &[], recovery)
+                        }
                     }
                 }
                 SearchExit::Dfid(d) => {
@@ -3783,12 +3805,10 @@ pub mod claim {
                             counts: t,
                             completion,
                         } => {
-                            counts(*b == bound && t.distinct <= t.generated)?;
+                            counts(*b == bound && bound.get() >= 2 && t.distinct <= t.generated)?;
                             match completion {
                                 Completion::Exhausted => {}
-                                Completion::BoundReached => {
-                                    counts(bound.get() >= 2 && t.distinct > 0)?
-                                }
+                                Completion::BoundReached => counts(t.distinct > 0)?,
                             }
                             Ok(ClosingTotals::Dfid(*t))
                         }
@@ -3913,19 +3933,10 @@ pub mod claim {
     }
     fn recover(
         mode: CheckMode,
-        failure: TraceFailure,
+        sequence: RecoverySequence,
         passes: &[RecoveryPass],
     ) -> ResultOf<Recovery> {
-        // only mode and failure determine TLC's walks, independent of engine and display
-        let plan = plan_trace_recovery(&RecoveryContext {
-            mode,
-            failure,
-            features: SpecFeatures::default(),
-            storage: StorageMode::Exact,
-            engine_states: StateSource::HeldState,
-            display: TraceDisplayPolicy::Full,
-        });
-        let mut walks = plan.recovery_walks();
+        let mut walks = sequence.walks(mode);
         let mut result = Recovery::Returned;
         for pass in passes {
             let walk = walks.next().ok_or(ClaimError::Evidence)?;
@@ -3940,6 +3951,9 @@ pub mod claim {
                 }
                 RecoveryPass::Recovered { .. } => {}
             }
+        }
+        if sequence.requires_all_walks() && result == Recovery::Returned {
+            require(walks.next().is_none())?;
         }
         Ok(result)
     }

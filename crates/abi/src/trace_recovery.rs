@@ -686,10 +686,74 @@ pub(crate) enum WalkExit {
     MayExitRun,
 }
 
+/// A continued deadlock can precede a second failure in the same expansion
+#[cfg(feature = "wire")]
+#[derive(Clone, Copy)]
+pub(crate) enum RecoverySequence {
+    Single(TraceFailure),
+    DeadlockThenTemporal(ExpandedState),
+}
+
+#[cfg(feature = "wire")]
+impl RecoverySequence {
+    pub(crate) fn temporal_next(
+        mode: CheckMode,
+        from: ExpandedState,
+        deadlocked: bool,
+    ) -> Option<Self> {
+        match (mode, deadlocked) {
+            (_, false) => Some(Self::Single(Self::temporal_failure(from))),
+            (CheckMode::Continue, true) => Some(Self::DeadlockThenTemporal(from)),
+            (_, true) => None,
+        }
+    }
+
+    pub(crate) fn requires_all_walks(self) -> bool {
+        matches!(self, Self::DeadlockThenTemporal(_))
+    }
+
+    fn temporal_failure(from: ExpandedState) -> TraceFailure {
+        TraceFailure::EvalError(EvalErrorSite::Expansion(
+            from,
+            DeadlockAfterError::NotReported,
+        ))
+    }
+
+    pub(crate) fn terminal(self) -> TraceFailure {
+        match self {
+            Self::Single(failure) => failure,
+            Self::DeadlockThenTemporal(from) => Self::temporal_failure(from),
+        }
+    }
+
+    pub(crate) fn walks(self, mode: CheckMode) -> impl Iterator<Item = WalkExit> {
+        // only mode and failure determine TLC's walks, independent of engine and display
+        let walks = move |failure| {
+            plan_trace_recovery(&RecoveryContext {
+                mode,
+                failure,
+                features: SpecFeatures::default(),
+                storage: StorageMode::Exact,
+                engine_states: StateSource::HeldState,
+                display: TraceDisplayPolicy::Full,
+            })
+            .recovery_walks()
+        };
+        let preceding = match self {
+            Self::Single(_) => None,
+            Self::DeadlockThenTemporal(from) => Some(TraceFailure::Deadlock(from)),
+        };
+        preceding
+            .into_iter()
+            .flat_map(walks)
+            .chain(walks(self.terminal()))
+    }
+}
+
 impl RecoveryPlan {
     /// Trace walks that can supply recovery evidence, in execution order
     #[cfg(feature = "wire")]
-    pub(crate) fn recovery_walks(&self) -> impl Iterator<Item = WalkExit> {
+    fn recovery_walks(self) -> impl Iterator<Item = WalkExit> {
         // only the trace printer can exit on a missing transition, not the
         // worker's later counterexample walk or LiveWorker's behavior walk
         let can_exit = !matches!(self.requirements.shape(), TraceShape::Behavior)

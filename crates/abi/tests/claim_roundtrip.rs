@@ -527,8 +527,18 @@ fn cycle() -> Lasso {
 fn chain() -> History {
     history((0..3).map(|i| row(i.into(), vec![child(i + 1)])).collect())
 }
+fn invalid_liveness_walks() -> [Vec<RecoveryPass>; 2] {
+    [
+        vec![recovered(); 2],
+        vec![RecoveryPass::Exited {
+            message: text("missing transition"),
+        }],
+    ]
+}
+
 #[test]
 fn finite_temporal_trace_ends_before_the_worker_frontier() {
+    let exit = |trace, recovery| SearchExit::Bfs(BfsExit::SafetyTemporal { trace, recovery });
     let mut f = FiniteTemporalExit {
         history: chain(),
         path: path(2),
@@ -536,23 +546,21 @@ fn finite_temporal_trace_ends_before_the_worker_frontier() {
         status: TemporalStatus::Partial,
     };
     assert_eq!(
-        round(
-            Search::Bfs,
-            SearchExit::Bfs(BfsExit::SafetyTemporal(f.clone()))
-        ),
+        round(Search::Bfs, exit(f.clone(), vec![recovered()])),
         bfs(1, 4, 4, 1, 4)
     );
+    for recovery in invalid_liveness_walks() {
+        reject(Search::Bfs, exit(f.clone(), recovery));
+    }
     f.status = TemporalStatus::Complete;
-    reject(
-        Search::Bfs,
-        SearchExit::Bfs(BfsExit::SafetyTemporal(f.clone())),
-    );
+    reject(Search::Bfs, exit(f.clone(), vec![recovered()]));
     f.status = TemporalStatus::Partial;
     f.path.steps[0].state = vec![9];
-    reject(Search::Bfs, SearchExit::Bfs(BfsExit::SafetyTemporal(f)));
+    reject(Search::Bfs, exit(f, vec![recovered()]));
 }
 #[test]
 fn lasso_uses_real_transitions_and_not_product_node_count() {
+    let exit = |trace, recovery| SearchExit::Bfs(BfsExit::Lasso { trace, recovery });
     let mut h = chain();
     h.rows.push(row(3, vec![emit(0, seen(0))]));
     let mut l = LassoExit {
@@ -561,9 +569,12 @@ fn lasso_uses_real_transitions_and_not_product_node_count() {
         status: TemporalStatus::Complete,
     };
     assert_eq!(
-        round(Search::Bfs, SearchExit::Bfs(BfsExit::Lasso(l.clone()))),
+        round(Search::Bfs, exit(l.clone(), vec![recovered()])),
         bfs(1, 5, 4, 0, 4)
     );
+    for recovery in invalid_liveness_walks() {
+        reject(Search::Bfs, exit(l.clone(), recovery));
+    }
     let x = SearchExit::Continue(ContinueExit::Interrupted {
         earlier: vec![Event::Initial {
             ordinal: 0,
@@ -575,15 +586,15 @@ fn lasso_uses_real_transitions_and_not_product_node_count() {
     assert_eq!(round(Search::Continue, x), bfs(1, 5, 4, 0, 4));
     l.lasso.nodes.extend(cycle().nodes);
     assert_eq!(
-        round(Search::Bfs, SearchExit::Bfs(BfsExit::Lasso(l.clone()))),
+        round(Search::Bfs, exit(l.clone(), vec![recovered()])),
         bfs(1, 5, 4, 0, 4)
     );
     l.lasso.nodes[5].state = vec![3];
-    reject(Search::Bfs, SearchExit::Bfs(BfsExit::Lasso(l.clone())));
+    reject(Search::Bfs, exit(l.clone(), vec![recovered()]));
     l.lasso = cycle();
     l.history.rows.truncate(1);
     l.status = TemporalStatus::Partial;
-    reject(Search::Bfs, SearchExit::Bfs(BfsExit::Lasso(l)));
+    reject(Search::Bfs, exit(l, vec![recovered()]));
 }
 
 fn walks(selected_walk: Option<u64>) -> Search {
@@ -1254,11 +1265,14 @@ fn partial_lasso_stutters_only_after_dequeue() {
     l.acceptance = Acceptance::Sets { witnesses: vec![3] };
     let mut h = chain();
     let exit = |history| {
-        SearchExit::Bfs(BfsExit::Lasso(LassoExit {
-            history,
-            status: TemporalStatus::Partial,
-            lasso: l.clone(),
-        }))
+        SearchExit::Bfs(BfsExit::Lasso {
+            trace: LassoExit {
+                history,
+                status: TemporalStatus::Partial,
+                lasso: l.clone(),
+            },
+            recovery: vec![recovered()],
+        })
     };
     reject(Search::Bfs, exit(h.clone()));
     h.rows.push(row(3, vec![child(4)]));
@@ -1270,6 +1284,53 @@ fn temporal_next() -> ExpansionFault {
         edge: Edge::Stutter {},
         atom: check(),
         fault: fault(),
+    }
+}
+
+#[test]
+fn continued_deadlock_recovers_before_temporal_failure() {
+    let exited = RecoveryPass::Exited {
+        message: text("missing transition"),
+    };
+    for (rows, walks, expected) in [
+        (vec![row(0, vec![])], 1, bfs(1, 1, 1, 0, 1)),
+        (
+            vec![row(0, vec![child(1)]), row(1, vec![])],
+            3,
+            bfs(1, 2, 2, 0, 2),
+        ),
+    ] {
+        let mut e = worker(
+            history(rows),
+            temporal_next(),
+            ExpansionReplay::Bfs(DiagnosticExpansion {
+                emissions: vec![],
+                events: vec![],
+                end: Some(ExpansionFault::Deadlock),
+            }),
+        );
+        for count in 0..=walks + 1 {
+            e.recovery = vec![recovered(); count];
+            let exit = interrupted(vec![], e.clone());
+            if count == walks {
+                assert_eq!(round(Search::Continue, exit), expected);
+            } else {
+                reject(Search::Continue, exit);
+            }
+        }
+        e.replay = ExpansionReplay::Skipped(SkipReason::RecoveryExited);
+        for index in 0..walks {
+            e.recovery = vec![recovered(); index];
+            e.recovery.push(exited.clone());
+            let exit = interrupted(vec![], e.clone());
+            if walks == 3 && index != 1 {
+                assert_eq!(round(Search::Continue, exit), expected);
+            } else {
+                reject(Search::Continue, exit);
+            }
+            e.recovery.push(recovered());
+            reject(Search::Continue, interrupted(vec![], e.clone()));
+        }
     }
 }
 
@@ -1400,6 +1461,27 @@ fn dfid_requires_direct_replay_before_the_bound() {
 }
 
 #[test]
+fn dfid_exhaustion_requires_an_iteration_even_without_roots() {
+    for distinct in [0, 1] {
+        let exit = |bound| {
+            SearchExit::Dfid(DfidExit::Finished {
+                bound: nz(bound),
+                completion: Completion::Exhausted,
+                counts: DfidCounts {
+                    generated: distinct * bound,
+                    distinct,
+                },
+            })
+        };
+        reject(Search::Dfid { bound: nz(1) }, exit(1));
+        assert_eq!(
+            round(Search::Dfid { bound: nz(2) }, exit(2)),
+            dfid(2 * distinct, distinct)
+        );
+    }
+}
+
+#[test]
 fn dfid_cannot_start_with_liveness_or_reach_a_bound_without_an_iteration() {
     let finished = |bound, distinct| {
         SearchExit::Dfid(DfidExit::Finished {
@@ -1443,17 +1525,23 @@ fn dfid_cannot_start_with_liveness_or_reach_a_bound_without_an_iteration() {
         Err(ClaimError::WrongMode)
     ));
     for temporal in [
-        BfsExit::Lasso(LassoExit {
-            history: chain(),
-            lasso: cycle(),
-            status: TemporalStatus::Partial,
-        }),
-        BfsExit::SafetyTemporal(FiniteTemporalExit {
-            history: chain(),
-            path: path(2),
-            property: check(),
-            status: TemporalStatus::Partial,
-        }),
+        BfsExit::Lasso {
+            trace: LassoExit {
+                history: chain(),
+                lasso: cycle(),
+                status: TemporalStatus::Partial,
+            },
+            recovery: vec![recovered()],
+        },
+        BfsExit::SafetyTemporal {
+            trace: FiniteTemporalExit {
+                history: chain(),
+                path: path(2),
+                property: check(),
+                status: TemporalStatus::Partial,
+            },
+            recovery: vec![recovered()],
+        },
     ] {
         let mut bad = record(&r, &x);
         bad["outcome"]["data"] = json!(temporal);
