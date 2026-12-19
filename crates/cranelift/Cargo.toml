@@ -33,6 +33,7 @@ windows-sys = { version = "0.61", features = [
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(warpspec_gpu_pruned_checks)"] }
 
 [dev-dependencies]
+warpspec-interp.workspace = true
 tempfile = "3"
 # compile-fail tests: a probe never reaches the verdict search (tests/compile_fail)
 trybuild = "1"

@@ -21,6 +21,7 @@ warpspec-store = { workspace = true }
 warpspec-trace = { workspace = true }
 
 [dev-dependencies]
+warpspec-interp.workspace = true
 warpspec-gen = { path = "../gen", features = ["fixtures"] }
 # the host simulator of the PTX kernels, which the liveness driver's tests run on
 warpspec-ptx = { workspace = true, features = ["host"] }
