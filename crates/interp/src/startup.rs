@@ -11,10 +11,14 @@ use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{Expr, ExprId};
 use warpspec_sema::plan::{StartupKind, SubstituteFailure};
 use warpspec_sema::startup::{
-    ActionArgs, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope, CheckSource,
-    DeferredBinding, StartupAction,
+    ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
+    CheckSource, Compound, DeferredBinding, Fairness, StartupAction, TemporalAtom, TemporalCheck,
+    TemporalFormula, TemporalNode, TemporalPlan, TemporalReplay, TemporalSchedule,
+    TemporalSolution, TemporalTest,
 };
-use warpspec_tableau::frontend::TableauError;
+use warpspec_tableau::Tf;
+use warpspec_tableau::frontend::{self, AtomKind, TableauError};
+use warpspec_tableau::tlc_schedule;
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use crate::action::LabelArgs;
@@ -396,7 +400,14 @@ pub(crate) struct FrozenChecks {
     action: Vec<FrozenCheck>,
     temporal: Vec<FrozenCheck>,
     actions: Vec<FrozenAction>,
+    plan: Option<FrozenTemporal>,
 }
+
+type Projection<'s> = (
+    ActiveChecks<'s>,
+    Vec<StartupAction<'s>>,
+    Option<TemporalPlan<'s>>,
+);
 
 impl FrozenChecks {
     /// Freezes the checks `started` resolved and the actions `m` split Next into, encoding
@@ -424,7 +435,8 @@ impl FrozenChecks {
         let temporal = (props.temporal.iter())
             .map(|t| f.check(&t.property, &t.property, t.expr, &t.env))
             .collect();
-        let planned = m.next_actions().map_err(|_| CompileDecline::ActionSplit)?;
+        // only read the split that prepare completed, never ask for another split
+        let planned = m.actions.get().ok_or(CompileDecline::ActionSplit)?;
         let mut actions = Vec::with_capacity(planned.len());
         for p in planned {
             let (pred, env) = p.predicate();
@@ -444,6 +456,7 @@ impl FrozenChecks {
                 scope: f.scope(env),
             });
         }
+        let plan = started.plan.as_ref().map(|p| f.temporal(p));
         Ok(FrozenChecks {
             buf: f.buf,
             invariants,
@@ -451,16 +464,17 @@ impl FrozenChecks {
             action,
             temporal,
             actions,
+            plan,
         })
     }
 
     /// The checks and actions as a compiler reads them: each expression found in `exprs`, the
     /// frozen program's own, and each value admitted by `admit`
     pub(crate) fn thaw<'s>(
-        &self,
+        &'s self,
         exprs: &HashMap<ExprId, &'s Expr>,
         admit: &dyn Fn(&[u8]) -> Result<CanonValue, AdmissionError>,
-    ) -> Result<(ActiveChecks<'s>, Vec<StartupAction<'s>>), CompileDecline> {
+    ) -> Result<Projection<'s>, CompileDecline> {
         let expr = |id: ExprId| {
             exprs
                 .get(&id)
@@ -524,7 +538,12 @@ impl FrozenChecks {
                 })
             })
             .collect::<Result<_, CompileDecline>>()?;
-        Ok((active, actions))
+        let plan = self
+            .plan
+            .as_ref()
+            .map(|p| p.thaw(&expr, &scope))
+            .transpose()?;
+        Ok((active, actions, plan))
     }
 }
 
@@ -549,10 +568,7 @@ pub(crate) fn program_exprs(program: &FrozenProgram) -> HashMap<ExprId, &Expr> {
         walk(&op.body, &mut out);
     }
     let roots = plan
-        .init
-        .iter()
-        .chain([&plan.next])
-        .chain(plan.invariants.iter().map(|(_, e)| e))
+        .checked_exprs()
         .chain(program.prop_parts.iter().map(PropPart::expr));
     for e in roots {
         walk(e, &mut out);
@@ -613,5 +629,218 @@ impl Freezer {
             expr: expr.id(),
             scope: self.scope(env),
         }
+    }
+}
+
+/// Atom numbers in the schedule refer to these arrays, not the original replay arrays
+struct FrozenTemporal {
+    state: Vec<FrozenAtom>,
+    step: Vec<FrozenAtom>,
+    schedule: TemporalSchedule,
+    replay: Option<FrozenReplay>,
+}
+
+struct FrozenReplay {
+    state: Vec<FrozenAtom>,
+    step: Vec<FrozenAtom>,
+    formulas: Vec<TemporalFormula>,
+}
+
+struct FrozenAtom {
+    test: TemporalTest<ExprId>,
+    scope: FrozenScope,
+    label: String,
+}
+
+impl Freezer {
+    fn atoms(&mut self, atoms: &[frontend::Atom<&Expr, Env<'_>>]) -> Vec<FrozenAtom> {
+        atoms
+            .iter()
+            .map(|a| {
+                let test = match a.kind {
+                    AtomKind::Pred(e) => TemporalTest::Pred(e.id()),
+                    AtomKind::Enabled { act, sub } => TemporalTest::Enabled {
+                        act: act.id(),
+                        sub: sub.id(),
+                    },
+                    AtomKind::Angle { act, sub, enabled } => TemporalTest::Angle {
+                        act: act.id(),
+                        sub: sub.id(),
+                        enabled,
+                    },
+                    AtomKind::Square { act, sub } => TemporalTest::Square {
+                        act: act.id(),
+                        sub: sub.id(),
+                    },
+                    AtomKind::Implied { act, sub } => TemporalTest::Implied {
+                        act: act.id(),
+                        sub: sub.id(),
+                    },
+                };
+                FrozenAtom {
+                    test,
+                    scope: self.scope(&a.env),
+                    label: a.label.clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn temporal(&mut self, p: &Plan<'_>) -> FrozenTemporal {
+        let schedule = TemporalSchedule {
+            used_step: p.used_step.clone(),
+            fair: p
+                .fair
+                .iter()
+                .map(|f| Fairness {
+                    strong: f.strong,
+                    enabled: f.enabled,
+                    step: f.step,
+                })
+                .collect(),
+            checks: p
+                .checks
+                .iter()
+                .map(|c| TemporalCheck {
+                    property: c.property.clone(),
+                    formula: formula(&c.formula),
+                    tableau_free: c.tableau_free,
+                    tableau_atoms: c.tableau_atoms.clone(),
+                    source_atoms: c.source_atoms.clone(),
+                    step_atoms: c.step_atoms.clone(),
+                    nodes: c
+                        .tableau
+                        .nodes
+                        .iter()
+                        .map(|n| TemporalNode {
+                            init: n.init,
+                            lits: n.lits.clone(),
+                            succ: n.succ.clone(),
+                        })
+                        .collect(),
+                    accept: c.tableau.accept.clone(),
+                    safety_sink: c.tableau.safety_sink,
+                })
+                .collect(),
+            tableau_props: p.tableau_props.clone(),
+            tableau_atoms: p.tableau_atoms.clone(),
+            source_atoms: p.source_atoms.clone(),
+            solutions: p.schedule.solutions.iter().map(solution).collect(),
+            first_compound: p.schedule.first_compound,
+            compounds: p
+                .schedule
+                .compounds
+                .iter()
+                .map(|c| Compound {
+                    and: c.and,
+                    parts: c.parts,
+                })
+                .collect(),
+        };
+        FrozenTemporal {
+            state: self.atoms(&p.state),
+            step: self.atoms(&p.step),
+            schedule,
+            replay: p.replay.as_ref().map(|r| FrozenReplay {
+                state: self.atoms(&r.atoms.state),
+                step: self.atoms(&r.atoms.step),
+                formulas: r.formulas.iter().map(formula).collect(),
+            }),
+        }
+    }
+}
+
+/// Keep the ordered formula tree intact, including repeated leaves that can print
+fn formula(f: &Tf) -> TemporalFormula {
+    match f {
+        Tf::Bool(b) => TemporalFormula::Bool(*b),
+        Tf::State(i, pos) => TemporalFormula::State(*i, *pos),
+        Tf::Step(i, pos) => TemporalFormula::Step(*i, *pos),
+        Tf::And(xs) => TemporalFormula::And(xs.iter().map(formula).collect()),
+        Tf::Or(xs) => TemporalFormula::Or(xs.iter().map(formula).collect()),
+        Tf::Always(x) => TemporalFormula::Always(Box::new(formula(x))),
+        Tf::Eventually(x) => TemporalFormula::Eventually(Box::new(formula(x))),
+    }
+}
+
+fn solution(s: &tlc_schedule::Solution) -> TemporalSolution {
+    use tlc_schedule::ActionCheck as Check;
+
+    TemporalSolution {
+        action: s.action.clone(),
+        action_checks: s
+            .action_checks
+            .iter()
+            .map(|&c| match c {
+                Check::State(i) => ActionCheck::State(i),
+                Check::Step(i) => ActionCheck::Step(i),
+                Check::Wf { enabled, step } => ActionCheck::Wf { enabled, step },
+            })
+            .collect(),
+        state: s.state.clone(),
+        init_nodes: s.init_nodes,
+        nodes: s.nodes.clone(),
+        tableau_size: s.tableau_size,
+        raw_init_nodes: s.raw_init_nodes,
+        raw_nodes: s.raw_nodes.clone(),
+    }
+}
+
+impl FrozenTemporal {
+    fn thaw<'s>(
+        &'s self,
+        expr: &impl Fn(ExprId) -> Result<&'s Expr, CompileDecline>,
+        scope: &impl Fn(&FrozenScope) -> CapturedScope,
+    ) -> Result<TemporalPlan<'s>, CompileDecline> {
+        use TemporalTest::{Angle, Enabled, Implied, Pred, Square};
+
+        let atoms = |xs: &'s [FrozenAtom]| -> Result<Vec<_>, CompileDecline> {
+            xs.iter()
+                .map(|a| {
+                    let test = match a.test {
+                        Pred(e) => Pred(expr(e)?),
+                        Enabled { act, sub } => Enabled {
+                            act: expr(act)?,
+                            sub: expr(sub)?,
+                        },
+                        Angle { act, sub, enabled } => Angle {
+                            act: expr(act)?,
+                            sub: expr(sub)?,
+                            enabled,
+                        },
+                        Square { act, sub } => Square {
+                            act: expr(act)?,
+                            sub: expr(sub)?,
+                        },
+                        Implied { act, sub } => Implied {
+                            act: expr(act)?,
+                            sub: expr(sub)?,
+                        },
+                    };
+                    Ok(TemporalAtom {
+                        test,
+                        scope: scope(&a.scope),
+                        label: &a.label,
+                    })
+                })
+                .collect()
+        };
+        let replay = self
+            .replay
+            .as_ref()
+            .map(|r| -> Result<_, CompileDecline> {
+                Ok(TemporalReplay {
+                    state: atoms(&r.state)?,
+                    step: atoms(&r.step)?,
+                    formulas: &r.formulas,
+                })
+            })
+            .transpose()?;
+        Ok(TemporalPlan {
+            state: atoms(&self.state)?,
+            step: atoms(&self.step)?,
+            schedule: &self.schedule,
+            replay,
+        })
     }
 }

@@ -34,6 +34,15 @@
 //! }
 //! ```
 //!
+//! A projection bound to one run cannot be read with another run's identity:
+//!
+//! ```compile_fail
+//! use warpspec_interp::{BoundInput, RunIdentity};
+//! fn mix<'a, 'b>(bound: BoundInput<'a, '_>, other: &RunIdentity<'b>) {
+//!     let _ = bound.input(other);
+//! }
+//! ```
+//!
 //! A phase's operation does not exist out of that phase: a searched machine has no second
 //! search
 //!
@@ -106,7 +115,9 @@ use crate::finalize::{Finalized, Finalizers, LassoStates, Postconditions, finish
 use crate::list::List;
 use crate::load::{LoadMode, Program, load};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
-use crate::snapshot::{CompileDecline, StartupRegister, StartupSnapshot};
+use crate::snapshot::{
+    CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
+};
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{Cutoff, Value};
 
@@ -119,6 +130,19 @@ pub struct RunIdentity<'run> {
 impl RunIdentity<'_> {
     fn new() -> Self {
         RunIdentity { brand: PhantomData }
+    }
+}
+
+/// A compiler projection checked against the ready machine's own startup
+pub struct BoundInput<'run, 's> {
+    brand: PhantomData<RunIdentity<'run>>,
+    input: &'s CompilerInput<'s>,
+}
+
+impl<'run, 's> BoundInput<'run, 's> {
+    /// Read the projection with the identity of the run it was bound to
+    pub fn input(&self, _: &RunIdentity<'run>) -> &'s CompilerInput<'s> {
+        self.input
     }
 }
 
@@ -160,7 +184,7 @@ pub struct ReferenceMachine<'run, P: Phase, C: RunGrant> {
     prog: &'run Program,
     limits: Limits,
     start: Instant,
-    notes: Vec<String>,
+    output: Arc<StartupOutput>,
     phase: P,
     grant: PhantomData<C>,
 }
@@ -501,14 +525,18 @@ fn begin<'run, C: RunGrant, T>(
     };
     // what TLC computes once at startup is done; the snapshot is what it left
     m.enter_stage(Stage::Search);
-    let snapshot = StartupSnapshot::freeze(&m, &started, notes.clone()).map(Arc::new);
+    let output = Arc::new(StartupOutput {
+        prints: m.prints.borrow().clone(),
+        notes,
+    });
+    let snapshot = StartupSnapshot::freeze(&m, &started, Arc::clone(&output)).map(Arc::new);
     run(StartupOutcome::Ready(ReferenceMachine {
         identity: RunIdentity::new(),
         m: Box::new(m),
         prog,
         limits,
         start,
-        notes,
+        output,
         phase: Ready { started, snapshot },
         grant: PhantomData,
     }))
@@ -522,9 +550,24 @@ impl<'run, P: Phase, C: RunGrant> ReferenceMachine<'run, P, C> {
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
-    /// Output already produced on this machine, even when a snapshot cannot be exported
+    /// The prints and notes made before search, even when freezing startup failed
+    pub fn startup_output(&self) -> &StartupOutput {
+        &self.output
+    }
+
+    /// Lines printed on this machine before search, even when a snapshot cannot be exported
     pub fn startup_prints(&self) -> Vec<Vec<String>> {
-        self.m.prints.borrow().clone()
+        self.startup_output().prints.clone()
+    }
+
+    /// Bind a detached projection only if this machine ran its startup
+    pub fn bind_input<'s>(&self, input: &'s CompilerInput<'s>) -> Option<BoundInput<'run, 's>> {
+        input
+            .belongs_to(self.startup_output())
+            .then_some(BoundInput {
+                brand: PhantomData,
+                input,
+            })
     }
 
     /// What startup left, frozen for other threads, or why it cannot leave this machine
@@ -624,7 +667,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             prog: self.prog,
             limits: self.limits,
             start: self.start,
-            notes: self.notes,
+            output: self.output,
             phase: Searched { _private: () },
             grant: PhantomData,
         };
@@ -789,7 +832,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             prog: self.prog,
             limits: self.limits,
             start: self.start,
-            notes: self.notes,
+            output: self.output,
             phase: Searched { _private: () },
             grant: PhantomData,
         };
@@ -820,7 +863,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
             None => Ok(Finalized::nothing(Postconditions::None)),
         };
         let r = finalized.map(|f| (found, f));
-        let (report, finalized) = conclude(&self.m, self.prog, &self.limits, self.notes, r)?;
+        let (report, finalized) = conclude(
+            &self.m,
+            self.prog,
+            &self.limits,
+            self.output.notes.clone(),
+            r,
+        )?;
         Ok(FinalReport { report, finalized })
     }
 }
@@ -829,6 +878,58 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
 mod tests {
     use super::*;
     use warpspec_value::canon::{NameTable, Tree};
+
+    #[test]
+    fn freezing_and_declining_leave_both_random_streams_in_place() {
+        use crate::{CompileRequest, Options, ProbePlatform, Recorded, capability, eval};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SharedDraw");
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &Options::default(),
+            LoadMode::Finalized,
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            capability::grant(Recorded::default()),
+            Cutoff::default(),
+            Default::default(),
+            eval::stack_for(None),
+        );
+        let mut notes = prog.notes.clone();
+        let Begun::Searching(started) = run_startup(&m, &mut notes).unwrap() else {
+            panic!("expected a search");
+        };
+        m.enter_stage(Stage::Search);
+        let output = Arc::new(StartupOutput {
+            prints: m.prints.borrow().clone(),
+            notes,
+        });
+        // sample the Java stream's copy, never the stream on the machine
+        let position = || {
+            let mut stream = m.enumerable.get();
+            (m.rng_state(), stream.index(1 << 30), stream.index(1 << 30))
+        };
+        let before = position();
+        let snap = StartupSnapshot::freeze(&m, &started, output.clone()).unwrap();
+        let request = CompileRequest::probe(ProbePlatform::Cpu);
+        assert_eq!(
+            snap.compiler_input(request).err(),
+            Some(CompileDecline::StartupDraws)
+        );
+        assert_eq!(position(), before);
+
+        m.cache
+            .borrow_mut()
+            .insert((started.init.id(), Value::Int(1)), Value::Int(2));
+        assert_eq!(
+            StartupSnapshot::freeze(&m, &started, output).err(),
+            Some(CompileDecline::CacheFilled)
+        );
+        assert_eq!(position(), before);
+    }
 
     #[test]
     fn reject_false_compiled_claims() {

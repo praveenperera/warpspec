@@ -92,11 +92,11 @@ pub use load::{
 };
 pub use render::ShownState;
 pub use run::{
-    CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledReplayKind, CompiledSafetyKind,
-    CompiledSearchExit, CompiledSeenStates, FinalReport, LookupKind, Phase, Ready, ReadyRun,
-    ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters, RunSeenStates, Searched,
-    SearchedRun, SeenStates, StartupOutcome, StartupReport, UnusedProof, VerifiedSearchExit,
-    startup,
+    BoundInput, CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledReplayKind,
+    CompiledSafetyKind, CompiledSearchExit, CompiledSeenStates, FinalReport, LookupKind, Phase,
+    Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters,
+    RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport, UnusedProof,
+    VerifiedSearchExit, startup,
 };
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use snapshot::{
