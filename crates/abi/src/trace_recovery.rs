@@ -183,6 +183,11 @@ pub enum SecondTrace {
 
 /// Whether `Worker.run`'s deadlock check runs on a state after its expansion raised
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "wire",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum DeadlockAfterError {
     /// Deadlock is not checked, or a successor reached `Worker.addElement` before the error
     NotReported,

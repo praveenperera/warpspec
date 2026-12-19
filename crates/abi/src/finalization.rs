@@ -71,6 +71,11 @@ pub struct ExactTotals {
 /// generated (`TLCGet("stats").initial`), and the elapsed search seconds. Where they were
 /// counted is [`StopCounts`]'s to say
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "wire",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SearchCounts {
     pub generated: u64,
     pub distinct: u64,

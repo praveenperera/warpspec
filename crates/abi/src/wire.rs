@@ -27,6 +27,8 @@ tags!(
     RaisedOn,
     FaultStage,
     StopReason,
+    crate::CapacityKind,
+    crate::TemporalFailureKind,
     ReplayCheck,
     ViolatedCheck
 );
@@ -911,6 +913,10 @@ impl TryFrom<Value> for RunnerSummary {
         let bad = "inconsistent runner summary";
         let f = Fields::deserialize(&raw).map_err(|_| bad)?;
         let has = |k: &str| raw.get(k).is_some();
+        // never let a flat summary override or downgrade a versioned claim
+        if has("version") || has("outcome") {
+            return Err(bad);
+        }
         if [
             "status",
             "kind",
@@ -1373,6 +1379,993 @@ impl Continued {
             out.extend(fields);
         }
         Ok(())
+    }
+}
+
+/// Versioned evidence a compiled search hands to replay, not a public report
+///
+/// Only [`ExitClaim`] admits an outcome. Native producers use [`ExitClaim::new`];
+/// readers use [`ExitClaim::decode`] with the requested mode. Replay still has to
+/// check model-specific facts (slot contents, check identities and acceptance)
+pub mod claim {
+    use super::NonEmpty;
+    use crate::check_order::{CheckMode, Fate, InitStep, ParentStep, StepRole, SuccStep};
+    use crate::finalization::{SearchCounts, StopCounts};
+    use crate::{
+        CapacityKind, DeadlockAfterError, ExpandedState, InvariantSite, RaisedKind,
+        SearchContinuation, SiteRef, TemporalFailureKind, TraceFailure, classify_site,
+        continuation_of,
+    };
+    use core::{fmt, num::NonZeroU64};
+    use serde::de::{
+        DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer,
+    };
+    use serde::{Deserialize, Deserializer, Serialize};
+    use std::string::String;
+    use std::vec::Vec;
+
+    /// JSON claim schema, independent of the C model table version
+    pub const VERSION: u64 = 1;
+
+    /// Why a record cannot enter replay
+    #[derive(Debug)]
+    pub enum ClaimError {
+        /// Incomplete JSON
+        Truncated,
+        /// A missing, duplicate, unknown or ill-typed field
+        Malformed(serde_json::Error),
+        /// The producer used a different claim schema
+        Version(u64),
+        /// The outcome or a check does not belong to the requested search
+        WrongMode,
+        /// The counts or their provenance cannot describe this exit
+        Counts,
+        /// The path, occurrence or fault does not identify a possible check
+        Evidence,
+        /// The cycle, its edges or its acceptance witnesses are incomplete
+        Lasso,
+        /// Walk counts disagree with how the simulation ended
+        Simulation,
+        /// No witnesses, unordered witnesses or a witness after a fatal check
+        Continuation,
+    }
+
+    impl fmt::Display for ClaimError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Malformed(e) => write!(f, "invalid search claim: {e}"),
+                Self::Version(v) => write!(f, "unsupported search claim version {v}"),
+                other => write!(f, "invalid search claim: {other:?}"),
+            }
+        }
+    }
+
+    impl core::error::Error for ClaimError {}
+
+    // require named fields and string tags instead of Serde's positional
+    // arrays and single-entry maps
+    #[derive(Deserialize)]
+    #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+    struct Named<T>(#[serde(deserialize_with = "object")] T);
+
+    // a nested enum is read from Serde's buffer, which also accepts numeric
+    // variant positions. Read discriminants as text before that conversion
+    struct Tagged<A> {
+        map: A,
+        tag: bool,
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for Tagged<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            let Some(key) = self.map.next_key::<String>()? else {
+                return Ok(None);
+            };
+            self.tag = matches!(
+                key.as_str(),
+                "kind" | "provenance" | "phase" | "check" | "decision"
+            );
+            seed.deserialize(key.into_deserializer()).map(Some)
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, A::Error> {
+            if self.tag {
+                seed.deserialize(self.map.next_value::<String>()?.into_deserializer())
+            } else {
+                self.map.next_value_seed(seed)
+            }
+        }
+    }
+
+    fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+        struct Fields<T>(core::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a claim object with named fields")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(Tagged { map, tag: false }))
+            }
+        }
+        d.deserialize_map(Fields(core::marker::PhantomData))
+    }
+
+    fn objects<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+        Ok(Vec::<Named<T>>::deserialize(d)?
+            .into_iter()
+            .map(|item| item.0)
+            .collect())
+    }
+
+    fn label<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+        T::deserialize(String::deserialize(d)?.into_deserializer())
+    }
+
+    /// A claim bound to one search mode, with no mutable access to the evidence
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(try_from = "Named<Record>")]
+    pub struct ExitClaim(Record);
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        version: u64,
+        #[serde(deserialize_with = "label")]
+        mode: CheckMode,
+        #[serde(with = "Outcome")]
+        outcome: Outcome,
+    }
+
+    impl TryFrom<Named<Record>> for ExitClaim {
+        type Error = ClaimError;
+
+        fn try_from(Named(record): Named<Record>) -> Result<Self, ClaimError> {
+            if record.version != VERSION {
+                return Err(ClaimError::Version(record.version));
+            }
+            record.outcome.admit(record.mode)?;
+            Ok(Self(record))
+        }
+    }
+
+    impl ExitClaim {
+        /// Admits native evidence through the same boundary as serialized input
+        pub fn new(mode: CheckMode, outcome: Outcome) -> Result<Self, ClaimError> {
+            Self::try_from(Named(Record {
+                version: VERSION,
+                mode,
+                outcome,
+            }))
+        }
+
+        /// Reads exactly one JSON record for the requested search
+        pub fn decode(bytes: &[u8], expected: CheckMode) -> Result<Self, ClaimError> {
+            let record: Named<Record> = serde_json::from_slice(bytes).map_err(|e| {
+                if e.is_eof() {
+                    ClaimError::Truncated
+                } else {
+                    ClaimError::Malformed(e)
+                }
+            })?;
+            let claim = Self::try_from(record)?;
+            if claim.mode() != expected {
+                return Err(ClaimError::WrongMode);
+            }
+            Ok(claim)
+        }
+
+        /// The mode whose check order governs replay
+        pub fn mode(&self) -> CheckMode {
+            self.0.mode
+        }
+
+        /// The admitted exit and its evidence
+        pub fn outcome(&self) -> &Outcome {
+            &self.0.outcome
+        }
+
+        /// Transfers ownership of the admitted evidence to replay
+        pub fn into_outcome(self) -> Outcome {
+            self.0.outcome
+        }
+
+        /// Inputs to [`crate::finalization::Totals::of_stop`], never a substitute for it
+        pub fn counts(&self) -> StopCounts {
+            match self.outcome().counts() {
+                Counts::Exact { totals } => StopCounts::AtStop(totals),
+                Counts::LevelStart { progress } => StopCounts::LevelStart(progress),
+                Counts::Unavailable {} => StopCounts::NotCounted,
+            }
+        }
+    }
+
+    /// A count's source is part of its shape: changing a tag cannot promote progress
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "provenance", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Counts {
+        /// Counted to TLC's stop point
+        Exact {
+            #[serde(deserialize_with = "object")]
+            totals: SearchCounts,
+        },
+        /// Diagnostic counters before expanding the failing level
+        LevelStart {
+            #[serde(deserialize_with = "object")]
+            progress: SearchCounts,
+        },
+        /// No search counters, including exits before the search began
+        Unavailable {},
+    }
+
+    /// What settled the run before Init
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Startup {
+        /// ASSUME failed or raised
+        Assumption { message: NonEmpty },
+        /// TLC rejected the specification
+        SpecError { message: NonEmpty },
+        /// TLC rejected a temporal formula
+        TemporalError {
+            property: NonEmpty,
+            failure: TemporalFailureKind,
+        },
+    }
+
+    /// Why the engine stopped without a TLC answer
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Stop {
+        /// A search buffer filled
+        Capacity { limit: CapacityKind },
+        /// A value exceeded the compiled layout
+        Encoding { site: NonZeroU64 },
+        /// The engine failed
+        Internal { message: NonEmpty },
+        /// The engine cannot establish the result
+        Refusal { reason: NonEmpty },
+    }
+
+    /// A check in its own ordered list, not identified by display name alone
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Check {
+        /// Zero-based configuration or atom index
+        pub index: u32,
+        /// Name as resolved at startup
+        pub name: NonEmpty,
+    }
+
+    /// A particular evaluation error, never an encoding overflow
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Fault {
+        /// One-based model site
+        pub site: NonZeroU64,
+        /// TLC exception class
+        pub raised: RaisedKind,
+    }
+
+    /// How a predicate failed
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Predicate {
+        /// Returned FALSE
+        Violated {},
+        /// Evaluation did not return a Boolean
+        Raised {
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+    }
+
+    /// One real build, including the position within a repeated slot
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Occurrence {
+        /// Zero-based action slot
+        pub slot: u32,
+        /// Family cursor immediately before the build, empty for a scalar slot
+        pub cursor: Vec<u64>,
+        /// Zero-based copy within the multiplicity of that build
+        pub copy: u32,
+    }
+
+    /// An initial state in Init enumeration order, before deduplication
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Initial {
+        /// Zero-based Init occurrence
+        pub ordinal: u64,
+        /// State words in model layout order
+        pub state: Vec<u64>,
+    }
+
+    /// One generated successor, even when pruned or seen
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Step {
+        /// Which build produced this state
+        #[serde(deserialize_with = "object")]
+        pub occurrence: Occurrence,
+        /// State words in model layout order
+        pub state: Vec<u64>,
+    }
+
+    /// The path through the expanded parent, excluding any failing successor
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Path {
+        /// First state of the path
+        #[serde(deserialize_with = "object")]
+        pub initial: Initial,
+        /// Real transitions in order, empty when expanding an initial state
+        #[serde(deserialize_with = "objects")]
+        pub steps: Vec<Step>,
+    }
+
+    /// A failure at one step of the initial state walk
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "check", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum InitialCheck {
+        /// State constraint raised
+        Constraint {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+        /// Fingerprinting raised
+        View {
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+        /// An initial liveness atom raised
+        Atom {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+        /// A state invariant failed
+        Invariant {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "label")]
+            fate: Fate,
+            #[serde(deserialize_with = "object")]
+            predicate: Predicate,
+        },
+        /// An initial property failed
+        Property {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "label")]
+            fate: Fate,
+            #[serde(deserialize_with = "object")]
+            predicate: Predicate,
+        },
+    }
+
+    /// A failure at one step of the successor walk
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "check", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum SuccessorCheck {
+        /// State constraint raised
+        Constraint {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+        /// Action constraint raised
+        ActionConstraint {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+        /// Fingerprinting raised
+        View {
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+        /// A state invariant failed
+        Invariant {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "label")]
+            fate: Fate,
+            #[serde(deserialize_with = "object")]
+            predicate: Predicate,
+        },
+        /// An implied action failed
+        ActionProperty {
+            #[serde(deserialize_with = "object")]
+            which: Check,
+            #[serde(deserialize_with = "label")]
+            fate: Fate,
+            #[serde(deserialize_with = "object")]
+            predicate: Predicate,
+        },
+    }
+
+    /// An ordered failure carries precisely the states available at its check
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum OrderedFailure {
+        /// Init raised before producing the indicated state
+        Init {
+            ordinal: u64,
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+        /// A check on an initial state
+        Initial {
+            #[serde(deserialize_with = "object")]
+            initial: Initial,
+            #[serde(deserialize_with = "object")]
+            failure: InitialCheck,
+        },
+        /// Next raised before producing a successor
+        Next {
+            #[serde(deserialize_with = "object")]
+            path: Path,
+            #[serde(deserialize_with = "object")]
+            occurrence: Occurrence,
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+            #[serde(deserialize_with = "label")]
+            deadlock: DeadlockAfterError,
+        },
+        /// A check on a generated successor
+        Successor {
+            #[serde(deserialize_with = "object")]
+            path: Path,
+            #[serde(deserialize_with = "object")]
+            successor: Step,
+            #[serde(deserialize_with = "object")]
+            failure: SuccessorCheck,
+        },
+        /// No successor was generated
+        Deadlock {
+            #[serde(deserialize_with = "object")]
+            path: Path,
+        },
+        /// A liveness atom raised while checking the parent's outgoing edges
+        TemporalNext {
+            #[serde(deserialize_with = "object")]
+            path: Path,
+            #[serde(deserialize_with = "object")]
+            edge: Edge,
+            #[serde(deserialize_with = "object")]
+            atom: Check,
+            #[serde(deserialize_with = "object")]
+            fault: Fault,
+        },
+    }
+
+    /// An actual transition, even a self-loop, or the implicit stuttering edge
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Edge {
+        /// A call of Next
+        Real {
+            #[serde(deserialize_with = "object")]
+            occurrence: Occurrence,
+        },
+        /// No call of Next
+        Stutter {},
+    }
+
+    /// One product node with its outgoing edge, including the closing edge
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Node {
+        /// State words in model layout order
+        pub state: Vec<u64>,
+        /// Tableau node at this occurrence
+        pub tableau: u32,
+        /// Goes to the next node, or back to the closing index for the last node
+        #[serde(deserialize_with = "object")]
+        pub edge: Edge,
+    }
+
+    /// Evidence for every acceptance set in tableau order
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Acceptance {
+        /// The tableau has no acceptance sets
+        Unconditional {},
+        /// One zero-based node index in the cycle per set
+        Sets { witnesses: Vec<usize> },
+    }
+
+    /// A temporal counterexample, without a duplicate copy of the closing state
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Lasso {
+        /// Temporal property in configuration order
+        #[serde(deserialize_with = "object")]
+        pub property: Check,
+        /// Zero-based Init occurrence of the first node
+        pub initial: u64,
+        /// Stem followed by one complete turn of the cycle
+        #[serde(deserialize_with = "objects")]
+        pub nodes: Vec<Node>,
+        /// First cycle node and target of the closing edge
+        pub close_to: usize,
+        /// Acceptance witnesses on this turn
+        #[serde(deserialize_with = "object")]
+        pub acceptance: Acceptance,
+    }
+
+    /// The result of random walks, distinct from an exhaustive success
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum WalkEnd {
+        /// All requested walks completed
+        Completed {},
+        /// The next walk failed an ordered check
+        Failure {
+            #[serde(deserialize_with = "object")]
+            failure: OrderedFailure,
+        },
+        /// The next walk showed a temporal violation
+        Lasso {
+            #[serde(deserialize_with = "object")]
+            lasso: Lasso,
+        },
+    }
+
+    /// One witness in a continued run
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Witness {
+        /// Zero-based check event in encounter order across the search
+        pub ordinal: u64,
+        /// The check that failed at that event
+        #[serde(deserialize_with = "object")]
+        pub failure: OrderedFailure,
+    }
+
+    /// Mutually exclusive terminal records; no default or implicit success
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(
+        remote = "Self",
+        tag = "kind",
+        rename_all = "snake_case",
+        deny_unknown_fields
+    )]
+    pub enum Outcome {
+        /// Startup settled the check before any search
+        SettledStartup {
+            #[serde(deserialize_with = "object")]
+            result: Startup,
+        },
+        /// The search completed and all checks passed
+        Success {
+            #[serde(deserialize_with = "object")]
+            counts: Counts,
+        },
+        /// The first failing check in TLC order
+        OrderedFailure {
+            #[serde(deserialize_with = "object")]
+            counts: Counts,
+            #[serde(deserialize_with = "object")]
+            failure: OrderedFailure,
+        },
+        /// An accepting cycle
+        Lasso {
+            #[serde(deserialize_with = "object")]
+            counts: Counts,
+            #[serde(deserialize_with = "object")]
+            lasso: Lasso,
+        },
+        /// Random walks with the failing walk, if any, at zero-based index `completed`
+        Simulation {
+            seed: u64,
+            requested: NonZeroU64,
+            completed: u64,
+            generated: u64,
+            #[serde(deserialize_with = "object")]
+            end: WalkEnd,
+        },
+        /// Failures from a run that passed over nonfatal checks
+        Continuation {
+            #[serde(deserialize_with = "object")]
+            counts: Counts,
+            #[serde(deserialize_with = "objects")]
+            witnesses: Vec<Witness>,
+        },
+        /// A committed checkpoint, not a completed search
+        Pause {
+            dir: NonEmpty,
+            sequence: NonZeroU64,
+            #[serde(deserialize_with = "object")]
+            counts: Counts,
+        },
+        /// A diagnostic only, with no verdict or failure witness
+        Stop {
+            #[serde(deserialize_with = "object")]
+            reason: Stop,
+            #[serde(deserialize_with = "object")]
+            counts: Counts,
+        },
+    }
+
+    impl Counts {
+        fn admit(self) -> Result<(), ClaimError> {
+            let c = match self {
+                Self::Unavailable {} => return Ok(()),
+                Self::Exact { totals } => {
+                    if totals.generated == 0 || totals.initial == 0 {
+                        return Err(ClaimError::Counts);
+                    }
+                    totals
+                }
+                Self::LevelStart { progress } => progress,
+            };
+            if c.initial > c.generated
+                || c.distinct > c.generated
+                || c.queue > c.distinct
+                || c.diameter == 0
+                || c.diameter > crate::finalization::reporting_diameter(c.distinct)
+            {
+                return Err(ClaimError::Counts);
+            }
+            Ok(())
+        }
+    }
+
+    impl Outcome {
+        fn counts(&self) -> Counts {
+            match self {
+                Self::SettledStartup { .. } | Self::Simulation { .. } => Counts::Unavailable {},
+                Self::Success { counts }
+                | Self::OrderedFailure { counts, .. }
+                | Self::Lasso { counts, .. }
+                | Self::Continuation { counts, .. }
+                | Self::Pause { counts, .. }
+                | Self::Stop { counts, .. } => *counts,
+            }
+        }
+
+        fn admit(&self, mode: CheckMode) -> Result<(), ClaimError> {
+            use CheckMode::{Bfs, Continue, Dfid, Generate, Simulate};
+            let allowed = match self {
+                Self::SettledStartup { .. } | Self::Stop { .. } => true,
+                Self::Success { .. } => matches!(mode, Bfs | Dfid | Continue),
+                Self::OrderedFailure { .. } => matches!(mode, Bfs | Dfid),
+                Self::Lasso { .. } => matches!(mode, Bfs | Continue),
+                Self::Simulation { .. } => matches!(mode, Simulate | Generate),
+                Self::Continuation { .. } => mode == Continue,
+                Self::Pause { .. } => mode == Bfs,
+            };
+            if !allowed {
+                return Err(ClaimError::WrongMode);
+            }
+            self.counts().admit()?;
+            let mut evidence = Evidence::default();
+            match self {
+                Self::SettledStartup { .. } => Ok(()),
+                Self::Success {
+                    counts: Counts::Exact { totals },
+                } if totals.queue == 0 => Ok(()),
+                Self::Pause {
+                    counts: Counts::LevelStart { .. },
+                    ..
+                } => Ok(()),
+                Self::Success { .. }
+                | Self::Pause { .. }
+                | Self::Stop {
+                    counts: Counts::Exact { .. },
+                    ..
+                } => Err(ClaimError::Counts),
+                Self::Stop { reason, .. } => {
+                    if let Stop::Encoding { site } = reason
+                        && !matches!(
+                            classify_site(site.get()),
+                            SiteRef::Table(_) | SiteRef::Fork | SiteRef::Truncated
+                        )
+                    {
+                        return Err(ClaimError::Evidence);
+                    }
+                    Ok(())
+                }
+                Self::OrderedFailure { failure, .. } => evidence.failure(mode, failure).map(|_| ()),
+                Self::Lasso { lasso, .. } => evidence.lasso(lasso),
+                Self::Simulation {
+                    requested,
+                    completed,
+                    generated,
+                    end,
+                    ..
+                } => {
+                    let in_init = matches!(
+                        end,
+                        WalkEnd::Failure {
+                            failure: OrderedFailure::Init { .. } | OrderedFailure::Initial { .. }
+                        }
+                    );
+                    if *completed > requested.get()
+                        || (*completed == requested.get()) != matches!(end, WalkEnd::Completed {})
+                        || in_init && *completed != 0
+                        || *generated == 0
+                            && !matches!(
+                                end,
+                                WalkEnd::Failure {
+                                    failure: OrderedFailure::Init { .. }
+                                }
+                            )
+                    {
+                        return Err(ClaimError::Simulation);
+                    }
+                    match end {
+                        WalkEnd::Completed {} => Ok(()),
+                        WalkEnd::Failure { failure } => evidence.failure(mode, failure).map(|_| ()),
+                        WalkEnd::Lasso { lasso } => evidence.lasso(lasso),
+                    }
+                }
+                Self::Continuation { witnesses, .. } => {
+                    let (last, earlier) = witnesses.split_last().ok_or(ClaimError::Continuation)?;
+                    for (w, next) in earlier.iter().zip(&witnesses[1..]) {
+                        if w.ordinal >= next.ordinal
+                            || evidence.failure(mode, &w.failure)? == SearchContinuation::Ending
+                        {
+                            return Err(ClaimError::Continuation);
+                        }
+                    }
+                    evidence.failure(mode, &last.failure).map(|_| ())
+                }
+            }
+        }
+    }
+
+    impl Fault {
+        fn admit(self) -> Result<(), ClaimError> {
+            if self.raised == RaisedKind::Unknown
+                || !matches!(classify_site(self.site.get()), SiteRef::Table(_))
+            {
+                return Err(ClaimError::Evidence);
+            }
+            Ok(())
+        }
+    }
+
+    impl Occurrence {
+        fn admit(&self) -> Result<(), ClaimError> {
+            if self.slot == crate::NO_SLOT || self.copy >= crate::MULT_MAX {
+                return Err(ClaimError::Evidence);
+            }
+            Ok(())
+        }
+    }
+
+    impl Edge {
+        fn admit(&self) -> Result<(), ClaimError> {
+            match self {
+                Self::Real { occurrence } => occurrence.admit(),
+                Self::Stutter {} => Ok(()),
+            }
+        }
+    }
+
+    // one model layout for the entire claim, including every continued witness
+    #[derive(Default)]
+    struct Evidence {
+        width: Option<usize>,
+    }
+
+    impl Evidence {
+        fn state(&mut self, state: &[u64]) -> Result<(), ClaimError> {
+            if state.is_empty() || *self.width.get_or_insert(state.len()) != state.len() {
+                return Err(ClaimError::Evidence);
+            }
+            Ok(())
+        }
+
+        fn step(&mut self, step: &Step) -> Result<(), ClaimError> {
+            step.occurrence.admit()?;
+            self.state(&step.state)
+        }
+
+        fn path(&mut self, path: &Path) -> Result<(), ClaimError> {
+            self.state(&path.initial.state)?;
+            for step in &path.steps {
+                self.step(step)?;
+            }
+            Ok(())
+        }
+
+        fn lasso(&mut self, lasso: &Lasso) -> Result<(), ClaimError> {
+            let nodes = &lasso.nodes;
+            let cycle = lasso.close_to..nodes.len();
+            if cycle.is_empty() {
+                return Err(ClaimError::Lasso);
+            }
+            for (i, node) in nodes.iter().enumerate() {
+                self.state(&node.state)?;
+                node.edge.admit()?;
+                let next = nodes.get(i + 1).unwrap_or(&nodes[lasso.close_to]);
+                if matches!(node.edge, Edge::Stutter {}) && node.state != next.state {
+                    return Err(ClaimError::Lasso);
+                }
+            }
+            if let Acceptance::Sets { witnesses } = &lasso.acceptance
+                && (witnesses.is_empty() || witnesses.iter().any(|i| !cycle.contains(i)))
+            {
+                return Err(ClaimError::Lasso);
+            }
+            Ok(())
+        }
+
+        // only a false check can let a continued search reach another witness
+        fn failure(
+            &mut self,
+            mode: CheckMode,
+            failure: &OrderedFailure,
+        ) -> Result<SearchContinuation, ClaimError> {
+            use OrderedFailure as F;
+            match failure {
+                F::Init { fault, .. } => fault.admit()?,
+                F::Initial { initial, failure } => {
+                    self.state(&initial.state)?;
+                    return failure.admit(mode);
+                }
+                F::Next {
+                    path,
+                    occurrence,
+                    fault,
+                    ..
+                } => {
+                    self.path(path)?;
+                    occurrence.admit()?;
+                    fault.admit()?;
+                }
+                F::Successor {
+                    path,
+                    successor,
+                    failure,
+                } => {
+                    self.path(path)?;
+                    self.step(successor)?;
+                    let from = if path.steps.is_empty() {
+                        ExpandedState::Initial
+                    } else {
+                        ExpandedState::Reached
+                    };
+                    return failure.admit(mode, from);
+                }
+                F::Deadlock { path } => {
+                    if !mode.parent_order().contains(&ParentStep::Deadlock) {
+                        return Err(ClaimError::WrongMode);
+                    }
+                    self.path(path)?;
+                }
+                F::TemporalNext {
+                    path, edge, fault, ..
+                } => {
+                    if !mode.parent_order().contains(&ParentStep::TemporalNextAtoms) {
+                        return Err(ClaimError::WrongMode);
+                    }
+                    self.path(path)?;
+                    edge.admit()?;
+                    fault.admit()?;
+                }
+            }
+            Ok(SearchContinuation::Ending)
+        }
+    }
+
+    impl Predicate {
+        fn admit(
+            self,
+            mode: CheckMode,
+            fate: Fate,
+            role: StepRole,
+            violation: TraceFailure,
+        ) -> Result<SearchContinuation, ClaimError> {
+            if !fate.runs(role) {
+                return Err(ClaimError::Evidence);
+            }
+            match self {
+                Self::Violated {} => Ok(continuation_of(mode, violation)),
+                Self::Raised { fault } => fault.admit().map(|()| SearchContinuation::Ending),
+            }
+        }
+    }
+
+    impl InitialCheck {
+        /// The failed step in the mode's initial check order
+        pub fn step(&self) -> InitStep {
+            match self {
+                Self::Constraint { .. } => InitStep::Constraint,
+                Self::View { .. } => InitStep::Seen,
+                Self::Atom { .. } => InitStep::TemporalInitAtoms,
+                Self::Invariant { .. } => InitStep::Invariant,
+                Self::Property { .. } => InitStep::InitialProperty,
+            }
+        }
+
+        fn admit(&self, mode: CheckMode) -> Result<SearchContinuation, ClaimError> {
+            let step = self.step();
+            if !mode.init_order().contains(&step) {
+                return Err(ClaimError::WrongMode);
+            }
+            match self {
+                Self::Constraint { fault, .. }
+                | Self::View { fault }
+                | Self::Atom { fault, .. } => fault.admit().map(|()| SearchContinuation::Ending),
+                Self::Invariant {
+                    fate, predicate, ..
+                } => predicate.admit(
+                    mode,
+                    *fate,
+                    step.role(),
+                    TraceFailure::Invariant(InvariantSite::InitialState),
+                ),
+                Self::Property {
+                    fate, predicate, ..
+                } => predicate.admit(mode, *fate, step.role(), TraceFailure::InitialProperty),
+            }
+        }
+    }
+
+    impl SuccessorCheck {
+        /// The failed step in the mode's successor check order
+        pub fn step(&self) -> SuccStep {
+            match self {
+                Self::Constraint { .. } => SuccStep::Constraint,
+                Self::ActionConstraint { .. } => SuccStep::ActionConstraint,
+                Self::View { .. } => SuccStep::Seen,
+                Self::Invariant { .. } => SuccStep::Invariant,
+                Self::ActionProperty { .. } => SuccStep::ActionProperty,
+            }
+        }
+
+        fn admit(
+            &self,
+            mode: CheckMode,
+            from: ExpandedState,
+        ) -> Result<SearchContinuation, ClaimError> {
+            let step = self.step();
+            if !mode.succ_order().contains(&step) {
+                return Err(ClaimError::WrongMode);
+            }
+            match self {
+                Self::Constraint { fault, .. }
+                | Self::ActionConstraint { fault, .. }
+                | Self::View { fault } => fault.admit().map(|()| SearchContinuation::Ending),
+                Self::Invariant {
+                    fate, predicate, ..
+                } => predicate.admit(
+                    mode,
+                    *fate,
+                    step.role(),
+                    TraceFailure::Invariant(InvariantSite::Successor(from)),
+                ),
+                Self::ActionProperty {
+                    fate, predicate, ..
+                } => {
+                    if *fate == Fate::Seen && !mode.succ_order().contains(&SuccStep::Seen) {
+                        return Err(ClaimError::Evidence);
+                    }
+                    predicate.admit(mode, *fate, step.role(), TraceFailure::ActionProperty(from))
+                }
+            }
+        }
     }
 }
 

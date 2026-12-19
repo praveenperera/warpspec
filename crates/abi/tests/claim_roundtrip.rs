@@ -1,0 +1,562 @@
+//! The compiled claim boundary as used by a producer and by replay
+#![cfg(feature = "wire")]
+
+use serde_json::{Value, json};
+use warpspec_abi::check_order::CheckMode::{self, Bfs, Continue, Dfid, Generate, Simulate};
+use warpspec_abi::finalization::{
+    Executor, SearchCounts, Stat, StopCounts, Totals, TotalsUnavailable,
+};
+use warpspec_abi::wire::RunnerSummary;
+use warpspec_abi::wire::claim::{ClaimError, Counts, ExitClaim, Outcome};
+
+fn exact() -> Value {
+    json!({"provenance":"exact","totals":{
+        "generated":9,"distinct":5,"initial":2,"diameter":3,"queue":0,"duration":1
+    }})
+}
+
+fn level() -> Value {
+    json!({"provenance":"level_start","progress":{
+        "generated":6,"distinct":4,"initial":2,"diameter":2,"queue":2,"duration":0
+    }})
+}
+
+fn unavailable() -> Value {
+    json!({"provenance":"unavailable"})
+}
+
+fn occurrence() -> Value {
+    json!({"slot":7,"cursor":[3,1],"copy":2})
+}
+
+fn initial() -> Value {
+    json!({"ordinal":1,"state":[10,11]})
+}
+
+fn path() -> Value {
+    json!({"initial":initial(),"steps":[{"occurrence":occurrence(),"state":[13,15]}]})
+}
+
+fn fault() -> Value {
+    json!({"site":17,"raised":"module"})
+}
+
+fn which() -> Value {
+    json!({"index":2,"name":"Safe"})
+}
+
+fn successor() -> Value {
+    json!({"phase":"successor","path":path(),"successor":{"occurrence":occurrence(),"state":[17,19]},
+        "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}})
+}
+
+fn next() -> Value {
+    json!({"phase":"next","path":path(),"occurrence":occurrence(),"fault":fault(),"deadlock":"not_reported"})
+}
+
+fn ordered(failure: Value) -> Value {
+    json!({"kind":"ordered_failure","counts":unavailable(),"failure":failure})
+}
+
+fn lasso() -> Value {
+    json!({"property":{"index":1,"name":"Eventually"},"initial":0,
+        "nodes":[
+            {"state":[2],"tableau":0,"edge":{"kind":"real","occurrence":occurrence()}},
+            {"state":[3],"tableau":1,"edge":{"kind":"stutter"}},
+            {"state":[3],"tableau":2,"edge":{"kind":"real","occurrence":occurrence()}}
+        ],
+        "close_to":1,"acceptance":{"kind":"sets","witnesses":[2,1]}})
+}
+
+fn simulation(end: Value) -> Value {
+    json!({"kind":"simulation","seed":42,"requested":5,"completed":3,"generated":14,"end":end})
+}
+
+fn continuation() -> Value {
+    let mut other = path();
+    other["steps"][0] = json!({"occurrence":{"slot":9,"cursor":[],"copy":0},"state":[16,18]});
+    json!({"kind":"continuation","counts":exact(),"witnesses":[
+        {"ordinal":3,"failure":successor()},
+        {"ordinal":7,"failure":{"phase":"deadlock","path":other}}
+    ]})
+}
+
+fn record(mode: CheckMode, outcome: Value) -> Value {
+    json!({"version":1,"mode":mode,"outcome":outcome})
+}
+
+fn decode(mode: CheckMode, value: &Value) -> Result<ExitClaim, ClaimError> {
+    ExitClaim::decode(&serde_json::to_vec(value).unwrap(), mode)
+}
+
+fn roundtrip(mode: CheckMode, outcome: Value) -> ExitClaim {
+    let value = record(mode, outcome);
+    let claim = decode(mode, &value).unwrap();
+    assert_eq!(claim.mode(), mode);
+    assert_eq!(serde_json::to_value(&claim).unwrap(), value);
+    let bytes = serde_json::to_vec(&claim).unwrap();
+    assert_eq!(serde_json::from_slice::<ExitClaim>(&bytes).unwrap(), claim);
+    assert_eq!(
+        ExitClaim::new(mode, claim.clone().into_outcome()).unwrap(),
+        claim
+    );
+    claim
+}
+
+fn reject(mode: CheckMode, outcome: Value) -> ClaimError {
+    let value = record(mode, outcome);
+    assert!(
+        serde_json::from_value::<ExitClaim>(value.clone()).is_err(),
+        "{value}"
+    );
+    decode(mode, &value).unwrap_err()
+}
+
+#[test]
+fn exact_success_from_native_search_has_a_stable_wire_shape() {
+    let totals = SearchCounts {
+        generated: 9,
+        distinct: 5,
+        initial: 2,
+        diameter: 3,
+        queue: 0,
+        duration: 1,
+    };
+    let claim = ExitClaim::new(
+        Bfs,
+        Outcome::Success {
+            counts: Counts::Exact { totals },
+        },
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&claim).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"version":1,"mode":"bfs","outcome":{"kind":"success","counts":exact()}})
+    );
+    assert_eq!(
+        ExitClaim::decode(&bytes, Bfs).unwrap().counts(),
+        StopCounts::AtStop(totals)
+    );
+    assert!(matches!(
+        ExitClaim::decode(&bytes, Dfid),
+        Err(ClaimError::WrongMode)
+    ));
+    roundtrip(Dfid, json!({"kind":"success","counts":exact()}));
+}
+
+#[test]
+fn startup_is_settled_without_search_counts() {
+    for result in [
+        json!({"kind":"assumption","message":"ASSUME FALSE"}),
+        json!({"kind":"spec_error","message":"Invalid action"}),
+        json!({"kind":"temporal_error","property":"Live","failure":"not_boolean"}),
+    ] {
+        let claim = roundtrip(Bfs, json!({"kind":"settled_startup","result":result}));
+        assert_eq!(claim.counts(), StopCounts::NotCounted);
+    }
+}
+
+#[test]
+fn provenance_survives_the_finalizer_boundary() {
+    let totals = |counts| {
+        let claim = roundtrip(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":counts,"failure":successor()}),
+        );
+        Totals::of_stop(1.try_into().unwrap(), Executor::Worker, claim.counts())
+    };
+    assert_eq!(totals(exact()).stat(Stat::Generated), Ok(9));
+    let partial = totals(level());
+    assert_eq!(
+        partial.stat(Stat::Generated),
+        Err(TotalsUnavailable::LevelStart)
+    );
+    assert!(matches!(partial, Totals::LevelStart(c) if c.diagnostic().queue == 2));
+    assert_eq!(
+        totals(unavailable()).stat(Stat::Distinct),
+        Err(TotalsUnavailable::NotCounted)
+    );
+}
+
+#[test]
+fn ordered_checks_keep_the_exact_occurrence_even_when_a_successor_was_pruned() {
+    for failure in [
+        json!({"phase":"init","ordinal":3,"fault":fault()}),
+        json!({"phase":"initial","initial":initial(),"failure":{"check":"property","which":which(),
+            "fate":"kept","predicate":{"decision":"raised","fault":fault()}}}),
+        next(),
+        successor(),
+        json!({"phase":"deadlock","path":path()}),
+        json!({"phase":"temporal_next","path":path(),"edge":{"kind":"stutter"},"atom":which(),"fault":fault()}),
+    ] {
+        roundtrip(Bfs, ordered(failure));
+    }
+    for check in ["constraint", "action_constraint"] {
+        let mut failure = successor();
+        failure["failure"] = json!({"check":check,"which":which(),"fault":fault()});
+        roundtrip(Bfs, ordered(failure));
+    }
+    let mut seen = successor();
+    seen["failure"]["check"] = json!("action_property");
+    seen["failure"]["fate"] = json!("seen");
+    roundtrip(Bfs, ordered(seen));
+}
+
+#[test]
+fn lasso_distinguishes_a_real_self_loop_from_stuttering() {
+    roundtrip(
+        Bfs,
+        json!({"kind":"lasso","counts":exact(),"lasso":lasso()}),
+    );
+    let mut single = lasso();
+    single["nodes"] = json!([{"state":[3],"tableau":0,"edge":{"kind":"stutter"}}]);
+    single["close_to"] = json!(0);
+    single["acceptance"] = json!({"kind":"unconditional"});
+    roundtrip(
+        Bfs,
+        json!({"kind":"lasso","counts":unavailable(),"lasso":single}),
+    );
+}
+
+#[test]
+fn walks_and_continued_witnesses_are_not_exhaustive_passes() {
+    let mut completed = simulation(json!({"kind":"completed"}));
+    completed["completed"] = json!(5);
+    roundtrip(Generate, completed);
+    roundtrip(
+        Simulate,
+        simulation(json!({"kind":"failure","failure":next()})),
+    );
+    roundtrip(
+        Simulate,
+        simulation(json!({"kind":"lasso","lasso":lasso()})),
+    );
+    roundtrip(Continue, continuation());
+}
+
+#[test]
+fn checkpoint_and_stops_have_no_verdict() {
+    roundtrip(
+        Bfs,
+        json!({"kind":"pause","dir":"checkpoints/run","sequence":4,"counts":level()}),
+    );
+    for reason in [
+        json!({"kind":"capacity","limit":"frontier_full"}),
+        json!({"kind":"encoding","site":34}),
+        json!({"kind":"internal","message":"runner failed"}),
+        json!({"kind":"refusal","reason":"unsupported model"}),
+    ] {
+        roundtrip(
+            Bfs,
+            json!({"kind":"stop","reason":reason,"counts":unavailable()}),
+        );
+    }
+    roundtrip(
+        Bfs,
+        json!({"kind":"stop","reason":{"kind":"capacity","limit":"table_full"},"counts":level()}),
+    );
+}
+
+#[test]
+fn rejects_all_truncations_wrong_versions_and_conflicting_envelopes() {
+    let mut value = record(Bfs, ordered(successor()));
+    let bytes = serde_json::to_vec(&value).unwrap();
+    for n in 0..bytes.len() {
+        assert!(
+            matches!(
+                ExitClaim::decode(&bytes[..n], Bfs),
+                Err(ClaimError::Truncated)
+            ),
+            "{n}"
+        );
+    }
+    for version in [0, 2, u64::MAX] {
+        value["version"] = json!(version);
+        assert!(matches!(decode(Bfs,&value), Err(ClaimError::Version(v)) if v == version));
+        assert!(serde_json::from_value::<ExitClaim>(value.clone()).is_err());
+    }
+    value.as_object_mut().unwrap().remove("version");
+    assert!(matches!(decode(Bfs, &value), Err(ClaimError::Malformed(_))));
+    let duplicate = br#"{"version":1,"version":1,"mode":"bfs","outcome":{"kind":"settled_startup","result":{"kind":"assumption","message":"false"}}}"#;
+    assert!(matches!(
+        ExitClaim::decode(duplicate, Bfs),
+        Err(ClaimError::Malformed(_))
+    ));
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"success","counts":exact(),"failure":next()})
+        ),
+        ClaimError::Malformed(_)
+    ));
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"stop","counts":unavailable(),"reason":{"kind":"refusal","reason":"no"},"verdict":"ok"})
+        ),
+        ClaimError::Malformed(_)
+    ));
+}
+
+#[test]
+fn a_versioned_stop_cannot_be_read_as_a_flat_success() {
+    let mut mixed = json!({"status":"ok","init":1,"init_generated":1,"distinct":1,
+        "generated_all":2,"depth":1,"seconds":0.1});
+    assert_eq!(
+        RunnerSummary::try_from(mixed.clone()).unwrap().exit_code(),
+        0
+    );
+    let stop = record(
+        Bfs,
+        json!({"kind":"stop","counts":unavailable(),
+        "reason":{"kind":"internal","message":"runner failed"}}),
+    );
+    mixed
+        .as_object_mut()
+        .unwrap()
+        .extend(stop.as_object().unwrap().clone());
+    assert!(matches!(decode(Bfs, &mixed), Err(ClaimError::Malformed(_))));
+    assert!(RunnerSummary::try_from(mixed).is_err());
+}
+
+#[test]
+fn fields_cannot_be_replaced_by_positional_arrays_or_aliases() {
+    let success = json!({"kind":"success","counts":exact()});
+    let mut mode_alias = record(Bfs, success.clone());
+    mode_alias["mode"] = json!({"bfs":null});
+    let mut counters = record(Bfs, success.clone());
+    counters["outcome"]["counts"]["totals"] = json!([9, 5, 0, 3, 2, 1]);
+    let mut check = record(Bfs, ordered(successor()));
+    check["outcome"]["failure"]["failure"]["which"] = json!([2, "Safe"]);
+    let numeric_tag = record(Bfs, json!({"kind":1,"counts":exact()}));
+    let mut numeric_counts = record(Bfs, success.clone());
+    numeric_counts["outcome"]["counts"]["provenance"] = json!(0);
+    for value in [
+        json!([1, "bfs", success]),
+        counters,
+        check,
+        mode_alias,
+        numeric_tag,
+        numeric_counts,
+    ] {
+        assert!(
+            matches!(decode(Bfs, &value), Err(ClaimError::Malformed(_))),
+            "{value}"
+        );
+        assert!(serde_json::from_value::<ExitClaim>(value).is_err());
+    }
+}
+
+#[test]
+fn mode_controls_the_exit_and_the_checks_that_run() {
+    let mut init = simulation(
+        json!({"kind":"failure","failure":{"phase":"initial","initial":initial(),
+        "failure":{"check":"property","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}),
+    );
+    init["completed"] = json!(0);
+    for (mode, outcome) in [
+        (Bfs, continuation()),
+        (Dfid, simulation(json!({"kind":"failure","failure":next()}))),
+        (Simulate, json!({"kind":"success","counts":exact()})),
+        (Continue, ordered(successor())),
+        (
+            Generate,
+            json!({"kind":"pause","dir":"saved","sequence":1,"counts":level()}),
+        ),
+        (
+            Dfid,
+            json!({"kind":"lasso","counts":exact(),"lasso":lasso()}),
+        ),
+        (Simulate, init),
+    ] {
+        assert!(matches!(reject(mode, outcome), ClaimError::WrongMode));
+    }
+}
+
+#[test]
+fn failure_evidence_cannot_be_omitted_or_attached_to_another_check() {
+    for (mut failure, parent, key) in [
+        (successor(), "", "phase"),
+        (successor(), "/failure/which", "index"),
+        (successor(), "/failure", "fate"),
+        (successor(), "/successor", "state"),
+        (successor(), "/successor/occurrence", "cursor"),
+        (successor(), "/successor/occurrence", "copy"),
+        (next(), "/occurrence", "slot"),
+        (next(), "/fault", "site"),
+        (next(), "", "deadlock"),
+        (next(), "/path", "initial"),
+        (next(), "/path/steps/0", "occurrence"),
+    ] {
+        failure
+            .pointer_mut(parent)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .unwrap();
+        assert!(matches!(
+            reject(Bfs, ordered(failure)),
+            ClaimError::Malformed(_)
+        ));
+    }
+    let mut bad = next();
+    bad["phase"] = json!("deadlock");
+    assert!(matches!(
+        reject(Bfs, ordered(bad)),
+        ClaimError::Malformed(_)
+    ));
+    for (mut failure, key, value) in [
+        (successor(), "/failure/fate", json!("seen")),
+        (successor(), "/successor/state", json!([1])),
+        (next(), "/path/initial/state", json!([])),
+        (next(), "/occurrence/slot", json!(warpspec_abi::NO_SLOT)),
+        (next(), "/fault/site", json!(warpspec_abi::NO_SITE)),
+        (next(), "/fault/raised", json!("unknown")),
+    ] {
+        *failure.pointer_mut(key).unwrap() = value;
+        assert!(matches!(
+            reject(Bfs, ordered(failure)),
+            ClaimError::Evidence
+        ));
+    }
+}
+
+#[test]
+fn native_construction_checks_counts_and_mode_before_serialization() {
+    let mut totals = SearchCounts {
+        generated: 0,
+        distinct: 0,
+        initial: 0,
+        diameter: 0,
+        queue: 0,
+        duration: 0,
+    };
+    let success = |totals| Outcome::Success {
+        counts: Counts::Exact { totals },
+    };
+    assert!(matches!(
+        ExitClaim::new(Bfs, success(totals)),
+        Err(ClaimError::Counts)
+    ));
+    totals = SearchCounts {
+        generated: 1,
+        distinct: 1,
+        initial: 1,
+        diameter: 1,
+        queue: 1,
+        duration: 0,
+    };
+    assert!(matches!(
+        ExitClaim::new(Bfs, success(totals)),
+        Err(ClaimError::Counts)
+    ));
+    totals.queue = 0;
+    assert!(matches!(
+        ExitClaim::new(Simulate, success(totals)),
+        Err(ClaimError::WrongMode)
+    ));
+    assert_eq!(
+        ExitClaim::new(Bfs, success(totals)).unwrap().counts(),
+        StopCounts::AtStop(totals)
+    );
+}
+
+#[test]
+fn partial_and_unavailable_counts_never_become_exact() {
+    for key in [
+        "generated",
+        "distinct",
+        "queue",
+        "initial",
+        "diameter",
+        "duration",
+    ] {
+        let mut partial = exact();
+        partial["totals"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .unwrap();
+        assert!(matches!(
+            reject(Bfs, json!({"kind":"success","counts":partial})),
+            ClaimError::Malformed(_)
+        ));
+    }
+    let mut promoted = level();
+    promoted["provenance"] = json!("exact");
+    let mut hidden = unavailable();
+    hidden["totals"] = exact()["totals"].clone();
+    for counts in [promoted, hidden, Value::Null] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","failure":next(),"counts":counts})
+            ),
+            ClaimError::Malformed(_)
+        ));
+    }
+    for counts in [
+        unavailable(),
+        level(),
+        json!({"provenance":"exact","totals":{
+            "generated":0,"initial":0,"distinct":0,"diameter":1,"queue":0,"duration":0
+        }}),
+    ] {
+        assert!(matches!(
+            reject(Bfs, json!({"kind":"success","counts":counts})),
+            ClaimError::Counts
+        ));
+    }
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"stop","reason":{"kind":"capacity","limit":"table_full"},"counts":exact()})
+        ),
+        ClaimError::Counts
+    ));
+}
+
+#[test]
+fn lasso_must_close_and_witness_acceptance_on_the_cycle() {
+    for (key, value) in [
+        ("/nodes", json!([])),
+        ("/close_to", json!(3)),
+        ("/acceptance/witnesses", json!([])),
+        ("/acceptance/witnesses", json!([0])),
+        ("/nodes/0/edge", json!({"kind":"stutter"})),
+    ] {
+        let mut bad = lasso();
+        *bad.pointer_mut(key).unwrap() = value;
+        assert!(matches!(
+            reject(Bfs, json!({"kind":"lasso","lasso":bad,"counts":exact()})),
+            ClaimError::Lasso
+        ));
+    }
+    for key in ["property", "acceptance", "close_to"] {
+        let mut bad = lasso();
+        bad.as_object_mut().unwrap().remove(key).unwrap();
+        assert!(matches!(
+            reject(Bfs, json!({"kind":"lasso","lasso":bad,"counts":exact()})),
+            ClaimError::Malformed(_)
+        ));
+    }
+}
+
+#[test]
+fn rejects_incomplete_walks_empty_continuations_and_witnesses_after_a_fatal_error() {
+    assert!(matches!(
+        reject(Simulate, simulation(json!({"kind":"completed"}))),
+        ClaimError::Simulation
+    ));
+    for (key, value) in [
+        ("/witnesses", json!([])),
+        ("/witnesses/1/ordinal", json!(3)),
+        ("/witnesses/0/failure", next()),
+    ] {
+        let mut bad = continuation();
+        *bad.pointer_mut(key).unwrap() = value;
+        assert!(matches!(reject(Continue, bad), ClaimError::Continuation));
+    }
+}

@@ -249,6 +249,11 @@ impl OtherSuccessor {
 
 /// A TLC search mode whose check order this module gives
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "wire",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum CheckMode {
     /// A breadth-first search (`ModelChecker`, its workers' `Worker.addElement`)
     Bfs,
@@ -549,6 +554,11 @@ impl CheckMode {
 
 /// What became of a state once its checks ran
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "wire",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum Fate {
     /// The constraints keep it and it is new to the search
     Kept,
@@ -606,6 +616,17 @@ pub trait SuccChecks {
 struct Standing {
     pruned: bool,
     seen: bool,
+}
+
+impl Fate {
+    /// Whether a check with this role runs on a state of this fate
+    pub const fn runs(self, role: StepRole) -> bool {
+        Standing {
+            pruned: matches!(self, Self::Pruned),
+            seen: matches!(self, Self::Seen),
+        }
+        .runs(role)
+    }
 }
 
 impl Standing {
