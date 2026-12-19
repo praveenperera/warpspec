@@ -819,7 +819,7 @@ impl Field {
                     if n < *min || n > *max {
                         return Err(format!("{v} is outside the variable's range"));
                     }
-                    put(out, leaf, (n - min) as u64);
+                    put(out, leaf, n.wrapping_sub(*min) as u64);
                     Ok(())
                 }
                 _ => Err(format!("{v} is no integer")),

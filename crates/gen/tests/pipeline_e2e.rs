@@ -282,11 +282,12 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     )
     .unwrap();
+    let mut interp_trace: Option<Value> = None;
     for (backend, expected_engine) in [
+        ("interp", "interp"),
         ("auto", "jit"),
         ("jit", "jit"),
         ("rustc", "rustc"),
-        ("interp", "interp"),
     ] {
         let out = Command::new(binary())
             .args(["check", "--json", "--cpu-backend", backend])
@@ -298,5 +299,16 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         assert_eq!(r["cpu_backend"], expected_engine, "{backend}: {r}");
         assert_eq!(r["violation"]["property"], "Inv", "{backend}: {r}");
         assert_eq!(r["stats"]["distinct"], 2, "{backend}: {r}");
+        let trace = r["trace"].clone();
+        assert_eq!(
+            trace.as_array().map(Vec::len),
+            Some(2),
+            "{backend}: expected 2-state trace, got {r}"
+        );
+        if let Some(expected) = &interp_trace {
+            assert_eq!(&trace, expected, "{backend}: trace diverged from interp");
+        } else {
+            interp_trace = Some(trace);
+        }
     }
 }

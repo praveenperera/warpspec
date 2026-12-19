@@ -133,7 +133,9 @@ impl Decoder<'_, '_> {
                     };
                     out.push((name.clone(), self.field(field, r)?));
                 }
-                if !out.is_empty() && out.iter().all(|(name, _)| is_name(name)) {
+                if out.is_empty() {
+                    Ok(Lay::Map(Map::Seq(Vec::new())))
+                } else if out.iter().all(|(name, _)| is_name(name)) {
                     Ok(Lay::Map(Map::Rec(out)))
                 } else {
                     Ok(Lay::Map(Map::Fun(

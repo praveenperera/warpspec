@@ -285,7 +285,7 @@ fn feature(stem: &str, int_bits: Option<u32>, handles: &[&str]) {
                     module,
                     &RunnerSource {
                         header: &[],
-                        layout: &package.layout().unwrap(),
+                        layout: package.layout(),
                     },
                 )
                 .unwrap()
