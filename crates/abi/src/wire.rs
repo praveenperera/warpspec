@@ -1573,8 +1573,7 @@ pub mod claim {
     }
 
     /// A claim bound to one search mode, with no mutable access to the evidence
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(try_from = "Named<Record>")]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
     pub struct ExitClaim(Record);
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2144,6 +2143,19 @@ pub mod claim {
         }
     }
 
+    // warpspec refuses liveness under --dfid and --continue, and a standalone Lasso
+    // under --continue would drop earlier continued failures
+    const fn allows_liveness_checks(mode: CheckMode) -> bool {
+        match mode {
+            CheckMode::Bfs => true,
+            CheckMode::Dfid
+            | CheckMode::Continue
+            | CheckMode::Simulate
+            | CheckMode::Generate
+            | CheckMode::Conform => false,
+        }
+    }
+
     impl Outcome {
         fn counts(&self) -> Counts {
             match self {
@@ -2167,14 +2179,13 @@ pub mod claim {
                 ) => true,
                 (Self::Success { .. }, Bfs | Dfid | Continue) => true,
                 (Self::OrderedFailure { .. }, Bfs | Dfid) => true,
-                (Self::Lasso { .. }, Bfs | Continue) => true,
+                (Self::Lasso { .. }, _) => allows_liveness_checks(mode),
                 (Self::Simulation { .. }, Simulate | Generate) => true,
                 (Self::Continuation { .. }, Continue) => true,
                 (Self::Pause { .. }, Bfs) => true,
                 (
                     Self::Success { .. }
                     | Self::OrderedFailure { .. }
-                    | Self::Lasso { .. }
                     | Self::Simulation { .. }
                     | Self::Continuation { .. }
                     | Self::Pause { .. },
@@ -2277,8 +2288,9 @@ pub mod claim {
                     if tail == SearchContinuation::Continuing {
                         match counts {
                             Counts::Exact { totals } if totals.queue == 0 => {}
-                            Counts::Unavailable {} => {}
-                            Counts::Exact { .. } | Counts::LevelStart { .. } => {
+                            Counts::Exact { .. }
+                            | Counts::LevelStart { .. }
+                            | Counts::Unavailable {} => {
                                 return Err(ClaimError::Counts);
                             }
                         }
@@ -2420,7 +2432,9 @@ pub mod claim {
                 F::TemporalNext {
                     path, edge, fault, ..
                 } => {
-                    if !mode.parent_order().contains(&ParentStep::TemporalNextAtoms) {
+                    if !allows_liveness_checks(mode)
+                        || !mode.parent_order().contains(&ParentStep::TemporalNextAtoms)
+                    {
                         return Err(ClaimError::WrongMode);
                     }
                     self.path(path)?;
@@ -2492,9 +2506,15 @@ pub mod claim {
                 .ok_or(ClaimError::WrongMode)?;
             let before = order[..pos].iter().map(|s| s.role());
             match self {
-                Self::Constraint { fault, .. }
-                | Self::View { fault }
-                | Self::Atom { fault, .. } => fault.admit().map(|()| SearchContinuation::Ending),
+                Self::Constraint { fault, .. } | Self::View { fault } => {
+                    fault.admit().map(|()| SearchContinuation::Ending)
+                }
+                Self::Atom { fault, .. } => {
+                    if !allows_liveness_checks(mode) {
+                        return Err(ClaimError::WrongMode);
+                    }
+                    fault.admit().map(|()| SearchContinuation::Ending)
+                }
                 Self::Invariant {
                     fate, predicate, ..
                 } => predicate.admit(

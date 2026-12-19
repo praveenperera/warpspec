@@ -97,7 +97,7 @@ fn roundtrip(mode: CheckMode, outcome: Value) -> ExitClaim {
     assert_eq!(claim.mode(), mode);
     assert_eq!(serde_json::to_value(&claim).unwrap(), value);
     let bytes = serde_json::to_vec(&claim).unwrap();
-    assert_eq!(serde_json::from_slice::<ExitClaim>(&bytes).unwrap(), claim);
+    assert_eq!(ExitClaim::decode(&bytes, mode).unwrap(), claim);
     assert_eq!(
         ExitClaim::new(mode, claim.clone().into_outcome()).unwrap(),
         claim
@@ -107,10 +107,6 @@ fn roundtrip(mode: CheckMode, outcome: Value) -> ExitClaim {
 
 fn reject(mode: CheckMode, outcome: Value) -> ClaimError {
     let value = record(mode, outcome);
-    assert!(
-        serde_json::from_value::<ExitClaim>(value.clone()).is_err(),
-        "{value}"
-    );
     decode(mode, &value).unwrap_err()
 }
 
@@ -276,7 +272,6 @@ fn rejects_all_truncations_wrong_versions_and_conflicting_envelopes() {
     for version in [0, 2, u64::MAX] {
         value["version"] = json!(version);
         assert!(matches!(decode(Bfs,&value), Err(ClaimError::Version(v)) if v == version));
-        assert!(serde_json::from_value::<ExitClaim>(value.clone()).is_err());
     }
     let future_schema = json!({"version":2,"future_field":{"nested":[1,2,3]}});
     assert!(matches!(
@@ -358,7 +353,6 @@ fn fields_cannot_be_replaced_by_positional_arrays_or_aliases() {
             matches!(decode(Bfs, &value), Err(ClaimError::Malformed(_))),
             "{value}"
         );
-        assert!(serde_json::from_value::<ExitClaim>(value).is_err());
     }
 }
 
@@ -381,6 +375,34 @@ fn mode_controls_the_exit_and_the_checks_that_run() {
         (
             Dfid,
             json!({"kind":"lasso","counts":exact(),"lasso":lasso()}),
+        ),
+        (
+            Continue,
+            json!({"kind":"lasso","counts":exact(),"lasso":lasso()}),
+        ),
+        (
+            Dfid,
+            ordered(
+                json!({"phase":"temporal_next","path":path(),"edge":{"kind":"stutter"},"atom":which(),"fault":fault()}),
+            ),
+        ),
+        (
+            Continue,
+            json!({"kind":"continuation","counts":exact(),"witnesses":[
+                {"ordinal":0,"failure":{"phase":"temporal_next","path":path(),"edge":{"kind":"stutter"},"atom":which(),"fault":fault()}}
+            ]}),
+        ),
+        (
+            Dfid,
+            ordered(
+                json!({"phase":"initial","initial":initial(),"failure":{"check":"atom","which":which(),"fault":fault()}}),
+            ),
+        ),
+        (
+            Continue,
+            json!({"kind":"continuation","counts":exact(),"witnesses":[
+                {"ordinal":0,"failure":{"phase":"initial","initial":initial(),"failure":{"check":"atom","which":which(),"fault":fault()}}}
+            ]}),
         ),
         (Simulate, init),
         (
@@ -660,7 +682,13 @@ fn rejects_incomplete_walks_empty_continuations_and_witnesses_after_a_fatal_erro
     let mut queued = completed_cont.clone();
     queued["counts"]["totals"]["queue"] = json!(1);
     assert!(matches!(reject(Continue, queued), ClaimError::Counts));
-    let mut partial_cont = completed_cont;
+    let mut partial_cont = completed_cont.clone();
     partial_cont["counts"] = level();
     assert!(matches!(reject(Continue, partial_cont), ClaimError::Counts));
+    let mut uncounted_cont = completed_cont;
+    uncounted_cont["counts"] = unavailable();
+    assert!(matches!(
+        reject(Continue, uncounted_cont),
+        ClaimError::Counts
+    ));
 }
