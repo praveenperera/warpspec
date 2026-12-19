@@ -192,12 +192,24 @@ impl<'t> Admitted<'t> {
     /// exit and leaves no model installed (the table's `extern "C"` callbacks cannot unwind
     /// across FFI)
     pub fn search(&self) -> Result<HostExit, NativeError> {
+        self.search_with(&warpspec_host::Storage::default())
+    }
+
+    /// Search with this run's explicit storage policy
+    pub fn search_with(&self, storage: &warpspec_host::Storage) -> Result<HostExit, NativeError> {
         super::in_process(&self.request, |request| {
             let exit = catch_unwind(AssertUnwindSafe(|| {
                 // SAFETY: `new`'s contract keeps the table valid for `'t`, which this borrow
                 // is within, and the session calls none of it after it returns
                 unsafe {
-                    model_abi::claim_alone(self.vt, self.width, self.code, self.extras, &request)
+                    model_abi::claim_alone(
+                        self.vt,
+                        self.width,
+                        self.code,
+                        self.extras,
+                        &request,
+                        storage,
+                    )
                 }
             }))
             .map_err(|p| eyre!("the model stopped the host: {}", panic_text(p.as_ref())))??;

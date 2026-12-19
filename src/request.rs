@@ -4,6 +4,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
+use warpspec_host::BucketCount;
 use warpspec_interp::Options;
 
 #[derive(Parser)]
@@ -222,8 +223,8 @@ pub(crate) struct Check {
     #[arg(long, value_name = "N", value_parser = parse_slots)]
     slots: Option<u64>,
     /// Use a compact visited table of BUCKETS 64-byte buckets, ~6 bytes per state
-    #[arg(long, value_name = "BUCKETS", value_parser = parse_count)]
-    compact: Option<u64>,
+    #[arg(long, value_name = "BUCKETS", value_parser = parse_buckets)]
+    compact: Option<BucketCount>,
     /// Directory for spilling visited sets or liveness graphs to disk
     #[arg(long, value_name = "DIR")]
     spill: Option<PathBuf>,
@@ -320,6 +321,10 @@ fn parse_count(s: &str) -> Result<u64, String> {
     };
     n.filter(|v| *v > 0)
         .ok_or_else(|| "expected a positive count or 2^N".into())
+}
+
+fn parse_buckets(s: &str) -> Result<BucketCount, String> {
+    BucketCount::try_from(parse_count(s)?).map_err(|e| e.to_string())
 }
 
 fn parse_slots(s: &str) -> Result<u64, String> {
@@ -441,7 +446,7 @@ pub(crate) enum Table {
     Growing,
     Fixed(u64),
     Compact {
-        buckets: u64,
+        buckets: BucketCount,
         level_slots: Option<u64>,
     },
 }
@@ -838,7 +843,7 @@ mod tests {
         assert_eq!(
             r.storage.table,
             Table::Compact {
-                buckets: 256,
+                buckets: 256.try_into().unwrap(),
                 level_slots: Some(4096),
             }
         );
@@ -959,6 +964,8 @@ mod tests {
             &["--seq-words", "17"],
             &["--set-cap", "0"],
             &["--set-cap", "65"],
+            &["--compact", "15"],
+            &["--compact", "2^33"],
         ] {
             assert!(
                 Cli::try_parse_from(

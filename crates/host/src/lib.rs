@@ -34,6 +34,7 @@ mod coverage;
 mod dfid;
 pub mod dump;
 mod explore;
+pub use explore::{BucketCount, Storage, Table as StorageTable};
 mod fair;
 pub mod generated;
 pub mod init_order;
@@ -348,8 +349,8 @@ fn check_model<M: Registry>(model: &generated::GenArgs) -> Result<()> {
 /// A generated model's name, its compact set's bucket count, and the spill tier that needs it
 fn check_gen<M: Registry>(model: &generated::GenArgs, compact: Option<u64>, spill: &spill::SpillArgs) -> Result<()> {
     check_model::<M>(model)?;
-    if compact.is_some_and(|nb| !(cset::MIN_NB..=1 << 32).contains(&nb)) {
-        bail!("--compact takes {}..=2^32 buckets", cset::MIN_NB);
+    if let Some(nb) = compact {
+        BucketCount::try_from(nb)?;
     }
 
     if spill.spill.is_some() && compact.is_none() {
@@ -1022,15 +1023,13 @@ mod gpu {
 
 /// The runner's whole run: parses the command line, runs the command with the generated
 /// models `M` lists, and prints its JSON; when `EXIT_REQUEST_ENV` is set, runs the encoded
-/// exit request directly and refuses any command-line arguments rather than ignoring them
+/// exit request directly with only its storage options
 pub fn main<M: Registry>() -> Result<()> {
     if let Some(request) = std::env::var_os(EXIT_REQUEST_ENV) {
-        if std::env::args_os().len() > 1 {
-            color_eyre::eyre::bail!("{EXIT_REQUEST_ENV} takes no command-line arguments");
-        }
+        let storage = Storage::child(std::env::args_os())?;
         use std::io::Write;
         let request = serde_json::from_str(&request.into_string().map_err(|_| color_eyre::eyre::eyre!("invalid search request"))?)?;
-        std::io::stdout().lock().write_all(&generated_claim::<M>(request)?)?;
+        std::io::stdout().lock().write_all(&generated_claim::<M>(request, &storage)?)?;
         return Ok(());
     }
     color_eyre::install()?;
@@ -1534,6 +1533,7 @@ impl HostExit {
 /// Run the requested model and return the same bytes as the child protocol
 pub fn generated_claim<M: Registry>(
     request: warpspec_abi::wire::claim::Request,
+    storage: &Storage,
 ) -> Result<Vec<u8>> {
-    M::with(request.model.as_str(), generated::ClaimSearch(&request))??.encode()
+    M::with(request.model.as_str(), generated::ClaimSearch { request: &request, storage })??.encode()
 }
