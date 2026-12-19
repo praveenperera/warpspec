@@ -9,8 +9,16 @@
 //! two, so the offsets and widths in the plan are where the lowering finds each leaf, and a
 //! state has at least one word. A layout past a checked width, or one the target cannot
 //! hold, is a [`DeclineReason::LayoutLimit`]
+//!
+//! Before any variable is laid out, [`state_shape`] says what the check's states hold. A check
+//! of no variables and a check whose Init generates no state both give no state to pack, and
+//! neither is laid out as a state of zero words: TLC generates no initial state from a spec of
+//! no variables, so one packed state of no variables would count a state TLC never has, and
+//! an Init that generates nothing leaves its variables with no value to size
 
 pub(crate) mod repr;
+
+use std::num::NonZeroUsize;
 
 use warpspec_sema::hir::VarId;
 use warpspec_sema::plan::CheckPlan;
@@ -86,15 +94,55 @@ impl std::fmt::Debug for Layout<'_, '_> {
     }
 }
 
+/// What the states of a check hold, before any is laid out
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateShape {
+    /// The check declares no state variable. TLC generates no initial state from it, not one
+    /// state of no variables
+    NoVariables,
+    /// No state the search generates gives `var` a value, so Init generates no state the
+    /// layout could size, though the check declares `vars` variables
+    Unassigned { vars: NonZeroUsize, var: String },
+    /// Every one of the `vars` variables has a value in some state the search generates
+    Assigned { vars: NonZeroUsize },
+}
+
+/// What the states of the solved check hold
+pub fn state_shape(solved: &Solved<'_, '_>) -> StateShape {
+    let names = &solved.input().program.vars;
+    let Some(vars) = NonZeroUsize::new(names.len()) else {
+        return StateShape::NoVariables;
+    };
+    match names
+        .iter()
+        .zip(solved.generated())
+        .find(|(_, c)| c.is_none())
+    {
+        Some((name, _)) => StateShape::Unassigned {
+            vars,
+            var: name.to_string(),
+        },
+        None => StateShape::Assigned { vars },
+    }
+}
+
 /// The state layout of a solved check, and of its VIEW
 pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, DeclineReason> {
     let input = solved.input();
     let opts = solved.options();
     let target = input.request.target();
-    if input.program.vars.is_empty() {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "a check of no variables has no state to lay out".into(),
-        });
+    match state_shape(&solved) {
+        StateShape::Assigned { .. } => {}
+        StateShape::NoVariables => {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "a check of no variables, from which TLC generates no initial state".into(),
+            });
+        }
+        StateShape::Unassigned { var, .. } => {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: format!("no state the search generates gives variable {var} a value"),
+            });
+        }
     }
     if target.is_gpu() && !solved.analysis().gpu_eligible {
         return Err(DeclineReason::UnsupportedEffect {
@@ -112,7 +160,6 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         .zip(solved.generated())
         .enumerate()
     {
-        // a variable no generated state gives a value has no layout to size
         let Some(c) = c else {
             return Err(DeclineReason::UnsupportedFeature {
                 why: format!("no state the search generates gives variable {name} a value"),

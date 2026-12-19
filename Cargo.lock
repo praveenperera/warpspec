@@ -1483,6 +1483,7 @@ dependencies = [
  "warpspec-metal",
  "warpspec-modules",
  "warpspec-pcal",
+ "warpspec-ptx",
  "warpspec-store",
  "warpspec-syntax",
  "warpspec-tableau",

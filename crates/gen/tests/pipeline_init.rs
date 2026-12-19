@@ -1,0 +1,439 @@
+//! Init's ordered evidence through the compiler pipeline, for CPU and GPU targets alike: a
+//! check of no variables against an Init that generates no state, repeated initial states, an
+//! Init that stops with an error after some states, and initial states a CONSTRAINT prunes
+//! between kept ones. Every expectation was first confirmed against TLC with one worker
+//! (`cargo xtask tlc probe`), and the CLI is held to the same answer
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use serde_json::Value;
+use warpspec_abi::FaultKind;
+use warpspec_gen::pipeline::analysis::analyze;
+use warpspec_gen::pipeline::core_ir::verify_core;
+use warpspec_gen::pipeline::lower::init::{
+    InitEmission, InitEnd, InitEntry, InitStage, InitStates,
+};
+use warpspec_gen::pipeline::lower::{LowerError, init_states};
+use warpspec_gen::pipeline::schema::{StateShape, infer_schema, state_shape};
+use warpspec_gen::pipeline::specialize::specialize;
+use warpspec_gen::pipeline::{
+    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant,
+    compile,
+};
+use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup};
+use warpspec_lir::ModelMeta;
+use warpspec_lir::interp::{Interp, Value as LirValue};
+use warpspec_lir::ir::Int;
+use warpspec_lir::meta::{InitCutoff, InitError, InitItem, InitStop, Stop};
+
+/// Both targets a verdict compiles for: each must give the same evidence
+const TARGETS: [CompileTarget; 2] = [CompileTarget::Cpu(EffectGrant::Denied), CompileTarget::Gpu];
+
+/// A spec, its cfg, and TLC's answer for it
+struct Case {
+    name: &'static str,
+    body: &'static str,
+    cfg: &'static str,
+}
+
+/// No variables at all: TLC reports 0 states generated and exit 0, never one empty state
+const NO_VARIABLES: Case = Case {
+    name: "NoVariables",
+    body: "Init == TRUE\nNext == TRUE\nSpec == Init /\\ [][Next]_<<>>",
+    cfg: "SPECIFICATION Spec",
+};
+
+/// One variable and an Init over an empty set: TLC reports 0 states generated and exit 0
+const EMPTY_INIT: Case = Case {
+    name: "EmptyInit",
+    body: "VARIABLE x\nInit == x \\in {}\nNext == x' = x",
+    cfg: "INIT Init\nNEXT Next",
+};
+
+/// The same state twice: TLC reports 4 generated, 2 distinct, exit 0
+const REPEATED: Case = Case {
+    name: "Repeated",
+    body: "VARIABLE x\nInit == (x = 0) \\/ (x = 0)\nNext == x' = (x + 1) % 2",
+    cfg: "INIT Init\nNEXT Next",
+};
+
+/// Two states, then `1 \div 0`: TLC stops with exit 75 at 2 generated and 2 distinct
+const LATE_FAULT: Case = Case {
+    name: "LateFault",
+    body: "VARIABLE x\nInit == \\/ x = 1\n        \\/ x = 2\n        \\/ x = 1 \\div 0\nNext == x' = x",
+    cfg: "INIT Init\nNEXT Next",
+};
+
+/// The error on Init's first state: TLC stops with exit 75 at 0 generated
+const FIRST_FAULT: Case = Case {
+    name: "FirstFault",
+    body: "VARIABLE x\nInit == x \\in {0, 1} /\\ 10 \\div x > 0\nNext == x' = x",
+    cfg: "INIT Init\nNEXT Next",
+};
+
+/// Pruned states before, between and after the kept ones, and the pruned `x = 2` fails the
+/// invariant: TLC stops with exit 12, `Inv` violated by the initial state `x = 2`
+const PRUNED_FAILS: Case = Case {
+    name: "PrunedFails",
+    body: "VARIABLE x\nInit == x \\in 0..4\nNext == x' = x\nKeep == x \\in {1, 3}\nInv == x # 2",
+    cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv",
+};
+
+/// The same order with an invariant every state passes: TLC reports 7 generated, 2 distinct
+const PRUNED_PASSES: Case = Case {
+    name: "PrunedPasses",
+    body: "VARIABLE x\nInit == x \\in 0..4\nNext == x' = x\nKeep == x \\in {1, 3}\nInv == x < 5",
+    cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv",
+};
+
+fn source(c: &Case) -> String {
+    format!(
+        "---- MODULE {} ----\nEXTENDS Naturals, TLC\n{}\n====\n",
+        c.name, c.body
+    )
+}
+
+fn write(c: &Case, dir: &std::path::Path) -> PathBuf {
+    let spec = dir.join(format!("{}.tla", c.name));
+    std::fs::write(&spec, source(c)).unwrap();
+    std::fs::write(spec.with_extension("cfg"), format!("{}\n", c.cfg)).unwrap();
+    spec
+}
+
+fn frozen(c: &Case) -> Arc<StartupSnapshot> {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write(c, dir.path());
+    startup(
+        &spec,
+        &spec.with_extension("cfg"),
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("{}: expected a search", c.name)
+            };
+            Ok(ready.snapshot().unwrap().clone())
+        },
+    )
+    .unwrap()
+}
+
+fn request(target: CompileTarget) -> CompileRequest {
+    CompileRequest::verdict(target)
+}
+
+/// The state shape and Init evidence of `c` for `target`
+fn evidence(c: &Case, target: CompileTarget) -> (StateShape, Result<InitStates, LowerError>) {
+    let snap = frozen(c);
+    let input = snap.compiler_input(request(target)).unwrap();
+    let solved = analyze(&input, CompileOptions::default()).unwrap();
+    let shape = state_shape(&solved);
+    let init = infer_schema(solved)
+        .map_err(LowerError::from)
+        .and_then(|l| specialize(l).map_err(LowerError::from))
+        .and_then(|s| verify_core(s).map_err(|e| LowerError::Internal(format!("{e:?}"))))
+        .and_then(|core| init_states(&core));
+    (shape, init)
+}
+
+fn package(c: &Case, target: CompileTarget) -> Result<CompiledPackage, LowerError> {
+    let snap = frozen(c);
+    let input = snap.compiler_input(request(target)).unwrap();
+    compile(&input, CompileOptions::default())
+}
+
+fn decline(r: Result<impl std::fmt::Debug, LowerError>) -> String {
+    match r {
+        Err(LowerError::Declined(DeclineReason::UnsupportedFeature { why })) => why,
+        other => panic!("expected an unsupported feature, got {other:?}"),
+    }
+}
+
+/// The fingerprint the module gives each kept initial state
+fn fingerprints(pkg: &CompiledPackage) -> Vec<u64> {
+    let m = pkg.lir().unwrap();
+    let it = Interp::new(m.module()).unwrap();
+    m.meta
+        .init
+        .chunks_exact(m.meta.words as usize)
+        .map(|s| {
+            let mut args = [LirValue::Array(
+                s.iter()
+                    .map(|w| LirValue::int(Int::U64, i128::from(*w)))
+                    .collect(),
+            )];
+            let fp = it.call("fingerprint", &mut args, None).unwrap();
+            u64::try_from(fp.bits().unwrap()).unwrap()
+        })
+        .collect()
+}
+
+fn meta(pkg: &CompiledPackage) -> ModelMeta {
+    ModelMeta::new("model", pkg.lir().unwrap(), None)
+}
+
+#[test]
+fn a_check_of_no_variables_is_not_an_init_that_generates_no_state() {
+    for target in TARGETS {
+        let (shape, init) = evidence(&NO_VARIABLES, target);
+        assert_eq!(shape, StateShape::NoVariables, "{target:?}");
+        assert_eq!(
+            decline(init),
+            "a check of no variables, from which TLC generates no initial state"
+        );
+        let (shape, init) = evidence(&EMPTY_INIT, target);
+        assert_eq!(
+            shape,
+            StateShape::Unassigned {
+                vars: 1.try_into().unwrap(),
+                var: "x".into()
+            },
+            "{target:?}"
+        );
+        assert_eq!(
+            decline(init),
+            "no state the search generates gives variable x a value"
+        );
+        assert_eq!(
+            decline(package(&EMPTY_INIT, target)),
+            "no state the search generates gives variable x a value"
+        );
+    }
+    // in a model's tables an Init that generated nothing is its own emission, apart from one
+    // state of all-zero words, and a table that disagrees with its count is refused
+    let pkg = package(&REPEATED, CompileTarget::Gpu).unwrap();
+    let mut m = meta(&pkg);
+    assert_eq!(
+        m.init_emission(),
+        Ok(InitEmission::Emitted {
+            generated: 2.try_into().unwrap()
+        })
+    );
+    m.init = vec![0];
+    m.init_generated = 1;
+    assert_eq!(m.init_emission(), Ok(InitEmission::of(1)));
+    m.init_generated = 0;
+    assert_eq!(
+        m.init_emission(),
+        Err(InitError::Generated {
+            generated: 0,
+            listed: 1
+        })
+    );
+    m.init.clear();
+    assert_eq!(m.init_emission(), Ok(InitEmission::Empty));
+    assert_eq!(InitEmission::Empty.generated(), 0);
+}
+
+#[test]
+fn repeated_initial_states_are_generated_twice_and_counted_once() {
+    for target in TARGETS {
+        let (shape, init) = evidence(&REPEATED, target);
+        assert_eq!(
+            shape,
+            StateShape::Assigned {
+                vars: 1.try_into().unwrap()
+            }
+        );
+        let init = init.unwrap();
+        assert_eq!(init.end, InitEnd::Complete);
+        assert_eq!(init.generated, 2);
+        assert_eq!(
+            init.order(),
+            [
+                InitEntry::Kept { at: 0, index: 0 },
+                InitEntry::Kept { at: 1, index: 1 }
+            ]
+        );
+        assert_eq!(init.kept().count(), 2);
+        assert_eq!(init.distinct(), 1);
+        assert_eq!(init.emission(), InitEmission::of(2));
+
+        let pkg = package(&REPEATED, target).unwrap();
+        let m = meta(&pkg);
+        assert_eq!(m.init, init.words);
+        assert_eq!(m.init_generated, 2);
+        let fps = fingerprints(&pkg);
+        assert_eq!(fps[0], fps[1]);
+        let evidence = m.init_evidence().unwrap();
+        assert_eq!(
+            evidence.items().collect::<Vec<_>>(),
+            [(0, InitItem::Kept(0)), (1, InitItem::Kept(1))]
+        );
+        assert_eq!(evidence.seed(&[0, 0], &fps).unwrap().distinct(), 1);
+        assert_eq!(m.first_init_failure(&[0, 0], &fps), Ok(None));
+    }
+}
+
+#[test]
+fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
+    for target in TARGETS {
+        let (_, init) = evidence(&LATE_FAULT, target);
+        let init = init.unwrap();
+        let InitEnd::Fault(fault) = &init.end else {
+            panic!("{target:?}: expected a fault, got {:?}", init.end)
+        };
+        assert_eq!(fault.after, 2);
+        assert_eq!(fault.stage, InitStage::Init);
+        assert_eq!(fault.fault, FaultKind::ModuleError);
+        assert_eq!(fault.label, "The second argument of \\div is 0.");
+        // the two states before the error stay, at their places, and are not an empty Init
+        assert_eq!(init.generated, 2);
+        assert_eq!(init.emission(), InitEmission::of(2));
+        assert_eq!(
+            init.order(),
+            [
+                InitEntry::Kept { at: 0, index: 0 },
+                InitEntry::Kept { at: 1, index: 1 }
+            ]
+        );
+        assert_eq!(init.distinct(), 2);
+        // no runner replays an Init that stops partway, so the interpreter checks it
+        assert_eq!(
+            decline(package(&LATE_FAULT, target)),
+            "an Init that stops with an error (ModuleError at The second argument of \\div is \
+             0.) after 2 initial states"
+        );
+
+        // an error on the first state is a fault after none, not an Init of no states
+        let (_, init) = evidence(&FIRST_FAULT, target);
+        let init = init.unwrap();
+        assert_eq!(init.emission(), InitEmission::Empty);
+        assert!(init.order().is_empty());
+        let InitEnd::Fault(fault) = &init.end else {
+            panic!("{target:?}: expected a fault, got {:?}", init.end)
+        };
+        assert_eq!((fault.after, fault.stage), (0, InitStage::Init));
+        assert_eq!(fault.label, "The second argument of \\div is 0.");
+    }
+}
+
+#[test]
+fn pruned_initial_states_keep_their_places_between_kept_ones() {
+    for target in TARGETS {
+        let (_, init) = evidence(&PRUNED_FAILS, target);
+        let init = init.unwrap();
+        assert_eq!(init.end, InitEnd::Complete);
+        assert_eq!(init.generated, 5);
+        assert_eq!(
+            init.order(),
+            [
+                InitEntry::Pruned { at: 0, index: 0 },
+                InitEntry::Kept { at: 1, index: 0 },
+                InitEntry::Pruned { at: 2, index: 1 },
+                InitEntry::Kept { at: 3, index: 1 },
+                InitEntry::Pruned { at: 4, index: 2 },
+            ]
+        );
+        assert_eq!(init.distinct(), 2);
+
+        // the module keeps the pruned `x = 2` that fails Inv at its place, after the kept
+        // `x = 1` and before the kept `x = 3`
+        let pkg = package(&PRUNED_FAILS, target).unwrap();
+        let m = meta(&pkg);
+        let lowered = &pkg.lir().unwrap().meta;
+        assert_eq!(lowered.init_at, [1, 3, 2]);
+        assert_eq!(lowered.init_pruned, [1]);
+        assert_eq!(m.init_generated, 5);
+        assert_eq!(
+            m.init_evidence().unwrap().items().collect::<Vec<_>>(),
+            [
+                (1, InitItem::Kept(0)),
+                (2, InitItem::Pruned(0)),
+                (3, InitItem::Kept(1))
+            ]
+        );
+        let fps = fingerprints(&pkg);
+        assert_eq!(
+            m.first_init_failure(&[0, 0], &fps),
+            Ok(Some(InitStop {
+                at: 2,
+                item: InitItem::Pruned(0),
+                stop: Stop::in_init(
+                    warpspec_abi::ERR_INVARIANT,
+                    1,
+                    InitCutoff {
+                        generated: 3,
+                        distinct: 1
+                    }
+                ),
+            }))
+        );
+        // a kept state's failure before the pruned one comes first
+        assert_eq!(
+            m.first_init_failure(&[1, 0], &fps).unwrap().map(|s| s.at),
+            Some(1)
+        );
+
+        let pkg = package(&PRUNED_PASSES, target).unwrap();
+        let m = meta(&pkg);
+        assert_eq!(pkg.lir().unwrap().meta.init_at, [1, 3]);
+        assert_eq!(m.init_emission(), Ok(InitEmission::of(5)));
+        assert_eq!(m.first_init_failure(&[0, 0], &fingerprints(&pkg)), Ok(None));
+    }
+}
+
+fn binary() -> &'static PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let build = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "--bin",
+                "warpspec",
+                "--message-format=json",
+            ])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        String::from_utf8(build.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find_map(|v| v["executable"].as_str().map(PathBuf::from))
+            .unwrap()
+    })
+}
+
+#[test]
+fn the_cli_gives_tlcs_answer_on_every_init_case() {
+    // TLC's exit code and (generated, distinct), from `cargo xtask tlc probe`
+    for (c, exit, counts) in [
+        (&NO_VARIABLES, 0, Some((0, 0))),
+        (&EMPTY_INIT, 0, Some((0, 0))),
+        (&REPEATED, 0, Some((4, 2))),
+        (&LATE_FAULT, 75, Some((2, 2))),
+        (&FIRST_FAULT, 75, Some((0, 0))),
+        (&PRUNED_FAILS, 12, None),
+        (&PRUNED_PASSES, 0, Some((7, 2))),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(c, dir.path());
+        let out = Command::new(binary())
+            .args(["check", "--json"])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{}: {out:?}", c.name);
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        match counts {
+            Some((generated, distinct)) => {
+                assert_eq!(r["stats"]["generated"], generated, "{}: {r}", c.name);
+                assert_eq!(r["stats"]["distinct"], distinct, "{}: {r}", c.name);
+            }
+            None => {
+                assert_eq!(r["violation"]["property"], "Inv", "{}: {r}", c.name);
+                let rows = r["trace"].as_array().unwrap();
+                assert_eq!(rows.len(), 1, "{}: {r}", c.name);
+                assert_eq!(rows[0]["vars"]["x"], 2, "{}: {r}", c.name);
+            }
+        }
+    }
+}

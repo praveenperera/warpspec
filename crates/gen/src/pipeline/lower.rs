@@ -22,7 +22,7 @@
 //! decline
 
 mod decode;
-mod init;
+pub mod init;
 mod rep;
 mod state;
 mod stop;
@@ -80,15 +80,58 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
         CompiledArtifact::Probe(m) => m.into_module(),
     };
     let artifact = verified(warpspec_lir::opt::optimize_lowered(&m), request.purpose())?;
+    if request.target().is_gpu() {
+        gpu_admitted(&artifact)?;
+    }
     CompiledPackage::new(artifact, request, core.layout().plan().clone(), decoder)
 }
 
-/// Lower without optimization for differential execution of the verified entries
-pub fn lower_raw(
-    core: &VerifiedCore<'_, '_>,
-) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
+/// Declines a module a GPU target cannot run as compiled: one whose kernels reach the
+/// checker's runtime, the interned-value arena or a CPU-only function, or whose metadata
+/// leaves out a check TLC makes. A GPU target never runs a module with fewer checks than its
+/// purpose needs, so what the GPU refuses is declined here rather than dropped
+fn gpu_admitted(artifact: &CompiledArtifact) -> Result<(), DeclineReason> {
+    let refused = |why: String| DeclineReason::UnsupportedFeature {
+        why: format!("a GPU target: {why}"),
+    };
+    match artifact {
+        CompiledArtifact::Verdict(m) => {
+            let m =
+                warpspec_lir::GpuModule::try_from(m.clone()).map_err(|b| refused(b.to_string()))?;
+            gpu_checks::<warpspec_lir::VerdictReady>(&m).map_err(refused)
+        }
+        CompiledArtifact::Probe(m) => {
+            let m =
+                warpspec_lir::GpuModule::try_from(m.clone()).map_err(|b| refused(b.to_string()))?;
+            gpu_checks::<warpspec_lir::Probe>(&m).map_err(refused)
+        }
+    }
+}
+
+/// The checks a GPU host makes on `m`'s metadata before it runs or emits a kernel, each of
+/// which parses Init's evidence against the states Init generated
+fn gpu_checks<P: warpspec_lir::Purpose>(m: &warpspec_lir::GpuModule<P>) -> Result<(), String> {
+    let meta = warpspec_lir::ModelMeta::new("model", m, None);
+    if P::VERDICT {
+        warpspec_lir::meta::check_model_checks(&meta).map_err(|e| e.to_string())?;
+    } else {
+        meta.init_evidence().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// What lowering reads of a check besides its program: the universes its values range over,
+/// each state variable's packed field and register form, and words per state
+struct Prepared {
+    u: Universes,
+    fields: Vec<Field>,
+    var_reps: Vec<Rep>,
+    words: u64,
+}
+
+/// Checks the layout contract and the features lowering holds, then places every variable
+fn prepare(core: &VerifiedCore<'_, '_>) -> Result<Prepared, LowerError> {
     let input = core.layout().input();
-    let request = input.request;
     let layout = core.layout().plan();
     let program = core.program();
     if layout.has_symmetry || input.plan.symmetry.is_some() {
@@ -139,8 +182,52 @@ pub fn lower_raw(
         fields.push(f);
         var_reps.push(r);
     }
+    Ok(Prepared {
+        u,
+        fields,
+        var_reps,
+        words,
+    })
+}
+
+/// Init's whole evidence for `core`, in TLC's order: the states it generates, kept and pruned,
+/// and whether it ran to its end or stopped with an error after some of them
+pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, LowerError> {
+    let p = prepare(core)?;
+    let program = core.program();
+    Ok(init::states(
+        &program.init,
+        &p.fields,
+        &p.u,
+        &program.sites,
+        p.words as usize,
+    )?)
+}
+
+/// Lower without optimization for differential execution of the verified entries
+pub fn lower_raw(
+    core: &VerifiedCore<'_, '_>,
+) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
+    let input = core.layout().input();
+    let request = input.request;
+    let layout = core.layout().plan();
+    let program = core.program();
+    let Prepared {
+        u,
+        fields,
+        var_reps,
+        words,
+    } = prepare(core)?;
     let view = view_key(program, input, layout, &u)?;
-    let init = init::states(&program.init, &fields, &u, words as usize)?;
+    let init = init::states(&program.init, &fields, &u, &program.sites, words as usize)?;
+    if let init::InitEnd::Fault(f) = &init.end {
+        // no runner replays an Init that stops partway, so the interpreter checks it
+        return Err(unsupported(format!(
+            "an Init that stops with an error ({:?} at {}) after {} initial states",
+            f.fault, f.label, f.after
+        ))
+        .into());
+    }
     if init.writes_registers
         && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
     {

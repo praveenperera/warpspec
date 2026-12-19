@@ -199,6 +199,8 @@ toml = "1"
 
 [dev-dependencies]
 warpspec-gen = { workspace = true, features = ["fixtures"] }
+# emits PTX from compiled models in tests/device_emission.rs, with no GPU present
+warpspec-ptx = { workspace = true }
 tempfile = "3"
 # validates the --json reports against docs/schema/check-v1.json, offline
 jsonschema = { version = "0.56", default-features = false }

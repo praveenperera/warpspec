@@ -1,7 +1,14 @@
 //! Checked initial states in TLC generation order
+//!
+//! [`InitEvidence`] is the one parsed view of a model's initial states every backend reads:
+//! each kept state and each pruned state a check fails on, at its ordinal in Init's order,
+//! and whether Init generated any state at all ([`InitEmission`]). A model whose Init
+//! generated nothing is never read as one whose state happens to be all zero words, and a
+//! table of ordinals that repeats one, or names one past the states Init generated, is refused
 
 use super::{InitCutoff, InitItem, InitStop, ModelMeta, Stop, first_failure};
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 use warpspec_abi::{self as abi, DecodedPrunedCode, PrunedCodes};
 
 /// Incomplete or invalid evidence from a model or its seed kernel
@@ -19,6 +26,12 @@ pub enum InitError {
     Position,
     /// A check failed without a valid ABI code
     Code { item: InitItem, code: u32 },
+    /// Two initial states claim the same ordinal in Init's order
+    Repeated { at: u32 },
+    /// An ordinal past the states Init generated
+    Beyond { at: u32, generated: u64 },
+    /// Fewer states generated than the kept and pruned ones the tables list
+    Generated { generated: u64, listed: usize },
 }
 
 impl std::fmt::Display for InitError {
@@ -32,6 +45,15 @@ impl std::fmt::Display for InitError {
             Self::Width => f.write_str("invalid packed Init state width"),
             Self::Position => f.write_str("Init position exceeds u32"),
             Self::Code { item, code } => write!(f, "invalid Init code {code:#x} for {item:?}"),
+            Self::Repeated { at } => write!(f, "two initial states at Init position {at}"),
+            Self::Beyond { at, generated } => write!(
+                f,
+                "Init position {at} is past the {generated} initial states generated"
+            ),
+            Self::Generated { generated, listed } => write!(
+                f,
+                "{generated} initial states generated, fewer than the {listed} listed"
+            ),
         }
     }
 }
@@ -58,6 +80,33 @@ pub enum PrunedFail {
     Property { index: usize, error: bool },
     /// A sequence exceeded its capacity
     Truncated,
+}
+
+/// Whether Init generated any state, which TLC counts whether or not the CONSTRAINT keeps it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitEmission {
+    /// Init generated no state: the search checks nothing and reports no state generated
+    Empty,
+    /// Init generated `generated` states, kept, pruned and repeated ones alike
+    Emitted { generated: NonZeroU64 },
+}
+
+impl InitEmission {
+    /// The emission of an Init that generated `generated` states
+    pub fn of(generated: u64) -> Self {
+        match NonZeroU64::new(generated) {
+            None => Self::Empty,
+            Some(generated) => Self::Emitted { generated },
+        }
+    }
+
+    /// The states Init generated, as TLC counts them
+    pub fn generated(self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::Emitted { generated } => generated.get(),
+        }
+    }
 }
 
 /// Complete generation order and decoded pruned checks for a model
@@ -119,6 +168,9 @@ impl InitEvidence {
             order.push((at, item));
         }
         order.sort_by_key(|&(at, _)| at);
+        if let Some(w) = order.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(InitError::Repeated { at: w[0].0 });
+        }
         Ok(Self {
             order,
             pruned,
@@ -128,7 +180,27 @@ impl InitEvidence {
         })
     }
 
-    /// Initial states in generation order, preserving ties in slice order
+    /// Binds the evidence to the `generated` states Init generated: every ordinal must name
+    /// one of them, and none may be left out of the count
+    pub fn emitted(&self, generated: u64) -> Result<InitEmission, InitError> {
+        let listed = self.order.len();
+        if (listed as u64) > generated {
+            return Err(InitError::Generated { generated, listed });
+        }
+        if let Some(&(at, _)) = self.order.last()
+            && u64::from(at) >= generated
+        {
+            return Err(InitError::Beyond { at, generated });
+        }
+        Ok(InitEmission::of(generated))
+    }
+
+    /// The kept initial states, repeats included, as Init generated them
+    pub fn kept(&self) -> usize {
+        self.kept
+    }
+
+    /// Initial states in generation order, each at its own ordinal
     pub fn items(&self) -> impl Iterator<Item = (u32, InitItem)> + '_ {
         self.order.iter().copied()
     }
@@ -197,18 +269,25 @@ impl ModelMeta {
         self.parse_init((!self.init_at.is_empty()).then_some(&self.init_at))
     }
 
+    /// Whether Init generated any state, checked against the order and pruned tables
+    pub fn init_emission(&self) -> Result<InitEmission, InitError> {
+        self.init_evidence()?.emitted(self.init_generated)
+    }
+
     pub(super) fn parse_init(&self, positions: Option<&[u32]>) -> Result<InitEvidence, InitError> {
         if self.words == 0 || !self.init.len().is_multiple_of(self.words) {
             return Err(InitError::Width);
         }
         let p = self.pruned.codes();
-        InitEvidence::parse(
+        let evidence = InitEvidence::parse(
             self.init_states(),
             positions,
             p.map_or(&[], |c| c.init.as_slice()),
             self.check_flags(),
             self.invariant_names.len(),
-        )
+        )?;
+        evidence.emitted(self.init_generated)?;
+        Ok(evidence)
     }
 
     /// ABI masks used by this model's invariant and pruned checks
@@ -236,6 +315,11 @@ impl ModelMeta {
 }
 
 impl Seed<'_> {
+    /// The kept initial states once fingerprint repeats are dropped, as TLC counts them distinct
+    pub fn distinct(&self) -> usize {
+        self.fps.iter().collect::<HashSet<_>>().len()
+    }
+
     fn first_failure(&self, generated: u64) -> Option<InitStop> {
         let mut seen = HashSet::with_capacity(self.fps.len());
         for (at, item) in self.init.items() {
