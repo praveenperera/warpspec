@@ -87,6 +87,14 @@ impl OrderedOffsets {
         &self.ends
     }
 
+    /// Each expanded parent's first record, where the device starts writing its row
+    pub fn starts(&self) -> Vec<u64> {
+        std::iter::once(0)
+            .chain(self.ends.iter().map(|&end| end as u64))
+            .take(self.ends.len())
+            .collect()
+    }
+
     /// Number of records the device must write
     pub fn total(&self) -> usize {
         self.ends.last().copied().unwrap_or(0)

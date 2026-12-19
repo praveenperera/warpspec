@@ -779,7 +779,14 @@ WS_KERNEL ws_sym_commit(const ws_u64* cand, const ws_u64* cand_fp, const ws_u32*
 // these never do. A run of states expands in two launches:
 // ws_tr_count counts each state's successors, the host turns the counts into offsets, and
 // ws_tr_emit writes them there, so they come back grouped by parent in the run's order and
-// in Next's order within a parent, whatever order threads run in
+// in Next's order within a parent, whatever order threads run in. The model's ordered walk,
+//
+//   template <typename F> ws_u32 traced_ordered(const State& s, F& f);
+//
+// calls f.trace_build(k, j, o, code, site, from, t) once for each enabled build instead, with
+// the outcome `o` it decided (TRACED_KEPT for a kept successor), the code and site that
+// outcome reads, and ws_tr_ordered writes one record per copy of each from the offsets the
+// count pass's generated counts give
 
 #define WS_TR_NO_SLOT 0xffffffffu
 
@@ -880,6 +887,50 @@ struct WsTrEmit {
     }
 };
 
+/// Writes one record per copy of each build the ordered walk reports, from `at` on: its slot,
+/// copy, outcome, code, site, the cursor before the build and the successor's words, and a
+/// kept successor's fingerprint and invariant code (0 for any other, whose words may be
+/// partial)
+struct WsTrOrdered {
+    ws_u64 at;
+    ws_u32* slot;
+    ws_u32* copy;
+    ws_u32* outcome;
+    ws_u32* code;
+    ws_u64* site;
+    ws_u64* cursor;
+    ws_u64* words;
+    ws_u64* key;
+    ws_u32* inv;
+
+    // the cursor's N words per record: FAM, at least 1
+    template <unsigned long long N>
+    WS_FN bool trace_build(ws_u32 k, ws_u32 j, ws_u32 o, ws_u32 c, ws_u64 at_site, const ws_array<ws_u64, N>& from,
+                           const State& t) {
+        ws_u64 h = 0;
+        ws_u32 v = 0;
+        if (o == TRACED_KEPT) {
+            h = fingerprint(t);
+            v = invariants_hold(t);
+        }
+        for (ws_u32 i = 0; i < j; i++) {
+            slot[at] = k;
+            copy[at] = i;
+            outcome[at] = o;
+            code[at] = c;
+            site[at] = at_site;
+            for (unsigned long long w = 0; w < N; w++) {
+                cursor[at * N + w] = from[w];
+            }
+            ws_store(words + at * WS_W, t);
+            key[at] = h;
+            inv[at] = v;
+            at += 1;
+        }
+        return false;
+    }
+};
+
 /// The fingerprint and invariant code of each state of `cur`, for Init's states
 WS_KERNEL ws_tr_eval(const ws_u64* cur, ws_u64 n, ws_u64* fp, ws_u32* code) {
     ws_u64 tid = ws_tid();
@@ -935,5 +986,28 @@ WS_KERNEL ws_tr_emit(const ws_u64* cur, ws_u64 n, const ws_u64* first, ws_u64* o
         e.pit = pit;
         e.pat = pfirst[tid];
         traced_successors(s, e);
+    }
+}
+
+/// Writes the ordered records of each state of `cur` from `first[tid]` on, the offsets the
+/// generated counts of ws_tr_count give
+WS_KERNEL ws_tr_ordered(const ws_u64* cur, ws_u64 n, const ws_u64* first, ws_u32* slot, ws_u32* copy,
+                        ws_u32* outcome, ws_u32* code, ws_u64* site, ws_u64* cursor, ws_u64* words, ws_u64* key,
+                        ws_u32* inv) {
+    ws_u64 tid = ws_tid();
+    if (tid < n) {
+        State s = ws_load(cur + tid * WS_W);
+        WsTrOrdered o;
+        o.at = first[tid];
+        o.slot = slot;
+        o.copy = copy;
+        o.outcome = outcome;
+        o.code = code;
+        o.site = site;
+        o.cursor = cursor;
+        o.words = words;
+        o.key = key;
+        o.inv = inv;
+        traced_ordered(s, o);
     }
 }

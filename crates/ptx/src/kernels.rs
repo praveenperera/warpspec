@@ -4,7 +4,8 @@
 //! counters, error bits and table layouts, so warpspec-cuda's search drives either the same
 //! way: `ws_seed`, `ws_expand`, `ws_step` and `ws_rehash` of the batched search,
 //! `ws_fingerprints`, `ws_filter` and `ws_vinsert` over the compact visited set, and the
-//! counterexample kernels `ws_tr_eval`, `ws_tr_count` and `ws_tr_emit` ([`crate::trace`]).
+//! counterexample kernels `ws_tr_eval`, `ws_tr_count`, `ws_tr_emit` and `ws_tr_ordered`
+//! ([`crate::trace`]).
 //! As in bfs.cuh, `ws_seed` and `ws_expand` inline the emit path directly at their single
 //! emit site: it inserts the state's fingerprint, checks the invariants of a new state and
 //! appends it to the next frontier, updating [`BfsSink`]'s counters in place so ptxas
@@ -122,6 +123,7 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
         k.tr_eval(),
         k.tr_count(&mut data)?,
         k.tr_emit(&mut data)?,
+        k.tr_ordered(&mut data)?,
         k.step(),
         k.rehash(),
         k.check(),

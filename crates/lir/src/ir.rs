@@ -829,6 +829,21 @@ pub enum TraceEvent {
         code: Box<Expr>,
         cursor: Box<Expr>,
     },
+    /// `trace_build(slot: u32, copies: u32, outcome: u32, code: u32, site: u64, cursor: &[u64;
+    /// FAMW], state: &State)`: every enabled build of slot `slot` from the cursor `cursor`, as
+    /// the ordered walk reports it, with the copies TLC counts and the
+    /// [`warpspec_abi::TracedBuild`] `outcome` it decided: a pruned successor's check `code`
+    /// (0 when it passes), or a failed check's `FAULT_*` code and its overflow `site`. `state`
+    /// is the successor `build` wrote, complete for a kept or pruned one
+    Build {
+        slot: Box<Expr>,
+        copies: Box<Expr>,
+        outcome: Box<Expr>,
+        code: Box<Expr>,
+        site: Box<Expr>,
+        cursor: Box<Expr>,
+        state: Box<Expr>,
+    },
 }
 
 impl TraceEvent {
@@ -838,6 +853,7 @@ impl TraceEvent {
             TraceEvent::Kept { .. } => "trace_kept",
             TraceEvent::Overflow { .. } => "trace_overflow",
             TraceEvent::Pruned { .. } => "trace_pruned",
+            TraceEvent::Build { .. } => "trace_build",
         }
     }
 
@@ -856,6 +872,15 @@ impl TraceEvent {
                 cursor,
             } => vec![slot, site, check, cursor],
             TraceEvent::Pruned { slot, code, cursor } => vec![slot, code, cursor],
+            TraceEvent::Build {
+                slot,
+                copies,
+                outcome,
+                code,
+                site,
+                cursor,
+                state,
+            } => vec![slot, copies, outcome, code, site, cursor, state],
         }
     }
 
@@ -874,6 +899,15 @@ impl TraceEvent {
                 cursor,
             } => vec![slot, site, check, cursor],
             TraceEvent::Pruned { slot, code, cursor } => vec![slot, code, cursor],
+            TraceEvent::Build {
+                slot,
+                copies,
+                outcome,
+                code,
+                site,
+                cursor,
+                state,
+            } => vec![slot, copies, outcome, code, site, cursor, state],
         }
     }
 
@@ -887,6 +921,15 @@ impl TraceEvent {
             TraceEvent::Kept { .. } => vec![u32_.clone(), u32_, state],
             TraceEvent::Overflow { .. } => vec![u32_, u64_, Ty::Bool, cursor],
             TraceEvent::Pruned { .. } => vec![u32_.clone(), u32_, cursor],
+            TraceEvent::Build { .. } => vec![
+                u32_.clone(),
+                u32_.clone(),
+                u32_.clone(),
+                u32_,
+                u64_,
+                cursor,
+                state,
+            ],
         }
     }
 }

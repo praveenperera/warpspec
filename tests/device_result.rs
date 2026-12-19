@@ -106,6 +106,10 @@ impl TraceDevice for Device {
         msg
     }
 
+    fn wide_keys(&self) -> bool {
+        false
+    }
+
     fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, String> {
         Ok(self.stream.clone())
     }
@@ -162,6 +166,8 @@ impl TraceDevice for Device {
         &mut self,
         states: &Vec<u64>,
         o: &OrderedOffsets,
+        _: usize,
+        _: usize,
     ) -> Result<Vec<Build>, String> {
         Ok(states
             .iter()
@@ -385,12 +391,14 @@ fn new(s: u64) -> Checked {
     }
 }
 
-fn at(slot: u32, copy: u32, s: u64, admission: Admission) -> Emission {
+/// The `n`th emission of TLC action `action` from its parent, in the coordinates the
+/// interpreter replays a claim by, whatever slot, cursor or copy built it
+fn at(action: u32, n: u64, s: u64, admission: Admission) -> Emission {
     Emission {
         occurrence: Occurrence {
-            slot,
-            cursor: Vec::new(),
-            copy,
+            slot: action,
+            cursor: if n == 0 { Vec::new() } else { vec![n] },
+            copy: 0,
         },
         candidate: Checked {
             state: vec![s],

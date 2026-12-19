@@ -481,7 +481,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             return Err("a trace walk takes a sink, but no State width is defined".into());
         }
         out.push_str(
-            "\npub trait TraceSink {\n    fn trace_kept(&mut self, slot: u32, copies: u32, state: &State) -> bool;\n    fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool;\n    fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool;\n}\n\n",
+            "\npub trait TraceSink {\n    fn trace_kept(&mut self, slot: u32, copies: u32, state: &State) -> bool;\n    fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool;\n    fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool;\n    fn trace_build(&mut self, slot: u32, copies: u32, outcome: u32, code: u32, site: u64, cursor: &[u64], state: &State) -> bool;\n}\n\n",
         );
     }
 

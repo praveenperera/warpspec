@@ -16,7 +16,6 @@ use sha2::{Digest, Sha256};
 use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_gpu::ChecksRefusal;
 use warpspec_lir::gpu::Blocker;
-use warpspec_lir::{GpuModule, VerdictReady};
 use warpspec_ptx::Target;
 
 use crate::nvrtc::{Nvrtc, NvrtcError};
@@ -231,14 +230,9 @@ pub fn compile_program(
     })?;
     let digest =
         warpspec_lir::wire::module_digest(module).map_err(|log| CompileError::Compile { log })?;
-    let src = crate::format_program_source(
-        meta.words,
-        meta.symmetry,
-        model
-            .try_cu()
-            .map_err(|e| CompileError::Compile { log: e.to_string() })?,
-        program,
-    );
+    let src = model
+        .program_source(program)
+        .map_err(|e| CompileError::Compile { log: e.to_string() })?;
     let opts = options(arch);
     let key = {
         let mut h = Sha256::new();
@@ -339,28 +333,12 @@ pub fn compile_direct_program(
             "the model has no sealed GPU module",
         ))
     })?;
-    compile_direct_program_parts(model, lir, program, arch, cache)
-}
-
-fn compile_direct_program_parts(
-    model: &Model,
-    lir: &GpuModule<VerdictReady>,
-    program: Program,
-    arch: &str,
-    cache: Option<&CacheDir>,
-) -> Result<Kernels, CompileError> {
     let start = Instant::now();
     let target = target(arch)?;
     let meta = model.meta();
     // validate the IR against the host metadata before touching the cache so a mismatched
     // module never receives cached kernels; a verdict module kept its pruned checks
     agrees(&lir.meta, meta).map_err(CompileError::Direct)?;
-    if model.module() != Some(lir) {
-        return Err(CompileError::Direct(Blocker::construct(
-            warpspec_ptx::BACKEND,
-            "another GPU module owns this model",
-        )));
-    }
     let ir_digest = warpspec_lir::wire::module_digest(lir)
         .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
 
@@ -704,6 +682,8 @@ mod tests {
     use std::fs::File;
     use std::time::{Duration, SystemTime};
 
+    use warpspec_lir::{GpuModule, VerdictReady};
+
     use super::*;
 
     #[test]
@@ -890,7 +870,7 @@ mod tests {
     #[test]
     fn direct_search_does_not_lower_cuda_source() {
         let module = GpuModule::try_from(warpspec_gen::fixtures::width(1)).unwrap();
-        let model = Model::from_module(module, "Direct");
+        let model = Model::from_module(module, "Direct").unwrap();
         let kernels = compile_direct(&model, "sm_89", None).unwrap();
         assert_eq!(kernels.compiler(), &Compiler::DirectPtx);
         for m in [&model, kernels.model()] {
@@ -918,7 +898,13 @@ mod tests {
         );
         assert_ne!(search.key(), sim.key());
         let (sp, mp) = (search.ptx().expect("PTX"), sim.ptx().expect("PTX"));
-        for k in ["ws_expand", "ws_tr_eval", "ws_tr_count", "ws_tr_emit"] {
+        for k in [
+            "ws_expand",
+            "ws_tr_eval",
+            "ws_tr_count",
+            "ws_tr_emit",
+            "ws_tr_ordered",
+        ] {
             assert!(sp.contains(&format!(".entry {k}(")), "{k}");
         }
         for k in [
@@ -999,9 +985,8 @@ mod tests {
             let mut meta = model.meta().clone();
             meta.view = view;
             meta.view_init_error = init_error;
-            let other = Model::raw_for_test(meta, model.cu().to_owned());
-            match compile_direct_program_parts(&other, &rs, Program::Search, "sm_89", Some(&cache))
-            {
+            let other = Model::mismatched_for_test(rs.clone(), meta);
+            match compile_direct_program(&other, Program::Search, "sm_89", Some(&cache)) {
                 Err(CompileError::Direct(b)) => {
                     assert!(b.reason.contains("VIEW"), "{b:?}")
                 }
@@ -1024,9 +1009,8 @@ mod tests {
         let narrow = |m: &Model| {
             let mut meta = m.meta().clone();
             meta.dense_key_bits = 6;
-            let other = Model::raw_for_test(meta, m.cu().to_owned());
-            match compile_direct_program_parts(&other, &rs, Program::Search, "sm_89", Some(&cache))
-            {
+            let other = Model::mismatched_for_test(rs.clone(), meta);
+            match compile_direct_program(&other, Program::Search, "sm_89", Some(&cache)) {
                 Err(CompileError::Direct(b)) => assert!(b.reason.contains("dense key"), "{b:?}"),
                 Ok(k) => panic!("a 6-bit key compiled, cached {}", k.cached),
                 Err(e) => panic!("{e:?}"),
@@ -1149,9 +1133,9 @@ mod tests {
     fn direct_module_compile_rejects_mismatched_pruned_metadata() {
         let (pruned_model, _) = pruned_model();
         let plain = GpuModule::try_from(warpspec_gen::fixtures::width(1)).unwrap();
-        let err =
-            compile_direct_program_parts(&pruned_model, &plain, Program::Search, "sm_89", None)
-                .expect_err("pruned metadata paired with non-pruned IR must be refused");
+        let mismatched = Model::mismatched_for_test(plain, pruned_model.meta().clone());
+        let err = compile_direct_program(&mismatched, Program::Search, "sm_89", None)
+            .expect_err("pruned metadata paired with non-pruned IR must be refused");
         assert!(
             matches!(err, CompileError::Direct(ref b) if b.reason.contains("pruned")),
             "unexpected error: {err}"

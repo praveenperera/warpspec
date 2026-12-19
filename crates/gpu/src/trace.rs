@@ -3,8 +3,15 @@
 //! Both CUDA (`ws_tr_*`) and Metal (`msl/trace.metal`) expand a run of states in two passes
 //! (`warpspec_trace::twopass`): count successors/pruned records/overflows, turn counts into
 //! prefix offsets on the host, then emit successors and pruned records at those offsets.
+//! The ordered trace runs the same count pass, then `ws_tr_ordered` writes one record per
+//! counted copy of every enabled build, which [`OrderedRecords::builds`] alone decodes.
 
+use std::fmt;
+
+use warpspec_abi::trace_recovery::TraceSlots;
+use warpspec_abi::{FaultKind, PrunedCodes, SiteRef, TRUNCATED_SITE, classify_site};
 use warpspec_lir::meta::{InitEvidence, InitItem, ModelMeta, PrunedFail};
+use warpspec_lir::traced::Outcome;
 use warpspec_trace::search::RecoveryCounts;
 use warpspec_trace::twopass::{Counted, Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets};
 use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
@@ -35,26 +42,23 @@ pub trait TraceDevice {
     fn stopped_error(msg: String) -> Self::Error;
 
     /// True when the model uses 128-bit fingerprints and eval cannot supply its keys
-    fn wide_keys(&self) -> bool {
-        false
-    }
+    fn wide_keys(&self) -> bool;
 
-    /// Complete Init in generation order when metadata omits pruned words or keys are wide
-    fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, Self::Error> {
-        Ok(None)
-    }
+    /// Complete Init in generation order when metadata omits pruned words or keys are wide,
+    /// None for a device whose Init the model's metadata and [`Self::eval`] give in full
+    fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, Self::Error>;
 
-    /// One record per counted build copy, including prunes and failures
-    /// Size buffers for at least one whole parent, even if it exceeds the byte budget
+    /// One record per counted build copy of the first `offsets.ends().len()` states of
+    /// `uploaded`, including prunes and failures, each with `words` state words and
+    /// `cursor_words` cursor words. Size buffers for at least one whole parent, even if it
+    /// exceeds the byte budget
     fn emit_ordered(
         &mut self,
-        _uploaded: &Self::Uploaded,
-        _offsets: &OrderedOffsets,
-    ) -> Result<Vec<Build>, Self::Error> {
-        Err(Self::stopped_error(
-            "device lacks ordered build evidence".into(),
-        ))
-    }
+        uploaded: &Self::Uploaded,
+        offsets: &OrderedOffsets,
+        words: usize,
+        cursor_words: usize,
+    ) -> Result<Vec<Build>, Self::Error>;
 
     /// Evaluates fingerprints and invariant codes on `n` states via `ws_tr_eval`.
     fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), Self::Error>;
@@ -77,6 +81,185 @@ pub trait TraceDevice {
     ) -> Result<Emitted, Self::Error>;
 }
 
+/// What `ws_tr_ordered` writes for one launch, read back as one column per field with one
+/// entry per counted copy of each build in the walk's order: the one form a device hands its
+/// ordered records over in, so [`Self::builds`] is their only decoder
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrderedRecords {
+    /// The physical slot that made the build
+    pub slot: Vec<u32>,
+    /// The copy's index within its build
+    pub copy: Vec<u32>,
+    /// The build's `TracedBuild` outcome on the wire
+    pub outcome: Vec<u32>,
+    /// A pruned successor's check code or a failed build's fault code, else 0
+    pub code: Vec<u32>,
+    /// A failed build's overflow site or a fork's `FORK_SITE`, else `NO_SITE`
+    pub site: Vec<u64>,
+    /// `cursor_words` words per record: the slot's cursor before the build
+    pub cursor: Vec<u64>,
+    /// `words` words per record: the successor, partial for a failed build or a fork
+    pub words: Vec<u64>,
+    /// A kept successor's fingerprint, else 0
+    pub key: Vec<u64>,
+    /// A kept successor's invariant code, else 0
+    pub inv: Vec<u32>,
+}
+
+/// Why a device's ordered records are not builds a trace search can read
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedRecordError {
+    /// A column is not as long as the records it holds
+    Length,
+    /// The record at `at` names an outcome no walk writes, or one its code or site contradicts
+    Outcome { at: usize },
+    /// The record at `at` is a copy that does not follow the copy before it in the same build
+    Copy { at: usize },
+    /// The record at `at` is a failed build whose code names no fault
+    Fault { at: usize, code: u32 },
+    /// The record at `at` is a CONSTRAINT or ACTION_CONSTRAINT that raised, which its record
+    /// does not say which
+    Constraint { at: usize },
+    /// The record at `at` is a successor that left a variable unassigned, which its words do
+    /// not show
+    Unassigned { at: usize },
+}
+
+impl fmt::Display for OrderedRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Length => f.write_str("ordered records of unequal lengths"),
+            Self::Outcome { at } => write!(f, "ordered record {at} has no valid outcome"),
+            Self::Copy { at } => write!(f, "ordered record {at} breaks its build's copies"),
+            Self::Fault { at, code } => {
+                write!(
+                    f,
+                    "ordered record {at} failed with no fault (code {code:#x})"
+                )
+            }
+            Self::Constraint { at } => write!(
+                f,
+                "ordered record {at} raised in a constraint the device does not name"
+            ),
+            Self::Unassigned { at } => write!(
+                f,
+                "ordered record {at} left a variable unassigned that its words do not show"
+            ),
+        }
+    }
+}
+
+impl OrderedRecords {
+    /// Room for `n` records of `words` state words and `cursor_words` cursor words, zeroed
+    pub fn zeroed(n: usize, words: usize, cursor_words: usize) -> Self {
+        Self {
+            slot: vec![0; n],
+            copy: vec![0; n],
+            outcome: vec![0; n],
+            code: vec![0; n],
+            site: vec![0; n],
+            cursor: vec![0; n.saturating_mul(cursor_words)],
+            words: vec![0; n.saturating_mul(words)],
+            key: vec![0; n],
+            inv: vec![0; n],
+        }
+    }
+
+    /// The builds the records describe, in order, refused when any record is malformed or
+    /// is a failure whose record cannot name what TLC reports of it
+    pub fn builds(
+        &self,
+        words: usize,
+        cursor_words: usize,
+    ) -> Result<Vec<Build>, OrderedRecordError> {
+        let n = self.slot.len();
+        if [
+            self.copy.len(),
+            self.outcome.len(),
+            self.code.len(),
+            self.site.len(),
+            self.key.len(),
+            self.inv.len(),
+        ] != [n; 6]
+            || Some(self.cursor.len()) != n.checked_mul(cursor_words)
+            || Some(self.words.len()) != n.checked_mul(words)
+        {
+            return Err(OrderedRecordError::Length);
+        }
+        let mut out = Vec::with_capacity(n);
+        for at in 0..n {
+            let cursor = self.cursor[at * cursor_words..(at + 1) * cursor_words].to_vec();
+            let (slot, copy) = (self.slot[at], self.copy[at]);
+            // copies of one build are consecutive, numbered from 0, from the same cursor
+            let follows = at.checked_sub(1).is_some_and(|before| {
+                self.slot[before] == slot
+                    && self.copy[before].checked_add(1) == Some(copy)
+                    && self.outcome[before] == self.outcome[at]
+                    && out.last().is_some_and(|b: &Build| b.cursor == cursor)
+            });
+            if copy != 0 && !follows {
+                return Err(OrderedRecordError::Copy { at });
+            }
+            let state = self.words[at * words..(at + 1) * words].to_vec();
+            let outcome = Outcome::of_event(self.outcome[at], self.code[at], self.site[at])
+                .ok_or(OrderedRecordError::Outcome { at })?;
+            let result = match outcome {
+                Outcome::Kept => Candidate::Kept {
+                    state,
+                    key: self.key[at].into(),
+                    code: self.inv[at],
+                },
+                Outcome::Pruned { code } => Candidate::Pruned { state, code },
+                Outcome::Fork => Candidate::Overflow {
+                    state: vec![None; words],
+                    site: self.site[at],
+                },
+                Outcome::Failed { fault, site } => failed(at, fault, site, words)?,
+            };
+            out.push(Build {
+                slot,
+                cursor,
+                copy,
+                result,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// A failed build's candidate: an encoding limit overflows and a TLC error raises in Next,
+/// with no word of the successor known
+fn failed(at: usize, fault: u32, site: u64, words: usize) -> Result<Candidate, OrderedRecordError> {
+    if classify_site(site) == SiteRef::Incomplete {
+        return Err(OrderedRecordError::Unassigned { at });
+    }
+    let kind = FaultKind::from_code(fault).ok_or(OrderedRecordError::Fault { at, code: fault })?;
+    if kind.is_pruning() {
+        return Err(OrderedRecordError::Constraint { at });
+    }
+    let state = vec![None; words];
+    Ok(match kind.raised() {
+        None => Candidate::Overflow { state, site },
+        Some(raised) => Candidate::Fault {
+            state,
+            site,
+            raised,
+        },
+    })
+}
+
+/// Whether the count pass counts a pruned successor's `code` among its failed ones: an
+/// invariant, not a sequence cut short nor a property, as `ws_tr_pruned_inv` decides
+fn counted_prune(flags: PrunedCodes, code: u32) -> bool {
+    code != 0 && !cut_short(flags, code) && code & flags.property == 0
+}
+
+/// Whether a pruned successor's `code` is a sequence cut short, which the count pass reads
+/// as an overflow at `TRUNCATED_SITE`
+fn cut_short(flags: PrunedCodes, code: u32) -> bool {
+    flags.truncated != 0 && code == flags.truncated
+}
+
 /// Platform-independent two-pass GPU tracer implementing [`warpspec_trace::Expand`].
 pub struct Tracer<D> {
     dev: D,
@@ -91,6 +274,7 @@ pub struct Tracer<D> {
     cursor_words: usize,
     check_deadlock: bool,
     max_run: usize,
+    flags: PrunedCodes,
 }
 
 impl<D: TraceDevice> Tracer<D> {
@@ -146,6 +330,7 @@ impl<D: TraceDevice> Tracer<D> {
             cursor_words: codes.map_or(1, |c| c.cursor_words.max(1)),
             check_deadlock: meta.check_deadlock,
             max_run: max_run.clamp(1, MAX_RUN),
+            flags: meta.check_flags(),
         })
     }
 
@@ -215,11 +400,13 @@ impl<D: TraceDevice> Expand for Tracer<D> {
         let records = if offsets.total() == 0 {
             Vec::new()
         } else {
-            self.dev.emit_ordered(&uploaded, &offsets)?
+            self.dev
+                .emit_ordered(&uploaded, &offsets, self.words, self.cursor_words)?
         };
         let rows = offsets
             .rows(records)
             .map_err(|e| D::stopped_error(e.into()))?;
+        let flags = self.flags;
         for (i, row) in rows.iter().enumerate() {
             let kept = row
                 .iter()
@@ -227,16 +414,36 @@ impl<D: TraceDevice> Expand for Tracer<D> {
                 .count();
             let failed_prunes = row
                 .iter()
-                .filter(|b| matches!(b.result, Candidate::Pruned { code, .. } if code != 0))
+                .filter(|b| match b.result {
+                    Candidate::Pruned { code, .. } => counted_prune(flags, code),
+                    _ => false,
+                })
+                .count();
+            // the full walk counts a fork's copy as kept and checks it when pruned, where the
+            // ordered walk reports the fork alone
+            let forks = row
+                .iter()
+                .filter(|b| match b.result {
+                    Candidate::Overflow { site, .. } => site == TraceSlots::FORK_SITE,
+                    _ => false,
+                })
                 .count();
             let failure = row.iter().find_map(|b| match b.result {
                 Candidate::Overflow { site, .. }
                 | Candidate::Fault { site, .. }
                 | Candidate::BeforeInsertion { site, .. } => Some((b.slot, site)),
-                _ => None,
+                Candidate::Pruned { code, .. } if cut_short(flags, code) => {
+                    Some((b.slot, TRUNCATED_SITE))
+                }
+                Candidate::Kept { .. } | Candidate::Pruned { .. } | Candidate::Incomplete(_) => {
+                    None
+                }
             });
-            if kept != c.kids[i] as usize
-                || failed_prunes != c.npruned[i] as usize
+            let within = |ordered: usize, counted: u32| {
+                (ordered..=ordered + forks).contains(&(counted as usize))
+            };
+            if !within(kept, c.kids[i])
+                || !within(failed_prunes, c.npruned[i])
                 || failure.map_or(NO_SLOT, |f| f.0) != c.over[i]
                 || failure.is_some_and(|(_, site)| c.site[i] != NO_SITE && c.site[i] != site)
             {
@@ -318,6 +525,9 @@ mod tests {
         fn wide_keys(&self) -> bool {
             WIDE
         }
+        fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, String> {
+            Ok(None)
+        }
         type Uploaded = Vec<u64>;
         type Error = String;
         fn stopped_error(msg: String) -> String {
@@ -354,6 +564,8 @@ mod tests {
             &mut self,
             states: &Vec<u64>,
             o: &OrderedOffsets,
+            _: usize,
+            _: usize,
         ) -> Result<Vec<Build>, String> {
             let mut builds = Vec::new();
             for (&s, &end) in states.iter().zip(o.ends()) {
@@ -466,5 +678,153 @@ mod tests {
         );
         assert_eq!(run(2), p);
         assert_eq!(run(MAX_RUN), p);
+    }
+
+    /// One record of each outcome, a two-copy kept build among them, in two-word states
+    /// with one cursor word
+    fn records() -> OrderedRecords {
+        use warpspec_abi::TracedBuild;
+        let fault = FaultKind::AssertFalse.to_code();
+        let limit = FaultKind::EncodingLimit.to_code();
+        let rows: [(u32, u32, TracedBuild, u32, u64); 6] = [
+            (0, 0, TracedBuild::Kept, 0, NO_SITE),
+            (0, 1, TracedBuild::Kept, 0, NO_SITE),
+            (1, 0, TracedBuild::Pruned, 0, NO_SITE),
+            (1, 0, TracedBuild::Pruned, 3, NO_SITE),
+            (2, 0, TracedBuild::Failed, fault, 5),
+            (3, 0, TracedBuild::Failed, limit, 6),
+        ];
+        let mut r = OrderedRecords::zeroed(rows.len() + 1, 2, 1);
+        for (at, (slot, copy, outcome, code, site)) in rows.into_iter().enumerate() {
+            r.slot[at] = slot;
+            r.copy[at] = copy;
+            r.outcome[at] = outcome.as_wire();
+            r.code[at] = code;
+            r.site[at] = site;
+            r.cursor[at] = at as u64 / 2;
+            r.words[2 * at..2 * at + 2].copy_from_slice(&[at as u64, 10 + at as u64]);
+        }
+        r.key[..2].copy_from_slice(&[77, 77]);
+        r.inv[..2].copy_from_slice(&[1, 1]);
+        let fork = rows.len();
+        r.slot[fork] = 4;
+        r.outcome[fork] = TracedBuild::Fork.as_wire();
+        r.site[fork] = TraceSlots::FORK_SITE;
+        r.cursor[fork] = 9;
+        r
+    }
+
+    #[test]
+    fn ordered_records_decode_every_outcome_with_its_copies() {
+        let raised = FaultKind::AssertFalse.raised().unwrap();
+        let build = |slot, cursor, copy, result| Build {
+            slot,
+            cursor: vec![cursor],
+            copy,
+            result,
+        };
+        assert_eq!(
+            records().builds(2, 1).unwrap(),
+            [
+                build(
+                    0,
+                    0,
+                    0,
+                    Candidate::Kept {
+                        state: vec![0, 10],
+                        key: 77,
+                        code: 1
+                    }
+                ),
+                build(
+                    0,
+                    0,
+                    1,
+                    Candidate::Kept {
+                        state: vec![1, 11],
+                        key: 77,
+                        code: 1
+                    }
+                ),
+                build(
+                    1,
+                    1,
+                    0,
+                    Candidate::Pruned {
+                        state: vec![2, 12],
+                        code: 0
+                    }
+                ),
+                build(
+                    1,
+                    1,
+                    0,
+                    Candidate::Pruned {
+                        state: vec![3, 13],
+                        code: 3
+                    }
+                ),
+                build(
+                    2,
+                    2,
+                    0,
+                    Candidate::Fault {
+                        state: vec![None; 2],
+                        site: 5,
+                        raised
+                    }
+                ),
+                build(
+                    3,
+                    2,
+                    0,
+                    Candidate::Overflow {
+                        state: vec![None; 2],
+                        site: 6
+                    }
+                ),
+                build(
+                    4,
+                    9,
+                    0,
+                    Candidate::Overflow {
+                        state: vec![None; 2],
+                        site: TraceSlots::FORK_SITE
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn ordered_records_refuse_what_they_cannot_name() {
+        let with = |f: fn(&mut OrderedRecords)| {
+            let mut r = records();
+            f(&mut r);
+            r.builds(2, 1).unwrap_err()
+        };
+        assert_eq!(with(|r| r.inv.truncate(1)), OrderedRecordError::Length);
+        // a second copy whose cursor moved is no copy of the build before it
+        assert_eq!(
+            with(|r| r.cursor[1] = 5),
+            OrderedRecordError::Copy { at: 1 }
+        );
+        assert_eq!(
+            with(|r| r.outcome[2] = 9),
+            OrderedRecordError::Outcome { at: 2 }
+        );
+        assert_eq!(
+            with(|r| r.code[4] = 0),
+            OrderedRecordError::Fault { at: 4, code: 0 }
+        );
+        assert_eq!(
+            with(|r| r.code[4] =
+                FaultKind::ConstraintError(warpspec_abi::FaultCause::EvalError).to_code()),
+            OrderedRecordError::Constraint { at: 4 }
+        );
+        assert_eq!(
+            with(|r| r.site[5] = warpspec_abi::INCOMPLETE_SITE),
+            OrderedRecordError::Unassigned { at: 5 }
+        );
     }
 }

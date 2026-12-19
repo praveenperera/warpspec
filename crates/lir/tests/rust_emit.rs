@@ -1661,6 +1661,22 @@ impl interp::Sink for TraceLines {
             Event::Pruned { slot, code, cursor } => {
                 writeln!(self.out, "P {slot:x} {code:x}{}", hex_words(cursor)).unwrap()
             }
+            Event::Build {
+                slot,
+                copies,
+                outcome,
+                cursor,
+                state,
+            } => {
+                let (o, code, site) = outcome.operands();
+                writeln!(
+                    self.out,
+                    "B {slot:x} {copies:x} {o:x} {code:x} {site:x}{} /{}",
+                    hex_words(cursor),
+                    hex_words(state)
+                )
+                .unwrap()
+            }
         }
         Ok(self.stop)
     }
@@ -1690,8 +1706,9 @@ fn interp_walk(it: &Interp, walk: TraceWalk, s: &[u64], stop: bool) -> (String, 
 /// The trace walks warpspec-lir writes, emitted as Rust and compiled, hand their sink the
 /// interpreter's events on every state a short search reaches: kept successors with the
 /// copies TLC counts, a build that stops the search with its site, check and cursor, a pruned
-/// successor that fails a check with its code and cursor, and the walk's count, under both
-/// walks and with a sink that stops the walk at its first event. The models cover family
+/// successor that fails a check with its code and cursor, every build the ordered walk reports
+/// with its outcome, code, site, cursor and successor, and the walk's count, under every walk
+/// and with a sink that stops the walk at its first event. The models cover family
 /// cursors, pruned checks, every ABI fault, a fork past `MULT_MAX` and a count past a u32
 #[test]
 fn emitted_trace_walks_match_the_interpreter() {
@@ -1725,6 +1742,10 @@ impl model::TraceSink for Lines {
         writeln!(self.out, "P {slot:x} {code:x}{}", hex_words(cursor)).unwrap();
         self.stop
     }
+    fn trace_build(&mut self, slot: u32, copies: u32, o: u32, code: u32, site: u64, cursor: &[u64], state: &model::State) -> bool {
+        writeln!(self.out, "B {slot:x} {copies:x} {o:x} {code:x} {site:x}{} /{}", hex_words(cursor), hex_words(state)).unwrap();
+        self.stop
+    }
 }
 
 const STATES: &[model::State] = &[@STATES@];
@@ -1741,12 +1762,16 @@ fn main() {
             let n = model::traced_builds(s, &mut sink);
             writeln!(sink.out, "= {n:x}").unwrap();
             out += &sink.out;
+            let mut sink = Lines { out: String::new(), stop };
+            let n = model::traced_ordered(s, &mut sink);
+            writeln!(sink.out, "= {n:x}").unwrap();
+            out += &sink.out;
         }
     }
     print!("{out}");
 }
 "#;
-    let (mut events, mut pruned) = (0, 0);
+    let (mut events, mut pruned, mut ordered) = (0, 0, 0);
     for name in [
         "trace_pruned",
         "pruned_family",
@@ -1776,13 +1801,14 @@ fn main() {
         let mut want = String::new();
         for s in &states {
             for stop in [false, true] {
-                for walk in [TraceWalk::Full, TraceWalk::Builds] {
+                for walk in TraceWalk::ALL {
                     want += &interp_walk(&it, walk, s, stop).0;
                 }
             }
         }
         events += want.lines().filter(|l| !l.starts_with('=')).count();
         pruned += want.lines().filter(|l| l.starts_with('P')).count();
+        ordered += want.lines().filter(|l| l.starts_with('B')).count();
 
         let emitted = emit_rust_with(
             &m,
@@ -1819,6 +1845,7 @@ fn main() {
     }
     assert!(events >= 200, "only {events} events");
     assert!(pruned >= 4, "only {pruned} pruned events");
+    assert!(ordered >= 100, "only {ordered} ordered builds");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

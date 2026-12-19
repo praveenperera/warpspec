@@ -13,19 +13,27 @@
 //!   and slot, and from index `pfirst[i]` on each pruned one that failed an invariant: its
 //!   code, slot, kept-before count and the cursor its slot built it from, `max(FAM, 1)` words
 //!
+//! - `ws_tr_ordered(cur, n, first, slot, copy, outcome, code, site, cursor, words, key, inv)`:
+//!   per state, from record `first[i]` on, one record per copy of every enabled build in the
+//!   order the ordered walk (`traced_ordered`) reports them, as many as `ws_tr_count` counts
+//!   generated: its slot, copy, the `TracedBuild` outcome, code and site the walk decided, the
+//!   cursor before the build (`max(FAM, 1)` words) and the successor's words, and for a kept
+//!   successor its fingerprint and `invariants_hold` code (0 for any other)
+//!
 //! Every parameter is 8 bytes, a pointer or a u64; `kids`, `generated`, `over`, `npruned`,
-//! `code`, `slot`, `pcode`, `pslot` and `pafter` are u32 arrays, the rest u64. One thread takes one
-//! state. The successors come in the order `successors` emits them, with the slot of each:
-//! both kernels inline the model's trace walk (`traced_successors`, which warpspec-lir writes
-//! once for every backend) and differ only in the sink its events go to. A pruned successor's
-//! invariants are never computed: the walk's `pruned` gives its code
+//! `code`, `slot`, `pcode`, `pslot`, `pafter`, `copy`, `outcome` and `inv` are u32 arrays, the
+//! rest u64. One thread takes one state. The successors come in the order `successors` emits
+//! them, with the slot of each: the kernels inline the model's trace walks (which
+//! warpspec-lir writes once for every backend) and differ only in the sink their events go to.
+//! A pruned successor's invariants are never computed: the walk's `pruned` gives its code
 
+use warpspec_abi::TracedBuild;
 use warpspec_lir::traced::TraceWalk;
 
 use crate::isa::{Body, Class, Cmp, Function, Inst, It, Mt, Op2, PLogic, Reg, Space, Src};
 use crate::kernels::{
-    FINGERPRINT_FN, INVARIANTS_FN, Kernels, entry, entry_addr, load_state, params, store_state,
-    tid, update,
+    FINGERPRINT_FN, INVARIANTS_FN, Kernels, entry, entry_addr, load_state, mov, params,
+    store_state, tid, update,
 };
 use crate::lower::{DataSet, PrunedCodes, R, Sink, TraceArgs, Val, translate};
 
@@ -122,6 +130,9 @@ impl Sink for CountSink {
                 let add = b.selp(It::U32, 1, 0, inv);
                 saturating_add(b, self.npruned, add);
             }
+            TraceArgs::Build { .. } => {
+                return Err("ws_tr_count walks the full walk, which reports no builds".into());
+            }
         }
         Ok(b.imm(Class::Pred, 0))
     }
@@ -198,7 +209,91 @@ impl Sink for EmitSink {
                 update(b, Op2::Add, It::U64, self.pat, 1);
                 b.place(skip);
             }
+            TraceArgs::Build { .. } => {
+                return Err("ws_tr_emit walks the full walk, which reports no builds".into());
+            }
         }
+        Ok(b.imm(Class::Pred, 0))
+    }
+}
+
+/// `ws_tr_ordered`'s sink: one record per copy of each build the ordered walk reports
+struct OrderedSink {
+    /// The next record
+    at: Reg,
+    slot: Reg,
+    copy: Reg,
+    outcome: Reg,
+    code: Reg,
+    site: Reg,
+    cursor: Reg,
+    words: Reg,
+    key: Reg,
+    inv: Reg,
+}
+
+impl Sink for OrderedSink {
+    fn generated(&self, _: &mut Body) {}
+    fn overflow(&self, _: &mut Body) {}
+    fn emit(&self, _: &mut Body, _: Vec<Reg>) {}
+    fn pruned(&self, _: &mut Body, _: Reg) {}
+
+    fn trace(&self, b: &mut Body, ev: TraceArgs) -> R<Reg> {
+        let TraceArgs::Build {
+            slot,
+            copies,
+            outcome,
+            code,
+            site,
+            cursor,
+            state,
+        } = ev
+        else {
+            return Err(format!("{ev:?}: an event the ordered walk does not report"));
+        };
+        // only a kept successor is fingerprinted and checked: another's words may be partial
+        let (key, inv) = (b.imm(Class::B64, 0), b.imm(Class::B32, 0));
+        let other = b.label();
+        let kept = b.setp(
+            Cmp::Eq,
+            It::U32,
+            outcome,
+            u64::from(TracedBuild::Kept.as_wire()),
+        );
+        b.branch(kept, false, other);
+        let fp = b
+            .call(FINGERPRINT_FN, Some(Class::B64), state.clone())
+            .expect("a return register");
+        mov(b, key, fp);
+        let c = b
+            .call(INVARIANTS_FN, Some(Class::B32), state.clone())
+            .expect("a return register");
+        mov(b, inv, c);
+        b.place(other);
+        // one record per copy TLC counts, as the count pass counts them generated
+        let n = b.imm(Class::B32, 0);
+        let (top, end) = (b.label(), b.label());
+        b.place(top);
+        let gone = b.setp(Cmp::Ge, It::U32, n, copies);
+        b.branch(gone, true, end);
+        store_u32(b, self.slot, self.at, slot);
+        store_u32(b, self.copy, self.at, n);
+        store_u32(b, self.outcome, self.at, outcome);
+        store_u32(b, self.code, self.at, code);
+        store_u32(b, self.inv, self.at, inv);
+        for (base, words) in [
+            (self.site, std::slice::from_ref(&site)),
+            (self.key, std::slice::from_ref(&key)),
+            (self.cursor, cursor.as_slice()),
+            (self.words, state.as_slice()),
+        ] {
+            let a = entry_addr(b, base, self.at, words.len() as u64);
+            store_state(b, a, words);
+        }
+        update(b, Op2::Add, It::U32, n, 1);
+        update(b, Op2::Add, It::U64, self.at, 1);
+        b.goto(top);
+        b.place(end);
         Ok(b.imm(Class::Pred, 0))
     }
 }
@@ -215,8 +310,15 @@ impl<'m> Kernels<'_, 'm> {
 
     /// The model's trace walk from the state `s`, its events to `sink`: what `successors`
     /// returns
-    fn walk(&self, data: &mut DataSet, b: &mut Body, s: &[Reg], sink: &dyn Sink) -> R<Reg> {
-        let f = self.cx.func(TraceWalk::Full.name())?;
+    fn walk(
+        &self,
+        data: &mut DataSet,
+        b: &mut Body,
+        which: TraceWalk,
+        s: &[Reg],
+        sink: &dyn Sink,
+    ) -> R<Reg> {
+        let f = self.cx.func(which.name())?;
         match translate(self.cx, data, b, f, vec![state_val(s)], Some(sink))? {
             Val::S(n) if n.class == Class::B32 => Ok(n),
             _ => Err("the trace walk returns no u32".into()),
@@ -267,7 +369,7 @@ impl<'m> Kernels<'_, 'm> {
             site: b.imm(Class::B64, NO_SITE),
             npruned: b.imm(Class::B32, 0),
         };
-        let generated = self.walk(data, &mut b, &s, &sink)?;
+        let generated = self.walk(data, &mut b, TraceWalk::Full, &s, &sink)?;
         let CountSink {
             kids,
             over,
@@ -343,9 +445,51 @@ impl<'m> Kernels<'_, 'm> {
             pafter: p[10],
             pit: p[11],
         };
-        self.walk(data, &mut b, &s, &sink)?;
+        self.walk(data, &mut b, TraceWalk::Full, &s, &sink)?;
         b.place(done);
         b.push(Inst::Ret);
         Ok(entry("ws_tr_emit", &P, b))
+    }
+
+    /// `ws_tr_ordered(cur, n, first, slot, copy, outcome, code, site, cursor, words, key, inv)`
+    pub(crate) fn tr_ordered(&self, data: &mut DataSet) -> R<Function> {
+        const P: [&str; 12] = [
+            "p_cur",
+            "p_n",
+            "p_first",
+            "p_slot",
+            "p_copy",
+            "p_outcome",
+            "p_code",
+            "p_site",
+            "p_cursor",
+            "p_words",
+            "p_key",
+            "p_inv",
+        ];
+        let mut b = Body::default();
+        let mut ptrs = [true; 12];
+        ptrs[1] = false;
+        let p = params(&mut b, &P, &ptrs);
+        let done = b.label();
+        let (t, s) = self.state_of(&mut b, p[0], p[1], done);
+        let a = entry_addr(&mut b, p[2], t, 1);
+        let at = b.ld(Space::GlobalNc, Mt::U64, a, 0);
+        let sink = OrderedSink {
+            at: b.copy(at),
+            slot: p[3],
+            copy: p[4],
+            outcome: p[5],
+            code: p[6],
+            site: p[7],
+            cursor: p[8],
+            words: p[9],
+            key: p[10],
+            inv: p[11],
+        };
+        self.walk(data, &mut b, TraceWalk::Ordered, &s, &sink)?;
+        b.place(done);
+        b.push(Inst::Ret);
+        Ok(entry("ws_tr_ordered", &P, b))
     }
 }

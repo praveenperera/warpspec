@@ -11,10 +11,13 @@ the checks on the states a CONSTRAINT or ACTION_CONSTRAINT discards whenever the
 model makes them. `verify_probe` returns a `ProbeModule` for a run that gives no
 verdict. Verification type-checks every function, refuses control flow a
 C-family backend cannot express, and writes the model's trace walks
-(`traced_successors` and `traced_builds`, `traced.rs`) into the module. Every
-backend compiles these walks, so the interpreter, Cranelift, the Rust emitter,
-MSL, CUDA C++ and direct PTX report a state's successors, overflows and pruned
-failures from the same code. `GpuModule::try_from` further refuses a module
+(`traced_successors`, `traced_builds` and `traced_ordered`, `traced.rs`) into the
+module. Every backend compiles these walks, so the interpreter, Cranelift, the
+Rust emitter, MSL, CUDA C++ and direct PTX report a state's successors, overflows
+and pruned failures from the same code. The ordered walk reports every enabled
+build once, in order, with its cursor and its outcome (kept, pruned with its
+check code, a failed check with its fault and site, or a count past `MULT_MAX`),
+which is what the GPU's ordered trace records carry. `GpuModule::try_from` further refuses a module
 that calls a host or arena function only the CPU provides. The MSL, CUDA C++
 and PTX emitters take only that type.
 

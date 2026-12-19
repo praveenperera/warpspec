@@ -104,6 +104,7 @@ mod lir {
         fn trace_kept(&mut self, slot: u32, copies: u32, state: &State) -> bool;
         fn trace_overflow(&mut self, slot: u32, site: u64, check: bool, cursor: &[u64]) -> bool;
         fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool;
+        fn trace_build(&mut self, slot: u32, copies: u32, outcome: u32, code: u32, site: u64, cursor: &[u64], state: &State) -> bool;
     }
 
     /// # Safety
@@ -17068,6 +17069,9 @@ pub mod trace {
         fn trace_pruned(&mut self, _: u32, _: u32, _: &[u64]) -> bool {
             false
         }
+        fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &State) -> bool {
+            false
+        }
     }
 
     /// Every successor of `s` that Next builds and the CONSTRAINT keeps, each with the slot that
@@ -17091,6 +17095,9 @@ pub mod trace {
 
         fn trace_pruned(&mut self, slot: u32, code: u32, cursor: &[u64]) -> bool {
             (self.0)(slot, code, ws_named(cursor));
+            false
+        }
+        fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &State) -> bool {
             false
         }
     }
@@ -17131,6 +17138,9 @@ pub mod trace {
             if self.cuts && code == 134217728 {
                 (self.f)(slot, 1, 18446744073709551614, ws_named(cursor));
             }
+            false
+        }
+        fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &State) -> bool {
             false
         }
     }

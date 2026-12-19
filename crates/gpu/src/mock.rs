@@ -3220,6 +3220,39 @@ impl TraceDevice for MockTrace {
         SearchError::Stopped(msg)
     }
 
+    fn wide_keys(&self) -> bool {
+        false
+    }
+
+    fn initial_stream(&mut self) -> Result<Option<Vec<warpspec_trace::Candidate>>, SearchError> {
+        Ok(None)
+    }
+
+    // the records a device reads back, decoded by the one decoder every device uses
+    fn emit_ordered(
+        &mut self,
+        uploaded: &Vec<u64>,
+        o: &warpspec_trace::twopass::OrderedOffsets,
+        words: usize,
+        cursor_words: usize,
+    ) -> Result<Vec<warpspec_trace::Build>, SearchError> {
+        let mut r = crate::trace::OrderedRecords::zeroed(o.total(), words, cursor_words);
+        let mut at = 0;
+        for &s in &uploaded[..o.ends().len()] {
+            for (t, slot) in (self.succ)(s) {
+                r.slot[at] = slot;
+                r.outcome[at] = warpspec_abi::TracedBuild::Kept.as_wire();
+                r.site[at] = warpspec_abi::NO_SITE;
+                r.words[at] = t;
+                r.key[at] = t + 1;
+                r.inv[at] = (self.inv)(t);
+                at += 1;
+            }
+        }
+        r.builds(words, cursor_words)
+            .map_err(|e| SearchError::Stopped(e.to_string()))
+    }
+
     fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
         let fps = states[..n].iter().map(|&s| s + 1).collect();
         let codes = states[..n].iter().map(|&s| (self.inv)(s)).collect();
@@ -3283,7 +3316,8 @@ impl TraceDevice for MockTrace {
 #[test]
 fn two_pass_tracer_reconstructs_shortest_counterexample() {
     // 0 -> 1 (slot 1), 0 -> 2 (slot 2); 1 -> 3 (slot 3); 2 -> 4 (slot 4); state 3 fails inv 1
-    let meta = base_meta(vec![0], vec!["Bad"]);
+    let mut meta = base_meta(vec![0], vec!["Bad"]);
+    meta.tlc_action_ids = vec![0, 1, 2, 3, 4];
     for max_run in [1, 64] {
         let dev = MockTrace {
             succ: |s| match s {
@@ -3298,6 +3332,34 @@ fn two_pass_tracer_reconstructs_shortest_counterexample() {
         let path = warpspec_trace::reconstruct(&mut tracer, Target::Invariant(1), 1000).unwrap();
         assert_eq!(path.states, vec![vec![0], vec![1], vec![3]]);
         assert_eq!(path.slots, vec![1, 3]);
+        // the ordered walk ends at the same state, through the device's ordered records
+        let ordered = warpspec_trace::reconstruct_ordered(&mut tracer, 1000).unwrap();
+        assert_eq!(
+            ordered
+                .edges()
+                .map(|e| (e.parent, e.slot, e.result.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    0,
+                    1,
+                    warpspec_trace::Candidate::Kept {
+                        state: vec![1],
+                        key: warpspec_trace::Admission::New,
+                        code: 0
+                    }
+                ),
+                (
+                    1,
+                    3,
+                    warpspec_trace::Candidate::Kept {
+                        state: vec![3],
+                        key: warpspec_trace::Admission::New,
+                        code: 1
+                    }
+                ),
+            ]
+        );
         assert_eq!(
             tracer.recovery_counts(),
             Some(RecoveryCounts {
@@ -3439,6 +3501,24 @@ impl crate::trace::TraceDevice for UntouchedTraceDev {
 
     fn stopped_error(msg: String) -> Self::Error {
         SearchError::Stopped(msg)
+    }
+
+    fn wide_keys(&self) -> bool {
+        false
+    }
+
+    fn initial_stream(&mut self) -> Result<Option<Vec<warpspec_trace::Candidate>>, Self::Error> {
+        panic!("initial_stream must not run on an incomplete model")
+    }
+
+    fn emit_ordered(
+        &mut self,
+        _: &Self::Uploaded,
+        _: &warpspec_trace::twopass::OrderedOffsets,
+        _: usize,
+        _: usize,
+    ) -> Result<Vec<warpspec_trace::Build>, Self::Error> {
+        panic!("emit_ordered must not run on an incomplete model")
     }
 
     fn eval(&mut self, _: &[u64], _: usize) -> Result<(Vec<u64>, Vec<u32>), Self::Error> {

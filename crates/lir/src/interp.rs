@@ -19,7 +19,7 @@ use crate::ir::{
     ArenaFn, Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
     Module, Pass, Place, SinkCall, Stmt, TraceEvent, Ty, UnOp,
 };
-use crate::traced::Event;
+use crate::traced::{Event, Outcome};
 
 /// A value of the IR
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1104,6 +1104,21 @@ fn trace(sink: &mut dyn Sink, ev: &TraceEvent, vs: &[Value]) -> R<bool> {
                 slot: slot()?,
                 code: u32::try_from(int(1)?).map_err(|_| bad())?,
                 cursor: &cursor,
+            })
+        }
+        TraceEvent::Build { .. } => {
+            let u32_at = |k: usize| u32::try_from(int(k)?).map_err(|_| bad());
+            let (cursor, state) = (words(5)?, words(6)?);
+            let outcome =
+                Outcome::of_event(u32_at(2)?, u32_at(3)?, int(4)? as u64).ok_or_else(|| {
+                    Error::Malformed(format!("{}: an outcome no walk reports", ev.name()))
+                })?;
+            sink.trace(Event::Build {
+                slot: slot()?,
+                copies: u32_at(1)?,
+                outcome,
+                cursor: &cursor,
+                state: &state,
             })
         }
     }

@@ -63,9 +63,10 @@ pub use trace_recovery::{
     RecoveryPasses, RecoveryPhase, RecoveryPlan, RecoveryRequirements, RecoveryVisibility,
     RenderedTrace, SearchContinuation, SecondTrace, SpecFeatures, StateSource, StepEvidence,
     StorageMode, TlcRecoveryEffect, TraceDisplayPolicy, TraceEmission, TraceExtent, TraceFailure,
-    TraceRecoveryOutcome, TraceShape, TraceText, Uncertainty, UnresolvedRecoveryReason,
-    continuation_of, decide_recovery, decide_recovery_outcome, gate_continue_emission,
-    plan_trace_recovery, recovery_requirements, render_trace, trace_emission,
+    TraceRecoveryOutcome, TraceShape, TraceText, TracedBuild, Uncertainty,
+    UnresolvedRecoveryReason, continuation_of, decide_recovery, decide_recovery_outcome,
+    gate_continue_emission, plan_trace_recovery, recovery_requirements, render_trace,
+    trace_emission,
 };
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).

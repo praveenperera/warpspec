@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use warpspec_abi::FaultKind;
-use warpspec_lir::traced::{Event, SlotShape, TRACE_FAULT_FN, TraceWalk};
+use warpspec_lir::traced::{Event, Outcome, SlotShape, TRACE_FAULT_FN, TraceWalk};
 use warpspec_lir::{VerifiedModule, opt};
 
 use crate::Error;
@@ -20,6 +20,8 @@ use crate::image::Code;
 
 type WalkFn = unsafe extern "C" fn(*const u64, *mut TraceSink) -> u32;
 type FaultFn = unsafe extern "C" fn(*const u64, u32, *const u64) -> u32;
+type BuildFn<'a> =
+    unsafe extern "C" fn(*mut TraceSink<'a>, u32, u32, u32, u32, u64, *const u64, *const u64) -> u8;
 
 /// The first build of a state that stops the search, as [`TracedModel::first_failure`] finds
 /// it
@@ -54,6 +56,7 @@ pub(crate) struct TraceSink<'a> {
     kept: unsafe extern "C" fn(*mut TraceSink<'a>, u32, u32, *const u64) -> u8,
     overflow: unsafe extern "C" fn(*mut TraceSink<'a>, u32, u64, u8, *const u64) -> u8,
     pruned: unsafe extern "C" fn(*mut TraceSink<'a>, u32, u32, *const u64) -> u8,
+    build: BuildFn<'a>,
     words: usize,
     famw: usize,
     on: &'a mut dyn FnMut(Event<'_>) -> ControlFlow<()>,
@@ -68,6 +71,7 @@ pub(crate) mod trace_layout {
     pub const KEPT: i32 = 0;
     pub const OVERFLOW: i32 = 8;
     pub const PRUNED: i32 = 16;
+    pub const BUILD: i32 = 24;
 
     /// The offset of the function that takes `ev`
     pub fn offset(ev: &TraceEvent) -> i32 {
@@ -75,6 +79,7 @@ pub(crate) mod trace_layout {
             TraceEvent::Kept { .. } => KEPT,
             TraceEvent::Overflow { .. } => OVERFLOW,
             TraceEvent::Pruned { .. } => PRUNED,
+            TraceEvent::Build { .. } => BUILD,
         }
     }
 }
@@ -83,6 +88,7 @@ const _: () = {
     assert!(std::mem::offset_of!(TraceSink<'static>, kept) == trace_layout::KEPT as usize);
     assert!(std::mem::offset_of!(TraceSink<'static>, overflow) == trace_layout::OVERFLOW as usize);
     assert!(std::mem::offset_of!(TraceSink<'static>, pruned) == trace_layout::PRUNED as usize);
+    assert!(std::mem::offset_of!(TraceSink<'static>, build) == trace_layout::BUILD as usize);
 };
 
 impl TraceSink<'_> {
@@ -160,12 +166,53 @@ unsafe extern "C" fn on_pruned(
     sink.take(Event::Pruned { slot, code, cursor })
 }
 
+/// # Safety
+///
+/// `sink` is the [`TraceSink`] the walk was called with, `cursor` holds its `famw` words and
+/// `state` its `words` words
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn on_build(
+    sink: *mut TraceSink<'_>,
+    slot: u32,
+    copies: u32,
+    outcome: u32,
+    code: u32,
+    site: u64,
+    cursor: *const u64,
+    state: *const u64,
+) -> u8 {
+    // SAFETY: as the function's contract says
+    let sink = unsafe { &mut *sink };
+    // SAFETY: the walk passes a cursor and a state of the model's widths
+    let (cursor, state) = unsafe {
+        (
+            std::slice::from_raw_parts(cursor, sink.famw),
+            std::slice::from_raw_parts(state, sink.words),
+        )
+    };
+    // the walk writes only outcomes `Outcome::of_event` reads; any other stops the walk
+    let Some(outcome) = Outcome::of_event(outcome, code, site) else {
+        sink.panic = Some(Box::new(format!(
+            "trace_build: an outcome no walk reports ({outcome}, {code:#x}, {site:#x})"
+        )));
+        return 1;
+    };
+    sink.take(Event::Build {
+        slot,
+        copies,
+        outcome,
+        cursor,
+        state,
+    })
+}
+
 /// A model's trace walks, compiled to native code
 pub struct TracedModel {
     _code: Code,
     shape: SlotShape,
     full: WalkFn,
     builds: WalkFn,
+    ordered: WalkFn,
     fault: FaultFn,
 }
 
@@ -200,13 +247,14 @@ impl TracedModel {
         let exports = [
             TraceWalk::Full.name(),
             TraceWalk::Builds.name(),
+            TraceWalk::Ordered.name(),
             TRACE_FAULT_FN,
         ];
         let jit = crate::jit(&with, &exports, hosts)?;
         // SAFETY: the signatures below are the ones the image compiled these functions with: a
         // reference is a pointer, a u32 an i32, the sink a pointer; the verifier fixed the
         // walks' and `trace_fault`'s signatures
-        let (full, builds, fault) = unsafe {
+        let (full, builds, ordered, fault) = unsafe {
             let walk = |name: &str| {
                 jit.ptr(name)
                     .map(|p| std::mem::transmute::<*const u8, WalkFn>(p))
@@ -215,6 +263,7 @@ impl TracedModel {
             (
                 walk(TraceWalk::Full.name())?,
                 walk(TraceWalk::Builds.name())?,
+                walk(TraceWalk::Ordered.name())?,
                 fault,
             )
         };
@@ -223,6 +272,7 @@ impl TracedModel {
             shape,
             full,
             builds,
+            ordered,
             fault,
         })
     }
@@ -244,6 +294,7 @@ impl TracedModel {
             kept: on_kept,
             overflow: on_overflow,
             pruned: on_pruned,
+            build: on_build,
             words: self.shape.words as usize,
             famw: self.shape.famw as usize,
             on,
@@ -252,6 +303,7 @@ impl TracedModel {
         let f = match which {
             TraceWalk::Full => self.full,
             TraceWalk::Builds => self.builds,
+            TraceWalk::Ordered => self.ordered,
         };
         // SAFETY: `s` holds one state; the sink outlives the call, and its functions read the
         // widths it carries
@@ -326,7 +378,8 @@ impl TracedModel {
         let mut found = None;
         self.walk(which, s, &mut |ev| {
             found = match ev {
-                Event::Kept { .. } => None,
+                // the ordered walk alone reports builds, and this one walks another
+                Event::Kept { .. } | Event::Build { .. } => None,
                 Event::Overflow {
                     slot,
                     site,

@@ -81,23 +81,17 @@ fn trace_limit() -> NonZeroU64 {
     NonZeroU64::new(10_000).unwrap()
 }
 
-/// A Metal request bound to the verified artifact `gpu`, as startup would admit it
-fn bound(backend: Backend, gpu: &RunnableGpu) -> DeviceRequest<'_> {
-    DeviceRequest::for_runnable(
-        backend,
-        claim_request(gpu),
-        gpu,
-        constraints(&[]),
-        trace_limit(),
-    )
-    .unwrap()
+/// A request bound to the verified artifact `gpu`, on the backend its dialect compiles on, as
+/// startup would admit it
+fn bound(gpu: &RunnableGpu) -> DeviceRequest<'_> {
+    DeviceRequest::for_runnable(claim_request(gpu), gpu, constraints(&[]), trace_limit()).unwrap()
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 #[test]
 fn a_host_without_metal_stops_with_a_typed_device_reason() {
     let gpu = runnable("Ring", RING, RING_PASS);
-    match device::metal::run(&bound(Backend::Metal, &gpu), Some(&gpu)) {
+    match device::metal::run(&bound(&gpu), Some(&gpu)) {
         Err(DeviceStop::Device(reason)) => assert_eq!(reason, device::metal::UNAVAILABLE),
         other => panic!("expected a device stop, got {other:?}"),
     }
@@ -107,7 +101,7 @@ fn a_host_without_metal_stops_with_a_typed_device_reason() {
 mod admission {
     use warpspec_metal::Model;
 
-    use super::device::{CudaCompiler, Mismatch};
+    use super::device::{Artifact, CudaCompiler, Mismatch, Runner};
     use super::*;
 
     /// The ring of [`RING`] with an `Inv` TLC fails at `x = 2`: the same module, variable,
@@ -149,17 +143,36 @@ Keep == x < 2
         }
     }
 
+    /// A request's backend follows from the artifact it binds, so no request pairs MSL with
+    /// CUDA: a CUDA artifact or module admits a CUDA request, which the Metal runner refuses
     #[test]
     fn a_request_for_cuda_is_refused() {
         let ring = runnable("Ring", RING, RING_PASS);
         let model = Model::from_runnable(&ring).unwrap();
-        for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-            let request = bound(Backend::Cuda(compiler), &ring);
+        assert_eq!(bound(&ring).backend(), Backend::Metal);
+        let pkg = package("Ring", RING, RING_PASS, GPU);
+        let nvrtc = pkg.runnable_gpu("Ring", Dialect::Cuda).unwrap();
+        let direct = warpspec_cuda::Model::from_module(pkg.gpu_module().unwrap(), "Ring").unwrap();
+        let requests = [
+            bound(&nvrtc),
+            DeviceRequest::for_module(
+                claim_request(&ring),
+                device::cuda::sealed(&direct).unwrap(),
+                constraints(&[]),
+                trace_limit(),
+            )
+            .unwrap(),
+        ];
+        for (request, compiler) in requests
+            .iter()
+            .zip([CudaCompiler::Nvrtc, CudaCompiler::DirectPtx])
+        {
+            assert_eq!(request.backend(), Backend::Cuda(compiler));
             assert_eq!(
-                refusal(&request, &model),
+                refusal(request, &model),
                 Mismatch::Backend {
                     request: Backend::Cuda(compiler),
-                    runner: Backend::Metal,
+                    runner: Runner::Metal,
                 }
             );
         }
@@ -174,7 +187,7 @@ Keep == x < 2
         assert_eq!(passing.meta(), failing.meta());
         assert_ne!(passing.code(), failing.code());
         for (admitted, swapped) in [(&passing, &failing), (&failing, &passing)] {
-            let request = bound(Backend::Metal, admitted);
+            let request = bound(admitted);
             assert_eq!(
                 refusal(&request, &Model::from_runnable(swapped).unwrap()),
                 Mismatch::Model
@@ -182,7 +195,7 @@ Keep == x < 2
         }
         // a fresh compile of the admitted spec is the same artifact
         let again = runnable("Ring", RING, RING_PASS);
-        assert_eq!(bound(Backend::Metal, &passing).binds(&again), Ok(()));
+        assert_eq!(bound(&passing).binds(Artifact::runnable(&again)), Ok(()));
     }
 
     /// A request that admitted the model's metadata alone binds no kernel code, so the runner
@@ -210,14 +223,11 @@ Keep == x < 2
         let ring = runnable("Ring", RING, RING_PASS);
         let golden = Model::golden_ewd998(3).unwrap();
         assert!(golden.sealed().is_none());
-        assert_eq!(
-            refusal(&bound(Backend::Metal, &ring), &golden),
-            Mismatch::Model
-        );
+        assert_eq!(refusal(&bound(&ring), &golden), Mismatch::Model);
     }
 
-    /// A CUDA artifact never becomes a Metal model, and a host without Metal refuses it as
-    /// the runner's model whether or not the request admitted it
+    /// A CUDA artifact never becomes a Metal model, and a host without Metal refuses it: as
+    /// the runner's model under a Metal request, and as another backend's under its own
     #[cfg(not(all(target_os = "macos", feature = "metal")))]
     #[test]
     fn a_cuda_artifact_is_refused() {
@@ -226,15 +236,17 @@ Keep == x < 2
             .runnable_gpu("Ring", Dialect::Cuda)
             .unwrap();
         assert!(Model::from_runnable(&cuda).is_err());
-        for admitted in [&msl, &cuda] {
-            assert_eq!(
-                refused(device::metal::run(
-                    &bound(Backend::Metal, admitted),
-                    Some(&cuda)
-                )),
-                Mismatch::Model
-            );
-        }
+        assert_eq!(
+            refused(device::metal::run(&bound(&msl), Some(&cuda))),
+            Mismatch::Model
+        );
+        assert_eq!(
+            refused(device::metal::run(&bound(&cuda), Some(&cuda))),
+            Mismatch::Backend {
+                request: Backend::Cuda(CudaCompiler::Nvrtc),
+                runner: Runner::Metal,
+            }
+        );
     }
 }
 
@@ -258,7 +270,6 @@ mod metal {
     use warpspec_metal::bfs::MIN_SLOTS_LOG2;
     use warpspec_metal::runtime::ArchiveUse;
 
-    use super::device::Evidence;
     use super::device::metal::{MetalRun, Options, run_reporting};
     use super::*;
 
@@ -332,7 +343,6 @@ Inv == x \\in {0, 1}
                 model.set_pipeline_cache(cache.map(CacheDir::root));
                 let bound = ready.bind_input(&input).unwrap();
                 let request = DeviceRequest::for_runnable(
-                    Backend::Metal,
                     ready.claim_request(&bound)?,
                     &gpu,
                     constraints(state_constraints),
@@ -419,32 +429,58 @@ Inv == x \\in {0, 1}
         assert_eq!(c.archive, Some(ArchiveUse::Off));
     }
 
-    /// TLC fails `Small` at `x = 2` after 3 generated and 3 distinct states, depth 3. The
-    /// Metal tracer has no ordered build records to settle that with, so the run stops with
-    /// typed evidence rather than guess which failure TLC meets first
+    /// The verdict and counterexample TLC gives for `Small` on the ring: a violation of
+    /// `Small` at `x = 2`, reached from `x = 0` through `x = 1`
+    fn assert_small_fails_at_two(report: &FinalReport) {
+        assert_eq!(
+            report.report.verdict,
+            Verdict::Violated {
+                invariant: "Small".into()
+            }
+        );
+        let trace = report.report.trace.as_ref().expect("a counterexample");
+        let states: Vec<&str> = trace
+            .text
+            .lines()
+            .filter(|l| l.starts_with("x = "))
+            .collect();
+        assert_eq!(states, ["x = 0", "x = 1", "x = 2"]);
+    }
+
+    /// TLC fails `Small` at the kept `x = 2` with 3 generated, 3 distinct states, depth 3, and
+    /// the trace `x = 0, 1, 2`; the ordered trace walk settles the same claim, which the
+    /// reference machine verifies
     #[test]
-    fn a_kept_violation_stops_without_ordered_build_evidence() {
+    fn a_kept_violation_claims_tlc_trace_the_reference_machine_accepts() {
         let c = check("Ring", RING, RING_KEPT, &[], &small(), None);
-        match &c.settled {
-            Err(DeviceStop::Evidence(Evidence::Trace(_))) => {}
-            Err(other) => panic!("expected missing ordered evidence, got {other:?}"),
-            Ok((claim, _)) => panic!("expected a stop, got the claim {claim:?}"),
-        }
-        assert!(matches!(stop_reason(&c), ClaimStop::Refusal { .. }));
+        let (claim, report) = verified(&c);
+        assert!(
+            matches!(
+                claim.outcome(),
+                SearchExit::Bfs(BfsExit::ExpansionFailure(_))
+            ),
+            "{claim:?}"
+        );
+        assert_small_fails_at_two(report);
+        assert_counts(report, 3, 3, 3);
         assert!(matches!(c.archive, Some(ArchiveUse::Off)));
     }
 
-    /// TLC fails `Small` on the pruned successor `x = 2` after 3 generated and 2 distinct
-    /// states, depth 2; as for a kept failure, the run stops with typed evidence
+    /// TLC fails `Small` on the pruned successor `x = 2` with 3 generated, 2 distinct states,
+    /// depth 2, and the trace `x = 0, 1, 2`, which the ordered walk settles as for a kept one
     #[test]
-    fn a_pruned_violation_stops_without_ordered_build_evidence() {
+    fn a_pruned_violation_claims_tlc_trace_the_reference_machine_accepts() {
         let c = check("Ring", RING, RING_PRUNED, &["Keep"], &small(), None);
-        match &c.settled {
-            Err(DeviceStop::Evidence(Evidence::Trace(_))) => {}
-            Err(other) => panic!("expected missing ordered evidence, got {other:?}"),
-            Ok((claim, _)) => panic!("expected a stop, got the claim {claim:?}"),
-        }
-        assert!(matches!(stop_reason(&c), ClaimStop::Refusal { .. }));
+        let (claim, report) = verified(&c);
+        assert!(
+            matches!(
+                claim.outcome(),
+                SearchExit::Bfs(BfsExit::ExpansionFailure(_))
+            ),
+            "{claim:?}"
+        );
+        assert_small_fails_at_two(report);
+        assert_counts(report, 3, 2, 2);
     }
 
     /// A full frontier claims a capacity stop with no totals, and the counts it reached only
@@ -471,7 +507,6 @@ Inv == x \\in {0, 1}
                 let model = Model::from_runnable(&gpu).unwrap();
                 let bound = ready.bind_input(&input).unwrap();
                 let request = DeviceRequest::for_runnable(
-                    Backend::Metal,
                     ready.claim_request(&bound)?,
                     &gpu,
                     constraints(&[]),

@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::trace::{NO_SITE, TRUNCATED_SITE};
+use warpspec_abi::TracedBuild;
 use warpspec_abi::trace_recovery::TraceSlots;
+use warpspec_lir::traced::{Event, Outcome, TraceWalk};
 use warpspec_lir::{VerifiedModule, VerifyError};
 
 /// Verdict modules with checks on pruned successors
@@ -1347,4 +1349,262 @@ fn a_failed_wide_build_reports_only_its_check() {
     let got = ptx_traced(&ptx(&m), m.meta.words, 1, &[0]).expect("no trap");
     assert_eq!(Some(&got), interp_traced(&m, &it, &[0]).as_ref());
     assert_eq!((got.generated, got.over, got.site), (1, 0, 0));
+}
+
+// ---- the ordered trace kernel
+
+/// The most records a state's ordered expansion may take for the comparison to lay it out
+const ORDERED_RECORDS: u64 = 4096;
+
+/// One record `ws_tr_ordered` writes: a copy of a build as the ordered walk reports it, with
+/// a kept successor's fingerprint and invariant code
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OrderedRec {
+    slot: u32,
+    copy: u32,
+    outcome: u32,
+    code: u32,
+    site: u64,
+    cursor: Vec<u64>,
+    state: Vec<u64>,
+    key: u64,
+    inv: u32,
+}
+
+/// One build the ordered walk reports: its slot, copies, outcome, cursor and successor
+type Built = (u32, u32, Outcome, Vec<u64>, Vec<u64>);
+
+/// The builds the ordered walk hands the interpreter's sink
+#[derive(Default)]
+struct Builds(Vec<Built>);
+
+impl interp::Sink for Builds {
+    fn generated(&mut self) {}
+    fn overflow(&mut self) {}
+    fn emit(&mut self, _: Value) {}
+    fn pruned(&mut self, _: u32) {}
+
+    fn trace(&mut self, ev: Event<'_>) -> Result<bool, interp::Error> {
+        let Event::Build {
+            slot,
+            copies,
+            outcome,
+            cursor,
+            state,
+        } = ev
+        else {
+            panic!("{ev:?}: an event the ordered walk does not report");
+        };
+        self.0
+            .push((slot, copies, outcome, cursor.to_vec(), state.to_vec()));
+        Ok(false)
+    }
+}
+
+/// The interpreter's ordered walk from `s`: what it returns and its records, one per copy;
+/// `None` where a call panics, and no records where they pass [`ORDERED_RECORDS`]
+fn interp_ordered(it: &Interp, s: &[u64]) -> Option<(u32, Option<Vec<OrderedRec>>)> {
+    let mut builds = Builds::default();
+    let n = match it.call(
+        TraceWalk::Ordered.name(),
+        &mut [state(s)],
+        Some(&mut builds),
+    ) {
+        Ok(v) => scalar(&v) as u32,
+        Err(interp::Error::Panic(_)) => return None,
+        Err(e) => panic!("{}: {e}", TraceWalk::Ordered.name()),
+    };
+    if u64::from(n) > ORDERED_RECORDS {
+        return Some((n, None));
+    }
+    let mut out = Vec::new();
+    for (slot, copies, outcome, cursor, t) in builds.0 {
+        let (key, inv) = if outcome == Outcome::Kept {
+            (
+                scalar(&interp_call(it, "fingerprint", &t, None)?),
+                scalar(&interp_call(it, "invariants_hold", &t, None)?) as u32,
+            )
+        } else {
+            (0, 0)
+        };
+        let (o, code, site) = outcome.operands();
+        out.extend((0..copies).map(|copy| OrderedRec {
+            slot,
+            copy,
+            outcome: o,
+            code,
+            site,
+            cursor: cursor.clone(),
+            state: t.clone(),
+            key,
+            inv,
+        }));
+    }
+    Some((n, Some(out)))
+}
+
+/// `ws_tr_count` then `ws_tr_ordered` on state `s` alone, as the host launches them, from an
+/// offset that leaves a gap before the state's records
+fn ptx_ordered(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<(u32, Option<Vec<OrderedRec>>)> {
+    let mut mc = Machine::new(p);
+    let cur = mc.mem.buffer(w);
+    mc.mem.write_words(cur, s);
+    let counts: Vec<u64> = (0..4).map(|_| mc.mem.buffer(1)).collect();
+    let site = mc.mem.buffer(1);
+    sim(mc.launch(
+        "ws_tr_count",
+        &[cur, 1, counts[0], counts[1], counts[2], site, counts[3]],
+        1,
+    ))?;
+    let generated = u32s(&mc, counts[1], 1)[0];
+    if u64::from(generated) > ORDERED_RECORDS {
+        return Some((generated, None));
+    }
+    let at = 2u64;
+    let n = at + u64::from(generated);
+    let first = mc.mem.buffer(1);
+    mc.mem.write_words(first, &[at]);
+    let half = |mc: &mut Machine| mc.mem.buffer(n.div_ceil(2));
+    let (slot, copy, outcome, code, inv) = (
+        half(&mut mc),
+        half(&mut mc),
+        half(&mut mc),
+        half(&mut mc),
+        half(&mut mc),
+    );
+    let (site, cursor, words, key) = (
+        mc.mem.buffer(n),
+        mc.mem.buffer(n * famw),
+        mc.mem.buffer(n * w),
+        mc.mem.buffer(n),
+    );
+    sim(mc.launch(
+        "ws_tr_ordered",
+        &[
+            cur, 1, first, slot, copy, outcome, code, site, cursor, words, key, inv,
+        ],
+        1,
+    ))?;
+    let (slots, copies, outcomes, codes, invs) = (
+        u32s(&mc, slot, n),
+        u32s(&mc, copy, n),
+        u32s(&mc, outcome, n),
+        u32s(&mc, code, n),
+        u32s(&mc, inv, n),
+    );
+    let (sites, cursors, states, keys) = (
+        mc.mem.words(site, n),
+        mc.mem.words(cursor, n * famw),
+        mc.mem.words(words, n * w),
+        mc.mem.words(key, n),
+    );
+    let (w, famw) = (w as usize, famw as usize);
+    let records = (at as usize..n as usize)
+        .map(|i| OrderedRec {
+            slot: slots[i],
+            copy: copies[i],
+            outcome: outcomes[i],
+            code: codes[i],
+            site: sites[i],
+            cursor: cursors[i * famw..(i + 1) * famw].to_vec(),
+            state: states[i * w..(i + 1) * w].to_vec(),
+            key: keys[i],
+            inv: invs[i],
+        })
+        .collect();
+    Some((generated, Some(records)))
+}
+
+/// How many records of each kind a comparison met
+#[derive(Debug, Default)]
+struct Seen {
+    states: usize,
+    kept: usize,
+    passing_pruned: usize,
+    failing_pruned: usize,
+    failed: usize,
+    cursors: usize,
+}
+
+/// The ordered kernel on `m`'s sample states against the interpreter's ordered walk, record
+/// for record, and its kept records against the slot functions' own successors
+fn compare_ordered(name: &str, m: &Module, seen: &mut Seen) {
+    let it = Interp::new(m).expect("an interpreter");
+    let p = ptx(m);
+    let famw = match it.constant("FAM") {
+        Some(Value::Int(_, v)) => (*v as u64).max(1),
+        _ => 1,
+    };
+    for s in sample(m, &it, 25) {
+        let want = interp_ordered(&it, &s);
+        let got = ptx_ordered(&p, m.meta.words, famw, &s);
+        assert_eq!(got, want, "{name} {s:x?}");
+        let (Some((n, Some(records))), Some(oracle)) = (want, interp_traced(m, &it, &s)) else {
+            continue;
+        };
+        assert_eq!(n as usize, records.len(), "{name} {s:x?}");
+        assert_eq!(n, oracle.generated, "{name} {s:x?}");
+        let kept: Vec<_> = records
+            .iter()
+            .filter(|r| r.outcome == TracedBuild::Kept.as_wire())
+            .map(|r| (r.slot, r.state.clone(), r.key, r.inv))
+            .collect();
+        // a count past MULT_MAX is a fork in the ordered walk, though the full one keeps it
+        if records
+            .iter()
+            .all(|r| r.outcome != TracedBuild::Fork.as_wire())
+        {
+            assert_eq!(kept, oracle.kept, "{name} {s:x?}");
+        }
+        seen.states += 1;
+        for r in &records {
+            match TracedBuild::from_wire(r.outcome).expect("an outcome the walk writes") {
+                TracedBuild::Kept => seen.kept += 1,
+                TracedBuild::Pruned if r.code == 0 => seen.passing_pruned += 1,
+                TracedBuild::Pruned => seen.failing_pruned += 1,
+                TracedBuild::Failed | TracedBuild::Fork => seen.failed += 1,
+            }
+            seen.cursors += usize::from(r.cursor.iter().any(|&w| w != 0));
+        }
+    }
+}
+
+/// OrderedTrace reaches every outcome a compiled model's ordered walk reports: the ordered
+/// kernel writes the interpreter's records for each of its states, cursors, passing and
+/// failing pruned successors and the raising build included
+#[test]
+fn ordered_trace_kernel_covers_every_outcome() {
+    let m = model("ordered_trace");
+    let mut seen = Seen::default();
+    compare_ordered("ordered_trace", &m, &mut seen);
+    assert!(
+        seen.states >= 8
+            && seen.kept > 0
+            && seen.passing_pruned > 0
+            && seen.failing_pruned > 0
+            && seen.failed > 0
+            && seen.cursors > 0,
+        "{seen:?}"
+    );
+}
+
+/// The ordered kernel writes the interpreter's records on every model's sample states, those
+/// that check pruned successors included
+#[test]
+fn ordered_trace_kernel_matches_the_interpreter() {
+    let mut all = models();
+    all.extend(
+        models_checking_pruned()
+            .into_iter()
+            .map(|(n, m)| (n, m.into())),
+    );
+    let mut seen = Seen::default();
+    for (name, m) in all {
+        compare_ordered(&name, &m, &mut seen);
+    }
+    assert!(seen.states > 1500, "{seen:?}");
+    assert!(
+        seen.failing_pruned >= 10 && seen.passing_pruned >= 10 && seen.failed > 0,
+        "{seen:?}"
+    );
 }

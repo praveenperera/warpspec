@@ -2224,6 +2224,11 @@ macro_rules! models {
                             self.complete = false;
                             true
                         }
+                        // the ordered walk alone reports builds, and this sink walks the full one
+                        fn trace_build(&mut self, _: u32, _: u32, _: u32, _: u32, _: u64, _: &[u64], _: &$name::State) -> bool {
+                            self.complete = false;
+                            true
+                        }
                     }
                     let mut builds = Builds { visit, complete: true };
                     let count = $name::traced_successors(s, &mut builds);

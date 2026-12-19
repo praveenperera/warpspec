@@ -326,6 +326,18 @@ pub(crate) enum TraceArgs {
         code: Reg,
         cursor: Vec<Reg>,
     },
+    /// An enabled build as the ordered walk reports it: the u32 copies, the u32
+    /// `warpspec_abi::TracedBuild` outcome the walk decided, its u32 code and u64 site, the
+    /// cursor before the build and the successor
+    Build {
+        slot: Reg,
+        copies: Reg,
+        outcome: Reg,
+        code: Reg,
+        site: Reg,
+        cursor: Vec<Reg>,
+        state: Vec<Reg>,
+    },
 }
 
 /// The codes that tell apart the failures of the checks on a pruned successor, as the
@@ -2229,6 +2241,17 @@ impl<'m> Tr<'_, 'm> {
                 code: one(code)?,
                 cursor: cursor.clone(),
             },
+            (TraceEvent::Build { .. }, [slot, copies, outcome, code, site, cursor, state]) => {
+                TraceArgs::Build {
+                    slot: one(slot)?,
+                    copies: one(copies)?,
+                    outcome: one(outcome)?,
+                    code: one(code)?,
+                    site: one(site)?,
+                    cursor: cursor.clone(),
+                    state: state.clone(),
+                }
+            }
             _ => return Err(format!("{}: operands of the wrong number", ev.name())),
         };
         Ok(Val::S(sink.trace(self.b, args)?))

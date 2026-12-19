@@ -18,6 +18,7 @@ const TOY: &str = r#"
 WS_CONST bool CHECK_DEADLOCK = true;
 WS_CONST ws_u32 PRUNED_PROPERTY = 0u;
 WS_CONST ws_u32 PRUNED_TRUNCATED = 0u;
+WS_CONST ws_u32 TRACED_KEPT = 0u;
 
 template <typename S> WS_FN ws_u32 successors(const State& s, S& sink) {
     ws_u32 n = 0;
@@ -28,6 +29,23 @@ template <typename S> WS_FN ws_u32 successors(const State& s, S& sink) {
             t[i] = ws_wadd(t[i], (ws_u64)1);
             sink.emit(t);
             n++;
+        }
+    }
+    return n;
+}
+
+// the ordered trace walk: each enabled build once, kept, from an empty cursor
+template <typename F> WS_FN ws_u32 traced_ordered(const State& s, F& f) {
+    ws_u32 n = 0;
+    ws_array<ws_u64, 1> from = {};
+    for (ws_u32 i = 0; i < 2; i++) {
+        if (s[i] < 3) {
+            State t = s;
+            t[i] = ws_wadd(t[i], (ws_u64)1);
+            n++;
+            if (f.trace_build(i, 1u, TRACED_KEPT, 0u, 0xffffffffffffffffull, from, t)) {
+                return n;
+            }
         }
     }
     return n;
@@ -61,7 +79,7 @@ WS_FN ws_u64 fingerprint(const State& s) {
 }
 "#;
 
-const KERNELS: [&str; 11] = [
+const KERNELS: [&str; 12] = [
     "ws_seed",
     "ws_expand",
     "ws_step",
@@ -73,6 +91,7 @@ const KERNELS: [&str; 11] = [
     "ws_tr_eval",
     "ws_tr_count",
     "ws_tr_emit",
+    "ws_tr_ordered",
 ];
 
 fn nvrtc() -> Option<Nvrtc> {
@@ -249,7 +268,7 @@ fn compiles_a_generated_model_with_a_view() {
         "VIEW reaches emitted CUDA code"
     );
     let model = Model::from_runnable(&low.into_runnable()).unwrap();
-    let src = model.source();
+    let src = model.source().unwrap();
 
     let Some(nvrtc) = nvrtc() else { return };
     let (real, virt) = targets(&nvrtc);
@@ -425,11 +444,15 @@ fn compiles_a_model_that_checks_its_pruned_states() {
         let model = Model::from_runnable(&low.into_runnable()).unwrap();
         for program in [Program::Search, Program::Simulate] {
             let compiled = nvrtc
-                .compile(&model.program_source(program), "m.cu", &options(&virt))
+                .compile(
+                    &model.program_source(program).unwrap(),
+                    "m.cu",
+                    &options(&virt),
+                )
                 .unwrap_or_else(|e| panic!("{name} {program:?}: {e}"));
             let ptx = compiled.ptx.expect("PTX");
             let entries: &[&str] = match program {
-                Program::Search => &["ws_expand", "ws_tr_count", "ws_tr_emit"],
+                Program::Search => &["ws_expand", "ws_tr_count", "ws_tr_emit", "ws_tr_ordered"],
                 Program::Simulate => &["ws_sim_walk", "ws_sim_replay"],
             };
             for k in entries {

@@ -1,54 +1,96 @@
-//! Plain CUDA search and ordered replay for a single admitted model
+//! The CUDA runner: a verified model's plain breadth-first search on an NVIDIA GPU, settled
+//! through [`super::settle_with`]
+//!
+//! The runner takes a [`DeviceRequest`] bound to a verified artifact, a lowered CUDA C++
+//! kernel for NVRTC ([`DeviceRequest::for_runnable`]) or a sealed module for direct PTX
+//! ([`DeviceRequest::for_module`]), and the `warpspec_cuda::Model` sealed from that very
+//! artifact, and refuses anything else before a kernel compiles. It compiles with exactly the
+//! compiler the request admitted, runs `warpspec_cuda::search::verdict` and hands the result to
+//! [`super::settle_with`], which loads the ordered tracer only for an end the trace walk settles
+//!
+//! [`DeviceRequest`]: super::DeviceRequest
+//! [`DeviceRequest::for_runnable`]: super::DeviceRequest::for_runnable
+//! [`DeviceRequest::for_module`]: super::DeviceRequest::for_module
 
-use super::{Backend, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, Evidence, settle};
+use super::{
+    Artifact, Backend, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, Metadata, Mismatch,
+    Module, Runner, settle_with,
+};
 use warpspec_cuda::{
-    self as cuda, CacheDir, Model,
+    self as cuda, CacheDir, Model, ModelRefusal,
     driver::Driver,
     nvrtc::Nvrtc,
-    search::{self, Options, SearchError},
+    search::{self, Options},
     trace::Tracer,
 };
 use warpspec_gen::pipeline::CompiledPackage;
+use warpspec_lir::Dialect;
 
-/// Accept only a package compiled for a GPU verdict
+/// The model of a package compiled for a GPU verdict, sealed from its verified module with
+/// its own checks, named `name` in reports
 pub fn model(package: &CompiledPackage, name: &str) -> Result<Model, DeviceStop> {
     let module = package
         .gpu_module()
-        .ok_or(DeviceStop::Evidence(Evidence::Ordered(
-            "CUDA needs a GPU verdict package",
-        )))?;
-    Ok(Model::from_module(module, name))
+        .ok_or(DeviceStop::Request(Mismatch::Package))?;
+    Model::from_module(module, name).map_err(|refusal| {
+        DeviceStop::Metadata(match refusal {
+            ModelRefusal::Checks(r) => r.into(),
+            ModelRefusal::NoSlots => Metadata::NoSlots,
+        })
+    })
 }
 
-/// Compile with exactly the requested compiler and settle the search against the same model
+/// The verified module and host tables `model` was sealed from, which direct PTX runs and
+/// [`DeviceRequest::for_module`] binds
+pub fn sealed(model: &Model) -> Result<Module<'_>, DeviceStop> {
+    Ok(Module {
+        module: model.module().ok_or(DeviceStop::Request(Mismatch::Model))?,
+        meta: model.meta(),
+    })
+}
+
+/// Compiles `model` with exactly the request's compiler and settles its search into the
+/// canonical claim or a typed stop
 pub fn run(
     request: &DeviceRequest<'_>,
     model: &Model,
     opts: &Options,
     cache: Option<&CacheDir>,
 ) -> Result<DeviceExit, DeviceStop> {
-    let Backend::Cuda(compiler) = request.backend() else {
-        return Err(DeviceStop::Evidence(Evidence::Ordered(
-            "expected a CUDA request",
-        )));
+    let compiler = match request.backend() {
+        Backend::Cuda(compiler) => compiler,
+        other @ Backend::Metal => {
+            return Err(DeviceStop::Request(Mismatch::Backend {
+                request: other,
+                runner: Runner::Cuda,
+            }));
+        }
     };
-    if !std::ptr::eq(request.meta(), model.meta())
-        || request.claim().model.as_str() != model.meta().name
-    {
-        return Err(DeviceStop::Evidence(Evidence::Ordered(
-            "CUDA request belongs to another model",
-        )));
+    let artifact = match compiler {
+        CudaCompiler::DirectPtx => Artifact::Module(sealed(model)?),
+        CudaCompiler::Nvrtc => Artifact::Lowered {
+            dialect: Dialect::Cuda,
+            code: model
+                .try_cu()
+                .map_err(|e| DeviceStop::Load(e.to_string()))?,
+            meta: model.meta(),
+        },
+    };
+    request.binds(artifact).map_err(DeviceStop::Request)?;
+    if request.claim().model.as_str() != model.meta().name {
+        return Err(DeviceStop::Request(Mismatch::Model));
     }
     if opts.deadlock != request.claim().deadlock {
-        return Err(DeviceStop::Request(super::Mismatch::Deadlock {
+        return Err(DeviceStop::Request(Mismatch::Deadlock {
             request: request.claim().deadlock,
             model: opts.deadlock,
         }));
     }
-    if opts.compact.is_some() || opts.spill.is_some() || model.meta().live() {
-        return Err(DeviceStop::Evidence(Evidence::Ordered(
-            "CUDA requires plain safety BFS",
-        )));
+    if model.meta().live() {
+        return Err(DeviceStop::Request(Mismatch::Liveness));
+    }
+    if opts.compact.is_some() || opts.spill.is_some() {
+        return Err(DeviceStop::Request(Mismatch::Storage));
     }
     let arch = Driver::load()
         .and_then(|driver| driver.device(opts.device))
@@ -62,16 +104,7 @@ pub fn run(
         }
     }
     .map_err(|e| DeviceStop::Load(e.to_string()))?;
-    let mut tracer = Tracer::open(&kernels, opts.device).map_err(|e| match e {
-        SearchError::Device(m) => DeviceStop::Device(m),
-        SearchError::Load(m) => DeviceStop::Load(m),
-        SearchError::Capacity(m) => DeviceStop::Memory(m),
-        SearchError::Checks(r) => DeviceStop::Metadata(r.into()),
-        SearchError::Init(e) => DeviceStop::Metadata(super::Metadata::Init(e)),
-        SearchError::Inconsistent(i) => DeviceStop::Evidence(Evidence::Device(i)),
-        SearchError::Stopped(m) | SearchError::CapacityLimit { message: m, .. } => {
-            DeviceStop::Driver(m)
-        }
-    })?;
-    settle(request, search::verdict(&kernels, opts), &mut tracer)
+    settle_with(request, search::verdict(&kernels, opts), || {
+        Tracer::open(&kernels, opts.device).map(Box::new)
+    })
 }
