@@ -91,7 +91,7 @@ fn decoder(plan: &LayoutPlan) -> Result<Layout, LowerError> {
                 _ => return Err(unsupported()),
             };
             let placement = v.placement();
-            if !placement.ends_at(v.bit_offset, v.bit_width) {
+            if !placement.spans(v.bit_offset, v.bit_width) {
                 return Err(LowerError::Internal(format!(
                     "the placement of {} disagrees with its span",
                     v.name

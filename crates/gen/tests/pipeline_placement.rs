@@ -93,6 +93,7 @@ fn sequence_length_ends_at_bit_63_and_elements_cross_words() {
         word_bits: Width::new(30),
     };
     let plan = placement(&seq, Width::new(61)).unwrap();
+    assert_eq!(plan.start(), 61);
     round_trip(
         &plan,
         158,
@@ -372,6 +373,72 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
                         min: 0,
                         bits: Width::new(1),
                     };
+                });
+            assert!(matches!(lower(core), Err(LowerError::Internal(_))));
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn constant_end_span_shift_is_rejected_in_lowering_and_decoder() {
+    use warpspec_gen::pipeline::analysis::analyze;
+    use warpspec_gen::pipeline::core_ir::verify_core;
+    use warpspec_gen::pipeline::lower::{LowerError, lower};
+    use warpspec_gen::pipeline::schema::infer_schema;
+    use warpspec_gen::pipeline::specialize::specialize;
+    use warpspec_gen::pipeline::{
+        CompileOptions, CompileRequest, CompileTarget, EffectGrant, VarLayout,
+    };
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("SpanShift.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE SpanShift ----\n\
+         VARIABLES a, b\n\
+         Init == a \\in {0, 3} /\\ b \\in {0, 15}\n\
+         Next == UNCHANGED <<a, b>>\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+    startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("startup stopped")
+            };
+            let snap = ready.snapshot().unwrap();
+            let input = snap
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Runtime,
+                )))
+                .unwrap();
+            let solved = analyze(&input, CompileOptions::default()).unwrap();
+            let layout = infer_schema(solved).unwrap();
+            let core = verify_core(specialize(layout).unwrap())
+                .unwrap()
+                .reshaped(|p| {
+                    // place b at 0..4 (aliasing a at 0..2), then claim b occupies 2..4 (same end 4)
+                    let b = &p.schema.vars[1];
+                    let mut aliased = VarLayout::placed(
+                        b.var,
+                        b.name.clone(),
+                        b.sort.clone(),
+                        b.bounds.clone(),
+                        b.repr.clone(),
+                        Width::ZERO,
+                    )
+                    .unwrap();
+                    aliased.bit_offset = Width::new(2);
+                    aliased.bit_width = Width::new(2);
+                    p.schema.vars[1] = aliased;
                 });
             assert!(matches!(lower(core), Err(LowerError::Internal(_))));
             Ok(())

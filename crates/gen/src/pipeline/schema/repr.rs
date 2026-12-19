@@ -546,6 +546,7 @@ impl Position {
 /// Ordered leaf positions with repeated runs stored as a prefix and one cycle
 #[derive(Clone)]
 pub struct Placement {
+    start: u64,
     end: u64,
     leaves: u64,
     word_shift: u64,
@@ -557,6 +558,7 @@ impl Eq for Placement {}
 impl std::fmt::Debug for Placement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Placement")
+            .field("start", &self.start)
             .field("end", &self.end)
             .field("leaves", &self.leaves)
             .field("word_shift", &self.word_shift)
@@ -576,7 +578,8 @@ fn placement_eq(
     b: &Placement,
     seen: &mut HashSet<(*const Parts, *const Parts)>,
 ) -> bool {
-    if a.end != b.end || a.leaves != b.leaves || a.word_shift != b.word_shift {
+    if a.start != b.start || a.end != b.end || a.leaves != b.leaves || a.word_shift != b.word_shift
+    {
         return false;
     }
     if Arc::ptr_eq(&a.parts, &b.parts) {
@@ -623,6 +626,11 @@ enum Parts {
 }
 
 impl Placement {
+    /// First bit reserved for the placed value, before any alignment padding
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
     /// First bit after the placed value, including all padding
     pub fn end(&self) -> u64 {
         self.end
@@ -638,8 +646,9 @@ impl Placement {
         self.leaves == 0
     }
 
-    pub(crate) fn ends_at(&self, start: Width, width: Width) -> bool {
-        self.end == u64::from(start.bits()) + u64::from(width.bits())
+    pub(crate) fn spans(&self, start: Width, width: Width) -> bool {
+        let start = u64::from(start.bits());
+        self.start == start && self.end == start + u64::from(width.bits())
     }
 
     /// Look up a scalar without expanding the preceding repetitions
@@ -707,12 +716,17 @@ fn shift_placement(
     let bit_shift = word_shift
         .checked_mul(WORD_BITS)
         .ok_or_else(|| limit(var))?;
+    let start = inner
+        .start
+        .checked_add(bit_shift)
+        .ok_or_else(|| limit(var))?;
     let end = inner.end.checked_add(bit_shift).ok_or_else(|| limit(var))?;
     let total_shift = inner
         .word_shift
         .checked_add(word_shift)
         .ok_or_else(|| limit(var))?;
     Ok(Placement {
+        start,
         end,
         leaves: inner.leaves,
         word_shift: total_shift,
@@ -753,19 +767,20 @@ fn place_at_word_offset(
                 why: format!("a {bits}-bit part is wider than a state word"),
             });
         }
-        let start = if at % WORD_BITS + bits > WORD_BITS {
+        let leaf_start = if at % WORD_BITS + bits > WORD_BITS {
             at.checked_next_multiple_of(WORD_BITS)
                 .ok_or_else(|| limit(var))?
         } else {
             at
         };
         Ok(Placement {
-            end: start.checked_add(bits).ok_or_else(|| limit(var))?,
+            start: at,
+            end: leaf_start.checked_add(bits).ok_or_else(|| limit(var))?,
             leaves: 1,
             word_shift: 0,
             parts: Arc::new(Parts::Scalar(Position {
-                word: start / WORD_BITS,
-                offset: u32::try_from(start % WORD_BITS).map_err(|_| limit(var))?,
+                word: leaf_start / WORD_BITS,
+                offset: u32::try_from(leaf_start % WORD_BITS).map_err(|_| limit(var))?,
                 width,
             })),
         })
@@ -776,6 +791,7 @@ fn place_at_word_offset(
             .try_fold(0u64, |n, p| n.checked_add(p.leaves))
             .ok_or_else(|| limit(var))?;
         Ok(Placement {
+            start: at,
             end: parts.last().map_or(at, Placement::end),
             leaves,
             word_shift: 0,
@@ -871,6 +887,7 @@ fn repeat(
         .checked_mul(u64::from(n))
         .ok_or_else(|| limit(var))?;
     Ok(Placement {
+        start: from,
         end,
         leaves,
         word_shift: 0,

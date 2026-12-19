@@ -314,7 +314,7 @@ impl Field {
     /// The packed form of variable `v` in a state of `words` words
     pub fn of(v: &VarLayout, words: u64) -> LR<Field> {
         let placement = v.placement();
-        if !placement.ends_at(v.bit_offset, v.bit_width) {
+        if !placement.spans(v.bit_offset, v.bit_width) {
             return bug(format!(
                 "the placement of {} disagrees with its span",
                 v.name
