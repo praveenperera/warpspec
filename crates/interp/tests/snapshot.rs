@@ -890,3 +890,63 @@ Bounded == \A k \in {{1}} : [](x <= k)"#
         assert_eq!(trace[1]["action"], "Inc");
     }
 }
+
+#[test]
+fn dispatcher_pass_requires_the_real_self_loop_counts() {
+    use warpspec_interp::{
+        CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledSearchExit, CompiledSeenStates,
+        InitCount, Stats,
+    };
+    for (distinct, generated, depth) in [
+        (7, 11, 2),
+        (2147483647, 2147483648, 1),
+        (1, 3, 1),
+        (1, 2, 1),
+    ] {
+        let result = with_ready(
+            "dispatcher_counts",
+            "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nPost == TLCGet(\"distinct\") = 1",
+            "INIT Init NEXT Next POSTCONDITION Post",
+            |ready| {
+                let exit = CompiledSearchExit {
+                    counts: CompiledCounts::AtStop(Stats {
+                        generated,
+                        distinct,
+                        depth,
+                        queue: 0,
+                        widest_level: 1,
+                        seconds: 0.0,
+                        init: Some(InitCount {
+                            generated: 1,
+                            distinct: 1,
+                        }),
+                    }),
+                    diameter: Some(depth),
+                    outcome: CompiledOutcome::Passed,
+                    search_prints: vec![],
+                    registers: CompiledRegisters::Supplied(vec![]),
+                    seen_states: CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    under_symmetry: None,
+                };
+                Ok(ready
+                    .accept_compiled_exit(exit)
+                    .and_then(|(run, verified)| run.finish(verified)))
+            },
+        );
+        if generated == 2 {
+            let r = result.unwrap();
+            assert_eq!(r.report.verdict, Verdict::Passed);
+            assert_eq!((r.report.stats.generated, r.report.stats.distinct), (2, 1));
+            let Postconditions::Ran { outcomes } = r.finalized.postconditions else {
+                panic!("expected postcondition")
+            };
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
+        } else {
+            assert!(
+                matches!(result, Err(Stop::Unsupported(_))),
+                "{distinct}/{generated}: {result:?}"
+            );
+        }
+    }
+}

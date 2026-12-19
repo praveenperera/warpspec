@@ -111,8 +111,9 @@ use warpspec_value::canon::CanonValue;
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    ClaimReplay, Ending, Finalizing, Found, Lasso, Limits, PropertyKind, Report, Stats, Stop,
-    TraceRequest, UnderSymmetry, Verdict, after_startup, conclude, search_started, settle, stop,
+    ClaimReplay, DispatchEnd, Ending, Finalizing, Found, Lasso, Limits, Lookups, PropertyKind,
+    Report, Stats, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
+    search_started, settle, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -425,7 +426,7 @@ pub enum CompiledCounts {
     NotCounted,
 }
 
-/// A legacy summary without the occurrence evidence required for verification
+/// The sequential dispatcher’s prediction, verified only by a complete reference search
 pub struct CompiledSearchExit<'run> {
     /// The search's counts and where it took them
     pub counts: CompiledCounts,
@@ -694,6 +695,58 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }
             Value::from_canon(v, &self.prog.interner, self.m.budget()).map_err(stop)
         };
+        let lookups = self.decode_lookups(registers, seen, value)?;
+        let atoms = input
+            .input
+            .names
+            .iter()
+            .map(|name| self.prog.interner.get(name).ok_or_else(rejected))
+            .collect::<Result<_, _>>()?;
+        let replay = ClaimReplay::Wire(WireReplay::new(claim, atoms, lookups)?);
+        Ok(BoundClaim {
+            replay,
+            brand: PhantomData,
+        })
+    }
+
+    /// Verify the first failure or exhaustive pass on this machine before finalization
+    ///
+    /// ```compile_fail
+    /// use warpspec_interp::{ReadyRun, RunGrant, BoundInput};
+    /// fn foreign<'a,'b,C:RunGrant>(run: ReadyRun<'a,C>, input: BoundInput<'b,'_>) {
+    ///     let _ = run.claim_request(&input);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use warpspec_interp::{ReadyRun, RunGrant};
+    /// use warpspec_abi::wire::claim::ExitClaim;
+    /// fn unchecked<C:RunGrant>(run: ReadyRun<'_,C>, exit: ExitClaim) {
+    ///     let _ = run.accept_claim(exit);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use warpspec_interp::{ReadyRun, RunGrant, BoundInput, CompiledRegisters, CompiledSeenStates};
+    /// use warpspec_abi::wire::claim::ExitClaim;
+    /// fn cross<'a,'b,C:RunGrant>(run:ReadyRun<'a,C>,input:BoundInput<'a,'_>,
+    ///     claim:ExitClaim,regs:CompiledRegisters<'b>,seen:CompiledSeenStates<'a>) {
+    ///     let _ = run.bind_claim(&input,claim,regs,seen);
+    /// }
+    /// ```
+    pub fn accept_claim(
+        self,
+        exit: BoundClaim<'run>,
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.search_with(Some(exit.replay))
+    }
+
+    fn decode_lookups(
+        &self,
+        registers: CompiledRegisters<'run>,
+        seen: CompiledSeenStates<'run>,
+        value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
+    ) -> Result<Lookups, Stop> {
         let registers = match registers {
             CompiledRegisters::Unused(_) => None,
             CompiledRegisters::Supplied(entries) => {
@@ -733,57 +786,103 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 Some(set)
             }
         };
-        let atoms = input
-            .input
-            .names
-            .iter()
-            .map(|name| self.prog.interner.get(name).ok_or_else(rejected))
-            .collect::<Result<_, _>>()?;
-        let replay = ClaimReplay::new(claim, atoms, registers, seen)?;
-        Ok(BoundClaim {
-            replay,
-            brand: PhantomData,
-        })
+        Ok(Lookups { registers, seen })
     }
 
-    /// Verify the first failure or exhaustive pass on this machine before finalization
+    /// Check a sequential dispatcher prediction against a complete reference search
     ///
-    /// ```compile_fail
-    /// use warpspec_interp::{ReadyRun, RunGrant, BoundInput};
-    /// fn foreign<'a,'b,C:RunGrant>(run: ReadyRun<'a,C>, input: BoundInput<'b,'_>) {
-    ///     let _ = run.claim_request(&input);
-    /// }
-    /// ```
-    ///
-    /// ```compile_fail
-    /// use warpspec_interp::{ReadyRun, RunGrant};
-    /// use warpspec_abi::wire::claim::ExitClaim;
-    /// fn unchecked<C:RunGrant>(run: ReadyRun<'_,C>, exit: ExitClaim) {
-    ///     let _ = run.accept_claim(exit);
-    /// }
-    /// ```
-    ///
-    /// ```compile_fail
-    /// use warpspec_interp::{ReadyRun, RunGrant, BoundInput, CompiledRegisters, CompiledSeenStates};
-    /// use warpspec_abi::wire::claim::ExitClaim;
-    /// fn cross<'a,'b,C:RunGrant>(run:ReadyRun<'a,C>,input:BoundInput<'a,'_>,
-    ///     claim:ExitClaim,regs:CompiledRegisters<'b>,seen:CompiledSeenStates<'a>) {
-    ///     let _ = run.bind_claim(&input,claim,regs,seen);
-    /// }
-    /// ```
-    pub fn accept_claim(
-        self,
-        exit: BoundClaim<'run>,
-    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.search_with(Some(exit.replay))
-    }
-
-    /// Legacy summaries lack a run-bound request and cannot establish a verdict
+    /// The summary supplies no event tape. Only the original machine can establish
+    /// the first failing occurrence, its queue, and the state of every finalizer input
     pub fn accept_compiled_exit(
         self,
-        _: CompiledSearchExit<'run>,
+        exit: CompiledSearchExit<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        Err(rejected())
+        use CompiledOutcome::{Passed, RuntimeReplay, SafetyViolation};
+        if !exit.search_prints.is_empty()
+            || exit.under_symmetry.is_some()
+            || self.prog.continue_search
+            || self.phase.started.plan.is_some()
+            || self.prog.plan.view.is_some()
+            || !self.phase.started.perms.is_empty()
+        {
+            return Err(rejected());
+        }
+        let value = |v: &CanonValue| {
+            Value::from_canon(v, &self.prog.interner, self.m.budget()).map_err(stop)
+        };
+        let decode = |path: Vec<Vec<CanonValue>>| -> Result<Vec<Vec<Value>>, Stop> {
+            if path.is_empty() {
+                return Err(rejected());
+            }
+            path.into_iter()
+                .map(|row| {
+                    if row.len() != self.prog.hir.vars.len() {
+                        return Err(rejected());
+                    }
+                    row.iter().map(value).collect()
+                })
+                .collect()
+        };
+        let end = match (exit.outcome, exit.counts) {
+            (Passed, CompiledCounts::AtStop(c))
+                if exit.diameter == Some(c.depth) && c.init.is_some() =>
+            {
+                DispatchEnd::Passed(c)
+            }
+            (
+                SafetyViolation {
+                    kind: CompiledSafetyKind::Invariant { name },
+                    path,
+                },
+                CompiledCounts::AtStop(counts),
+            ) if exit.diameter == Some(counts.depth) && path.len() > 1 => DispatchEnd::Invariant {
+                name,
+                path: decode(path)?,
+                counts,
+            },
+            (
+                SafetyViolation {
+                    kind: CompiledSafetyKind::Deadlock,
+                    path,
+                },
+                CompiledCounts::AtStop(counts),
+            ) if exit.diameter == Some(counts.depth) => DispatchEnd::Deadlock {
+                path: decode(path)?,
+                counts,
+            },
+            (
+                SafetyViolation {
+                    kind: CompiledSafetyKind::Invariant { name },
+                    path,
+                },
+                CompiledCounts::NotCounted,
+            ) if exit.diameter == Some(1) && path.len() == 1 => DispatchEnd::Initial {
+                name,
+                state: decode(path)?.remove(0),
+            },
+            (
+                RuntimeReplay {
+                    kind: CompiledReplayKind::InvariantError { name },
+                    path,
+                },
+                CompiledCounts::NotCounted,
+            ) if exit.diameter == Some(path.len() as u64) => DispatchEnd::InvariantError {
+                name,
+                path: decode(path)?,
+            },
+            (
+                RuntimeReplay {
+                    kind: CompiledReplayKind::NextError,
+                    path,
+                },
+                CompiledCounts::NotCounted,
+            ) if exit.diameter == Some(path.len() as u64) => DispatchEnd::NextError {
+                path: decode(path)?,
+            },
+            _ => return Err(rejected()),
+        };
+        let lookups = self.decode_lookups(exit.registers, exit.seen_states, value)?;
+        self.search_with(Some(ClaimReplay::dispatcher(end, lookups)))
     }
 }
 

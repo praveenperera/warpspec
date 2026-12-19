@@ -892,19 +892,217 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Verification {
+pub(crate) enum Verification {
     Searching,
     Failure,
     Lasso,
 }
 
+/// A dispatcher summary is only a prediction. The original interpreter supplies
+/// every occurrence and check, never the path or counts from the prediction
+pub(crate) enum DispatchEnd {
+    Passed(Stats),
+    Invariant {
+        name: String,
+        path: Vec<Vec<Value>>,
+        counts: Stats,
+    },
+    Initial {
+        name: String,
+        state: Vec<Value>,
+    },
+    Deadlock {
+        path: Vec<Vec<Value>>,
+        counts: Stats,
+    },
+    InvariantError {
+        name: String,
+        path: Vec<Vec<Value>>,
+    },
+    NextError {
+        path: Vec<Vec<Value>>,
+    },
+}
+
+pub(crate) struct Lookups {
+    pub registers: Option<HashMap<crate::eval::Register, Value>>,
+    pub seen: Option<HashSet<Vec<Value>>>,
+}
+
+impl Lookups {
+    fn verify(&self, s: &Search<'_, '_>) -> R<()> {
+        if let Some(regs) = &self.registers {
+            require(*regs == *s.m.regs.borrow())?;
+        }
+        if let Some(seen) = &self.seen {
+            require(
+                seen.len() == s.nodes.len()
+                    && s.nodes.iter().all(|n| seen.contains(n.state.as_ref())),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum ClaimReplay {
+    Wire(WireReplay),
+    Dispatcher {
+        end: DispatchEnd,
+        lookups: Lookups,
+        phase: Cell<Verification>,
+    },
+}
+
+impl ClaimReplay {
+    pub(crate) fn dispatcher(end: DispatchEnd, lookups: Lookups) -> Self {
+        Self::Dispatcher {
+            end,
+            lookups,
+            phase: Cell::new(Verification::Searching),
+        }
+    }
+
+    fn wire(&self) -> R<&WireReplay> {
+        match self {
+            Self::Wire(w) => Ok(w),
+            Self::Dispatcher { .. } => Err(mismatch()),
+        }
+    }
+
+    fn phase(&self) -> Verification {
+        match self {
+            Self::Wire(w) => w.phase.get(),
+            Self::Dispatcher { phase, .. } => phase.get(),
+        }
+    }
+
+    fn generated_limit(&self) -> Option<u64> {
+        match self {
+            Self::Wire(w) => Some(w.expected.generated),
+            Self::Dispatcher { end, .. } => end.counts().map(|c| c.generated),
+        }
+    }
+
+    fn failure(&self, s: &Search<'_, '_>, f: &Failure, path: &[Step]) -> R<()> {
+        match self {
+            Self::Wire(w) => w.failure(s, f),
+            Self::Dispatcher {
+                end,
+                lookups,
+                phase,
+            } => {
+                require(phase.get() == Verification::Searching)?;
+                end.failure(s, f, path)?;
+                lookups.verify(s)?;
+                phase.set(Verification::Failure);
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(&self, s: &Search<'_, '_>, v: &Verdict) -> R<()> {
+        match self {
+            Self::Wire(w) => w.finish(s, v),
+            Self::Dispatcher {
+                end,
+                lookups,
+                phase,
+            } => {
+                if phase.get() == Verification::Failure {
+                    return require(!matches!(v, Verdict::Passed));
+                }
+                let DispatchEnd::Passed(counts) = end else {
+                    return Err(mismatch());
+                };
+                require(
+                    matches!(v, Verdict::Passed)
+                        && s.m.queue.get() == crate::eval::Queue::Running
+                        && counts.queue == s.stats.queue
+                        && counts.depth == s.stats.depth,
+                )?;
+                end.verify_counts(s)?;
+                lookups.verify(s)
+            }
+        }
+    }
+}
+
+impl DispatchEnd {
+    fn counts(&self) -> Option<&Stats> {
+        match self {
+            Self::Passed(c)
+            | Self::Invariant { counts: c, .. }
+            | Self::Deadlock { counts: c, .. } => Some(c),
+            Self::Initial { .. } | Self::NextError { .. } | Self::InvariantError { .. } => None,
+        }
+    }
+
+    fn verify_counts(&self, s: &Search<'_, '_>) -> R<()> {
+        if let Some(c) = self.counts() {
+            // this runner never reports a pending queue. Only the reference
+            // search supplies the queue at a failing check
+            require(
+                c.queue == 0
+                    && c.init.is_some()
+                    && c.init == s.stats.init
+                    && c.generated == s.stats.generated
+                    && c.distinct == s.stats.distinct
+                    && c.widest_level == s.stats.widest_level,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn failure(&self, s: &Search<'_, '_>, f: &Failure, path: &[Step]) -> R<()> {
+        self.verify_counts(s)?;
+        let same = |rows: &[Vec<Value>]| {
+            path.iter()
+                .map(|step| &step.0[..])
+                .eq(rows.iter().map(Vec::as_slice))
+        };
+        let invariant = |k: usize, name: &str| s.props.invariants[k].name == name;
+        require(match (self, f) {
+            (Self::Initial { name, state }, Failure::Invariant(k, At::Kept(_), Breach::False)) => {
+                s.stats.init.is_none() && invariant(*k, name) && same(std::slice::from_ref(state))
+            }
+            (
+                Self::Invariant {
+                    name,
+                    path: rows,
+                    counts,
+                },
+                Failure::Invariant(k, at, Breach::False),
+            ) => {
+                let depth = match at {
+                    At::Kept(i) => s.nodes[*i as usize].level,
+                    At::Pruned {
+                        parent: Some(i), ..
+                    } => s.nodes[*i as usize].level,
+                    At::Pruned { parent: None, .. } | At::Seen { .. } => return Err(mismatch()),
+                };
+                counts.depth == depth && invariant(*k, name) && same(rows)
+            }
+            (Self::Deadlock { path: rows, counts }, Failure::Deadlock(i)) => {
+                counts.depth == s.nodes[*i as usize].level && same(rows)
+            }
+            (
+                Self::InvariantError { name, path: rows },
+                Failure::Invariant(k, _, Breach::Error { .. }),
+            ) => invariant(*k, name) && same(rows),
+            (Self::NextError { path: rows }, Failure::Next(b)) => {
+                b.successor.is_none() && same(rows)
+            }
+            _ => false,
+        })
+    }
+}
+
 /// Evidence that is still pending until the search reaches its actual stop
-pub(crate) struct ClaimReplay {
-    claim: claim::ExitClaim,
+pub(crate) struct WireReplay {
+    claim: Box<claim::ExitClaim>,
     expected: WorkerStop,
     atoms: Vec<Atom>,
-    registers: Option<HashMap<crate::eval::Register, Value>>,
-    seen: Option<HashSet<Vec<Value>>>,
+    lookups: Lookups,
     roots: usize,
     rows: usize,
     emitted: usize,
@@ -920,12 +1118,11 @@ fn require(ok: bool) -> R<()> {
     ok.then_some(()).ok_or_else(mismatch)
 }
 
-impl ClaimReplay {
+impl WireReplay {
     pub(crate) fn new(
         claim: claim::ExitClaim,
         atoms: Vec<Atom>,
-        registers: Option<HashMap<crate::eval::Register, Value>>,
-        seen: Option<HashSet<Vec<Value>>>,
+        lookups: Lookups,
     ) -> Result<Self, Stop> {
         use claim::{BfsExit, ContinueExit, FinishedCounts, SearchExit};
         let ClosingTotals::Bfs(expected) = claim.unverified_totals() else {
@@ -947,9 +1144,8 @@ impl ClaimReplay {
         Ok(Self {
             expected,
             atoms,
-            claim,
-            registers,
-            seen,
+            claim: Box::new(claim),
+            lookups,
             roots: 0,
             rows: 0,
             emitted: 0,
@@ -1067,16 +1263,7 @@ impl ClaimReplay {
             (t.initial, t.generated, t.distinct, t.queue, t.diameter)
                 == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
         )?;
-        if let Some(regs) = &self.registers {
-            require(*regs == *s.m.regs.borrow())?;
-        }
-        if let Some(seen) = &self.seen {
-            require(
-                seen.len() == s.nodes.len()
-                    && s.nodes.iter().all(|n| seen.contains(n.state.as_ref())),
-            )?;
-        }
-        Ok(())
+        self.lookups.verify(s)
     }
 
     fn lasso(
@@ -1870,7 +2057,9 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
             live::check(m, g, Some(&ViewReplay::new(&s))).map_err(stop)?
     {
         if let Some(a) = &s.replay {
-            a.lasso(&s, g, &property, &states).map_err(stop)?;
+            a.wire()
+                .and_then(|w| w.lasso(&s, g, &property, &states))
+                .map_err(stop)?;
         }
         verdict = Verdict::LivenessViolated { property, lasso };
         ending = ending.map(|_| Ending::Lasso(states));
@@ -3197,7 +3386,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     if f.partial.is_some() =>
                 {
                     let partial = f.partial.unwrap();
-                    if let Some(a) = &self.replay {
+                    if let Some(replay) = &self.replay {
+                        let a = replay.wire()?;
                         let claim::SearchExit::Bfs(claim::BfsExit::InitFailure(i)) =
                             a.claim.outcome()
                         else {
@@ -3238,7 +3428,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     ));
                 }
                 fault if fault.is_tlc_error() => {
-                    if let Some(a) = &self.replay {
+                    if let Some(replay) = &self.replay {
+                        let a = replay.wire()?;
                         let claim::SearchExit::Bfs(claim::BfsExit::InitFailure(exit)) =
                             a.claim.outcome()
                         else {
@@ -3470,7 +3661,7 @@ impl<'m, 'p> Search<'m, 'p> {
         buf: &mut Vec<Option<Value>>,
         next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<(Verdict, Option<Trace>)>> {
-        if let Some(a) = &mut self.replay {
+        if let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut() {
             a.row(i)?;
         }
         let mut found: Option<Failure> = None;
@@ -3491,8 +3682,12 @@ impl<'m, 'p> Search<'m, 'p> {
             let this = &mut *self;
             let (found, next_level) = (&mut found, &mut *next_level);
             let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
-                if let Some(a) = &this.replay {
-                    require(count < a.expected.generated.saturating_sub(this.stats.generated))?;
+                if let Some(limit) = this
+                    .replay
+                    .as_deref()
+                    .and_then(ClaimReplay::generated_limit)
+                {
+                    require(count < limit.saturating_sub(this.stats.generated))?;
                 }
                 count += 1;
                 let saved_rng = prog.uses_random_search.then(|| {
@@ -3557,7 +3752,7 @@ impl<'m, 'p> Search<'m, 'p> {
         self.stats.queue = (level_len - at - 1 + queued) as u64;
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
-            if let Some(a) = &mut self.replay {
+            if let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut() {
                 a.generation(f.split)?;
             }
             let (message, cause) = match (f.fault, &f.partial) {
@@ -5023,7 +5218,7 @@ impl<'m, 'p> Search<'m, 'p> {
             InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
         if kept.is_none()
-            && let Some(a) = &mut self.replay
+            && let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut()
         {
             a.candidate(State::Built(&t), None, claim::Admission::Pruned)?;
         }
@@ -5032,7 +5227,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let norm = derived.state.clone();
                 self.room(Some(level))?;
                 let admitted = self.admit(State::Built(&t), derived, None, || None, 1)?;
-                if let Some(a) = &mut self.replay {
+                if let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut() {
                     a.candidate(State::Built(&t), None, admitted.disposition())?;
                 }
                 let Admitted::New(id) = admitted else {
@@ -5670,7 +5865,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Went::Pruned
         };
-        if let Some(a) = &mut self.replay {
+        if let Some(ClaimReplay::Wire(a)) = self.replay.as_deref_mut() {
             a.candidate(
                 State::Held(t),
                 Some(act.split()),
@@ -6261,9 +6456,6 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Recover before the call-stack replay reads the worker's registers
     fn recover_failure(&self, f: &Failure, empty: bool) -> R<RecoveredTrace> {
-        if let Some(a) = &self.replay {
-            a.failure(self, f)?;
-        }
         let mut path = match f {
             Failure::Deadlock(i) | Failure::Liveness { from: i, .. } => self.path(&At::Kept(*i)),
             Failure::Next(b) => self.path(&At::Kept(b.from)),
@@ -6272,6 +6464,9 @@ impl<'m, 'p> Search<'m, 'p> {
             | Failure::InitPropertyError { at, .. }
             | Failure::ActionPropertyError { at, .. } => self.path(at),
         };
+        if let Some(a) = &self.replay {
+            a.failure(self, f, &path)?;
+        }
         let parent = expanded(path.len().saturating_sub(1));
         let failure = match f {
             Failure::Deadlock(_) => TraceFailure::Deadlock(expanded(path.len())),
@@ -6357,7 +6552,7 @@ impl<'m, 'p> Search<'m, 'p> {
         end: CheckEnd,
     ) -> R<RecoveredTrace> {
         if let Some(a) = &self.replay {
-            require(a.phase.get() == Verification::Failure)?;
+            require(a.phase() == Verification::Failure)?;
         }
         let finalizing = self
             .finalizing
