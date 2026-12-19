@@ -248,7 +248,28 @@ fn both(model: &str, search: Search) -> ExitClaim {
     assert_eq!(child.status.code(), Some(0), "{:?}", child.stderr);
     assert!(child.stderr.is_empty());
     assert_eq!(child.stdout, bytes);
-    ExitClaim::decode(&bytes, &request).unwrap()
+    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
+    assert_eq!(envelope.as_object().unwrap().len(), 4);
+    let claim =
+        ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
+    if matches!(claim.outcome(), SearchExit::Stopped(_)) {
+        assert_eq!(envelope["registers"]["kind"], "unavailable");
+        assert_eq!(envelope["seen_states"]["kind"], "unavailable");
+    } else {
+        assert_eq!(envelope["registers"]["kind"], "unchanged");
+        if matches!(claim.outcome(), SearchExit::Simulate(_)) {
+            assert_eq!(envelope["seen_states"]["kind"], "not_tracked");
+        } else {
+            let states = if model == "trace_deadinv" {
+                serde_json::json!([[0], [1], [2]])
+            } else {
+                serde_json::json!([[0]])
+            };
+            assert_eq!(envelope["seen_states"]["states"], states);
+        }
+    }
+    claim
 }
 
 #[test]
@@ -370,7 +391,55 @@ fn continued_history_preserves_checks_and_seen_discovery() {
 fn missing_pruned_words_stop_at_the_original_init_position() {
     use warpspec_abi::search_counts::{InitPrefix, Progress};
     let claim = both("init_prop_error_pruned", Search::Bfs);
-    let SearchExit::Stopped(stop) = claim.outcome() else { panic!("{claim:?}") };
-    assert_eq!(stop.progress, Progress::InitPrefix(InitPrefix { emitted: 1, inserted: 1 }));
+    let SearchExit::Stopped(stop) = claim.outcome() else {
+        panic!("{claim:?}")
+    };
+    assert_eq!(
+        stop.progress,
+        Progress::InitPrefix(InitPrefix {
+            emitted: 1,
+            inserted: 1
+        })
+    );
     assert_eq!(claim.unverified_totals(), ClosingTotals::Unavailable);
+}
+
+#[test]
+fn recorded_registers_and_invalid_state_sets() {
+    use warpspec_abi::wire::claim::BfsExit;
+    use warpspec_host::{HostExit, Registers, SeenStates, rt};
+    rt::begin();
+    rt::reg_set(true, 0, 3, -8);
+    let request = Request {
+        model: "counter".to_owned().try_into().unwrap(),
+        words: 1.try_into().unwrap(),
+        deadlock: false,
+        liveness: false,
+        search: Search::Bfs,
+    };
+    let totals = WorkerStop {
+        initial: 1,
+        generated: 2,
+        distinct: 2,
+        queue: 0,
+        diameter: 2,
+    };
+    let claim = ExitClaim::new(request, SearchExit::Bfs(BfsExit::Finished(totals))).unwrap();
+    let registers = || Registers::Recorded {
+        entries: rt::snapshot().into_iter().collect(),
+    };
+    for states in [
+        vec![vec![1]],
+        vec![vec![1], vec![1]],
+        vec![vec![1], vec![2, 3]],
+    ] {
+        assert!(
+            HostExit::admit(claim.clone(), registers(), SeenStates::Recorded { states }).is_err()
+        );
+    }
+    let run = HostExit::admit(claim, registers(), SeenStates::Verify {}).unwrap();
+    let wire: Value = serde_json::from_slice(&run.encode().unwrap()).unwrap();
+    assert_eq!(wire["registers"]["entries"], serde_json::json!([[3, -8]]));
+    assert_eq!(wire["seen_states"]["kind"], "verify");
+    rt::begin();
 }

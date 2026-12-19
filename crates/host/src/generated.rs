@@ -6597,32 +6597,52 @@ pub(crate) fn claim_refusal(
 
 /// Original generated search, without the standalone driver's diagnostic passes
 pub struct ClaimSearch<'a>(pub &'a warpspec_abi::wire::claim::Request);
-
 impl WithModel for ClaimSearch<'_> {
-    type Out = Result<warpspec_abi::wire::claim::SearchExit>;
+    type Out = Result<crate::HostExit>;
 
     fn run<P: Spec>(self) -> Self::Out {
-        use warpspec_abi::wire::claim::Progress;
-
+        use crate::{HostExit, Registers, SeenStates, check_order::Discoveries};
+        use warpspec_abi::wire::claim::{ExitClaim, Progress, SearchExit};
         let request = self.0;
         let meta = P::meta();
         if request.words.get() != P::words() as u64 || request.model.as_str() != meta.name {
             bail!("request does not identify the installed model");
         }
-        if request.liveness
-            || writes_registers::<P>()
+        let mut seen = Discoveries::<P>::new();
+        let outcome = if request.liveness
             || meta.runtime.is_some_and(|rt| rt.prints)
             || meta.intern.is_some()
             || matches!(meta.init_replay, InitReplay::AllBeforeFirstCheck)
         {
-            return Ok(claim_refusal(
-                "missing temporal, runtime, arena or Init order evidence",
+            claim_refusal(
+                "missing temporal, print, arena or Init order evidence",
                 Progress::BeforeInit,
-            ));
+            )
+        } else {
+            crate::check_order::original_search::<P>(&mut seen, request)?
+        };
+        let claim = ExitClaim::new(request.clone(), outcome)?;
+        if matches!(claim.outcome(), SearchExit::Stopped(_)) {
+            return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {});
         }
-        crate::check_order::original_search::<P>(request)
+        let registers = if meta.runtime.is_some() {
+            Registers::Recorded {
+                entries: crate::rt::snapshot().into_iter().collect(),
+            }
+        } else {
+            Registers::Unchanged {}
+        };
+        let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
+            SeenStates::NotTracked {}
+        } else {
+            SeenStates::Recorded {
+                states: seen.into_words(),
+            }
+        };
+        HostExit::admit(claim, registers, states)
     }
 }
+
 
 #[cfg(test)]
 mod tests {

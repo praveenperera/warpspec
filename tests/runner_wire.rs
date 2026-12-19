@@ -1,48 +1,48 @@
-//! Exercise both supervisor transports independently of CLI dispatch.
+//! The same message must pass or fail on either side of a process boundary
 #[path = "../src/runner.rs"]
 mod runner;
 
-use runner::{Lookups, Pending};
+use serde_json::{Value, json};
 #[cfg(unix)]
 use std::process::Command;
-use warpspec_abi::search_counts::{ClosingTotals, WalkStats};
+use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{
-    Request, Search, SearchExit, SimulationExit, WalkEnd, WalkRequest,
+    Completion, DfidExit, EngineStop, ExitClaim, Progress, Request, Search, SearchExit,
+    SimulationExit, Stop, WalkEnd, WalkRequest,
 };
-use warpspec_interp::{CompiledRegisters, CompiledSeenStates, StartupRegister};
-use warpspec_value::canon::{NameTable, Tree};
+use warpspec_host::{HostExit, Registers, SeenStates};
 
-fn pending(tree: &Tree) -> Pending<'static> {
-    Pending {
-        request: Request {
-            model: "counter".to_owned().try_into().unwrap(),
-            words: 1.try_into().unwrap(),
-            deadlock: false,
-            liveness: false,
-            search: Search::Simulate(WalkRequest {
-                requested: 3.try_into().unwrap(),
-                selected_walk: None,
-            }),
-        },
-        lookups: Lookups {
-            registers: CompiledRegisters::Supplied(vec![(StartupRegister::Index(7), tree.int(-9))]),
-            seen: CompiledSeenStates::Replay,
-        },
+fn request(search: Search) -> Request {
+    Request {
+        model: "counter".to_owned().try_into().unwrap(),
+        words: 1.try_into().unwrap(),
+        deadlock: false,
+        liveness: false,
+        search,
     }
 }
 
-fn payload(request: Request) -> color_eyre::Result<Vec<u8>> {
-    warpspec_host::claim_bytes(
-        request,
-        SearchExit::Simulate(SimulationExit {
-            stats: WalkStats {
-                initial: 2,
-                generated: 11,
-                completed_walks: 3,
-            },
-            end: WalkEnd::Completed,
-        }),
+fn walks() -> HostExit {
+    let request = request(Search::Simulate(WalkRequest {
+        requested: 3.try_into().unwrap(),
+        selected_walk: None,
+    }));
+    let outcome = SearchExit::Simulate(SimulationExit {
+        stats: WalkStats {
+            initial: 2,
+            generated: 11,
+            completed_walks: 3,
+        },
+        end: WalkEnd::Completed,
+    });
+    HostExit::admit(
+        ExitClaim::new(request, outcome).unwrap(),
+        Registers::Recorded {
+            entries: vec![(7, -9), (11, 42)],
+        },
+        SeenStates::NotTracked {},
     )
+    .unwrap()
 }
 
 #[cfg(unix)]
@@ -56,111 +56,119 @@ fn output(bytes: &[u8], code: i32) -> Command {
     command
 }
 
-#[test]
-fn supervisor_owns_registers_and_seen_requirements() {
-    let tree = Tree::new(NameTable::new([]));
-    let native = pending(&tree).in_process(payload).unwrap();
+fn both(original: HostExit) {
+    let expected = original.claim().request();
+    let bytes = original.encode().unwrap();
+    assert_eq!(
+        runner::in_process(expected, |_| Ok(bytes.clone())).unwrap(),
+        original
+    );
     #[cfg(unix)]
-    let runs = [
-        native,
-        pending(&tree)
-            .child(&mut output(&payload(pending(&tree).request).unwrap(), 0))
-            .unwrap(),
-    ];
-    #[cfg(not(unix))]
-    let runs = [native];
-    for run in runs {
-        let SearchExit::Simulate(sim) = run.claim.outcome() else {
-            panic!("wrong search")
-        };
-        assert_eq!(
-            sim.stats,
-            WalkStats {
-                initial: 2,
-                generated: 11,
-                completed_walks: 3
-            }
-        );
-        assert_eq!(run.claim.unverified_totals(), ClosingTotals::Unavailable);
-        let CompiledRegisters::Supplied(entries) = run.lookups.registers else {
-            panic!("lost registers")
-        };
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, StartupRegister::Index(7));
-        assert!(tree.eq(&entries[0].1, &tree.int(-9)).unwrap());
-        assert!(matches!(run.lookups.seen, CompiledSeenStates::Replay));
+    assert_eq!(
+        runner::child(expected, &mut output(&bytes, 0)).unwrap(),
+        original
+    );
+}
+
+fn reject(request: &Request, bytes: &[u8]) {
+    assert!(runner::in_process(request, |_| Ok(bytes.to_vec())).is_err());
+    #[cfg(unix)]
+    assert!(runner::child(request, &mut output(bytes, 0)).is_err());
+}
+
+#[test]
+fn registers_and_walk_counts_survive_both_transports() {
+    let run = walks();
+    assert_eq!(run.claim().unverified_totals(), ClosingTotals::Unavailable);
+    both(run);
+}
+
+#[test]
+fn exact_counts_preserve_discoveries_or_verification_obligation() {
+    let bound = 4.try_into().unwrap();
+    let counts = DfidCounts {
+        generated: 17,
+        distinct: 2,
+    };
+    let claim = ExitClaim::new(
+        request(Search::Dfid { bound }),
+        SearchExit::Dfid(DfidExit::Finished {
+            bound,
+            completion: Completion::Exhausted,
+            counts,
+        }),
+    )
+    .unwrap();
+    assert_eq!(claim.unverified_totals(), ClosingTotals::Dfid(counts));
+    for seen in [
+        SeenStates::Recorded {
+            states: vec![vec![42], vec![19]],
+        },
+        SeenStates::Verify {},
+    ] {
+        both(HostExit::admit(claim.clone(), Registers::Unchanged {}, seen).unwrap());
     }
+}
+
+#[test]
+fn stopped_progress_is_not_a_final_count() {
+    let claim = ExitClaim::new(
+        request(Search::Bfs),
+        SearchExit::Stopped(EngineStop {
+            reason: Stop::Refusal {
+                reason: "missing occurrence".to_owned().try_into().unwrap(),
+            },
+            progress: Progress::InitPrefix(InitPrefix {
+                emitted: 9,
+                inserted: 3,
+            }),
+        }),
+    )
+    .unwrap();
+    assert_eq!(claim.unverified_totals(), ClosingTotals::Unavailable);
+    both(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {}).unwrap());
 }
 
 #[test]
 fn both_transports_reject_corruption_and_noncanonical_options() {
-    let tree = Tree::new(NameTable::new([]));
-    let bytes = payload(pending(&tree).request).unwrap();
-    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let walk = value["request"]["search"]["data"].as_object_mut().unwrap();
-    assert_eq!(walk.remove("selected_walk"), Some(serde_json::Value::Null));
-    let omitted = serde_json::to_vec(&value).unwrap();
-    let mut wrong = pending(&tree).request;
-    wrong.deadlock = true;
-    for bad in [
-        omitted,
-        bytes[..bytes.len() - 1].to_vec(),
-        payload(wrong).unwrap(),
-        [bytes.clone(), bytes.clone()].concat(),
-        br#"{"version":2,"verdict":"passed"}"#.to_vec(),
-    ] {
-        assert!(pending(&tree).in_process(|_| Ok(bad.clone())).is_err());
-        #[cfg(unix)]
-        assert!(pending(&tree).child(&mut output(&bad, 0)).is_err());
-    }
-    #[cfg(unix)]
-    assert!(pending(&tree).child(&mut output(&bytes, 1)).is_err());
-}
-
-#[test]
-fn exact_and_unavailable_totals_remain_distinct() {
-    use warpspec_abi::search_counts::{DfidCounts, InitPrefix};
-    use warpspec_abi::wire::claim::{Completion, DfidExit, EngineStop, Progress, Stop};
-    let tree = Tree::new(NameTable::new([]));
-    let bound = 4.try_into().unwrap();
-    let counts = DfidCounts {
-        generated: 17,
-        distinct: 5,
-    };
-    let finished = SearchExit::Dfid(DfidExit::Finished {
-        bound,
-        completion: Completion::Exhausted,
-        counts,
-    });
-    let stopped = SearchExit::Stopped(EngineStop {
-        reason: Stop::Refusal {
-            reason: "missing occurrence".to_owned().try_into().unwrap(),
-        },
-        progress: Progress::InitPrefix(InitPrefix {
-            emitted: 9,
-            inserted: 3,
-        }),
-    });
-    for (search, outcome, totals) in [
+    let run = walks();
+    let expected = run.claim().request();
+    let bytes = run.encode().unwrap();
+    let original: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut inner: Value = serde_json::from_str(original["claim"].as_str().unwrap()).unwrap();
+    let walk = inner["request"]["search"]["data"].as_object_mut().unwrap();
+    assert_eq!(walk.remove("selected_walk"), Some(Value::Null));
+    for (key, value) in [
+        ("claim", json!(inner.to_string())),
         (
-            Search::Dfid { bound },
-            finished,
-            ClosingTotals::Dfid(counts),
+            "claim",
+            json!(
+                original["claim"]
+                    .as_str()
+                    .unwrap()
+                    .replacen("{", "{\"version\":2,", 1)
+            ),
         ),
-        (Search::Bfs, stopped, ClosingTotals::Unavailable),
+        ("version", json!(99)),
+        ("report", json!("passed")),
+        (
+            "registers",
+            json!({"kind":"recorded","entries":[[3,5],[3,7]]}),
+        ),
+        ("registers", json!({"kind":"unchanged","extra":1})),
+        ("seen_states", json!({"kind":"verify"})),
+        ("seen_states", json!({"kind":"not_tracked","states":[]})),
     ] {
-        let mut run = pending(&tree);
-        run.request.search = search;
-        run.lookups.seen = CompiledSeenStates::Supplied(vec![vec![tree.int(42)]]);
-        let result = run
-            .in_process(|request| warpspec_host::claim_bytes(request, outcome.clone()))
-            .unwrap();
-        assert_eq!(result.claim.unverified_totals(), totals);
-        assert_eq!(result.claim.outcome(), &outcome);
-        let CompiledSeenStates::Supplied(states) = result.lookups.seen else {
-            panic!("lost states")
-        };
-        assert_eq!(states.len(), 1);
-        assert!(tree.eq(&states[0][0], &tree.int(42)).unwrap());
+        let mut bad = original.clone();
+        bad[key] = value;
+        reject(expected, &serde_json::to_vec(&bad).unwrap());
     }
+    reject(expected, &bytes[..bytes.len() - 1]);
+    reject(expected, &[bytes.clone(), bytes.clone()].concat());
+    reject(expected, original["claim"].as_str().unwrap().as_bytes());
+    let mut wrong = expected.clone();
+    wrong.deadlock = true;
+    reject(&wrong, &bytes);
+    #[cfg(unix)]
+    assert!(runner::child(expected, &mut output(&bytes, 1)).is_err());
 }

@@ -2603,12 +2603,20 @@ where
 }
 
 /// Record admissions in generation order, not in fingerprint table order
-struct Discoveries<P: Spec> {
+pub(crate) struct Discoveries<P: Spec> {
     ids: std::collections::HashMap<P::Fp, u64>,
     states: Vec<P::St>,
 }
 
 impl<P: Spec> Discoveries<P> {
+    pub(crate) fn new() -> Self {
+        Self { ids: Default::default(), states: vec![] }
+    }
+
+    pub(crate) fn into_words(self) -> Vec<Vec<u64>> {
+        self.states.into_iter().map(|s| s.as_ref()[..P::words()].to_vec()).collect()
+    }
+
     fn admit(&mut self, state: P::St) -> warpspec_abi::wire::claim::Candidate {
         use std::collections::hash_map::Entry;
         use warpspec_abi::wire::claim::{Admission, Candidate};
@@ -2664,6 +2672,7 @@ fn violations<P: Spec>(
 }
 
 pub(crate) fn original_search<P: Spec>(
+    seen: &mut Discoveries<P>,
     request: &warpspec_abi::wire::claim::Request,
 ) -> Result<warpspec_abi::wire::claim::SearchExit> {
     use crate::generated::{InitEffects, rt_begin};
@@ -2693,10 +2702,6 @@ pub(crate) fn original_search<P: Spec>(
             InitEffects::InOrder
         },
     )?;
-    let mut seen = Discoveries::<P> {
-        ids: Default::default(),
-        states: vec![],
-    };
     let mut history = History {
         roots: vec![],
         rows: vec![],
@@ -2729,7 +2734,10 @@ pub(crate) fn original_search<P: Spec>(
                 continue;
             }
         }
-        for which in violations::<P>(mode, true, &state)? {
+        let Ok(checks) = violations::<P>(mode, true, &state) else {
+            return Ok(refusal("missing initial invariant evidence", crate::init_order::claim_progress::<P>(mode, ordinal + 1, seen.states.len())));
+        };
+        for which in checks {
             let failure = InitialCheck::Invariant {
                 which,
                 fate: Fate::Kept,
@@ -2889,7 +2897,14 @@ pub(crate) fn original_search<P: Spec>(
         if let Some(failure) = stop {
             let exit = ExpansionExit {
                 history,
-                failure: failure?,
+                failure: match failure {
+                    Ok(fault) => fault,
+                    Err(_) => {
+                        let delta = ExpansionDelta::from_visit(emitted, 0, (seen.states.len() - before) as u64, VisitEnd::Inserted);
+                        let progress = delta.and_then(|d| frontier.as_mut()?.expand(d)).map_or(Progress::Unavailable, Progress::WorkerStop);
+                        return Ok(refusal("missing successor invariant evidence", progress));
+                    }
+                },
             };
             return Ok(if mode == CheckMode::Continue {
                 SearchExit::Continue(ContinueExit::Interrupted {
