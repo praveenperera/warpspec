@@ -554,9 +554,8 @@ fn opaque() -> AdmissionError {
     ))
 }
 
-/// Every expression and LET group of the frozen program an active check or a split action may
-/// resolve to, by id: the operators' bodies, Init, Next, the cfg's INVARIANTs and the
-/// PROPERTIES' parts, with everything they hold
+/// Index expressions in operator bodies, checked plan roots and property parts by ID
+/// and nonempty LET groups by the ID of their first definition body
 pub(crate) fn program_nodes(
     program: &FrozenProgram,
 ) -> (HashMap<ExprId, &Expr>, HashMap<ExprId, &LetGroup>) {

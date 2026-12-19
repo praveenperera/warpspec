@@ -1334,3 +1334,498 @@ Post == PrintT(ToTrace(CounterExample))";
     assert_eq!(prints(&r), ["<<[x |-> 0], [x |-> 1]>>"]);
     assert_eq!(ran(&r), held(&["Post"]));
 }
+
+mod compiled {
+    use super::*;
+    use warpspec_abi::wire::claim::{
+        Acceptance, Admission, BfsExit, Candidate, Check, ContinueExit, Edge, Emission, ExitClaim,
+        Expansion, FinishedCounts, History, InitExit, InitFault, InitTail, InitialCheck, Lasso,
+        LassoExit, Node, Occurrence, Predicate, SearchExit, TemporalStatus, Visit,
+    };
+    use warpspec_interp::{
+        CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, CompilerInput,
+        EffectGrant,
+    };
+
+    fn run(
+        name: &str,
+        body: &str,
+        cfg: &str,
+        continued: bool,
+        make: impl FnOnce(&CompilerInput<'_>) -> SearchExit + Send,
+    ) -> Result<FinalReport, Stop> {
+        let dir = Dir(std::env::temp_dir().join(format!("claim-{}-{name}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let spec = dir.0.join(format!("{name}.tla"));
+        let conf = spec.with_extension("cfg");
+        std::fs::write(
+            &spec,
+            format!("---- MODULE {name} ----\nEXTENDS TLC, Naturals\nVARIABLE x\n{body}\n====\n"),
+        )
+        .unwrap();
+        std::fs::write(&conf, cfg).unwrap();
+        startup(
+            &spec,
+            &conf,
+            RunConfig::recorded(
+                Options {
+                    continue_search: continued,
+                    ..Options::default()
+                },
+                Limits::default(),
+            ),
+            |out| {
+                let StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search")
+                };
+                let snapshot = ready.snapshot().unwrap().clone();
+                let input = snapshot
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Runtime,
+                    )))
+                    .unwrap();
+                let bound = ready.bind_input(&input).unwrap();
+                let claim = ExitClaim::new(ready.claim_request(&bound)?, make(&input)).unwrap();
+                let registers =
+                    CompiledRegisters::Unused(ready.prove_unused().expect("no register reads"));
+                let seen = CompiledSeenStates::Unused(ready.prove_unused().expect("no seen reads"));
+                let exit = ready.bind_claim(&bound, claim, registers, seen)?;
+                let (searched, verified) = ready.accept_claim(exit)?;
+                searched.finish(verified)
+            },
+        )
+    }
+
+    fn root(x: u64) -> Candidate {
+        Candidate {
+            state: vec![x],
+            admission: Admission::New,
+        }
+    }
+
+    fn self_loop() -> History {
+        History {
+            roots: vec![root(0)],
+            rows: vec![Expansion {
+                parent: 0,
+                visit: Visit::Dequeue,
+                emissions: vec![Emission {
+                    occurrence: Occurrence {
+                        slot: 0,
+                        cursor: vec![],
+                        copy: 0,
+                    },
+                    candidate: Candidate {
+                        state: vec![0],
+                        admission: Admission::Seen { discovery: 0 },
+                    },
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn continued_pass_requires_recorded_totals_even_when_the_queue_is_empty() {
+        for recorded in [false, true] {
+            let result = run(
+                "Continued",
+                "Init == x = 0\nNext == x' = x",
+                "INIT Init NEXT Next",
+                true,
+                |_| {
+                    let counts = if recorded {
+                        FinishedCounts::Recorded(self_loop())
+                    } else {
+                        FinishedCounts::Unavailable(self_loop())
+                    };
+                    SearchExit::Continue(ContinueExit::Finished {
+                        violations: vec![],
+                        counts,
+                    })
+                },
+            );
+            if recorded {
+                let report = result.unwrap().report;
+                assert_eq!(report.verdict, Verdict::Passed);
+                assert_eq!(
+                    (
+                        report.stats.generated,
+                        report.stats.distinct,
+                        report.stats.queue
+                    ),
+                    (2, 1, 0)
+                );
+            } else {
+                assert!(matches!(result, Err(Stop::Unsupported(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn initial_ordinal_precedes_alias_and_startup_prints_once() {
+        for omit_first in [true, false] {
+            let r = run(
+                "Ordinal",
+                r#"ASSUME PrintT(17)
+Init == x \in {0,1}
+Next == x' = x
+Inv == x = 0
+Show == [n |-> x]"#,
+                "INIT Init NEXT Next INVARIANT Inv ALIAS Show",
+                false,
+                |_| {
+                    let checked = if omit_first {
+                        vec![root(1)]
+                    } else {
+                        vec![root(0), root(1)]
+                    };
+                    SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+                        checked,
+                        tail: InitTail::Immediate,
+                        failure: InitFault::Check(InitialCheck::Invariant {
+                            which: Check {
+                                index: 0,
+                                name: "Inv".to_owned().try_into().unwrap(),
+                            },
+                            fate: warpspec_abi::check_order::Fate::Kept,
+                            predicate: Predicate::Violated {},
+                        }),
+                    }))
+                },
+            );
+            if omit_first {
+                assert!(
+                    matches!(r,Err(Stop::UnsupportedAfterStartup{startup,..}) if startup==[["17"]])
+                );
+            } else {
+                let r = r.unwrap();
+                assert_eq!(
+                    r.report.verdict,
+                    Verdict::Violated {
+                        invariant: "Inv".into()
+                    }
+                );
+                assert_eq!(rows(&r), ["n = 1"]);
+                assert_eq!(prints(&r), ["17"]);
+            }
+        }
+    }
+
+    #[test]
+    fn lasso_needs_a_real_accepting_product_walk() {
+        for change in ["tableau", "property", "acceptance", "valid"] {
+            let r = run(
+                "CycleProof",
+                "Init == x = 0\nNext == x' = x\nLive == <> (x = 1)\nShow == [n |-> x]",
+                "INIT Init NEXT Next PROPERTY Live ALIAS Show",
+                false,
+                |input| {
+                    let check = &input.temporal.as_ref().unwrap().schedule.checks[0];
+                    let index = check
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .position(|(i, n)| n.init && n.succ.contains(&i))
+                        .unwrap();
+                    let acceptance = if check.accept.is_empty() != (change == "acceptance") {
+                        Acceptance::Unconditional {}
+                    } else {
+                        Acceptance::Sets {
+                            witnesses: vec![0; check.accept.len().max(1)],
+                        }
+                    };
+                    SearchExit::Bfs(BfsExit::Lasso(LassoExit {
+                        history: self_loop(),
+                        status: TemporalStatus::Complete,
+                        lasso: Lasso {
+                            property: Check {
+                                index: u32::from(change == "property"),
+                                name: "Live".to_owned().try_into().unwrap(),
+                            },
+                            initial: 0,
+                            nodes: vec![Node {
+                                state: vec![0],
+                                tableau: if change == "tableau" {
+                                    u32::MAX
+                                } else {
+                                    u32::try_from(index).unwrap()
+                                },
+                                edge: Edge::Stutter {},
+                            }],
+                            close_to: 0,
+                            acceptance,
+                        },
+                    }))
+                },
+            );
+            if change == "valid" {
+                let r = r.unwrap();
+                assert!(
+                    matches!(r.report.verdict,Verdict::LivenessViolated{ref property,ref lasso} if property=="Live" && lasso.stem==0 && lasso.cycle==1)
+                );
+                assert_eq!(rows(&r), ["n = 0"]);
+            } else {
+                assert!(matches!(r, Err(Stop::Unsupported(_))), "{change}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pruned_successor_is_not_a_discovery_and_keeps_its_raw_value() {
+        use warpspec_abi::{
+            check_order::Fate,
+            wire::claim::{ExpansionExit, ExpansionFault, SuccessorCheck},
+        };
+        for pruned in [false, true] {
+            let result = run(
+                "PrunedProof",
+                "Init == x = 0\nNext == x' = 1\nKeep == x = 0\nInv == x = 0\nShow == [n |-> x]",
+                "INIT Init NEXT Next CONSTRAINT Keep INVARIANT Inv ALIAS Show",
+                false,
+                |_| {
+                    let mut history = self_loop();
+                    history.rows[0].emissions[0].candidate = Candidate {
+                        state: vec![1],
+                        admission: if pruned {
+                            Admission::Pruned
+                        } else {
+                            Admission::New
+                        },
+                    };
+                    let failure = ExpansionFault::Check(SuccessorCheck::Invariant {
+                        which: Check {
+                            index: 0,
+                            name: "Inv".to_owned().try_into().unwrap(),
+                        },
+                        fate: if pruned { Fate::Pruned } else { Fate::Kept },
+                        predicate: Predicate::Violated {},
+                    });
+                    SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+                        history,
+                        failure,
+                    }))
+                },
+            );
+            if pruned {
+                let r = result.unwrap();
+                assert_eq!(
+                    r.report.verdict,
+                    Verdict::Violated {
+                        invariant: "Inv".into()
+                    }
+                );
+                assert_eq!((r.report.stats.generated, r.report.stats.distinct), (2, 1));
+                assert_eq!(rows(&r), ["n = 0", "n = 1"]);
+            } else {
+                assert!(matches!(result, Err(Stop::Unsupported(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn a_raised_invariant_needs_its_site_and_class() {
+        use warpspec_abi::{check_order::Fate, wire::claim::Fault};
+        for (site, raised) in [
+            (4, RaisedKind::Assert),
+            (0, RaisedKind::Module),
+            (0, RaisedKind::Assert),
+        ] {
+            let result = run(
+                "RaisedProof",
+                "Init == x = 0\nNext == x' = x\nInv == Assert(x = 1, \"bad\")",
+                "INIT Init NEXT Next INVARIANT Inv",
+                false,
+                |_| {
+                    SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+                        checked: vec![root(0)],
+                        tail: InitTail::Immediate,
+                        failure: InitFault::Check(InitialCheck::Invariant {
+                            which: Check {
+                                index: 0,
+                                name: "Inv".to_owned().try_into().unwrap(),
+                            },
+                            fate: Fate::Kept,
+                            predicate: Predicate::Raised {
+                                fault: Fault { site, raised },
+                            },
+                        }),
+                    }))
+                },
+            );
+            if site == 0 && raised == RaisedKind::Assert {
+                let report = result.unwrap().report;
+                assert!(
+                    matches!(report.verdict,Verdict::InvariantError{ref invariant,..} if invariant=="Inv")
+                );
+                assert_eq!((report.stats.generated, report.stats.distinct), (1, 1));
+            } else {
+                assert!(matches!(result, Err(Stop::Unsupported(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_successor_needs_its_build_and_assignment_mask() {
+        use warpspec_abi::wire::claim::{ExpansionExit, ExpansionFault, PartialState};
+        for valid in [false, true] {
+            let result = run(
+                "PartialProof",
+                "VARIABLE y\nInit == x = 0 /\\ y = 2\nNext == x' = 1",
+                "INIT Init NEXT Next",
+                false,
+                |_| {
+                    let mut history = self_loop();
+                    history.roots[0].state.push(2);
+                    let occurrence = history.rows[0].emissions.remove(0).occurrence;
+                    let failure = ExpansionFault::SuccessorUnassigned {
+                        occurrence,
+                        state: PartialState {
+                            words: if valid {
+                                vec![Some(1), None]
+                            } else {
+                                vec![None, Some(1)]
+                            },
+                        },
+                    };
+                    SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+                        history,
+                        failure,
+                    }))
+                },
+            );
+            if valid {
+                let report = result.unwrap().report;
+                assert!(matches!(
+                    report.verdict,
+                    Verdict::NextError {
+                        cause: warpspec_interp::NextCause::Incomplete,
+                        ..
+                    }
+                ));
+                assert_eq!((report.stats.generated, report.stats.distinct), (2, 1));
+            } else {
+                assert!(matches!(result, Err(Stop::Unsupported(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn possible_needs_the_search_register_even_without_a_postcondition() {
+        use warpspec_abi::search_counts::WorkerStop;
+        use warpspec_interp::{Registers, StartupRegister};
+        let dir = Dir(std::env::temp_dir().join(format!("claim-possible-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let spec = dir.0.join("CanReach.tla");
+        let cfg = spec.with_extension("cfg");
+        std::fs::write(&spec,"---- MODULE CanReach ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nZero == x = 0\n====").unwrap();
+        std::fs::write(&cfg, "INIT Init NEXT Next _POSSIBLE Zero").unwrap();
+        for supply in [false, true] {
+            let result = startup(
+                &spec,
+                &cfg,
+                RunConfig::recorded(Options::default(), Limits::default()),
+                |out| {
+                    let StartupOutcome::Ready(ready) = out else {
+                        panic!("expected search")
+                    };
+                    assert!(ready.prove_unused::<Registers>().is_none());
+                    let snapshot = ready.snapshot().unwrap().clone();
+                    let input = snapshot
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Runtime,
+                        )))
+                        .unwrap();
+                    let bound = ready.bind_input(&input).unwrap();
+                    let claim = ExitClaim::new(
+                        ready.claim_request(&bound)?,
+                        SearchExit::Bfs(BfsExit::Finished(WorkerStop {
+                            initial: 1,
+                            generated: 2,
+                            distinct: 1,
+                            queue: 0,
+                            diameter: 1,
+                        })),
+                    )
+                    .unwrap();
+                    let tree = &input.startup.tree;
+                    let registers = if supply {
+                        let counts = tree
+                            .record(vec![(tree.names().name("Zero"), tree.int(2))])
+                            .unwrap();
+                        vec![(StartupRegister::Named("s:_possible".into()), counts)]
+                    } else {
+                        vec![]
+                    };
+                    let exit = ready.bind_claim(
+                        &bound,
+                        claim,
+                        CompiledRegisters::Supplied(registers),
+                        CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    )?;
+                    let (searched, verified) = ready.accept_claim(exit)?;
+                    searched.finish(verified)
+                },
+            );
+            if supply {
+                let r = result.unwrap();
+                assert_eq!(r.report.verdict, Verdict::Passed);
+                let Postconditions::Ran { outcomes } = r.finalized.postconditions else {
+                    panic!("expected possible check")
+                };
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].held, PostconditionHeld::True);
+            } else {
+                assert!(matches!(result, Err(Stop::Unsupported(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn the_orbit_keeps_its_first_raw_representative() {
+        use warpspec_abi::wire::claim::{ExpansionExit, ExpansionFault};
+        for swap in [false, true] {
+            let result = run(
+                "OrbitProof",
+                r#"CONSTANTS a,b
+Sym == Permutations({a,b})
+Init == x = b \/ x = a
+Next == x # x /\ x' = x
+Show == [n |-> x]"#,
+                "CONSTANTS a = a b = b INIT Init NEXT Next SYMMETRY Sym ALIAS Show",
+                false,
+                |input| {
+                    let model = |name: &str| {
+                        (3u64 << 32) | u64::from(input.startup.tree.names().name(name).rank())
+                    };
+                    let (first, second) = if swap { ("a", "b") } else { ("b", "a") };
+                    let history = History {
+                        roots: vec![
+                            root(model(first)),
+                            Candidate {
+                                state: vec![model(second)],
+                                admission: Admission::Seen { discovery: 0 },
+                            },
+                        ],
+                        rows: vec![Expansion {
+                            parent: 0,
+                            visit: Visit::Dequeue,
+                            emissions: vec![],
+                        }],
+                    };
+                    SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+                        history,
+                        failure: ExpansionFault::Deadlock,
+                    }))
+                },
+            );
+            if swap {
+                assert!(matches!(result, Err(Stop::Unsupported(_))));
+            } else {
+                let r = result.unwrap();
+                assert_eq!(r.report.verdict, Verdict::Deadlock);
+                assert_eq!((r.report.stats.generated, r.report.stats.distinct), (2, 1));
+                assert_eq!(rows(&r), ["x = b"]);
+            }
+        }
+    }
+}

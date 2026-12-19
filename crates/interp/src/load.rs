@@ -510,7 +510,7 @@ pub struct Options {
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub max_set_size: u64,
     /// A finalizer the caller runs after a breadth-first check consumes the worker
-    /// counterexample or its register writes ([`LoadMode::Bfs`]; a run that finalizes in the
+    /// counterexample or its register writes (breadth-first search; a run that finalizes in the
     /// interpreter reads its cfg instead)
     pub counterexample: bool,
     /// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
@@ -648,7 +648,7 @@ pub(crate) enum LoadMode {
     /// ([`Options::counterexample`])
     Bfs,
     /// Breadth-first search whose finalizers are the cfg's own, run in the interpreter
-    /// ([`crate::run`]): a POSTCONDITION reads the counterexample. It checks no `_POSSIBLE`
+    /// ([`crate::run`]): a POSTCONDITION reads the counterexample after possible checks
     Finalized,
     /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses,
     /// whose draws start from `seed` where the simulator knows it
@@ -703,7 +703,9 @@ fn load_inner(
     })?;
     // only plain breadth-first search evaluates `_POSSIBLE` witnesses and reports their counts;
     // conformance, simulation, and `--continue` must refuse `_POSSIBLE` rather than skip witness checks
-    let allow_possible = mode == LoadMode::Bfs && !opts.continue_search && !opts.simulate_mode;
+    let allow_possible = matches!(mode, LoadMode::Bfs | LoadMode::Finalized)
+        && !opts.continue_search
+        && !opts.simulate_mode;
     if !allow_possible && !cfg.possible.is_empty() {
         return Err(unsupported("the cfg's _POSSIBLE"));
     }
@@ -4057,12 +4059,12 @@ impl<'a> Loader<'a> {
         // land in TLC's order around the error and behavior headers
         let named = alias.is_some() || !postconditions.is_empty() || possible_checks.is_some();
         let finalizes = match mode {
-            LoadMode::Finalized if opts.continue_search => {
+            LoadMode::Finalized if opts.continue_search && named => {
                 return Err(unsupported(
                     "an ALIAS or POSTCONDITION after a search that continues past its failures",
                 ));
             }
-            LoadMode::Finalized => true,
+            LoadMode::Finalized => !opts.continue_search,
             LoadMode::Bfs => {
                 !opts.continue_search && opts.finalizers == FinalizerOwner::Interpreter
             }
@@ -6007,7 +6009,7 @@ mod tests {
 /// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FinalizerOwner {
-    /// The check, on its own machine, in TLC's order ([`crate::finalize`])
+    /// The check, on its own machine, in TLC's order
     #[default]
     Interpreter,
     /// The caller, which orders them after finalizers of its own (`_POSSIBLE`, `-dumpTrace`)

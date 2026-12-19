@@ -391,7 +391,7 @@ impl Finalizers {
         })
     }
 
-    /// The definition bodies of every configured ALIAS and POSTCONDITION when all resolve,
+    /// All configured ALIAS, POSTCONDITION and possible-check bodies when all resolve,
     /// used only to prove a lookup unused across the whole finalization phase
     pub(crate) fn resolved_roots(prog: &Program) -> Option<Vec<&Expr>> {
         let mut roots = Vec::new();
@@ -399,6 +399,11 @@ impl Finalizers {
             // a name the cfg gives that defines nothing proves nothing
             roots.push(&prog.hir.ops[root.op()?].body);
         }
+        roots.extend(
+            prog.possible_checks
+                .iter()
+                .map(|p| &prog.hir.ops[p.check].body),
+        );
         Some(roots)
     }
 

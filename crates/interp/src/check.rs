@@ -22,6 +22,10 @@ use warpspec_abi::trace_recovery::{
     RecoveryPhase, StepEvidence, TraceFailure, TraceRecoveryOutcome,
 };
 use warpspec_abi::{RaisedKind, ViolationKind};
+use warpspec_abi::{
+    search_counts::{ClosingTotals, WorkerStop},
+    wire::claim,
+};
 use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
@@ -619,12 +623,7 @@ pub enum PossibleRegisters {
 /// The register TLC's `_Possible` module counts its predicates in
 pub const POSSIBLE_REGISTER: &str = "s:_possible";
 
-/// The temporal PROPERTIES of a spec whose cfg has a SYMMETRY, as the generator lists them
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnderSymmetry {
-    /// The PROPERTIES with a check that needs a tableau, in the cfg's order
-    pub tableau: Vec<String>,
-}
+pub use warpspec_sema::startup::UnderSymmetry;
 
 /// Why a check did not finish here
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -790,6 +789,16 @@ enum Admitted {
     New(u32),
     Seen(u32),
 }
+impl Admitted {
+    fn disposition(&self) -> claim::Admission {
+        match self {
+            Self::New(_) => claim::Admission::New,
+            Self::Seen(j) => claim::Admission::Seen {
+                discovery: u64::from(*j),
+            },
+        }
+    }
+}
 
 /// The kept states, told apart by their keys: a table of their ids, by key hash
 #[derive(Default)]
@@ -882,6 +891,500 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verification {
+    Searching,
+    Failure,
+    Lasso,
+}
+
+/// Evidence that is still pending until the search reaches its actual stop
+pub(crate) struct ClaimReplay {
+    claim: claim::ExitClaim,
+    expected: WorkerStop,
+    atoms: Vec<Atom>,
+    registers: Option<HashMap<crate::eval::Register, Value>>,
+    seen: Option<HashSet<Vec<Value>>>,
+    roots: usize,
+    rows: usize,
+    emitted: usize,
+    cursor: Option<(u32, u64)>,
+    phase: Cell<Verification>,
+}
+
+fn mismatch() -> Fault {
+    Fault::unsupported("compiled evidence differs from the started interpreter")
+}
+
+fn require(ok: bool) -> R<()> {
+    ok.then_some(()).ok_or_else(mismatch)
+}
+
+impl ClaimReplay {
+    pub(crate) fn new(
+        claim: claim::ExitClaim,
+        atoms: Vec<Atom>,
+        registers: Option<HashMap<crate::eval::Register, Value>>,
+        seen: Option<HashSet<Vec<Value>>>,
+    ) -> Result<Self, Stop> {
+        use claim::{BfsExit, ContinueExit, FinishedCounts, SearchExit};
+        let ClosingTotals::Bfs(expected) = claim.unverified_totals() else {
+            return Err(stop(mismatch()));
+        };
+        match claim.outcome() {
+            SearchExit::Bfs(
+                BfsExit::Finished(_)
+                | BfsExit::InitFailure(_)
+                | BfsExit::ExpansionFailure(_)
+                | BfsExit::Lasso(_),
+            ) => {}
+            SearchExit::Continue(ContinueExit::Finished {
+                violations,
+                counts: FinishedCounts::Recorded(_),
+            }) if violations.is_empty() => {}
+            _ => return Err(stop(mismatch())),
+        }
+        Ok(Self {
+            expected,
+            atoms,
+            claim,
+            registers,
+            seen,
+            roots: 0,
+            rows: 0,
+            emitted: 0,
+            cursor: None,
+            phase: Cell::new(Verification::Searching),
+        })
+    }
+
+    fn tape(&self) -> Option<(&[claim::Candidate], &[claim::Expansion])> {
+        use claim::{BfsExit, ContinueExit, FinishedCounts, SearchExit};
+        let h = match self.claim.outcome() {
+            SearchExit::Bfs(BfsExit::InitFailure(i)) => return Some((&i.checked, &[])),
+            SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => &e.history,
+            SearchExit::Bfs(BfsExit::Lasso(l)) => &l.history,
+            SearchExit::Continue(ContinueExit::Finished {
+                counts: FinishedCounts::Recorded(h),
+                ..
+            }) => h,
+            _ => return None,
+        };
+        Some((&h.roots, &h.rows))
+    }
+
+    fn row(&mut self, parent: u32) -> R<()> {
+        if let Some((roots, rows)) = self.tape() {
+            require(
+                self.roots == roots.len()
+                    && self.row_complete(rows)
+                    && rows
+                        .get(self.rows)
+                        .is_some_and(|row| row.parent == u64::from(parent)),
+            )?;
+        }
+        self.rows += 1;
+        self.emitted = 0;
+        self.cursor = None;
+        Ok(())
+    }
+
+    fn row_complete(&self, rows: &[claim::Expansion]) -> bool {
+        self.rows == 0
+            || rows
+                .get(self.rows - 1)
+                .is_some_and(|row| row.emissions.len() == self.emitted)
+    }
+
+    fn occurrence(&mut self, split: u64, expected: &claim::Occurrence) -> R<()> {
+        let slot = u32::try_from(split).map_err(|_| mismatch())?;
+        let ordinal = match self.cursor {
+            Some((previous, next)) if previous == slot => next,
+            Some((previous, _)) if previous > slot => return Err(mismatch()),
+            _ => 0,
+        };
+        require(
+            expected.slot == slot
+                && expected.copy == 0
+                && if ordinal == 0 {
+                    expected.cursor.is_empty()
+                } else {
+                    expected.cursor == [ordinal]
+                },
+        )?;
+        self.cursor = Some((slot, ordinal.checked_add(1).ok_or_else(mismatch)?));
+        Ok(())
+    }
+
+    fn candidate(
+        &mut self,
+        state: State<'_>,
+        split: Option<u64>,
+        admission: claim::Admission,
+    ) -> R<()> {
+        let Some((roots, rows)) = self.tape() else {
+            if split.is_none() {
+                require((self.roots as u64) < self.expected.initial)?;
+                self.roots += 1;
+            }
+            return Ok(());
+        };
+        let (candidate, occurrence) = match split {
+            None => (roots.get(self.roots).ok_or_else(mismatch)?, None),
+            Some(_) => {
+                let e = rows
+                    .get(self.rows.checked_sub(1).ok_or_else(mismatch)?)
+                    .and_then(|r| r.emissions.get(self.emitted))
+                    .ok_or_else(mismatch)?;
+                (&e.candidate, Some(e.occurrence.clone()))
+            }
+        };
+        require(
+            candidate.admission == admission
+                && self.same_words(state.values(), &candidate.state)?,
+        )?;
+        if let (Some(split), Some(o)) = (split, occurrence) {
+            self.occurrence(split, &o)?;
+            self.emitted += 1;
+        } else {
+            self.roots += 1;
+        }
+        Ok(())
+    }
+
+    fn evidence(&self, s: &Search<'_, '_>) -> R<()> {
+        self.evidence_at(s, crate::finalize::search_counts(s.m, &s.stats))
+    }
+
+    fn evidence_at(&self, s: &Search<'_, '_>, c: SearchCounts) -> R<()> {
+        if let Some((roots, rows)) = self.tape() {
+            require(
+                self.roots == roots.len() && self.rows == rows.len() && self.row_complete(rows),
+            )?;
+        }
+        let t = self.expected;
+        require(
+            (t.initial, t.generated, t.distinct, t.queue, t.diameter)
+                == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
+        )?;
+        if let Some(regs) = &self.registers {
+            require(*regs == *s.m.regs.borrow())?;
+        }
+        if let Some(seen) = &self.seen {
+            require(
+                seen.len() == s.nodes.len()
+                    && s.nodes.iter().all(|n| seen.contains(n.state.as_ref())),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn lasso(
+        &self,
+        s: &Search<'_, '_>,
+        g: &Recorder<'_>,
+        property: &str,
+        states: &LassoStates,
+    ) -> R<()> {
+        use warpspec_tableau::product::{Literal, Site};
+        let claim::SearchExit::Bfs(claim::BfsExit::Lasso(exit)) = self.claim.outcome() else {
+            return Err(mismatch());
+        };
+        self.evidence(s)?;
+        let l = &exit.lasso;
+        let check = g
+            .plan
+            .checks
+            .get(l.property.index as usize)
+            .ok_or_else(mismatch)?;
+        require(
+            exit.status == claim::TemporalStatus::Complete
+                && check.property == property
+                && l.property.name.as_str() == property
+                && g.plan.checks.iter().position(|c| c.property == property)
+                    == Some(l.property.index as usize)
+                && l.close_to == states.stem as u64
+                && l.nodes.len() == states.states.len(),
+        )?;
+        let t = &check.tableau;
+        let mut ids = Vec::new();
+        for (state, node) in states.states.iter().zip(&l.nodes) {
+            require(self.same_words(state.iter(), &node.state)?)?;
+            let id = g
+                .states
+                .iter()
+                .position(|v| v == state)
+                .ok_or_else(mismatch)?;
+            ids.push(u32::try_from(id).map_err(|_| mismatch())?);
+        }
+        let root = exit
+            .history
+            .roots
+            .get(usize::try_from(l.initial).map_err(|_| mismatch())?)
+            .ok_or_else(mismatch)?;
+        require(root.admission == claim::Admission::New && g.init.contains(&ids[0]))?;
+        let mut cycle = Vec::new();
+        for (i, node) in l.nodes.iter().enumerate() {
+            let next = if i + 1 == ids.len() {
+                states.stem
+            } else {
+                i + 1
+            };
+            let (from, to) = (ids[i], ids[next]);
+            // a VIEW can keep parallel edges to one key with different atom values
+            let mut edges = g
+                .edges(from)
+                .filter(|&e| g.dst[e] == to && g.reaches_own(e));
+            let edge = edges.next().ok_or_else(mismatch)?;
+            require(edges.next().is_none())?;
+            match &node.edge {
+                claim::Edge::Stutter {} => require(from == to)?,
+                claim::Edge::Real { occurrence } => {
+                    let row = exit.history.rows.get(from as usize).ok_or_else(mismatch)?;
+                    require(row.emissions.iter().any(|e| {
+                        e.occurrence == *occurrence
+                            && e.candidate.state == l.nodes[next].state
+                            && matches!(
+                                e.candidate.admission,
+                                claim::Admission::New | claim::Admission::Seen { .. }
+                            )
+                    }))?;
+                }
+            }
+            let q = t.nodes.get(node.tableau as usize).ok_or_else(mismatch)?;
+            require((i != 0 || q.init) && q.succ.contains(&(l.nodes[next].tableau as usize)))?;
+            for &raw in &q.lits {
+                let lit = Literal::decode(raw);
+                require(lit.holds(|a| match lit.site(false, |_| false) {
+                    Site::State | Site::Reached => g.state_bit(from, a as usize),
+                    Site::Step => g.step_bit(edge, a as usize),
+                }))?;
+            }
+            if i >= states.stem {
+                cycle.push((from, edge));
+            }
+        }
+        for fair in &g.plan.fair {
+            let taken = cycle.iter().any(|&(_, e)| g.step_bit(e, fair.step));
+            let enabled = |&(id, _)| g.state_bit(id, fair.enabled);
+            require(
+                taken
+                    || !(if fair.strong {
+                        cycle.iter().any(enabled)
+                    } else {
+                        cycle.iter().all(enabled)
+                    }),
+            )?;
+        }
+        match &l.acceptance {
+            claim::Acceptance::Unconditional {} => require(t.accept.is_empty())?,
+            claim::Acceptance::Sets { witnesses } => {
+                require(witnesses.len() == t.accept.len())?;
+                for (&i, set) in witnesses.iter().zip(&t.accept) {
+                    let node = l
+                        .nodes
+                        .get(usize::try_from(i).map_err(|_| mismatch())?)
+                        .ok_or_else(mismatch)?;
+                    require(i >= l.close_to && set.contains(&(node.tableau as usize)))?;
+                }
+            }
+        }
+        self.phase.set(Verification::Lasso);
+        Ok(())
+    }
+
+    fn generation(&mut self, split: Option<u64>) -> R<()> {
+        let claim::SearchExit::Bfs(claim::BfsExit::ExpansionFailure(e)) = self.claim.outcome()
+        else {
+            return Err(mismatch());
+        };
+        let o = match &e.failure {
+            claim::ExpansionFault::Next { occurrence, .. }
+            | claim::ExpansionFault::SuccessorUnassigned { occurrence, .. } => occurrence.clone(),
+            _ => return Err(mismatch()),
+        };
+        self.occurrence(split.ok_or_else(mismatch)?, &o)
+    }
+
+    fn finish(&self, s: &Search<'_, '_>, v: &Verdict) -> R<()> {
+        match self.phase.get() {
+            Verification::Lasso => return require(matches!(v, Verdict::LivenessViolated { .. })),
+            Verification::Failure => {
+                return require(!matches!(
+                    v,
+                    Verdict::Passed | Verdict::LivenessViolated { .. } | Verdict::Continued(_)
+                ));
+            }
+            Verification::Searching => {}
+        }
+        require(
+            matches!(v, Verdict::Passed)
+                && s.m.queue.get() == crate::eval::Queue::Running
+                && matches!(
+                    self.claim.outcome(),
+                    claim::SearchExit::Bfs(claim::BfsExit::Finished(_))
+                        | claim::SearchExit::Continue(claim::ContinueExit::Finished {
+                            counts: claim::FinishedCounts::Recorded(_),
+                            ..
+                        })
+                ),
+        )?;
+        self.evidence(s)
+    }
+
+    fn failure(&self, s: &Search<'_, '_>, f: &Failure) -> R<()> {
+        use claim::{
+            BfsExit, ExpansionFault as X, InitFault, InitialCheck as I, SearchExit,
+            SuccessorCheck as S,
+        };
+        require(self.phase.get() == Verification::Searching)?;
+        self.evidence(s)?;
+        let initial = match self.claim.outcome() {
+            SearchExit::Bfs(BfsExit::InitFailure(i)) => Some(&i.failure),
+            _ => None,
+        };
+        let expansion = match self.claim.outcome() {
+            SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Some(&e.failure),
+            _ => None,
+        };
+        let check = |which: &claim::Check, k: usize, name: &str| {
+            which.index as usize == k && which.name.as_str() == name
+        };
+        let predicate = |p: &claim::Predicate, raised: Option<Raised>| match (p, raised) {
+            (claim::Predicate::Violated {}, None) => true,
+            (claim::Predicate::Raised { fault }, Some(r)) => {
+                fault.site == 0 && r.kind() == Some(fault.raised)
+            }
+            _ => false,
+        };
+        let matches = match (f, initial, expansion) {
+            (Failure::Deadlock(_), _, Some(X::Deadlock)) => true,
+            (
+                Failure::Invariant(k, _, breach),
+                Some(InitFault::Check(I::Invariant {
+                    which,
+                    predicate: p,
+                    ..
+                })),
+                _,
+            )
+            | (
+                Failure::Invariant(k, _, breach),
+                _,
+                Some(X::Check(S::Invariant {
+                    which,
+                    predicate: p,
+                    ..
+                })),
+            ) => {
+                check(which, *k, &s.props.invariants[*k].name)
+                    && predicate(
+                        p,
+                        match breach {
+                            Breach::False => None,
+                            Breach::Error { raised, .. } => Some(*raised),
+                        },
+                    )
+            }
+            (
+                Failure::Property(PropertyKind::Initial, k, _)
+                | Failure::InitPropertyError { k, .. },
+                Some(InitFault::Check(I::Property {
+                    which,
+                    predicate: p,
+                    ..
+                })),
+                _,
+            ) => {
+                check(which, *k, &s.props.init_props[*k].name)
+                    && predicate(
+                        p,
+                        if let Failure::InitPropertyError { raised, .. } = f {
+                            Some(*raised)
+                        } else {
+                            None
+                        },
+                    )
+            }
+            (
+                Failure::Property(PropertyKind::Action, k, _)
+                | Failure::ActionPropertyError { k, .. },
+                _,
+                Some(X::Check(S::ActionProperty {
+                    which,
+                    predicate: p,
+                    ..
+                })),
+            ) => {
+                check(which, *k, &s.props.action_props[*k].name)
+                    && predicate(
+                        p,
+                        if let Failure::ActionPropertyError { raised, .. } = f {
+                            Some(*raised)
+                        } else {
+                            None
+                        },
+                    )
+            }
+            (Failure::Next(b), _, Some(X::SuccessorUnassigned { state, .. })) => {
+                b.cause == NextCause::Incomplete
+                    && b.successor.as_ref().is_some_and(|(values, _)| {
+                        self.partial_matches(values, state).unwrap_or(false)
+                    })
+            }
+            (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
+                !b.cause.constraint()
+                    && b.successor.is_none()
+                    && fault.site == 0
+                    && b.cause.raised() == fault.raised
+            }
+            _ => false,
+        };
+        require(matches)?;
+        self.phase.set(Verification::Failure);
+        Ok(())
+    }
+    fn word_value(&self, word: u64) -> R<Value> {
+        let rank = word & u64::from(u32::MAX);
+        let atom = || self.atoms.get(rank as usize).cloned().ok_or_else(mismatch);
+        match word >> 32 {
+            1 if rank <= 1 => Ok(Value::Bool(rank != 0)),
+            2 => Ok(Value::Str(atom()?)),
+            3 => Ok(Value::Model(atom()?)),
+            _ => {
+                let n = i64::from_ne_bytes(word.to_ne_bytes());
+                require(i32::try_from(n).is_ok())?;
+                Ok(Value::Int(n))
+            }
+        }
+    }
+
+    fn same_words<'a>(
+        &self,
+        mut values: impl Iterator<Item = &'a Value>,
+        words: &[u64],
+    ) -> R<bool> {
+        for &word in words {
+            if values.next() != Some(&self.word_value(word)?) {
+                return Ok(false);
+            }
+        }
+        Ok(values.next().is_none())
+    }
+
+    fn partial_matches(&self, values: &[Option<Value>], state: &claim::PartialState) -> R<bool> {
+        if values.len() != state.words.len() {
+            return Ok(false);
+        }
+        for (v, w) in values.iter().zip(&state.words) {
+            if *v != w.map(|n| self.word_value(n)).transpose()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 struct Search<'m, 'p> {
     /// Random stream at the start of Init, before any state expansion reseeds it
     init_rng: u64,
@@ -925,13 +1428,13 @@ struct Search<'m, 'p> {
     cont: Option<crate::diag::ContinueTracker>,
     /// What a run that finalizes in the interpreter keeps of the trace
     finalizing: Option<Finalizing>,
-    expected_path: Option<Vec<Vec<Value>>>,
+    replay: Option<Box<ClaimReplay>>,
 }
 
 /// Trace finalization and optional raw rows to verify before ALIAS
 pub(crate) struct TraceRequest {
     pub finalizing: Option<Finalizing>,
-    pub expected_path: Option<Vec<Vec<Value>>>,
+    pub replay: Option<Box<ClaimReplay>>,
 }
 
 pub(crate) struct Finalizing {
@@ -1226,7 +1729,7 @@ fn run_with<'a, F: FnMut(Progress)>(
         progress,
         TraceRequest {
             finalizing,
-            expected_path: None,
+            replay: None,
         },
     )
     .map_err(|e| after_startup(m, e))?;
@@ -1320,7 +1823,7 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
         dump,
         cont,
         finalizing: request.finalizing,
-        expected_path: request.expected_path,
+        replay: request.replay,
     };
     let r = {
         let mut publish = progress(&m.prints.borrow(), under_symmetry.as_ref());
@@ -1329,6 +1832,9 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
     // a full table stops the search as the compiled checker's does, which keeps what it
     // printed before then
     if s.full {
+        if s.replay.is_some() {
+            return Err(stop(mismatch()));
+        }
         let startup = m.startup_prints();
         return Err(Stop::TableFull(Printed {
             prints: m.prints.take(),
@@ -1363,8 +1869,17 @@ pub(crate) fn search_started<'a, F: FnMut(Progress)>(
         && let Some((property, lasso, states)) =
             live::check(m, g, Some(&ViewReplay::new(&s))).map_err(stop)?
     {
+        if let Some(a) = &s.replay {
+            a.lasso(&s, g, &property, &states).map_err(stop)?;
+        }
         verdict = Verdict::LivenessViolated { property, lasso };
         ending = ending.map(|_| Ending::Lasso(states));
+    }
+    if let Some(a) = &s.replay {
+        if unreduced.is_some() && matches!(verdict, Verdict::Passed) {
+            return Err(stop(mismatch()));
+        }
+        a.finish(&s, &verdict).map_err(stop)?;
     }
     let mut stats = std::mem::take(&mut s.stats);
     drop(s);
@@ -1427,7 +1942,7 @@ fn unreduced_liveness<'p>(
         dump: None,
         cont: None,
         finalizing: None,
-        expected_path: None,
+        replay: None,
     };
     let was = m.effects.replace(crate::eval::Effects::Deferred(
         crate::eval::Deferral::Unreduced,
@@ -2543,7 +3058,8 @@ impl<'m, 'p> Search<'m, 'p> {
         // the pool it starts searches Next too unless a worker gave a member up
         let mut init_pool: Option<ParPool> = None;
         let invariants_hold = Cell::new(false);
-        let mut fan = (self.checks == Checks::All
+        let mut fan = (self.replay.is_none()
+            && self.checks == Checks::All
             && self.prog.plan.view.is_none()
             && self.perms.is_empty()
             && self.cov.is_none()
@@ -2681,6 +3197,23 @@ impl<'m, 'p> Search<'m, 'p> {
                     if f.partial.is_some() =>
                 {
                     let partial = f.partial.unwrap();
+                    if let Some(a) = &self.replay {
+                        let claim::SearchExit::Bfs(claim::BfsExit::InitFailure(i)) =
+                            a.claim.outcome()
+                        else {
+                            return Err(mismatch());
+                        };
+                        require(
+                            matches!(&i.failure,claim::InitFault::Incomplete(p) if a.partial_matches(&partial.vars,p)?)
+                                && a.roots == i.checked.len(),
+                        )?;
+                        // the wire counts the incomplete emission, the diagnostic excludes it
+                        let mut counts = crate::finalize::search_counts(self.m, &self.stats);
+                        counts.generated = counts.generated.checked_add(1).ok_or_else(mismatch)?;
+                        counts.initial = counts.generated;
+                        a.evidence_at(self, counts)?;
+                        a.phase.set(Verification::Failure);
+                    }
                     let last = (Rc::from(partial.vars), None, false);
                     let t = self.render_with(&[], Some(&last), Head::InitIncomplete)?;
                     if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
@@ -2705,6 +3238,17 @@ impl<'m, 'p> Search<'m, 'p> {
                     ));
                 }
                 fault if fault.is_tlc_error() => {
+                    if let Some(a) = &self.replay {
+                        let claim::SearchExit::Bfs(claim::BfsExit::InitFailure(exit)) =
+                            a.claim.outcome()
+                        else {
+                            return Err(mismatch());
+                        };
+                        require(matches!(&exit.failure,claim::InitFault::Generation(site)
+                            if site.site==0 && Raised::of(&fault).and_then(Raised::kind)==Some(site.raised)))?;
+                        a.evidence(self)?;
+                        a.phase.set(Verification::Failure);
+                    }
                     let message = fault.to_string();
                     if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
                         let mut snap = self.stats.clone();
@@ -2821,7 +3365,8 @@ impl<'m, 'p> Search<'m, 'p> {
 
         let mut buf = vec![None; self.prog.hir.vars.len()];
         let mut depth = 0;
-        let mut par_eligible = self.checks == Checks::All
+        let mut par_eligible = self.replay.is_none()
+            && self.checks == Checks::All
             && self.cov.is_none()
             && self.dump.is_none()
             && self.cont.is_none()
@@ -2925,6 +3470,9 @@ impl<'m, 'p> Search<'m, 'p> {
         buf: &mut Vec<Option<Value>>,
         next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<(Verdict, Option<Trace>)>> {
+        if let Some(a) = &mut self.replay {
+            a.row(i)?;
+        }
         let mut found: Option<Failure> = None;
         let next_level_start = next_level.len();
         let s = self.nodes[i as usize].state.clone();
@@ -2943,6 +3491,9 @@ impl<'m, 'p> Search<'m, 'p> {
             let this = &mut *self;
             let (found, next_level) = (&mut found, &mut *next_level);
             let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
+                if let Some(a) = &this.replay {
+                    require(count < a.expected.generated.saturating_sub(this.stats.generated))?;
+                }
                 count += 1;
                 let saved_rng = prog.uses_random_search.then(|| {
                     let r = m.rng_state();
@@ -3006,6 +3557,9 @@ impl<'m, 'p> Search<'m, 'p> {
         self.stats.queue = (level_len - at - 1 + queued) as u64;
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
+            if let Some(a) = &mut self.replay {
+                a.generation(f.split)?;
+            }
             let (message, cause) = match (f.fault, &f.partial) {
                 (f @ (Fault::EffectRequired | Fault::Unsupported(_)), _) => return Err(f),
                 (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
@@ -4468,11 +5022,19 @@ impl<'m, 'p> Search<'m, 'p> {
             InModel::Pruned => None,
             InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
+        if kept.is_none()
+            && let Some(a) = &mut self.replay
+        {
+            a.candidate(State::Built(&t), None, claim::Admission::Pruned)?;
+        }
         let (at, t) = match kept {
             Some(derived) => {
                 let norm = derived.state.clone();
                 self.room(Some(level))?;
                 let admitted = self.admit(State::Built(&t), derived, None, || None, 1)?;
+                if let Some(a) = &mut self.replay {
+                    a.candidate(State::Built(&t), None, admitted.disposition())?;
+                }
                 let Admitted::New(id) = admitted else {
                     return Ok(Initial::Checked(None));
                 };
@@ -5108,6 +5670,19 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Went::Pruned
         };
+        if let Some(a) = &mut self.replay {
+            a.candidate(
+                State::Held(t),
+                Some(act.split()),
+                match went {
+                    Went::Pruned => claim::Admission::Pruned,
+                    Went::Seen(j) => claim::Admission::Seen {
+                        discovery: u64::from(j),
+                    },
+                    Went::Kept(_) => claim::Admission::New,
+                },
+            )?;
+        }
         let eff_st = match &norm_t {
             Some(v) => St::Full(v),
             None => t.st(),
@@ -5686,6 +6261,9 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Recover before the call-stack replay reads the worker's registers
     fn recover_failure(&self, f: &Failure, empty: bool) -> R<RecoveredTrace> {
+        if let Some(a) = &self.replay {
+            a.failure(self, f)?;
+        }
         let mut path = match f {
             Failure::Deadlock(i) | Failure::Liveness { from: i, .. } => self.path(&At::Kept(*i)),
             Failure::Next(b) => self.path(&At::Kept(b.from)),
@@ -5755,30 +6333,6 @@ impl<'m, 'p> Search<'m, 'p> {
         self.recovered(&path, failure, failure_end(f))
     }
 
-    // recovery can execute ALIAS and POSTCONDITION before the trace is rendered
-    fn verify_path(&self, path: &[Step], last: Option<&[Option<Value>]>) -> R<()> {
-        let Some(expected) = &self.expected_path else {
-            return Ok(());
-        };
-        if expected.len() != path.len() + usize::from(last.is_some())
-            || path
-                .iter()
-                .zip(expected)
-                .any(|(step, state)| !step.0.iter().eq(state))
-            || last.is_some_and(|vars| {
-                !vars
-                    .iter()
-                    .map(Option::as_ref)
-                    .eq(expected[path.len()].iter().map(Some))
-            })
-        {
-            return Err(Fault::Unsupported(
-                "compiled path differs from the first interpreter failure".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Only TLC's own walk can change the registers and print stream
     fn recovered(&self, path: &[Step], failure: TraceFailure, end: CheckEnd) -> R<RecoveredTrace> {
         self.recover_path(path, failure, None, end)
@@ -5802,7 +6356,9 @@ impl<'m, 'p> Search<'m, 'p> {
         partial: Option<(&[Option<Value>], &Label)>,
         end: CheckEnd,
     ) -> R<RecoveredTrace> {
-        self.verify_path(path, partial.map(|(vars, _)| vars))?;
+        if let Some(a) = &self.replay {
+            require(a.phase.get() == Verification::Failure)?;
+        }
         let finalizing = self
             .finalizing
             .as_ref()
@@ -6547,7 +7103,6 @@ impl<'m, 'p> Search<'m, 'p> {
     /// [`Self::render`], with `last` after `path`: the state computing it failed on,
     /// `None` where Init or Next left a variable unassigned, as TLC traces it
     fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
-        self.verify_path(path, last.map(|step| step.0.as_ref()))?;
         let rows: Vec<Row<'_>> = path
             .iter()
             .map(|(s, label, pruned, _)| Row {

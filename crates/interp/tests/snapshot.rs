@@ -314,147 +314,92 @@ fn compiler_input_exposes_canonical_startup_constants_and_registers() {
     assert_eq!(res.report.verdict, Verdict::Passed);
 }
 
-/// ReadyRun::accept_compiled_exit feeds a compiled Passed outcome into SearchedRun::finish so
-/// POSTCONDITION runs on the single-owner interpreter continuation with supplied registers
+/// Only counts and registers reproduced by the started machine may reach a postcondition
 #[test]
 fn compiled_passed_exit_finishes_postcondition_through_ready_run() {
+    use warpspec_abi::{
+        search_counts::WorkerStop,
+        wire::claim::{BfsExit, ExitClaim, SearchExit},
+    };
+    use warpspec_interp::{CompiledRegisters, CompiledSeenStates, StartupRegister};
     let dir = Dir(std::env::temp_dir().join(format!(
         "warpspec_interp_snapshot_{}_compiled_exit",
         std::process::id()
     )));
-    std::fs::create_dir_all(&dir.0).expect("a spec directory");
+    std::fs::create_dir_all(&dir.0).unwrap();
     let spec = dir.0.join("CompPost.tla");
-    let cfg = dir.0.join("CompPost.cfg");
+    let cfg = spec.with_extension("cfg");
     std::fs::write(
         &spec,
-        "---- MODULE CompPost ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
-         Init == x = 0\nNext == x' = x\n\
-         Post == TLCGet(1) = 42 /\\ TLCGet(\"distinct\") = 7\n====\n",
+        r#"---- MODULE CompPost ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 42)
+Init == x = 0
+Next == x' = x
+Post == TLCGet(1) = 42 /\ TLCGet("distinct") = 1
+===="#,
     )
     .unwrap();
-    std::fs::write(&cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n").unwrap();
-    let res = startup(
-        &spec,
-        &cfg,
-        RunConfig::recorded(Options::default(), Limits::default()),
-        |outcome| {
-            let StartupOutcome::Ready(ready) = outcome else {
-                panic!("expected ready run");
-            };
-            let snap = ready.snapshot().expect("snapshot").clone();
-            let input = snap
-                .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
-                .expect("compiler input");
-            let unused_seen = ready
-                .prove_unused::<warpspec_interp::SeenStates>()
-                .expect("postcondition never reads seen states");
-            assert!(
-                ready.prove_unused::<warpspec_interp::Registers>().is_none(),
-                "postcondition reads register 1"
-            );
-            let exit = warpspec_interp::CompiledSearchExit {
-                counts: warpspec_interp::CompiledCounts::AtStop(warpspec_interp::Stats {
-                    distinct: 7,
-                    generated: 11,
+    std::fs::write(&cfg, "INIT Init NEXT Next POSTCONDITION Post").unwrap();
+    for generated in [2, 11, i32::MAX as u64 + 1] {
+        let res = startup(
+            &spec,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run")
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Runtime,
+                    )))
+                    .unwrap();
+                let bound = ready.bind_input(&input).unwrap();
+                assert!(ready.prove_unused::<warpspec_interp::Registers>().is_none());
+                let counts = WorkerStop {
+                    initial: 1,
+                    generated,
+                    distinct: 1,
+                    diameter: 1,
                     queue: 0,
-                    depth: 2,
-                    init: None,
-                    widest_level: 1,
-                    seconds: 0.01,
-                }),
-                diameter: Some(2),
-                outcome: warpspec_interp::CompiledOutcome::Passed,
-                search_prints: Vec::new(),
-                registers: warpspec_interp::CompiledRegisters::Supplied(vec![(
-                    warpspec_interp::StartupRegister::Index(1),
-                    input.startup.tree.int(42),
-                )]),
-                seen_states: warpspec_interp::CompiledSeenStates::Unused(unused_seen),
-                under_symmetry: None,
-            };
-            let (searched, verified) = ready.accept_compiled_exit(exit)?;
-            searched.finish(verified)
-        },
-    )
-    .expect("compiled exit finished cleanly");
-    assert_eq!(res.report.verdict, Verdict::Passed);
-    assert_eq!(res.report.stats.distinct, 7);
-    match &res.finalized.postconditions {
-        warpspec_interp::Postconditions::Ran { outcomes } => {
-            assert_eq!(outcomes.len(), 1);
-            assert_eq!(outcomes[0].name, "Post");
-            assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
+                };
+                let claim = ExitClaim::new(
+                    ready.claim_request(&bound)?,
+                    SearchExit::Bfs(BfsExit::Finished(counts)),
+                )
+                .unwrap();
+                let exit = ready.bind_claim(
+                    &bound,
+                    claim,
+                    CompiledRegisters::Supplied(vec![(
+                        StartupRegister::Index(1),
+                        input.startup.tree.int(42),
+                    )]),
+                    CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                )?;
+                let (searched, verified) = ready.accept_claim(exit)?;
+                searched.finish(verified)
+            },
+        );
+        if generated != 2 {
+            assert!(matches!(res, Err(Stop::Unsupported(_))));
+            continue;
         }
-        other => panic!("expected Ran postconditions, got {other:?}"),
-    }
-}
-
-/// `TLCGet("stats")` narrows overflowing 64-bit counters to `-1` via TLC's
-/// `IntValue.narrowToIntValue`, matching both whole-record and direct field reads
-#[test]
-fn compiled_exit_stats_overflow_narrows_to_minus_one_like_tlc() {
-    let dir = Dir(std::env::temp_dir().join(format!(
-        "warpspec_interp_snapshot_{}_stats_narrow",
-        std::process::id()
-    )));
-    std::fs::create_dir_all(&dir.0).expect("a spec directory");
-    let spec = dir.0.join("StatsNarrow.tla");
-    let cfg = dir.0.join("StatsNarrow.cfg");
-    std::fs::write(
-        &spec,
-        "---- MODULE StatsNarrow ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
-         Init == x = 0\nNext == x' = x\n\
-         Post ==\n\
-           /\\ TLCGet(\"stats\").generated = -1\n\
-           /\\ TLCGet(\"stats\").distinct = 2147483647\n\
-           /\\ LET s == TLCGet(\"stats\") IN s.generated = -1 /\\ s.distinct = 2147483647\n====\n",
-    )
-    .unwrap();
-    std::fs::write(&cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n").unwrap();
-    let res = startup(
-        &spec,
-        &cfg,
-        RunConfig::recorded(Options::default(), Limits::default()),
-        |outcome| {
-            let StartupOutcome::Ready(ready) = outcome else {
-                panic!("expected ready run");
-            };
-            let unused_seen = ready
-                .prove_unused::<warpspec_interp::SeenStates>()
-                .expect("postcondition never reads seen states");
-            let exit = warpspec_interp::CompiledSearchExit {
-                counts: warpspec_interp::CompiledCounts::AtStop(warpspec_interp::Stats {
-                    distinct: i32::MAX as u64,
-                    generated: i32::MAX as u64 + 1,
-                    queue: 0,
-                    depth: 1,
-                    init: Some(warpspec_interp::InitCount {
-                        generated: 1,
-                        distinct: 1,
-                    }),
-                    widest_level: 1,
-                    seconds: 0.0,
-                }),
-                diameter: Some(1),
-                outcome: warpspec_interp::CompiledOutcome::Passed,
-                search_prints: Vec::new(),
-                registers: warpspec_interp::CompiledRegisters::Supplied(Vec::new()),
-                seen_states: warpspec_interp::CompiledSeenStates::Unused(unused_seen),
-                under_symmetry: None,
-            };
-            let (searched, verified) = ready.accept_compiled_exit(exit)?;
-            searched.finish(verified)
-        },
-    )
-    .expect("overflowing stats narrowed cleanly");
-    assert_eq!(res.report.verdict, Verdict::Passed);
-    match &res.finalized.postconditions {
-        warpspec_interp::Postconditions::Ran { outcomes } => {
-            assert_eq!(outcomes.len(), 1);
-            assert_eq!(outcomes[0].name, "Post");
-            assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
-        }
-        other => panic!("expected Ran postconditions, got {other:?}"),
+        let res = res.unwrap();
+        assert_eq!(res.report.verdict, Verdict::Passed);
+        assert_eq!(
+            (res.report.stats.generated, res.report.stats.distinct),
+            (2, 1)
+        );
+        let Postconditions::Ran { outcomes } = res.finalized.postconditions else {
+            panic!("expected postcondition")
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].name, "Post");
+        assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
     }
 }
 

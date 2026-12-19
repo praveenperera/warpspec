@@ -456,13 +456,16 @@ impl FrozenPermutation {
     }
 
     fn project(&self, tree: &Tree, names: &[String]) -> Result<Permutation, CompileDecline> {
-        let model = |rank: usize| tree.model(tree.names().name(&names[rank]));
+        let model = |rank: usize| {
+            let name = names.get(rank).ok_or(CompileDecline::InternOrder)?;
+            tree.model(tree.names().name(name))
+                .map_err(CompileDecline::Permutation)
+        };
         let moves = self
             .0
             .iter()
             .map(|&(a, b)| Ok((model(a)?, model(b)?)))
-            .collect::<Result<_, Decline>>()
-            .map_err(CompileDecline::Permutation)?;
+            .collect::<Result<_, CompileDecline>>()?;
         Ok(Permutation { moves })
     }
 }
@@ -502,9 +505,7 @@ impl StartupSnapshot {
             },
             output,
             permutations,
-            under_symmetry: started.under_symmetry.as_ref().map(|s| UnderSymmetry {
-                tableau: s.tableau.clone(),
-            }),
+            under_symmetry: started.under_symmetry.clone(),
         })
     }
 
