@@ -89,7 +89,7 @@ pub enum Tlc<'a> {
 pub enum Run {
     /// `--cpu-backend interp`
     Interp,
-    /// The default backend on a cold check, which runs tier 0 first
+    /// The default backend on a cold check (currently compiled-first until tier 0 returns)
     AutoCold,
     /// The Cranelift JIT with exact storage
     Jit,
@@ -99,7 +99,7 @@ pub enum Run {
     JitSpill,
     /// The rustc runner
     Rustc,
-    /// The default backend once [`Run::Jit`] cached the model, so tier 0 does not run
+    /// The default backend after [`Run::Jit`] (currently compiled-first until cache flags return)
     AutoWarm,
 }
 
@@ -228,14 +228,13 @@ pub fn tlc_fixture(module: &str, backend: &str) -> (Option<i32>, String) {
     );
     let out = crate::harness::tier0(&["tlc", "-workers", "1", "-config", &c, &s])
         .env("WARPSPEC_NO_GPU", "1")
-        .env_remove("WARPSPEC_CPU_BACKEND")
         .output()
         .expect("run warpspec tlc");
     (out.status.code(), crate::harness::stdout(&out))
 }
 
 /// Asserts `warpspec tlc` on the fixture `module` exits `exit` and prints each of `has` on
-/// the interpreter and on the default backend cold, which runs tier 0 first
+/// both the interpreter and the default backend
 pub fn assert_tlc_adapter(module: &str, exit: i32, has: &[&str]) {
     for backend in ["interp", "auto"] {
         let (code, text) = tlc_fixture(module, backend);
@@ -412,7 +411,6 @@ pub fn tlc(dir: &Path, backend: &str, args: &[&str]) -> (Option<i32>, String) {
     let out = crate::harness::tier0(&full)
         .current_dir(dir)
         .env("WARPSPEC_NO_GPU", "1")
-        .env_remove("WARPSPEC_CPU_BACKEND")
         .output()
         .expect("warpspec tlc runs");
     let text = format!(
@@ -851,7 +849,8 @@ pub fn assert_spill_refuses_prints(at: &str, code: Option<i32>, v: &Value) {
     );
 }
 
-/// Direct host runner entry point for `print_order` and `trace_rebuild`
+/// Placeholder for the direct host runner protocol used by `print_order` and `trace_rebuild`;
+/// always panics until the compiled-runner protocol returns
 pub fn run_bfs_files(
     spec: &Path,
     conf: &Path,

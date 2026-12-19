@@ -569,37 +569,23 @@ Inv == y = 0 \/ y = -x
     )
     .expect("write spec");
     std::fs::write(&ok_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
-    for (backend, tier0, want_engine) in [
-        ("jit", false, Some("jit")),
-        ("rustc", false, Some("rustc")),
-        ("interp", false, Some("interp")),
-        (harness::AUTO_COLD, true, None),
+    for (backend, want_engine) in [
+        ("jit", Some("jit")),
+        ("rustc", Some("rustc")),
+        ("interp", Some("interp")),
+        (harness::AUTO_COLD, None),
     ] {
-        let mut cmd = if tier0 {
-            harness::tier0(&[
-                "check",
-                ok_spec.to_str().expect("spec"),
-                ok_cfg.to_str().expect("cfg"),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ])
-        } else {
-            harness::warpspec(&[
-                "check",
-                ok_spec.to_str().expect("spec"),
-                ok_cfg.to_str().expect("cfg"),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ])
-        };
-        if !tier0 {
-            cmd.env("WARPSPEC_TIER0", "off");
-        }
-        let out = cmd.output().expect("run warpspec");
+        let out = harness::warpspec(&[
+            "check",
+            ok_spec.to_str().expect("spec"),
+            ok_cfg.to_str().expect("cfg"),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .output()
+        .expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(v["result"], "ok", "{backend}: {v}");

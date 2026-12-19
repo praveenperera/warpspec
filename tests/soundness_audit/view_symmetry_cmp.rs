@@ -1038,6 +1038,10 @@ Next == Len(q) < 1 /\ q' = Append(q, {F, G})
             args.extend_from_slice(storage);
             let (code, v) = check_with(&spec, &cfg, &args, &[]);
             assert!(v["auto_widen"].is_null(), "{backend}: {v}");
+            assert_ne!(
+                v["error"]["reason"], "unsupported",
+                "{backend} ({storage:?}) stopped as unsupported instead of set-sort refusal: {v}"
+            );
             assert_report(backend, code, v, &Tlc::Stopped("runner"));
         }
     }

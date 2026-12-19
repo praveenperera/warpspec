@@ -840,7 +840,13 @@ mod interrupted {
             options: Options::default(),
         };
         let stopped = startup(&spec, &cfg, dry, |_| Ok(())).unwrap_err();
-        assert!(matches!(stopped, Stop::Unsupported(_)), "{stopped:?}");
+        assert!(
+            matches!(
+                &stopped,
+                Stop::Unsupported(msg) if msg.contains("a print in an evaluation that may have no effects")
+            ),
+            "{stopped:?}"
+        );
 
         // recorded startup owns the one private print, even after the compiler declines
         startup(
