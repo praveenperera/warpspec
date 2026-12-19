@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use warpspec_gpu::abi::inv_code;
 use warpspec_gpu::bfs::{
-    BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, SymCommitResult, SymExpandResult,
-    run_plain,
+    BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, PlainOutcome, SymCommitResult,
+    SymExpandResult, run_plain,
 };
 use warpspec_gpu::compact::{CompactDevice, DeviceCompactConfig, run_device_compact};
 use warpspec_gpu::{checks_pruned, init_pruned_stats};
@@ -1276,6 +1276,44 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     if let Some(nb) = opts.compact {
         warpspec_gpu::compact::validate_buckets(nb)?;
     }
+    let (gpu, frontier, t_setup) = prepare(kernels, opts)?;
+    let device = gpu.dev.name().to_string();
+    let mut searched = match (opts.compact, &opts.spill) {
+        (None, None) => {
+            let (out, dense) = plain(model, &gpu, opts, frontier, t_setup)?;
+            Ok(summarize(out, dense))
+        }
+        (Some(nb), None) => compact(model, &gpu, opts, frontier, nb, t_setup),
+        (Some(nb), Some(cfg)) => {
+            crate::spill::run(model, gpu, opts, frontier, (nb, cfg), t_setup, device)
+        }
+        (None, Some(_)) => Err(SearchError::Stopped(
+            "--spill keeps the hot tier of the visited set in the compact set; it needs --compact"
+                .into(),
+        )),
+    }?;
+    if searched.extra.get("frontier").is_none() {
+        searched.extra["frontier"] = json!(frontier);
+    }
+    Ok(searched)
+}
+
+/// Run plain BFS and preserve all evidence for verdict settlement
+pub fn verdict(kernels: &Kernels, opts: &Options) -> R<PlainOutcome> {
+    if opts.compact.is_some()
+        || opts.spill.is_some()
+        || opts.deadlock != kernels.model().meta().check_deadlock
+    {
+        return Err(SearchError::Stopped(
+            "CUDA verdict requires plain BFS with the model's deadlock setting".into(),
+        ));
+    }
+    let (gpu, frontier, start) = prepare(kernels, opts)?;
+    plain(kernels.model(), &gpu, opts, frontier, start).map(|(out, _)| out)
+}
+
+fn prepare(kernels: &Kernels, opts: &Options) -> R<(Gpu, u64, Instant)> {
+    let model = kernels.model();
     if opts.slots == 0 || opts.max_slots < opts.slots || opts.max_slots > MAX_SLOTS {
         return Err(SearchError::Stopped(
             "--slots takes 1..=2^32 slots".to_string(),
@@ -1294,31 +1332,22 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     checks_pruned(model.meta())?;
     let t_setup = Instant::now();
     let gpu = Gpu::open(kernels, opts)?;
-    let device = gpu.dev.name().to_string();
     let budget = (gpu.dev.total_mem() as u64).saturating_sub(opts.slots.saturating_mul(8)) / 2;
     let frontier = if opts.fit_frontier {
         opts.frontier.min(model.meta().default_frontier(budget))
     } else {
         opts.frontier
     };
-    let mut searched = match (opts.compact, &opts.spill) {
-        (None, None) => plain(model, &gpu, opts, frontier, t_setup),
-        (Some(nb), None) => compact(model, &gpu, opts, frontier, nb, t_setup),
-        (Some(nb), Some(cfg)) => {
-            crate::spill::run(model, gpu, opts, frontier, (nb, cfg), t_setup, device)
-        }
-        (None, Some(_)) => Err(SearchError::Stopped(
-            "--spill keeps the hot tier of the visited set in the compact set; it needs --compact"
-                .into(),
-        )),
-    }?;
-    if searched.extra.get("frontier").is_none() {
-        searched.extra["frontier"] = json!(frontier);
-    }
-    Ok(searched)
+    Ok((gpu, frontier, t_setup))
 }
 
-fn plain(model: &Model, gpu: &Gpu, opts: &Options, frontier: u64, t_setup: Instant) -> R<Searched> {
+fn plain(
+    model: &Model,
+    gpu: &Gpu,
+    opts: &Options,
+    frontier: u64,
+    t_setup: Instant,
+) -> R<(PlainOutcome, Option<warpspec_gpu::dense::DenseKey>)> {
     // a dense bitmap is a fixed table of its words, which no state the model reaches fills
     let dense =
         warpspec_gpu::dense::plain_key(model.meta(), opts.dense, opts.max_slots.saturating_mul(8));
@@ -1342,6 +1371,10 @@ fn plain(model: &Model, gpu: &Gpu, opts: &Options, frontier: u64, t_setup: Insta
         log_post_level: false,
     };
     let out = run_plain(&CudaBfs(gpu, visited), model.meta(), &cfg, t_setup)?;
+    Ok((out, dense))
+}
+
+fn summarize(out: PlainOutcome, dense: Option<warpspec_gpu::dense::DenseKey>) -> Searched {
     let mut extra = json!({
         "slots": out.slots,
         "dense": dense.map(|k| json!({"bits": k.bits(), "bytes": k.bytes()})),
@@ -1351,14 +1384,14 @@ fn plain(model: &Model, gpu: &Gpu, opts: &Options, frontier: u64, t_setup: Insta
         "frontier_restarts": out.frontier_restarts,
     });
     extra["levels"] = json!(out.per_level);
-    Ok(Searched {
+    Searched {
         totals: out.totals,
         stop: out.stop,
         device: out.device,
         setup_s: out.setup_s,
         seconds: out.seconds,
         extra,
-    })
+    }
 }
 
 fn compact(
@@ -1457,27 +1490,24 @@ mod tests {
             progress: None,
             dense: false,
         };
-        match run(&unloaded(model(), crate::Program::Search), &opts) {
-            Err(SearchError::Load(why)) => assert_eq!(
-                why,
-                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-            ),
-            other => panic!("search: expected a refusal, got {:?}", other.err()),
-        }
-        match Simulator::open(&unloaded(model(), crate::Program::Simulate), 0) {
-            Err(SearchError::Load(why)) => assert_eq!(
-                why,
-                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-            ),
-            other => panic!("simulation: expected a refusal, got {:?}", other.err()),
-        }
-        match crate::trace::Tracer::open(&unloaded(model(), crate::Program::Search), 0) {
-            Err(SearchError::Load(why)) => assert_eq!(
-                why,
-                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-            ),
-            other => panic!("trace: expected a refusal, got {:?}", other.err()),
-        }
+        assert!(matches!(
+            run(&unloaded(model(), crate::Program::Search), &opts),
+            Err(SearchError::Checks(
+                warpspec_gpu::ChecksRefusal::DroppedChecks
+            ))
+        ));
+        assert!(matches!(
+            Simulator::open(&unloaded(model(), crate::Program::Simulate), 0),
+            Err(SearchError::Checks(
+                warpspec_gpu::ChecksRefusal::DroppedChecks
+            ))
+        ));
+        assert!(matches!(
+            crate::trace::Tracer::open(&unloaded(model(), crate::Program::Search), 0),
+            Err(SearchError::Checks(
+                warpspec_gpu::ChecksRefusal::DroppedChecks
+            ))
+        ));
         let skipped = Model::raw_for_test(
             ModelMeta {
                 dropped_checks: false,
@@ -1486,20 +1516,18 @@ mod tests {
             },
             String::new(),
         );
-        match Simulator::open(&unloaded(skipped.clone(), crate::Program::Simulate), 0) {
-            Err(SearchError::Load(why)) => assert_eq!(
-                why,
-                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec"
-            ),
-            other => panic!("simulation: expected a refusal, got {:?}", other.err()),
-        }
-        match crate::trace::Tracer::open(&unloaded(skipped, crate::Program::Search), 0) {
-            Err(SearchError::Load(why)) => assert_eq!(
-                why,
-                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec"
-            ),
-            other => panic!("trace: expected a refusal, got {:?}", other.err()),
-        }
+        assert!(matches!(
+            Simulator::open(&unloaded(skipped.clone(), crate::Program::Simulate), 0),
+            Err(SearchError::Checks(
+                warpspec_gpu::ChecksRefusal::SkippedPruned
+            ))
+        ));
+        assert!(matches!(
+            crate::trace::Tracer::open(&unloaded(skipped, crate::Program::Search), 0),
+            Err(SearchError::Checks(
+                warpspec_gpu::ChecksRefusal::SkippedPruned
+            ))
+        ));
     }
 
     const ERR: usize = 3;

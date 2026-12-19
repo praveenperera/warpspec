@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer as SharedTracer};
 use warpspec_trace::twopass::{Emitted, Offsets};
-use warpspec_trace::{Expand, Expansion, States};
+use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
 
 pub use warpspec_gpu::trace::MAX_RUN;
 
@@ -230,6 +230,18 @@ impl Tracer {
 
 impl Expand for Tracer {
     type Error = SearchError;
+    fn ordered_init(&mut self) -> R<Option<Vec<Candidate>>> {
+        self.inner.ordered_init()
+    }
+    fn ordered_expand(&mut self, states: &[u64]) -> R<Option<Vec<Row>>> {
+        self.inner.ordered_expand(states)
+    }
+    fn action_ids(&self) -> &[u32] {
+        self.inner.action_ids()
+    }
+    fn check_deadlock(&self) -> bool {
+        self.inner.check_deadlock()
+    }
 
     fn recovery_counts(&self) -> Option<warpspec_trace::search::RecoveryCounts> {
         self.inner.recovery_counts()
