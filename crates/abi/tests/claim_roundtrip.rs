@@ -997,6 +997,61 @@ fn arrival_at_a_finished_queue_and_fault_sites_are_checked_natively() {
             }),
         );
     }
+    // empty Init has depth 0, while a fully pruned non-empty Init has depth 1
+    let empty_ok = WorkerStop {
+        initial: 0,
+        generated: 0,
+        distinct: 0,
+        queue: 0,
+        diameter: 0,
+    };
+    assert_eq!(
+        round(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::Finished {
+                totals: empty_ok,
+                roots: 0,
+            })
+        ),
+        ClosingTotals::Bfs(empty_ok)
+    );
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::Finished {
+            totals: WorkerStop {
+                diameter: 1,
+                ..empty_ok
+            },
+            roots: 0,
+        }),
+    );
+    let pruned_ok = WorkerStop {
+        initial: 1,
+        generated: 1,
+        distinct: 0,
+        queue: 0,
+        diameter: 1,
+    };
+    assert_eq!(
+        round(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::Finished {
+                totals: pruned_ok,
+                roots: 0,
+            })
+        ),
+        ClosingTotals::Bfs(pruned_ok)
+    );
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::Finished {
+            totals: WorkerStop {
+                diameter: 0,
+                ..pruned_ok
+            },
+            roots: 0,
+        }),
+    );
     for f in [
         Fault {
             site: INCOMPLETE_SITE,

@@ -186,7 +186,9 @@ impl InitPrefix {
             generated: self.emitted,
             distinct: self.inserted,
             queue: self.inserted,
-            diameter: 1,
+            // TLC reports depth 0 when Init generated no states, and depth 1 once any state
+            // has been generated (even when every candidate is pruned)
+            diameter: u64::from(self.emitted > 0),
         })
     }
 }
@@ -234,15 +236,18 @@ impl WorkerStop {
     /// Whether this can be an exhausted search before any replay
     pub fn finished(self) -> bool {
         self.queue == 0
-            && self.diameter >= 1
             && self.initial <= self.generated
             && self.distinct <= self.generated
             && (self.distinct == 0 || self.initial > 0)
-            && if self.diameter == 1 {
+            && if self.generated == 0 {
+                self.diameter == 0 && self.initial == 0 && self.distinct == 0
+            } else if self.diameter == 1 {
                 self.distinct <= self.initial
                     && (self.distinct > 0 || self.generated == self.initial)
             } else {
-                self.diameter <= self.distinct && self.generated - self.initial >= self.diameter - 1
+                self.diameter >= 2
+                    && self.diameter <= self.distinct
+                    && self.generated - self.initial >= self.diameter - 1
             }
     }
 }
