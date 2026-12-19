@@ -4,6 +4,8 @@
 //! Skipped with a note where no NVRTC is installed or no device runs the kernels;
 //! lir/tests/cuda_host.rs checks the same walks built for the host everywhere
 
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+
 use warpspec_cuda::compile::{compile_program, options};
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
 use warpspec_cuda::search::SearchError;
@@ -22,13 +24,68 @@ fn nvrtc() -> Option<Nvrtc> {
     }
 }
 
+fn compile_file(name: &str, spec: &std::path::Path, cfg: &std::path::Path) -> Model {
+    use warpspec_gen::pipeline::compile;
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let compiled: Result<Model, String> = startup(
+        spec,
+        cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                return Ok(Err(format!("{name}: startup settled before search")));
+            };
+            let snapshot = match ready.snapshot() {
+                Ok(s) => s,
+                Err(e) => return Ok(Err(format!("{name}: snapshot: {e:?}"))),
+            };
+            let input = match snapshot.compiler_input(request) {
+                Ok(i) => i,
+                Err(e) => return Ok(Err(format!("{name}: input: {e:?}"))),
+            };
+            let package = match compile(&input, Default::default()) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(format!("{name}: compile: {e:?}"))),
+            };
+            let low = match warpspec_lir::lower_module(
+                package.lir().expect("verdict module").clone(),
+                name,
+                Dialect::Cuda,
+            ) {
+                Ok(l) => l,
+                Err(e) => return Ok(Err(format!("{name}: lower: {e}"))),
+            };
+            Ok(Ok(Model {
+                meta: low.meta,
+                cu: low.code,
+            }))
+        },
+    )
+    .unwrap_or_else(|e| panic!("{name}: startup: {e:?}"));
+    compiled.unwrap_or_else(|e| panic!("{e}"))
+}
+
 fn lowered(name: &str) -> Model {
-    // with the checks on the states a constraint prunes, as the CPU runner walks them
-    let low =
-        warpspec_gen::fixtures::gpu(name, Dialect::Cuda).unwrap_or_else(|e| panic!("{name}: {e}"));
-    Model {
-        meta: low.meta,
-        cu: low.code,
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    match name {
+        "trace_diehard" => compile_file(
+            name,
+            &root.join("crates/gen/fixtures/examples/DieHard.tla"),
+            &root.join("crates/gen/fixtures/examples/DieHard.cfg"),
+        ),
+        "ewd998_n3" => compile_file(
+            name,
+            &root.join("specs/ewd998/EWD998.tla"),
+            &root.join("specs/ewd998/EWD998_N3_safety.cfg"),
+        ),
+        "trace_deadlock" => compile_file(
+            name,
+            &root.join("specs/regress/TraceDeadlock.tla"),
+            &root.join("specs/regress/TraceDeadlock.cfg"),
+        ),
+        _ => panic!("unknown simulation model: {name}"),
     }
 }
 

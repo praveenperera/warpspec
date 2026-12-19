@@ -2,6 +2,11 @@
 //! to a CUBIN; skipped with a note where no NVRTC is installed. Nothing here calls the CUDA
 //! driver
 
+#[path = "../../../tests/support/pipeline.rs"]
+mod pipeline;
+
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+
 use warpspec_cuda::compile::{CompileError, compile, options};
 use warpspec_cuda::driver::Image;
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
@@ -203,25 +208,79 @@ fn compiles_the_bfs_program_around_a_model() {
     Image::cubin(&sym_cubin).unwrap();
 }
 
-/// The CUDA C++ lowered from specs/regress/ViewRecord.tla, a model with a VIEW, whose
-/// successors check `view_ok` and whose fingerprint hashes the view, compiles with every
-/// kernel inlined
+/// A compiled model with a VIEW lowers to CUDA with `meta.view` set and compiles under NVRTC
 #[test]
 fn compiles_a_generated_model_with_a_view() {
-    let low = warpspec_gen::fixtures::gpu("view_record", Dialect::Cuda)
-        .unwrap_or_else(|e| panic!("{e:?}"));
+    let tla = "---- MODULE CounterView ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x, y\n\
+         Init == x = 0 /\\ y \\in {0, 1}\n\
+         Next == x < 2 /\\ x' = x + 1 /\\ y' = (y + 1) % 2\n\
+         View == x\n\
+         ====\n";
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let view_pkg = pipeline::Fixture::load("CounterView", tla, "INIT Init\nNEXT Next\nVIEW View\n")
+        .unwrap()
+        .compile(request, Default::default())
+        .unwrap_or_else(|e| panic!("CounterView with VIEW: {e}"));
+    let plain_pkg = pipeline::Fixture::load("CounterView", tla, "INIT Init\nNEXT Next\n")
+        .unwrap()
+        .compile(request, Default::default())
+        .unwrap_or_else(|e| panic!("CounterView without VIEW: {e}"));
+    let view_mod = view_pkg.lir().expect("verdict module");
+    let plain_mod = plain_pkg.lir().expect("verdict module");
+
+    // Verify VIEW actually changes fingerprinting: states differing only in y collide under VIEW
+    let state_val = |words: &[u64]| {
+        warpspec_lir::interp::Value::Array(
+            words
+                .iter()
+                .map(|&w| {
+                    warpspec_lir::interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(w))
+                })
+                .collect(),
+        )
+    };
+    let view_interp = warpspec_lir::interp::Interp::new(view_mod.module()).unwrap();
+    let plain_interp = warpspec_lir::interp::Interp::new(plain_mod.module()).unwrap();
+    let w = view_mod.module().meta.words as usize;
+    let inits: Vec<&[u64]> = view_mod.module().meta.init.chunks(w).collect();
+    assert_eq!(inits.len(), 2, "Init produces two (x=0, y) states");
+    let view_fps: Vec<_> = inits
+        .iter()
+        .map(|s| {
+            view_interp
+                .call("fingerprint", &mut [state_val(s)], None)
+                .unwrap()
+        })
+        .collect();
+    let plain_fps: Vec<_> = inits
+        .iter()
+        .map(|s| {
+            plain_interp
+                .call("fingerprint", &mut [state_val(s)], None)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(view_fps[0], view_fps[1], "VIEW collapses y");
+    assert_ne!(plain_fps[0], plain_fps[1], "without VIEW y stays distinct");
+
+    let low = warpspec_lir::lower_module(view_mod.clone(), "counter_view", Dialect::Cuda).unwrap();
+    let plain_low =
+        warpspec_lir::lower_module(plain_mod.clone(), "counter_view", Dialect::Cuda).unwrap();
     assert!(low.meta.view && !low.meta.view_init_error);
+    assert!(!plain_low.meta.view);
+    assert_ne!(low.code, plain_low.code, "VIEW reaches emitted CUDA code");
     let model = Model {
         meta: low.meta,
         cu: low.code,
     };
-    assert!(model.cu.contains("m_view_ok(t)"));
     let src = model.source();
 
     let Some(nvrtc) = nvrtc() else { return };
     let (real, virt) = targets(&nvrtc);
     let ptx = nvrtc
-        .compile(&src, "view_record.cu", &options(&virt))
+        .compile(&src, "counter_view.cu", &options(&virt))
         .unwrap_or_else(|e| panic!("NVRTC {:?} at {}: {e}", nvrtc.version, nvrtc.path))
         .ptx
         .expect("a virtual architecture yields PTX");
@@ -230,7 +289,7 @@ fn compiles_a_generated_model_with_a_view() {
     }
     assert_no_calls(&ptx);
     let cubin = nvrtc
-        .compile(&src, "view_record.cu", &options(&real))
+        .compile(&src, "counter_view.cu", &options(&real))
         .unwrap()
         .cubin
         .expect("a real architecture yields a CUBIN");
@@ -357,12 +416,36 @@ fn refuses_a_target_nvrtc_does_not_support() {
 /// successors with their cursors, and the walks rank a pruned failure against the kept ones
 #[test]
 fn compiles_a_model_that_checks_its_pruned_states() {
-    let Some(nvrtc) = nvrtc() else { return };
-    let (_, virt) = targets(&nvrtc);
-    for name in ["trace_pruned", "trace_pruned_init", "lm_c6"] {
-        let low = warpspec_gen::fixtures::gpu(name, warpspec_lir::Dialect::Cuda)
-            .unwrap_or_else(|b| panic!("{name}: {b}"));
+    let compiler = nvrtc();
+    for (name, init, next, init_codes) in [
+        ("PrunedStep", "x = 0", "x' = (x + 1) % 4", &[][..]),
+        ("PrunedInit", "x \\in 0..3", "x' = (x + 1) % 3", &[1]),
+        ("PrunedBoth", "x \\in 0..3", "x' = (x + 1) % 4", &[1]),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == {init}\nNext == {next}\nSmall == x < 3\nInv == x # 3\n===="
+        );
+        let fixture = pipeline::Fixture::load(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\n",
+        )
+        .unwrap();
+        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let package = fixture
+            .compile(request, Default::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let low = warpspec_lir::lower_module(
+            package.lir().expect("verdict module").clone(),
+            name,
+            Dialect::Cuda,
+        )
+        .unwrap_or_else(|b| panic!("{name}: {b}"));
+        let codes = low.meta.pruned.codes().expect("checked pruned states");
+        assert_eq!(codes.init, init_codes, "{name}");
         assert!(low.code.contains(".pruned("), "{name}");
+        let Some(nvrtc) = &compiler else { continue };
+        let (_, virt) = targets(nvrtc);
         let model = Model {
             meta: low.meta,
             cu: low.code,
