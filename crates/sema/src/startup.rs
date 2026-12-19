@@ -392,7 +392,7 @@ pub struct Permutation {
 }
 
 /// The report's liveness annotation when a SYMMETRY is in force
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnderSymmetry {
     /// Properties that need a tableau, in cfg order
     pub tableau: Vec<String>,

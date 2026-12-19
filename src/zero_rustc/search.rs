@@ -25,6 +25,7 @@ pub enum End {
 pub struct Search {
     pub generated: u64,
     pub depth: u64,
+    pub queue: u64,
     pub initial: u64,
     pub widest: u64,
     pub states: Vec<(Vec<u64>, Option<usize>)>,
@@ -43,6 +44,7 @@ pub fn search(
     let mut r = Search {
         generated,
         depth: 1,
+        queue: 0,
         initial: 0,
         widest: 0,
         states: vec![],
@@ -68,6 +70,7 @@ pub fn search(
         r.widest = r.widest.max((tail - head) as u64);
         while head < tail {
             r.last = Some(head);
+            r.queue = (r.states.len() - head - 1) as u64;
             let n = m.expand(&r.states[head].0, &mut events);
             for ev in events.drain(..) {
                 match ev {
@@ -84,9 +87,11 @@ pub fn search(
                             r.depth += 1;
                             return r;
                         }
+                        r.queue += 1;
                     }
                     Event::Pruned(code) => {
                         if code != 0 {
+                            r.depth += u64::from(r.states.len() > tail);
                             r.end = End::Pruned(code);
                             return r;
                         }
@@ -98,6 +103,7 @@ pub fn search(
                 }
             }
             if n == 0 && deadlock {
+                r.depth += u64::from(r.states.len() > tail);
                 r.end = End::Deadlock;
                 return r;
             }

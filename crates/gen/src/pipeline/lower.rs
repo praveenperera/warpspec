@@ -1,18 +1,18 @@
 //! Single lowering pass from verified Core and `LayoutPlan` to verified `warpspec-lir`
 //!
 //! A [`VerifiedCore`] lowers once into an LIR module with the slot protocol every backend
-//! runs: Init's states enumerated at compile time ([`init`]), one `build` per slot whose
-//! cursor names the emission it returns at ([`walk`]), `fault` over the same walk,
+//! runs: Init's states enumerated at compile time (`init`), one `build` per slot whose
+//! cursor names the emission it returns at (`walk`), `fault` over the same walk,
 //! `invariants_hold`, `pruned` for a verdict model that drops states a CONSTRAINT prunes, and
 //! `successors` and the fingerprints over them, with the decoders of pruned states a
-//! counterexample prints ([`decode`]). The module is then verified for its purpose: a verdict
+//! counterexample prints (`decode`). The module is then verified for its purpose: a verdict
 //! module must keep the pruned checks, a probe may leave them out
 //!
 //! The layout plan is checked, never revised: every variable inside the state and apart from
 //! every other, every enumeration nonempty and without repeats, every record field ranked in
 //! the startup name table, which the lowering only reads. Values live in registers in the
-//! forms [`rep`] gives each sort, and state variables in the bits their layout gives
-//! ([`state`]). A VIEW keys each state the search keeps through its own packed key. Print,
+//! forms `rep` gives each sort, and state variables in the bits their layout gives
+//! (`state`). A VIEW keys each state the search keeps through its own packed key. Print,
 //! PrintT and integer registers call the checker's runtime: Next's effects where the walk
 //! meets them, each by the number Core gave it, so the runtime does it once per state
 //! expanded, and Init's again through `rt_start`, each at its place in Init's order. What

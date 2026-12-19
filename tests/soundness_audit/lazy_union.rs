@@ -1707,3 +1707,28 @@ fn view_refuses_enumerating_unflat_state_variable() {
         );
     }
 }
+
+#[test]
+fn assignment_enumeration_preserves_operator_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = spec(
+        "OperatorCup",
+        "x",
+        r"S(k) == {<<k,k>>} \cup ((k..k) \X (k..k))
+Init == x = <<0,0>>
+Next == x = <<0,0>> /\ x' \in S(1)",
+    );
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "OperatorCup",
+        &tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{backend}: {v}");
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+    }
+}

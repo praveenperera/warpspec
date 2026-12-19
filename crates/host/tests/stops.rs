@@ -438,7 +438,11 @@ fn recorded_registers_and_invalid_state_sets() {
         queue: 0,
         diameter: 2,
     };
-    let claim = ExitClaim::new(request, SearchExit::Bfs(BfsExit::Finished(totals))).unwrap();
+    let claim = ExitClaim::new(
+        request,
+        SearchExit::Bfs(BfsExit::Finished { totals, roots: 1 }),
+    )
+    .unwrap();
     let registers = || Registers::Recorded {
         entries: vec![(3, -8)],
     };

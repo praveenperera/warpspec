@@ -438,22 +438,7 @@ fn render<'p>(
     mut cycle: Vec<u32>,
     replay: Option<&dyn Replay>,
 ) -> R<(Lasso, LassoStates)> {
-    cycle.dedup();
-    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
-        cycle.pop();
-    }
-    stem.dedup();
-    if stem.last() == cycle.first() {
-        stem.pop();
-    }
-    let label = |s: u32, t: u32| {
-        g.edge_between(s, t)
-            .and_then(|e| g.labels[e].as_ref())
-            .expect("each step of a lasso is an edge Next generated")
-    };
-    let mut text = format!(
-        "Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n"
-    );
+    normalize_walk(&mut stem, &mut cycle);
     let all: Vec<u32> = stem.iter().chain(&cycle).copied().collect();
     if g.use_tlc_schedule()
         && let Some(replay) = replay
@@ -464,37 +449,67 @@ fn render<'p>(
             replay.close_cycle(&last, cycle[0])?;
         }
     }
+    render_walk(m, property, &g.states, &all, stem.len(), |s, t| {
+        g.edge_between(s, t).and_then(|e| g.labels[e].as_ref())
+    })
+}
+
+pub(crate) fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>) {
+    cycle.dedup();
+    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
+        cycle.pop();
+    }
+    stem.dedup();
+    if stem.last() == cycle.first() {
+        stem.pop();
+    }
+}
+
+/// Render a checked behavior using only its indexed states and action labels
+pub(crate) fn render_walk<'a>(
+    m: &Machine<'_>,
+    property: &str,
+    states: &[List<Value>],
+    all: &[u32],
+    stem: usize,
+    lookup: impl Fn(u32, u32) -> Option<&'a Label>,
+) -> R<(Lasso, LassoStates)> {
+    let cycle = all.len() - stem;
+    let label = |s, t| lookup(s, t).ok_or_else(|| Fault::unsupported("missing lasso action"));
+    let mut text = format!(
+        "Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n"
+    );
     let (mut stem_json, mut cycle_json) = (Vec::new(), Vec::new());
     for (i, &s) in all.iter().enumerate() {
-        let l = (i > 0).then(|| label(all[i - 1], s));
+        let l = (i > 0).then(|| label(all[i - 1], s)).transpose()?;
         let action = l.map_or("Initial predicate", |l| &*l.name);
         text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        let (shown, vars, tla) = show_state(m.prog, g.states[s as usize].iter().map(Some))?;
+        let (shown, vars, tla) = show_state(m.prog, states[s as usize].iter().map(Some))?;
         text.push_str(&shown);
         text.push_str("\n\n");
         let mut step = json!({"state": i + 1, "vars": vars, "tla": tla, "action": action});
         if let Some(call) = l.and_then(|l| l.call()) {
             step["call"] = json!(call);
         }
-        if i < stem.len() {
+        if i < stem {
             stem_json.push(step);
         } else {
             cycle_json.push(step);
         }
     }
     let behavior = lasso_behavior(
-        all.iter().map(|&s| g.states[s as usize].clone()).collect(),
-        stem.len(),
-        cycle.len(),
+        all.iter().map(|&s| states[s as usize].clone()).collect(),
+        stem,
+        cycle,
     );
-    let (first, last) = (stem.len() + 1, all.len());
-    let back_to = if cycle.len() == 1 {
+    let (first, last) = (stem + 1, all.len());
+    let back_to = if cycle == 1 {
         // a one-state cycle repeats that state, which TLC prints as stuttering even when an
         // action of Next leaves it unchanged
         text.push_str(&format!("State {}: Stuttering\n", last + 1));
         json!({"state": last, "action": "Stuttering"})
     } else {
-        let l = label(all[last - 1], cycle[0]);
+        let l = label(all[last - 1], all[stem])?;
         text.push_str(&format!(
             "Back to state {first}: <{}>\n\n",
             op_name(&l.name)
@@ -507,8 +522,8 @@ fn render<'p>(
     };
     Ok((
         Lasso {
-            stem: stem.len() as u64,
-            cycle: cycle.len() as u64,
+            stem: stem as u64,
+            cycle: cycle as u64,
             text: text.trim_end().to_string(),
             json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
         },

@@ -35,16 +35,17 @@ mod driver {
             End::Fault => ("fault", 0),
         };
         println!(
-            "{} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
             r.generated,
             r.states.len(),
             r.depth,
             r.initial,
             r.widest,
+            r.queue,
             kind,
             code
         );
-        if keep_seen && r.end == End::Passed {
+        if keep_seen {
             for (s, _) in &r.states {
                 for word in s {
                     print!("{word} ")

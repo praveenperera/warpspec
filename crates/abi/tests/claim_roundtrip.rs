@@ -721,9 +721,10 @@ fn envelope_is_named_versioned_and_cannot_downgrade_to_a_summary() {
         }
     }
     let raw = value.to_string();
+    let version = format!(r#""version":{VERSION}"#);
     for bad in [
         format!("{raw}true"),
-        raw.replace("\"version\":2", "\"version\":2,\"version\":2"),
+        raw.replace(&version, &format!("{version},{version}")),
         raw.replace("\"width\":1", "\"width\":1,\"width\":1"),
         raw.replace(
             "\"kind\":\"paused\"",
@@ -968,15 +969,33 @@ fn arrival_at_a_finished_queue_and_fault_sites_are_checked_natively() {
         unreachable!()
     };
     assert_eq!(
-        round(Search::Bfs, SearchExit::Bfs(BfsExit::Finished(t))),
+        round(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::Finished {
+                totals: t,
+                roots: 1
+            })
+        ),
         ClosingTotals::Bfs(t)
     );
+    for roots in [0, 2] {
+        reject(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::Finished { totals: t, roots }),
+        );
+    }
     for bad in [
         WorkerStop { queue: 1, ..t },
         WorkerStop { diameter: 4, ..t },
         WorkerStop { generated: 2, ..t },
     ] {
-        reject(Search::Bfs, SearchExit::Bfs(BfsExit::Finished(bad)));
+        reject(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::Finished {
+                totals: bad,
+                roots: 1,
+            }),
+        );
     }
     for f in [
         Fault {

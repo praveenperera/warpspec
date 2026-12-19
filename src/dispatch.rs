@@ -322,7 +322,13 @@ fn execute(
     };
     let result = {
         let seen_states = match seen {
-            None if found.end != End::Passed => CompiledSeenStates::Replay,
+            // recovery can reconstruct a complete set from a single chain, not a branch
+            None if found.end != End::Passed
+                && (found.path.len() as u64 == found.stats.distinct
+                    || matches!(outcome, CompiledOutcome::RuntimeReplay { .. })) =>
+            {
+                CompiledSeenStates::Replay
+            }
             Some(proof) => CompiledSeenStates::Unused(proof),
             None => {
                 CompiledSeenStates::Supplied(found.canonical_states(layout, &input.startup.tree)?)
@@ -343,7 +349,8 @@ fn execute(
             seen_states,
             under_symmetry: None,
         };
-        let (run, verified) = ready.accept_compiled_exit(exit)?;
+        let bound = ready.bind_input(&input).expect("input from this run");
+        let (run, verified) = ready.accept_compiled_exit(&bound, exit)?;
         run.finish(verified)?
     };
     Ok(Path::Compiled(engine).finish(result))

@@ -23,30 +23,27 @@
 //!
 //! The exit of another run is rejected at compile time, since the two brands never unify:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0521
 //! use warpspec_interp::{FinalReport, RunGrant, SearchedRun, Stop, VerifiedSearchExit};
 //!
-//! fn mix<'a, 'b, C: RunGrant>(
-//!     run: SearchedRun<'a, C>,
-//!     exit: VerifiedSearchExit<'b>,
-//! ) -> Result<FinalReport, Stop> {
-//!     run.finish(exit)
+//! fn mix<C: RunGrant>(run: SearchedRun<'_, C>) {
+//!     let _ = |exit: VerifiedSearchExit<'_>| run.finish(exit);
 //! }
 //! ```
 //!
 //! A projection bound to one run cannot be read with another run's identity:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0521
 //! use warpspec_interp::{BoundInput, RunIdentity};
-//! fn mix<'a, 'b>(bound: BoundInput<'a, '_>, other: &RunIdentity<'b>) {
-//!     let _ = bound.input(other);
+//! fn mix(bound: BoundInput<'_, '_>) {
+//!     let _ = |other: &RunIdentity<'_>| bound.input(other);
 //! }
 //! ```
 //!
 //! A phase's operation does not exist out of that phase: a searched machine has no second
 //! search
 //!
-//! ```compile_fail
+//! ```compile_fail,E0599
 //! use warpspec_interp::{RunGrant, SearchedRun};
 //!
 //! fn again<'r, C: RunGrant>(run: SearchedRun<'r, C>) {
@@ -56,14 +53,14 @@
 //!
 //! Live authority is lent by a run, never made by a caller:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0451
 //! let _ = warpspec_interp::Live { host: todo!() };
 //! ```
 //!
 //! A proof answers only the lookup it was made for: a proof that the finalizers never read the
 //! seen states is no proof about the registers
 //!
-//! ```compile_fail
+//! ```compile_fail,E0308
 //! use warpspec_interp::{Registers, Requirement, SeenStates, UnusedProof};
 //!
 //! fn mix<'r>(proof: UnusedProof<'r, SeenStates>) -> Requirement<'r, Registers> {
@@ -73,18 +70,18 @@
 //!
 //! nor one about another run
 //!
-//! ```compile_fail
+//! ```compile_fail,E0521
 //! use warpspec_interp::{Registers, Requirement, UnusedProof};
 //!
-//! fn cross<'a, 'b>(proof: UnusedProof<'a, Registers>) -> Requirement<'b, Registers> {
-//!     Requirement::Unused(proof)
+//! fn cross<'a>(slot: &mut Option<Requirement<'a, Registers>>) {
+//!     let _ = |proof: UnusedProof<'_, Registers>| *slot = Some(Requirement::Unused(proof));
 //! }
 //! ```
 //!
 //! and only a run that is ready to search proves anything: a searched run has no
 //! `prove_unused`
 //!
-//! ```compile_fail
+//! ```compile_fail,E0599
 //! use warpspec_interp::{Registers, RunGrant, SearchedRun};
 //!
 //! fn late<'r, C: RunGrant>(run: &SearchedRun<'r, C>) {
@@ -94,10 +91,15 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+use warpspec_abi::wire::claim;
+use warpspec_sema::startup::ModelPurpose;
 
 use warpspec_abi::finalization::LassoClose;
 use warpspec_sema::hir::{Expr, ExprKind};
@@ -106,13 +108,14 @@ use warpspec_value::canon::CanonValue;
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    Ending, Finalizing, Found, Lasso, Limits, PropertyKind, Report, Stats, Stop, TraceRequest,
-    UnderSymmetry, Verdict, after_startup, conclude, search_started, settle, stop,
+    BoundEvidence, ClaimReplay, DispatchCause, DispatchEnd, Ending, Finalizing, Found, Lasso,
+    Limits, Lookups, PropertyKind, Report, SeenInput, Stats, Stop, TraceRequest, UnderSymmetry,
+    Verdict, WireReplay, after_startup, conclude, run_started, settle, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
-use crate::finalize::{Finalized, Finalizers, LassoStates, Postconditions, finish_search};
-use crate::list::List;
+use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
+
 use crate::load::{LoadMode, Program, load};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
 use crate::snapshot::{
@@ -124,12 +127,20 @@ use crate::value::{Cutoff, Value};
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
 /// so two runs' brands never unify and nothing branded by one is accepted by another
 pub struct RunIdentity<'run> {
+    model: String,
     brand: PhantomData<fn(&'run ()) -> &'run ()>,
 }
 
 impl RunIdentity<'_> {
     fn new() -> Self {
-        RunIdentity { brand: PhantomData }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("run identity exhausted");
+        RunIdentity {
+            model: format!("{id}:{}", RandomState::new().hash_one(id)),
+            brand: PhantomData,
+        }
     }
 }
 
@@ -357,37 +368,6 @@ pub enum CompiledReplayKind {
     LivenessError,
 }
 
-enum FailureClaim {
-    Safety(CompiledSafetyKind),
-    Runtime(CompiledReplayKind),
-}
-
-impl FailureClaim {
-    fn matches(&self, verdict: &Verdict) -> bool {
-        use CompiledReplayKind as Runtime;
-        use CompiledSafetyKind as Safety;
-        match self {
-            Self::Safety(Safety::Invariant { name }) => {
-                matches!(verdict,Verdict::Violated{invariant} if name==invariant)
-            }
-            Self::Safety(Safety::Deadlock) => matches!(verdict, Verdict::Deadlock),
-            Self::Safety(Safety::Property { kind, name }) => {
-                matches!(verdict,Verdict::PropertyViolated{kind:k,property} if k==kind && name==property)
-            }
-            Self::Runtime(Runtime::InvariantError { name }) => {
-                matches!(verdict,Verdict::InvariantError{invariant,..} if name==invariant)
-            }
-            Self::Runtime(Runtime::InitError) => matches!(verdict, Verdict::InitError { .. }),
-            Self::Runtime(Runtime::NextError) => matches!(verdict, Verdict::NextError { .. }),
-            Self::Runtime(Runtime::PropertyError { name }) => {
-                matches!(verdict,Verdict::ActionPropertyError{property,..}|Verdict::InitPropertyError{atom:property,..} if property==name)
-            }
-            Self::Runtime(Runtime::LivenessError) => {
-                matches!(verdict, Verdict::LivenessError { .. })
-            }
-        }
-    }
-}
 /// The search outcome a compiled backend hands to [`ReadyRun::accept_compiled_exit`]
 #[derive(Clone, Debug)]
 pub enum CompiledOutcome {
@@ -423,7 +403,8 @@ pub enum CompiledRegisters<'run> {
 /// Seen states a compiled search hands to the finalizer: canonical states or proof unused
 #[derive(Debug)]
 pub enum CompiledSeenStates<'run> {
-    /// The interpreter reconstructs the visited set while replaying a failure
+    /// Reconstruct the full set from a dispatcher failure path or an uncounted failure's
+    /// ordered recount. Wire claims and passes require supplied states or proof of nonuse
     Replay,
     Supplied(Vec<Vec<CanonValue>>),
     Unused(UnusedProof<'run, SeenStates>),
@@ -443,8 +424,7 @@ pub enum CompiledCounts {
     NotCounted,
 }
 
-/// A compiled backend's finished search, branded to one run for admission into
-/// [`ReadyRun::accept_compiled_exit`] and finalization via [`SearchedRun::finish`]
+/// The sequential dispatcher's evidence at its stop point
 pub struct CompiledSearchExit<'run> {
     /// The search's counts and where it took them
     pub counts: CompiledCounts,
@@ -471,6 +451,20 @@ where
     C: RunGrant + Send,
     T: Send,
 {
+    startup_in(LoadMode::Finalized, spec, cfg, config, run)
+}
+
+fn startup_in<C, T>(
+    mode: LoadMode,
+    spec: &Path,
+    cfg: &Path,
+    config: RunConfig<C>,
+    run: impl for<'run> FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop> + Send,
+) -> Result<T, Stop>
+where
+    C: RunGrant + Send,
+    T: Send,
+{
     let RunConfig {
         grant,
         limits,
@@ -480,7 +474,7 @@ where
     stack.run(
         "warpspec-interp-run",
         move |stack| {
-            let prog = load(spec, cfg, &options, LoadMode::Finalized)?;
+            let prog = load(spec, cfg, &options, mode)?;
             let host = host_of(grant);
             let out = begin(&prog, &host, limits, stack, run);
             prog.interner.check_order().map_err(Stop::Unsupported)?;
@@ -598,11 +592,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         };
         let hit = ops_reaching_pred(prog.hir.ops.defs(), &makes);
         let mut roots = Finalizers::resolved_roots(prog)?;
-        roots.extend(
-            prog.possible_checks
-                .iter()
-                .map(|p| &prog.hir.ops[p.check].body),
-        );
         roots.extend(plan.recovery_reads());
         roots
             .into_iter()
@@ -612,29 +601,61 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// TLC's search from where startup ended, on the run's own machine
     pub fn search(self) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.search_path(None)
+        self.complete(None)
     }
 
-    fn search_path(
+    fn complete(
         self,
-        expected_path: Option<Vec<Vec<Value>>>,
+        evidence: Option<BoundEvidence>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         let prog = self.prog;
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
         let finalizing = Finalizers::of(prog).map(Finalizing::new);
-        let r = search_started(
-            &self.m,
-            prog,
-            *self.phase.started,
-            self.limits.clone(),
-            self.start,
-            |_, _| |_| {},
-            TraceRequest {
-                finalizing,
-                expected_path,
-            },
-        );
+        let run = |started, finalizing, replay| {
+            run_started(
+                &self.m,
+                prog,
+                started,
+                self.limits.clone(),
+                self.start,
+                |_, _| |_| {},
+                TraceRequest { finalizing, replay },
+            )
+        };
+        let r = match evidence {
+            Some(BoundEvidence::Passed {
+                mut stats,
+                initial,
+                lookups,
+            }) => {
+                lookups
+                    .check_pass(&self.m, &self.phase.started.props)
+                    .map_err(|f| after_startup(&self.m, stop(f)))?;
+                self.m.distinct.set(Some(stats.distinct));
+                self.m.diameter.set(Some(stats.depth));
+                if let Some(regs) = lookups.registers {
+                    *self.m.regs.borrow_mut() = regs;
+                }
+                if let SeenInput::Supplied(seen) = lookups.seen {
+                    *self.m.seen_states.borrow_mut() = seen;
+                }
+                stats.seconds = self.start.elapsed().as_secs_f64();
+                Ok((
+                    (
+                        Verdict::Passed,
+                        stats,
+                        None,
+                        self.phase.started.under_symmetry,
+                        None,
+                        None,
+                    ),
+                    finalizing.map(|_| Ending::NoTrace { initial }),
+                ))
+            }
+            Some(BoundEvidence::Witness(w)) => run(*self.phase.started, finalizing, Some(w)),
+            None => run(*self.phase.started, finalizing, None),
+        };
         let (found, ending) =
             r.map_err(|e| settle(&self.m, &self.limits, after_startup(&self.m, e)))?;
         let registers = match unused_registers {
@@ -646,12 +667,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         };
         // the seen states are the search's largest table: a run whose finalizers never read
         // them drops them here
-        let seen = self.m.seen_states.take();
         let seen_states = match unused_seen {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunSeenStates {
                 brand: PhantomData,
-                states: seen,
+                states: self.m.seen_states.take(),
             }),
         };
         let exit = VerifiedSearchExit {
@@ -674,175 +694,315 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok((searched, exit))
     }
 
-    /// Admits a compiled backend's finished search (`exit`) into this run's continuation,
-    /// converting canonical states and lookups back to the run's interner so
-    /// [`SearchedRun::finish`] runs TLC's single-owner ALIAS and POSTCONDITION pipeline
+    fn rejected(&self) -> Stop {
+        after_startup(
+            &self.m,
+            Stop::Unsupported("compiled search lacks matching run evidence".into()),
+        )
+    }
+
+    /// The request for this run's immutable verdict projection. Each variable occupies
+    /// one word: a sign-extended TLC integer, or a high half of 1 (Boolean), 2 (string)
+    /// or 3 (model value) and a low half of 0/1 or the startup name rank respectively.
+    /// Slots are startup action splits, with the first build at
+    /// the empty cursor and later builds at their zero-based ordinal within that split
+    pub fn claim_request(&self, input: &BoundInput<'run, '_>) -> Result<claim::Request, Stop> {
+        if input.input.request.purpose() != ModelPurpose::VerdictReady
+            || self.prog.dump.is_some()
+            || self.prog.coverage
+        {
+            return Err(self.rejected());
+        }
+        Ok(claim::Request {
+            model: self
+                .identity
+                .model
+                .clone()
+                .try_into()
+                .map_err(|_| self.rejected())?,
+            words: NonZeroU64::new(self.prog.hir.vars.len() as u64)
+                .ok_or_else(|| self.rejected())?,
+            deadlock: self.prog.check_deadlock,
+            liveness: self.phase.started.plan.is_some(),
+            search: if self.prog.continue_search {
+                claim::Search::Continue
+            } else {
+                claim::Search::Bfs
+            },
+        })
+    }
+
+    /// Bind the wire evidence to the active checks before consuming the machine
+    pub fn bind_claim(
+        &self,
+        input: &BoundInput<'run, '_>,
+        claim: claim::ExitClaim,
+        registers: CompiledRegisters<'run>,
+        seen: CompiledSeenStates<'run>,
+    ) -> Result<BoundClaim<'run>, Stop> {
+        if claim.request() != &self.claim_request(input)? {
+            return Err(self.rejected());
+        }
+        if matches!(seen, CompiledSeenStates::Replay) {
+            return Err(self.rejected());
+        }
+        let value = self.decoder(input);
+        let lookups = self.decode_lookups(registers, seen, value)?;
+        let atoms = if matches!(
+            claim.outcome(),
+            claim::SearchExit::Bfs(claim::BfsExit::Finished { .. })
+        ) {
+            Vec::new()
+        } else {
+            input
+                .input
+                .names
+                .iter()
+                .map(|name| self.prog.interner.get(name).ok_or_else(|| self.rejected()))
+                .collect::<Result<_, _>>()?
+        };
+        let evidence =
+            WireReplay::bind(claim, atoms, lookups).map_err(|f| after_startup(&self.m, stop(f)))?;
+        Ok(BoundClaim {
+            evidence,
+            brand: PhantomData,
+        })
+    }
+
+    /// Accept recorded totals or replay the witness on the started machine before finalization
+    ///
+    /// ```compile_fail,E0521
+    /// use warpspec_interp::{ReadyRun, RunGrant, BoundInput};
+    /// fn foreign<C:RunGrant>(run: ReadyRun<'_,C>) {
+    ///     let _ = |input: BoundInput<'_, '_>| run.claim_request(&input);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use warpspec_interp::{ReadyRun, RunGrant};
+    /// use warpspec_abi::wire::claim::ExitClaim;
+    /// fn unchecked<C:RunGrant>(run: ReadyRun<'_,C>, exit: ExitClaim) {
+    ///     let _ = run.accept_claim(exit);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0521
+    /// use warpspec_interp::{ReadyRun, RunGrant, BoundInput, CompiledRegisters, CompiledSeenStates};
+    /// use warpspec_abi::wire::claim::ExitClaim;
+    /// fn cross<'a,C:RunGrant>(run:ReadyRun<'a,C>,input:BoundInput<'a,'_>,
+    ///     claim:ExitClaim,seen:CompiledSeenStates<'a>) {
+    ///     let _ = |regs: CompiledRegisters<'_>| run.bind_claim(&input,claim,regs,seen);
+    /// }
+    /// ```
+    pub fn accept_claim(
+        self,
+        exit: BoundClaim<'run>,
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.complete(Some(exit.evidence))
+    }
+
+    fn decoder(
+        &self,
+        input: &BoundInput<'run, '_>,
+    ) -> impl Fn(&CanonValue) -> Result<Value, Stop> + Copy {
+        let store = input.input.startup.tree.names().id();
+        move |v| {
+            if v.store() != store {
+                return Err(self.rejected());
+            }
+            Value::from_canon(v, &self.prog.interner, self.m.budget())
+                .map_err(|f| after_startup(&self.m, stop(f)))
+        }
+    }
+
+    fn decode_lookups(
+        &self,
+        registers: CompiledRegisters<'run>,
+        seen: CompiledSeenStates<'run>,
+        value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
+    ) -> Result<Lookups, Stop> {
+        let registers = match registers {
+            CompiledRegisters::Unused(_) => None,
+            CompiledRegisters::Supplied(entries) => {
+                let mut map = HashMap::new();
+                for (k, v) in entries {
+                    let raw = match k {
+                        StartupRegister::Index(i) => Value::Int(i),
+                        StartupRegister::Named(n) => {
+                            Value::Str(self.prog.interner.get(&n).ok_or_else(|| self.rejected())?)
+                        }
+                    };
+                    let key = Register::of(&raw).ok_or_else(|| self.rejected())?;
+                    let mut decoded = value(&v)?;
+                    if self.prog.possible
+                        && matches!(&key,Register::Named(n) if n.as_str()==crate::check::POSSIBLE_REGISTER)
+                    {
+                        // _Track builds a function, not a record, even for identifier keys
+                        let Value::Rec(fields, _) = decoded else {
+                            return Err(self.rejected());
+                        };
+                        if !fields
+                            .iter()
+                            .all(|(_, v)| matches!(v,Value::Int(n) if *n>=0))
+                        {
+                            return Err(self.rejected());
+                        }
+                        decoded = Value::Rec(fields, warpspec_tlc_value::RecordForm::Function);
+                    }
+                    if map.insert(key, decoded).is_some() {
+                        return Err(self.rejected());
+                    }
+                }
+                Some(map)
+            }
+        };
+        if !matches!(seen, CompiledSeenStates::Unused(_))
+            && (self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some())
+        {
+            return Err(self.rejected());
+        }
+        let seen = match seen {
+            CompiledSeenStates::Replay => SeenInput::Reconstruct,
+            CompiledSeenStates::Unused(_) => SeenInput::Unused,
+            CompiledSeenStates::Supplied(states) => {
+                let mut decoded = RunSeenStates {
+                    brand: PhantomData,
+                    states: HashSet::with_capacity(states.len()),
+                };
+                for row in states {
+                    if row.len() != self.prog.hir.vars.len()
+                        || !decoded
+                            .states
+                            .insert(row.iter().map(value).collect::<Result<Vec<_>, _>>()?)
+                    {
+                        return Err(self.rejected());
+                    }
+                }
+                SeenInput::Supplied(decoded.states)
+            }
+        };
+        if let Some(regs) = &registers {
+            if !crate::par::search_uses_impure(self.prog) && *regs != *self.m.regs.borrow() {
+                return Err(self.rejected());
+            }
+            if self.prog.possible
+                && !regs.contains_key(&Register::Named(
+                    self.prog.interner.atom(crate::check::POSSIBLE_REGISTER),
+                ))
+            {
+                return Err(self.rejected());
+            }
+        }
+        Ok(Lookups { registers, seen })
+    }
+
+    /// Admit an exact dispatcher result or recount a failure without stop counts
+    ///
+    /// A pass has no trace. A failure must replay its concrete path before recovery
     pub fn accept_compiled_exit(
         self,
+        input: &BoundInput<'run, '_>,
         exit: CompiledSearchExit<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        // replay starts with the original machine, before importing any compiled effects or
-        // lookups. Its search owns both failure order and the raw rows before ALIAS
-        let replay = |claim: FailureClaim, path: Vec<Vec<CanonValue>>, ready: Self| {
-            let wrong =
-                || Stop::Unsupported("compiled failure does not match interpreter replay".into());
-            if path.is_empty() || !exit.search_prints.is_empty() {
-                return Err(wrong());
-            }
-            let expected = path
-                .iter()
-                .map(|s| {
-                    if s.len() != ready.prog.hir.vars.len() {
-                        return Err(wrong());
-                    }
-                    s.iter()
-                        .map(|v| {
-                            Value::from_canon(v, &ready.prog.interner, ready.m.budget())
-                                .map_err(stop)
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let (searched, verified) = ready.search_path(Some(expected))?;
-            let (verdict, stats, trace, ..) = &verified.found;
-            if trace.is_none() || !claim.matches(verdict) {
-                return Err(wrong());
-            }
-            match &exit.counts {
-                CompiledCounts::AtStop(c)
-                    if (c.generated, c.distinct) == (stats.generated, stats.distinct) => {}
-                CompiledCounts::NotCounted
-                    if matches!(claim, FailureClaim::Runtime(_)) || path.len() == 1 => {}
-                _ => return Err(wrong()),
-            }
-            Ok((searched, verified))
-        };
-        match exit.outcome {
-            CompiledOutcome::SafetyViolation { kind, path } => {
-                return replay(FailureClaim::Safety(kind), path, self);
-            }
-            CompiledOutcome::RuntimeReplay { kind, path } => {
-                return replay(FailureClaim::Runtime(kind), path, self);
-            }
-            CompiledOutcome::Passed | CompiledOutcome::LivenessViolation { .. } => {}
+        use CompiledOutcome::{Passed, RuntimeReplay, SafetyViolation};
+        self.claim_request(input)?;
+        if !exit.search_prints.is_empty()
+            || exit.under_symmetry.is_some()
+            || self.prog.continue_search
+            || self.phase.started.plan.is_some()
+            || self.prog.plan.view.is_some()
+            || !self.phase.started.perms.is_empty()
+        {
+            return Err(self.rejected());
         }
-        let stats = match exit.counts {
-            CompiledCounts::AtStop(stats) => stats,
-            CompiledCounts::LevelStart(_) | CompiledCounts::NotCounted => {
-                return Err(Stop::Unsupported(
-                    "a compiled search whose counts are not TLC's at its stop point".into(),
-                ));
+        let value = self.decoder(input);
+        let decode = |path: Vec<Vec<CanonValue>>| -> Result<Vec<Vec<Value>>, Stop> {
+            if path.is_empty() {
+                return Err(self.rejected());
             }
-        };
-        let prog = self.prog;
-        let interner = &prog.interner;
-        let budget = self.m.budget();
-        let var_count = prog.hir.vars.len();
-        let convert_state = |state: &[CanonValue]| -> Result<Vec<Value>, Stop> {
-            if state.len() != var_count {
-                return Err(Stop::Unsupported(format!(
-                    "compiled state has {} variables, expected {var_count}",
-                    state.len()
-                )));
-            }
-            state
-                .iter()
-                .map(|v| Value::from_canon(v, interner, budget).map_err(stop))
+            path.into_iter()
+                .map(|row| {
+                    if row.len() != self.prog.hir.vars.len() {
+                        return Err(self.rejected());
+                    }
+                    row.iter().map(value).collect()
+                })
                 .collect()
         };
-        if let Some(d) = exit.diameter {
-            self.m.diameter.set(Some(d));
-        }
-        if !exit.search_prints.is_empty() {
-            self.m.prints.borrow_mut().extend(exit.search_prints);
-        }
-        let registers = match exit.registers {
-            CompiledRegisters::Unused(proof) => Requirement::Unused(proof),
-            CompiledRegisters::Supplied(entries) => {
-                let mut map = HashMap::with_capacity(entries.len());
-                for (k, v) in entries {
-                    let key = match k {
-                        StartupRegister::Index(i) => Register::Index(i),
-                        StartupRegister::Named(n) => Register::Named(interner.atom(&n)),
-                    };
-                    let val = Value::from_canon(&v, interner, budget).map_err(stop)?;
-                    map.insert(key, val);
+        let lookups = self.decode_lookups(exit.registers, exit.seen_states, value)?;
+        let passed = matches!(exit.outcome, Passed);
+        let counts = match exit.counts {
+            CompiledCounts::AtStop(c) => {
+                let init = c.init.ok_or_else(|| self.rejected())?;
+                let totals = warpspec_abi::search_counts::WorkerStop {
+                    initial: init.generated,
+                    generated: c.generated,
+                    distinct: c.distinct,
+                    queue: c.queue,
+                    diameter: c.depth,
+                };
+                if exit.diameter != Some(c.depth)
+                    || !totals.matches_levels(
+                        init.distinct,
+                        c.widest_level,
+                        passed,
+                        self.prog.check_deadlock,
+                    )
+                    || !lookups.seen.cardinality_matches(c.distinct)
+                {
+                    return Err(self.rejected());
                 }
-                Requirement::Supplied(RunRegisters {
-                    brand: PhantomData,
-                    registers: map,
-                })
+                Some(c)
             }
+            CompiledCounts::NotCounted | CompiledCounts::LevelStart(_) if !passed => None,
+            _ => return Err(self.rejected()),
         };
-        let seen_states = match exit.seen_states {
-            CompiledSeenStates::Replay => {
-                return Err(Stop::Unsupported("no replay for this outcome".into()));
-            }
-            CompiledSeenStates::Unused(proof) => Requirement::Unused(proof),
-            CompiledSeenStates::Supplied(states) => {
-                let mut set = HashSet::with_capacity(states.len());
-                for s in &states {
-                    set.insert(convert_state(s)?);
+        let (cause, path) = match exit.outcome {
+            Passed => {
+                if matches!(lookups.seen, SeenInput::Reconstruct) {
+                    return Err(self.rejected());
                 }
-                Requirement::Supplied(RunSeenStates {
-                    brand: PhantomData,
-                    states: set,
-                })
-            }
-        };
-        let (verdict, ending) = match exit.outcome {
-            CompiledOutcome::Passed => (Verdict::Passed, prog.finalizes.then_some(Ending::NoTrace)),
-            CompiledOutcome::LivenessViolation {
-                property,
-                states,
-                stem,
-                close,
-                lasso,
-            } => {
-                let decoded: Vec<List<Value>> = states
-                    .iter()
-                    .map(|s| {
-                        let vals = convert_state(s)?;
-                        budget.admit_items::<Value>(vals.len()).map_err(stop)?;
-                        Ok(List::from(vals))
-                    })
-                    .collect::<Result<_, _>>()?;
-                let ending = prog.finalizes.then_some(Ending::Lasso(LassoStates {
-                    states: decoded,
-                    stem,
-                    close,
+                let stats = counts.ok_or_else(|| self.rejected())?;
+                let initial = stats.init.ok_or_else(|| self.rejected())?.generated;
+                return self.complete(Some(BoundEvidence::Passed {
+                    stats,
+                    initial,
+                    lookups,
                 }));
-                (Verdict::LivenessViolated { property, lasso }, ending)
             }
-            CompiledOutcome::SafetyViolation { .. } | CompiledOutcome::RuntimeReplay { .. } => {
-                unreachable!("failure claims are replayed before importing search state")
-            }
+            SafetyViolation { kind, path } => (DispatchCause::Safety(kind), decode(path)?),
+            RuntimeReplay { kind, path } => (DispatchCause::Runtime(kind), decode(path)?),
+            CompiledOutcome::LivenessViolation { .. } => return Err(self.rejected()),
         };
-        let found: Found = (verdict, stats, None, exit.under_symmetry, None, None);
-        let verified = VerifiedSearchExit {
-            brand: PhantomData,
-            found,
-            ending,
-            registers,
-            seen_states,
+        let end = DispatchEnd {
+            cause,
+            path,
+            counts,
+            diameter: exit.diameter,
         };
-        let searched = ReferenceMachine {
-            identity: self.identity,
-            m: self.m,
-            prog: self.prog,
-            limits: self.limits,
-            start: self.start,
-            output: self.output,
-            phase: Searched { _private: () },
-            grant: PhantomData,
-        };
-        Ok((searched, verified))
+        self.complete(Some(BoundEvidence::Witness(Box::new(
+            ClaimReplay::dispatcher(end, lookups),
+        ))))
     }
+}
+
+/// Wire evidence tied to one run and its sealed check set, not yet a search result
+pub struct BoundClaim<'run> {
+    evidence: BoundEvidence,
+    brand: PhantomData<RunIdentity<'run>>,
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
     /// TLC's finalizers once the search ended at `exit`: the ALIAS on the printed trace, the
     /// counterexample a POSTCONDITION reads and the POSTCONDITIONs, then the check's report
+    ///
+    /// ```compile_fail,E0382
+    /// use warpspec_interp::{SearchedRun, RunGrant, VerifiedSearchExit};
+    /// fn twice<'r,C:RunGrant>(run:SearchedRun<'r,C>, exit:VerifiedSearchExit<'r>) {
+    ///     let _ = run.finish(exit);
+    ///     let _ = run.finish(exit);
+    /// }
+    /// ```
     pub fn finish(self, exit: VerifiedSearchExit<'run>) -> Result<FinalReport, Stop> {
         let VerifiedSearchExit {
             brand: _,
@@ -877,7 +1037,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warpspec_value::canon::{NameTable, Tree};
 
     #[test]
     fn freezing_and_declining_leave_both_random_streams_in_place() {
@@ -932,50 +1091,316 @@ mod tests {
     }
 
     #[test]
+    fn possible_needs_the_search_register_even_without_a_postcondition() {
+        use crate::{CompileRequest, CompileTarget, EffectGrant, Options, PostconditionHeld};
+        use claim::{BfsExit, ExitClaim, SearchExit};
+        use warpspec_abi::search_counts::WorkerStop;
+        let dir = std::env::temp_dir().join(format!("claim-possible-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("CanReach.tla");
+        let cfg = spec.with_extension("cfg");
+        std::fs::write(&spec,"---- MODULE CanReach ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nZero == x = 0\n====").unwrap();
+        std::fs::write(&cfg, "INIT Init NEXT Next _POSSIBLE Zero").unwrap();
+        assert!(matches!(
+            startup(
+                &spec,
+                &cfg,
+                RunConfig::recorded(Options::default(), Limits::default()),
+                |_| Ok(())
+            ),
+            Err(Stop::Unsupported(_))
+        ));
+        for supply in [false, true] {
+            let result = startup_in(
+                LoadMode::Bfs,
+                &spec,
+                &cfg,
+                RunConfig::recorded(Options::default(), Limits::default()),
+                |out| {
+                    let StartupOutcome::Ready(ready) = out else {
+                        panic!("expected search")
+                    };
+                    assert!(ready.prove_unused::<Registers>().is_none());
+                    let snapshot = ready.snapshot().unwrap().clone();
+                    let input = snapshot
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Runtime,
+                        )))
+                        .unwrap();
+                    let bound = ready.bind_input(&input).unwrap();
+                    let claim = ExitClaim::new(
+                        ready.claim_request(&bound)?,
+                        SearchExit::Bfs(BfsExit::Finished {
+                            totals: WorkerStop {
+                                initial: 1,
+                                generated: 2,
+                                distinct: 1,
+                                queue: 0,
+                                diameter: 1,
+                            },
+                            roots: 1,
+                        }),
+                    )
+                    .unwrap();
+                    let tree = &input.startup.tree;
+                    let registers = if supply {
+                        let counts = tree
+                            .record(vec![(tree.names().name("Zero"), tree.int(2))])
+                            .unwrap();
+                        vec![(StartupRegister::Named("s:_possible".into()), counts)]
+                    } else {
+                        vec![]
+                    };
+                    let exit = ready.bind_claim(
+                        &bound,
+                        claim,
+                        CompiledRegisters::Supplied(registers),
+                        CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    )?;
+                    let (searched, verified) = ready.accept_claim(exit)?;
+                    searched.finish(verified)
+                },
+            );
+            if supply {
+                let r = result.unwrap();
+                assert_eq!(r.report.verdict, Verdict::Passed);
+                let Postconditions::Ran { outcomes } = r.finalized.postconditions else {
+                    panic!("expected possible check")
+                };
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].held, PostconditionHeld::True);
+            } else {
+                assert!(matches!(result, Err(Stop::Unsupported(_))));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn reject_false_compiled_claims() {
         let dir = std::env::temp_dir().join(format!("warpspec-replay-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let spec = dir.join("Replay.tla");
         let cfg = spec.with_extension("cfg");
-        std::fs::write(&spec,"---- MODULE Replay ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 2\n====\n").unwrap();
-        std::fs::write(&cfg, "INIT Init NEXT Next INVARIANT Inv").unwrap();
-        for (states, name, generated) in [
-            ([1, 1, 2], "Inv", 3),
-            ([0, 0, 2], "Inv", 3),
-            ([0, 1, 2], "Other", 3),
-            ([0, 1, 2], "Inv", 4),
-            ([0, 1, 2], "Inv", 3),
+        std::fs::write(
+            &spec,
+            "---- MODULE Replay ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 2
+Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
+====",
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init NEXT Next INVARIANT Inv ALIAS Show").unwrap();
+        use crate::{CompileRequest, CompileTarget, EffectGrant};
+        use claim::{
+            Admission, BfsExit, Candidate, Check, Emission, ExitClaim, Expansion, ExpansionExit,
+            ExpansionFault, History, Occurrence, Predicate, SearchExit, SuccessorCheck, Visit,
+        };
+        use warpspec_abi::check_order::Fate;
+        for change in [
+            "root",
+            "step",
+            "index",
+            "name",
+            "slot",
+            "cursor",
+            "copy",
+            "cardinality",
+            "request",
+            "deadlock",
+            "cause",
+            "model",
+            "pass",
+            "register",
+            "seen",
+            "duplicate",
+            "width",
+            "bridge",
+            "bad_queue",
+            "bad_total",
+            "foreign_register",
+            "foreign",
+            "missing",
+            "valid",
         ] {
             let result = startup(
                 &spec,
                 &cfg,
-                RunConfig::recorded(crate::Options::default(), Limits::default()),
+                RunConfig::recorded(
+                    crate::Options::default(),
+                    Limits {
+                        max_distinct: Some(1),
+                        ..Limits::default()
+                    },
+                ),
                 |o| {
                     let StartupOutcome::Ready(ready) = o else {
-                        panic!("expected ready machine")
+                        panic!("expected search")
                     };
-                    let tree = Tree::new(NameTable::new([]));
-                    let exit = CompiledSearchExit {
-                        counts: CompiledCounts::AtStop(crate::Stats {
-                            generated,
-                            distinct: 3,
-                            ..Default::default()
-                        }),
-                        diameter: Some(3),
-                        outcome: CompiledOutcome::SafetyViolation {
-                            kind: CompiledSafetyKind::Invariant { name: name.into() },
-                            path: states.into_iter().map(|n| vec![tree.int(n)]).collect(),
+                    let snapshot = ready.snapshot().unwrap().clone();
+                    let input = snapshot
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Denied,
+                        )))
+                        .unwrap();
+                    let bound = ready.bind_input(&input).unwrap();
+                    assert!(ready.prove_unused::<SeenStates>().is_none());
+                    if matches!(
+                        change,
+                        "bridge" | "foreign" | "bad_queue" | "bad_total" | "foreign_register"
+                    ) {
+                        let other = snapshot
+                            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                                EffectGrant::Denied,
+                            )))
+                            .unwrap();
+                        let tree = if change == "foreign" {
+                            &other.startup.tree
+                        } else {
+                            &input.startup.tree
+                        };
+                        let exit = CompiledSearchExit {
+                            counts: CompiledCounts::AtStop(Stats {
+                                init: Some(crate::InitCount {
+                                    generated: 1,
+                                    distinct: 1,
+                                }),
+                                generated: if change == "bad_total" { 2 } else { 3 },
+                                distinct: 3,
+                                depth: 3,
+                                queue: u64::from(change == "bad_queue"),
+                                widest_level: 1,
+                                seconds: 0.0,
+                            }),
+                            diameter: Some(3),
+                            outcome: CompiledOutcome::SafetyViolation {
+                                kind: CompiledSafetyKind::Invariant { name: "Inv".into() },
+                                path: (0..3).map(|x| vec![tree.int(x)]).collect(),
+                            },
+                            search_prints: vec![],
+                            registers: CompiledRegisters::Supplied(
+                                if change == "foreign_register" {
+                                    vec![(StartupRegister::Index(1), other.startup.tree.int(7))]
+                                } else {
+                                    vec![]
+                                },
+                            ),
+                            seen_states: CompiledSeenStates::Replay,
+                            under_symmetry: None,
+                        };
+                        let (run, verified) = ready.accept_compiled_exit(&bound, exit)?;
+                        let report = run.finish(verified)?.report;
+                        assert_eq!((report.stats.generated, report.stats.distinct), (3, 3));
+                        assert_eq!(
+                            report.trace.unwrap().json["trace"]
+                                .as_array()
+                                .unwrap()
+                                .len(),
+                            3
+                        );
+                        return Ok(report.verdict);
+                    }
+                    let mut request = ready.claim_request(&bound)?;
+                    if change == "request" {
+                        request.liveness = !request.liveness;
+                    }
+                    if change == "deadlock" {
+                        request.deadlock = !request.deadlock;
+                    }
+                    if change == "model" {
+                        request.model = "foreign".to_owned().try_into().unwrap();
+                    }
+                    let candidate = |x| Candidate {
+                        state: vec![x],
+                        admission: Admission::New,
+                    };
+                    let history = History {
+                        roots: vec![candidate(if change == "root" { 9 } else { 0 })],
+                        rows: (0..2)
+                            .map(|parent| Expansion {
+                                parent,
+                                visit: Visit::Dequeue,
+                                emissions: vec![Emission {
+                                    occurrence: Occurrence {
+                                        slot: u32::from(change == "slot"),
+                                        cursor: if change == "cursor" { vec![1] } else { vec![] },
+                                        copy: u32::from(change == "copy"),
+                                    },
+                                    candidate: candidate(if change == "step" {
+                                        parent + 4
+                                    } else {
+                                        parent + 1
+                                    }),
+                                }],
+                            })
+                            .collect(),
+                    };
+                    let failure = ExpansionFault::Check(SuccessorCheck::Invariant {
+                        which: Check {
+                            index: u32::from(change == "index"),
+                            name: if change == "name" { "Other" } else { "Inv" }
+                                .to_owned()
+                                .try_into()
+                                .unwrap(),
                         },
-                        search_prints: vec![],
-                        registers: CompiledRegisters::Supplied(vec![]),
-                        seen_states: CompiledSeenStates::Replay,
-                        under_symmetry: None,
+                        fate: Fate::Kept,
+                        predicate: if change == "cause" {
+                            Predicate::Raised {
+                                fault: claim::Fault {
+                                    site: 0,
+                                    raised: warpspec_abi::RaisedKind::Core,
+                                },
+                            }
+                        } else {
+                            Predicate::Violated {}
+                        },
+                    });
+                    let outcome = if change == "pass" {
+                        BfsExit::Finished {
+                            totals: warpspec_abi::search_counts::WorkerStop {
+                                initial: 1,
+                                generated: 4,
+                                distinct: 3,
+                                queue: 0,
+                                diameter: 3,
+                            },
+                            roots: 1,
+                        }
+                    } else {
+                        BfsExit::ExpansionFailure(ExpansionExit { history, failure })
                     };
-                    let (run, verified) = ready.accept_compiled_exit(exit)?;
+                    let claim = ExitClaim::new(request, SearchExit::Bfs(outcome)).unwrap();
+                    let tree = &input.startup.tree;
+                    let registers = CompiledRegisters::Supplied(if change == "register" {
+                        vec![(StartupRegister::Index(1), tree.int(1))]
+                    } else {
+                        vec![]
+                    });
+                    let mut seen = vec![vec![tree.int(0)], vec![tree.int(1)], vec![tree.int(2)]];
+                    match change {
+                        "cardinality" => {
+                            seen.pop();
+                        }
+                        "duplicate" => seen[2] = vec![tree.int(0)],
+                        "seen" => seen[2] = vec![tree.int(8)],
+                        "width" => seen[2].clear(),
+                        _ => {}
+                    }
+                    let seen = if change == "missing" {
+                        CompiledSeenStates::Replay
+                    } else {
+                        CompiledSeenStates::Supplied(seen)
+                    };
+                    let exit = ready.bind_claim(&bound, claim, registers, seen)?;
+                    let (run, verified) = ready.accept_claim(exit)?;
                     Ok(run.finish(verified)?.report.verdict)
                 },
             );
-            if states == [0, 1, 2] && name == "Inv" && generated == 3 {
+            if matches!(change, "valid" | "bridge") {
                 assert_eq!(
                     result.unwrap(),
                     Verdict::Violated {
@@ -983,7 +1408,10 @@ mod tests {
                     }
                 );
             } else {
-                assert!(matches!(result, Err(Stop::Unsupported(_))), "{result:?}")
+                assert!(
+                    matches!(result, Err(Stop::Unsupported(_))),
+                    "{change}: {result:?}"
+                );
             }
         }
         std::fs::remove_dir_all(dir).unwrap();

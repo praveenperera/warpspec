@@ -64,7 +64,7 @@ use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
 
 use crate::error::{Fault, R};
-use crate::eval::{Draws, Machine, Register};
+use crate::eval::{Draws, Machine, Queue, Register};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value, value_holds_opaque};
 use crate::startup::{FrozenChecks, Started, program_nodes};
@@ -85,6 +85,8 @@ pub enum CompileDecline {
     /// Startup filled `TLCExt!TLCCache`, whose entries are keyed by one loaded program's
     /// expressions
     CacheFilled,
+    /// An ASSUME stopped the queue before the first dequeue
+    QueueStopped,
     /// Startup drew random values, which a fresh evaluator cannot draw again
     StartupDraws,
     /// Startup could not split Next into its actions
@@ -112,6 +114,7 @@ impl std::fmt::Display for CompileDecline {
             Self::CacheFilled => {
                 "startup filled TLCExt!TLCCache, whose entries live in one machine"
             }
+            Self::QueueStopped => "startup stopped the search queue before the first dequeue",
             Self::StartupDraws => "startup drew random values a fresh evaluator cannot repeat",
             Self::ActionSplit => "startup could not split Next into its actions",
             Self::UnresolvedCheck => {
@@ -456,13 +459,16 @@ impl FrozenPermutation {
     }
 
     fn project(&self, tree: &Tree, names: &[String]) -> Result<Permutation, CompileDecline> {
-        let model = |rank: usize| tree.model(tree.names().name(&names[rank]));
+        let model = |rank: usize| {
+            let name = names.get(rank).ok_or(CompileDecline::InternOrder)?;
+            tree.model(tree.names().name(name))
+                .map_err(CompileDecline::Permutation)
+        };
         let moves = self
             .0
             .iter()
             .map(|&(a, b)| Ok((model(a)?, model(b)?)))
-            .collect::<Result<_, Decline>>()
-            .map_err(CompileDecline::Permutation)?;
+            .collect::<Result<_, CompileDecline>>()?;
         Ok(Permutation { moves })
     }
 }
@@ -480,6 +486,10 @@ impl StartupSnapshot {
         started: &Started<'_>,
         output: Arc<StartupOutput>,
     ) -> Result<Self, CompileDecline> {
+        // a compiled runner would start a fresh queue and expand states TLC never visits
+        if m.queue.get() != Queue::Running {
+            return Err(CompileDecline::QueueStopped);
+        }
         let prog = m.prog;
         let store = FrozenSemanticStore::freeze(m)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
@@ -502,9 +512,7 @@ impl StartupSnapshot {
             },
             output,
             permutations,
-            under_symmetry: started.under_symmetry.as_ref().map(|s| UnderSymmetry {
-                tableau: s.tableau.clone(),
-            }),
+            under_symmetry: started.under_symmetry.clone(),
         })
     }
 

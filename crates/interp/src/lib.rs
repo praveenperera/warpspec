@@ -92,7 +92,7 @@ pub use load::{
 };
 pub use render::ShownState;
 pub use run::{
-    BoundInput, CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledReplayKind,
+    BoundClaim, BoundInput, CompiledCounts, CompiledOutcome, CompiledRegisters, CompiledReplayKind,
     CompiledSafetyKind, CompiledSearchExit, CompiledSeenStates, FinalReport, LookupKind, Phase,
     Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters,
     RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport, UnusedProof,

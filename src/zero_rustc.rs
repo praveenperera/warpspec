@@ -53,7 +53,7 @@ fn error(e: impl Display) -> Stop {
 pub fn run(m: &VerifiedModule, rustc: bool, keep_seen: bool) -> Result<Found, Stop> {
     let meta = &m.meta;
     let words = meta.words as usize;
-    let (generated, distinct, depth, initial, widest_level, end, mut path) = if rustc {
+    let (generated, distinct, depth, initial, widest_level, queue, end, mut path) = if rustc {
         let result = rust(m, keep_seen)?;
         let mut lines = result.lines();
         let fields = lines
@@ -61,7 +61,7 @@ pub fn run(m: &VerifiedModule, rustc: bool, keep_seen: bool) -> Result<Found, St
             .unwrap_or_default()
             .split_whitespace()
             .collect::<Vec<_>>();
-        let [g, d, h, i, w, k, c] = fields.as_slice() else {
+        let [g, d, h, i, w, q, k, c] = fields.as_slice() else {
             return Err(error("invalid runner result"));
         };
         let end = match (*k, c.parse::<u32>().map_err(error)?) {
@@ -90,6 +90,7 @@ pub fn run(m: &VerifiedModule, rustc: bool, keep_seen: bool) -> Result<Found, St
             h.parse().map_err(error)?,
             i.parse().map_err(error)?,
             w.parse().map_err(error)?,
+            q.parse().map_err(error)?,
             end,
             path,
         )
@@ -103,7 +104,7 @@ pub fn run(m: &VerifiedModule, rustc: bool, keep_seen: bool) -> Result<Found, St
             meta.check_deadlock,
         );
         let mut path = vec![];
-        if keep_seen && r.end == End::Passed {
+        if keep_seen {
             path.extend(r.states.iter().map(|(s, _)| s.clone()));
         }
         let mut last = r.last;
@@ -118,16 +119,26 @@ pub fn run(m: &VerifiedModule, rustc: bool, keep_seen: bool) -> Result<Found, St
             r.depth,
             r.initial,
             r.widest,
+            r.queue,
             r.end,
             path,
         )
     };
-    path.reverse();
-    let seen = if end == End::Passed {
-        std::mem::take(&mut path)
+    // both runners emit the optional discovery set before the reversed witness
+    let seen = if keep_seen {
+        let n = usize::try_from(distinct).map_err(error)?;
+        if path.len() < n {
+            return Err(error("incomplete compiled seen states"));
+        }
+        let witness = path.split_off(n);
+        std::mem::replace(&mut path, witness)
     } else {
-        vec![]
+        Vec::new()
     };
+    path.reverse();
+    if (end == End::Passed) != path.is_empty() {
+        return Err(error("invalid compiled witness length"));
+    }
     Ok(Found {
         seen,
         stats: Stats {
@@ -135,6 +146,7 @@ pub fn run(m: &VerifiedModule, rustc: bool, keep_seen: bool) -> Result<Found, St
             distinct,
             depth,
             widest_level,
+            queue,
             init: Some(InitCount {
                 generated: meta.init_generated,
                 distinct: initial,

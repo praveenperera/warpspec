@@ -1425,7 +1425,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 2;
+    pub const VERSION: u64 = 3;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -1582,7 +1582,27 @@ pub mod claim {
     /// Structurally admitted evidence, bound to a request but not verified against a model
     #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
     #[serde(transparent)]
-    pub struct ExitClaim(Record, #[serde(skip)] ClosingTotals);
+    pub struct ExitClaim(
+        Record,
+        #[serde(skip)] ClosingTotals,
+        #[serde(skip)] HistoryIndex,
+    );
+
+    /// First insertion of a discovery in a breadth-first history
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Discovery {
+        /// Zero-based initial emission
+        Root(usize),
+        /// Row and emission in the admitted history
+        Successor { row: usize, emission: usize },
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct HistoryIndex {
+        origins: Vec<Discovery>,
+        initial: u64,
+        widest: u64,
+    }
 
     /// What settled the run before Init
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2141,7 +2161,12 @@ pub mod claim {
     )]
     pub enum BfsExit {
         /// Drained queue
-        Finished(WorkerStop),
+        Finished {
+            /// Closing worker totals, including all Init occurrences
+            totals: WorkerStop,
+            /// Distinct initial states after constraints and deduplication
+            roots: u64,
+        },
         /// During Init
         InitFailure(InitExit),
         /// During a worker expansion
@@ -2541,7 +2566,9 @@ pub mod claim {
     impl ExitClaim {
         /// Admits native evidence under the same rules as JSON
         pub fn new(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
-            let totals = AdmissionContext::new(&request).exit(&outcome)?;
+            let mut admission = AdmissionContext::new(&request);
+            let totals = admission.exit(&outcome)?;
+            let index = admission.index;
             Ok(Self(
                 Record {
                     version: VERSION,
@@ -2549,6 +2576,7 @@ pub mod claim {
                     outcome,
                 },
                 totals,
+                index,
             ))
         }
 
@@ -2585,6 +2613,16 @@ pub mod claim {
         pub fn request(&self) -> &Request {
             &self.0.request
         }
+        /// Locate a discovery without scanning the history again
+        pub fn discovery(&self, id: usize) -> Option<Discovery> {
+            self.2.origins.get(id).copied()
+        }
+
+        /// Distinct roots and widest expanded level (zero width without a history)
+        pub fn history_widths(&self) -> (u64, u64) {
+            (self.2.initial, self.2.widest)
+        }
+
         /// Arithmetic only, never convertible here to finalizer stop counts
         pub fn unverified_totals(&self) -> ClosingTotals {
             self.1
@@ -2640,6 +2678,7 @@ pub mod claim {
         mode: CheckMode,
         names: HashMap<(List, u32), &'a str>,
         graph: Graph<'a>,
+        index: HistoryIndex,
     }
 
     // insertion order is both a stable ID and the serial BFS dequeue order.
@@ -2729,6 +2768,7 @@ pub mod claim {
                 mode: request.search.mode(),
                 names: HashMap::new(),
                 graph: Graph::default(),
+                index: HistoryIndex::default(),
             }
         }
         fn name(&mut self, list: List, check: &'a Check) -> ResultOf<()> {
@@ -2890,6 +2930,12 @@ pub mod claim {
                             && matches!(end, Some(ExpansionFault::Check(_)))),
                 )?;
                 self.graph.insert(c)?;
+                if self.mode != CheckMode::Dfid && c.admission == Admission::New {
+                    self.index.origins.push(Discovery::Successor {
+                        row: usize::try_from(row).map_err(|_| ClaimError::Evidence)?,
+                        emission: i,
+                    });
+                }
                 // DFID re-evaluates Next at each depth and needs no temporal graph
                 if self.mode != CheckMode::Dfid
                     && matches!(c.admission, Admission::New | Admission::Seen { .. })
@@ -2955,7 +3001,10 @@ pub mod claim {
         ) -> ResultOf<ClosingTotals> {
             require(end.is_none() || !h.rows.is_empty())?;
             let mut order = self.events(&h.roots, &h.rows, events)?;
-            for c in &h.roots {
+            for (ordinal, c) in h.roots.iter().enumerate() {
+                if c.admission == Admission::New {
+                    self.index.origins.push(Discovery::Root(ordinal));
+                }
                 self.state(&c.state)?;
                 require(c.admission != Admission::BeforeInsertion)?;
                 self.graph.insert(c)?;
@@ -2964,6 +3013,7 @@ pub mod claim {
                 emitted: size(&h.roots),
                 inserted: size(&self.graph.discoveries),
             };
+            self.index.initial = init.inserted;
             let mut bfs = BreadthFirst::begin(init);
             let mut totals = match self.request.search {
                 Search::Dfid { .. } => ClosingTotals::Dfid(
@@ -3015,12 +3065,12 @@ pub mod claim {
                     marks.record(depth, row, &self.graph)?;
                 }
                 totals = match totals {
-                    ClosingTotals::Bfs(_) => ClosingTotals::Bfs(
-                        bfs.as_mut()
-                            .ok_or(ClaimError::Counts)?
-                            .expand(delta)
-                            .ok_or(ClaimError::Counts)?,
-                    ),
+                    ClosingTotals::Bfs(_) => {
+                        let bfs = bfs.as_mut().ok_or(ClaimError::Counts)?;
+                        let counts = bfs.expand(delta).ok_or(ClaimError::Counts)?;
+                        self.index.widest = self.index.widest.max(bfs.width());
+                        ClosingTotals::Bfs(counts)
+                    }
                     ClosingTotals::Dfid(t) => ClosingTotals::Dfid(
                         t.credit(delta.generated, delta.inserted)
                             .ok_or(ClaimError::Counts)?,
@@ -3302,7 +3352,7 @@ pub mod claim {
             Ok(ClosingTotals::Unavailable)
         }
 
-        fn exit(mut self, x: &'a SearchExit) -> ResultOf<ClosingTotals> {
+        fn exit(&mut self, x: &'a SearchExit) -> ResultOf<ClosingTotals> {
             if let Search::Simulate(w) | Search::Generate(w) = &self.request.search {
                 require(w.selected_walk.is_none_or(|i| i < w.requested.get()))?;
             }
@@ -3345,13 +3395,10 @@ pub mod claim {
                         return Err(ClaimError::WrongMode);
                     }
                     match b {
-                        BfsExit::Finished(t) => {
-                            counts(
-                                t.finished()
-                                    && (!self.request.deadlock
-                                        || t.generated - t.initial >= t.distinct),
-                            )?;
-                            Ok(ClosingTotals::Bfs(*t))
+                        BfsExit::Finished { totals, roots } => {
+                            counts(totals.finished_with_roots(*roots, self.request.deadlock))?;
+                            self.index.initial = *roots;
+                            Ok(ClosingTotals::Bfs(*totals))
                         }
                         BfsExit::Paused(p) => {
                             counts(p.frontier.reachable_with_deadlock(self.request.deadlock))?;
