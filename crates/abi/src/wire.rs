@@ -1733,7 +1733,8 @@ pub mod claim {
     #[serde(deny_unknown_fields)]
     pub struct Fault {
         /// Overflow site (`0` for a pipeline evaluation error with no site table, a 1-based table
-        /// index, `GENERATED_SITE`, or `COMPOSED_SITE`)
+        /// index, `GENERATED_SITE` on post-generation successor checks, or `COMPOSED_SITE` on
+        /// action-level evaluation)
         pub site: u64,
         /// TLC exception class
         #[serde(deserialize_with = "label")]
@@ -2120,6 +2121,54 @@ pub mod claim {
             Ok(())
         }
 
+        // In BFS / Continue, doInit enqueues every kept initial state before its checks run and
+        // dequeues zero states before stopping on an Init-phase failure
+        fn admit_init_stop_shape(c: SearchCounts, mode: CheckMode) -> Result<(), ClaimError> {
+            if c.generated != c.initial
+                || c.diameter != 1
+                || (mode != CheckMode::Dfid && c.queue != c.distinct)
+            {
+                return Err(ClaimError::Counts);
+            }
+            Ok(())
+        }
+
+        fn admit_exact_post_init(
+            c: SearchCounts,
+            path: &Path,
+            min_succ: Option<u64>,
+        ) -> Result<(), ClaimError> {
+            let steps = path.steps.len() as u64;
+            let path_states = steps.checked_add(1);
+            if c.initial == 0
+                || path.initial.ordinal >= c.initial
+                || min_succ.is_none_or(|m| c.generated - c.initial < m)
+                || path_states
+                    .is_none_or(|n| c.distinct < n || c.diameter < n || c.queue > c.distinct - n)
+            {
+                return Err(ClaimError::Counts);
+            }
+            Ok(())
+        }
+
+        fn admit_level_post_init(
+            c: SearchCounts,
+            mode: CheckMode,
+            path: &Path,
+        ) -> Result<(), ClaimError> {
+            let steps = path.steps.len() as u64;
+            let path_states = steps.checked_add(1);
+            if c.initial == 0
+                || path.initial.ordinal >= c.initial
+                || c.generated - c.initial < steps
+                || path_states.is_none_or(|n| c.distinct < n || c.diameter < n)
+                || (mode != CheckMode::Dfid && (c.queue == 0 || c.queue > c.distinct - steps))
+            {
+                return Err(ClaimError::Counts);
+            }
+            Ok(())
+        }
+
         fn admit_failure(
             self,
             mode: CheckMode,
@@ -2129,9 +2178,7 @@ pub mod claim {
             match (self, failure) {
                 (Self::Unavailable {}, _) => Ok(()),
                 (Self::Exact { totals: c }, OrderedFailure::Init { ordinal, .. }) => {
-                    if c.generated != c.initial || c.diameter != 1 {
-                        return Err(ClaimError::Counts);
-                    }
+                    Self::admit_init_stop_shape(c, mode)?;
                     let ok = match mode.init_batch() {
                         InitBatch::Whole => c.initial == 0,
                         InitBatch::Streamed => c.initial == *ordinal && c.distinct <= *ordinal,
@@ -2142,9 +2189,7 @@ pub mod claim {
                     Ok(())
                 }
                 (Self::LevelStart { progress: c }, OrderedFailure::Init { ordinal, .. }) => {
-                    if c.generated != c.initial || c.diameter != 1 {
-                        return Err(ClaimError::Counts);
-                    }
+                    Self::admit_init_stop_shape(c, mode)?;
                     let ok = match mode.init_batch() {
                         InitBatch::Whole => c.initial == 0,
                         InitBatch::Streamed => c.initial <= *ordinal && c.distinct <= *ordinal,
@@ -2155,9 +2200,7 @@ pub mod claim {
                     Ok(())
                 }
                 (Self::Exact { totals: c }, OrderedFailure::InitIncomplete { ordinal }) => {
-                    if c.generated != c.initial || c.diameter != 1 {
-                        return Err(ClaimError::Counts);
-                    }
+                    Self::admit_init_stop_shape(c, mode)?;
                     let ok = match mode.init_batch() {
                         InitBatch::Whole => {
                             ordinal.checked_add(1).is_some_and(|n| c.initial >= n)
@@ -2173,9 +2216,7 @@ pub mod claim {
                     Ok(())
                 }
                 (Self::LevelStart { progress: c }, OrderedFailure::InitIncomplete { ordinal }) => {
-                    if c.generated != c.initial || c.diameter != 1 {
-                        return Err(ClaimError::Counts);
-                    }
+                    Self::admit_init_stop_shape(c, mode)?;
                     let ok = match mode.init_batch() {
                         InitBatch::Whole => c.initial == 0,
                         InitBatch::Streamed => c.initial <= *ordinal && c.distinct <= *ordinal,
@@ -2186,29 +2227,29 @@ pub mod claim {
                     Ok(())
                 }
                 (Self::Exact { totals: c }, OrderedFailure::Initial { initial, failure }) => {
+                    let proves_seen = failure.proves_seen();
                     if c.initial == 0
                         || initial.ordinal >= c.initial
-                        || ends_search && (c.generated != c.initial || c.diameter != 1)
+                        || (proves_seen && c.distinct == 0)
                     {
                         return Err(ClaimError::Counts);
                     }
-                    let proves_seen = match failure {
-                        InitialCheck::Atom { .. } => true,
-                        InitialCheck::Invariant { fate, .. }
-                        | InitialCheck::Property { fate, .. } => *fate == Fate::Kept,
-                        InitialCheck::Constraint { .. } | InitialCheck::View { .. } => false,
-                    };
-                    if proves_seen && c.distinct == 0 {
-                        return Err(ClaimError::Counts);
-                    }
                     if ends_search {
-                        let max_distinct = if proves_seen {
-                            initial.ordinal + 1
-                        } else {
-                            initial.ordinal
-                        };
-                        if c.distinct > max_distinct {
-                            return Err(ClaimError::Counts);
+                        Self::admit_init_stop_shape(c, mode)?;
+                        if !failure.triggers_init_replay(mode) {
+                            if mode.init_batch() == InitBatch::Streamed
+                                && initial.ordinal.checked_add(1) != Some(c.initial)
+                            {
+                                return Err(ClaimError::Counts);
+                            }
+                            let max_distinct = if proves_seen {
+                                initial.ordinal + 1
+                            } else {
+                                initial.ordinal
+                            };
+                            if c.distinct > max_distinct {
+                                return Err(ClaimError::Counts);
+                            }
                         }
                     }
                     Ok(())
@@ -2217,39 +2258,23 @@ pub mod claim {
                     Self::LevelStart { progress: c },
                     OrderedFailure::Initial { initial, failure },
                 ) => {
-                    if ends_search && (c.generated != c.initial || c.diameter != 1) {
-                        return Err(ClaimError::Counts);
+                    if ends_search {
+                        Self::admit_init_stop_shape(c, mode)?;
                     }
-                    let proves_seen = match failure {
-                        InitialCheck::Atom { .. } => true,
-                        InitialCheck::Invariant { fate, .. }
-                        | InitialCheck::Property { fate, .. } => *fate == Fate::Kept,
-                        InitialCheck::Constraint { .. } | InitialCheck::View { .. } => false,
-                    };
                     // pre-Init level start (0/0/0/0/1) is valid during Init; once a batch or
                     // post-Init level boundary has recorded Init states, ordinal and distinct
                     // must agree while allowing batch distinct > ordinal + 1
                     if c.initial > 0
-                        && (initial.ordinal >= c.initial || (proves_seen && c.distinct == 0))
+                        && (initial.ordinal >= c.initial
+                            || (failure.proves_seen() && c.distinct == 0))
                     {
                         return Err(ClaimError::Counts);
                     }
                     Ok(())
                 }
-                (Self::Exact { totals }, OrderedFailure::Successor { path, failure, .. }) => {
+                (Self::Exact { totals: c }, OrderedFailure::Successor { path, failure, .. }) => {
                     let steps = path.steps.len() as u64;
-                    let path_states = steps.checked_add(1);
-                    if totals.initial == 0
-                        || path.initial.ordinal >= totals.initial
-                        || totals.generated - totals.initial <= steps
-                        || path_states.is_none_or(|n| {
-                            totals.distinct < n
-                                || totals.diameter < n
-                                || totals.queue > totals.distinct - n
-                        })
-                    {
-                        return Err(ClaimError::Counts);
-                    }
+                    Self::admit_exact_post_init(c, path, steps.checked_add(1))?;
                     let proves_new_distinct = match failure {
                         SuccessorCheck::Invariant { fate, .. }
                         | SuccessorCheck::ActionProperty { fate, .. } => *fate == Fate::Kept,
@@ -2261,9 +2286,9 @@ pub mod claim {
                     // search-ending kept successor is counted in distinct but never queued
                     if proves_new_distinct
                         && steps.checked_add(2).is_none_or(|n| {
-                            totals.distinct < n
-                                || totals.diameter < n
-                                || (ends_search && totals.queue > totals.distinct - n)
+                            c.distinct < n
+                                || c.diameter < n
+                                || (ends_search && c.queue > c.distinct - n)
                         })
                     {
                         return Err(ClaimError::Counts);
@@ -2272,53 +2297,20 @@ pub mod claim {
                 }
                 (Self::Exact { totals: c }, OrderedFailure::SuccessorUnassigned { path, .. }) => {
                     let steps = path.steps.len() as u64;
-                    let path_states = steps.checked_add(1);
-                    if c.initial == 0
-                        || path.initial.ordinal >= c.initial
-                        || c.generated - c.initial <= steps
-                        || path_states.is_none_or(|n| {
-                            c.distinct < n || c.diameter < n || c.queue > c.distinct - n
-                        })
-                    {
-                        return Err(ClaimError::Counts);
-                    }
-                    Ok(())
+                    Self::admit_exact_post_init(c, path, steps.checked_add(1))
                 }
                 (Self::Exact { totals: c }, OrderedFailure::TemporalNext { path, edge, .. }) => {
                     let steps = path.steps.len() as u64;
-                    let path_states = steps.checked_add(1);
                     let min_succ = match edge {
                         Edge::Real { .. } => steps.checked_add(1),
                         Edge::Stutter {} => Some(steps),
                     };
-                    if c.initial == 0
-                        || path.initial.ordinal >= c.initial
-                        || min_succ.is_none_or(|m| c.generated - c.initial < m)
-                        || path_states.is_none_or(|n| {
-                            c.distinct < n || c.diameter < n || c.queue > c.distinct - n
-                        })
-                    {
-                        return Err(ClaimError::Counts);
-                    }
-                    Ok(())
+                    Self::admit_exact_post_init(c, path, min_succ)
                 }
                 (
                     Self::Exact { totals: c },
                     OrderedFailure::Next { path, .. } | OrderedFailure::Deadlock { path },
-                ) => {
-                    let steps = path.steps.len() as u64;
-                    let path_states = steps.checked_add(1);
-                    if c.initial == 0
-                        || path.initial.ordinal >= c.initial
-                        || c.generated - c.initial < steps
-                        || path_states.is_none_or(|n| {
-                            c.distinct < n || c.diameter < n || c.queue > c.distinct - n
-                        })
-                    {
-                        return Err(ClaimError::Counts);
-                    }
-                    Ok(())
-                }
+                ) => Self::admit_exact_post_init(c, path, Some(path.steps.len() as u64)),
                 (
                     Self::LevelStart { progress: c },
                     OrderedFailure::Successor { path, .. }
@@ -2326,20 +2318,7 @@ pub mod claim {
                     | OrderedFailure::Next { path, .. }
                     | OrderedFailure::Deadlock { path }
                     | OrderedFailure::TemporalNext { path, .. },
-                ) => {
-                    let steps = path.steps.len() as u64;
-                    let path_states = steps.checked_add(1);
-                    if c.initial == 0
-                        || path.initial.ordinal >= c.initial
-                        || c.generated - c.initial < steps
-                        || path_states.is_none_or(|n| c.distinct < n || c.diameter < n)
-                        || (mode != CheckMode::Dfid
-                            && (c.queue == 0 || c.queue > c.distinct - steps))
-                    {
-                        return Err(ClaimError::Counts);
-                    }
-                    Ok(())
-                }
+                ) => Self::admit_level_post_init(c, mode, path),
             }
         }
 
@@ -2550,9 +2529,16 @@ pub mod claim {
                             lasso.initial.checked_add(if has_real { 2 } else { 1 })
                         }
                     };
+                    let exact_zero_generated = matches!(
+                        end,
+                        WalkEnd::Failure {
+                            failure: OrderedFailure::Init { .. }
+                        }
+                    );
                     if *completed > requested.get()
                         || (*completed == requested.get()) != matches!(end, WalkEnd::Completed {})
                         || in_init && *completed != 0
+                        || (exact_zero_generated && *generated != 0)
                         || min_generated.is_none_or(|min| *generated < min)
                     {
                         return Err(ClaimError::Simulation);
@@ -2561,298 +2547,403 @@ pub mod claim {
                 }
                 Self::Continuation { counts, witnesses } => {
                     let (last, earlier) = witnesses.split_last().ok_or(ClaimError::Continuation)?;
-                    let mut seen_post_init = false;
-                    struct LastInit<'a> {
-                        ordinal: u64,
-                        state: Option<&'a [u64]>,
-                        step_pos: Option<usize>,
-                        fate: Option<Fate>,
-                        inv_index: Option<u32>,
-                    }
-                    struct LastSucc<'a> {
-                        state: &'a [u64],
-                        step_pos: usize,
-                        fate: Option<Fate>,
-                        inv_index: Option<u32>,
-                    }
-                    let mut last_init: Option<LastInit<'_>> = None;
-                    let mut last_succ: HashMap<(&Path, &Occurrence), LastSucc<'_>> = HashMap::new();
-                    let mut paths_with_successor: HashSet<(&Initial, &[Step])> = HashSet::new();
-                    fn record_proper_prefixes<'a>(
-                        path: &'a Path,
-                        paths_with_successor: &mut HashSet<(&'a Initial, &'a [Step])>,
-                    ) {
-                        for i in 0..path.steps.len() {
-                            paths_with_successor.insert((&path.initial, &path.steps[..i]));
-                        }
-                    }
-                    fn check_witness_order<'a>(
-                        mode: CheckMode,
-                        failure: &'a OrderedFailure,
-                        prev_init: &mut Option<LastInit<'a>>,
-                        last_succ: &mut HashMap<(&'a Path, &'a Occurrence), LastSucc<'a>>,
-                        paths_with_successor: &mut HashSet<(&'a Initial, &'a [Step])>,
-                    ) -> Result<(), ClaimError> {
-                        match failure {
-                            OrderedFailure::Initial { initial, failure } => {
-                                let step_pos = mode
-                                    .init_order()
-                                    .iter()
-                                    .position(|s| *s == failure.step())
-                                    .ok_or(ClaimError::WrongMode)?;
-                                let fate = match failure {
-                                    InitialCheck::Invariant { fate, .. }
-                                    | InitialCheck::Property { fate, .. } => Some(*fate),
-                                    InitialCheck::Constraint { .. }
-                                    | InitialCheck::View { .. }
-                                    | InitialCheck::Atom { .. } => None,
-                                };
-                                let inv_index = match failure {
-                                    InitialCheck::Invariant { which, .. } => Some(which.index),
-                                    InitialCheck::Constraint { .. }
-                                    | InitialCheck::View { .. }
-                                    | InitialCheck::Atom { .. }
-                                    | InitialCheck::Property { .. } => None,
-                                };
-                                if let Some(p) = prev_init.as_ref() {
-                                    if initial.ordinal < p.ordinal {
-                                        return Err(ClaimError::Continuation);
-                                    }
-                                    if initial.ordinal == p.ordinal {
-                                        if p.state.is_some_and(|s| s != initial.state.as_slice()) {
-                                            return Err(ClaimError::Continuation);
-                                        }
-                                        if let Some(prev_pos) = p.step_pos {
-                                            if step_pos < prev_pos {
-                                                return Err(ClaimError::Continuation);
-                                            }
-                                            if step_pos == prev_pos {
-                                                let repeated_invariants = matches!(
-                                                    (failure.step(), mode.invariant_scan(true)),
-                                                    (
-                                                        InitStep::Invariant,
-                                                        InvariantScan::AllUntilFatal
-                                                    )
-                                                );
-                                                if !repeated_invariants {
-                                                    return Err(ClaimError::Continuation);
-                                                }
-                                                if let (Some(pi), Some(ci)) =
-                                                    (p.inv_index, inv_index)
-                                                    && ci <= pi
-                                                {
-                                                    return Err(ClaimError::Continuation);
-                                                }
-                                            }
-                                        }
-                                        if let (Some(pf), Some(cf)) = (p.fate, fate)
-                                            && pf != cf
-                                        {
-                                            return Err(ClaimError::Continuation);
-                                        }
-                                    }
-                                }
-                                *prev_init = Some(LastInit {
-                                    ordinal: initial.ordinal,
-                                    state: Some(initial.state.as_slice()),
-                                    step_pos: Some(step_pos),
-                                    fate,
-                                    inv_index,
-                                });
-                                Ok(())
-                            }
-                            OrderedFailure::Init { ordinal, .. }
-                            | OrderedFailure::InitIncomplete { ordinal } => {
-                                if prev_init.as_ref().is_some_and(|p| *ordinal <= p.ordinal) {
-                                    return Err(ClaimError::Continuation);
-                                }
-                                *prev_init = Some(LastInit {
-                                    ordinal: *ordinal,
-                                    state: None,
-                                    step_pos: None,
-                                    fate: None,
-                                    inv_index: None,
-                                });
-                                Ok(())
-                            }
-                            OrderedFailure::Successor {
-                                path,
-                                successor,
-                                failure,
-                            } => {
-                                record_proper_prefixes(path, paths_with_successor);
-                                paths_with_successor.insert((&path.initial, path.steps.as_slice()));
-                                let step_pos = mode
-                                    .succ_order()
-                                    .iter()
-                                    .position(|s| *s == failure.step())
-                                    .ok_or(ClaimError::WrongMode)?;
-                                let fate = match failure {
-                                    SuccessorCheck::Invariant { fate, .. }
-                                    | SuccessorCheck::ActionProperty { fate, .. } => Some(*fate),
-                                    SuccessorCheck::Constraint { .. }
-                                    | SuccessorCheck::ActionConstraint { .. }
-                                    | SuccessorCheck::View { .. } => None,
-                                };
-                                let inv_index = match failure {
-                                    SuccessorCheck::Invariant { which, .. } => Some(which.index),
-                                    SuccessorCheck::Constraint { .. }
-                                    | SuccessorCheck::ActionConstraint { .. }
-                                    | SuccessorCheck::View { .. }
-                                    | SuccessorCheck::ActionProperty { .. } => None,
-                                };
-                                let key = (path, &successor.occurrence);
-                                if let Some(p) = last_succ.get(&key) {
-                                    if p.state != successor.state.as_slice()
-                                        || step_pos < p.step_pos
-                                    {
-                                        return Err(ClaimError::Continuation);
-                                    }
-                                    if step_pos == p.step_pos {
-                                        // TLC's doNextCheckInvariants (FirstFailure) and
-                                        // doNextCheckImplied both stop at the first failure per
-                                        // successor even under --continue
-                                        let repeated_invariants = matches!(
-                                            (failure.step(), mode.invariant_scan(false)),
-                                            (SuccStep::Invariant, InvariantScan::AllUntilFatal)
-                                        );
-                                        if !repeated_invariants {
-                                            return Err(ClaimError::Continuation);
-                                        }
-                                        if let (Some(pi), Some(ci)) = (p.inv_index, inv_index)
-                                            && ci <= pi
-                                        {
-                                            return Err(ClaimError::Continuation);
-                                        }
-                                    }
-                                    if let (Some(pf), Some(cf)) = (p.fate, fate)
-                                        && pf != cf
-                                    {
-                                        return Err(ClaimError::Continuation);
-                                    }
-                                }
-                                last_succ.insert(
-                                    key,
-                                    LastSucc {
-                                        state: successor.state.as_slice(),
-                                        step_pos,
-                                        fate,
-                                        inv_index,
-                                    },
-                                );
-                                Ok(())
-                            }
-                            OrderedFailure::SuccessorUnassigned { path, occurrence } => {
-                                if last_succ.contains_key(&(path, occurrence)) {
-                                    return Err(ClaimError::Continuation);
-                                }
-                                record_proper_prefixes(path, paths_with_successor);
-                                paths_with_successor.insert((&path.initial, path.steps.as_slice()));
-                                Ok(())
-                            }
-                            OrderedFailure::Next {
-                                path,
-                                occurrence,
-                                deadlock,
-                                ..
-                            } => {
-                                record_proper_prefixes(path, paths_with_successor);
-                                if last_succ.contains_key(&(path, occurrence))
-                                    || (*deadlock == DeadlockAfterError::Reported
-                                        && paths_with_successor
-                                            .contains(&(&path.initial, path.steps.as_slice())))
-                                {
-                                    return Err(ClaimError::Continuation);
-                                }
-                                Ok(())
-                            }
-                            OrderedFailure::Deadlock { path } => {
-                                record_proper_prefixes(path, paths_with_successor);
-                                if paths_with_successor
-                                    .contains(&(&path.initial, path.steps.as_slice()))
-                                {
-                                    return Err(ClaimError::Continuation);
-                                }
-                                Ok(())
-                            }
-                            OrderedFailure::TemporalNext { path, edge, .. } => {
-                                record_proper_prefixes(path, paths_with_successor);
-                                if matches!(edge, Edge::Real { .. }) {
-                                    paths_with_successor
-                                        .insert((&path.initial, path.steps.as_slice()));
-                                }
-                                Ok(())
-                            }
-                        }
-                    }
+                    let mut tracker = ContinuationTracker::new(mode);
                     for (w, next) in earlier.iter().zip(&witnesses[1..]) {
                         let cont = evidence.failure(mode, &w.failure)?;
-                        if seen_post_init && w.failure.is_init_phase() {
-                            return Err(ClaimError::Continuation);
-                        }
-                        if !w.failure.is_init_phase() {
-                            seen_post_init = true;
-                        }
-                        check_witness_order(
-                            mode,
-                            &w.failure,
-                            &mut last_init,
-                            &mut last_succ,
-                            &mut paths_with_successor,
-                        )?;
+                        tracker.record(&w.failure)?;
                         counts.admit_failure(mode, &w.failure, false)?;
                         if w.ordinal >= next.ordinal || cont == SearchContinuation::Ending {
                             return Err(ClaimError::Continuation);
                         }
                     }
                     let tail = evidence.failure(mode, &last.failure)?;
-                    if seen_post_init && last.failure.is_init_phase() {
-                        return Err(ClaimError::Continuation);
-                    }
-                    check_witness_order(
-                        mode,
-                        &last.failure,
-                        &mut last_init,
-                        &mut last_succ,
-                        &mut paths_with_successor,
-                    )?;
-                    counts.admit_failure(
-                        mode,
-                        &last.failure,
-                        tail == SearchContinuation::Ending,
-                    )?;
-                    if tail == SearchContinuation::Continuing {
-                        match counts {
-                            Counts::Exact { totals } if totals.queue == 0 => {}
-                            Counts::Exact { .. }
-                            | Counts::LevelStart { .. }
-                            | Counts::Unavailable {} => {
-                                return Err(ClaimError::Counts);
-                            }
-                        }
-                    }
-                    Ok(())
+                    tracker.record(&last.failure)?;
+                    let tail_ends = tail == SearchContinuation::Ending;
+                    counts.admit_failure(mode, &last.failure, tail_ends)?;
+                    let tail_triggers_init_replay = tail_ends
+                        && matches!(
+                            &last.failure,
+                            OrderedFailure::Initial { failure, .. }
+                                if failure.triggers_init_replay(mode)
+                        );
+                    tracker.admit_final_counts(*counts, tail, tail_triggers_init_replay)
                 }
             }
         }
     }
 
-    impl Fault {
-        fn admit(self) -> Result<(), ClaimError> {
-            match classify_site(self.site) {
-                SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Generated | SiteRef::Composed
-                    if self.raised != RaisedKind::Unknown =>
-                {
+    enum ContinuationPhase {
+        Init(Option<LastInit>),
+        PostInit,
+    }
+
+    struct LastInit {
+        ordinal: u64,
+        step_pos: Option<usize>,
+        fate: Option<Fate>,
+        inv_index: Option<u32>,
+    }
+
+    struct LastSucc<'a> {
+        state: &'a [u64],
+        step_pos: usize,
+        fate: Option<Fate>,
+        inv_index: Option<u32>,
+    }
+
+    // Single CheckMode-driven state machine enforcing witness ordering, canonical initial-state
+    // identity, pruned-state non-expansion, and deadlock/successor prefix disjointness
+    struct ContinuationTracker<'a> {
+        mode: CheckMode,
+        phase: ContinuationPhase,
+        init_states: HashMap<u64, &'a [u64]>,
+        pruned_init: HashSet<u64>,
+        pruned_paths: HashSet<(u64, Vec<&'a Step>)>,
+        expanded_paths: HashSet<(u64, Vec<&'a Step>)>,
+        last_succ: HashMap<(&'a Path, &'a Occurrence), LastSucc<'a>>,
+        paths_with_successor: HashSet<(u64, &'a [Step])>,
+        deadlocked_paths: HashSet<(u64, &'a [Step])>,
+    }
+
+    impl<'a> ContinuationTracker<'a> {
+        fn new(mode: CheckMode) -> Self {
+            Self {
+                mode,
+                phase: ContinuationPhase::Init(None),
+                init_states: HashMap::new(),
+                pruned_init: HashSet::new(),
+                pruned_paths: HashSet::new(),
+                expanded_paths: HashSet::new(),
+                last_succ: HashMap::new(),
+                paths_with_successor: HashSet::new(),
+                deadlocked_paths: HashSet::new(),
+            }
+        }
+
+        fn bind_initial(&mut self, initial: &'a Initial) -> Result<(), ClaimError> {
+            match self.init_states.get(&initial.ordinal) {
+                Some(&seen) if seen != initial.state.as_slice() => Err(ClaimError::Continuation),
+                Some(_) => Ok(()),
+                None => {
+                    self.init_states
+                        .insert(initial.ordinal, initial.state.as_slice());
                     Ok(())
                 }
-                SiteRef::EvalError
-                | SiteRef::Table(_)
-                | SiteRef::Generated
-                | SiteRef::Composed
-                | SiteRef::Incomplete
-                | SiteRef::Fork
-                | SiteRef::Truncated
-                | SiteRef::None => Err(ClaimError::Evidence),
+            }
+        }
+
+        fn enter_post_init(&mut self, path: &'a Path) -> Result<(), ClaimError> {
+            self.phase = ContinuationPhase::PostInit;
+            self.bind_initial(&path.initial)?;
+            if self.pruned_init.contains(&path.initial.ordinal) {
+                return Err(ClaimError::Continuation);
+            }
+            // Any proper prefix of `path` produced a kept successor, so it cannot be deadlocked
+            // or pruned; `path` itself was dequeued and expanded, so it cannot have been pruned
+            for i in 0..path.steps.len() {
+                let prefix = (path.initial.ordinal, &path.steps[..i]);
+                if self.deadlocked_paths.contains(&prefix) {
+                    return Err(ClaimError::Continuation);
+                }
+                self.paths_with_successor.insert(prefix);
+            }
+            for len in 1..=path.steps.len() {
+                let key = (
+                    path.initial.ordinal,
+                    path.steps[..len].iter().collect::<Vec<_>>(),
+                );
+                if self.pruned_paths.contains(&key) {
+                    return Err(ClaimError::Continuation);
+                }
+                self.expanded_paths.insert(key);
+            }
+            Ok(())
+        }
+
+        fn mark_has_successor(&mut self, path: &'a Path) -> Result<(), ClaimError> {
+            let key = (path.initial.ordinal, path.steps.as_slice());
+            if self.deadlocked_paths.contains(&key) {
+                return Err(ClaimError::Continuation);
+            }
+            self.paths_with_successor.insert(key);
+            Ok(())
+        }
+
+        fn mark_deadlocked(&mut self, path: &'a Path) -> Result<(), ClaimError> {
+            let key = (path.initial.ordinal, path.steps.as_slice());
+            if self.paths_with_successor.contains(&key) {
+                return Err(ClaimError::Continuation);
+            }
+            self.deadlocked_paths.insert(key);
+            Ok(())
+        }
+
+        fn record(&mut self, failure: &'a OrderedFailure) -> Result<(), ClaimError> {
+            if matches!(self.phase, ContinuationPhase::PostInit) && failure.is_init_phase() {
+                return Err(ClaimError::Continuation);
+            }
+            match failure {
+                OrderedFailure::Initial { initial, failure } => {
+                    self.bind_initial(initial)?;
+                    let step_pos = self
+                        .mode
+                        .init_order()
+                        .iter()
+                        .position(|s| *s == failure.step())
+                        .ok_or(ClaimError::WrongMode)?;
+                    let fate = match failure {
+                        InitialCheck::Invariant { fate, .. }
+                        | InitialCheck::Property { fate, .. } => Some(*fate),
+                        InitialCheck::Constraint { .. }
+                        | InitialCheck::View { .. }
+                        | InitialCheck::Atom { .. } => None,
+                    };
+                    let inv_index = match failure {
+                        InitialCheck::Invariant { which, .. } => Some(which.index),
+                        InitialCheck::Constraint { .. }
+                        | InitialCheck::View { .. }
+                        | InitialCheck::Atom { .. }
+                        | InitialCheck::Property { .. } => None,
+                    };
+                    if let ContinuationPhase::Init(Some(p)) = &self.phase {
+                        if initial.ordinal < p.ordinal {
+                            return Err(ClaimError::Continuation);
+                        }
+                        if initial.ordinal == p.ordinal {
+                            if let Some(prev_pos) = p.step_pos {
+                                if step_pos < prev_pos {
+                                    return Err(ClaimError::Continuation);
+                                }
+                                if step_pos == prev_pos {
+                                    let repeated_invariants = matches!(
+                                        (failure.step(), self.mode.invariant_scan(true)),
+                                        (InitStep::Invariant, InvariantScan::AllUntilFatal)
+                                    );
+                                    if !repeated_invariants {
+                                        return Err(ClaimError::Continuation);
+                                    }
+                                    if let (Some(pi), Some(ci)) = (p.inv_index, inv_index)
+                                        && ci <= pi
+                                    {
+                                        return Err(ClaimError::Continuation);
+                                    }
+                                }
+                            }
+                            if let (Some(pf), Some(cf)) = (p.fate, fate)
+                                && pf != cf
+                            {
+                                return Err(ClaimError::Continuation);
+                            }
+                        }
+                    }
+                    if fate == Some(Fate::Pruned) {
+                        self.pruned_init.insert(initial.ordinal);
+                    }
+                    self.phase = ContinuationPhase::Init(Some(LastInit {
+                        ordinal: initial.ordinal,
+                        step_pos: Some(step_pos),
+                        fate,
+                        inv_index,
+                    }));
+                    Ok(())
+                }
+                OrderedFailure::Init { ordinal, .. }
+                | OrderedFailure::InitIncomplete { ordinal } => {
+                    if let ContinuationPhase::Init(Some(p)) = &self.phase
+                        && *ordinal <= p.ordinal
+                    {
+                        return Err(ClaimError::Continuation);
+                    }
+                    self.phase = ContinuationPhase::Init(Some(LastInit {
+                        ordinal: *ordinal,
+                        step_pos: None,
+                        fate: None,
+                        inv_index: None,
+                    }));
+                    Ok(())
+                }
+                OrderedFailure::Successor {
+                    path,
+                    successor,
+                    failure,
+                } => {
+                    self.enter_post_init(path)?;
+                    self.mark_has_successor(path)?;
+                    let step_pos = self
+                        .mode
+                        .succ_order()
+                        .iter()
+                        .position(|s| *s == failure.step())
+                        .ok_or(ClaimError::WrongMode)?;
+                    let fate = match failure {
+                        SuccessorCheck::Invariant { fate, .. }
+                        | SuccessorCheck::ActionProperty { fate, .. } => Some(*fate),
+                        SuccessorCheck::Constraint { .. }
+                        | SuccessorCheck::ActionConstraint { .. }
+                        | SuccessorCheck::View { .. } => None,
+                    };
+                    let inv_index = match failure {
+                        SuccessorCheck::Invariant { which, .. } => Some(which.index),
+                        SuccessorCheck::Constraint { .. }
+                        | SuccessorCheck::ActionConstraint { .. }
+                        | SuccessorCheck::View { .. }
+                        | SuccessorCheck::ActionProperty { .. } => None,
+                    };
+                    let key = (path, &successor.occurrence);
+                    if let Some(p) = self.last_succ.get(&key) {
+                        if p.state != successor.state.as_slice() || step_pos < p.step_pos {
+                            return Err(ClaimError::Continuation);
+                        }
+                        if step_pos == p.step_pos {
+                            // TLC's doNextCheckInvariants (FirstFailure) and doNextCheckImplied
+                            // both stop at the first failure per successor even under --continue
+                            let repeated_invariants = matches!(
+                                (failure.step(), self.mode.invariant_scan(false)),
+                                (SuccStep::Invariant, InvariantScan::AllUntilFatal)
+                            );
+                            if !repeated_invariants {
+                                return Err(ClaimError::Continuation);
+                            }
+                            if let (Some(pi), Some(ci)) = (p.inv_index, inv_index)
+                                && ci <= pi
+                            {
+                                return Err(ClaimError::Continuation);
+                            }
+                        }
+                        if let (Some(pf), Some(cf)) = (p.fate, fate)
+                            && pf != cf
+                        {
+                            return Err(ClaimError::Continuation);
+                        }
+                    }
+                    if fate == Some(Fate::Pruned) {
+                        let mut pruned_steps: Vec<&'a Step> = path.steps.iter().collect();
+                        pruned_steps.push(successor);
+                        let pruned_key = (path.initial.ordinal, pruned_steps);
+                        if self.expanded_paths.contains(&pruned_key) {
+                            return Err(ClaimError::Continuation);
+                        }
+                        self.pruned_paths.insert(pruned_key);
+                    }
+                    self.last_succ.insert(
+                        key,
+                        LastSucc {
+                            state: successor.state.as_slice(),
+                            step_pos,
+                            fate,
+                            inv_index,
+                        },
+                    );
+                    Ok(())
+                }
+                OrderedFailure::SuccessorUnassigned { path, occurrence } => {
+                    self.enter_post_init(path)?;
+                    if self.last_succ.contains_key(&(path, occurrence)) {
+                        return Err(ClaimError::Continuation);
+                    }
+                    self.mark_has_successor(path)
+                }
+                OrderedFailure::Next {
+                    path,
+                    occurrence,
+                    deadlock,
+                    ..
+                } => {
+                    self.enter_post_init(path)?;
+                    if self.last_succ.contains_key(&(path, occurrence)) {
+                        return Err(ClaimError::Continuation);
+                    }
+                    if *deadlock == DeadlockAfterError::Reported {
+                        self.mark_deadlocked(path)?;
+                    }
+                    Ok(())
+                }
+                OrderedFailure::Deadlock { path } => {
+                    self.enter_post_init(path)?;
+                    self.mark_deadlocked(path)
+                }
+                OrderedFailure::TemporalNext { path, edge, .. } => {
+                    self.enter_post_init(path)?;
+                    if matches!(edge, Edge::Real { .. }) {
+                        self.mark_has_successor(path)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn admit_final_counts(
+            &self,
+            counts: Counts,
+            tail: SearchContinuation,
+            tail_triggers_init_replay: bool,
+        ) -> Result<(), ClaimError> {
+            if tail == SearchContinuation::Continuing {
+                match counts {
+                    Counts::Exact { totals } if totals.queue == 0 => {}
+                    Counts::Exact { .. } | Counts::LevelStart { .. } | Counts::Unavailable {} => {
+                        return Err(ClaimError::Counts);
+                    }
+                }
+            }
+            if let Counts::Exact { totals } = counts
+                && !tail_triggers_init_replay
+                && totals.distinct
+                    > totals
+                        .generated
+                        .saturating_sub(self.pruned_init.len() as u64)
+            {
+                return Err(ClaimError::Counts);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FaultContext {
+        /// Init or Initial state checks: neither post-generation nor action composition applies
+        State,
+        /// Pre-successor Next evaluation: action composition applies, post-generation does not
+        Next,
+        /// State-level check on a generated successor (Constraint, View, Invariant)
+        SuccessorState,
+        /// Action-level check on a generated successor (ActionConstraint, ActionProperty)
+        SuccessorAction,
+        /// Outgoing-edge liveness atom evaluation
+        TemporalAction,
+    }
+
+    impl Fault {
+        fn admit(self, context: FaultContext) -> Result<(), ClaimError> {
+            if self.raised == RaisedKind::Unknown {
+                return Err(ClaimError::Evidence);
+            }
+            let allowed = match (classify_site(self.site), context) {
+                (SiteRef::EvalError | SiteRef::Table(_), _) => true,
+                (
+                    SiteRef::Generated,
+                    FaultContext::SuccessorState | FaultContext::SuccessorAction,
+                ) => true,
+                (
+                    SiteRef::Composed,
+                    FaultContext::Next
+                    | FaultContext::SuccessorAction
+                    | FaultContext::TemporalAction,
+                ) => true,
+                (
+                    SiteRef::Generated
+                    | SiteRef::Composed
+                    | SiteRef::Incomplete
+                    | SiteRef::Fork
+                    | SiteRef::Truncated
+                    | SiteRef::None,
+                    _,
+                ) => false,
+            };
+            if allowed {
+                Ok(())
+            } else {
+                Err(ClaimError::Evidence)
             }
         }
     }
@@ -2934,7 +3025,7 @@ pub mod claim {
         ) -> Result<SearchContinuation, ClaimError> {
             use OrderedFailure as F;
             match failure {
-                F::Init { fault, .. } => fault.admit()?,
+                F::Init { fault, .. } => fault.admit(FaultContext::State)?,
                 F::InitIncomplete { .. } => {}
                 F::Initial { initial, failure } => {
                     self.state(&initial.state)?;
@@ -2953,7 +3044,7 @@ pub mod claim {
                     }
                     self.path(path)?;
                     occurrence.admit()?;
-                    fault.admit()?;
+                    fault.admit(FaultContext::Next)?;
                 }
                 F::SuccessorUnassigned { path, occurrence } => {
                     self.path(path)?;
@@ -2989,7 +3080,7 @@ pub mod claim {
                     }
                     self.path(path)?;
                     edge.admit()?;
-                    fault.admit()?;
+                    fault.admit(FaultContext::TemporalAction)?;
                 }
             }
             Ok(SearchContinuation::Ending)
@@ -3024,13 +3115,16 @@ pub mod claim {
             before: impl Iterator<Item = StepRole>,
             role: StepRole,
             violation: TraceFailure,
+            fault_context: FaultContext,
         ) -> Result<SearchContinuation, ClaimError> {
             if !fate_admissible(fate, before, role) {
                 return Err(ClaimError::Evidence);
             }
             match self {
                 Self::Violated {} => Ok(continuation_of(mode, violation)),
-                Self::Raised { fault } => fault.admit().map(|()| SearchContinuation::Ending),
+                Self::Raised { fault } => fault
+                    .admit(fault_context)
+                    .map(|()| SearchContinuation::Ending),
             }
         }
     }
@@ -3047,6 +3141,28 @@ pub mod claim {
             }
         }
 
+        fn proves_seen(&self) -> bool {
+            match self {
+                Self::Atom { .. } => true,
+                Self::Invariant { fate, .. } | Self::Property { fate, .. } => *fate == Fate::Kept,
+                Self::Constraint { .. } | Self::View { .. } => false,
+            }
+        }
+
+        // TLC's ModelChecker.doInit re-runs Init (Pass 2) keeping Pass 1's fingerprint set
+        // whenever an Init check raises, which can advance initial and distinct past ordinal
+        fn triggers_init_replay(&self, mode: CheckMode) -> bool {
+            if mode.init_batch() != InitBatch::Streamed {
+                return false;
+            }
+            match self {
+                Self::Constraint { .. } | Self::View { .. } | Self::Atom { .. } => true,
+                Self::Invariant { predicate, .. } | Self::Property { predicate, .. } => {
+                    matches!(predicate, Predicate::Raised { .. })
+                }
+            }
+        }
+
         fn admit(&self, mode: CheckMode) -> Result<SearchContinuation, ClaimError> {
             let step = self.step();
             let order = mode.init_order();
@@ -3056,14 +3172,16 @@ pub mod claim {
                 .ok_or(ClaimError::WrongMode)?;
             let before = order[..pos].iter().map(|s| s.role());
             match self {
-                Self::Constraint { fault, .. } | Self::View { fault } => {
-                    fault.admit().map(|()| SearchContinuation::Ending)
-                }
+                Self::Constraint { fault, .. } | Self::View { fault } => fault
+                    .admit(FaultContext::State)
+                    .map(|()| SearchContinuation::Ending),
                 Self::Atom { fault, .. } => {
                     if !allows_liveness_checks(mode) {
                         return Err(ClaimError::WrongMode);
                     }
-                    fault.admit().map(|()| SearchContinuation::Ending)
+                    fault
+                        .admit(FaultContext::State)
+                        .map(|()| SearchContinuation::Ending)
                 }
                 Self::Invariant {
                     fate, predicate, ..
@@ -3073,6 +3191,7 @@ pub mod claim {
                     before,
                     step.role(),
                     TraceFailure::Invariant(InvariantSite::InitialState),
+                    FaultContext::State,
                 ),
                 Self::Property {
                     fate, predicate, ..
@@ -3082,6 +3201,7 @@ pub mod claim {
                     before,
                     step.role(),
                     TraceFailure::InitialProperty,
+                    FaultContext::State,
                 ),
             }
         }
@@ -3112,9 +3232,12 @@ pub mod claim {
                 .ok_or(ClaimError::WrongMode)?;
             let before = order[..pos].iter().map(|s| s.role());
             match self {
-                Self::Constraint { fault, .. }
-                | Self::ActionConstraint { fault, .. }
-                | Self::View { fault } => fault.admit().map(|()| SearchContinuation::Ending),
+                Self::Constraint { fault, .. } | Self::View { fault } => fault
+                    .admit(FaultContext::SuccessorState)
+                    .map(|()| SearchContinuation::Ending),
+                Self::ActionConstraint { fault, .. } => fault
+                    .admit(FaultContext::SuccessorAction)
+                    .map(|()| SearchContinuation::Ending),
                 Self::Invariant {
                     fate, predicate, ..
                 } => predicate.admit(
@@ -3123,6 +3246,7 @@ pub mod claim {
                     before,
                     step.role(),
                     TraceFailure::Invariant(InvariantSite::Successor(from)),
+                    FaultContext::SuccessorState,
                 ),
                 Self::ActionProperty {
                     fate, predicate, ..
@@ -3132,6 +3256,7 @@ pub mod claim {
                     before,
                     step.role(),
                     TraceFailure::ActionProperty(from),
+                    FaultContext::SuccessorAction,
                 ),
             }
         }
