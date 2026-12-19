@@ -280,25 +280,24 @@ impl SimDevice for MetalSim<'_> {
 impl Simulator {
     /// Compiles `model` with the simulation kernels
     pub fn new(model: &Model) -> Result<Self> {
-        warpspec_gpu::checks_pruned(&model.meta).map_err(|e| eyre!("{e}"))?;
-        model
-            .meta
-            .refuse_under_view(ViewMode::Simulate)
+        let meta = model.meta();
+        warpspec_gpu::checks_pruned(meta).map_err(|e| eyre!("{e}"))?;
+        meta.refuse_under_view(ViewMode::Simulate)
             .map_err(|why| eyre!(why))?;
         let gpu = Gpu::new()?;
         let t = Instant::now();
-        let lib = gpu.compile_cached(&model.sim_source(), model.pipeline_cache.as_ref())?;
+        let lib = gpu.compile_cached(&model.sim_source(), model.pipeline_cache())?;
         let start = gpu.kernel(&lib, "ws_sim_start")?;
         let walk = gpu.kernel(&lib, "ws_sim_walk")?;
         let replay = gpu.kernel(&lib, "ws_sim_replay")?;
         let init_codes = gpu.kernel(&lib, "ws_sim_init")?;
         let archive = lib.finish();
         let compile_s = t.elapsed().as_secs_f64();
-        let init = gpu.buffer(model.meta.init.len() * 8, "Init's states")?;
+        let init = gpu.buffer(meta.init.len() * 8, "Init's states")?;
         // SAFETY: a new buffer no command uses yet, as long as Init's words
         unsafe {
-            init.slice_mut::<u64>(model.meta.init.len())
-                .copy_from_slice(&model.meta.init)
+            init.slice_mut::<u64>(meta.init.len())
+                .copy_from_slice(&meta.init)
         };
         Ok(Self {
             gpu,
@@ -308,7 +307,7 @@ impl Simulator {
             init_codes,
             init,
             n_init: model.init_states() as u64,
-            words: model.meta.words,
+            words: meta.words,
             compile_s,
             archive,
         })

@@ -246,7 +246,7 @@ impl fmt::Display for DialectMismatch {
 impl std::error::Error for DialectMismatch {}
 
 /// A verdict kernel and its matching host tables, immutable after admission
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RunnableGpu(Lowered<VerdictReady>);
 
 impl RunnableGpu {
@@ -311,16 +311,7 @@ fn metadata<P: Purpose>(
     let live = match &module.live {
         ir::Liveness::Off => None,
         ir::Liveness::Unsupported(why) => Some(meta::Liveness::Unsupported(why.clone())),
-        ir::Liveness::Lowered(l)
-            if ["live_state", "live_step"]
-                .iter()
-                .any(|name| !l.funcs.iter().any(|f| f.name == *name)) =>
-        {
-            Some(meta::Liveness::Unsupported(
-                "the liveness pass lacks an atom entry point".into(),
-            ))
-        }
-        ir::Liveness::Lowered(l) => match l.meta() {
+        ir::Liveness::Lowered(l) => match meta::lowered_liveness_tables(l) {
             Ok(tables) => Some(meta::Liveness::Lowered(tables)),
             Err(why) => Some(meta::Liveness::Unsupported(why)),
         },

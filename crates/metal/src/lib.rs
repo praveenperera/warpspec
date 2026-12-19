@@ -53,16 +53,56 @@ pub const SIM_KERNELS: &str = include_str!("../msl/sim.metal");
 /// The hand-ported EWD998 the runtime is checked against, with `EWD_N` defined
 pub const GOLDEN_EWD998: &str = include_str!("../msl/golden_ewd998.metal");
 
-/// A model ready to compile: its metadata, its MSL, and `#define`s placed before the prelude
+/// Wrap Metal Shading Language model source with its word-count macro, prelude, and kernel
+/// definitions for standalone compile checks outside verdict execution
+pub fn format_program_source(words: usize, msl: &str, kernels: &str) -> String {
+    let mut s = format!("#define WS_W {words}\n");
+    s.push_str(PRELUDE);
+    s.push('\n');
+    s.push_str(msl);
+    s.push('\n');
+    s.push_str(kernels);
+    s
+}
+
+#[derive(Clone, Debug)]
+enum ModelInner {
+    Runnable(Box<warpspec_lir::RunnableGpu>),
+    GoldenEwd998 {
+        meta: Box<ModelMeta>,
+        n: u32,
+    },
+    #[cfg(test)]
+    Raw {
+        meta: Box<ModelMeta>,
+        msl: String,
+    },
+}
+
+/// A verdict-ready Metal model sealed from a verified [`warpspec_lir::RunnableGpu`] (or the
+/// checked-in [`Model::golden_ewd998`] fixture). Code, defines, and host metadata remain bound
+/// together and read-only; only the optional binary-archive cache directory can be configured.
+///
+/// ```compile_fail
+/// use warpspec_metal::{Model, ModelMeta};
+/// fn forge(meta: ModelMeta, msl: String) -> Model {
+///     Model { meta, msl, defines: Vec::new(), pipeline_cache: None }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use warpspec_metal::Model;
+/// fn mutate(mut model: Model, probe: String) {
+///     model.msl = probe;
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Model {
-    pub meta: ModelMeta,
-    pub msl: String,
-    pub defines: Vec<(String, String)>,
+    inner: ModelInner,
     /// Where the compiled pipelines of its programs are kept between runs, as binary archives
     /// (`runtime::Gpu::compile_cached`); None compiles them each run, leaving reuse to the OS's
     /// shader cache
-    pub pipeline_cache: Option<CacheDir>,
+    pipeline_cache: Option<CacheDir>,
 }
 
 impl Model {
@@ -72,20 +112,120 @@ impl Model {
     ) -> Result<Self, warpspec_lir::DialectMismatch> {
         gpu.require_dialect(warpspec_lir::Dialect::Msl)?;
         Ok(Self {
-            meta: gpu.meta().clone(),
-            msl: gpu.code().to_owned(),
-            defines: Vec::new(),
+            inner: ModelInner::Runnable(Box::new(gpu.clone())),
             pipeline_cache: None,
         })
     }
 
+    /// Build the checked-in hand-ported EWD998 golden model for `n` nodes
+    pub fn golden_ewd998(n: u32) -> Self {
+        let put = |s: u64, off: u32, width: u32, v: u64| {
+            let m = ((1u64 << width) - 1) << off;
+            (s & !m) | ((v << off) & m)
+        };
+        let mask = (1u64 << n) - 1;
+        let init: Vec<u64> = (0..(1u64 << n) * (1u64 << n) * u64::from(n))
+            .map(|k| {
+                let mut s = (k & mask) | (((k >> n) & mask) << 5);
+                for i in 0..n {
+                    s = put(s, 10 + 5 * i, 5, 16);
+                }
+                s = put(s, 50, 3, k >> (2 * n));
+                s = put(s, 53, 7, 64);
+                put(s, 60, 1, 1)
+            })
+            .collect();
+        let meta = ModelMeta {
+            dropped_checks: false,
+            name: format!("golden_ewd998_n{n}"),
+            words: 1,
+            init_generated: init.len() as u64,
+            init,
+            check_deadlock: false,
+            invariant_names: vec!["Inv".into()],
+            inv_eval_error: 1 << 30,
+            inv_overflow: 1 << 29,
+            liveness: None,
+            runtime: None,
+            invariant_failed: false,
+            pruned: Default::default(),
+            init_at: Vec::new(),
+            tlc_action_ids: Vec::new(),
+            symmetry: false,
+            view: false,
+            view_init_error: false,
+            inv_one_code: false,
+            dense_key_bits: 0,
+            int_bits: 64,
+        };
+        Self {
+            inner: ModelInner::GoldenEwd998 {
+                meta: Box::new(meta),
+                n,
+            },
+            pipeline_cache: None,
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn raw_for_test(meta: ModelMeta, msl: String) -> Self {
+        Self {
+            inner: ModelInner::Raw {
+                meta: Box::new(meta),
+                msl,
+            },
+            pipeline_cache: None,
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn meta_mut_for_test(&mut self) -> &mut ModelMeta {
+        match &mut self.inner {
+            ModelInner::Raw { meta, .. } => meta,
+            _ => panic!("meta_mut_for_test requires a raw test model"),
+        }
+    }
+
+    /// Host tables bound to this sealed model
+    pub fn meta(&self) -> &ModelMeta {
+        match &self.inner {
+            ModelInner::Runnable(gpu) => gpu.meta(),
+            ModelInner::GoldenEwd998 { meta, .. } => meta,
+            #[cfg(test)]
+            ModelInner::Raw { meta, .. } => meta,
+        }
+    }
+
+    /// Metal Shading Language source bound to this sealed model
+    pub fn msl(&self) -> &str {
+        match &self.inner {
+            ModelInner::Runnable(gpu) => gpu.code(),
+            ModelInner::GoldenEwd998 { .. } => GOLDEN_EWD998,
+            #[cfg(test)]
+            ModelInner::Raw { msl, .. } => msl,
+        }
+    }
+
+    /// Configure the optional binary-archive cache directory for compiled pipelines
+    pub fn set_pipeline_cache(&mut self, cache: Option<CacheDir>) {
+        self.pipeline_cache = cache;
+    }
+
+    /// Return the configured binary-archive cache directory, if any
+    pub fn pipeline_cache(&self) -> Option<&CacheDir> {
+        self.pipeline_cache.as_ref()
+    }
+
     pub fn init_states(&self) -> usize {
-        self.meta.init.len() / self.meta.words.max(1)
+        let meta = self.meta();
+        meta.init.len() / meta.words.max(1)
     }
 
     /// The liveness tables, when the model's PROPERTIES need the pass and its atoms lowered
     pub fn live_meta(&self) -> Option<&LiveMeta> {
-        match &self.meta.liveness {
+        match &self.meta().liveness {
             Some(Liveness::Lowered(m)) => Some(m),
             _ => None,
         }
@@ -108,13 +248,13 @@ impl Model {
     }
 
     fn program(&self, kernels: &str) -> String {
-        let mut s = format!("#define WS_W {}\n", self.meta.words);
-        for (k, v) in &self.defines {
-            s.push_str(&format!("#define {k} {v}\n"));
+        let mut s = format!("#define WS_W {}\n", self.meta().words);
+        if let ModelInner::GoldenEwd998 { n, .. } = &self.inner {
+            s.push_str(&format!("#define EWD_N {n}\n"));
         }
         s.push_str(PRELUDE);
         s.push('\n');
-        s.push_str(&self.msl);
+        s.push_str(self.msl());
         s.push('\n');
         s.push_str(kernels);
         s
@@ -190,8 +330,8 @@ mod tests {
         .expect("Metal lower")
         .into_runnable();
         let model = Model::from_runnable(&metal_runnable).expect("Metal runnable artifact");
-        assert_eq!(model.meta.name, "width1");
-        assert_eq!(model.msl, metal_runnable.code());
+        assert_eq!(model.meta().name, "width1");
+        assert_eq!(model.msl(), metal_runnable.code());
 
         let cuda_runnable = warpspec_lir::lower_module(
             warpspec_gen::fixtures::width(1),

@@ -586,13 +586,13 @@ impl LiveDevice for MetalLive {
 
 /// Records the state graph of `model` and checks its liveness properties
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| eyre!("{e}"))?;
+    warpspec_gpu::checks_pruned(model.meta()).map_err(|e| eyre!("{e}"))?;
     let Some(live) = model.live_meta() else {
         bail!("the model has no lowered liveness pass");
     };
-    let w = model.meta.words as u64;
+    let w = model.meta().words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
-    let (init, kept_id) = distinct_init(&model.meta);
+    let (init, kept_id) = distinct_init(model.meta());
     let n_init = init.len() as u64;
     let sz = match graph_sizes(live, n_init, opts.states, opts.edges, "Metal") {
         Ok(s) => s,
@@ -642,7 +642,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     }
 
     let t_compile = Instant::now();
-    let lib = gpu.compile_cached(&model.live_source(), model.pipeline_cache.as_ref())?;
+    let lib = gpu.compile_cached(&model.live_source(), model.pipeline_cache())?;
     let sweeps = Sweep::ALL
         .iter()
         .map(|&s| gpu.kernel(&lib, kernel_name(s)))
@@ -701,7 +701,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             cap_states: sz.cap_states as u32,
             cap_edges: sz.cap_edges as u32,
             n_action: act.len() as u32,
-            deadlock: u32::from(model.meta.check_deadlock),
+            deadlock: u32::from(model.meta().check_deadlock),
         },
         prod: prod.try_into().map_err(|_| eyre!("seven product arrays"))?,
         pctl: gpu.buffer(P_WORDS * 4, "liveness product control")?,
@@ -734,14 +734,14 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
 
     let out = match run_shared(
         &mut adapter,
-        &model.meta,
+        model.meta(),
         live,
         RunParams {
             cap_states: sz.cap_states,
             cap_edges: sz.cap_edges,
             n_init: n_init as u32,
             kept_id,
-            deadlock: model.meta.check_deadlock,
+            deadlock: model.meta().check_deadlock,
             setup_s,
         },
     ) {

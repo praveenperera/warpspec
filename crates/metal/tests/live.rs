@@ -14,9 +14,9 @@ use model::lowered;
 fn check(name: &str) -> live::Outcome {
     let model = lowered(name);
     assert!(
-        matches!(model.meta.liveness, Some(Liveness::Lowered(_))),
+        matches!(model.meta().liveness, Some(Liveness::Lowered(_))),
         "{name}: {:?}",
-        model.meta.liveness
+        model.meta().liveness
     );
     let pre = bfs::run(&model, &Options::fixed(18, 1 << 16)).expect("the safety search");
     let opts = live::Options {

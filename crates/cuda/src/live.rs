@@ -108,11 +108,23 @@ pub struct LiveKernels {
     pub compile_s: f64,
 }
 
-/// The liveness kernels of `model` for `arch` compiled directly from a verified
+/// The liveness kernels of a sealed [`Model`] for `arch`, compiled directly from its verified
 /// [`warpspec_lir::GpuModule`].
-/// Validates the IR against `model`'s metadata before checking
-/// the cache, which is keyed on a deterministic digest of `lir` in a dedicated IR namespace.
 pub fn compile_direct_live(
+    model: &Model,
+    arch: &str,
+    cache: Option<&CacheDir>,
+) -> Result<LiveKernels, CompileError> {
+    let lir = model.module().ok_or_else(|| {
+        CompileError::Direct(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the model has no sealed GPU module",
+        ))
+    })?;
+    compile_direct_live_parts(model, lir, arch, cache)
+}
+
+fn compile_direct_live_parts(
     model: &Model,
     lir: &GpuModule<VerdictReady>,
     arch: &str,
@@ -120,8 +132,9 @@ pub fn compile_direct_live(
 ) -> Result<LiveKernels, CompileError> {
     let start = Instant::now();
     let target = crate::compile::target(arch)?;
+    let meta = model.meta();
     let refuse = |why: String| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why));
-    warpspec_gpu::check_model_checks(&model.meta).map_err(|refusal| match refusal {
+    warpspec_gpu::check_model_checks(meta).map_err(|refusal| match refusal {
         ChecksRefusal::SkippedPruned if lir.meta.pruned_checks => {
             CompileError::Direct(Blocker::pruned_checks_in_liveness(warpspec_ptx::BACKEND))
         }
@@ -139,24 +152,21 @@ pub fn compile_direct_live(
             "the model's metadata has no lowered liveness pass".into(),
         ));
     };
-    if lir.meta.words != model.meta.words as u64 {
+    if lir.meta.words != meta.words as u64 {
         return Err(refuse(format!(
             "the IR has {} words per state and the metadata {}",
-            lir.meta.words, model.meta.words
+            lir.meta.words, meta.words
         )));
     }
-    warpspec_lir::meta::check_liveness_module(lir)
+    let ir_tables = warpspec_lir::meta::check_liveness_module(lir)
         .map_err(|e| CompileError::Direct(e.into_blocker(warpspec_ptx::BACKEND)))?;
-    match &lir.live {
-        warpspec_lir::ir::Liveness::Lowered(l) if l.meta().as_ref() == Ok(live) => {}
-        _ => {
-            return Err(refuse(
-                "the IR's liveness tables are not the ones in the model's metadata".into(),
-            ));
-        }
+    if &ir_tables != live {
+        return Err(refuse(
+            "the IR's liveness tables are not the ones in the model's metadata".into(),
+        ));
     }
     let ir_digest = warpspec_lir::wire::module_digest(lir).map_err(refuse)?;
-    let words = model.meta.words.to_string();
+    let words = meta.words.to_string();
     let tables = serde_json::to_string(live).expect("liveness tables serialize");
     let key = {
         let mut h = Sha256::new();
@@ -229,7 +239,7 @@ pub struct Cuda {
 }
 
 fn checked_live_meta(model: &Model) -> R<&LiveMeta> {
-    warpspec_gpu::checks_pruned(&model.meta).map_err(|e| LiveError::Load(e.to_string()))?;
+    warpspec_gpu::checks_pruned(model.meta()).map_err(|e| LiveError::Load(e.to_string()))?;
     model
         .live_meta()
         .ok_or_else(|| LiveError::Load("the model has no lowered liveness pass".into()))
@@ -704,9 +714,9 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
 pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
     let live = checked_live_meta(model)?;
     let t_setup = Instant::now();
-    let w = model.meta.words as u64;
+    let w = model.meta().words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
-    let (init, kept_id) = distinct_init(&model.meta);
+    let (init, kept_id) = distinct_init(model.meta());
     let n_init = init.len() as u64;
     let sz = graph_sizes(live, n_init, opts.states, opts.edges, "CUDA")?;
     let slots = opts.slots();
@@ -780,7 +790,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
 
     let out = run_shared(
         &mut adapter,
-        &model.meta,
+        model.meta(),
         live,
         RunParams {
             cap_states: sz.cap_states,
@@ -818,7 +828,7 @@ mod tests {
 
     use super::{
         Arg, Blocker, ChecksRefusal, CompileError, Device, GpuModule, LiveError, LiveKernels,
-        Model, Options, R, VerdictReady, compile_direct_live, run, run_cuda,
+        Model, Options, R, VerdictReady, compile_direct_live_parts, run, run_cuda,
     };
 
     struct Untouched;
@@ -872,10 +882,7 @@ mod tests {
                 .expect_err("incomplete checks")
                 .to_string();
             let kernels = LiveKernels {
-                model: Model {
-                    meta,
-                    cu: String::new(),
-                },
+                model: Model::raw_for_test(meta, String::new()),
                 ptx: String::new(),
                 arch: String::new(),
                 key: String::new(),
@@ -943,12 +950,9 @@ mod tests {
 
         let mut dropped = base_meta.clone();
         dropped.dropped_checks = true;
-        let dropped_model = Model {
-            meta: dropped,
-            cu: String::new(),
-        };
+        let dropped_model = Model::raw_for_test(dropped, String::new());
         let Err(CompileError::Direct(blocker)) =
-            compile_direct_live(&dropped_model, &plain_ir, "sm_89", None)
+            compile_direct_live_parts(&dropped_model, &plain_ir, "sm_89", None)
         else {
             panic!("expected direct blocker for dropped checks");
         };
@@ -964,12 +968,9 @@ mod tests {
 
         let mut skipped = base_meta;
         skipped.pruned = Pruned::Skipped;
-        let skipped_model = Model {
-            meta: skipped,
-            cu: String::new(),
-        };
+        let skipped_model = Model::raw_for_test(skipped, String::new());
         let Err(CompileError::Direct(blocker)) =
-            compile_direct_live(&skipped_model, &plain_ir, "sm_89", None)
+            compile_direct_live_parts(&skipped_model, &plain_ir, "sm_89", None)
         else {
             panic!("expected direct blocker for skipped pruned checks");
         };
@@ -980,7 +981,7 @@ mod tests {
         );
 
         let Err(CompileError::Direct(blocker)) =
-            compile_direct_live(&skipped_model, &pruned_ir, "sm_89", None)
+            compile_direct_live_parts(&skipped_model, &pruned_ir, "sm_89", None)
         else {
             panic!("expected direct blocker for skipped pruned checks in liveness");
         };

@@ -25,28 +25,24 @@ fn main() {
         "ws_zero",
         "ws_rehash",
     ];
-    use warpspec_metal::{Model, ModelMeta};
+    use warpspec_metal::{KERNELS, ModelMeta, format_program_source};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let what = args.first().expect("a .metal file or a catalog name");
-    let mut model = if what.ends_with(".metal") {
+    let (words, mut msl) = if what.ends_with(".metal") {
         let msl = std::fs::read_to_string(what).expect("read the MSL");
         let json = std::fs::read_to_string(Path::new(what).with_extension("json"))
             .expect("read the metadata");
         let meta = ModelMeta::parse(serde_json::from_str(&json).expect("JSON")).expect("metadata");
-        Model {
-            meta,
-            msl,
-            defines: Vec::new(),
-            pipeline_cache: None,
-        }
+        (meta.words, msl)
     } else {
-        model::lowered(what)
+        let m = model::lowered(what);
+        (m.meta().words, m.msl().to_owned())
     };
     let archive = args.get(1).filter(|a| !a.is_empty() && *a != "-");
     if let Some(nonce) = args.get(2) {
         let n: u64 = nonce.parse().expect("a number");
-        model.msl = model.msl.replace(
+        msl = msl.replace(
             "{ return m_fingerprint(s); }",
             &format!("{{ return m_fingerprint(s) ^ {n}ul; }}"),
         );
@@ -56,7 +52,7 @@ fn main() {
     let gpu = Gpu::new().expect("a Metal device");
     let device_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let src = model.source();
+    let src = format_program_source(words, &msl, KERNELS);
     let cache = archive.map(warpspec_metal::CacheDir::root);
     let lib = gpu.compile_cached(&src, cache.as_ref()).expect("compile");
     let library_s = t.elapsed().as_secs_f64();

@@ -67,7 +67,7 @@ fn packed_invariant_trace_matches_tlc() {
     use warpspec_trace::{Target, Val, reconstruct};
 
     let (model, layout) = ring("NEXT Next\nINVARIANT Small");
-    assert_eq!(model.meta.invariant_names, ["Small"]);
+    assert_eq!(model.meta().invariant_names, ["Small"]);
     let out = bfs::run(&model, &Options::fixed(18, 64)).unwrap();
     assert_eq!(out.stop, Some(Stop::invariant(1)));
     assert_eq!((out.totals.gen_all, out.totals.distinct), (3, 3));

@@ -147,7 +147,7 @@ fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
         traces,
         depth,
         seed,
-        deadlock: model.meta.check_deadlock,
+        deadlock: model.meta().check_deadlock,
         chunk: CHUNK,
     }
 }
@@ -163,7 +163,7 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
     let failed = out.failed.expect("the jugs reach 4 gallons");
     assert_eq!((failed.id, failed.err), (141, ERR_INVARIANT));
     assert_eq!(out.totals.completed, 141);
-    assert_eq!(out.totals.generated + model.meta.init_generated, 25537);
+    assert_eq!(out.totals.generated + model.meta().init_generated, 25537);
     for chunk in [7, 64, 141, 142] {
         let again = sim.run(&Options { chunk, ..o }).expect("the walks run");
         assert_eq!(
@@ -182,7 +182,7 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
     };
     let out = sim.run(&opts(&model, 500, 100, 1)).unwrap();
     assert_eq!(out.failed, None);
-    assert_eq!(out.totals.generated + model.meta.init_generated, 146148);
+    assert_eq!(out.totals.generated + model.meta().init_generated, 146148);
     assert_eq!(
         (out.totals.completed, out.totals.steps, out.totals.max_depth),
         (500, 23548, 100)
@@ -200,8 +200,49 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
 #[test]
 fn no_initial_state_walks_nothing() {
     let Some(nvrtc) = nvrtc() else { return };
-    let mut model = lowered("trace_diehard");
-    model.meta.init.clear();
+    let mut mb = warpspec_lir::build::ModuleBuilder::new();
+    mb.set_init(1, Vec::new(), 0);
+    mb.add_u64_const("W", 1).expect("W");
+    let st = warpspec_lir::ir::Ty::Array(
+        Box::new(warpspec_lir::ir::Ty::Int(warpspec_lir::ir::Int::U64)),
+        1,
+    );
+    mb.func(
+        "successors",
+        warpspec_lir::ir::Ty::Int(warpspec_lir::ir::Int::U32),
+        true,
+        |fb| {
+            fb.param("s", st.clone(), warpspec_lir::ir::Pass::Ref)?;
+            fb.body().ret(warpspec_lir::build::StagedVal::u32(0))
+        },
+    )
+    .expect("successors");
+    mb.func(
+        "invariants_hold",
+        warpspec_lir::ir::Ty::Int(warpspec_lir::ir::Int::U32),
+        false,
+        |fb| {
+            fb.param("s", st.clone(), warpspec_lir::ir::Pass::Ref)?;
+            fb.body().ret(warpspec_lir::build::StagedVal::u32(0))
+        },
+    )
+    .expect("invariants_hold");
+    mb.func(
+        "fingerprint",
+        warpspec_lir::ir::Ty::Int(warpspec_lir::ir::Int::U64),
+        false,
+        |fb| {
+            let s = fb.param("s", st, warpspec_lir::ir::Pass::Ref)?;
+            fb.body()
+                .ret(s.get().index(warpspec_lir::build::StagedVal::u64(0))?)
+        },
+    )
+    .expect("fingerprint");
+    let verified = warpspec_lir::verify(mb.finish().expect("module")).expect("verified");
+    let runnable = warpspec_lir::lower_module(verified, "empty_init", warpspec_lir::Dialect::Cuda)
+        .expect("CUDA lower")
+        .into_runnable();
+    let model = Model::from_runnable(&runnable).expect("sealed model");
     let Some((model, sim)) = simulator_of(&nvrtc, model) else {
         return;
     };

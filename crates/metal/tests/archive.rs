@@ -26,17 +26,15 @@ use model::lowered;
 mod nested;
 
 fn archive_source(limit: u64) -> String {
-    let (module, meta) = nested::nested_blocks(limit)
+    let (module, _) = nested::nested_blocks(limit)
         .finish_with_meta("archive")
         .unwrap();
-    let gpu = warpspec_lir::GpuModule::try_from(module).unwrap();
-    warpspec_metal::Model {
-        meta,
-        msl: warpspec_lir::emit(&gpu, warpspec_lir::Dialect::Msl).unwrap(),
-        defines: Vec::new(),
-        pipeline_cache: None,
-    }
-    .source()
+    let runnable = warpspec_lir::lower_module(module, "archive", warpspec_lir::Dialect::Msl)
+        .unwrap()
+        .into_runnable();
+    warpspec_metal::Model::from_runnable(&runnable)
+        .unwrap()
+        .source()
 }
 
 /// An empty directory of its own under the test target dir
@@ -225,7 +223,7 @@ fn an_unwritable_cache_still_builds_every_pipeline() {
 fn a_search_keeps_its_pipelines_in_the_models_cache() {
     let dir = scratch("search");
     let mut model = lowered("ewd998_n3");
-    model.pipeline_cache = Some(warpspec_metal::CacheDir::root(&dir));
+    model.set_pipeline_cache(Some(warpspec_metal::CacheDir::root(&dir)));
     let opts = Options::fixed(22, 1 << 20);
     let cold = bfs::run(&model, &opts).expect("search");
     let written = archives(&dir);

@@ -22,7 +22,9 @@ Use `lower_cpu_module` to check CPU eligibility and `lower_module` to emit GPU
 code with its metadata as a sealed `Lowered<VerdictReady>` whose fields are
 private so code and host tables cannot be swapped, then call `into_runnable` to
 produce a `RunnableGpu` for backend constructors (`warpspec_cuda::Model::from_runnable`,
-`warpspec_metal::Model::from_runnable`). Both take a `VerifiedModule`. Models
+`warpspec_metal::Model::from_runnable`), which keep the sealed artifact intact
+through compilation and direct PTX emission (`compile_direct`, `compile_direct_program`,
+`live::compile_direct_live`). Both take a `VerifiedModule`. Models
 whose required liveness pass is unsupported (`Liveness::Unsupported`) or
 incompatible with GPU liveness (`SYMMETRY` with a lowered liveness pass, or
 checked pruned states with a lowered liveness pass on verdict runs) are refused

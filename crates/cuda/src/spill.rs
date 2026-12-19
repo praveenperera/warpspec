@@ -328,7 +328,7 @@ pub(crate) fn run(
     device: String,
 ) -> R<Searched> {
     let (nb, cfg) = tier;
-    let (w, m) = (model.meta.words, &model.meta);
+    let (w, m) = (model.meta().words, model.meta());
     let slots = opts.slots;
     let cands = frontier;
     let threads = opts.threads.max(1);

@@ -73,22 +73,36 @@ impl fmt::Display for ChecksRefusal {
 
 impl std::error::Error for ChecksRefusal {}
 
+/// Validate that a lowered liveness pass has both atom entry points and well-formed tables
+pub fn lowered_liveness_tables(live: &crate::ir::Live) -> Result<LiveMeta, String> {
+    if ["live_state", "live_step"]
+        .iter()
+        .any(|name| !live.funcs.iter().any(|f| f.name == *name))
+    {
+        return Err("the liveness pass lacks an atom entry point".into());
+    }
+    live.meta()
+}
+
 /// Validates that a verdict-ready GPU module has a lowered liveness pass that can run on GPU
 pub fn check_liveness_module(
     module: &crate::GpuModule<crate::VerdictReady>,
-) -> Result<(), ChecksRefusal> {
+) -> Result<LiveMeta, ChecksRefusal> {
     match &module.live {
         crate::ir::Liveness::Off => Err(ChecksRefusal::MissingLiveness(
             "the model has no lowered liveness pass".into(),
         )),
         crate::ir::Liveness::Unsupported(why) => Err(ChecksRefusal::MissingLiveness(why.clone())),
-        crate::ir::Liveness::Lowered(_) if module.meta.symmetry => {
-            Err(ChecksRefusal::SymmetryLiveness)
+        crate::ir::Liveness::Lowered(live) => {
+            let tables = lowered_liveness_tables(live).map_err(ChecksRefusal::MissingLiveness)?;
+            if module.meta.symmetry {
+                return Err(ChecksRefusal::SymmetryLiveness);
+            }
+            if module.meta.pruned_checks {
+                return Err(ChecksRefusal::PrunedLiveness);
+            }
+            Ok(tables)
         }
-        crate::ir::Liveness::Lowered(_) if module.meta.pruned_checks => {
-            Err(ChecksRefusal::PrunedLiveness)
-        }
-        crate::ir::Liveness::Lowered(_) => Ok(()),
     }
 }
 

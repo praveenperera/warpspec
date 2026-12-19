@@ -190,7 +190,7 @@ pub fn options(arch: &str) -> Vec<String> {
 /// Whether NVRTC, whose integers hold `limit` bits, compiles `model`, refused before NVRTC
 /// meets an `__int128` it would fail on with a log that reads like a fault in the model
 fn fits_nvrtc(model: &Model, limit: u32) -> Result<(), CompileError> {
-    match model.meta.int_bits {
+    match model.meta().int_bits {
         bits if bits > limit => Err(CompileError::WideInteger { bits, limit }),
         _ => Ok(()),
     }
@@ -199,7 +199,7 @@ fn fits_nvrtc(model: &Model, limit: u32) -> Result<(), CompileError> {
 /// Whether `model` is complete and fits NVRTC's integer width `limit`, checked before
 /// touching the cache or invoking NVRTC
 fn check_nvrtc_model(model: &Model, limit: u32) -> Result<(), CompileError> {
-    warpspec_gpu::check_model_checks(&model.meta).map_err(CompileError::IncompleteChecks)?;
+    warpspec_gpu::check_model_checks(model.meta()).map_err(CompileError::IncompleteChecks)?;
     fits_nvrtc(model, limit)
 }
 
@@ -270,7 +270,7 @@ pub fn compile_program(
         });
     }
     let out = nvrtc
-        .compile(&src, &format!("{}.cu", model.meta.name), &opts)
+        .compile(&src, &format!("{}.cu", model.meta().name), &opts)
         .map_err(|e| match e {
             NvrtcError::Compile { log } => CompileError::Compile { log },
             e => CompileError::Nvrtc(e),
@@ -294,22 +294,34 @@ pub fn compile_program(
     })
 }
 
-/// Direct PTX compilation of [`Program::Search`] from a verified [`warpspec_lir::GpuModule`]
-/// without re-parsing Rust source
+/// Direct PTX compilation of [`Program::Search`] from a sealed [`Model`] without re-parsing
+/// CUDA source
 pub fn compile_direct(
     model: &Model,
-    lir: &GpuModule<VerdictReady>,
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
-    compile_direct_program(model, lir, Program::Search, arch, cache)
+    compile_direct_program(model, Program::Search, arch, cache)
 }
 
-/// Direct PTX compilation of `program` from a verified [`warpspec_lir::GpuModule`], keyed by
-/// the typed input rather than generated source. The cache is keyed on a deterministic digest
-/// of `lir` in a dedicated IR namespace after validating that `lir.meta` agrees with
-/// `model.meta`
+/// Direct PTX compilation of `program` from a sealed [`Model`], keyed by its verified IR
+/// rather than generated source
 pub fn compile_direct_program(
+    model: &Model,
+    program: Program,
+    arch: &str,
+    cache: Option<&CacheDir>,
+) -> Result<Kernels, CompileError> {
+    let lir = model.module().ok_or_else(|| {
+        CompileError::Direct(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the model has no sealed GPU module",
+        ))
+    })?;
+    compile_direct_program_parts(model, lir, program, arch, cache)
+}
+
+fn compile_direct_program_parts(
     model: &Model,
     lir: &GpuModule<VerdictReady>,
     program: Program,
@@ -318,18 +330,15 @@ pub fn compile_direct_program(
 ) -> Result<Kernels, CompileError> {
     let start = Instant::now();
     let target = target(arch)?;
+    let meta = model.meta();
     // validate the IR against the host metadata before touching the cache so a mismatched
     // module never receives cached kernels; a verdict module kept its pruned checks
-    agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
+    agrees(&lir.meta, meta).map_err(CompileError::Direct)?;
     let ir_digest = warpspec_lir::wire::module_digest(lir)
         .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
     let agreed = format!(
         "words={} view={} init_error={} symmetry={} pruned={:?}",
-        model.meta.words,
-        model.meta.view,
-        model.meta.view_init_error,
-        model.meta.symmetry,
-        model.meta.pruned
+        meta.words, meta.view, meta.view_init_error, meta.symmetry, meta.pruned
     );
     let which = match program {
         Program::Search => "search",
@@ -839,7 +848,7 @@ mod tests {
     #[test]
     fn nvrtc_refuses_integers_wider_than_its_own() {
         let (model, _) = wide_model();
-        assert_eq!(model.meta.int_bits, 128);
+        assert_eq!(model.meta().int_bits, 128);
         match fits_nvrtc(&model, 64) {
             Err(CompileError::WideInteger {
                 bits: 128,
@@ -858,12 +867,12 @@ mod tests {
     /// kernels and the search's, its counterexample kernels included, cached apart
     #[test]
     fn direct_ptx_writes_each_program_with_its_pruned_checks() {
-        let (model, rs) = pruned_model();
+        let (model, _) = pruned_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let at = Some(&cache);
-        let search = compile_direct(&model, &rs, "sm_89", at).expect("the search's PTX");
-        let sim = compile_direct_program(&model, &rs, Program::Simulate, "sm_89", at)
+        let search = compile_direct(&model, "sm_89", at).expect("the search's PTX");
+        let sim = compile_direct_program(&model, Program::Simulate, "sm_89", at)
             .expect("the simulation's PTX");
         assert_eq!(
             (search.program(), sim.program()),
@@ -883,7 +892,7 @@ mod tests {
             assert!(mp.contains(&format!(".entry {k}(")), "{k}");
             assert!(!sp.contains(&format!(".entry {k}(")), "{k}");
         }
-        let again = compile_direct_program(&model, &rs, Program::Simulate, "sm_89", at)
+        let again = compile_direct_program(&model, Program::Simulate, "sm_89", at)
             .expect("the simulation's PTX");
         assert!(again.cached());
         assert_eq!(
@@ -897,17 +906,17 @@ mod tests {
     /// is kept while the kernels are compiled in memory
     #[test]
     fn a_ptx_name_holding_no_ptx_is_compiled_around_and_kept() {
-        let (model, rs) = wide_model();
+        let (model, _) = wide_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
-        let first = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
+        let first = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
         assert!(!first.cached);
         assert!(first.cache_written());
         let path = dir.path().join(format!("{}.ptx", first.key));
         let whole = first.ptx.clone().expect("the compiled PTX");
         let on_disk = std::fs::read_to_string(&path).expect("the cached PTX");
         assert!(on_disk.starts_with(PTX_CACHE_HEADER), "{on_disk:.80}");
-        let again = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
+        let again = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
         assert!(again.cached);
         assert!(!again.cache_written());
         for foreign in [
@@ -916,7 +925,7 @@ mod tests {
             ".version 8.0\n.target sm_89\n// foreign PTX\n",
         ] {
             std::fs::write(&path, foreign).expect("plant the file");
-            let k = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
+            let k = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
             assert!(!k.cached, "{foreign:?} read as a cache hit");
             assert!(!k.cache_written(), "{foreign:?} replaced");
             assert_eq!(k.ptx.as_deref(), Some(whole.as_str()));
@@ -930,7 +939,7 @@ mod tests {
         m.meta.view = true;
         m.meta.init_stop = Some(warpspec_lir::ir::InitStop::View);
         let (model, rs) = cuda_model("view_init_error", warpspec_lir::verify(m).unwrap());
-        assert!(model.meta.view && model.meta.view_init_error);
+        assert!(model.meta().view && model.meta().view_init_error);
         (model, rs)
     }
 
@@ -941,18 +950,20 @@ mod tests {
         let (model, rs) = view_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
-        let first = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
+        let first = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
         assert!(!first.cached);
         assert!(
-            compile_direct(&model, &rs, "sm_89", Some(&cache))
+            compile_direct(&model, "sm_89", Some(&cache))
                 .expect("PTX")
                 .cached
         );
         for (view, init_error) in [(true, false), (false, false)] {
-            let mut other = model.clone();
-            other.meta.view = view;
-            other.meta.view_init_error = init_error;
-            match compile_direct(&other, &rs, "sm_89", Some(&cache)) {
+            let mut meta = model.meta().clone();
+            meta.view = view;
+            meta.view_init_error = init_error;
+            let other = Model::raw_for_test(meta, model.cu().to_owned());
+            match compile_direct_program_parts(&other, &rs, Program::Search, "sm_89", Some(&cache))
+            {
                 Err(CompileError::Direct(b)) => {
                     assert!(b.reason.contains("VIEW"), "{b:?}")
                 }
@@ -969,13 +980,15 @@ mod tests {
         let mut m = warpspec_gen::fixtures::width(1).into_module();
         m.meta.dense_key_bits = 10;
         let (model, rs) = cuda_model("dense", warpspec_lir::verify(m).unwrap());
-        assert_eq!(model.meta.dense_key_bits, 10);
+        assert_eq!(model.meta().dense_key_bits, 10);
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let narrow = |m: &Model| {
-            let mut other = m.clone();
-            other.meta.dense_key_bits = 6;
-            match compile_direct(&other, &rs, "sm_89", Some(&cache)) {
+            let mut meta = m.meta().clone();
+            meta.dense_key_bits = 6;
+            let other = Model::raw_for_test(meta, m.cu().to_owned());
+            match compile_direct_program_parts(&other, &rs, Program::Search, "sm_89", Some(&cache))
+            {
                 Err(CompileError::Direct(b)) => assert!(b.reason.contains("dense key"), "{b:?}"),
                 Ok(k) => panic!("a 6-bit key compiled, cached {}", k.cached),
                 Err(e) => panic!("{e:?}"),
@@ -983,12 +996,12 @@ mod tests {
         };
         narrow(&model);
         assert!(
-            !compile_direct(&model, &rs, "sm_89", Some(&cache))
+            !compile_direct(&model, "sm_89", Some(&cache))
                 .expect("PTX")
                 .cached
         );
         assert!(
-            compile_direct(&model, &rs, "sm_89", Some(&cache))
+            compile_direct(&model, "sm_89", Some(&cache))
                 .expect("PTX")
                 .cached
         );
@@ -999,16 +1012,16 @@ mod tests {
     /// recent one untouched; a cache that cannot be written reports `cache_written() == false`
     #[test]
     fn ptx_cache_hits_refresh_stale_mtimes_hourly_and_report_actual_writes() {
-        let (model, rs) = wide_model();
+        let (model, _) = wide_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
-        let first = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
+        let first = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
         assert!(first.cache_written());
         let path = dir.path().join(format!("{}.ptx", first.key));
 
         // fresh hit: mtime unchanged
         let fresh_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let warm_fresh = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
+        let warm_fresh = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
         assert!(warm_fresh.cached() && !warm_fresh.cache_written());
         assert_eq!(
             std::fs::metadata(&path).unwrap().modified().unwrap(),
@@ -1023,7 +1036,7 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let warm_stale = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
+        let warm_stale = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
         assert!(warm_stale.cached() && !warm_stale.cache_written());
         let after = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(
@@ -1036,7 +1049,7 @@ mod tests {
         let not_a_dir = dir.path().join("blocked");
         std::fs::write(&not_a_dir, b"x").unwrap();
         let blocked = CacheDir::under(dir.path(), "blocked");
-        let uncached = compile_direct(&model, &rs, "sm_89", Some(&blocked)).expect("PTX");
+        let uncached = compile_direct(&model, "sm_89", Some(&blocked)).expect("PTX");
         assert!(!uncached.cached() && !uncached.cache_written());
     }
 
@@ -1047,11 +1060,11 @@ mod tests {
     fn symlinked_ptx_cache_dir_never_reads_touches_or_writes_outside() {
         use std::os::unix::fs::symlink;
 
-        let (model, rs) = wide_model();
+        let (model, _) = wide_model();
         let t = tempfile::tempdir().expect("a temporary directory");
         let external = t.path().join("external");
         let ext_dir = CacheDir::root(&external);
-        let warm = compile_direct(&model, &rs, "sm_89", Some(&ext_dir)).expect("PTX");
+        let warm = compile_direct(&model, "sm_89", Some(&ext_dir)).expect("PTX");
         let ext_ptx = external.join(format!("{}.ptx", warm.key));
         let old = SystemTime::now() - Duration::from_secs(7200);
         File::options()
@@ -1066,7 +1079,7 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         symlink(&external, cache.join("ptx")).unwrap();
         let anchored = CacheDir::under(&cache, "ptx");
-        let res = compile_direct(&model, &rs, "sm_89", Some(&anchored)).expect("PTX");
+        let res = compile_direct(&model, "sm_89", Some(&anchored)).expect("PTX");
         assert!(!res.cached(), "followed symlinked ptx/ for a cache hit");
         assert!(!res.cache_written(), "wrote through symlinked ptx/");
         assert_eq!(
@@ -1098,8 +1111,9 @@ mod tests {
     fn direct_module_compile_rejects_mismatched_pruned_metadata() {
         let (pruned_model, _) = pruned_model();
         let plain = GpuModule::try_from(warpspec_gen::fixtures::width(1)).unwrap();
-        let err = compile_direct(&pruned_model, &plain, "sm_89", None)
-            .expect_err("pruned metadata paired with non-pruned IR must be refused");
+        let err =
+            compile_direct_program_parts(&pruned_model, &plain, Program::Search, "sm_89", None)
+                .expect_err("pruned metadata paired with non-pruned IR must be refused");
         assert!(
             matches!(err, CompileError::Direct(ref b) if b.reason.contains("pruned")),
             "unexpected error: {err}"
@@ -1133,10 +1147,7 @@ mod tests {
             err.reason,
             Blocker::pruned_checks(warpspec_ptx::BACKEND).reason
         );
-        let skipped_model = Model {
-            meta: skipped,
-            cu: String::new(),
-        };
+        let skipped_model = Model::raw_for_test(skipped, String::new());
         assert!(matches!(
             check_nvrtc_model(&skipped_model, NVRTC_INT_BITS),
             Err(CompileError::IncompleteChecks(ChecksRefusal::SkippedPruned))
@@ -1154,10 +1165,7 @@ mod tests {
             )
             .reason
         );
-        let dropped_model = Model {
-            meta: dropped,
-            cu: String::new(),
-        };
+        let dropped_model = Model::raw_for_test(dropped, String::new());
         assert!(matches!(
             check_nvrtc_model(&dropped_model, NVRTC_INT_BITS),
             Err(CompileError::IncompleteChecks(ChecksRefusal::DroppedChecks))

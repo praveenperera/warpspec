@@ -213,7 +213,7 @@ impl Gpu {
                 .function(name)
                 .map_err(|e| SearchError::Load(e.to_string()))
         };
-        let symmetry = kernels.model().meta.symmetry;
+        let symmetry = kernels.model().meta().symmetry;
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
@@ -239,7 +239,7 @@ impl Gpu {
         Ok(Self {
             dev,
             fns,
-            w: kernels.model().meta.words,
+            w: kernels.model().meta().words,
             flags: if opts.deadlock { FLAG_DEADLOCK } else { 0 },
             wide: sms.saturating_mul(BLOCKS_PER_SM),
         })
@@ -1269,7 +1269,7 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     let model = kernels.model();
     if opts.compact.is_some() || opts.spill.is_some() {
         model
-            .meta
+            .meta()
             .refuse_under_view(ViewMode::Compact)
             .map_err(|why| SearchError::Stopped(why.into()))?;
     }
@@ -1291,13 +1291,13 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
             "the search needs the search kernels, not the simulation's".into(),
         ));
     }
-    checks_pruned(&model.meta)?;
+    checks_pruned(model.meta())?;
     let t_setup = Instant::now();
     let gpu = Gpu::open(kernels, opts)?;
     let device = gpu.dev.name().to_string();
     let budget = (gpu.dev.total_mem() as u64).saturating_sub(opts.slots.saturating_mul(8)) / 2;
     let frontier = if opts.fit_frontier {
-        opts.frontier.min(model.meta.default_frontier(budget))
+        opts.frontier.min(model.meta().default_frontier(budget))
     } else {
         opts.frontier
     };
@@ -1321,7 +1321,7 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
 fn plain(model: &Model, gpu: &Gpu, opts: &Options, frontier: u64, t_setup: Instant) -> R<Searched> {
     // a dense bitmap is a fixed table of its words, which no state the model reaches fills
     let dense =
-        warpspec_gpu::dense::plain_key(&model.meta, opts.dense, opts.max_slots.saturating_mul(8));
+        warpspec_gpu::dense::plain_key(model.meta(), opts.dense, opts.max_slots.saturating_mul(8));
     let (slots, max_slots, visited) = match dense {
         Some(key) => (key.words(), key.words(), Visited::Dense),
         None => (opts.slots, opts.max_slots, Visited::Hashed),
@@ -1341,7 +1341,7 @@ fn plain(model: &Model, gpu: &Gpu, opts: &Options, frontier: u64, t_setup: Insta
         log2_grows: false,
         log_post_level: false,
     };
-    let out = run_plain(&CudaBfs(gpu, visited), &model.meta, &cfg, t_setup)?;
+    let out = run_plain(&CudaBfs(gpu, visited), model.meta(), &cfg, t_setup)?;
     let mut extra = json!({
         "slots": out.slots,
         "dense": dense.map(|k| json!({"bits": k.bits(), "bytes": k.bytes()})),
@@ -1370,13 +1370,13 @@ fn compact(
     t_setup: Instant,
 ) -> R<Searched> {
     let cands = frontier;
-    if (model.meta.init_states() as u64) > frontier.min(cands) {
+    if (model.meta().init_states() as u64) > frontier.min(cands) {
         return Err(SearchError::CapacityLimit {
             kind: warpspec_gpu::CapacityKind::FrontierOverflow,
             message: "frontier or candidate buffer smaller than Init".into(),
         });
     }
-    let mut dev = CudaCompact::new(gpu, opts.slots, frontier, cands, nb, model.meta.symmetry)?;
+    let mut dev = CudaCompact::new(gpu, opts.slots, frontier, cands, nb, model.meta().symmetry)?;
     let cfg = DeviceCompactConfig {
         slots: opts.slots,
         frontier,
@@ -1385,7 +1385,7 @@ fn compact(
         levels: opts.levels,
         progress: opts.progress,
     };
-    let out = run_device_compact(&mut dev, &model.meta, &cfg, t_setup)?;
+    let out = run_device_compact(&mut dev, model.meta(), &cfg, t_setup)?;
     let mut extra = out.extra;
     extra["levels"] = json!(out.per_level);
     Ok(Searched {
@@ -1440,10 +1440,7 @@ mod tests {
         }))
         .expect("metadata");
         meta.dropped_checks = true;
-        let model = || Model {
-            meta: meta.clone(),
-            cu: String::new(),
-        };
+        let model = || Model::raw_for_test(meta.clone(), String::new());
         let opts = Options {
             device: 0,
             slots: 16,
@@ -1481,14 +1478,14 @@ mod tests {
             ),
             other => panic!("trace: expected a refusal, got {:?}", other.err()),
         }
-        let skipped = Model {
-            meta: ModelMeta {
+        let skipped = Model::raw_for_test(
+            ModelMeta {
                 dropped_checks: false,
                 pruned: warpspec_lir::meta::Pruned::Skipped,
                 ..meta.clone()
             },
-            cu: String::new(),
-        };
+            String::new(),
+        );
         match Simulator::open(&unloaded(skipped.clone(), crate::Program::Simulate), 0) {
             Err(SearchError::Load(why)) => assert_eq!(
                 why,
