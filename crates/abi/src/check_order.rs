@@ -380,6 +380,14 @@ impl SuccStep {
 }
 
 impl CheckMode {
+    /// Whether diagnostic Init repeats predicates on retained fingerprints
+    pub const fn force_init_checks(self) -> bool {
+        match self {
+            Self::Bfs | Self::Continue => true,
+            Self::Dfid | Self::Simulate | Self::Generate | Self::Conform => false,
+        }
+    }
+
     /// Every mode, for tests that cover each one
     pub const ALL: [CheckMode; 6] = [
         Self::Bfs,

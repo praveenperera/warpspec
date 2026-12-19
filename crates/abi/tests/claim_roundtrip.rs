@@ -1,2308 +1,1095 @@
-//! The compiled claim boundary as used by a producer and by replay
+//! Native and wire admission must agree before any model-specific replay
 #![cfg(feature = "wire")]
-
 use serde_json::{Value, json};
-use warpspec_abi::check_order::CheckMode::{
-    self, Bfs, Conform, Continue, Dfid, Generate, Simulate,
-};
-use warpspec_abi::finalization::{
-    Executor, SearchCounts, Stat, StopCounts, Totals, TotalsUnavailable,
-};
-use warpspec_abi::wire::RunnerSummary;
-use warpspec_abi::wire::claim::{ClaimError, Counts, ExitClaim, Outcome};
+use std::num::NonZeroU64;
+use warpspec_abi::check_order::Fate;
+use warpspec_abi::search_counts::{BfsFrontier, ClosingTotals, DfidCounts, WalkStats, WorkerStop};
+use warpspec_abi::wire::claim::*;
+use warpspec_abi::wire::{NonEmpty, RunnerSummary};
+use warpspec_abi::{DeadlockAfterError, INCOMPLETE_SITE, NO_SLOT, RaisedKind};
 
-fn exact() -> Value {
-    json!({"provenance":"exact","totals":{
-        "generated":9,"distinct":5,"initial":2,"diameter":3,"queue":0,"duration":1
-    }})
+fn nz(n: u64) -> NonZeroU64 {
+    NonZeroU64::new(n).unwrap()
 }
-
-fn level() -> Value {
-    json!({"provenance":"level_start","progress":{
-        "generated":6,"distinct":4,"initial":2,"diameter":2,"queue":2,"duration":0
-    }})
+fn text(s: &str) -> NonEmpty {
+    NonEmpty::try_from(s.to_owned()).unwrap()
 }
-
-fn unavailable() -> Value {
-    json!({"provenance":"unavailable"})
+fn request(search: Search) -> Request {
+    Request {
+        model: text("Counter/Inv"),
+        words: nz(1),
+        deadlock: true,
+        liveness: true,
+        search,
+    }
 }
-
-fn occurrence() -> Value {
-    json!({"slot":7,"cursor":[3,1],"copy":2})
+fn record(r: &Request, x: &SearchExit) -> Value {
+    json!({"version":VERSION,"request":r,"outcome":x})
 }
-
-fn initial() -> Value {
-    json!({"ordinal":1,"state":[10,11]})
+fn round(search: Search, x: SearchExit) -> ClosingTotals {
+    let r = request(search);
+    let native = ExitClaim::new(r.clone(), x.clone()).unwrap();
+    assert_eq!(native.request(), &r);
+    assert_eq!(native.outcome(), &x);
+    assert_eq!(serde_json::to_value(&native).unwrap(), record(&r, &x));
+    let bytes = serde_json::to_vec(&native).unwrap();
+    assert_eq!(ExitClaim::decode(&bytes, &r).unwrap(), native);
+    assert!(serde_json::from_slice::<RunnerSummary>(&bytes).is_err());
+    native.unverified_totals()
 }
-
-fn path() -> Value {
-    json!({"initial":initial(),"steps":[{"occurrence":occurrence(),"state":[13,15]}]})
-}
-
-fn fault() -> Value {
-    json!({"site":17,"raised":"module"})
-}
-
-fn which() -> Value {
-    json!({"index":2,"name":"Safe"})
-}
-
-fn successor() -> Value {
-    json!({"phase":"successor","path":path(),"successor":{"occurrence":occurrence(),"state":[17,19]},
-        "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}})
-}
-
-fn next() -> Value {
-    json!({"phase":"next","path":path(),"occurrence":occurrence(),"fault":fault(),"deadlock":"not_reported"})
-}
-
-fn ordered(failure: Value) -> Value {
-    json!({"kind":"ordered_failure","counts":unavailable(),"failure":failure})
-}
-
-fn lasso() -> Value {
-    json!({"property":{"index":1,"name":"Eventually"},"initial":0,
-        "nodes":[
-            {"state":[2],"tableau":0,"edge":{"kind":"real","occurrence":occurrence()}},
-            {"state":[3],"tableau":1,"edge":{"kind":"stutter"}},
-            {"state":[3],"tableau":2,"edge":{"kind":"real","occurrence":occurrence()}}
-        ],
-        "close_to":1,"acceptance":{"kind":"sets","witnesses":[2,1]}})
-}
-
-fn simulation(end: Value) -> Value {
-    json!({"kind":"simulation","seed":42,"requested":5,"completed":3,"generated":14,"end":end})
-}
-
-fn continuation() -> Value {
-    let mut other = path();
-    other["steps"][0] = json!({"occurrence":{"slot":9,"cursor":[],"copy":0},"state":[16,18]});
-    json!({"kind":"continuation","counts":exact(),"witnesses":[
-        {"ordinal":3,"failure":successor()},
-        {"ordinal":7,"failure":{"phase":"deadlock","path":other}}
-    ]})
-}
-
-fn record(mode: CheckMode, outcome: Value) -> Value {
-    json!({"version":1,"mode":mode,"outcome":outcome})
-}
-
-fn decode(mode: CheckMode, value: &Value) -> Result<ExitClaim, ClaimError> {
-    ExitClaim::decode(&serde_json::to_vec(value).unwrap(), mode)
-}
-
-fn roundtrip(mode: CheckMode, outcome: Value) -> ExitClaim {
-    let value = record(mode, outcome);
-    let claim = decode(mode, &value).unwrap();
-    assert_eq!(claim.mode(), mode);
-    assert_eq!(serde_json::to_value(&claim).unwrap(), value);
-    let bytes = serde_json::to_vec(&claim).unwrap();
-    assert_eq!(ExitClaim::decode(&bytes, mode).unwrap(), claim);
-    assert_eq!(
-        ExitClaim::new(mode, claim.clone().into_outcome()).unwrap(),
-        claim
+fn reject(search: Search, x: SearchExit) {
+    let r = request(search);
+    let bytes = serde_json::to_vec(&record(&r, &x)).unwrap();
+    assert!(
+        ExitClaim::new(r.clone(), x).is_err(),
+        "{}",
+        String::from_utf8_lossy(&bytes)
     );
-    claim
+    assert!(ExitClaim::decode(&bytes, &r).is_err());
 }
-
-fn reject(mode: CheckMode, outcome: Value) -> ClaimError {
-    let value = record(mode, outcome);
-    decode(mode, &value).unwrap_err()
+fn bfs(i: u64, g: u64, d: u64, q: u64, h: u64) -> ClosingTotals {
+    ClosingTotals::Bfs(WorkerStop {
+        initial: i,
+        generated: g,
+        distinct: d,
+        queue: q,
+        diameter: h,
+    })
+}
+fn dfid(generated: u64, distinct: u64) -> ClosingTotals {
+    ClosingTotals::Dfid(DfidCounts {
+        generated,
+        distinct,
+    })
+}
+fn check() -> Check {
+    Check {
+        index: 0,
+        name: text("Inv"),
+    }
+}
+fn fault() -> Fault {
+    Fault {
+        site: 17,
+        raised: RaisedKind::Module,
+    }
+}
+fn raised() -> Predicate {
+    Predicate::Raised { fault: fault() }
+}
+fn violated() -> Predicate {
+    Predicate::Violated {}
+}
+fn invariant(predicate: Predicate) -> SuccessorCheck {
+    SuccessorCheck::Invariant {
+        which: check(),
+        fate: Fate::Kept,
+        predicate,
+    }
+}
+fn init_inv(fate: Fate, predicate: Predicate) -> InitialCheck {
+    InitialCheck::Invariant {
+        which: check(),
+        fate,
+        predicate,
+    }
+}
+fn occ(slot: u32) -> Occurrence {
+    Occurrence {
+        slot,
+        cursor: vec![],
+        copy: 0,
+    }
+}
+fn candidate(x: u64, admission: Admission) -> Candidate {
+    Candidate {
+        state: vec![x],
+        admission,
+    }
+}
+fn new(x: u64) -> Candidate {
+    candidate(x, Admission::New)
+}
+fn seen(x: u64) -> Candidate {
+    candidate(x, Admission::Seen { discovery: x })
+}
+fn emit(slot: u32, candidate: Candidate) -> Emission {
+    Emission {
+        occurrence: occ(slot),
+        candidate,
+    }
+}
+fn child(n: u32) -> Emission {
+    emit(n, new(n.into()))
+}
+fn row(parent: u64, emissions: Vec<Emission>) -> Expansion {
+    Expansion {
+        parent,
+        visit: Visit::Dequeue,
+        emissions,
+    }
+}
+fn history(rows: Vec<Expansion>) -> History {
+    History {
+        roots: vec![new(0)],
+        rows,
+    }
+}
+fn worker(history: History, original: ExpansionFault, replay: ExpansionReplay) -> ExpansionExit {
+    ExpansionExit {
+        history,
+        original,
+        recovery: vec![],
+        replay,
+    }
+}
+fn stopped(history: History, f: ExpansionFault) -> SearchExit {
+    SearchExit::Bfs(BfsExit::ExpansionFailure(worker(
+        history,
+        f,
+        ExpansionReplay::Skipped(SkipReason::NotRaised),
+    )))
+}
+fn interrupted(earlier: Vec<Event>, e: ExpansionExit) -> SearchExit {
+    SearchExit::Continue(ContinueExit::Interrupted {
+        earlier,
+        terminal: Box::new(FatalEvent::Expansion {
+            history: e.history,
+            original: e.original,
+        }),
+        diagnostic: DiagnosticRecovery::Expansion {
+            passes: e.recovery,
+            replay: e.replay,
+        },
+    })
+}
+fn event(row: u64, emission: u64) -> Event {
+    Event::Successor {
+        row,
+        emission,
+        failure: invariant(violated()),
+    }
+}
+fn replay(end: Option<ExpansionFault>, events: Vec<Event>, last: u32) -> ExpansionReplay {
+    let mut emissions = vec![emit(1, seen(1))];
+    emissions.extend((2..=last).map(child));
+    ExpansionReplay::Bfs(DiagnosticExpansion {
+        emissions,
+        events,
+        end,
+    })
+}
+fn original(replay: ExpansionReplay) -> ExpansionExit {
+    worker(
+        history(vec![row(0, vec![child(1)])]),
+        ExpansionFault::Check(invariant(raised())),
+        replay,
+    )
 }
 
 #[test]
-fn exact_success_from_native_search_has_a_stable_wire_shape() {
-    let totals = SearchCounts {
-        generated: 9,
-        distinct: 5,
-        initial: 2,
-        diameter: 3,
-        queue: 0,
-        duration: 1,
-    };
-    let claim = ExitClaim::new(
-        Bfs,
-        Outcome::Success {
-            counts: Counts::Exact { totals },
+fn temporary_worker_retains_fingerprints_but_not_generations() {
+    let e = original(replay(None, vec![], 4));
+    assert_eq!(
+        round(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone()))
+        ),
+        bfs(1, 2, 5, 3, 2)
+    );
+    assert_eq!(
+        round(Search::Continue, interrupted(vec![], e)),
+        bfs(1, 2, 5, 3, 2)
+    );
+    let e = original(replay(
+        Some(ExpansionFault::Check(invariant(violated()))),
+        vec![],
+        2,
+    ));
+    assert_eq!(
+        round(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e))),
+        bfs(1, 2, 3, 0, 2)
+    );
+    let e = original(replay(None, vec![event(0, 1)], 4));
+    assert_eq!(
+        round(Search::Continue, interrupted(vec![], e)),
+        bfs(1, 2, 5, 3, 2)
+    );
+    reject(
+        Search::Continue,
+        interrupted(vec![event(0, 0)], original(replay(None, vec![], 4))),
+    );
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::ExpansionFailure(original(
+            ExpansionReplay::Skipped(SkipReason::NotRaised),
+        ))),
+    );
+}
+
+#[test]
+fn dfid_charges_vectors_and_replays_only_before_the_bound() {
+    for (limit, expected) in [(2, dfid(5, 2)), (3, dfid(9, 5))] {
+        let mut e = original(ExpansionReplay::Skipped(SkipReason::BoundReached));
+        e.history.rows[0].visit = Visit::Iteration {
+            limit: nz(2),
+            depth: nz(1),
+            unchecked: 3,
+        };
+        let search = Search::Dfid { bound: nz(limit) };
+        if limit == 3 {
+            reject(
+                search.clone(),
+                SearchExit::Dfid(DfidExit::ExpansionFailure(e.clone())),
+            );
+            e.replay = ExpansionReplay::Dfid(RecordedExpansion {
+                emissions: vec![emit(1, seen(1)), child(2), child(3), child(4)],
+                unchecked: 0,
+                end: None,
+            });
+        }
+        assert_eq!(
+            round(search, SearchExit::Dfid(DfidExit::ExpansionFailure(e))),
+            expected
+        );
+    }
+    for completion in [Completion::BoundReached, Completion::Exhausted] {
+        let end = SearchExit::Dfid(DfidExit::Finished {
+            bound: nz(3),
+            completion,
+            counts: DfidCounts {
+                generated: 5,
+                distinct: 4,
+            },
+        });
+        assert_eq!(
+            round(Search::Dfid { bound: nz(3) }, end.clone()),
+            dfid(5, 4)
+        );
+        reject(Search::Dfid { bound: nz(2) }, end);
+    }
+}
+
+fn snapshot(checked: Vec<Candidate>) -> InitSnapshot {
+    InitSnapshot {
+        checked,
+        tail: InitTail::Immediate,
+    }
+}
+fn init_raised(original: InitFault, first_pass: InitSnapshot, snapshot: InitSnapshot) -> InitExit {
+    InitExit::Raised {
+        original,
+        first_pass,
+        second_pass: InitReplay {
+            snapshot,
+            events: vec![],
+            end: None,
         },
-    )
-    .unwrap();
-    let bytes = serde_json::to_vec(&claim).unwrap();
+    }
+}
+#[test]
+fn second_init_resets_emissions_not_queue_or_fingerprints() {
+    for original in [
+        InitFault::Generation(fault()),
+        InitFault::Check(init_inv(Fate::Kept, raised())),
+    ] {
+        let i = init_raised(
+            original,
+            snapshot(vec![new(0), new(1), new(2)]),
+            snapshot(vec![seen(0)]),
+        );
+        assert_eq!(
+            round(Search::Bfs, SearchExit::Bfs(BfsExit::InitFailure(i))),
+            bfs(1, 1, 3, 3, 1)
+        );
+    }
+    let mut i = init_raised(
+        InitFault::Check(init_inv(Fate::Kept, raised())),
+        InitSnapshot {
+            checked: vec![new(0)],
+            tail: InitTail::Batch { remaining: 3 },
+        },
+        InitSnapshot {
+            checked: vec![seen(0), new(1), new(2), new(3)],
+            tail: InitTail::Batch { remaining: 0 },
+        },
+    );
+    let mode = Search::Dfid { bound: nz(3) };
     assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap(),
-        json!({"version":1,"mode":"bfs","outcome":{"kind":"success","counts":exact()}})
+        round(
+            mode.clone(),
+            SearchExit::Dfid(DfidExit::InitFailure(i.clone()))
+        ),
+        dfid(4, 4)
+    );
+    let InitExit::Raised { second_pass, .. } = &mut i else {
+        unreachable!()
+    };
+    second_pass.snapshot.checked.truncate(1);
+    second_pass.end = Some(InitFault::Check(init_inv(Fate::Seen, raised())));
+    reject(mode, SearchExit::Dfid(DfidExit::InitFailure(i)));
+}
+#[test]
+fn continuation_restarts_init_checks_on_seen_states() {
+    let i = InitExit::Raised {
+        original: InitFault::Check(init_inv(Fate::Kept, raised())),
+        first_pass: InitSnapshot {
+            checked: vec![new(0), new(1)],
+            tail: InitTail::Deferred { remaining: 2 },
+        },
+        second_pass: InitReplay {
+            snapshot: snapshot(vec![seen(0), seen(1)]),
+            events: vec![Event::Initial {
+                ordinal: 0,
+                failure: init_inv(Fate::Seen, violated()),
+            }],
+            end: Some(InitFault::Check(init_inv(Fate::Seen, raised()))),
+        },
+    };
+    let x = SearchExit::Continue(ContinueExit::Interrupted {
+        earlier: vec![Event::Initial {
+            ordinal: 0,
+            failure: init_inv(Fate::Kept, violated()),
+        }],
+        terminal: Box::new(FatalEvent::Init(i)),
+        diagnostic: DiagnosticRecovery::Trace(vec![]),
+    });
+    assert_eq!(round(Search::Continue, x), bfs(2, 2, 2, 2, 1));
+}
+#[test]
+fn streamed_and_whole_init_stops_and_incomplete_contents() {
+    let i = InitReturn {
+        original: InitFault::Incomplete(PartialState { words: vec![None] }),
+        first_pass: snapshot(vec![new(0)]),
+    };
+    assert_eq!(
+        round(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::InitFailure(InitExit::Returned(i.clone())))
+        ),
+        bfs(2, 2, 1, 1, 1)
+    );
+    let mut batch = i.clone();
+    batch.first_pass.tail = InitTail::Batch { remaining: 2 };
+    assert_eq!(
+        round(
+            Search::Dfid { bound: nz(2) },
+            SearchExit::Dfid(DfidExit::InitFailure(InitExit::Returned(batch.clone())))
+        ),
+        dfid(4, 1)
+    );
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::InitFailure(InitExit::Returned(batch))),
+    );
+    let mut bad = i;
+    bad.original = InitFault::Incomplete(PartialState {
+        words: vec![Some(1)],
+    });
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::InitFailure(InitExit::Returned(bad))),
+    );
+}
+
+fn frontier() -> BfsFrontier {
+    BfsFrontier {
+        initial: 1,
+        generated: 2,
+        distinct: 2,
+        level: nz(2),
+        width: nz(1),
+    }
+}
+fn pause(frontier: BfsFrontier) -> SearchExit {
+    SearchExit::Bfs(BfsExit::Paused(Checkpoint {
+        sequence: 0,
+        frontier,
+    }))
+}
+#[test]
+fn zero_based_pause_requires_a_reachable_frontier() {
+    assert_eq!(
+        round(Search::Bfs, pause(frontier())),
+        ClosingTotals::Unavailable
+    );
+    reject(
+        Search::Bfs,
+        pause(BfsFrontier {
+            width: nz(2),
+            ..frontier()
+        }),
+    );
+    reject(
+        Search::Bfs,
+        pause(BfsFrontier {
+            level: nz(1),
+            ..frontier()
+        }),
+    );
+    let s = SearchExit::Stopped(EngineStop {
+        reason: Stop::Refusal {
+            reason: text("unsupported"),
+        },
+        progress: Progress::BfsFrontier(frontier()),
+    });
+    assert_eq!(
+        round(Search::Continue, s.clone()),
+        ClosingTotals::Unavailable
+    );
+    reject(Search::Dfid { bound: nz(4) }, s);
+}
+
+fn path(n: u32) -> Path {
+    Path {
+        initial: Initial {
+            ordinal: 0,
+            state: vec![0],
+        },
+        steps: (1..=n)
+            .map(|i| Step {
+                occurrence: occ(i),
+                state: vec![i.into()],
+            })
+            .collect(),
+    }
+}
+fn real(slot: u32) -> Edge {
+    Edge::Real {
+        occurrence: occ(slot),
+    }
+}
+fn cycle() -> Lasso {
+    Lasso {
+        initial: 0,
+        property: check(),
+        nodes: (0..4)
+            .map(|i| Node {
+                state: vec![i.into()],
+                tableau: i,
+                edge: real((i + 1) % 4),
+            })
+            .collect(),
+        close_to: 0,
+        acceptance: Acceptance::Sets {
+            witnesses: vec![0, 2],
+        },
+    }
+}
+fn chain() -> History {
+    history((0..3).map(|i| row(i.into(), vec![child(i + 1)])).collect())
+}
+#[test]
+fn finite_temporal_trace_ends_before_the_worker_frontier() {
+    let mut f = FiniteTemporalExit {
+        history: chain(),
+        path: path(2),
+        property: check(),
+        status: TemporalStatus::Partial,
+    };
+    assert_eq!(
+        round(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::SafetyTemporal(f.clone()))
+        ),
+        bfs(1, 4, 4, 1, 4)
+    );
+    f.status = TemporalStatus::Complete;
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::SafetyTemporal(f.clone())),
+    );
+    f.status = TemporalStatus::Partial;
+    f.path.steps[0].state = vec![9];
+    reject(Search::Bfs, SearchExit::Bfs(BfsExit::SafetyTemporal(f)));
+}
+#[test]
+fn lasso_uses_real_transitions_and_not_product_node_count() {
+    let mut h = chain();
+    h.rows.push(row(3, vec![emit(0, seen(0))]));
+    let mut l = LassoExit {
+        history: h,
+        lasso: cycle(),
+        status: TemporalStatus::Complete,
+    };
+    assert_eq!(
+        round(Search::Bfs, SearchExit::Bfs(BfsExit::Lasso(l.clone()))),
+        bfs(1, 5, 4, 0, 4)
+    );
+    let x = SearchExit::Continue(ContinueExit::Interrupted {
+        earlier: vec![Event::Initial {
+            ordinal: 0,
+            failure: init_inv(Fate::Kept, violated()),
+        }],
+        terminal: Box::new(FatalEvent::Lasso(l.clone())),
+        diagnostic: DiagnosticRecovery::Trace(vec![]),
+    });
+    assert_eq!(round(Search::Continue, x), bfs(1, 5, 4, 0, 4));
+    l.lasso.nodes.extend(cycle().nodes);
+    assert_eq!(
+        round(Search::Bfs, SearchExit::Bfs(BfsExit::Lasso(l.clone()))),
+        bfs(1, 5, 4, 0, 4)
+    );
+    l.lasso.nodes[5].state = vec![3];
+    reject(Search::Bfs, SearchExit::Bfs(BfsExit::Lasso(l.clone())));
+    l.lasso = cycle();
+    l.history.rows.truncate(1);
+    l.status = TemporalStatus::Partial;
+    reject(Search::Bfs, SearchExit::Bfs(BfsExit::Lasso(l)));
+}
+
+fn walks(selected_walk: Option<u64>) -> Search {
+    Search::Simulate(WalkRequest {
+        requested: nz(5),
+        selected_walk,
+    })
+}
+fn sim(initial: u64, generated: u64, completed_walks: u64, end: WalkEnd) -> SearchExit {
+    SearchExit::Simulate(SimulationExit {
+        stats: WalkStats {
+            initial,
+            generated,
+            completed_walks,
+        },
+        end,
+    })
+}
+#[test]
+fn replay_selects_one_of_five_walks_and_walks_can_have_no_steps() {
+    assert_eq!(
+        round(walks(Some(4)), sim(1, 1, 1, WalkEnd::Completed)),
+        ClosingTotals::Unavailable
     );
     assert_eq!(
-        ExitClaim::decode(&bytes, Bfs).unwrap().counts(),
-        StopCounts::AtStop(totals)
+        round(walks(None), sim(1, 1, 5, WalkEnd::Completed)),
+        ClosingTotals::Unavailable
     );
+    reject(walks(Some(5)), sim(1, 1, 1, WalkEnd::Completed));
+    reject(walks(None), sim(1, 1, 1, WalkEnd::Completed));
+    reject(walks(Some(0)), sim(1, 1, 5, WalkEnd::Completed));
+    for (n, end) in [(0, WalkEnd::EmptyInit), (3, WalkEnd::AllPrunedInit)] {
+        assert_eq!(
+            round(walks(None), sim(n, n, 0, end.clone())),
+            ClosingTotals::Unavailable
+        );
+        reject(walks(None), sim(3 - n, 3 - n, 0, end));
+    }
+}
+#[test]
+fn simulation_counts_complete_emissions_only_even_when_pruned() {
+    let end = WalkEnd::Failure {
+        path: path(0),
+        successors: vec![],
+        failure: ExpansionFault::SuccessorUnassigned {
+            occurrence: occ(1),
+            state: PartialState { words: vec![None] },
+        },
+    };
+    assert_eq!(
+        round(walks(None), sim(1, 1, 0, end)),
+        ClosingTotals::Unavailable
+    );
+    let dead = WalkEnd::Failure {
+        path: path(0),
+        successors: path(1).steps,
+        failure: ExpansionFault::Deadlock,
+    };
+    assert_eq!(
+        round(walks(None), sim(1, 2, 0, dead.clone())),
+        ClosingTotals::Unavailable
+    );
+    reject(walks(None), sim(1, 1, 0, dead));
+    let t = WalkEnd::TemporalEvalError {
+        path: path(2),
+        property: check(),
+        fault: fault(),
+    };
+    assert_eq!(
+        round(walks(None), sim(1, 3, 0, t.clone())),
+        ClosingTotals::Unavailable
+    );
+    reject(walks(None), sim(1, 2, 0, t));
+    let i = WalkEnd::Init(WalkInit::Generation(fault()));
+    assert_eq!(
+        round(walks(None), sim(0, 0, 0, i.clone())),
+        ClosingTotals::Unavailable
+    );
+    reject(walks(None), sim(1, 1, 0, i));
+    let pruned = history(vec![row(0, vec![emit(1, candidate(1, Admission::Pruned))])]);
+    assert_eq!(
+        round(Search::Continue, finished(pruned.clone(), vec![])),
+        bfs(1, 2, 1, 0, 1)
+    );
+    reject(Search::Bfs, stopped(pruned, ExpansionFault::Deadlock));
+}
+#[test]
+fn simulation_cycle_requires_every_build_and_consistent_targets() {
+    let mut l = cycle();
+    assert_eq!(
+        round(walks(None), sim(1, 5, 0, WalkEnd::Lasso(l.clone()))),
+        ClosingTotals::Unavailable
+    );
+    reject(walks(None), sim(1, 2, 0, WalkEnd::Lasso(l.clone())));
+    l.nodes.extend(cycle().nodes);
+    l.nodes[5].state = vec![2];
+    reject(walks(None), sim(1, 10, 0, WalkEnd::Lasso(l.clone())));
+    l = cycle();
+    l.nodes[1].edge = Edge::Stutter {};
+    reject(walks(None), sim(1, 5, 0, WalkEnd::Lasso(l.clone())));
+    l = cycle();
+    l.close_to = 1;
+    reject(walks(None), sim(1, 5, 0, WalkEnd::Lasso(l)));
+}
+
+fn finished(h: History, violations: Vec<Event>) -> SearchExit {
+    SearchExit::Continue(ContinueExit::Finished {
+        violations,
+        counts: FinishedCounts::Recorded(h),
+    })
+}
+#[test]
+fn queue_depth_and_remaining_roots_come_from_dequeues() {
+    let h = history(vec![row(0, vec![])]);
+    assert_eq!(
+        round(Search::Bfs, stopped(h.clone(), ExpansionFault::Deadlock)),
+        bfs(1, 1, 1, 0, 1)
+    );
+    let mut two = h.clone();
+    two.roots.push(new(1));
+    assert_eq!(
+        round(Search::Bfs, stopped(two.clone(), ExpansionFault::Deadlock)),
+        bfs(2, 2, 2, 1, 1)
+    );
+    two.rows[0].parent = 1;
+    reject(Search::Bfs, stopped(two, ExpansionFault::Deadlock));
+    let expanded = history(vec![row(0, vec![child(1), child(2), child(3)])]);
+    assert_eq!(
+        round(
+            Search::Bfs,
+            stopped(
+                expanded.clone(),
+                ExpansionFault::Check(invariant(violated()))
+            )
+        ),
+        bfs(1, 4, 4, 2, 2)
+    );
+    reject(
+        Search::Bfs,
+        stopped(expanded.clone(), ExpansionFault::Deadlock),
+    );
+    let next = ExpansionFault::Next {
+        occurrence: occ(4),
+        fault: fault(),
+        deadlock: DeadlockAfterError::Reported,
+    };
+    let skip = ExpansionReplay::Skipped(SkipReason::ReplacedByDeadlock);
+    assert_eq!(
+        round(
+            Search::Continue,
+            interrupted(vec![], worker(h, next.clone(), skip.clone()))
+        ),
+        bfs(1, 1, 1, 0, 1)
+    );
+    reject(
+        Search::Continue,
+        interrupted(vec![], worker(expanded, next, skip)),
+    );
+}
+
+fn branch() -> History {
+    history(vec![
+        row(0, vec![child(1), child(2)]),
+        row(1, vec![emit(0, seen(0))]),
+        row(2, vec![emit(0, seen(0))]),
+    ])
+}
+fn action(row: u64, emission: u64, fate: Fate) -> Event {
+    Event::Successor {
+        row,
+        emission,
+        failure: SuccessorCheck::ActionProperty {
+            which: check(),
+            fate,
+            predicate: violated(),
+        },
+    }
+}
+#[test]
+fn continued_encounters_have_one_monotone_position_and_check_identity() {
+    let a = event(0, 0);
+    let b = event(0, 1);
+    let c = action(1, 0, Fate::Seen);
+    assert_eq!(
+        round(
+            Search::Continue,
+            finished(
+                branch(),
+                vec![a.clone(), action(0, 0, Fate::Kept), b.clone(), c.clone()]
+            )
+        ),
+        bfs(1, 5, 3, 0, 2)
+    );
+    for events in [
+        vec![c.clone(), a.clone()],
+        vec![a.clone(), b.clone(), action(0, 0, Fate::Kept)],
+        vec![action(2, 0, Fate::Seen), c],
+        vec![a.clone(), a.clone()],
+        vec![b.clone(), a.clone()],
+        vec![event(1, 0)],
+        vec![action(0, 0, Fate::Seen)],
+        vec![Event::Successor {
+            row: 0,
+            emission: 0,
+            failure: invariant(raised()),
+        }],
+    ] {
+        reject(Search::Continue, finished(branch(), events))
+    }
+    let mut renamed = b;
+    let Event::Successor {
+        failure: SuccessorCheck::Invariant { which, .. },
+        ..
+    } = &mut renamed
+    else {
+        unreachable!()
+    };
+    which.name = text("Other");
+    reject(Search::Continue, finished(branch(), vec![a, renamed]));
+    let x = SearchExit::Continue(ContinueExit::Finished {
+        violations: vec![event(0, 0)],
+        counts: FinishedCounts::Unavailable(chain()),
+    });
+    assert_eq!(round(Search::Continue, x), ClosingTotals::Unavailable);
+}
+#[test]
+fn discovery_ids_copies_and_fates_are_not_independent_claims() {
+    let mut h = branch();
+    h.rows[1].emissions[0].candidate = new(0);
+    reject(Search::Continue, finished(h, vec![]));
+    let mut h = branch();
+    h.rows[0].emissions[0].candidate.admission = Admission::BeforeInsertion;
+    reject(Search::Continue, finished(h, vec![]));
+    let mut h = branch();
+    h.rows[0].emissions[1].occurrence = Occurrence { copy: 1, ..occ(1) };
+    reject(Search::Continue, finished(h, vec![]));
+    for o in [Occurrence { copy: 23, ..occ(1) }, occ(NO_SLOT)] {
+        let mut h = branch();
+        h.rows[0].emissions[0].occurrence = o;
+        reject(Search::Continue, finished(h, vec![]));
+    }
+    let mut h = branch();
+    h.rows[0].emissions[1] = Emission {
+        occurrence: Occurrence { copy: 1, ..occ(1) },
+        candidate: seen(1),
+    };
+    h.rows.pop();
+    assert_eq!(
+        round(
+            Search::Continue,
+            finished(h, vec![event(0, 0), action(0, 1, Fate::Seen)])
+        ),
+        bfs(1, 4, 2, 0, 2)
+    );
+}
+
+#[test]
+fn envelope_is_named_versioned_and_cannot_downgrade_to_a_summary() {
+    let r = request(Search::Bfs);
+    let value = record(&r, &pause(frontier()));
+    let bytes = serde_json::to_vec(&value).unwrap();
+    for i in 0..bytes.len() {
+        assert!(ExitClaim::decode(&bytes[..i], &r).is_err())
+    }
+    let mut other = r.clone();
+    other.deadlock = false;
     assert!(matches!(
-        ExitClaim::decode(&bytes, Dfid),
+        ExitClaim::decode(&bytes, &other),
         Err(ClaimError::WrongMode)
     ));
-    roundtrip(Dfid, json!({"kind":"success","counts":exact()}));
-}
-
-#[test]
-fn startup_is_settled_without_search_counts() {
-    for result in [
-        json!({"kind":"assumption","message":"ASSUME FALSE"}),
-        json!({"kind":"spec_error","message":"Invalid action"}),
-        json!({"kind":"temporal_error","property":"Live","failure":"not_boolean"}),
+    for (pointer, replacement) in [
+        ("/request/search/kind", json!(0)),
+        ("/outcome/kind", json!(1)),
+        ("/outcome/data/kind", json!(5)),
+        ("/outcome/data/data", json!([0, frontier()])),
+        ("/outcome/data/data/frontier", json!([1, 2, 2, 1, 2])),
+        ("/request/words", json!(0)),
     ] {
-        let claim = roundtrip(Bfs, json!({"kind":"settled_startup","result":result}));
-        assert_eq!(claim.counts(), StopCounts::NotCounted);
-    }
-}
-
-#[test]
-fn provenance_survives_the_finalizer_boundary() {
-    let totals = |counts| {
-        let claim = roundtrip(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":counts,"failure":successor()}),
-        );
-        Totals::of_stop(1.try_into().unwrap(), Executor::Worker, claim.counts())
-    };
-    assert_eq!(totals(exact()).stat(Stat::Generated), Ok(9));
-    let partial = totals(level());
-    assert_eq!(
-        partial.stat(Stat::Generated),
-        Err(TotalsUnavailable::LevelStart)
-    );
-    assert!(matches!(partial, Totals::LevelStart(c) if c.diagnostic().queue == 2));
-    assert_eq!(
-        totals(unavailable()).stat(Stat::Distinct),
-        Err(TotalsUnavailable::NotCounted)
-    );
-}
-
-#[test]
-fn ordered_checks_keep_the_exact_occurrence_even_when_a_successor_was_pruned() {
-    for failure in [
-        json!({"phase":"init","ordinal":3,"fault":fault()}),
-        json!({"phase":"initial","initial":initial(),"failure":{"check":"property","which":which(),
-            "fate":"kept","predicate":{"decision":"raised","fault":fault()}}}),
-        next(),
-        successor(),
-        json!({"phase":"deadlock","path":path()}),
-        json!({"phase":"temporal_next","path":path(),"edge":{"kind":"stutter"},"atom":which(),"fault":fault()}),
-    ] {
-        roundtrip(Bfs, ordered(failure));
-    }
-    for check in ["constraint", "action_constraint"] {
-        let mut failure = successor();
-        failure["failure"] = json!({"check":check,"which":which(),"fault":fault()});
-        roundtrip(Bfs, ordered(failure));
-    }
-    let mut seen = successor();
-    seen["failure"]["check"] = json!("action_property");
-    seen["failure"]["fate"] = json!("seen");
-    roundtrip(Bfs, ordered(seen));
-}
-
-#[test]
-fn lasso_distinguishes_a_real_self_loop_from_stuttering() {
-    roundtrip(
-        Bfs,
-        json!({"kind":"lasso","counts":exact(),"lasso":lasso()}),
-    );
-    let mut single = lasso();
-    single["nodes"] = json!([{"state":[3],"tableau":0,"edge":{"kind":"stutter"}}]);
-    single["close_to"] = json!(0);
-    single["acceptance"] = json!({"kind":"unconditional"});
-    roundtrip(
-        Bfs,
-        json!({"kind":"lasso","counts":unavailable(),"lasso":single}),
-    );
-}
-
-#[test]
-fn walks_and_continued_witnesses_are_not_exhaustive_passes() {
-    let mut completed = simulation(json!({"kind":"completed"}));
-    completed["completed"] = json!(5);
-    roundtrip(Generate, completed);
-    roundtrip(
-        Simulate,
-        simulation(json!({"kind":"failure","failure":next()})),
-    );
-    roundtrip(
-        Simulate,
-        simulation(json!({"kind":"lasso","lasso":lasso()})),
-    );
-    roundtrip(Continue, continuation());
-}
-
-#[test]
-fn checkpoint_and_stops_have_no_verdict() {
-    roundtrip(
-        Bfs,
-        json!({"kind":"pause","dir":"checkpoints/run","sequence":4,"counts":level()}),
-    );
-    for reason in [
-        json!({"kind":"capacity","limit":"frontier_full"}),
-        json!({"kind":"encoding","site":34}),
-        json!({"kind":"internal","message":"runner failed"}),
-        json!({"kind":"refusal","reason":"unsupported model"}),
-    ] {
-        roundtrip(
-            Bfs,
-            json!({"kind":"stop","reason":reason,"counts":unavailable()}),
-        );
-    }
-    roundtrip(
-        Bfs,
-        json!({"kind":"stop","reason":{"kind":"capacity","limit":"table_full"},"counts":level()}),
-    );
-}
-
-#[test]
-fn rejects_all_truncations_wrong_versions_and_conflicting_envelopes() {
-    let mut value = record(Bfs, ordered(successor()));
-    let bytes = serde_json::to_vec(&value).unwrap();
-    for n in 0..bytes.len() {
+        let mut bad = value.clone();
+        *bad.pointer_mut(pointer).unwrap() = replacement;
         assert!(
-            matches!(
-                ExitClaim::decode(&bytes[..n], Bfs),
-                Err(ClaimError::Truncated)
-            ),
-            "{n}"
+            ExitClaim::decode(&serde_json::to_vec(&bad).unwrap(), &r).is_err(),
+            "{pointer}"
         );
     }
-    for version in [0, 2, u64::MAX] {
-        value["version"] = json!(version);
-        assert!(matches!(decode(Bfs,&value), Err(ClaimError::Version(v)) if v == version));
+    let raw = value.to_string();
+    for bad in [
+        format!("{raw}true"),
+        raw.replace("\"version\":1", "\"version\":1,\"version\":1"),
+        raw.replace("\"width\":1", "\"width\":1,\"width\":1"),
+        raw.replace(
+            "\"kind\":\"paused\"",
+            "\"kind\":\"paused\",\"kind\":\"paused\"",
+        ),
+    ] {
+        assert!(ExitClaim::decode(bad.as_bytes(), &r).is_err(), "{bad}");
     }
-    let future_schema = json!({"version":2,"future_field":{"nested":[1,2,3]}});
     assert!(matches!(
-        decode(Bfs, &future_schema),
+        ExitClaim::decode(br#"{"version":2,"future":1}"#, &r),
         Err(ClaimError::Version(2))
     ));
-    let duplicate_future = br#"{"version":2,"version":2,"future_field":true}"#;
-    assert!(matches!(
-        ExitClaim::decode(duplicate_future, Bfs),
-        Err(ClaimError::Malformed(_))
-    ));
-    value.as_object_mut().unwrap().remove("version");
-    assert!(matches!(decode(Bfs, &value), Err(ClaimError::Malformed(_))));
-    let duplicate = br#"{"version":1,"version":1,"mode":"bfs","outcome":{"kind":"settled_startup","result":{"kind":"assumption","message":"false"}}}"#;
-    assert!(matches!(
-        ExitClaim::decode(duplicate, Bfs),
-        Err(ClaimError::Malformed(_))
-    ));
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"success","counts":exact(),"failure":next()})
-        ),
-        ClaimError::Malformed(_)
-    ));
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"stop","counts":unavailable(),"reason":{"kind":"refusal","reason":"no"},"verdict":"ok"})
-        ),
-        ClaimError::Malformed(_)
-    ));
+    let mut mixed = value;
+    mixed["status"] = json!("ok");
+    let data = serde_json::to_vec(&mixed).unwrap();
+    assert!(ExitClaim::decode(&data, &r).is_err());
+    assert!(serde_json::from_slice::<RunnerSummary>(&data).is_err());
 }
-
 #[test]
-fn a_versioned_stop_cannot_be_read_as_a_flat_success() {
-    let mut mixed = json!({"status":"ok","init":1,"init_generated":1,"distinct":1,
-        "generated_all":2,"depth":1,"seconds":0.1});
-    assert_eq!(
-        RunnerSummary::try_from(mixed.clone()).unwrap().exit_code(),
-        0
-    );
-    let stop = record(
-        Bfs,
-        json!({"kind":"stop","counts":unavailable(),
-        "reason":{"kind":"internal","message":"runner failed"}}),
-    );
-    mixed
-        .as_object_mut()
-        .unwrap()
-        .extend(stop.as_object().unwrap().clone());
-    assert!(matches!(decode(Bfs, &mixed), Err(ClaimError::Malformed(_))));
-    assert!(RunnerSummary::try_from(mixed).is_err());
-}
-
-#[test]
-fn fields_cannot_be_replaced_by_positional_arrays_or_aliases() {
-    let success = json!({"kind":"success","counts":exact()});
-    let mut mode_alias = record(Bfs, success.clone());
-    mode_alias["mode"] = json!({"bfs":null});
-    let mut counters = record(Bfs, success.clone());
-    counters["outcome"]["counts"]["totals"] = json!([9, 5, 0, 3, 2, 1]);
-    let mut check = record(Bfs, ordered(successor()));
-    check["outcome"]["failure"]["failure"]["which"] = json!([2, "Safe"]);
-    let numeric_tag = record(Bfs, json!({"kind":1,"counts":exact()}));
-    let array_outcome = record(Bfs, json!(["success", exact()]));
-    let mut numeric_counts = record(Bfs, success.clone());
-    numeric_counts["outcome"]["counts"]["provenance"] = json!(0);
-    for value in [
-        json!([1, "bfs", success]),
-        counters,
-        check,
-        mode_alias,
-        numeric_tag,
-        array_outcome,
-        numeric_counts,
+fn no_extra_counts_or_progress_can_override_the_stop() {
+    let r = request(Search::Bfs);
+    let x = stopped(history(vec![row(0, vec![])]), ExpansionFault::Deadlock);
+    for totals in [
+        bfs(1, 2, 2, 1, 2),
+        bfs(2, 2, 2, 0, 1),
+        bfs(1, 4, 4, 0, 4),
+        bfs(1, 3, 1, 0, 1),
     ] {
-        assert!(
-            matches!(decode(Bfs, &value), Err(ClaimError::Malformed(_))),
-            "{value}"
-        );
-    }
-}
-
-#[test]
-fn mode_controls_the_exit_and_the_checks_that_run() {
-    let mut init = simulation(
-        json!({"kind":"failure","failure":{"phase":"initial","initial":initial(),
-        "failure":{"check":"property","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}),
-    );
-    init["completed"] = json!(0);
-    for (mode, outcome) in [
-        (Bfs, continuation()),
-        (Dfid, simulation(json!({"kind":"failure","failure":next()}))),
-        (Simulate, json!({"kind":"success","counts":exact()})),
-        (Continue, ordered(successor())),
-        (
-            Generate,
-            json!({"kind":"pause","dir":"saved","sequence":1,"counts":level()}),
-        ),
-        (
-            Dfid,
-            json!({"kind":"lasso","counts":exact(),"lasso":lasso()}),
-        ),
-        (
-            Continue,
-            json!({"kind":"lasso","counts":exact(),"lasso":lasso()}),
-        ),
-        (
-            Dfid,
-            ordered(
-                json!({"phase":"temporal_next","path":path(),"edge":{"kind":"stutter"},"atom":which(),"fault":fault()}),
-            ),
-        ),
-        (
-            Continue,
-            json!({"kind":"continuation","counts":exact(),"witnesses":[
-                {"ordinal":0,"failure":{"phase":"temporal_next","path":path(),"edge":{"kind":"stutter"},"atom":which(),"fault":fault()}}
-            ]}),
-        ),
-        (
-            Dfid,
-            ordered(
-                json!({"phase":"initial","initial":initial(),"failure":{"check":"atom","which":which(),"fault":fault()}}),
-            ),
-        ),
-        (
-            Continue,
-            json!({"kind":"continuation","counts":exact(),"witnesses":[
-                {"ordinal":0,"failure":{"phase":"initial","initial":initial(),"failure":{"check":"atom","which":which(),"fault":fault()}}}
-            ]}),
-        ),
-        (Simulate, init),
-        (
-            Conform,
-            json!({"kind":"settled_startup","result":{"kind":"assumption","message":"false"}}),
-        ),
-        (
-            Conform,
-            json!({"kind":"stop","reason":{"kind":"refusal","reason":"no"},"counts":unavailable()}),
-        ),
-        (Conform, json!({"kind":"success","counts":exact()})),
-    ] {
-        assert!(matches!(reject(mode, outcome), ClaimError::WrongMode));
-    }
-
-    // In Simulate and Generate, Constraint/ActionConstraint run after Invariant/ActionProperty,
-    // so Fate::Pruned is impossible on those checks
-    let mut sim_init_pruned = simulation(json!({
-        "kind":"failure",
-        "failure":{
-            "phase":"initial",
-            "initial":initial(),
-            "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}
-        }
-    }));
-    sim_init_pruned["completed"] = json!(0);
-    let sim_succ_pruned = simulation(json!({"kind":"failure","failure":successor()}));
-    let mut sim_action_pruned = successor();
-    sim_action_pruned["failure"]["check"] = json!("action_property");
-    let sim_action_pruned = simulation(json!({"kind":"failure","failure":sim_action_pruned}));
-    for mode in [Simulate, Generate] {
-        for outcome in [&sim_init_pruned, &sim_succ_pruned, &sim_action_pruned] {
-            assert!(matches!(
-                reject(mode, outcome.clone()),
-                ClaimError::Evidence
-            ));
-        }
-    }
-}
-
-#[test]
-fn failure_evidence_cannot_be_omitted_or_attached_to_another_check() {
-    for (mut failure, parent, key) in [
-        (successor(), "", "phase"),
-        (successor(), "/failure/which", "index"),
-        (successor(), "/failure", "fate"),
-        (successor(), "/successor", "state"),
-        (successor(), "/successor/occurrence", "cursor"),
-        (successor(), "/successor/occurrence", "copy"),
-        (next(), "/occurrence", "slot"),
-        (next(), "/fault", "site"),
-        (next(), "", "deadlock"),
-        (next(), "/path", "initial"),
-        (next(), "/path/steps/0", "occurrence"),
-    ] {
-        failure
-            .pointer_mut(parent)
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .remove(key)
-            .unwrap();
-        assert!(matches!(
-            reject(Bfs, ordered(failure)),
-            ClaimError::Malformed(_)
-        ));
-    }
-    let mut bad = next();
-    bad["phase"] = json!("deadlock");
-    assert!(matches!(
-        reject(Bfs, ordered(bad)),
-        ClaimError::Malformed(_)
-    ));
-    for (mut failure, key, value) in [
-        (successor(), "/failure/fate", json!("seen")),
-        (successor(), "/successor/state", json!([1])),
-        (next(), "/path/initial/state", json!([])),
-        (next(), "/occurrence/slot", json!(warpspec_abi::NO_SLOT)),
-        (next(), "/fault/site", json!(warpspec_abi::NO_SITE)),
-        (next(), "/fault/raised", json!("unknown")),
-    ] {
-        *failure.pointer_mut(key).unwrap() = value;
-        assert!(matches!(
-            reject(Bfs, ordered(failure)),
-            ClaimError::Evidence
-        ));
-    }
-}
-
-#[test]
-fn native_construction_checks_counts_and_mode_before_serialization() {
-    let mut totals = SearchCounts {
-        generated: 0,
-        distinct: 0,
-        initial: 0,
-        diameter: 0,
-        queue: 0,
-        duration: 0,
-    };
-    let success = |totals| Outcome::Success {
-        counts: Counts::Exact { totals },
-    };
-    assert!(matches!(
-        ExitClaim::new(Bfs, success(totals)),
-        Err(ClaimError::Counts)
-    ));
-    totals = SearchCounts {
-        generated: 1,
-        distinct: 1,
-        initial: 1,
-        diameter: 1,
-        queue: 1,
-        duration: 0,
-    };
-    assert!(matches!(
-        ExitClaim::new(Bfs, success(totals)),
-        Err(ClaimError::Counts)
-    ));
-    totals.queue = 0;
-    assert!(matches!(
-        ExitClaim::new(Simulate, success(totals)),
-        Err(ClaimError::WrongMode)
-    ));
-    assert_eq!(
-        ExitClaim::new(Bfs, success(totals)).unwrap().counts(),
-        StopCounts::AtStop(totals)
-    );
-}
-
-#[test]
-fn partial_and_unavailable_counts_never_become_exact() {
-    for key in [
-        "generated",
-        "distinct",
-        "queue",
-        "initial",
-        "diameter",
-        "duration",
-    ] {
-        let mut partial = exact();
-        partial["totals"]
-            .as_object_mut()
-            .unwrap()
-            .remove(key)
-            .unwrap();
-        assert!(matches!(
-            reject(Bfs, json!({"kind":"success","counts":partial})),
-            ClaimError::Malformed(_)
-        ));
-    }
-    let mut promoted = level();
-    promoted["provenance"] = json!("exact");
-    let mut hidden = unavailable();
-    hidden["totals"] = exact()["totals"].clone();
-    for counts in [promoted, hidden, Value::Null] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"ordered_failure","failure":next(),"counts":counts})
-            ),
-            ClaimError::Malformed(_)
-        ));
-    }
-    let empty_init = json!({"provenance":"exact","totals":{
-        "generated":0,"initial":0,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    roundtrip(Bfs, json!({"kind":"success","counts":empty_init}));
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":empty_init,"failure":{"phase":"init","ordinal":0,"fault":fault()}}),
-    );
-    for counts in [
-        unavailable(),
-        level(),
-        json!({"provenance":"exact","totals":{
-            "generated":1,"initial":0,"distinct":1,"diameter":1,"queue":0,"duration":0
-        }}),
-        json!({"provenance":"exact","totals":{
-            "generated":2,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
-        }}),
-    ] {
-        assert!(matches!(
-            reject(Bfs, json!({"kind":"success","counts":counts})),
-            ClaimError::Counts
-        ));
-    }
-    for bad_level in [
-        json!({"provenance":"level_start","progress":{
-            "generated":1,"initial":0,"distinct":1,"diameter":1,"queue":0,"duration":0
-        }}),
-        json!({"provenance":"level_start","progress":{
-            "generated":2,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
-        }}),
-    ] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"stop","reason":{"kind":"capacity","limit":"table_full"},"counts":bad_level})
-            ),
-            ClaimError::Counts
-        ));
-    }
-    for outcome in [
-        json!({"kind":"ordered_failure","counts":empty_init,"failure":{
-            "phase":"initial","initial":initial(),
-            "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-        }}),
-        json!({"kind":"ordered_failure","counts":empty_init,"failure":next()}),
-        json!({"kind":"ordered_failure","counts":empty_init,"failure":successor()}),
-        json!({"kind":"lasso","counts":empty_init,"lasso":lasso()}),
-    ] {
-        assert!(matches!(reject(Bfs, outcome), ClaimError::Counts));
-    }
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"stop","reason":{"kind":"capacity","limit":"table_full"},"counts":exact()})
-        ),
-        ClaimError::Counts
-    ));
-}
-
-#[test]
-fn lasso_must_close_and_witness_acceptance_on_the_cycle() {
-    for (key, value) in [
-        ("/nodes", json!([])),
-        ("/close_to", json!(3)),
-        ("/acceptance/witnesses", json!([])),
-        ("/acceptance/witnesses", json!([0])),
-        ("/nodes/0/edge", json!({"kind":"stutter"})),
-    ] {
-        let mut bad = lasso();
-        *bad.pointer_mut(key).unwrap() = value;
-        assert!(matches!(
-            reject(Bfs, json!({"kind":"lasso","lasso":bad,"counts":exact()})),
-            ClaimError::Lasso
-        ));
-    }
-    for key in ["property", "acceptance", "close_to"] {
-        let mut bad = lasso();
-        bad.as_object_mut().unwrap().remove(key).unwrap();
-        assert!(matches!(
-            reject(Bfs, json!({"kind":"lasso","lasso":bad,"counts":exact()})),
-            ClaimError::Malformed(_)
-        ));
-    }
-}
-
-#[test]
-fn rejects_incomplete_walks_empty_continuations_and_witnesses_after_a_fatal_error() {
-    assert!(matches!(
-        reject(Simulate, simulation(json!({"kind":"completed"}))),
-        ClaimError::Simulation
-    ));
-    for (key, value) in [
-        ("/witnesses", json!([])),
-        ("/witnesses/1/ordinal", json!(3)),
-        ("/witnesses/0/failure", next()),
-        (
-            "/witnesses/1/failure",
-            json!({
-                "phase":"initial",
-                "initial":initial(),
-                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-            }),
-        ),
-    ] {
-        let mut bad = continuation();
-        *bad.pointer_mut(key).unwrap() = value;
-        assert!(matches!(reject(Continue, bad), ClaimError::Continuation));
-    }
-    // A continued search whose last witness was non-fatal ran to completion: queue must be 0
-    let completed_cont = json!({"kind":"continuation","counts":exact(),"witnesses":[
-        {"ordinal":3,"failure":successor()}
-    ]});
-    roundtrip(Continue, completed_cont.clone());
-    let mut queued = completed_cont.clone();
-    queued["counts"]["totals"]["queue"] = json!(1);
-    assert!(matches!(reject(Continue, queued), ClaimError::Counts));
-    let mut partial_cont = completed_cont.clone();
-    partial_cont["counts"] = level();
-    assert!(matches!(reject(Continue, partial_cont), ClaimError::Counts));
-    let mut uncounted_cont = completed_cont;
-    uncounted_cont["counts"] = unavailable();
-    assert!(matches!(
-        reject(Continue, uncounted_cont),
-        ClaimError::Counts
-    ));
-}
-
-#[test]
-fn rejects_contradictory_counts_empty_pause_wrong_deadlock_mode_and_init_order() {
-    // Diameter past level 1 requires at least diameter - 1 generated successors
-    let bad_diameter = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":5,"distinct":5,"diameter":5,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(Bfs, json!({"kind":"success","counts":bad_diameter})),
-        ClaimError::Counts
-    ));
-
-    // Pause requires a non-empty frontier at the level boundary
-    let empty_pause = json!({"provenance":"level_start","progress":{
-        "generated":2,"initial":2,"distinct":2,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"pause","dir":"checkpoints/run","sequence":4,"counts":empty_pause})
-        ),
-        ClaimError::Counts
-    ));
-
-    // Initial Kept/Atom proves distinct >= 1, and initial.ordinal < totals.initial
-    let zero_distinct_init = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
-    for failure in [
-        json!({"phase":"initial","initial":init_at_0,
-            "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}),
-        json!({"phase":"initial","initial":init_at_0,
-            "failure":{"check":"atom","which":which(),"fault":fault()}}),
-    ] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"ordered_failure","counts":zero_distinct_init,"failure":failure})
-            ),
-            ClaimError::Counts
-        ));
-    }
-    let one_init = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":one_init,"failure":{
-                "phase":"initial","initial":initial(),
-                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-            }})
-        ),
-        ClaimError::Counts
-    ));
-
-    // Successor proves generated > initial, and Kept proves distinct >= 2
-    let no_succ = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":2,"distinct":2,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":no_succ,"failure":successor()})
-        ),
-        ClaimError::Counts
-    ));
-    let one_distinct_succ = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":one_distinct_succ,"failure":{
-                "phase":"successor","path":{"initial":init_at_0,"steps":[]},
-                "successor":{"occurrence":occurrence(),"state":[17,19]},
-                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-            }})
-        ),
-        ClaimError::Counts
-    ));
-
-    // Post-error deadlock reporting applies only to Bfs and Continue
-    let mut reported_next = next();
-    reported_next["deadlock"] = json!("reported");
-    for mode in [Dfid, Simulate, Generate] {
-        let outcome = if mode == Dfid {
-            ordered(reported_next.clone())
-        } else {
-            simulation(json!({"kind":"failure","failure":reported_next}))
+        let ClosingTotals::Bfs(t) = totals else {
+            unreachable!()
         };
-        assert!(matches!(reject(mode, outcome), ClaimError::WrongMode));
+        let mut raw = record(&r, &x);
+        raw["outcome"]["data"]["data"]["counts"] = json!(t);
+        assert!(ExitClaim::decode(&serde_json::to_vec(&raw).unwrap(), &r).is_err());
     }
-
-    // Truncated future-version envelope reports Truncated, not Malformed
-    assert!(matches!(
-        ExitClaim::decode(br#"{"version":2,"future":[1,2"#, Bfs),
-        Err(ClaimError::Truncated)
-    ));
-
-    // Continuation init witnesses must have non-decreasing Initial ordinals and Init > last Initial
-    let init_at = |ord: u64| {
-        json!({
-            "phase":"initial",
-            "initial":{"ordinal":ord,"state":[10,11]},
-            "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-        })
-    };
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                {"ordinal":1,"failure":init_at(5)},
-                {"ordinal":2,"failure":init_at(2)}
-            ]})
+    let mut raw = record(&r, &x);
+    raw["outcome"]["data"]["data"]["progress"] = json!(Progress::BfsFrontier(frontier()));
+    assert!(ExitClaim::decode(&serde_json::to_vec(&raw).unwrap(), &r).is_err());
+    let x = SearchExit::Startup(Startup::Assumption {
+        message: text("false"),
+    });
+    assert_eq!(round(Search::Bfs, x), ClosingTotals::Unavailable);
+    let x = SearchExit::Stopped(EngineStop {
+        reason: Stop::Encoding {
+            site: nz(INCOMPLETE_SITE),
+        },
+        progress: Progress::Unavailable,
+    });
+    reject(Search::Bfs, x);
+}
+#[test]
+fn failed_recovery_suppresses_replay_and_keeps_its_own_effects() {
+    let mut e = original(ExpansionReplay::Skipped(SkipReason::RecoveryExited));
+    e.recovery = vec![
+        RecoveryPass::Recovered {
+            prints: vec!["x".into()],
+            writes: vec![RegisterWrite {
+                register: 1,
+                value: 2,
+            }],
+        },
+        RecoveryPass::Exited {
+            message: text("missing transition"),
+        },
+    ];
+    assert_eq!(
+        round(
+            Search::Bfs,
+            SearchExit::Bfs(BfsExit::ExpansionFailure(e.clone()))
         ),
-        ClaimError::Continuation
-    ));
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                {"ordinal":1,"failure":init_at(5)},
-                {"ordinal":2,"failure":{"phase":"init","ordinal":5,"fault":fault()}}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
+        bfs(1, 2, 2, 0, 2)
+    );
+    e.replay = replay(None, vec![], 4);
+    reject(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e)));
 }
 
 #[test]
-fn rejects_out_of_range_ordinals_step_overflows_init_expansions_and_simulation_underbounds() {
-    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
-    let init_at_2 = json!({"ordinal":2,"state":[10,11]});
-
-    // Out-of-range path.initial.ordinal and lasso.initial rejected under Exact and LevelStart
-    let two_init_exact = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":2,"distinct":4,"diameter":3,"queue":0,"duration":0
-    }});
-    let two_init_level = json!({"provenance":"level_start","progress":{
-        "generated":5,"initial":2,"distinct":4,"diameter":3,"queue":1,"duration":0
-    }});
-    let bad_path = json!({"initial":init_at_2,"steps":[]});
-    for counts in [&two_init_exact, &two_init_level] {
-        for failure in [
-            json!({"phase":"next","path":bad_path,"occurrence":occurrence(),"fault":fault(),"deadlock":"not_reported"}),
-            json!({"phase":"deadlock","path":bad_path}),
-            json!({"phase":"successor","path":bad_path,"successor":{"occurrence":occurrence(),"state":[17,19]},
-                "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
-        ] {
-            assert!(matches!(
-                reject(
-                    Bfs,
-                    json!({"kind":"ordered_failure","counts":counts,"failure":failure})
-                ),
-                ClaimError::Counts
-            ));
-        }
-        let mut bad_lasso = lasso();
-        bad_lasso["initial"] = json!(2);
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"lasso","counts":counts,"lasso":bad_lasso})
-            ),
-            ClaimError::Counts
-        ));
-    }
-
-    // Init and search-ending Initial reject post-init generated states or diameter > 1
-    let expanded = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":2,"distinct":4,"diameter":2,"queue":0,"duration":0
-    }});
-    let expanded_level = json!({"provenance":"level_start","progress":{
-        "generated":5,"initial":2,"distinct":4,"diameter":2,"queue":1,"duration":0
-    }});
-    for counts in [&expanded, &expanded_level] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"ordered_failure","counts":counts,"failure":{"phase":"init","ordinal":0,"fault":fault()}})
-            ),
-            ClaimError::Counts
-        ));
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"ordered_failure","counts":counts,"failure":{
-                    "phase":"initial","initial":init_at_0,
-                    "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-                }})
-            ),
-            ClaimError::Counts
-        ));
-    }
-    // Fatal Initial tail in Continuation rejects post-init expansion, while non-fatal Initial allows it
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":expanded,"witnesses":[
-                {"ordinal":0,"failure":{"phase":"initial","initial":init_at_0,
-                    "failure":{"check":"view","fault":fault()}}}
-            ]})
+fn initial_and_successor_checks_obey_their_own_scan_rules() {
+    let initial = |index| Event::Initial {
+        ordinal: 0,
+        failure: InitialCheck::Invariant {
+            which: Check {
+                index,
+                name: text(if index == 0 { "Inv" } else { "Other" }),
+            },
+            fate: Fate::Kept,
+            predicate: violated(),
+        },
+    };
+    let first = initial(0);
+    let second = initial(1);
+    assert_eq!(
+        round(
+            Search::Continue,
+            finished(branch(), vec![first.clone(), second.clone()])
         ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":expanded,"witnesses":[
-            {"ordinal":0,"failure":{"phase":"initial","initial":init_at_0,
-                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}
-        ]}),
+        bfs(1, 5, 3, 0, 2)
     );
+    reject(
+        Search::Continue,
+        finished(branch(), vec![second, first.clone()]),
+    );
+    reject(
+        Search::Continue,
+        finished(branch(), vec![event(0, 0), first]),
+    );
+    let mut another = event(0, 0);
+    let Event::Successor {
+        failure: SuccessorCheck::Invariant { which, .. },
+        ..
+    } = &mut another
+    else {
+        unreachable!()
+    };
+    which.index = 1;
+    reject(
+        Search::Continue,
+        finished(branch(), vec![event(0, 0), another]),
+    );
+    let mut h = history(vec![
+        row(0, vec![emit(0, seen(0))]),
+        row(1, vec![emit(1, seen(1))]),
+    ]);
+    h.roots.push(new(1));
+    assert_eq!(
+        round(
+            Search::Continue,
+            finished(
+                h.clone(),
+                vec![
+                    initial(0),
+                    Event::Initial {
+                        ordinal: 1,
+                        failure: init_inv(Fate::Kept, violated())
+                    }
+                ]
+            )
+        ),
+        bfs(2, 4, 2, 0, 1)
+    );
+    h.roots[1] = seen(0);
+    reject(
+        Search::Continue,
+        finished(
+            h,
+            vec![Event::Initial {
+                ordinal: 1,
+                failure: init_inv(Fate::Kept, violated()),
+            }],
+        ),
+    );
+}
 
-    // path.steps.len() bounded by generated - initial; Kept Successor requires diameter >= 2
-    let two_step_path = json!({"initial":init_at_0,"steps":[
-        {"occurrence":occurrence(),"state":[13,15]},
-        {"occurrence":occurrence(),"state":[14,16]}
-    ]});
-    let one_succ_exact = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":2,"diameter":2,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":one_succ_exact,"failure":{
-                "phase":"deadlock","path":two_step_path
-            }})
+#[test]
+fn simulation_and_worker_place_unassigned_on_opposite_sides_of_the_increment() {
+    let failure = ExpansionFault::SuccessorUnassigned {
+        occurrence: occ(0),
+        state: PartialState { words: vec![None] },
+    };
+    assert_eq!(
+        round(
+            Search::Bfs,
+            stopped(history(vec![row(0, vec![])]), failure.clone())
         ),
-        ClaimError::Counts
-    ));
-    let two_succ_exact = json!({"provenance":"exact","totals":{
-        "generated":3,"initial":1,"distinct":3,"diameter":3,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":two_succ_exact,"failure":{
-                "phase":"successor","path":two_step_path,
-                "successor":{"occurrence":occurrence(),"state":[17,19]},
-                "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}
-            }})
-        ),
-        ClaimError::Counts
-    ));
-    let kept_diam_one = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":2,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":kept_diam_one,"failure":{
-                "phase":"successor","path":{"initial":init_at_0,"steps":[]},
-                "successor":{"occurrence":occurrence(),"state":[17,19]},
-                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-            }})
-        ),
-        ClaimError::Counts
-    ));
-
-    // Lasso with a real edge under Exact requires generated > initial
-    let no_succ_exact = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":2,"distinct":2,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"lasso","counts":no_succ_exact,"lasso":lasso()})
-        ),
-        ClaimError::Counts
-    ));
-
-    // Simulation generated count must cover initial ordinal, path steps, successor, and real lasso edges
-    for (completed, generated, end) in [
-        (
-            0,
-            1,
-            json!({"kind":"failure","failure":{"phase":"initial","initial":initial(),
-                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}),
-        ),
-        (
+        bfs(1, 2, 1, 0, 1)
+    );
+    reject(
+        walks(None),
+        sim(
             1,
             2,
-            json!({"kind":"failure","failure":{"phase":"deadlock","path":path()}}),
+            0,
+            WalkEnd::Failure {
+                path: path(0),
+                successors: vec![],
+                failure,
+            },
         ),
-        (
-            1,
-            3,
-            json!({"kind":"failure","failure":{"phase":"successor","path":path(),
-                "successor":{"occurrence":occurrence(),"state":[17,19]},
-                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}),
-        ),
-        (1, 1, json!({"kind":"lasso","lasso":lasso()})),
-    ] {
-        assert!(matches!(
-            reject(
-                Simulate,
-                json!({"kind":"simulation","seed":42,"requested":5,"completed":completed,"generated":generated,"end":end})
-            ),
-            ClaimError::Simulation
-        ));
-    }
-
-    // Continuation rejects contradictory consecutive Initial witnesses on the same ordinal
-    let init_inv = |state: [u64; 2], fate: &str, idx: u32| {
-        json!({
-            "phase":"initial",
-            "initial":{"ordinal":0,"state":state},
-            "failure":{"check":"invariant","which":{"index":idx,"name":"Safe"},"fate":fate,"predicate":{"decision":"violated"}}
-        })
-    };
-    for second in [
-        init_inv([99, 99], "kept", 3),
-        init_inv([10, 11], "pruned", 3),
-        init_inv([10, 11], "kept", 2),
-    ] {
-        assert!(matches!(
-            reject(
-                Continue,
-                json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                    {"ordinal":0,"failure":init_inv([10, 11], "kept", 2)},
-                    {"ordinal":1,"failure":second}
-                ]})
-            ),
-            ClaimError::Continuation
-        ));
-    }
-    // Same initial ordinal with equal state, equal fate, and strictly increasing invariant index succeeds
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":exact(),"witnesses":[
-            {"ordinal":0,"failure":init_inv([10, 11], "kept", 1)},
-            {"ordinal":1,"failure":init_inv([10, 11], "kept", 2)}
-        ]}),
     );
-}
-
-#[test]
-fn enforces_step_order_path_depth_init_batch_mode_precedence_and_string_enum_labels() {
-    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
-    let init_inv = |idx: u32, decision: Value| {
-        json!({
-            "phase":"initial",
-            "initial":init_at_0,
-            "failure":{"check":"invariant","which":{"index":idx,"name":"Safe"},"fate":"kept","predicate":decision}
-        })
-    };
-
-    // Continuation rejects earlier InitStep checks (Constraint, View) on the same initial ordinal
-    for backward in [
-        json!({"phase":"initial","initial":init_at_0,
-            "failure":{"check":"constraint","which":which(),"fault":fault()}}),
-        json!({"phase":"initial","initial":init_at_0,
-            "failure":{"check":"view","fault":fault()}}),
-    ] {
-        assert!(matches!(
-            reject(
-                Continue,
-                json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                    {"ordinal":0,"failure":init_inv(1, json!({"decision":"violated"}))},
-                    {"ordinal":1,"failure":backward}
-                ]})
-            ),
-            ClaimError::Continuation
-        ));
-    }
-    // Forward InitStep (Invariant -> Property) and Invariant(1) -> Invariant(2, Raised) succeed
-    let one_init_queued = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":1,"duration":0
-    }});
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":one_init_queued,"witnesses":[
-            {"ordinal":0,"failure":init_inv(1, json!({"decision":"violated"}))},
-            {"ordinal":1,"failure":{"phase":"initial","initial":init_at_0,
-                "failure":{"check":"property","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}
-        ]}),
-    );
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":one_init_queued,"witnesses":[
-            {"ordinal":0,"failure":init_inv(1, json!({"decision":"violated"}))},
-            {"ordinal":1,"failure":init_inv(2, json!({"decision":"raised","fault":fault()}))}
-        ]}),
-    );
-
-    // Multi-step Path requires distinct >= steps + 1 and diameter >= steps + 1,
-    // and Exact Kept Successor requires distinct >= steps + 2 and diameter >= steps + 2
-    let three_step_path = json!({"initial":init_at_0,"steps":[
-        {"occurrence":occurrence(),"state":[11,12]},
-        {"occurrence":occurrence(),"state":[13,14]},
-        {"occurrence":occurrence(),"state":[15,16]}
-    ]});
-    let shallow_exact = json!({"provenance":"exact","totals":{
-        "generated":10,"initial":1,"distinct":3,"diameter":3,"queue":0,"duration":0
-    }});
-    let shallow_level = json!({"provenance":"level_start","progress":{
-        "generated":10,"initial":1,"distinct":3,"diameter":3,"queue":1,"duration":0
-    }});
-    for counts in [&shallow_exact, &shallow_level] {
-        for failure in [
-            json!({"phase":"deadlock","path":three_step_path}),
-            json!({"phase":"next","path":three_step_path,"occurrence":occurrence(),"fault":fault(),"deadlock":"not_reported"}),
-            json!({"phase":"successor","path":three_step_path,
-                "successor":{"occurrence":occurrence(),"state":[17,18]},
-                "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
-        ] {
-            assert!(matches!(
-                reject(
-                    Bfs,
-                    json!({"kind":"ordered_failure","counts":counts,"failure":failure})
-                ),
-                ClaimError::Counts
-            ));
+    let mut inv = init_inv(Fate::Pruned, violated());
+    for accepted in [false, true] {
+        let x = sim(
+            2,
+            2,
+            0,
+            WalkEnd::Init(WalkInit::Check {
+                initial: path(0).initial,
+                failure: inv.clone(),
+            }),
+        );
+        if accepted {
+            assert_eq!(round(walks(None), x), ClosingTotals::Unavailable)
+        } else {
+            reject(walks(None), x)
         }
-    }
-    let four_deep = json!({"provenance":"exact","totals":{
-        "generated":10,"initial":1,"distinct":4,"diameter":4,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":four_deep,"failure":{
-                "phase":"successor","path":three_step_path,
-                "successor":{"occurrence":occurrence(),"state":[17,18]},
-                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-            }})
-        ),
-        ClaimError::Counts
-    ));
-
-    // LevelStart on Initial enforces proves_seen (distinct >= 1 for Kept / Atom)
-    let zero_distinct_level = json!({"provenance":"level_start","progress":{
-        "generated":1,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    for failure in [
-        init_inv(0, json!({"decision":"violated"})),
-        json!({"phase":"initial","initial":init_at_0,
-            "failure":{"check":"atom","which":which(),"fault":fault()}}),
-    ] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"ordered_failure","counts":zero_distinct_level,"failure":failure})
-            ),
-            ClaimError::Counts
-        ));
-    }
-
-    // OrderedFailure::Init enforces InitBatch (Whole => initial == 0; Streamed => initial == ordinal)
-    // and Bfs/Continue require queue == distinct before doInit finishes
-    let five_init_dfid = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":5,"distinct":3,"diameter":1,"queue":0,"duration":0
-    }});
-    let five_init_bfs = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":5,"distinct":3,"diameter":1,"queue":3,"duration":0
-    }});
-    let zero_init = json!({"provenance":"exact","totals":{
-        "generated":0,"initial":0,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Dfid,
-            json!({"kind":"ordered_failure","counts":five_init_dfid,
-                "failure":{"phase":"init","ordinal":5,"fault":fault()}})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Dfid,
-        json!({"kind":"ordered_failure","counts":zero_init,
-            "failure":{"phase":"init","ordinal":5,"fault":fault()}}),
-    );
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":zero_init,
-                "failure":{"phase":"init","ordinal":5,"fault":fault()}})
-        ),
-        ClaimError::Counts
-    ));
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":five_init_bfs,
-                "failure":{"phase":"init","ordinal":0,"fault":fault()}})
-        ),
-        ClaimError::Counts
-    ));
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":five_init_dfid,
-                "failure":{"phase":"init","ordinal":5,"fault":fault()}})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":five_init_bfs,
-            "failure":{"phase":"init","ordinal":5,"fault":fault()}}),
-    );
-    // Init eval error rejects ordinal + 1; InitIncomplete requires ordinal + 1 under Streamed
-    let incomplete_init_bfs = json!({"provenance":"exact","totals":{
-        "generated":6,"initial":6,"distinct":5,"diameter":1,"queue":5,"duration":0
-    }});
-    let incomplete_init_dfid = json!({"provenance":"exact","totals":{
-        "generated":6,"initial":6,"distinct":5,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":incomplete_init_bfs,
-                "failure":{"phase":"init","ordinal":5,"fault":fault()}})
-        ),
-        ClaimError::Counts
-    ));
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":incomplete_init_dfid,
-                "failure":{"phase":"init_incomplete","ordinal":5}})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":incomplete_init_bfs,
-            "failure":{"phase":"init_incomplete","ordinal":5}}),
-    );
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":five_init_bfs,
-                "failure":{"phase":"init_incomplete","ordinal":5}})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Dfid,
-        json!({"kind":"ordered_failure","counts":incomplete_init_dfid,
-            "failure":{"phase":"init_incomplete","ordinal":5}}),
-    );
-    assert!(matches!(
-        reject(
-            Dfid,
-            json!({"kind":"ordered_failure","counts":zero_init,
-                "failure":{"phase":"init_incomplete","ordinal":5}})
-        ),
-        ClaimError::Counts
-    ));
-
-    // distinct > initial requires diameter >= 2
-    let extra_distinct_diam_one = json!({"provenance":"exact","totals":{
-        "generated":3,"initial":1,"distinct":2,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"success","counts":extra_distinct_diam_one})
-        ),
-        ClaimError::Counts
-    ));
-
-    // decode reports WrongMode before validating the foreign mode's outcome
-    let bad_sim = record(
-        Simulate,
-        json!({"kind":"simulation","seed":1,"requested":5,"completed":99,"generated":0,"end":{"kind":"completed"}}),
-    );
-    assert!(matches!(decode(Bfs, &bad_sim), Err(ClaimError::WrongMode)));
-
-    // Simulation Stop rejects LevelStart counts
-    for mode in [Simulate, Generate] {
-        assert!(matches!(
-            reject(
-                mode,
-                json!({"kind":"stop","reason":{"kind":"refusal","reason":"unsupported"},"counts":level()})
-            ),
-            ClaimError::Counts
-        ));
-    }
-
-    // Nested enum fields reject numeric discriminants
-    for outcome in [
-        json!({"kind":"settled_startup","result":{"kind":"temporal_error","property":"Live","failure":0}}),
-        json!({"kind":"stop","reason":{"kind":"capacity","limit":0},"counts":unavailable()}),
-        ordered(json!({"phase":"init","ordinal":0,"fault":{"site":17,"raised":0}})),
-    ] {
-        assert!(
-            matches!(reject(Bfs, outcome), ClaimError::Malformed(_)),
-            "expected numeric enum discriminant to fail deserialization"
-        );
+        inv = init_inv(Fate::Kept, violated());
     }
 }
-
 #[test]
-fn unassigned_variables_composed_faults_and_site_less_encoding_roundtrip() {
-    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
-    let step0_path = json!({"initial":init_at_0,"steps":[]});
-    let succ_unassigned = json!({
-        "phase":"successor_unassigned",
-        "path":step0_path,
-        "occurrence":occurrence()
-    });
-    let two_gen = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    let one_gen = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":two_gen,"failure":succ_unassigned}),
-    );
-    roundtrip(
-        Dfid,
-        json!({"kind":"ordered_failure","counts":two_gen,"failure":succ_unassigned}),
-    );
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":one_gen,"failure":succ_unassigned})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Simulate,
-        json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":1,
-            "end":{"kind":"failure","failure":succ_unassigned}}),
-    );
-    assert!(matches!(
-        reject(
-            Simulate,
-            json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":0,
-                "end":{"kind":"failure","failure":succ_unassigned}})
-        ),
-        ClaimError::Simulation
-    ));
-    roundtrip(
-        Simulate,
-        json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":1,
-            "end":{"kind":"failure","failure":{"phase":"init_incomplete","ordinal":0}}}),
-    );
-    assert!(matches!(
-        reject(
-            Simulate,
-            json!({"kind":"simulation","seed":1,"requested":5,"completed":1,"generated":1,
-                "end":{"kind":"failure","failure":{"phase":"init_incomplete","ordinal":0}}})
-        ),
-        ClaimError::Simulation
-    ));
-
-    // COMPOSED_SITE is valid on Fault with a known RaisedKind; NO_SITE is valid on Stop::Encoding
-    let composed_next = json!({
-        "phase":"next","path":step0_path,"occurrence":occurrence(),
-        "fault":{"site":warpspec_abi::COMPOSED_SITE,"raised":"module"},
-        "deadlock":"not_reported"
-    });
-    roundtrip(Bfs, ordered(composed_next));
-    let composed_unknown = json!({
-        "phase":"next","path":step0_path,"occurrence":occurrence(),
-        "fault":{"site":warpspec_abi::COMPOSED_SITE,"raised":"unknown"},
-        "deadlock":"not_reported"
-    });
-    assert!(matches!(
-        reject(Bfs, ordered(composed_unknown)),
-        ClaimError::Evidence
-    ));
-    roundtrip(
-        Bfs,
-        json!({"kind":"stop","reason":{"kind":"encoding","site":warpspec_abi::NO_SITE},"counts":unavailable()}),
-    );
-    for bad_encoding_site in [
-        warpspec_abi::COMPOSED_SITE,
-        warpspec_abi::INCOMPLETE_SITE,
-        warpspec_abi::GENERATED_SITE,
-    ] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"stop","reason":{"kind":"encoding","site":bad_encoding_site},"counts":unavailable()})
-            ),
-            ClaimError::Evidence
-        ));
-    }
+fn dfid_marks_require_the_active_stack_and_a_new_iteration_to_reexpand() {
+    let iteration = |limit, depth| Visit::Iteration {
+        limit: nz(limit),
+        depth: nz(depth),
+        unchecked: 0,
+    };
+    let mut h = history(vec![
+        Expansion {
+            parent: 0,
+            visit: iteration(2, 1),
+            emissions: vec![child(1)],
+        },
+        Expansion {
+            parent: 0,
+            visit: iteration(3, 1),
+            emissions: vec![emit(1, seen(1))],
+        },
+        Expansion {
+            parent: 1,
+            visit: iteration(3, 2),
+            emissions: vec![],
+        },
+    ]);
+    let mode = Search::Dfid { bound: nz(3) };
+    let exit = |h| {
+        SearchExit::Dfid(DfidExit::ExpansionFailure(worker(
+            h,
+            ExpansionFault::Deadlock,
+            ExpansionReplay::Skipped(SkipReason::NotRaised),
+        )))
+    };
+    assert_eq!(round(mode.clone(), exit(h.clone())), dfid(3, 2));
+    h.rows[2].visit = iteration(3, 1);
+    reject(mode.clone(), exit(h.clone()));
+    h.rows[2].visit = iteration(3, 2);
+    h.rows[1].visit = iteration(2, 1);
+    reject(mode, exit(h));
 }
-
 #[test]
-fn continuation_enforces_post_init_successor_and_deadlock_consistency() {
-    let p = path();
-    let occ = occurrence();
-    let other_occ = json!({"slot":8,"cursor":[],"copy":0});
-    let succ_inv = |index: u32, fate: &str, state: Value| {
-        json!({
-            "phase":"successor","path":p,
-            "successor":{"occurrence":occ,"state":state},
-            "failure":{"check":"invariant","which":{"index":index,"name":"Inv"},"fate":fate,
-                "predicate":{"decision":"violated"}}
-        })
+fn arrival_at_a_finished_queue_and_fault_sites_are_checked_natively() {
+    let ClosingTotals::Bfs(t) = bfs(1, 5, 3, 0, 2) else {
+        unreachable!()
     };
-    let succ_act = |index: u32, fate: &str, state: Value, decision: Value| {
-        json!({
-            "phase":"successor","path":p,
-            "successor":{"occurrence":occ,"state":state},
-            "failure":{"check":"action_property","which":{"index":index,"name":"Act"},"fate":fate,
-                "predicate":decision}
-        })
-    };
-
-    // Valid: Invariant followed by ActionProperty on the same (path, occurrence) with matching state and fate
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":exact(),"witnesses":[
-            {"ordinal":0,"failure":succ_inv(0, "kept", json!([17,19]))},
-            {"ordinal":1,"failure":succ_act(0, "kept", json!([17,19]), json!({"decision":"violated"}))}
-        ]}),
+    assert_eq!(
+        round(Search::Bfs, SearchExit::Bfs(BfsExit::Finished(t))),
+        ClosingTotals::Bfs(t)
     );
-    // Valid: Successor followed by Next(not_reported) on a different occurrence of the same path
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":exact(),"witnesses":[
-            {"ordinal":0,"failure":succ_inv(0, "kept", json!([17,19]))},
-            {"ordinal":1,"failure":{"phase":"next","path":p,"occurrence":other_occ,"fault":fault(),"deadlock":"not_reported"}}
-        ]}),
-    );
-
-    // Rejected: duplicate Invariant, duplicate ActionProperty, backward SuccStep, mismatched state/fate,
-    // same-occurrence SuccessorUnassigned/Next, and same-path Deadlock or Next(reported)
-    for (first, second) in [
-        (
-            succ_inv(0, "kept", json!([17, 19])),
-            succ_inv(1, "kept", json!([17, 19])),
-        ),
-        (
-            succ_act(0, "kept", json!([17, 19]), json!({"decision": "violated"})),
-            succ_act(1, "kept", json!([17, 19]), json!({"decision": "violated"})),
-        ),
-        (
-            succ_act(0, "kept", json!([17, 19]), json!({"decision": "violated"})),
-            succ_inv(0, "kept", json!([17, 19])),
-        ),
-        (
-            succ_inv(0, "kept", json!([17, 19])),
-            json!({"phase":"successor","path":p,"successor":{"occurrence":occ,"state":[17,19]},
-                "failure":{"check":"view","fault":fault()}}),
-        ),
-        (
-            succ_inv(0, "kept", json!([17, 19])),
-            succ_act(0, "kept", json!([21, 22]), json!({"decision": "violated"})),
-        ),
-        (
-            succ_inv(0, "kept", json!([17, 19])),
-            succ_act(
-                0,
-                "pruned",
-                json!([17, 19]),
-                json!({"decision": "violated"}),
-            ),
-        ),
-        (
-            succ_inv(0, "kept", json!([17, 19])),
-            json!({"phase":"successor_unassigned","path":p,"occurrence":occ}),
-        ),
-        (
-            succ_inv(0, "kept", json!([17, 19])),
-            json!({"phase":"next","path":p,"occurrence":occ,"fault":fault(),"deadlock":"not_reported"}),
-        ),
-        (
-            succ_inv(0, "kept", json!([17, 19])),
-            json!({"phase":"deadlock","path":p}),
-        ),
-        (
-            succ_inv(0, "kept", json!([17, 19])),
-            json!({"phase":"next","path":p,"occurrence":other_occ,"fault":fault(),"deadlock":"reported"}),
-        ),
+    for bad in [
+        WorkerStop { queue: 1, ..t },
+        WorkerStop { diameter: 4, ..t },
+        WorkerStop { generated: 2, ..t },
     ] {
-        assert!(
-            matches!(
-                reject(
-                    Continue,
-                    json!({"kind":"continuation","counts":exact(),"witnesses":[
-                        {"ordinal":0,"failure":first},
-                        {"ordinal":1,"failure":second}
-                    ]})
-                ),
-                ClaimError::Continuation
-            ),
-            "expected post-init continuation contradiction to be rejected"
-        );
+        reject(Search::Bfs, SearchExit::Bfs(BfsExit::Finished(bad)));
     }
-
-    // InitIncomplete in Continuation must advance ordinal past prior Initial witnesses
-    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
-    let init_inv = json!({"phase":"initial","initial":init_at_0,
-        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}});
-    let two_init = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":2,"distinct":1,"diameter":1,"queue":1,"duration":0
-    }});
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":two_init,"witnesses":[
-            {"ordinal":0,"failure":init_inv},
-            {"ordinal":1,"failure":{"phase":"init_incomplete","ordinal":1}}
-        ]}),
-    );
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":two_init,"witnesses":[
-                {"ordinal":0,"failure":init_inv},
-                {"ordinal":1,"failure":{"phase":"init_incomplete","ordinal":0}}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
-}
-
-#[test]
-fn exact_counts_and_simulation_wrong_mode_enforce_tight_bounds() {
-    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
-    let step0_path = json!({"initial":init_at_0,"steps":[]});
-
-    // TemporalNext with Edge::Real requires generated - initial > steps
-    let one_state = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    let two_gen = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    let real_temporal = json!({"phase":"temporal_next","path":step0_path,
-        "edge":{"kind":"real","occurrence":occurrence()},"atom":which(),"fault":fault()});
-    let stutter_temporal = json!({"phase":"temporal_next","path":step0_path,
-        "edge":{"kind":"stutter"},"atom":which(),"fault":fault()});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":one_state,"failure":real_temporal})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":two_gen,"failure":real_temporal}),
-    );
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":one_state,"failure":stutter_temporal}),
-    );
-
-    // Post-init Exact queue cannot include the dequeued path states (distinct - (steps + 1))
-    let queued_sole = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":1,"duration":0
-    }});
-    for failure in [
-        json!({"phase":"deadlock","path":step0_path}),
-        json!({"phase":"next","path":step0_path,"occurrence":occurrence(),"fault":fault(),"deadlock":"not_reported"}),
-        json!({"phase":"successor_unassigned","path":step0_path,"occurrence":occurrence()}),
-        real_temporal.clone(),
-        json!({"phase":"successor","path":step0_path,"successor":{"occurrence":occurrence(),"state":[12,13]},
-            "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
+    for f in [
+        Fault {
+            site: INCOMPLETE_SITE,
+            ..fault()
+        },
+        Fault {
+            raised: RaisedKind::Unknown,
+            ..fault()
+        },
     ] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"ordered_failure","counts":queued_sole,"failure":failure})
-            ),
-            ClaimError::Counts
-        ));
+        let mut e = original(replay(None, vec![], 4));
+        e.original = ExpansionFault::Check(invariant(Predicate::Raised { fault: f }));
+        reject(Search::Bfs, SearchExit::Bfs(BfsExit::ExpansionFailure(e)));
     }
-
-    // Dfid rejects any non-zero BFS queue
-    let dfid_queued = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":2,"distinct":3,"diameter":2,"queue":1,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Dfid,
-            json!({"kind":"ordered_failure","counts":dfid_queued,"failure":{"phase":"deadlock","path":step0_path}})
-        ),
-        ClaimError::Counts
-    ));
-
-    // Search-ending Initial under Exact:
-    // - Streamed non-raising Violated stops immediately: initial == ordinal + 1, queue == distinct,
-    //   and distinct <= ordinal (pruned) or ordinal + 1 (kept)
-    // - Dfid (Whole) computes Init whole first with no Pass 2: initial >= ordinal + 1, queue == 0,
-    //   and distinct <= ordinal (uninserted) or ordinal + 1 (inserted)
-    // - Streamed raising Initial checks (including InitialCheck::Atom) trigger TLC Pass 2,
-    //   which keeps Pass 1's FPSet and can enumerate and enqueue later initial states up to initial
-    let one_init_zero_distinct = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    let one_init_one_distinct_queued = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":1,"duration":0
-    }});
-    let one_init_one_distinct_empty_q = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    let five_init_one_distinct_queued = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":5,"distinct":1,"diameter":1,"queue":1,"duration":0
-    }});
-    let five_init_zero_distinct = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":5,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    let five_init_one_distinct_dfid = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":5,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    let five_init_two_distinct_dfid = json!({"provenance":"exact","totals":{
-        "generated":5,"initial":5,"distinct":2,"diameter":1,"queue":0,"duration":0
-    }});
-    let init_pruned_violated = json!({
-        "phase":"initial","initial":init_at_0,
-        "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}
-    });
-    let init_kept_violated = json!({
-        "phase":"initial","initial":init_at_0,
-        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-    });
-    let init_prop_violated = json!({
-        "phase":"initial","initial":init_at_0,
-        "failure":{"check":"property","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-    });
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":one_init_zero_distinct,"failure":init_pruned_violated}),
-    );
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":one_init_one_distinct_queued,"failure":init_kept_violated}),
-    );
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":one_init_one_distinct_queued,"failure":init_prop_violated}),
-    );
-    // Streamed non-raising Violated rejects initial > ordinal + 1, distinct > ordinal when pruned,
-    // and queue != distinct
-    for (counts, failure) in [
-        (&one_init_one_distinct_queued, &init_pruned_violated),
-        (&five_init_zero_distinct, &init_pruned_violated),
-        (&five_init_one_distinct_queued, &init_kept_violated),
-        (&five_init_one_distinct_queued, &init_prop_violated),
-        (&one_init_one_distinct_empty_q, &init_kept_violated),
-    ] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"ordered_failure","counts":counts,"failure":failure})
-            ),
-            ClaimError::Counts
-        ));
-    }
-    // Dfid (Whole, no Pass 2) allows initial > ordinal + 1 with queue == 0, bounding distinct by
-    // ordinal (uninserted) or ordinal + 1 (kept)
-    for uninserted in [
-        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"view","fault":fault()}}),
-        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"constraint","which":which(),"fault":fault()}}),
-        init_pruned_violated.clone(),
-    ] {
-        assert!(matches!(
-            reject(
-                Dfid,
-                json!({"kind":"ordered_failure","counts":five_init_one_distinct_dfid,"failure":uninserted})
-            ),
-            ClaimError::Counts
-        ));
-        roundtrip(
-            Dfid,
-            json!({"kind":"ordered_failure","counts":five_init_zero_distinct,"failure":uninserted}),
-        );
-    }
-    assert!(matches!(
-        reject(
-            Dfid,
-            json!({"kind":"ordered_failure","counts":five_init_two_distinct_dfid,"failure":init_kept_violated})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Dfid,
-        json!({"kind":"ordered_failure","counts":five_init_one_distinct_dfid,"failure":init_kept_violated}),
-    );
-    // InitialCheck::Atom in Bfs triggers TLC Pass 2 over Init, keeping Pass 1's FPSet and
-    // enumerating/enqueueing remaining initial states (e.g. 3/3/3/3/1 on ordinal 0)
-    let init_atom = json!({
-        "phase":"initial","initial":init_at_0,
-        "failure":{"check":"atom","which":which(),"fault":fault()}
-    });
-    let pass2_atom_counts = json!({"provenance":"exact","totals":{
-        "generated":3,"initial":3,"distinct":3,"diameter":1,"queue":3,"duration":0
-    }});
-    let pass2_atom_empty_q = json!({"provenance":"exact","totals":{
-        "generated":3,"initial":3,"distinct":3,"diameter":1,"queue":0,"duration":0
-    }});
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":pass2_atom_counts,"failure":init_atom}),
-    );
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":pass2_atom_empty_q,"failure":init_atom})
-        ),
-        ClaimError::Counts
-    ));
-
-    // Simulation reports WrongMode before Simulation count errors
-    for illegal_failure in [
-        real_temporal,
-        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"atom","which":which(),"fault":fault()}}),
-        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"property","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}),
-        json!({"phase":"successor","path":step0_path,"successor":{"occurrence":occurrence(),"state":[12,13]},
-            "failure":{"check":"view","fault":fault()}}),
-        json!({"phase":"next","path":step0_path,"occurrence":occurrence(),"fault":fault(),"deadlock":"reported"}),
-    ] {
-        assert!(matches!(
-            reject(
-                Simulate,
-                json!({"kind":"simulation","seed":1,"requested":5,"completed":4,"generated":0,
-                    "end":{"kind":"failure","failure":illegal_failure}})
-            ),
-            ClaimError::WrongMode
-        ));
-    }
-}
-
-#[test]
-fn fault_enforces_phase_compatible_sites_and_rejects_encoding_sentinels() {
-    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
-    let step0_path = json!({"initial":init_at_0,"steps":[]});
-    let init_failure = |f: Value| json!({"phase":"init","ordinal":0,"fault":f});
-    let initial_failure = |f: Value| {
-        json!({
-            "phase":"initial","initial":init_at_0,
-            "failure":{"check":"constraint","which":which(),"fault":f}
-        })
-    };
-    let next_failure = |f: Value| {
-        json!({
-            "phase":"next","path":step0_path,"occurrence":occurrence(),
-            "fault":f,"deadlock":"not_reported"
-        })
-    };
-    let succ_state_failure = |f: Value| {
-        json!({
-            "phase":"successor","path":step0_path,
-            "successor":{"occurrence":occurrence(),"state":[12,13]},
-            "failure":{"check":"constraint","which":which(),"fault":f}
-        })
-    };
-    let succ_action_failure = |f: Value| {
-        json!({
-            "phase":"successor","path":step0_path,
-            "successor":{"occurrence":occurrence(),"state":[12,13]},
-            "failure":{"check":"action_constraint","which":which(),"fault":f}
-        })
-    };
-    let temporal_failure = |f: Value| {
-        json!({
-            "phase":"temporal_next","path":step0_path,
-            "edge":{"kind":"stutter"},"atom":which(),"fault":f
-        })
-    };
-
-    // EvalError (0) and 1-based table sites are valid on every evaluation phase
-    for universal_site in [0u64, 1] {
-        let f = json!({"site":universal_site,"raised":"module"});
-        for failure in [
-            init_failure(f.clone()),
-            initial_failure(f.clone()),
-            next_failure(f.clone()),
-            succ_state_failure(f.clone()),
-            succ_action_failure(f.clone()),
-            temporal_failure(f),
-        ] {
-            roundtrip(Bfs, ordered(failure));
-        }
-        assert!(matches!(
-            reject(
-                Bfs,
-                ordered(init_failure(
-                    json!({"site":universal_site,"raised":"unknown"})
-                ))
-            ),
-            ClaimError::Evidence
-        ));
-    }
-
-    // GENERATED_SITE is valid only on post-generation successor checks, never on Init, Initial,
-    // pre-successor Next, or TemporalNext
-    let gen_fault = json!({"site":warpspec_abi::GENERATED_SITE,"raised":"module"});
-    roundtrip(Bfs, ordered(succ_state_failure(gen_fault.clone())));
-    roundtrip(Bfs, ordered(succ_action_failure(gen_fault.clone())));
-    for bad_phase in [
-        init_failure(gen_fault.clone()),
-        initial_failure(gen_fault.clone()),
-        next_failure(gen_fault.clone()),
-        temporal_failure(gen_fault),
-    ] {
-        assert!(matches!(
-            reject(Bfs, ordered(bad_phase)),
-            ClaimError::Evidence
-        ));
-    }
-
-    // COMPOSED_SITE is valid on action-level phases (Next, ActionConstraint, ActionProperty,
-    // TemporalNext), never on state-only phases (Init, Initial, successor Constraint/View/Invariant)
-    let composed_fault = json!({"site":warpspec_abi::COMPOSED_SITE,"raised":"module"});
-    roundtrip(Bfs, ordered(next_failure(composed_fault.clone())));
-    roundtrip(Bfs, ordered(succ_action_failure(composed_fault.clone())));
-    roundtrip(Bfs, ordered(temporal_failure(composed_fault.clone())));
-    for bad_phase in [
-        init_failure(composed_fault.clone()),
-        initial_failure(composed_fault.clone()),
-        succ_state_failure(composed_fault),
-    ] {
-        assert!(matches!(
-            reject(Bfs, ordered(bad_phase)),
-            ClaimError::Evidence
-        ));
-    }
-
-    for invalid_fault_site in [
-        warpspec_abi::INCOMPLETE_SITE,
-        warpspec_abi::FORK_SITE,
-        warpspec_abi::TRUNCATED_SITE,
-        warpspec_abi::NO_SITE,
-    ] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                ordered(init_failure(
-                    json!({"site":invalid_fault_site,"raised":"module"})
-                ))
-            ),
-            ClaimError::Evidence
-        ));
-    }
-}
-
-#[test]
-fn level_start_initial_and_queue_bounds_and_prefix_deadlock_contradictions() {
-    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
-    let init_at_2 = json!({"ordinal":2,"state":[10,11]});
-    let kept_init = |init: Value| {
-        json!({
-            "phase":"initial","initial":init,
-            "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-        })
-    };
-
-    // LevelStart on Initial admits pre-Init 0/0/0/0/1 and batch-Init N > ordinal + 1
-    let pre_init_level = json!({"provenance":"level_start","progress":{
-        "generated":0,"initial":0,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    let batch_init_level = json!({"provenance":"level_start","progress":{
-        "generated":5,"initial":5,"distinct":5,"diameter":1,"queue":5,"duration":0
-    }});
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":pre_init_level,"failure":kept_init(init_at_0.clone())}),
-    );
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":batch_init_level,"failure":kept_init(init_at_0.clone())}),
-    );
-    roundtrip(
-        Dfid,
-        json!({"kind":"ordered_failure","counts":pre_init_level,"failure":kept_init(init_at_0.clone())}),
-    );
-
-    // LevelStart on Initial rejects ordinal >= initial in a recorded batch, zero distinct when
-    // kept in a recorded batch, and post-init generated > initial on search-ending Initial
-    let small_batch = json!({"provenance":"level_start","progress":{
-        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":1,"duration":0
-    }});
-    let empty_distinct_batch = json!({"provenance":"level_start","progress":{
-        "generated":5,"initial":5,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    let post_init_level = json!({"provenance":"level_start","progress":{
-        "generated":6,"initial":5,"distinct":5,"diameter":2,"queue":1,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":small_batch,"failure":kept_init(init_at_2)})
-        ),
-        ClaimError::Counts
-    ));
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":empty_distinct_batch,"failure":kept_init(init_at_0.clone())})
-        ),
-        ClaimError::Counts
-    ));
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":post_init_level,"failure":kept_init(init_at_0.clone())})
-        ),
-        ClaimError::Counts
-    ));
-
-    // Continuation rejects Deadlock or Next(reported) on a proper prefix of a reached path
-    let prefix_path = json!({"initial":initial(),"steps":[]});
-    let other_occ = json!({"slot":9,"cursor":[],"copy":0});
-    for tail_failure in [
-        json!({"phase":"deadlock","path":prefix_path}),
-        json!({"phase":"next","path":prefix_path,"occurrence":other_occ,"fault":fault(),"deadlock":"reported"}),
-    ] {
-        assert!(matches!(
-            reject(
-                Continue,
-                json!({"kind":"continuation","counts":exact(),"witnesses":[
-                    {"ordinal":0,"failure":successor()},
-                    {"ordinal":1,"failure":tail_failure}
-                ]})
-            ),
-            ClaimError::Continuation
-        ));
-    }
-
-    // LevelStart on post-init failures requires 1 <= queue <= distinct - steps in Bfs/Continue
-    let zero_queue_level = json!({"provenance":"level_start","progress":{
-        "generated":6,"initial":2,"distinct":4,"diameter":2,"queue":0,"duration":0
-    }});
-    let overfull_queue_level = json!({"provenance":"level_start","progress":{
-        "generated":6,"initial":2,"distinct":4,"diameter":2,"queue":4,"duration":0
-    }});
-    let valid_post_level = json!({"provenance":"level_start","progress":{
-        "generated":6,"initial":2,"distinct":4,"diameter":2,"queue":3,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":zero_queue_level,"failure":{"phase":"deadlock","path":path()}})
-        ),
-        ClaimError::Counts
-    ));
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":overfull_queue_level,"failure":{"phase":"deadlock","path":path()}})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":valid_post_level,"failure":{"phase":"deadlock","path":path()}}),
-    );
-    // Dfid still requires queue == 0 under LevelStart
-    roundtrip(
-        Dfid,
-        json!({"kind":"ordered_failure","counts":zero_queue_level,"failure":{"phase":"deadlock","path":path()}}),
-    );
-
-    // Search-ending Kept Successor under Exact cannot include the un-enqueued failing state in queue
-    let step0_path = json!({"initial":init_at_0,"steps":[]});
-    let kept_succ = json!({
-        "phase":"successor","path":step0_path,
-        "successor":{"occurrence":occurrence(),"state":[12,13]},
-        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-    });
-    let queued_failing_succ = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":2,"diameter":2,"queue":1,"duration":0
-    }});
-    let unqueued_failing_succ = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":2,"diameter":2,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":queued_failing_succ,"failure":kept_succ})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Bfs,
-        json!({"kind":"ordered_failure","counts":unqueued_failing_succ,"failure":kept_succ}),
-    );
-
-    // LevelStart on search-ending Initial in Bfs rejects queue != distinct
-    let unqueued_batch_level = json!({"provenance":"level_start","progress":{
-        "generated":5,"initial":5,"distinct":5,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":unqueued_batch_level,"failure":kept_init(init_at_0.clone())})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Dfid,
-        json!({"kind":"ordered_failure","counts":unqueued_batch_level,"failure":kept_init(init_at_0.clone())}),
-    );
-}
-
-#[test]
-fn continuation_tracks_initial_identity_pruned_paths_and_simulation_init_zero_generated() {
-    let init0_a = json!({"ordinal":0,"state":[10,11]});
-    let init0_b = json!({"ordinal":0,"state":[99,99]});
-    let step_a = json!({"occurrence":occurrence(),"state":[13,15]});
-    let step_b = json!({"occurrence":{"slot":8,"cursor":[],"copy":0},"state":[17,19]});
-
-    // Expanding a pruned initial state is rejected
-    let pruned_init = json!({
-        "phase":"initial","initial":init0_a,
-        "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}
-    });
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":exact(),"witnesses":[
-                {"ordinal":0,"failure":pruned_init},
-                {"ordinal":1,"failure":{"phase":"deadlock","path":{"initial":init0_a,"steps":[]}}}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
-
-    // Expanding a pruned successor (as path or as a proper prefix) is rejected
-    let pruned_succ = json!({
-        "phase":"successor",
-        "path":{"initial":init0_a,"steps":[]},
-        "successor":step_a,
-        "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}
-    });
-    for later_path in [
-        json!({"initial":init0_a,"steps":[step_a]}),
-        json!({"initial":init0_a,"steps":[step_a, step_b]}),
-    ] {
-        assert!(matches!(
-            reject(
-                Continue,
-                json!({"kind":"continuation","counts":exact(),"witnesses":[
-                    {"ordinal":0,"failure":pruned_succ},
-                    {"ordinal":1,"failure":{"phase":"deadlock","path":later_path}}
-                ]})
-            ),
-            ClaimError::Continuation
-        ));
-    }
-
-    // ActionProperty on the same pruned (path, successor) is still allowed
-    let pruned_succ_act = json!({
-        "phase":"successor",
-        "path":{"initial":init0_a,"steps":[]},
-        "successor":step_a,
-        "failure":{"check":"action_property","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}
-    });
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":exact(),"witnesses":[
-            {"ordinal":0,"failure":pruned_succ},
-            {"ordinal":1,"failure":pruned_succ_act}
-        ]}),
-    );
-
-    // Conflicting initial.state for the same ordinal cannot bypass deadlock or cross-phase identity
-    let succ_from_0a = json!({
-        "phase":"successor",
-        "path":{"initial":init0_a,"steps":[]},
-        "successor":step_a,
-        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-    });
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":exact(),"witnesses":[
-                {"ordinal":0,"failure":succ_from_0a},
-                {"ordinal":1,"failure":{"phase":"deadlock","path":{"initial":init0_b,"steps":[]}}}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
-    let kept_init_0a = json!({
-        "phase":"initial","initial":init0_a,
-        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}
-    });
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":exact(),"witnesses":[
-                {"ordinal":0,"failure":kept_init_0a},
-                {"ordinal":1,"failure":{"phase":"deadlock","path":{"initial":init0_b,"steps":[]}}}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
-
-    // Pruned sole initial state in completed Continuation cannot claim distinct == initial
-    let one_init_one_distinct = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    let one_init_zero_distinct = json!({"provenance":"exact","totals":{
-        "generated":1,"initial":1,"distinct":0,"diameter":1,"queue":0,"duration":0
-    }});
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":one_init_one_distinct,"witnesses":[
-                {"ordinal":0,"failure":pruned_init}
-            ]})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":one_init_zero_distinct,"witnesses":[
-            {"ordinal":0,"failure":pruned_init}
-        ]}),
-    );
-
-    // Simulation with OrderedFailure::Init requires generated == 0 (InitBatch::Whole)
-    let sim_init_failure =
-        json!({"kind":"failure","failure":{"phase":"init","ordinal":0,"fault":fault()}});
-    roundtrip(
-        Simulate,
-        json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":0,"end":sim_init_failure}),
-    );
-    assert!(matches!(
-        reject(
-            Simulate,
-            json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":7,"end":sim_init_failure})
-        ),
-        ClaimError::Simulation
-    ));
-}
-
-#[test]
-fn enforces_sim_unassigned_seen_expansion_uninserted_counts_and_transition_identity() {
-    let init0 = json!({"ordinal":0,"state":[0]});
-    let occ0 = json!({"slot":0,"cursor":[],"copy":0});
-    let occ1 = json!({"slot":1,"cursor":[],"copy":0});
-    let step_a = json!({"occurrence":occ0,"state":[1]});
-    let step_a_conflict = json!({"occurrence":occ0,"state":[99]});
-    let step_b = json!({"occurrence":occ1,"state":[2]});
-
-    // Simulation checks allAssigned() before incrementing numOfGenStates:
-    // ordinal=0, steps=0 -> generated=1; ordinal=0, steps=1 -> generated=2
-    let sim_unassigned_d1 = json!({"kind":"failure","failure":{
-        "phase":"successor_unassigned",
-        "path":{"initial":init0,"steps":[]},
-        "occurrence":occ0
-    }});
-    roundtrip(
-        Simulate,
-        json!({"kind":"simulation","seed":1,"requested":1,"completed":0,"generated":1,"end":sim_unassigned_d1}),
-    );
-    assert!(matches!(
-        reject(
-            Simulate,
-            json!({"kind":"simulation","seed":1,"requested":1,"completed":0,"generated":0,"end":sim_unassigned_d1})
-        ),
-        ClaimError::Simulation
-    ));
-    let sim_unassigned_d2 = json!({"kind":"failure","failure":{
-        "phase":"successor_unassigned",
-        "path":{"initial":init0,"steps":[step_a]},
-        "occurrence":occ0
-    }});
-    roundtrip(
-        Simulate,
-        json!({"kind":"simulation","seed":1,"requested":1,"completed":0,"generated":2,"end":sim_unassigned_d2}),
-    );
-    assert!(matches!(
-        reject(
-            Simulate,
-            json!({"kind":"simulation","seed":1,"requested":1,"completed":0,"generated":1,"end":sim_unassigned_d2})
-        ),
-        ClaimError::Simulation
-    ));
-
-    // Exact BFS/Continue rejects distinct == generated on SuccessorUnassigned and non-Kept Successor
-    let two_of_two = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":2,"diameter":2,"queue":0,"duration":0
-    }});
-    let one_of_two = json!({"provenance":"exact","totals":{
-        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    for failure in [
-        json!({"phase":"successor_unassigned","path":{"initial":init0,"steps":[]},"occurrence":occ0}),
-        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-            "failure":{"check":"constraint","which":which(),"fault":fault()}}),
-        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-            "failure":{"check":"action_constraint","which":which(),"fault":fault()}}),
-        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-            "failure":{"check":"view","fault":fault()}}),
-        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-            "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
-        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-            "failure":{"check":"action_property","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
-        json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-            "failure":{"check":"action_property","which":which(),"fate":"seen","predicate":{"decision":"violated"}}}),
-    ] {
-        assert!(matches!(
-            reject(
-                Bfs,
-                json!({"kind":"ordered_failure","counts":two_of_two,"failure":failure})
-            ),
-            ClaimError::Counts
-        ));
-        roundtrip(
-            Bfs,
-            json!({"kind":"ordered_failure","counts":one_of_two,"failure":failure}),
-        );
-    }
-
-    // Continuation subtracts distinct uninserted successors without double-counting two checks
-    // on the same pruned successor
-    let pruned_inv_a = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-        "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}});
-    let pruned_act_a = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-        "failure":{"check":"action_property","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}});
-    let seen_act_b = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_b,
-        "failure":{"check":"action_property","which":which(),"fate":"seen","predicate":{"decision":"violated"}}});
-    let two_of_three = json!({"provenance":"exact","totals":{
-        "generated":3,"initial":1,"distinct":2,"diameter":2,"queue":0,"duration":0
-    }});
-    let one_of_three = json!({"provenance":"exact","totals":{
-        "generated":3,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
-    }});
-    // Same pruned successor checked twice = 1 uninserted successor -> 2 distinct of 3 generated ok
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":two_of_three,"witnesses":[
-            {"ordinal":0,"failure":pruned_inv_a},
-            {"ordinal":1,"failure":pruned_act_a}
-        ]}),
-    );
-    // Two distinct uninserted successors (occ0 pruned, occ1 seen) -> 2 distinct of 3 generated rejected
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":two_of_three,"witnesses":[
-                {"ordinal":0,"failure":pruned_inv_a},
-                {"ordinal":1,"failure":seen_act_b}
-            ]})
-        ),
-        ClaimError::Counts
-    ));
-    roundtrip(
-        Continue,
-        json!({"kind":"continuation","counts":one_of_three,"witnesses":[
-            {"ordinal":0,"failure":pruned_inv_a},
-            {"ordinal":1,"failure":seen_act_b}
-        ]}),
-    );
-
-    // Expanding a Fate::Seen successor path is rejected in either witness order
-    let seen_act_a = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-        "failure":{"check":"action_property","which":which(),"fate":"seen","predicate":{"decision":"violated"}}});
-    let deadlock_after_a = json!({"phase":"deadlock","path":{"initial":init0,"steps":[step_a]}});
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                {"ordinal":0,"failure":seen_act_a},
-                {"ordinal":1,"failure":deadlock_after_a}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                {"ordinal":0,"failure":deadlock_after_a},
-                {"ordinal":1,"failure":seen_act_a}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
-
-    // (prefix, occurrence) -> state is unified across path.steps, Successor, Next, and SuccessorUnassigned
-    let kept_inv_a = json!({"phase":"successor","path":{"initial":init0,"steps":[]},"successor":step_a,
-        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}});
-    let deadlock_after_conflict =
-        json!({"phase":"deadlock","path":{"initial":init0,"steps":[step_a_conflict]}});
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                {"ordinal":0,"failure":kept_inv_a},
-                {"ordinal":1,"failure":deadlock_after_conflict}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                {"ordinal":0,"failure":deadlock_after_a},
-                {"ordinal":1,"failure":{"phase":"next","path":{"initial":init0,"steps":[]},
-                    "occurrence":occ0,"fault":fault(),"deadlock":"not_reported"}}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
-    assert!(matches!(
-        reject(
-            Continue,
-            json!({"kind":"continuation","counts":unavailable(),"witnesses":[
-                {"ordinal":0,"failure":deadlock_after_a},
-                {"ordinal":1,"failure":{"phase":"successor_unassigned","path":{"initial":init0,"steps":[]},
-                    "occurrence":occ0}}
-            ]})
-        ),
-        ClaimError::Continuation
-    ));
 }

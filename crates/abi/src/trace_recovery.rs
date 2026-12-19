@@ -1289,35 +1289,42 @@ impl DecidedRecovery {
         {
             return StackReplay::None;
         }
-        let recover_again = match self.plan.context.mode {
-            CheckMode::Continue => true,
-            CheckMode::Bfs => false,
-            CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => {
-                return StackReplay::None;
-            }
-        };
-        match self.plan.context.failure {
-            TraceFailure::EvalError(site) => match site {
-                // doNextSetErr records an incomplete successor with keepCallStack false
-                EvalErrorSite::InitialState | EvalErrorSite::SuccessorUnassigned(_) => {
-                    StackReplay::None
-                }
-                EvalErrorSite::Expansion(_, DeadlockAfterError::Reported) if recover_again => {
-                    StackReplay::None
-                }
-                EvalErrorSite::Expansion(..) | EvalErrorSite::SuccessorConstraint(_) => {
-                    StackReplay::Actions(ReplayOrigin::BeforeAdmission { recover_again })
-                }
-                EvalErrorSite::SuccessorCheck(_) => StackReplay::Actions(ReplayOrigin::Check),
-            },
-            TraceFailure::Deadlock(_)
-            | TraceFailure::Invariant(_)
-            | TraceFailure::InitialProperty
-            | TraceFailure::ActionProperty(_)
-            | TraceFailure::Liveness => StackReplay::None,
-        }
+        worker_replay(self.plan.context.mode, self.plan.context.failure)
     }
+}
 
+/// Diagnostic work after successful recovery with an intact call stack
+pub const fn worker_replay(mode: CheckMode, failure: TraceFailure) -> StackReplay {
+    let recover_again = match mode {
+        CheckMode::Continue => true,
+        CheckMode::Bfs => false,
+        CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => {
+            return StackReplay::None;
+        }
+    };
+    match failure {
+        TraceFailure::EvalError(site) => match site {
+            // doNextSetErr records an incomplete successor with keepCallStack false
+            EvalErrorSite::InitialState | EvalErrorSite::SuccessorUnassigned(_) => {
+                StackReplay::None
+            }
+            EvalErrorSite::Expansion(_, DeadlockAfterError::Reported) if recover_again => {
+                StackReplay::None
+            }
+            EvalErrorSite::Expansion(..) | EvalErrorSite::SuccessorConstraint(_) => {
+                StackReplay::Actions(ReplayOrigin::BeforeAdmission { recover_again })
+            }
+            EvalErrorSite::SuccessorCheck(_) => StackReplay::Actions(ReplayOrigin::Check),
+        },
+        TraceFailure::Deadlock(_)
+        | TraceFailure::Invariant(_)
+        | TraceFailure::InitialProperty
+        | TraceFailure::ActionProperty(_)
+        | TraceFailure::Liveness => StackReplay::None,
+    }
+}
+
+impl DecidedRecovery {
     /// A failed printer does not prove that the worker also missed the successor
     pub fn with_worker(mut self, worker: PassEvidence) -> Option<Self> {
         use RecoveryFailureKind as K;
