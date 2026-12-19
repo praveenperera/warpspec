@@ -668,6 +668,10 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/pipeline.rs"]
+mod pipeline;
+
+#[cfg(test)]
 mod tests {
     use std::fs::File;
     use std::time::{Duration, SystemTime};
@@ -757,18 +761,60 @@ mod tests {
         );
     }
 
-    /// VariantMsgs, whose 124-bit state variable the model holds in 128-bit integers
-    fn wide_model() -> (Model, GpuModule<VerdictReady>) {
-        let rs = warpspec_gen::fixtures::module("variant_msgs");
-        let low =
-            warpspec_lir::lower_module(rs.clone(), "variant_msgs", warpspec_lir::Dialect::Cuda)
-                .expect("the CUDA lowering takes 128-bit integers on every platform");
+    fn cuda_model(
+        name: &str,
+        ir: warpspec_lir::VerifiedModule,
+    ) -> (Model, GpuModule<VerdictReady>) {
+        let low = warpspec_lir::lower_module(ir.clone(), name, warpspec_lir::Dialect::Cuda)
+            .expect("CUDA lowering");
         let model = Model {
             meta: low.meta,
             cu: low.code,
         };
-        let rs = GpuModule::try_from(rs).expect("a GPU module");
-        (model, rs)
+        (model, GpuModule::try_from(ir).expect("GPU module"))
+    }
+
+    /// A counter whose invariant compares a 128-bit product
+    fn wide_model() -> (Model, GpuModule<VerdictReady>) {
+        use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
+        use warpspec_lir::ir::{Int, Pass, Ty};
+
+        let mut m = warpspec_gen::fixtures::width(1).into_module();
+        let mut checks = ModuleBuilder::new();
+        checks
+            .func("invariants_hold", Ty::Int(Int::U32), false, |f| {
+                let s = f.param("s", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
+                let x = s.get().index(V::u64(0))?.cast(Int::U128)?;
+                let product = x.wrapping_mul(V::u128(1 << 64))?;
+                f.body().ret(product.ge(V::u128(3 << 64))?.cast(Int::U32)?)
+            })
+            .unwrap();
+        m.funcs.retain(|f| f.name != "invariants_hold");
+        m.funcs.extend(checks.finish().unwrap().funcs);
+        cuda_model("wide", warpspec_lir::verify(m).unwrap())
+    }
+
+    fn pruned_model() -> (Model, GpuModule<VerdictReady>) {
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+
+        let fixture = pipeline::Fixture::load(
+            "Pruned",
+            r#"---- MODULE Pruned ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 4
+Small == x < 3
+Inv == x # 3
+===="#,
+            "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\n",
+        )
+        .unwrap();
+        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let package = fixture.compile(request, Default::default()).unwrap();
+        let ir = package.lir().expect("verdict module");
+        assert!(ir.meta.pruned_checks && ir.meta.pruned_lowered);
+        cuda_model("pruned", ir.clone())
     }
 
     /// The metadata carries the model's widest integer, so NVRTC without 128-bit integers
@@ -795,15 +841,7 @@ mod tests {
     /// kernels and the search's, its counterexample kernels included, cached apart
     #[test]
     fn direct_ptx_writes_each_program_with_its_pruned_checks() {
-        let rs = warpspec_gen::fixtures::module("trace_pruned");
-        let low =
-            warpspec_lir::lower_module(rs.clone(), "trace_pruned", warpspec_lir::Dialect::Cuda)
-                .expect("the CUDA lowering");
-        let model = Model {
-            meta: low.meta,
-            cu: low.code,
-        };
-        let rs = GpuModule::try_from(rs).expect("a GPU module");
+        let (model, rs) = pruned_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let at = Some(&cache);
@@ -871,16 +909,11 @@ mod tests {
 
     /// A VIEW model whose view fails on an initial state
     fn view_model() -> (Model, GpuModule<VerdictReady>) {
-        let rs = warpspec_gen::fixtures::module("view_init_error");
-        let low =
-            warpspec_lir::lower_module(rs.clone(), "view_init_error", warpspec_lir::Dialect::Cuda)
-                .expect("the CUDA lowering takes a VIEW");
-        assert!(low.meta.view && low.meta.view_init_error);
-        let model = Model {
-            meta: low.meta,
-            cu: low.code,
-        };
-        let rs = GpuModule::try_from(rs).expect("a GPU module");
+        let mut m = warpspec_gen::fixtures::width(1).into_module();
+        m.meta.view = true;
+        m.meta.init_stop = Some(warpspec_lir::ir::InitStop::View);
+        let (model, rs) = cuda_model("view_init_error", warpspec_lir::verify(m).unwrap());
+        assert!(model.meta.view && model.meta.view_init_error);
         (model, rs)
     }
 
@@ -916,16 +949,10 @@ mod tests {
     /// after the PTX of the agreeing pair is cached, since that width sizes the bitmap
     #[test]
     fn a_cached_ptx_never_runs_by_metadata_of_another_dense_key() {
-        let rs = warpspec_gen::fixtures::module("trace_diehard");
-        let low =
-            warpspec_lir::lower_module(rs.clone(), "trace_diehard", warpspec_lir::Dialect::Cuda)
-                .expect("the CUDA lowering");
-        assert_eq!(low.meta.dense_key_bits, 10);
-        let model = Model {
-            meta: low.meta,
-            cu: low.code,
-        };
-        let rs = GpuModule::try_from(rs).expect("a GPU module");
+        let mut m = warpspec_gen::fixtures::width(1).into_module();
+        m.meta.dense_key_bits = 10;
+        let (model, rs) = cuda_model("dense", warpspec_lir::verify(m).unwrap());
+        assert_eq!(model.meta.dense_key_bits, 10);
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let narrow = |m: &Model| {
@@ -1052,15 +1079,9 @@ mod tests {
 
     #[test]
     fn direct_module_compile_rejects_mismatched_pruned_metadata() {
-        let pruned_low =
-            warpspec_gen::fixtures::gpu("trace_pruned", warpspec_lir::Dialect::Cuda).unwrap();
-        let ovf_ir = GpuModule::try_from(warpspec_gen::fixtures::module("trace_overflow"))
-            .expect("a GPU module");
-        let pruned_model = Model {
-            meta: pruned_low.meta,
-            cu: pruned_low.code,
-        };
-        let err = compile_direct(&pruned_model, &ovf_ir, "sm_89", None)
+        let (pruned_model, _) = pruned_model();
+        let plain = GpuModule::try_from(warpspec_gen::fixtures::width(1)).unwrap();
+        let err = compile_direct(&pruned_model, &plain, "sm_89", None)
             .expect_err("pruned metadata paired with non-pruned IR must be refused");
         assert!(
             matches!(err, CompileError::Direct(ref b) if b.reason.contains("pruned")),

@@ -4,6 +4,11 @@
 //! Metal pass, with the safety search's counts from `warpspec_lir::interp`. On a machine with
 //! an NVIDIA GPU, the same models also run on device 0
 
+#[path = "../../../tests/support/pipeline.rs"]
+mod pipeline;
+
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 
@@ -83,10 +88,72 @@ unsafe impl Device for Sim<'_> {
 use warpspec_lir::ir::Module;
 use warpspec_lir::{GpuModule, VerdictReady};
 
+fn verdict(name: &str) -> warpspec_lir::VerifiedModule {
+    macro_rules! input {
+        (ptx $spec:literal) => {
+            input!("../../ptx/fixtures/", $spec, $spec)
+        };
+        ($spec:literal) => {
+            input!($spec, $spec)
+        };
+        ($spec:literal, $cfg:literal) => {
+            input!("../../../specs/regress/", $spec, $cfg)
+        };
+        ($dir:literal, $spec:literal, $cfg:literal) => {
+            pipeline::Fixture::load(
+                $spec,
+                include_str!(concat!($dir, $spec, ".tla")),
+                include_str!(concat!($dir, $cfg, ".cfg")),
+            )
+        };
+    }
+    let fixture = match name {
+        "live_stayslow" => input!("LiveCounter", "LiveCounterStaysLow"),
+        "live_loop" => input!("LiveLoop"),
+        "live_anglestutter" => input!("LiveReview", "LiveReviewAngleStutter"),
+        "live_weak" => input!("LiveStrong", "LiveWeak"),
+        "live_unfair" => input!("LiveCounter", "LiveCounterUnfair"),
+        "live_eachdone" => input!("LiveTerm", "LiveTermEachDone"),
+        "live_strong" => input!("LiveStrong"),
+        "live_idle" => input!("LiveIdle"),
+        "live_counter" => input!("LiveCounter"),
+        "live_counter_action" => input!("LiveCounter", "LiveCounterAction"),
+        "live_counter_init" => input!("LiveCounter", "LiveCounterInit"),
+        "live_term" => input!("LiveTerm"),
+        "live_review_enabled" => input!("LiveReview", "LiveReviewEnabled"),
+        "live_review_mixed" => input!("LiveReview", "LiveReviewMixed"),
+        "live_action_order" => input!("LiveActionOrder"),
+        "live_pure_order" => input!("LivePureOrder"),
+        "live_init_order" => input!("LiveInitOrder"),
+        "live_init_replay" => input!("LiveInitReplay"),
+        "live_strong_only" => input!("LiveStrong", "LiveStrongOnly"),
+        "init_prop_then_inv" => input!(ptx "InitPropThenInv"),
+        "init_prop_later_error" => input!(ptx "InitPropLaterError"),
+        "init_prop_order" => input!(ptx "InitPropOrder"),
+        "live_square_order" => input!("LiveSquareOrder"),
+        "live_source_atom" => input!("LiveSourceAtom"),
+        "prop_order" => input!(ptx "PropOrder"),
+        "unseen_atom_error" => input!(ptx "UnseenAtomError"),
+        "kept_prop_error" => input!(ptx "KeptPropError"),
+        "prop_counts" => input!(ptx "PropCounts"),
+        "prop_pruned" => input!(ptx "PropPruned"),
+        "init_order_live" => input!(ptx "InitOrderLive"),
+        "init_inv_error" => input!(ptx "InitInvError"),
+        "temporal_before_safety" => input!(ptx "TemporalBeforeSafety"),
+        "gpu_hidden_atom" => input!(ptx "GpuHiddenAtom"),
+        _ => panic!("unknown liveness model: {name}"),
+    }
+    .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let package = fixture
+        .compile(request, Default::default())
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    package.lir().expect("verdict module").clone()
+}
+
 /// A checked-in fixture as the CUDA backend takes it
 fn source(name: &str) -> GpuModule<VerdictReady> {
-    GpuModule::try_from(warpspec_gen::fixtures::module(name))
-        .unwrap_or_else(|e| panic!("{name}: {e}"))
+    GpuModule::try_from(verdict(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn lowered(name: &str, src: &GpuModule<VerdictReady>) -> Model {
@@ -535,7 +602,7 @@ fn launch_parameter_counts_are_the_kernels() {
 /// `live_step` of `name` through the LIR interpreter, on the step `s -> t` Next generated:
 /// its code and its atom bits
 fn interp_step(name: &str, s: u64, t: u64) -> (Value, Vec<Value>) {
-    let m = warpspec_gen::fixtures::module(name).into_module();
+    let m = verdict(name).into_module();
     let warpspec_lir::ir::Liveness::Lowered(l) = &m.live else {
         panic!("{name}: no lowered liveness pass");
     };
@@ -671,7 +738,7 @@ fn init_order_and_initial_properties_match_tlc() {
 
     // PropPruned: CUDA liveness refuses models whose CONSTRAINT prunes states checked against
     // PROPERTIES, routing them to the CPU liveness pass instead
-    let err = warpspec_gen::fixtures::gpu("prop_pruned", Dialect::Cuda)
+    let err = warpspec_lir::lower_module(verdict("prop_pruned"), "prop_pruned", Dialect::Cuda)
         .expect_err("GPU lowering refuses pruned property checks");
     assert_eq!(err.kind, warpspec_lir::gpu::Kind::PrunedChecks);
 

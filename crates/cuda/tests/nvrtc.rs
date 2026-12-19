@@ -2,6 +2,11 @@
 //! to a CUBIN; skipped with a note where no NVRTC is installed. Nothing here calls the CUDA
 //! driver
 
+#[path = "../../../tests/support/pipeline.rs"]
+mod pipeline;
+
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+
 use warpspec_cuda::compile::{CompileError, compile, options};
 use warpspec_cuda::driver::Image;
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
@@ -203,13 +208,41 @@ fn compiles_the_bfs_program_around_a_model() {
     Image::cubin(&sym_cubin).unwrap();
 }
 
-/// The CUDA C++ lowered from specs/regress/ViewRecord.tla, a model with a VIEW, whose
-/// successors check `view_ok` and whose fingerprint hashes the view, compiles with every
-/// kernel inlined
+/// The identity VIEW accepts exactly the reachable counter values
 #[test]
 fn compiles_a_generated_model_with_a_view() {
-    let low = warpspec_gen::fixtures::gpu("view_record", Dialect::Cuda)
-        .unwrap_or_else(|e| panic!("{e:?}"));
+    use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal as V};
+    use warpspec_lir::ir::{Int, Pass, Ty};
+
+    let mut m = warpspec_gen::fixtures::width(1).into_module();
+    let mut view = ModuleBuilder::new();
+    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    view.func("view_ok", Ty::Bool, false, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        f.body().ret(s.get().index(V::u64(0))?.lt(V::u64(3))?)
+    })
+    .unwrap();
+    view.func("successors", Ty::Int(Int::U32), true, |f| {
+        let s = f.param("s", state, Pass::Ref)?;
+        let x = s.get().index(V::u64(0))?;
+        let mut b = f.body();
+        b.if_then(x.clone().ge(V::u64(2))?, |b| b.ret(V::u32(0)))?;
+        let t = b.let_val("t", V::fill(x.wrapping_add(V::u64(1))?, 1))?;
+        b.sink_generated()?;
+        let valid = b.call("view_ok", vec![StagedArg::local_ref(&t)])?;
+        b.if_else(valid, |b| b.sink_emit(t.get()), |b| b.sink_overflow())?;
+        b.ret(V::u32(1))
+    })
+    .unwrap();
+    m.meta.view = true;
+    m.funcs.retain(|f| f.name != "successors");
+    m.funcs.extend(view.finish().unwrap().funcs);
+    let low = warpspec_lir::lower_module(
+        warpspec_lir::verify(m).unwrap(),
+        "counter_view",
+        Dialect::Cuda,
+    )
+    .unwrap();
     assert!(low.meta.view && !low.meta.view_init_error);
     let model = Model {
         meta: low.meta,
@@ -221,7 +254,7 @@ fn compiles_a_generated_model_with_a_view() {
     let Some(nvrtc) = nvrtc() else { return };
     let (real, virt) = targets(&nvrtc);
     let ptx = nvrtc
-        .compile(&src, "view_record.cu", &options(&virt))
+        .compile(&src, "counter_view.cu", &options(&virt))
         .unwrap_or_else(|e| panic!("NVRTC {:?} at {}: {e}", nvrtc.version, nvrtc.path))
         .ptx
         .expect("a virtual architecture yields PTX");
@@ -230,7 +263,7 @@ fn compiles_a_generated_model_with_a_view() {
     }
     assert_no_calls(&ptx);
     let cubin = nvrtc
-        .compile(&src, "view_record.cu", &options(&real))
+        .compile(&src, "counter_view.cu", &options(&real))
         .unwrap()
         .cubin
         .expect("a real architecture yields a CUBIN");
@@ -357,12 +390,36 @@ fn refuses_a_target_nvrtc_does_not_support() {
 /// successors with their cursors, and the walks rank a pruned failure against the kept ones
 #[test]
 fn compiles_a_model_that_checks_its_pruned_states() {
-    let Some(nvrtc) = nvrtc() else { return };
-    let (_, virt) = targets(&nvrtc);
-    for name in ["trace_pruned", "trace_pruned_init", "lm_c6"] {
-        let low = warpspec_gen::fixtures::gpu(name, warpspec_lir::Dialect::Cuda)
-            .unwrap_or_else(|b| panic!("{name}: {b}"));
+    let compiler = nvrtc();
+    for (name, init, next, init_codes) in [
+        ("PrunedStep", "x = 0", "x' = (x + 1) % 4", &[][..]),
+        ("PrunedInit", "x \\in 0..3", "x' = (x + 1) % 3", &[1]),
+        ("PrunedBoth", "x \\in 0..3", "x' = (x + 1) % 4", &[1]),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == {init}\nNext == {next}\nSmall == x < 3\nInv == x # 3\n===="
+        );
+        let fixture = pipeline::Fixture::load(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\n",
+        )
+        .unwrap();
+        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let package = fixture
+            .compile(request, Default::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let low = warpspec_lir::lower_module(
+            package.lir().expect("verdict module").clone(),
+            name,
+            Dialect::Cuda,
+        )
+        .unwrap_or_else(|b| panic!("{name}: {b}"));
+        let codes = low.meta.pruned.codes().expect("checked pruned states");
+        assert_eq!(codes.init, init_codes, "{name}");
         assert!(low.code.contains(".pruned("), "{name}");
+        let Some(nvrtc) = &compiler else { continue };
+        let (_, virt) = targets(nvrtc);
         let model = Model {
             meta: low.meta,
             cu: low.code,

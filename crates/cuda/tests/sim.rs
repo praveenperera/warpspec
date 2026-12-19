@@ -4,6 +4,11 @@
 //! Skipped with a note where no NVRTC is installed or no device runs the kernels;
 //! lir/tests/cuda_host.rs checks the same walks built for the host everywhere
 
+#[path = "../../../tests/support/pipeline.rs"]
+mod pipeline;
+
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+
 use warpspec_cuda::compile::{compile_program, options};
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
 use warpspec_cuda::search::SearchError;
@@ -24,8 +29,35 @@ fn nvrtc() -> Option<Nvrtc> {
 
 fn lowered(name: &str) -> Model {
     // with the checks on the states a constraint prunes, as the CPU runner walks them
-    let low =
-        warpspec_gen::fixtures::gpu(name, Dialect::Cuda).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let fixture = match name {
+        "trace_diehard" => pipeline::Fixture::load(
+            "DieHard",
+            include_str!("../../gen/fixtures/examples/DieHard.tla"),
+            include_str!("../../gen/fixtures/examples/DieHard.cfg"),
+        ),
+        "ewd998_n3" => pipeline::Fixture::load(
+            "EWD998",
+            include_str!("../../../specs/ewd998/EWD998.tla"),
+            include_str!("../../../specs/ewd998/EWD998_N3_safety.cfg"),
+        ),
+        "trace_deadlock" => pipeline::Fixture::load(
+            "TraceDeadlock",
+            include_str!("../../../specs/regress/TraceDeadlock.tla"),
+            include_str!("../../../specs/regress/TraceDeadlock.cfg"),
+        ),
+        _ => panic!("unknown simulation model: {name}"),
+    }
+    .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let package = fixture
+        .compile(request, Default::default())
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let low = warpspec_lir::lower_module(
+        package.lir().expect("verdict module").clone(),
+        name,
+        Dialect::Cuda,
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"));
     Model {
         meta: low.meta,
         cu: low.code,
