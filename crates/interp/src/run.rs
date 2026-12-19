@@ -499,6 +499,29 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.startup_output().prints.clone()
     }
 
+    /// Whether TLC's message stream needs the original runtime during search
+    ///
+    /// A compiled claim has no temporal transcript or ordered effects. The JVM property
+    /// store that governs action composition and runtime lookups also stays on this machine
+    pub fn needs_tlc_runtime(&self) -> bool {
+        if self.phase.started.plan.is_some()
+            || matches!(self.snapshot(), Err(CompileDecline::ActionSplit))
+        {
+            return true;
+        }
+        let runtime = |e: &Expr| match &e.kind {
+            ExprKind::Compose(..) => true,
+            ExprKind::Builtin(b, _) => b.impure(),
+            _ => false,
+        };
+        let hit = ops_reaching_pred(self.prog.hir.ops.defs(), &runtime);
+        self.prog
+            .plan
+            .checked_exprs()
+            .chain(self.prog.prop_parts.iter().map(|p| p.expr()))
+            .any(|e| expr_reaches_pred(e, &hit, &runtime))
+    }
+
     /// Bind a detached projection only if this machine ran its startup
     pub fn bind_input<'s>(&self, input: &'s CompilerInput<'s>) -> Option<BoundInput<'run, 's>> {
         input

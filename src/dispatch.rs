@@ -178,6 +178,10 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             }
             StartupOutcome::Ready(ready) => {
                 startup_prints = ready.startup_prints();
+                // the TLC protocol needs the run's own events, not just a compiled verdict
+                if output.tlc.is_some() && ready.needs_tlc_runtime() {
+                    return interpret(ready, None, &mut output);
+                }
                 eligibility::dispatch(
                     ready,
                     r.backend,

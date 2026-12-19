@@ -133,6 +133,55 @@ Next == x' = x
 }
 
 #[test]
+fn runtime_events_survive_compiled_cpu_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("ReadJvm");
+    fs::write(
+        spec.with_extension("tla"),
+        r#"---- MODULE ReadJvm ----
+EXTENDS TLC
+VARIABLE x
+Init == x = TLCGet("-Dtest.option")
+Next == UNCHANGED x
+Inv == x = "from-env"
+===="#,
+    )
+    .unwrap();
+    fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for cpu in ["jit", "rustc"] {
+        let out = command()
+            .env("WARPSPEC_CPU_BACKEND", cpu)
+            .env("JAVA_TOOL_OPTIONS", "-Dtest.option=from-env")
+            .args(["java", "tlc2.TLC", "-tool"])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert!(frames(&out, 0).contains(&(2193, 0)));
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("2 states generated, 1 distinct states found, 0 states left on queue.")
+        );
+
+        let out = command()
+            .env("WARPSPEC_CPU_BACKEND", cpu)
+            .args(["tlc", "-tool", "tests/specs/tlc/PostLiveStats"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(13));
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("1: Back to state: <Next>\n\n@!@!@ENDMSG 2122 @!@!@\n3\n2\n")
+        );
+    }
+}
+
+#[test]
 fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
     for args in [
         &["-workers", "0"][..],
