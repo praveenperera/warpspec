@@ -10,6 +10,14 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use warpspec_abi::wire::claim::{ExitClaim, Request};
 use warpspec_host::{EXIT_REQUEST_ENV, HOST_VERSION, HostExit, Registers, SeenStates};
 
+// the dispatcher does not run models in-process yet, so only the tests reach these runners
+#[allow(dead_code)]
+#[path = "runner/jit.rs"]
+pub mod jit;
+#[allow(dead_code)]
+#[path = "runner/native.rs"]
+pub mod native;
+
 // remote derivation keeps the host independent of serde's derive dependency
 #[derive(Deserialize)]
 #[serde(
