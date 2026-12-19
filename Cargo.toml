@@ -135,6 +135,7 @@ default = ["metal"]
 metal = ["dep:warpspec-metal"]
 
 [dependencies]
+tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 color-eyre = "0.6"
 serde = { version = "1", features = ["derive"] }
@@ -206,6 +207,5 @@ warpspec-ptx = { workspace = true }
 # seals Metal models on every host, so tests/metal_package.rs checks the runner's refusals
 # where only the model metadata builds
 warpspec-metal = { workspace = true }
-tempfile = "3"
 # validates the --json reports against docs/schema/check-v1.json, offline
 jsonschema = { version = "0.56", default-features = false }

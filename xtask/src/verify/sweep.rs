@@ -1,4 +1,4 @@
-//! `cargo xtask verify sweep-check`: checks every corpus model warpspec-gen accepts against
+//! `cargo xtask verify sweep-check`: checks every corpus model warpspec accepts against
 //! TLC. Generates each into `model/sweep/`, builds the host with the sweep feature in small
 //! batches, runs the generated CPU checker and writes `results/gen/sweep-check.tsv`
 
@@ -240,6 +240,12 @@ struct Sweep<'a> {
 struct Generated {
     name: String,
     cfg: String,
+    manifest: Generation,
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct Generation {
+    skip_liveness: bool,
 }
 
 enum Built {
@@ -270,7 +276,8 @@ impl Sweep<'_> {
             .ok_or_else(|| eyre!("{cfg}: spec has no name"))?;
         let run = |extra: &[&str]| -> Result<util::Captured> {
             let mut cmd = Command::new(&self.opts.gen_bin);
-            cmd.arg(spec)
+            cmd.arg("__gen")
+                .arg(spec)
                 .arg(&m.cfg)
                 .arg(self.out_dir.join(format!("{name}.rs")));
             // left out unless widening, since an explicit --int-bits also lets an
@@ -283,11 +290,17 @@ impl Sweep<'_> {
             util::capture_now(&mut cmd)
         };
         let mut c = run(&[])?;
-        if !c.status.success() && c.both().contains("--skip-liveness") {
-            c = run(&["--skip-liveness"])?;
+        // a temporal check can be declined without a command-line hint
+        if !c.status.success() {
+            let safety = run(&["--skip-liveness"])?;
+            if safety.status.success() {
+                c = safety;
+            }
         }
         if c.status.success() {
+            let manifest = self.out_dir.join(format!("{name}.manifest.json"));
             return Ok(Ok(Generated {
+                manifest: serde_json::from_slice(&fs::read(manifest)?)?,
                 name,
                 cfg: cfg.to_string(),
             }));
@@ -448,9 +461,7 @@ impl Sweep<'_> {
             return Ok(timed_out());
         };
         let (got, summary) = parse_run(c.status.success(), &c.stdout, &c.both(), 120)?;
-        let head = fs::read_to_string(self.out_dir.join(format!("{}.rs", g.name)))?;
-        let safety_only =
-            self.opts.spill.is_some() || util::first_chars(&head, 4000).contains("SAFETY ONLY");
+        let safety_only = self.opts.spill.is_some() || g.manifest.skip_liveness;
         let (expected, verdict) = judge(&oracle, &got, safety_only);
         let verdict = sound(
             self.catalog.get(&g.cfg)?,
@@ -646,4 +657,34 @@ pub fn sweep_check(root: &Path, opts: &SweepOpts) -> Result<Vec<CheckRow>> {
     }
 
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Generation, Got, Oracle, Outcome, judge};
+    use crate::{util::Counts, verify::Source};
+
+    #[test]
+    fn manifest_distinguishes_a_safety_run_from_a_missed_liveness_failure() {
+        let oracle = Oracle {
+            source: Source::Manifest,
+            outcome: Outcome::LivenessFailure(None),
+        };
+        let got = Got::Success(Counts {
+            distinct: 2,
+            generated: 3,
+            depth: 2,
+        });
+        for (json, expected) in [
+            (
+                r#"{"skip_liveness":true}"#,
+                "SAFETY ONLY (TLC: liveness failure)",
+            ),
+            (r#"{"skip_liveness":false}"#, "FAIL"),
+        ] {
+            let manifest: Generation = serde_json::from_str(json).unwrap();
+            assert_eq!(judge(&oracle, &got, manifest.skip_liveness).1, expected);
+        }
+        assert!(serde_json::from_str::<Generation>("{}").is_err());
+    }
 }

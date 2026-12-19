@@ -194,24 +194,24 @@ pub enum BuildCmd {
 /// `cargo xtask gen`
 #[derive(Debug, Subcommand)]
 pub enum GenCmd {
-    /// Regenerate every model/gen/*.rs from the specs and cfgs
+    /// Verify built-in kernel snapshots against their specs and cfgs
     Models {
-        /// Use this generator instead of building gen/
+        /// External warpspec-gen with --inline support, for --out or --check
         #[arg(long)]
         gen_bin: Option<PathBuf>,
         /// The generator's cargo target directory
         #[arg(long, env = "GEN_TARGET")]
         target_dir: Option<PathBuf>,
-        /// Write into this directory instead of model/gen
+        /// Export the fixtures or external generator output to a separate directory
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Generate into a scratch directory and fail on any file that differs from model/gen
+        /// With --gen-bin, compare generated files against model/gen in scratch space
         #[arg(long)]
         check: bool,
     },
     /// Run the generator on every corpus model and write results/gen/sweep.tsv
     Sweep {
-        /// The generator binary
+        /// The warpspec CLI binary
         #[arg(long, env = "SWEEP_GEN")]
         gen_bin: Option<PathBuf>,
         /// The output file (default results/gen/sweep.tsv)
@@ -224,7 +224,7 @@ pub enum GenCmd {
     /// Emit every exhaustive corpus model and regression fixture the CUDA lowering takes as
     /// direct PTX (warpspec-ptx) and assemble it with ptxas; writes results/gen/ptx-sweep.tsv
     PtxSweep {
-        /// The generator binary
+        /// The warpspec CLI binary
         #[arg(long, env = "SWEEP_GEN")]
         gen_bin: Option<PathBuf>,
         /// ptxas
@@ -510,7 +510,7 @@ pub struct SweepArgs {
     /// Check these comma-separated cfg paths instead
     #[arg(long, env = "SWEEP_CFGS", value_delimiter = ',')]
     pub cfgs: Option<Vec<String>>,
-    /// The generator binary
+    /// The warpspec CLI binary
     #[arg(long, env = "SWEEP_GEN")]
     pub gen_bin: Option<PathBuf>,
     /// The prefix of the per-slot cargo target directories

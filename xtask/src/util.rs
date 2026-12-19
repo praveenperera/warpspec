@@ -61,9 +61,9 @@ pub fn cache_dir() -> Result<PathBuf> {
     Ok(home()?.join(".cache/tla-gpu"))
 }
 
-/// The default generator binary, built by `cargo xtask gen models`
+/// The CLI for corpus sweeps, distinct from the built-in fixture generator
 pub fn default_gen_bin() -> Result<PathBuf> {
-    Ok(cache_dir()?.join("target-gen/release/warpspec-gen"))
+    Ok(cache_dir()?.join("target-gen/release/warpspec"))
 }
 
 /// The CommunityModules library every generator run gets as `--lib`

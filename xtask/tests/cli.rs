@@ -964,3 +964,30 @@ fn commit_checks_include_file_rules() {
         assert!(text(&out.stderr).contains(&format!("PR title:1: [{}]", name.to_lowercase())));
     }
 }
+
+#[test]
+fn gen_models_exports_only_the_verified_kernel_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo();
+    let output = xtask(
+        &[
+            "--root",
+            root.to_str().unwrap(),
+            "gen",
+            "models",
+            "--check",
+            "--out",
+            tmp.path().to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), GEN_MODELS.len());
+    for model in GEN_MODELS {
+        let name = format!("{}.rs", model.name);
+        assert_eq!(
+            fs::read(tmp.path().join(&name)).unwrap(),
+            fs::read(root.join("model/gen").join(name)).unwrap()
+        );
+    }
+}

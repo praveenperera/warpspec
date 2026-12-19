@@ -11,7 +11,7 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/oxide-setup.sh` | `cargo xtask build oxide-setup` |
 | `scripts/build-ptx.sh [ARCH]` | `cargo xtask build ptx [ARCH]` |
 | `scripts/build-gpu.sh` | `cargo xtask build gpu` |
-| `scripts/gen_models.sh` | `cargo xtask gen models` (`--check` diffs against `model/gen` instead of writing) |
+| `scripts/gen_models.sh` | `cargo xtask gen models --check` verifies the built-in kernel snapshots |
 | `scripts/gen_sweep.py` | `cargo xtask gen sweep` |
 | `scripts/sweep_check.py` | `cargo xtask verify sweep-check` (`SWEEP_*` variables or `--cfgs`, `--jobs`, ...) |
 | `scripts/trace_check.py` | `cargo xtask verify traces` (`TRACE_CFGS`, `TRACE_TSV`) |
@@ -594,3 +594,15 @@ The bundle holds the host, `ptx/verify_shard_<k>.ptx`, `expected.tsv` (with each
 shard), `shards.tsv`, the source tree and this xtask binary, so the GPU box needs no Rust
 toolchain: `gpu-run` loads each model's shard through the host's `TLAGPU_PTX` variable,
 then runs the suite's gencheck, kvs, sym and genpc phases on the embedded base PTX.
+
+## Built-in kernel models
+
+`cargo xtask gen models` and `cargo xtask gen models --check` verify the files in
+`model/gen` against `model/builtins.sha256`. Each digest covers the catalog options,
+the spec and its imports, the configuration and the Rust snapshot. These fixtures
+use the built-in kernel interface, not the CLI's standalone runner output.
+
+Use `--out DIR` to export verified snapshots. To compare a standalone fixture
+generator that accepts `SPEC CFG OUT --inline`, use `--gen-bin PATH --check`.
+Use `--gen-bin PATH --out DIR` for new candidates. Neither command writes to
+`model/gen`. The corpus sweeps use the warpspec CLI instead.

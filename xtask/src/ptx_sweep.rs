@@ -71,7 +71,7 @@ fn one_line(text: &str) -> String {
 fn sweep_one(opts: &PtxSweepOpts, model: &util::ManifestModel, k: usize) -> Result<Outcome> {
     let dir = opts.work.join(format!("{k:04}"));
     fs::create_dir_all(&dir)?;
-    let (rs, cu) = (dir.join("model.rs"), dir.join("model.cu"));
+    let rs = dir.join("model.rs");
     let spec_dir = model
         .spec
         .parent()
@@ -80,26 +80,28 @@ fn sweep_one(opts: &PtxSweepOpts, model: &util::ManifestModel, k: usize) -> Resu
         .spec
         .file_name()
         .ok_or_else(|| eyre!("{}: spec path has no file name", model.cfg_path))?;
-    let mut cmd = Command::new(&opts.gen_bin);
-    cmd.arg(spec_name)
-        .arg(&model.cfg)
-        .arg(&rs)
-        .arg("--skip-liveness")
-        .arg("--emit-cuda")
-        .arg(&cu)
-        .current_dir(spec_dir);
-    match capture(&mut cmd, Some(opts.timeout))? {
-        Waited::TimedOut => {
-            return Ok(Outcome::NoModel(format!(
-                "timed out after {}s",
-                opts.timeout.as_secs()
-            )));
+    let generate = |out: &Path, targets: &str| {
+        let mut cmd = Command::new(&opts.gen_bin);
+        cmd.arg("__gen")
+            .arg(spec_name)
+            .arg(&model.cfg)
+            .arg(out)
+            .args(["--skip-liveness", "--target", targets])
+            .current_dir(spec_dir);
+        capture(&mut cmd, Some(opts.timeout))
+    };
+    let timeout = || Outcome::NoModel(format!("timed out after {}s", opts.timeout.as_secs()));
+    match generate(&rs, "gpu-lir,cuda")? {
+        Waited::TimedOut => return Ok(timeout()),
+        Waited::Done(c) if !c.status.success() => {
+            // only a successful CPU compile distinguishes a GPU refusal from no model
+            return Ok(match generate(Path::new("/dev/null"), "rust")? {
+                Waited::TimedOut => timeout(),
+                Waited::Done(cpu) if cpu.status.success() => Outcome::NotLowerable,
+                Waited::Done(cpu) => Outcome::NoModel(one_line(&cpu.both())),
+            });
         }
-        Waited::Done(c) if !c.status.success() => return Ok(Outcome::NoModel(one_line(&c.both()))),
         Waited::Done(_) => {}
-    }
-    if !cu.is_file() {
-        return Ok(Outcome::NotLowerable);
     }
     let module = warpspec_lir::wire::read_gpu(&rs).map_err(|e| eyre!("{e}"))?;
     let wide = module.widest_int() > 64;
@@ -184,4 +186,54 @@ pub fn ptx_sweep(root: &Path, opts: &PtxSweepOpts) -> Result<bool> {
         opts.tsv.display()
     ));
     Ok(failed == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Outcome, PtxSweepOpts, sweep_one};
+    use crate::util::ManifestModel;
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    #[test]
+    fn a_cpu_only_model_is_not_a_failed_ptx_emission_or_missing_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("gen");
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$7" in
+    gpu-lir,cuda) touch gpu-requested; exit 1 ;;
+    rust) test -f gpu-requested && test "$2" = cpu.tla ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = PtxSweepOpts {
+            gen_bin: bin,
+            ptxas: "unused".into(),
+            archs: vec![],
+            timeout: Duration::from_secs(5),
+            tsv: "unused".into(),
+            work: tmp.path().into(),
+        };
+        let run = |name: &str| {
+            let model = ManifestModel {
+                cfg_path: "M.cfg".into(),
+                spec: tmp.path().join(name),
+                cfg: tmp.path().join("M.cfg"),
+                exhaustive: true,
+                result: None,
+                evaluation: None,
+                untraced: None,
+                counts: None,
+                distinct_text: None,
+                sound: None,
+            };
+            sweep_one(&opts, &model, 0).unwrap()
+        };
+        assert!(matches!(run("cpu.tla"), Outcome::NotLowerable));
+        assert!(matches!(run("missing.tla"), Outcome::NoModel(_)));
+    }
 }

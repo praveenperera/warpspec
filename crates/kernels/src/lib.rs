@@ -13,7 +13,8 @@
 //! With the compact visited set (store/src/cset.rs) that table is cleared every level and only
 //! deduplicates the level; a filter kernel then drops the candidates the compact set
 //! already holds, and an insert kernel adds the rest to it
-#![no_std]
+// the host build also checks the generated trace decoders, which use std
+#![cfg_attr(target_arch = "nvptx64", no_std)]
 
 #[cfg(feature = "builtin-models")]
 use cuda_device::atomic::DeviceAtomicU32;

@@ -64,10 +64,15 @@ impl Tree {
         embedded::HASH
     }
 
+    /// Whether this binary includes the standalone runner sources
+    pub fn embedded() -> bool {
+        embedded::EMBEDDED
+    }
+
     /// The tree under `base`, written there unless an identical one already is; refuses a
     /// directory under the tree's name that holds anything else
     pub fn extract(base: &Path) -> Result<Self> {
-        ensure!(embedded::EMBEDDED, NOT_EMBEDDED);
+        ensure!(Self::embedded(), NOT_EMBEDDED);
         let files = files()?;
         let parent = std::path::absolute(base)
             .wrap_err("resolve the runtime directory")?

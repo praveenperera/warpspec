@@ -214,3 +214,13 @@ fn a_probe_module_that_calls_the_checkers_runtime_is_not_compiled() {
         "module: a probe performs no effect, and the model calls the checker's runtime"
     );
 }
+
+#[test]
+fn older_images_are_not_admitted_as_full_checks() {
+    let (artifact, _) = round_trip(module("inv_bound_kept"));
+    let mut bytes = artifact.encode(b"key").unwrap();
+    let start = warpspec_cranelift::wscode::MAGIC.len();
+    let old = warpspec_cranelift::wscode::FORMAT - 1;
+    bytes[start..start + 4].copy_from_slice(&old.to_le_bytes());
+    assert!(decode(&bytes, b"key").is_err());
+}

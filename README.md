@@ -44,7 +44,7 @@ npm i -g warpspec
 npx warpspec check Spec.tla
 ```
 
-No Java, Rust, or CUDA toolkit needed. Apple silicon GPUs require macOS 15+. Run `warpspec doctor` to check what your machine supports.
+No Java, Rust, or CUDA toolkit needed. Apple silicon GPUs require macOS 15+. Run `warpspec doctor` to check CPU support and cached code without writing files.
 
 For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. `install.sh --skill-dir DIR` installs the [agent skill](skills/warpspec/SKILL.md).
 
@@ -103,7 +103,8 @@ warpspec sany Spec.tla                               # parse and check without J
 warpspec pcal -wf Spec.tla                           # translate PlusCal without Java
 warpspec conform Spec.tla Spec.cfg run.jsonl         # check a JSONL trace against a spec
 warpspec java -cp tla2tools.jar tlc2.TLC Spec.tla    # drop-in shim for java TLA+ scripts
-warpspec cache status                                # inspect or clean the model cache
+warpspec gen Spec.tla Spec.cfg Out.rs                # write a Rust model and its manifest
+warpspec cache status                                # inspect managed cache entries
 warpspec upgrade                                     # update to the latest release
 ```
 

@@ -110,6 +110,14 @@ impl JitRun {
     /// drivers take, or a request whose width, deadlock, liveness or search disagrees with the
     /// package
     pub fn new(package: &CompiledPackage, request: &Request) -> Result<Self, JitError> {
+        Self::with_image(package, request, || None)
+    }
+
+    pub(crate) fn with_image(
+        package: &CompiledPackage,
+        request: &Request,
+        image: impl FnOnce() -> Option<warpspec_cranelift::wscode::Artifact>,
+    ) -> Result<Self, JitError> {
         let target = package.request().target();
         if !matches!(target, CompileTarget::Cpu(_)) {
             return Err(JitError::Target(target));
@@ -132,7 +140,12 @@ impl JitRun {
         Admission::check(checks, request).map_err(JitError::Refused)?;
         let CpuLowered { meta, .. } =
             lower_cpu_module(m.clone(), name).map_err(JitError::Lowering)?;
-        let model = Arc::new(JitModel::compile(m, &meta, package.layout().clone())?);
+        let model = Arc::new(JitModel::compile(
+            m,
+            &meta,
+            package.layout().clone(),
+            image(),
+        )?);
         let tables = Tables::new(&model, &meta)?;
         Ok(Self {
             tables,
@@ -200,15 +213,25 @@ struct JitModel {
 }
 
 impl JitModel {
-    fn compile(m: &VerifiedModule, meta: &ModelMeta, layout: Layout) -> Result<Self, JitError> {
+    fn compile(
+        m: &VerifiedModule,
+        meta: &ModelMeta,
+        layout: Layout,
+        image: Option<warpspec_cranelift::wscode::Artifact>,
+    ) -> Result<Self, JitError> {
         let compile = JitError::Compile;
         // one runtime and one arena for the search, its trace walks and its liveness atoms, so
         // a handle means the same value to each
         let hosts = Hosts::new(m, meta.runtime.is_some().then(runtime));
-        let compiled = warpspec_cranelift::CompiledModel::compile_in(m, &hosts).map_err(compile)?;
+        let (compiled, live) = match image {
+            Some(image) => (image.model.load_in(&hosts).map_err(compile)?, image.live),
+            None => (
+                warpspec_cranelift::CompiledModel::compile_in(m, &hosts).map_err(compile)?,
+                LiveImage::compile(m).map_err(compile)?,
+            ),
+        };
         let traced = TracedModel::compile_with(m, &hosts).map_err(compile)?;
-        let live = LiveImage::compile(m)
-            .map_err(compile)?
+        let live = live
             .map(|l| l.load_in(&hosts))
             .transpose()
             .map_err(compile)?;

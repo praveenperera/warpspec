@@ -1,4 +1,4 @@
-//! The generator runs: `cargo xtask gen models` regenerates `model/gen/`, and `cargo xtask
+//! The generator runs: `cargo xtask gen models` checks `model/gen/`, and `cargo xtask
 //! gen sweep` tries every corpus model and writes `results/gen/sweep.tsv`
 
 use std::fs;
@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, eyre};
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use warpspec_syntax::{Library, check_file};
 
 use crate::util::{self, Waited, capture, merged_now, py_splitlines, py_strip, say, strip_ansi};
 
@@ -17,55 +19,146 @@ use crate::util::{self, Waited, capture, merged_now, py_splitlines, py_strip, sa
 mod catalog;
 pub use catalog::{GEN_MODELS, GenModel};
 
-/// The standalone generator is no longer part of the workspace
-pub fn build_generator(_root: &Path, _target: &Path) -> Result<PathBuf> {
-    bail!("the standalone generator was removed; supply an external generator binary")
+/// Build the CLI that owns the verified generator
+pub fn build_generator(root: &Path, target: &Path) -> Result<PathBuf> {
+    let target = util::absolute(target)?;
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--bin",
+            "warpspec",
+            "--target-dir",
+        ])
+        .arg(&target)
+        .status()?;
+    if !status.success() {
+        bail!("build warpspec: {status}")
+    }
+    Ok(target
+        .join("release")
+        .join(format!("warpspec{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Where `gen models` writes and what it does with the files
 #[derive(Clone, Debug)]
 pub struct ModelsOpts {
-    /// The generator; built from `gen/` into `target` when absent
+    /// An external inline generator for a separate comparison or output tree
     pub gen_bin: Option<PathBuf>,
     /// The generator's cargo target directory (`GEN_TARGET`)
     pub target: PathBuf,
-    /// Write into this directory instead of `model/gen`
+    /// Write into this directory outside `model/gen`
     pub out: Option<PathBuf>,
     /// Generate into a scratch directory and fail on any file that differs from `model/gen`
     pub check: bool,
 }
 
-/// `cargo xtask gen models`: regenerates every `model/gen/*.rs`; a model the generator now
-/// refuses fails the run rather than keeping its old file. Returns whether every model
-/// generated (and, with `check`, matched)
+/// The kernel fixtures include a trace ABI and inline expansion the CLI does not
+/// regenerate. Bind each snapshot to its sources, configuration and catalog options
+fn snapshots(root: &Path, committed: &Path) -> Result<()> {
+    let mut records = String::new();
+    for g in GEN_MODELS {
+        let source = root.join("specs").join(g.dir);
+        let staged = g.stage_sources(&source)?;
+        let dir = staged.as_ref().map_or(source.as_path(), TempDir::path);
+        let checked = check_file(
+            &dir.join(g.spec),
+            &Library::new(vec![
+                root.join("crates/modules/CommunityModules"),
+                root.join("crates/modules/tlapm"),
+                root.join("crates/modules/tla2tools"),
+            ]),
+        );
+        if !checked.accepted() {
+            bail!(
+                "{}: cannot resolve fixture sources: {:?}",
+                g.name,
+                checked.errors()
+            );
+        }
+        let mut hash = Sha256::new();
+        let mut field = |part: &[u8]| {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        };
+        for arg in [g.dir, g.spec, g.cfg]
+            .into_iter()
+            .chain(g.extra.iter().copied())
+        {
+            field(arg.as_bytes());
+        }
+        for module in checked.sources() {
+            field(module.name.as_bytes());
+            field(module.text.as_bytes());
+        }
+        field(&fs::read(dir.join(g.cfg))?);
+        field(&fs::read(committed.join(format!("{}.rs", g.name)))?);
+        records.push_str(&format!("{:x}  {}.rs\n", hash.finalize(), g.name));
+    }
+    let expected = fs::read_to_string(root.join("model/builtins.sha256"))?;
+    if expected != records {
+        for (g, record) in GEN_MODELS.iter().zip(records.lines()) {
+            if !expected.lines().any(|line| line == record) {
+                eprintln!("changed kernel fixture or inputs: {}", g.name);
+            }
+        }
+        bail!("built-in fixtures do not match model/builtins.sha256");
+    }
+    for entry in fs::read_dir(committed)? {
+        let name = entry?.file_name();
+        if !GEN_MODELS
+            .iter()
+            .any(|g| name == format!("{}.rs", g.name).as_str())
+        {
+            bail!("unexpected entry in model/gen: {}", name.to_string_lossy());
+        }
+    }
+    Ok(())
+}
+
+/// Check the built-in kernel fixtures or run a separate, compatible fixture generator
 pub fn models(root: &Path, opts: &ModelsOpts) -> Result<bool> {
-    let bin = match &opts.gen_bin {
-        Some(b) => util::absolute(b)?,
-        None => build_generator(root, &opts.target)?,
-    };
     let committed = root.join("model/gen");
+    let Some(bin) = &opts.gen_bin else {
+        snapshots(root, &committed)?;
+        if let Some(out) = &opts.out {
+            fs::create_dir_all(out)?;
+            if out.canonicalize()?.starts_with(committed.canonicalize()?) {
+                bail!("output must be outside model/gen");
+            }
+            for g in GEN_MODELS {
+                let file = format!("{}.rs", g.name);
+                util::copy(&committed.join(&file), &out.join(file))?;
+            }
+        }
+        say(&format!(
+            "{} built-in model snapshots verified",
+            GEN_MODELS.len()
+        ));
+        return Ok(true);
+    };
+    let bin = util::absolute(bin)?;
     let out = match (&opts.out, opts.check) {
         (Some(o), _) => util::absolute(o)?,
-        (None, true) => opts.target.join("gen-models-check"),
-        (None, false) => committed.clone(),
+        (None, true) => util::absolute(&opts.target)?.join("gen-models-check"),
+        (None, false) => bail!("an external generator requires --out or --check"),
     };
-    if opts.check && out == committed {
-        bail!("--check compares against model/gen, so it can't write there");
-    }
-
     fs::create_dir_all(&out)?;
+    if out.canonicalize()?.starts_with(committed.canonicalize()?) {
+        bail!("the built-in kernel snapshots cannot be overwritten");
+    }
     let mut failed = false;
     for g in GEN_MODELS {
         let source = root.join("specs").join(g.dir);
         let staged = g.stage_sources(&source)?;
         let mut cmd = Command::new(&bin);
-        // the committed models keep the `--inline` ablation, which the kernels' expand_inline
-        // and the hand-versus-generated benchmarks run
         cmd.args([g.spec, g.cfg])
             .arg(out.join(format!("{}.rs", g.name)))
             .arg("--inline")
-            .args(g.extra)
-            .current_dir(staged.as_ref().map_or(source.as_path(), TempDir::path));
+            .args(g.extra);
+        cmd.current_dir(staged.as_ref().map_or(source.as_path(), TempDir::path));
         let (status, log) = merged_now(&mut cmd)?;
         // as `log=$(...)` did: trailing newlines go, and an empty log is one empty line
         let log = log.trim_end_matches('\n');
@@ -209,7 +302,8 @@ pub fn sweep(root: &Path, gen_bin: &Path, out: &Path, limit: Duration) -> Result
                 .file_name()
                 .ok_or_else(|| eyre!("{}: spec path has no file name", model.cfg_path))?;
             let mut cmd = Command::new(&gen_bin);
-            cmd.arg(spec_name)
+            cmd.arg("__gen")
+                .arg(spec_name)
                 .arg(&model.cfg)
                 .arg("/dev/null")
                 .arg("--skip-liveness")
