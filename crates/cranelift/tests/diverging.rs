@@ -3,19 +3,20 @@
 //! operand, a condition, a select, a `&&` or an emitted state, and whether or not the
 //! function's end is reachable
 
+#[path = "support/ir.rs"]
+pub mod ir;
+
 use warpspec_cranelift::{CompiledModel, compile_functions};
 
 use warpspec_lir::{
     VerifiedModule,
-    build::{ModuleBuilder, StagedVal as V},
+    build::StagedVal as V,
     ir::{Int, Pass, Ty},
     verify,
 };
 
 fn model() -> VerifiedModule {
-    let mut base = warpspec_gen::fixtures::width(1).into_module();
-    let mut m = ModuleBuilder::new();
-    m.set_init(1, vec![0], 1);
+    let mut m = ir::base();
     let u = Ty::Int(Int::U64);
     m.func("div", u.clone(), false, |f| {
         let mut b = f.body();
@@ -72,9 +73,7 @@ fn model() -> VerifiedModule {
         b.ret(V::u32(0))
     })
     .unwrap();
-    base.funcs.retain(|f| f.name != "successors");
-    base.funcs.extend(m.finish().unwrap().funcs);
-    verify(base).expect("a well-formed module")
+    verify(m.finish().unwrap()).expect("a well-formed module")
 }
 
 const NAMES: [&str; 6] = [

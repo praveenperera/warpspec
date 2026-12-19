@@ -4,61 +4,52 @@
 //! back only as a probe, and a verdict reader refuses it, as a probe reader refuses a verdict
 //! model's
 
-use warpspec_gen::fixtures::{module, probe};
+#[path = "support/ir.rs"]
+pub mod ir;
 
-use warpspec_cranelift::bfs::{self, Counts, ProbeCounts, ProbeEnd};
-use warpspec_cranelift::wscode::{Artifact, ProbeArtifact};
-use warpspec_cranelift::{LiveImage, ModelImage, ProbeImage, StateBuf};
+#[path = "support/source.rs"]
+pub mod source;
 
-/// `bytes` read back under `key`
-fn decode(bytes: &[u8], key: &[u8]) -> Result<Artifact, String> {
-    // SAFETY: every file these tests read is one this build just wrote, or a damaged copy that
-    // the checks refuse
-    unsafe { Artifact::decode(bytes, key) }
-}
+#[path = "support/images.rs"]
+mod images;
 
-/// The model compiled, written out and read back
-fn round_trip(name: &str) -> (Artifact, Artifact) {
-    let m = module(name);
-    let built = Artifact {
-        model: ModelImage::compile(&m, false).expect("compile"),
-        live: LiveImage::compile(&m).expect("compile the liveness atoms"),
-    };
-    let bytes = built.encode(b"key").expect("encode");
-    let read = decode(&bytes, b"key").expect("read back");
-    (built, read)
-}
+use images::{decode, decode_probe, purpose_at, round_trip};
+use source::module;
+use warpspec_cranelift::bfs::{Counts, ProbeCounts, ProbeEnd};
+use warpspec_cranelift::wscode::Artifact;
+use warpspec_cranelift::{ModelImage, ProbeImage, StateBuf};
 
 #[test]
 fn a_loaded_file_searches_as_the_compiled_model() {
-    let (built, read) = round_trip("ewd998big_n2");
-    assert_eq!(built, read);
-    let fresh = built.model.load(None).expect("load");
-    let loaded = read.model.load(None).expect("load the file");
-    let want = Counts {
-        distinct: 16_354,
-        generated: 83_308,
-        depth: 35,
-        stop: None,
-    };
-    assert_eq!(bfs::search(&fresh), want);
-    assert_eq!(bfs::search(&loaded), want);
-    // the same entry points on the same state
-    let init = &loaded.meta().init[..loaded.words()];
-    let (mut a, mut b) = (StateBuf::new(loaded.words()), StateBuf::new(loaded.words()));
-    assert_eq!(
-        fresh.successors(init, &mut a),
-        loaded.successors(init, &mut b)
+    images::verdict(
+        module("inv_bound_kept"),
+        Counts {
+            distinct: 4,
+            generated: 5,
+            depth: 4,
+            stop: None,
+        },
     );
-    assert_eq!(a.words(), b.words());
-    assert_eq!(fresh.fingerprint(init), loaded.fingerprint(init));
+}
+
+#[test]
+fn a_probe_file_loads_back_only_as_a_probe_that_counts() {
+    images::probe(
+        source::probe("inv_bound_kept"),
+        ProbeCounts {
+            distinct: 4,
+            generated: 5,
+            depth: 4,
+            end: ProbeEnd::Exhausted,
+        },
+    );
 }
 
 #[test]
 fn liveness_atoms_survive_the_file() {
-    let (built, read) = round_trip("live_counter");
+    let (built, read) = round_trip(ir::live_increment());
     let (Some(b), Some(r)) = (built.live, read.live) else {
-        panic!("live_counter has a liveness pass");
+        panic!("expected both atom images");
     };
     let (b, r) = (b.load().expect("load"), r.load().expect("load the file"));
     assert_eq!(
@@ -71,6 +62,7 @@ fn liveness_atoms_survive_the_file() {
     let (mut x, mut y) = (vec![0; b.state_words()], vec![0; r.state_words()]);
     assert_eq!(b.live_state(s, true, &mut x), r.live_state(s, true, &mut y));
     assert_eq!(x, y);
+    assert_eq!(x, [1]);
     let mut out = StateBuf::new(words);
     model.successors(s, &mut out);
     let t = out.states().next().expect("a successor");
@@ -80,6 +72,7 @@ fn liveness_atoms_survive_the_file() {
         r.live_step(s, t, true, &mut y)
     );
     assert_eq!(x, y);
+    assert_eq!(x, [1]);
 }
 
 #[test]
@@ -182,53 +175,6 @@ fn private_recursion_keeps_the_arena_and_sink_after_loading() {
     assert_eq!(out.words(), &[6, 5, 2]);
 }
 
-/// `bytes` read back as a probe under `key`
-fn decode_probe(bytes: &[u8], key: &[u8]) -> Result<ProbeArtifact, String> {
-    // SAFETY: as `decode`'s
-    unsafe { ProbeArtifact::decode(bytes, key) }
-}
-
-/// Where a file's purpose byte sits: after the magic, format, import hash, target and key
-fn purpose_at(key: &[u8]) -> usize {
-    let target = warpspec_cranelift::target_id().expect("a host target");
-    8 + 4 + 8 + 4 + target.len() + 4 + key.len()
-}
-
-#[test]
-fn a_probe_file_loads_back_only_as_a_probe_that_counts() {
-    let p = probe("ewd998big_n2");
-    let built = ProbeArtifact {
-        probe: ProbeImage::compile(&p).expect("compile the probe"),
-    };
-    let bytes = built.encode(b"key").expect("encode");
-    assert_eq!(
-        bytes[purpose_at(b"key")],
-        2,
-        "the probe purpose in the header"
-    );
-    let read = decode_probe(&bytes, b"key").expect("read back");
-    assert_eq!(read, built);
-    let want = ProbeCounts {
-        distinct: 16_354,
-        generated: 83_308,
-        depth: 35,
-        end: ProbeEnd::Exhausted,
-    };
-    assert_eq!(
-        bfs::count(&built.probe.load().expect("load")),
-        want,
-        "the compiled probe"
-    );
-    assert_eq!(
-        bfs::count(&read.probe.load().expect("load the file")),
-        want,
-        "the reloaded probe"
-    );
-    // the verdict reader refuses the probe's file, whatever its key
-    let err = decode(&bytes, b"key").expect_err("a probe is no verdict model");
-    assert_eq!(err, "a .wscode file of a probe, not a verdict model");
-}
-
 #[test]
 fn a_verdict_file_is_refused_as_a_probe_and_a_changed_purpose_is_refused() {
     let m = module("trace_diehard");
@@ -259,7 +205,7 @@ fn a_verdict_file_is_refused_as_a_probe_and_a_changed_purpose_is_refused() {
 
 #[test]
 fn a_probe_module_that_calls_the_checkers_runtime_is_not_compiled() {
-    let mut m = probe("ewd998big_n2").into_module();
+    let mut m = ir::increment().finish().unwrap();
     m.meta.runtime = true;
     let effects = warpspec_lir::verify_probe(m).expect("verify");
     let err = ProbeImage::compile(&effects).expect_err("a probe performs no effect");

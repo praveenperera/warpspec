@@ -1,19 +1,24 @@
-//! Cranelift against rustc on the same models: `bench [MODEL...]` (default ewd998_n3,
-//! kvs_small, pc_a4, lm_c8)
+//! Cranelift against rustc on the same models: `bench [MODEL...]` (default trace_twoinv)
 //!
 //! Each model runs through the same single-threaded BFS (`warpspec_cranelift::bfs`) twice:
-//! once over its entry points JIT-compiled from model/gen/MODEL.rs by Cranelift, once over the
-//! same file compiled into this binary by rustc at this build's opt-level. Both must reach the
+//! once over the specification compiled from recorded startup by Cranelift, once over the
+//! checked-in reference compiled into this binary by rustc at this build's opt-level. Both must reach the
 //! same counts. Then a kernel pass times only the model code, `successors` plus
 //! `fingerprint` and `invariants_hold` of every successor, over a fixed set of reachable
 //! states, without the visited set. `BENCH_RUNS` (default 3) sets the timed runs, after one
 //! warm-up; the report takes each side's fastest
+
+#[path = "../tests/support/source.rs"]
+pub mod source;
 
 use std::time::{Duration, Instant};
 
 use warpspec_cranelift::bfs::{self, Model};
 use warpspec_cranelift::{CompiledModel, StateBuf};
 
+#[rustfmt::skip]
+#[path = "../../../model/gen/trace_twoinv.rs"]
+mod trace_twoinv;
 #[rustfmt::skip]
 #[path = "../../../model/gen/ewd998_n3.rs"]
 mod ewd998_n3;
@@ -87,6 +92,7 @@ macro_rules! rustc_model {
     };
 }
 
+rustc_model!(RustcTwoInv, trace_twoinv);
 rustc_model!(RustcEwd998N3, ewd998_n3);
 rustc_model!(RustcKvsSmall, kvs_small);
 rustc_model!(RustcLmC8, lm_c8);
@@ -215,7 +221,7 @@ fn fastest<T: PartialEq + std::fmt::Debug>(runs: usize, mut f: impl FnMut() -> T
 
 fn run<R: Model>(name: &str, rustc: &R, runs: usize) {
     let start = Instant::now();
-    let module = warpspec_gen::fixtures::module(name);
+    let module = source::module(name);
     let lower_ms = start.elapsed().as_secs_f64() * 1e3;
     let jit = CompiledModel::compile(&module).unwrap_or_else(|e| panic!("{name}: {e}"));
     let compile_ms = jit.compile_time().as_secs_f64() * 1e3;
@@ -270,9 +276,7 @@ fn main() {
         .unwrap_or(3);
     let mut names: Vec<String> = std::env::args().skip(1).collect();
     if names.is_empty() {
-        names = ["ewd998_n3", "kvs_small", "pc_a4", "lm_c8"]
-            .map(String::from)
-            .to_vec();
+        names.push("trace_twoinv".into());
     }
     println!(
         "# rustc opt-level {}, {runs} timed runs after a warm-up, fastest kept",
@@ -280,6 +284,7 @@ fn main() {
     );
     for name in &names {
         match name.as_str() {
+            "trace_twoinv" => run(name, &RustcTwoInv, runs),
             "ewd998_n3" => run(name, &RustcEwd998N3, runs),
             "kvs_small" => run(name, &RustcKvsSmall, runs),
             "pc_a4" => run(name, &RustcPcA4, runs),

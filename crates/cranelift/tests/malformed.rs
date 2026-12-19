@@ -5,6 +5,9 @@
 //! of the wrong signature. The verifier refuses what it can tell is malformed before Cranelift
 //! sees it, and Cranelift what it alone knows, such as its entry points' signatures
 
+#[path = "support/ir.rs"]
+pub mod ir;
+
 use std::fmt;
 
 use warpspec_cranelift::{CompiledModel, TracedModel, compile_functions};
@@ -16,8 +19,7 @@ use warpspec_lir::{
     ir::Pass,
 };
 fn with_hash(width: u64) -> Module {
-    let mut m = warpspec_gen::fixtures::width(1).into_module();
-    let mut b = ModuleBuilder::new();
+    let mut b = ir::increment();
     let u = Ty::Int(Int::U64);
     b.func("fingerprint_hi", u.clone(), false, |f| {
         let s = f.param("s", u64_array(width), Pass::Ref)?;
@@ -55,8 +57,7 @@ fn with_hash(width: u64) -> Module {
         })
         .unwrap();
     }
-    m.funcs.extend(b.finish().unwrap().funcs);
-    m
+    b.finish().unwrap()
 }
 const NAMES: [&str; 3] = ["call_ref", "let_ref", "ret"];
 
@@ -219,7 +220,7 @@ fn second_hash_of_another_state_width_is_refused() {
 }
 
 fn traced_model() -> Module {
-    warpspec_gen::fixtures::module("trace_hanoi").into_module()
+    ir::increment().finish().unwrap()
 }
 
 fn traced_refused(m: &Module) -> Refusal {

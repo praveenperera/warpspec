@@ -15,7 +15,7 @@ const CALL: &str = "WARPSPEC_CRANELIFT_TRAP_CALL";
 
 /// Calls `name(x)`, saying on stdout once every function has compiled
 fn call(name: &str, x: u64) -> u64 {
-    let m = warpspec_gen::fixtures::traps();
+    let m = traps();
     let jit = compile_functions(&m, &NAMES).unwrap_or_else(|e| panic!("{e}"));
     println!("compiled");
     let ptr = jit.ptr(name).expect("compiled");
@@ -78,4 +78,44 @@ fn literal_indices_out_of_range_trap_where_reached() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+fn traps() -> warpspec_lir::VerifiedModule {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Int, Pass, Ty},
+    };
+    let mut m = ModuleBuilder::new();
+    let ty = Ty::Int(Int::U64);
+    for name in NAMES {
+        m.func(name, ty.clone(), false, |f| {
+            let x = f.param("x", ty.clone(), Pass::Value)?.get();
+            let mut b = f.body();
+            let i = x.clone().bit_and(V::u64(0))?.wrapping_add(V::u64(1))?;
+            let a = b.let_val("a", V::fill(V::u64(0), 1))?;
+            match name {
+                "guarded_oob" | "tabled_oob" => {
+                    let read = a.get().index(i)?.eq(V::u64(0))?;
+                    let cond = if name == "guarded_oob" {
+                        x.ne(V::u64(0))?.and(read)?
+                    } else {
+                        read.and(V::bool(false))?
+                    };
+                    b.ret(cond.cast(Int::U64)?)
+                }
+                "dead_oob" => {
+                    b.assign(a.place().index(i)?, V::u64(42))?;
+                    b.ret(V::u64(7))
+                }
+                "dead_in_bounds" => {
+                    let g = b.let_val("g", V::fill(V::fill(V::u64(0), 2), 1))?;
+                    b.assign(g.place().index(V::u64(0))?.index(i)?, x)?;
+                    b.ret(V::u64(7))
+                }
+                _ => unreachable!("{name}"),
+            }
+        })
+        .unwrap();
+    }
+    warpspec_lir::verify(m.finish().unwrap()).unwrap()
 }
