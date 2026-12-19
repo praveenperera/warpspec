@@ -1783,6 +1783,17 @@ Next == UNCHANGED x"
                 "applied_init",
             );
         }
+        3 => {
+            let body = if rng.below(2) == 0 {
+                r"Init == x = 0
+Next == x < 5 /\ (IF x < 2 THEN [i \in 0..3 |-> x' = i + 1 \/ x' = i + 2] ELSE [i \in 0..3 |-> x' = 5])[x]"
+            } else {
+                r"F == [S \in SUBSET {1, 2} |-> x' = 1 \/ x' = 2]
+Init == x = 0
+Next == x = 0 /\ F[{1}]"
+            };
+            return small_case("", body.into(), "", false, "applied_action");
+        }
         _ => {}
     }
     let mut features = BTreeSet::from(["lazy_function"]);

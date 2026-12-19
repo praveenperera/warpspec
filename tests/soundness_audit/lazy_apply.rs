@@ -2172,3 +2172,76 @@ Inv == Wrap(Pass([i \in 0..1 |-> v \div (1 - i)]))[{key}] = v"
         }
     }
 }
+
+/// Action-level application of conditional and stored unbuilt function constructors follows
+/// TLC's lazy entry evaluation and preserves forks and effect counts (TLC 2026.11.28)
+#[test]
+fn action_function_application_matches_tlc_on_every_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "CondAct",
+            r"---- MODULE CondAct ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 5 /\ (IF x < 2 THEN [i \in 0..3 |-> x' = i + 1 \/ x' = i + 2] ELSE [i \in 0..3 |-> x' = 5])[x]
+====
+",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (5u64, 7u64, 3u64),
+            json!([]),
+        ),
+        (
+            "StoredSub",
+            r"---- MODULE StoredSub ----
+EXTENDS Naturals
+VARIABLE x
+F == [S \in SUBSET {1, 2} |-> x' = 1 \/ x' = 2]
+Init == x = 0
+Next == x = 0 /\ F[{1}]
+====
+",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (3u64, 3u64, 2u64),
+            json!([]),
+        ),
+        (
+            "InitArg",
+            r"---- MODULE InitArg ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Apply(f) == f[0] /\ f[0]
+Init == x = 0 /\ Apply([i \in 0..1 |-> PrintT(i) /\ x = i])
+Next == UNCHANGED x
+====
+",
+            "INIT Init\nNEXT Next\n",
+            (1u64, 2u64, 1u64),
+            json!(["0", "0"]),
+        ),
+    ];
+    for (name, tla, cfg, expected_counts, expected_prints) in cases {
+        let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let code = out.status.code();
+            let v = json(&out);
+            let case = format!("{name} on {backend}");
+            if compiled_refusal(!matches!(backend, "jit" | "rustc"), code, &v, &case) {
+                continue;
+            }
+            assert_eq!(code, Some(0), "{case}: {v}");
+            assert_eq!(counts(&v), expected_counts, "{case}: {v}");
+            assert_eq!(v["prints"], expected_prints, "{case}: {v}");
+        }
+    }
+}

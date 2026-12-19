@@ -268,6 +268,19 @@ impl<'p> Rules<'p> {
             .entry((at.id(), entry))
             .or_insert_with(|| plan.clone());
         let same = match (&*prior, &plan) {
+            (Application::Walk, Application::Walk)
+            | (Application::Predicate, Application::Predicate)
+            | (Application::Value, Application::Value) => true,
+            (Application::Kept(a), Application::Kept(b)) => a == b,
+            (
+                Application::LazyOperator(OperatorCall::Global(a, _)),
+                Application::LazyOperator(OperatorCall::Global(b, _)),
+            ) => a == b,
+            (
+                Application::LazyOperator(OperatorCall::Local(a, _)),
+                Application::LazyOperator(OperatorCall::Local(b, _)),
+            ) => a == b,
+            (Application::EagerOperands(a, _), Application::EagerOperands(b, _)) => a == b,
             (Application::SelectSeq(_, a, _), Application::SelectSeq(_, b, _)) => a == b,
             (Application::EagerFunction(a, _), Application::EagerFunction(b, _)) => {
                 a.id() == b.id()
@@ -280,7 +293,18 @@ impl<'p> Rules<'p> {
                 Application::Selected(Selection::SavedDomain { owner: a, .. }),
                 Application::Selected(Selection::SavedDomain { owner: b, .. }),
             ) => a == b,
-            _ => false,
+            (
+                Application::Walk
+                | Application::Predicate
+                | Application::Value
+                | Application::Kept(_)
+                | Application::LazyOperator(_)
+                | Application::EagerOperands(..)
+                | Application::SelectSeq(..)
+                | Application::EagerFunction(..)
+                | Application::Selected(_),
+                _,
+            ) => false,
         };
         if !same {
             return gap(at, "conflicting application contexts at one site");
