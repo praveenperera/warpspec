@@ -622,7 +622,9 @@ impl Layout {
             // the generated decoder adds in i64, which wraps in a release build
             Ty::Int { lo } => Val::Int((raw as u64 as i64).wrapping_add(*lo)),
             Ty::Range { lo, hi } => {
-                let i = i64::try_from(i128::from(*lo) + i128::try_from(raw).ok()?).ok()?;
+                let i = i128::from(*lo)
+                    .checked_add(i128::try_from(raw).ok()?)
+                    .and_then(|n| i64::try_from(n).ok())?;
                 if i > *hi {
                     return None;
                 }
@@ -1205,5 +1207,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("outside a 1-word state"), "{e}");
+    }
+
+    #[test]
+    fn wide_range_addition_overflow_returns_none() {
+        let layout = Layout::new(
+            2,
+            vec![Var {
+                name: "x".into(),
+                lay: Lay::Wide {
+                    parts: vec![pos(0, 0, 64), pos(1, 0, 64)],
+                    ty: Ty::Range { lo: 1, hi: 10 },
+                },
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(layout.try_decode(&[u64::MAX, i64::MAX as u64]).ok(), None);
+        assert_eq!(layout.try_decode(&[u64::MAX, u64::MAX]).ok(), None);
+        assert_eq!(layout.try_decode(&[0, 0]).unwrap(), [("x", Val::Int(1))]);
     }
 }

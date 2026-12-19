@@ -323,10 +323,14 @@ impl Writer<'_> {
                     "Set"
                 };
                 self.line(d, &format!("v.open(Kind::{kind});"));
-                for (i, elem) in elems.iter().enumerate() {
-                    self.line(d, &format!("if ws_leaf(s, {}) > {i} {{", pos(len)));
-                    self.lay(elem, d + 1)?;
-                    self.line(d, "}");
+                if !elems.is_empty() {
+                    let n = self.fresh("n");
+                    self.line(d, &format!("let {n} = ws_leaf(s, {});", pos(len)));
+                    for (i, elem) in elems.iter().enumerate() {
+                        self.line(d, &format!("if {n} > {i} {{"));
+                        self.lay(elem, d + 1)?;
+                        self.line(d, "}");
+                    }
                 }
                 self.line(d, "v.close();");
                 Ok(())

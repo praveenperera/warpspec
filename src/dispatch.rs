@@ -320,9 +320,11 @@ fn execute(
         let seen_states = match seen {
             None if found.end != End::Passed => CompiledSeenStates::Replay,
             Some(proof) => CompiledSeenStates::Unused(proof),
-            None => {
-                CompiledSeenStates::Supplied(found.canonical_states(layout, &input.startup.tree)?)
-            }
+            None => match found.canonical_states(layout, &input.startup.tree) {
+                Ok(states) => CompiledSeenStates::Supplied(states),
+                Err(Stop::Unsupported(why)) => return fallback(ready, why),
+                Err(e) => return Err(e),
+            },
         };
         let exit = CompiledSearchExit {
             diameter: Some(found.stats.depth),

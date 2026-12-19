@@ -311,6 +311,7 @@ pub enum VarRepr {
     Bool,
     Int {
         min: i64,
+        max: i64,
         bits: Width,
     },
     Enum {

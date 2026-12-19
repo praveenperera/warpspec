@@ -19,13 +19,14 @@ use warpspec_trace::{
     layout::{Lay, Map, Pos, Ty as Packed, Var},
 };
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
+use warpspec_value::text::is_name;
 
 use super::rep::{Kind, Rep};
 use super::state::Field;
-use super::stop::{LR, Stop, bug, carry};
+use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, Role, u64v};
 use super::{ExecutableSlot, U32, slot_fn, words_ty};
-use crate::pipeline::{Bounds, StateSchema};
+use crate::pipeline::StateSchema;
 
 /// Build the decoder from the exact leaves checked by [Field::of]
 pub(super) fn layout(
@@ -45,7 +46,7 @@ pub(super) fn layout(
         .map(|((var, field), rep)| {
             Ok(Var {
                 name: var.name.clone(),
-                lay: decoder.field(field, rep, &var.bounds)?,
+                lay: decoder.field(field, rep)?,
             })
         })
         .collect::<LR<_>>()?;
@@ -96,86 +97,65 @@ impl Decoder<'_, '_> {
         Ok(self.univs.len() - 1)
     }
 
-    fn field(&mut self, f: &Field, rep: &Rep, bounds: &Bounds) -> LR<Lay> {
+    fn field(&mut self, f: &Field, rep: &Rep) -> LR<Lay> {
         let leaf = |p, ty| Ok(Lay::Leaf { at: pos(p)?, ty });
-        // a representation may be fully specified without inferred bounds
-        let part = |i| match bounds {
-            Bounds::Tuple(bs) => bs
-                .get(i)
-                .ok_or_else(|| Stop::Bug("missing tuple bounds".into())),
-            Bounds::None => Ok(&Bounds::None),
-            _ => bug("expected tuple bounds"),
-        };
-        let element = || match bounds {
-            Bounds::SeqLen { elem, .. } | Bounds::SetCap { elem, .. } => Ok(elem.as_ref()),
-            Bounds::None => Ok(&Bounds::None),
-            _ => bug("expected element bounds"),
-        };
-        match (f, rep, bounds) {
-            (Field::Bool(p), _, _) => leaf(Some(*p), Packed::Bool),
-            (Field::Int { leaf: p, min, .. }, _, b) => {
-                let ty = match b {
-                    Bounds::IntRange {
-                        max,
-                        open_high: false,
-                        ..
-                    } => Packed::Range { lo: *min, hi: *max },
-                    _ => Packed::Int { lo: *min },
-                };
-                leaf(*p, ty)
-            }
-            (Field::Enum { leaf: p, values }, _, _) => leaf(
+        match (f, rep) {
+            (Field::Bool(p), _) => leaf(Some(*p), Packed::Bool),
+            (Field::Int { leaf: p, min, max }, _) => leaf(*p, Packed::Range { lo: *min, hi: *max }),
+            (Field::Enum { leaf: p, values }, _) => leaf(
                 *p,
                 Packed::Enum {
                     univ: self.universe(values.all())?,
                 },
             ),
-            (Field::BitSet { leaf: p, universe }, _, _) => leaf(
+            (Field::BitSet { leaf: p, universe }, _) => leaf(
                 *p,
                 Packed::Set {
                     univ: self.universe(universe.iter())?,
                     len: u32::try_from(universe.len()).or_else(|_| bug("set past u32"))?,
                 },
             ),
-            (Field::Tuple(fs), Rep::Tuple(rs), _) => {
+            (Field::Tuple(fs), Rep::Tuple(rs)) => {
                 let xs = fs
                     .iter()
                     .zip(rs)
-                    .enumerate()
-                    .map(|(i, (f, r))| self.field(f, r, part(i)?))
+                    .map(|(f, r)| self.field(f, r))
                     .collect::<LR<Vec<_>>>()?;
 
                 Ok(Lay::Map(Map::Seq(xs)))
             }
-            (Field::Record(fs), Rep::Record(rs), _) => {
+            (Field::Record(fs), Rep::Record(rs)) => {
                 let mut out = Vec::new();
                 for i in self.l.record_order(rs)? {
                     let (name, r) = &rs[i];
                     let Some((_, field)) = fs.iter().find(|(n, _)| n == name) else {
                         return bug("missing record field");
                     };
-                    let b = match bounds {
-                        Bounds::Record(bs) => bs
-                            .get(name)
-                            .ok_or_else(|| Stop::Bug("missing record bounds".into()))?,
-                        Bounds::None => &Bounds::None,
-                        _ => return bug("expected record bounds"),
-                    };
-                    out.push((name.clone(), self.field(field, r, b)?));
+                    out.push((name.clone(), self.field(field, r)?));
                 }
-                Ok(Lay::Map(Map::Rec(out)))
+                if !out.is_empty() && out.iter().all(|(name, _)| is_name(name)) {
+                    Ok(Lay::Map(Map::Rec(out)))
+                } else {
+                    Ok(Lay::Map(Map::Fun(
+                        out.into_iter()
+                            .map(|(name, lay)| (Val::Str(name), lay))
+                            .collect(),
+                    )))
+                }
             }
-            (Field::Fun { keys, range }, Rep::Fun(k, r), _) => {
-                let b = part(1)?;
+            (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
                 let xs = range
                     .iter()
-                    .map(|x| self.field(x, r, b))
+                    .map(|x| self.field(x, r))
                     .collect::<LR<Vec<_>>>()?;
                 let map = if keys.iter().enumerate().all(
-                    |(i, key)| matches!(key.node(), Node::Int(n) if usize::try_from(n) == Ok(i+1)),
+                    |(i, key)| matches!(key.node(), Node::Int(n) if usize::try_from(n) == Ok(i + 1)),
                 ) {
                     Map::Seq(xs)
-                } else if *k == Kind::Str {
+                } else if *k == Kind::Str
+                    && !keys.is_empty()
+                    && keys.iter().all(|key| is_name(&atom_text(key)))
+                {
                     Map::Rec(keys.iter().map(atom_text).zip(xs).collect())
                 } else {
                     Map::Fun(
@@ -187,28 +167,18 @@ impl Decoder<'_, '_> {
                 };
                 Ok(Lay::Map(map))
             }
-            (Field::Seq { len, elems }, Rep::Seq(r, _), _) => {
-                let elem = element()?;
-                Ok(Lay::Sequence {
-                    len: pos(*len)?,
-                    elems: elems
-                        .iter()
-                        .map(|x| self.field(x, r, elem))
-                        .collect::<LR<_>>()?,
-                })
-            }
-            (Field::Sparse { count, elems }, Rep::Set(k), _) => {
-                let elem = element()?;
+            (Field::Seq { len, elems }, Rep::Seq(r, _)) => Ok(Lay::Sequence {
+                len: pos(*len)?,
+                elems: elems.iter().map(|x| self.field(x, r)).collect::<LR<_>>()?,
+            }),
+            (Field::Sparse { count, elems }, Rep::Set(k)) => {
                 let r = super::state::scalar_rep(*k);
                 Ok(Lay::Members {
                     count: pos(*count)?,
-                    elems: elems
-                        .iter()
-                        .map(|x| self.field(x, &r, elem))
-                        .collect::<LR<_>>()?,
+                    elems: elems.iter().map(|x| self.field(x, &r)).collect::<LR<_>>()?,
                 })
             }
-            _ => bug("decoder field disagrees with its representation or bounds"),
+            _ => bug("decoder field disagrees with its representation"),
         }
     }
 }
@@ -368,9 +338,19 @@ fn constant_ops(v: &CanonValue, out: &mut Vec<VisitOp>) {
             out.push(VisitOp::Close);
         }
         Node::Rec(fs) => {
-            out.push(VisitOp::Open(warpspec_abi::KIND_REC));
+            let as_rec = !fs.is_empty() && fs.iter().all(|(n, _)| is_name(Reader.str_text(n)));
+            out.push(VisitOp::Open(if as_rec {
+                warpspec_abi::KIND_REC
+            } else {
+                warpspec_abi::KIND_FUN
+            }));
             for (n, x) in fs {
-                out.push(VisitOp::Field(Reader.str_text(n).to_owned()));
+                let text = Reader.str_text(n).to_owned();
+                if as_rec {
+                    out.push(VisitOp::Field(text));
+                } else {
+                    out.push(VisitOp::String(text));
+                }
                 constant_ops(x, out);
             }
             out.push(VisitOp::Close);
@@ -479,11 +459,27 @@ impl Visit<'_> {
             }
             Rep::Record(fs) => {
                 let order = self.l.record_order(fs)?;
-                Self::open(b, warpspec_abi::KIND_REC)?;
+                let as_rec = !fs.is_empty() && fs.iter().all(|(n, _)| is_name(n));
+                Self::open(
+                    b,
+                    if as_rec {
+                        warpspec_abi::KIND_REC
+                    } else {
+                        warpspec_abi::KIND_FUN
+                    },
+                )?;
                 for j in order {
                     let (n, r) = &fs[j];
                     let name = self.strings.get(n)?;
-                    Self::host(b, HostFn::VisitField, vec![name])?;
+                    Self::host(
+                        b,
+                        if as_rec {
+                            HostFn::VisitField
+                        } else {
+                            HostFn::VisitString
+                        },
+                        vec![name],
+                    )?;
                     self.rep(b, x.clone().field(j as u32)?, r)?;
                 }
                 Self::close(b)
@@ -534,8 +530,7 @@ impl Visit<'_> {
             }
             Self::close(b)
         };
-        let as_keyed = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
-            let record = k == Kind::Str;
+        let emit_keyed = |b: &mut BlockBuilder<'_, '_>, record: bool| -> LR<()> {
             Self::open(
                 b,
                 if record {
@@ -560,6 +555,30 @@ impl Visit<'_> {
                 })?;
             }
             Self::close(b)
+        };
+        let non_name_mask: u64 = if k == Kind::Str {
+            keys.iter()
+                .enumerate()
+                .filter(|(_, key)| !is_name(&atom_text(key)))
+                .fold(0u64, |acc, (j, _)| acc | (1u64 << j))
+        } else {
+            0
+        };
+        let as_keyed = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
+            if k != Kind::Str {
+                emit_keyed(b, false)
+            } else if non_name_mask == 0 {
+                emit_keyed(b, true)
+            } else {
+                let all_names = mask.get().bit_and(u64v(non_name_mask))?.eq(u64v(0))?;
+                carry(|held| {
+                    b.if_else(
+                        all_names,
+                        |b| held.hold(emit_keyed(b, true)),
+                        |b| held.hold(emit_keyed(b, false)),
+                    )
+                })
+            }
         };
         carry(|held| b.if_else(seq, |b| held.hold(as_seq(b)), |b| held.hold(as_keyed(b))))
     }

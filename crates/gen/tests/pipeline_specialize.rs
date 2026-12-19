@@ -317,8 +317,14 @@ fn run_with(
 }
 
 fn int(min: i64, bits: u32) -> VarRepr {
+    let max = if bits < 63 {
+        min.saturating_add((1i64 << bits) - 1)
+    } else {
+        i64::MAX
+    };
     VarRepr::Int {
         min,
+        max,
         bits: Width::new(bits),
     }
 }

@@ -7,8 +7,14 @@ use warpspec_trace::Val;
 use warpspec_trace::layout::{Lay, Layout, Pos, Ty, Var};
 
 fn int(bits: u32) -> VarRepr {
+    let max = if bits < 63 {
+        (1i64 << bits) - 1
+    } else {
+        i64::MAX
+    };
     VarRepr::Int {
         min: 0,
+        max,
         bits: Width::new(bits),
     }
 }
@@ -368,6 +374,7 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
                     // keep bit_offset/bit_width/placement at 2 bits while mutating repr to 1 bit
                     p.schema.vars[0].repr = VarRepr::Int {
                         min: 0,
+                        max: 1,
                         bits: Width::new(1),
                     };
                 });

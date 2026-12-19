@@ -200,3 +200,66 @@ Next == rec' = [count |-> 43, label |-> "blue"] /\ flags' = {2}"#,
         ]
     );
 }
+
+#[test]
+fn non_identifier_string_keys_decode_as_functions_matching_tlc() {
+    let p = compile(
+        r#"VARIABLE f
+Init == f = [s \in {"node-1", "ok"} |-> 0]
+Next == f' = [f EXCEPT !["node-1"] = 1]"#,
+    );
+    let m = p.lir().unwrap();
+    let decoded = p.layout().try_decode(&m.meta.init).unwrap();
+    assert_eq!(
+        decoded,
+        [(
+            "f",
+            Val::Fun(vec![
+                (Val::Str("node-1".into()), Val::Int(0)),
+                (Val::Str("ok".into()), Val::Int(0)),
+            ])
+        )]
+    );
+    assert_eq!(decoded[0].1.to_tla(), r#"("node-1" :> 0 @@ "ok" :> 0)"#);
+}
+
+#[test]
+fn sequence_and_sparse_set_layouts_decode_and_emit_rust_runners() {
+    let p = Fixture::load(
+        "SeqSparse",
+        "---- MODULE SeqSparse ----\n\
+         EXTENDS Naturals, Sequences\n\
+         VARIABLES q, s, f\n\
+         Init == q = <<1, 2>> /\\ s = {1, 2} /\\ f = [k \\in {1, 2} |-> k]\n\
+         Next == /\\ Len(q) < 3 /\\ q' = Append(q, 3)\n\
+                 /\\ s' = IF 65 \\in s THEN s ELSE s \\cup {65}\n\
+                 /\\ f' = f\n\
+         ====\n",
+        "INIT Init\nNEXT Next\n",
+    )
+    .unwrap()
+    .compile(VERDICT, Default::default())
+    .unwrap();
+    let m = p.lir().unwrap();
+    let decoded = p.layout().try_decode(&m.meta.init).unwrap();
+    assert_eq!(
+        decoded,
+        [
+            ("q", Val::Seq(vec![Val::Int(1), Val::Int(2)])),
+            ("s", Val::Set(vec![Val::Int(1), Val::Int(2)])),
+            ("f", Val::Seq(vec![Val::Int(1), Val::Int(2)])),
+        ]
+    );
+    let emitted = emit_runner(
+        m,
+        &RunnerSource {
+            header: &[],
+            layout: p.layout(),
+        },
+    )
+    .unwrap();
+    // Each Lay::Sequence and Lay::Members binds its count leaf once rather than per element
+    assert!(emitted.code.contains("v.open(Kind::Seq);"));
+    assert!(emitted.code.contains("v.open(Kind::Set);"));
+    assert!(emitted.code.contains("let n"));
+}
