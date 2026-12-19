@@ -113,6 +113,12 @@ enum Reads {
     Length,
 }
 
+#[derive(Clone, Copy)]
+enum SetUse {
+    Value,
+    Membership,
+}
+
 /// The evaluator, and the proof of every expression it has evaluated
 pub(crate) struct Rules<'p> {
     pub kit: Kit<'p>,
@@ -388,27 +394,35 @@ impl<'p> Rules<'p> {
 
     /// Every value `e` may take on the path `cx`, recorded as `e`'s proof
     pub fn eval(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        self.tick(e)?;
+        self.eval_as(e, cx, SetUse::Value)
+    }
+
+    fn eval_as(&mut self, e: &'p Expr, cx: Cx<'p>, usage: SetUse) -> R<Flow<'p, Val>> {
         if self.control == Control::Domain
             && !matches!(
                 e.kind,
                 ExprKind::Local(_)
                     | ExprKind::Call(..)
                     | ExprKind::CallLocal(..)
+                    | ExprKind::App(..)
+                    | ExprKind::If(..)
+                    | ExprKind::Case(..)
                     | ExprKind::Let(..)
                     | ExprKind::Label(_)
                     | ExprKind::FuncCons(..)
             )
         {
-            return gap(e, "a lazy domain without a resolved function constructor");
+            let values = self.target_value(e, cx, FunctionTarget::KeepLazy)?;
+            return self.materialized(e, values);
         }
+        self.tick(e)?;
         let (cx, before) = cx.split();
         let f = if let ExprKind::Builtin(BuiltinId::SelectSeq, args) = &e.kind {
             self.select_seq(e, args, cx)?
         } else {
             match self.plan(e, Entry::Value, &cx)? {
-                Step::Enter(plan) => self.value(e, cx, plan)?,
-                Step::Applied(f) => f,
+                Step::Enter(plan) => self.value(e, cx, plan, usage)?,
+                Step::Applied(f) => self.materialized(e, f)?,
             }
         };
         Self::bounded(e, &f)?;
@@ -424,6 +438,15 @@ impl<'p> Rules<'p> {
         }
         self.record(e, f.summary());
         Ok(f.after(before))
+    }
+
+    /// A stored function has no constructor left to defer
+    fn materialized(&self, at: &Expr, values: Flow<'p, Val>) -> R<Flow<'p, Val>> {
+        if self.control == Control::Domain {
+            values.bind(|v, c| self.kit.set_unary(at, SetUnary::Domain, &v, c))
+        } else {
+            Ok(values)
+        }
     }
 
     /// Remember which current-state variables an action needs for static enumeration,
@@ -495,7 +518,11 @@ impl<'p> Rules<'p> {
     }
 
     fn truth(&mut self, x: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, BooleanResult>> {
-        let f = self.eval(x, cx)?;
+        // only a selected arm inherits the domain demand, not its guard
+        let f = match self.control {
+            Control::Domain => self.target_value(x, cx, FunctionTarget::KeepLazy)?,
+            Control::Value | Control::Target(_) => self.eval(x, cx)?,
+        };
         f.bind(|v, c| Ok(self.kit.as_bool(x, &v, c)))
     }
 
@@ -529,17 +556,18 @@ impl<'p> Rules<'p> {
 
     // ---- value mode ----
 
-    fn value(&mut self, e: &'p Expr, cx: Cx<'p>, plan: Application<'p>) -> R<Flow<'p, Val>> {
-        if self.control == Control::Domain
-            && !matches!(plan, Application::Value | Application::LazyOperator(_))
-        {
-            return gap(e, "a lazy domain through a stored value");
-        }
+    fn value(
+        &mut self,
+        e: &'p Expr,
+        cx: Cx<'p>,
+        plan: Application<'p>,
+        usage: SetUse,
+    ) -> R<Flow<'p, Val>> {
         match plan {
             Application::LazyDomain(operand) => {
                 return self.controlled(Control::Domain, |this| this.eval(operand, cx));
             }
-            Application::Kept(v) => return Ok(self.kit.startup(v, cx)),
+            Application::Kept(v) => return self.materialized(e, self.kit.startup(v, cx)),
             Application::Selected(selection) => return self.selected(e, selection, cx, Self::eval),
             Application::LazyOperator(OperatorCall::Global(id, args)) => {
                 return self.call(e, id, args, cx);
@@ -568,7 +596,7 @@ impl<'p> Rules<'p> {
             ExprKind::EvalError(_) => Ok(self.kit.eval_error(e, cx)),
             ExprKind::Unsupported(why) => gap(e, why.to_string()),
             ExprKind::Local(s) => self.local(e, *s, cx),
-            ExprKind::Label(x) => self.eval(x, cx),
+            ExprKind::Label(x) => self.eval_as(x, cx, usage),
             ExprKind::Var(v) => {
                 match self.reads {
                     Reads::Domain(root) if cx.target() == Target::Next => {
@@ -629,14 +657,16 @@ impl<'p> Rules<'p> {
                 let eq = f.bind(|(x, y), c| self.kit.equal(e, &x, &y, c))?;
                 self.negate(eq, e)
             }
-            ExprKind::In(a, b) => {
-                let f = self.pair(a, b, cx)?;
-                f.bind(|(x, s), c| self.kit.member(e, &x, &s, c))
-            }
-            ExprKind::NotIn(a, b) => {
-                let f = self.pair(a, b, cx)?;
-                let m = f.bind(|(x, s), c| self.kit.member(e, &x, &s, c))?;
-                self.negate(m, e)
+            ExprKind::In(a, b) | ExprKind::NotIn(a, b) => {
+                let m = self.eval(a, cx)?.bind(|x, c| {
+                    self.eval_as(b, c, SetUse::Membership)?
+                        .bind(|s, c| self.kit.member(e, &x, &s, c))
+                })?;
+                if matches!(e.kind, ExprKind::NotIn(..)) {
+                    self.negate(m, e)
+                } else {
+                    Ok(m)
+                }
             }
             ExprKind::If(c, a, b) => {
                 let f = self.truth(c, cx)?;
@@ -671,8 +701,15 @@ impl<'p> Rules<'p> {
             }
             ExprKind::FuncCons(binds, body) => self.func_cons(e, binds, body, cx),
             ExprKind::FuncSet(a, b) => {
-                let f = self.enumerating(|this| this.pair(a, b, cx))?;
-                f.bind(|(s, t), c| self.kit.func_set(e, &s, &t, c))
+                // membership lists the keys but tests the range at run time
+                let keys = self.enumerating(|this| this.eval(a, cx))?;
+                keys.bind(|s, c| {
+                    let range = match usage {
+                        SetUse::Membership => self.eval_as(b, c, SetUse::Membership)?,
+                        SetUse::Value => self.enumerating(|this| this.eval(b, c))?,
+                    };
+                    range.bind(|t, c| self.kit.func_set(e, &s, &t, c))
+                })
             }
             ExprKind::Record(fields) => {
                 let f = self.fields(fields, cx)?;
@@ -788,10 +825,7 @@ impl<'p> Rules<'p> {
             return gap(at, "a local outside its frame");
         };
         match b {
-            Binding::Val(_) if self.control == Control::Domain => {
-                gap(at, "a lazy domain through a bound value")
-            }
-            Binding::Val(v) => Ok(self.kit.bound(&v, cx)),
+            Binding::Val(v) => self.materialized(at, self.kit.bound(&v, cx)),
             Binding::Deferred { e, env } => {
                 let caller = cx.env.clone();
                 Ok(self.eval(e, cx.with_env(env))?.rescope(&caller))

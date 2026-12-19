@@ -35,7 +35,7 @@ use crate::pipeline::types::{DeclineReason, ExprClass};
 /// What a walk wants of the value it computes
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Demand {
-    /// Only a lazy constructor's domain, in its lexical frame
+    /// The function's domain, without building a lazy constructor's entries
     Domain,
     /// The value as it is
     Value,
@@ -285,7 +285,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Domain => unsupported("a lazy domain without its constructor"),
+            Demand::Domain => self.domain(v, id),
             Demand::Value | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
         }
@@ -1347,6 +1347,14 @@ impl<'a> Spec<'a> {
                 .op(self.tree.set(cs), FaultCause::EvalError, id)
                 .map(CoreVal::Static);
         }
+        let sort = self.member_sort(&vs, id)?;
+        Ok(self
+            .b
+            .bind(CoreExpr::MakeSet(vs), Sort::Set(Box::new(sort))))
+    }
+
+    /// A runtime enumeration must admit the same comparisons even if only tested for membership
+    pub(super) fn member_sort(&self, vs: &[CoreVal], id: Option<ExprId>) -> R<Sort> {
         let sort = sorts::join_all(vs.iter().map(sorts::of));
         if sorts::has_dynamic(&sort) || !comparable(&sort, &sort, self.typed_models) {
             return Err(Halt::Decline(DeclineReason::IdentitySensitive {
@@ -1355,9 +1363,7 @@ impl<'a> Spec<'a> {
                 why: "a set of members TLC may compare by receiver".into(),
             }));
         }
-        Ok(self
-            .b
-            .bind(CoreExpr::MakeSet(vs), Sort::Set(Box::new(sort))))
+        Ok(sort)
     }
 
     pub(super) fn make_seq(&mut self, vs: Vec<CoreVal>, id: Option<ExprId>) -> R<CoreVal> {
