@@ -1403,7 +1403,7 @@ pub mod claim {
         DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer,
     };
     use serde::{Deserialize, Deserializer, Serialize};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::string::String;
     use std::vec::Vec;
 
@@ -1753,7 +1753,7 @@ pub mod claim {
     }
 
     /// One real build, including the position within a repeated slot
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Occurrence {
         /// Zero-based action slot
@@ -1765,7 +1765,7 @@ pub mod claim {
     }
 
     /// An initial state in Init enumeration order, before deduplication
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Initial {
         /// Zero-based Init occurrence
@@ -1775,7 +1775,7 @@ pub mod claim {
     }
 
     /// One generated successor, even when pruned or seen
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Step {
         /// Which build produced this state
@@ -1786,7 +1786,7 @@ pub mod claim {
     }
 
     /// The path through the expanded parent, excluding any failing successor
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Path {
         /// First state of the path
@@ -1893,6 +1893,8 @@ pub mod claim {
             #[serde(deserialize_with = "object")]
             fault: Fault,
         },
+        /// Init left a state variable unassigned on the indicated state
+        InitIncomplete { ordinal: u64 },
         /// A check on an initial state
         Initial {
             #[serde(deserialize_with = "object")]
@@ -1910,6 +1912,13 @@ pub mod claim {
             fault: Fault,
             #[serde(deserialize_with = "label")]
             deadlock: DeadlockAfterError,
+        },
+        /// Next produced a successor that left a state variable unassigned
+        SuccessorUnassigned {
+            #[serde(deserialize_with = "object")]
+            path: Path,
+            #[serde(deserialize_with = "object")]
+            occurrence: Occurrence,
         },
         /// A check on a generated successor
         Successor {
@@ -2088,7 +2097,7 @@ pub mod claim {
     }
 
     impl Counts {
-        fn admit(self) -> Result<(), ClaimError> {
+        fn admit(self, mode: CheckMode) -> Result<(), ClaimError> {
             let c = match self {
                 Self::Unavailable {} => return Ok(()),
                 Self::Exact { totals } => totals,
@@ -2097,6 +2106,7 @@ pub mod claim {
             if c.initial > c.generated
                 || c.distinct > c.generated
                 || c.queue > c.distinct
+                || (mode == CheckMode::Dfid && c.queue != 0)
                 || (c.generated > 0 && c.initial == 0)
                 || (c.distinct == 0 && c.generated > c.initial)
                 || (c.distinct > c.initial && c.diameter < 2)
@@ -2123,10 +2133,7 @@ pub mod claim {
                     }
                     let ok = match mode.init_batch() {
                         InitBatch::Whole => c.initial == 0,
-                        InitBatch::Streamed => {
-                            (c.initial == *ordinal || ordinal.checked_add(1) == Some(c.initial))
-                                && c.distinct <= *ordinal
-                        }
+                        InitBatch::Streamed => c.initial == *ordinal && c.distinct <= *ordinal,
                     };
                     if !ok {
                         return Err(ClaimError::Counts);
@@ -2134,6 +2141,37 @@ pub mod claim {
                     Ok(())
                 }
                 (Self::LevelStart { progress: c }, OrderedFailure::Init { ordinal, .. }) => {
+                    if c.generated != c.initial || c.diameter != 1 {
+                        return Err(ClaimError::Counts);
+                    }
+                    let ok = match mode.init_batch() {
+                        InitBatch::Whole => c.initial == 0,
+                        InitBatch::Streamed => c.initial <= *ordinal && c.distinct <= *ordinal,
+                    };
+                    if !ok {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (Self::Exact { totals: c }, OrderedFailure::InitIncomplete { ordinal }) => {
+                    if c.generated != c.initial || c.diameter != 1 {
+                        return Err(ClaimError::Counts);
+                    }
+                    let ok = match mode.init_batch() {
+                        InitBatch::Whole => {
+                            ordinal.checked_add(1).is_some_and(|n| c.initial >= n)
+                                && c.distinct <= *ordinal
+                        }
+                        InitBatch::Streamed => {
+                            ordinal.checked_add(1) == Some(c.initial) && c.distinct <= *ordinal
+                        }
+                    };
+                    if !ok {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (Self::LevelStart { progress: c }, OrderedFailure::InitIncomplete { ordinal }) => {
                     if c.generated != c.initial || c.diameter != 1 {
                         return Err(ClaimError::Counts);
                     }
@@ -2165,6 +2203,16 @@ pub mod claim {
                     if proves_seen && c.distinct == 0 {
                         return Err(ClaimError::Counts);
                     }
+                    if ends_search {
+                        let max_distinct = if proves_seen {
+                            initial.ordinal + 1
+                        } else {
+                            initial.ordinal
+                        };
+                        if c.distinct > max_distinct {
+                            return Err(ClaimError::Counts);
+                        }
+                    }
                     Ok(())
                 }
                 (Self::Exact { totals }, OrderedFailure::Successor { path, failure, .. }) => {
@@ -2173,7 +2221,11 @@ pub mod claim {
                     if totals.initial == 0
                         || path.initial.ordinal >= totals.initial
                         || totals.generated - totals.initial <= steps
-                        || path_states.is_none_or(|n| totals.distinct < n || totals.diameter < n)
+                        || path_states.is_none_or(|n| {
+                            totals.distinct < n
+                                || totals.diameter < n
+                                || totals.queue > totals.distinct - n
+                        })
                     {
                         return Err(ClaimError::Counts);
                     }
@@ -2193,11 +2245,61 @@ pub mod claim {
                     }
                     Ok(())
                 }
-                (Self::LevelStart { progress: c }, OrderedFailure::Successor { path, .. })
-                | (
-                    Self::Exact { totals: c } | Self::LevelStart { progress: c },
-                    OrderedFailure::Next { path, .. }
-                    | OrderedFailure::Deadlock { path, .. }
+                (Self::Exact { totals: c }, OrderedFailure::SuccessorUnassigned { path, .. }) => {
+                    let steps = path.steps.len() as u64;
+                    let path_states = steps.checked_add(1);
+                    if c.initial == 0
+                        || path.initial.ordinal >= c.initial
+                        || c.generated - c.initial <= steps
+                        || path_states.is_none_or(|n| {
+                            c.distinct < n || c.diameter < n || c.queue > c.distinct - n
+                        })
+                    {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (Self::Exact { totals: c }, OrderedFailure::TemporalNext { path, edge, .. }) => {
+                    let steps = path.steps.len() as u64;
+                    let path_states = steps.checked_add(1);
+                    let min_succ = match edge {
+                        Edge::Real { .. } => steps.checked_add(1),
+                        Edge::Stutter {} => Some(steps),
+                    };
+                    if c.initial == 0
+                        || path.initial.ordinal >= c.initial
+                        || min_succ.is_none_or(|m| c.generated - c.initial < m)
+                        || path_states.is_none_or(|n| {
+                            c.distinct < n || c.diameter < n || c.queue > c.distinct - n
+                        })
+                    {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (
+                    Self::Exact { totals: c },
+                    OrderedFailure::Next { path, .. } | OrderedFailure::Deadlock { path },
+                ) => {
+                    let steps = path.steps.len() as u64;
+                    let path_states = steps.checked_add(1);
+                    if c.initial == 0
+                        || path.initial.ordinal >= c.initial
+                        || c.generated - c.initial < steps
+                        || path_states.is_none_or(|n| {
+                            c.distinct < n || c.diameter < n || c.queue > c.distinct - n
+                        })
+                    {
+                        return Err(ClaimError::Counts);
+                    }
+                    Ok(())
+                }
+                (
+                    Self::LevelStart { progress: c },
+                    OrderedFailure::Successor { path, .. }
+                    | OrderedFailure::SuccessorUnassigned { path, .. }
+                    | OrderedFailure::Next { path, .. }
+                    | OrderedFailure::Deadlock { path }
                     | OrderedFailure::TemporalNext { path, .. },
                 ) => {
                     let steps = path.steps.len() as u64;
@@ -2237,9 +2339,10 @@ pub mod claim {
     impl OrderedFailure {
         fn is_init_phase(&self) -> bool {
             match self {
-                Self::Init { .. } | Self::Initial { .. } => true,
+                Self::Init { .. } | Self::InitIncomplete { .. } | Self::Initial { .. } => true,
                 Self::Next { .. }
                 | Self::Successor { .. }
+                | Self::SuccessorUnassigned { .. }
                 | Self::Deadlock { .. }
                 | Self::TemporalNext { .. } => false,
             }
@@ -2316,7 +2419,7 @@ pub mod claim {
             if !allowed {
                 return Err(ClaimError::WrongMode);
             }
-            self.counts().admit()?;
+            self.counts().admit(mode)?;
             let mut evidence = Evidence::default();
             match self {
                 Self::SettledStartup { .. } => Ok(()),
@@ -2341,12 +2444,14 @@ pub mod claim {
                             Ok(())
                         }
                         Stop::Encoding { site } => match classify_site(site.get()) {
-                            SiteRef::Table(_) | SiteRef::Fork | SiteRef::Truncated => Ok(()),
+                            SiteRef::Table(_)
+                            | SiteRef::Fork
+                            | SiteRef::Truncated
+                            | SiteRef::None => Ok(()),
                             SiteRef::EvalError
                             | SiteRef::Generated
                             | SiteRef::Composed
-                            | SiteRef::Incomplete
-                            | SiteRef::None => Err(ClaimError::Evidence),
+                            | SiteRef::Incomplete => Err(ClaimError::Evidence),
                         },
                     }
                 }
@@ -2365,10 +2470,19 @@ pub mod claim {
                     end,
                     ..
                 } => {
+                    match end {
+                        WalkEnd::Completed {} => {}
+                        WalkEnd::Failure { failure } => {
+                            evidence.failure(mode, failure)?;
+                        }
+                        WalkEnd::Lasso { lasso } => evidence.lasso(lasso)?,
+                    }
                     let in_init = matches!(
                         end,
                         WalkEnd::Failure {
-                            failure: OrderedFailure::Init { .. } | OrderedFailure::Initial { .. }
+                            failure: OrderedFailure::Init { .. }
+                                | OrderedFailure::InitIncomplete { .. }
+                                | OrderedFailure::Initial { .. }
                         }
                     );
                     let min_generated = match end {
@@ -2377,12 +2491,15 @@ pub mod claim {
                             failure: OrderedFailure::Init { .. },
                         } => Some(0),
                         WalkEnd::Failure {
+                            failure: OrderedFailure::InitIncomplete { ordinal },
+                        } => ordinal.checked_add(1),
+                        WalkEnd::Failure {
                             failure: OrderedFailure::Initial { initial, .. },
                         } => initial.ordinal.checked_add(1),
                         WalkEnd::Failure {
                             failure:
                                 OrderedFailure::Next { path, .. }
-                                | OrderedFailure::Deadlock { path, .. }
+                                | OrderedFailure::Deadlock { path }
                                 | OrderedFailure::TemporalNext { path, .. },
                         } => path
                             .initial
@@ -2390,7 +2507,9 @@ pub mod claim {
                             .checked_add(1)
                             .and_then(|n| n.checked_add(path.steps.len() as u64)),
                         WalkEnd::Failure {
-                            failure: OrderedFailure::Successor { path, .. },
+                            failure:
+                                OrderedFailure::Successor { path, .. }
+                                | OrderedFailure::SuccessorUnassigned { path, .. },
                         } => path
                             .initial
                             .ordinal
@@ -2411,11 +2530,7 @@ pub mod claim {
                     {
                         return Err(ClaimError::Simulation);
                     }
-                    match end {
-                        WalkEnd::Completed {} => Ok(()),
-                        WalkEnd::Failure { failure } => evidence.failure(mode, failure).map(|_| ()),
-                        WalkEnd::Lasso { lasso } => evidence.lasso(lasso),
-                    }
+                    Ok(())
                 }
                 Self::Continuation { counts, witnesses } => {
                     let (last, earlier) = witnesses.split_last().ok_or(ClaimError::Continuation)?;
@@ -2427,11 +2542,21 @@ pub mod claim {
                         fate: Option<Fate>,
                         inv_index: Option<u32>,
                     }
+                    struct LastSucc<'a> {
+                        state: &'a [u64],
+                        step_pos: usize,
+                        fate: Option<Fate>,
+                        inv_index: Option<u32>,
+                    }
                     let mut last_init: Option<LastInit<'_>> = None;
-                    fn check_init_order<'a>(
+                    let mut last_succ: HashMap<(&Path, &Occurrence), LastSucc<'_>> = HashMap::new();
+                    let mut paths_with_successor: HashSet<&Path> = HashSet::new();
+                    fn check_witness_order<'a>(
                         mode: CheckMode,
                         failure: &'a OrderedFailure,
-                        prev: &mut Option<LastInit<'a>>,
+                        prev_init: &mut Option<LastInit<'a>>,
+                        last_succ: &mut HashMap<(&'a Path, &'a Occurrence), LastSucc<'a>>,
+                        paths_with_successor: &mut HashSet<&'a Path>,
                     ) -> Result<(), ClaimError> {
                         match failure {
                             OrderedFailure::Initial { initial, failure } => {
@@ -2454,7 +2579,7 @@ pub mod claim {
                                     | InitialCheck::Atom { .. }
                                     | InitialCheck::Property { .. } => None,
                                 };
-                                if let Some(p) = prev.as_ref() {
+                                if let Some(p) = prev_init.as_ref() {
                                     if initial.ordinal < p.ordinal {
                                         return Err(ClaimError::Continuation);
                                     }
@@ -2492,7 +2617,7 @@ pub mod claim {
                                         }
                                     }
                                 }
-                                *prev = Some(LastInit {
+                                *prev_init = Some(LastInit {
                                     ordinal: initial.ordinal,
                                     state: Some(initial.state.as_slice()),
                                     step_pos: Some(step_pos),
@@ -2501,11 +2626,12 @@ pub mod claim {
                                 });
                                 Ok(())
                             }
-                            OrderedFailure::Init { ordinal, .. } => {
-                                if prev.as_ref().is_some_and(|p| *ordinal <= p.ordinal) {
+                            OrderedFailure::Init { ordinal, .. }
+                            | OrderedFailure::InitIncomplete { ordinal } => {
+                                if prev_init.as_ref().is_some_and(|p| *ordinal <= p.ordinal) {
                                     return Err(ClaimError::Continuation);
                                 }
-                                *prev = Some(LastInit {
+                                *prev_init = Some(LastInit {
                                     ordinal: *ordinal,
                                     state: None,
                                     step_pos: None,
@@ -2514,10 +2640,100 @@ pub mod claim {
                                 });
                                 Ok(())
                             }
-                            OrderedFailure::Next { .. }
-                            | OrderedFailure::Successor { .. }
-                            | OrderedFailure::Deadlock { .. }
-                            | OrderedFailure::TemporalNext { .. } => Ok(()),
+                            OrderedFailure::Successor {
+                                path,
+                                successor,
+                                failure,
+                            } => {
+                                paths_with_successor.insert(path);
+                                let step_pos = mode
+                                    .succ_order()
+                                    .iter()
+                                    .position(|s| *s == failure.step())
+                                    .ok_or(ClaimError::WrongMode)?;
+                                let fate = match failure {
+                                    SuccessorCheck::Invariant { fate, .. }
+                                    | SuccessorCheck::ActionProperty { fate, .. } => Some(*fate),
+                                    SuccessorCheck::Constraint { .. }
+                                    | SuccessorCheck::ActionConstraint { .. }
+                                    | SuccessorCheck::View { .. } => None,
+                                };
+                                let inv_index = match failure {
+                                    SuccessorCheck::Invariant { which, .. } => Some(which.index),
+                                    SuccessorCheck::Constraint { .. }
+                                    | SuccessorCheck::ActionConstraint { .. }
+                                    | SuccessorCheck::View { .. }
+                                    | SuccessorCheck::ActionProperty { .. } => None,
+                                };
+                                let key = (path, &successor.occurrence);
+                                if let Some(p) = last_succ.get(&key) {
+                                    if p.state != successor.state.as_slice()
+                                        || step_pos < p.step_pos
+                                    {
+                                        return Err(ClaimError::Continuation);
+                                    }
+                                    if step_pos == p.step_pos {
+                                        // TLC's doNextCheckInvariants (FirstFailure) and
+                                        // doNextCheckImplied both stop at the first failure per
+                                        // successor even under --continue
+                                        let repeated_invariants = matches!(
+                                            (failure.step(), mode.invariant_scan(false)),
+                                            (SuccStep::Invariant, InvariantScan::AllUntilFatal)
+                                        );
+                                        if !repeated_invariants {
+                                            return Err(ClaimError::Continuation);
+                                        }
+                                        if let (Some(pi), Some(ci)) = (p.inv_index, inv_index)
+                                            && ci <= pi
+                                        {
+                                            return Err(ClaimError::Continuation);
+                                        }
+                                    }
+                                    if let (Some(pf), Some(cf)) = (p.fate, fate)
+                                        && pf != cf
+                                    {
+                                        return Err(ClaimError::Continuation);
+                                    }
+                                }
+                                last_succ.insert(
+                                    key,
+                                    LastSucc {
+                                        state: successor.state.as_slice(),
+                                        step_pos,
+                                        fate,
+                                        inv_index,
+                                    },
+                                );
+                                Ok(())
+                            }
+                            OrderedFailure::SuccessorUnassigned { path, occurrence } => {
+                                if last_succ.contains_key(&(path, occurrence)) {
+                                    return Err(ClaimError::Continuation);
+                                }
+                                paths_with_successor.insert(path);
+                                Ok(())
+                            }
+                            OrderedFailure::Next {
+                                path,
+                                occurrence,
+                                deadlock,
+                                ..
+                            } => {
+                                if last_succ.contains_key(&(path, occurrence))
+                                    || (*deadlock == DeadlockAfterError::Reported
+                                        && paths_with_successor.contains(path))
+                                {
+                                    return Err(ClaimError::Continuation);
+                                }
+                                Ok(())
+                            }
+                            OrderedFailure::Deadlock { path } => {
+                                if paths_with_successor.contains(path) {
+                                    return Err(ClaimError::Continuation);
+                                }
+                                Ok(())
+                            }
+                            OrderedFailure::TemporalNext { .. } => Ok(()),
                         }
                     }
                     for (w, next) in earlier.iter().zip(&witnesses[1..]) {
@@ -2528,7 +2744,13 @@ pub mod claim {
                         if !w.failure.is_init_phase() {
                             seen_post_init = true;
                         }
-                        check_init_order(mode, &w.failure, &mut last_init)?;
+                        check_witness_order(
+                            mode,
+                            &w.failure,
+                            &mut last_init,
+                            &mut last_succ,
+                            &mut paths_with_successor,
+                        )?;
                         counts.admit_failure(mode, &w.failure, false)?;
                         if w.ordinal >= next.ordinal || cont == SearchContinuation::Ending {
                             return Err(ClaimError::Continuation);
@@ -2538,7 +2760,13 @@ pub mod claim {
                     if seen_post_init && last.failure.is_init_phase() {
                         return Err(ClaimError::Continuation);
                     }
-                    check_init_order(mode, &last.failure, &mut last_init)?;
+                    check_witness_order(
+                        mode,
+                        &last.failure,
+                        &mut last_init,
+                        &mut last_succ,
+                        &mut paths_with_successor,
+                    )?;
                     counts.admit_failure(
                         mode,
                         &last.failure,
@@ -2563,11 +2791,13 @@ pub mod claim {
     impl Fault {
         fn admit(self) -> Result<(), ClaimError> {
             match classify_site(self.site.get()) {
-                SiteRef::Table(_) if self.raised != RaisedKind::Unknown => Ok(()),
+                SiteRef::Table(_) | SiteRef::Composed if self.raised != RaisedKind::Unknown => {
+                    Ok(())
+                }
                 SiteRef::Table(_)
+                | SiteRef::Composed
                 | SiteRef::EvalError
                 | SiteRef::Generated
-                | SiteRef::Composed
                 | SiteRef::Incomplete
                 | SiteRef::Fork
                 | SiteRef::Truncated
@@ -2654,6 +2884,7 @@ pub mod claim {
             use OrderedFailure as F;
             match failure {
                 F::Init { fault, .. } => fault.admit()?,
+                F::InitIncomplete { .. } => {}
                 F::Initial { initial, failure } => {
                     self.state(&initial.state)?;
                     return failure.admit(mode);
@@ -2672,6 +2903,10 @@ pub mod claim {
                     self.path(path)?;
                     occurrence.admit()?;
                     fault.admit()?;
+                }
+                F::SuccessorUnassigned { path, occurrence } => {
+                    self.path(path)?;
+                    occurrence.admit()?;
                 }
                 F::Successor {
                     path,

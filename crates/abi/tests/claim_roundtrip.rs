@@ -978,7 +978,13 @@ fn rejects_out_of_range_ordinals_step_overflows_init_expansions_and_simulation_u
             2,
             json!({"kind":"failure","failure":{"phase":"deadlock","path":path()}}),
         ),
-        (1, 3, json!({"kind":"failure","failure":successor()})),
+        (
+            1,
+            3,
+            json!({"kind":"failure","failure":{"phase":"successor","path":path(),
+                "successor":{"occurrence":occurrence(),"state":[17,19]},
+                "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}}),
+        ),
         (1, 1, json!({"kind":"lasso","lasso":lasso()})),
     ] {
         assert!(matches!(
@@ -1177,15 +1183,44 @@ fn enforces_step_order_path_depth_init_batch_mode_precedence_and_string_enum_lab
         json!({"kind":"ordered_failure","counts":five_init,
             "failure":{"phase":"init","ordinal":5,"fault":fault()}}),
     );
-    // Streamed InitIncomplete counts ordinal + 1 generated initial states with distinct <= ordinal
+    // Init eval error rejects ordinal + 1; InitIncomplete requires ordinal + 1 under Streamed
     let incomplete_init = json!({"provenance":"exact","totals":{
         "generated":6,"initial":6,"distinct":5,"diameter":1,"queue":0,"duration":0
     }});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":incomplete_init,
+                "failure":{"phase":"init","ordinal":5,"fault":fault()}})
+        ),
+        ClaimError::Counts
+    ));
     roundtrip(
         Bfs,
         json!({"kind":"ordered_failure","counts":incomplete_init,
-            "failure":{"phase":"init","ordinal":5,"fault":fault()}}),
+            "failure":{"phase":"init_incomplete","ordinal":5}}),
     );
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":five_init,
+                "failure":{"phase":"init_incomplete","ordinal":5}})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Dfid,
+        json!({"kind":"ordered_failure","counts":incomplete_init,
+            "failure":{"phase":"init_incomplete","ordinal":5}}),
+    );
+    assert!(matches!(
+        reject(
+            Dfid,
+            json!({"kind":"ordered_failure","counts":zero_init,
+                "failure":{"phase":"init_incomplete","ordinal":5}})
+        ),
+        ClaimError::Counts
+    ));
 
     // distinct > initial requires diameter >= 2
     let extra_distinct_diam_one = json!({"provenance":"exact","totals":{
@@ -1227,5 +1262,356 @@ fn enforces_step_order_path_depth_init_batch_mode_precedence_and_string_enum_lab
             matches!(reject(Bfs, outcome), ClaimError::Malformed(_)),
             "expected numeric enum discriminant to fail deserialization"
         );
+    }
+}
+
+#[test]
+fn unassigned_variables_composed_faults_and_site_less_encoding_roundtrip() {
+    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
+    let step0_path = json!({"initial":init_at_0,"steps":[]});
+    let succ_unassigned = json!({
+        "phase":"successor_unassigned",
+        "path":step0_path,
+        "occurrence":occurrence()
+    });
+    let two_gen = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    let one_gen = json!({"provenance":"exact","totals":{
+        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":two_gen,"failure":succ_unassigned}),
+    );
+    roundtrip(
+        Dfid,
+        json!({"kind":"ordered_failure","counts":two_gen,"failure":succ_unassigned}),
+    );
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":one_gen,"failure":succ_unassigned})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Simulate,
+        json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":2,
+            "end":{"kind":"failure","failure":succ_unassigned}}),
+    );
+    assert!(matches!(
+        reject(
+            Simulate,
+            json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":1,
+                "end":{"kind":"failure","failure":succ_unassigned}})
+        ),
+        ClaimError::Simulation
+    ));
+    roundtrip(
+        Simulate,
+        json!({"kind":"simulation","seed":1,"requested":5,"completed":0,"generated":1,
+            "end":{"kind":"failure","failure":{"phase":"init_incomplete","ordinal":0}}}),
+    );
+    assert!(matches!(
+        reject(
+            Simulate,
+            json!({"kind":"simulation","seed":1,"requested":5,"completed":1,"generated":1,
+                "end":{"kind":"failure","failure":{"phase":"init_incomplete","ordinal":0}}})
+        ),
+        ClaimError::Simulation
+    ));
+
+    // COMPOSED_SITE is valid on Fault with a known RaisedKind; NO_SITE is valid on Stop::Encoding
+    let composed_next = json!({
+        "phase":"next","path":step0_path,"occurrence":occurrence(),
+        "fault":{"site":warpspec_abi::COMPOSED_SITE,"raised":"module"},
+        "deadlock":"not_reported"
+    });
+    roundtrip(Bfs, ordered(composed_next));
+    let composed_unknown = json!({
+        "phase":"next","path":step0_path,"occurrence":occurrence(),
+        "fault":{"site":warpspec_abi::COMPOSED_SITE,"raised":"unknown"},
+        "deadlock":"not_reported"
+    });
+    assert!(matches!(
+        reject(Bfs, ordered(composed_unknown)),
+        ClaimError::Evidence
+    ));
+    roundtrip(
+        Bfs,
+        json!({"kind":"stop","reason":{"kind":"encoding","site":warpspec_abi::NO_SITE},"counts":unavailable()}),
+    );
+    for bad_encoding_site in [
+        warpspec_abi::COMPOSED_SITE,
+        warpspec_abi::INCOMPLETE_SITE,
+        warpspec_abi::GENERATED_SITE,
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"stop","reason":{"kind":"encoding","site":bad_encoding_site},"counts":unavailable()})
+            ),
+            ClaimError::Evidence
+        ));
+    }
+}
+
+#[test]
+fn continuation_enforces_post_init_successor_and_deadlock_consistency() {
+    let p = path();
+    let occ = occurrence();
+    let other_occ = json!({"slot":8,"cursor":[],"copy":0});
+    let succ_inv = |index: u32, fate: &str, state: Value| {
+        json!({
+            "phase":"successor","path":p,
+            "successor":{"occurrence":occ,"state":state},
+            "failure":{"check":"invariant","which":{"index":index,"name":"Inv"},"fate":fate,
+                "predicate":{"decision":"violated"}}
+        })
+    };
+    let succ_act = |index: u32, fate: &str, state: Value, decision: Value| {
+        json!({
+            "phase":"successor","path":p,
+            "successor":{"occurrence":occ,"state":state},
+            "failure":{"check":"action_property","which":{"index":index,"name":"Act"},"fate":fate,
+                "predicate":decision}
+        })
+    };
+
+    // Valid: Invariant followed by ActionProperty on the same (path, occurrence) with matching state and fate
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":exact(),"witnesses":[
+            {"ordinal":0,"failure":succ_inv(0, "kept", json!([17,19]))},
+            {"ordinal":1,"failure":succ_act(0, "kept", json!([17,19]), json!({"decision":"violated"}))}
+        ]}),
+    );
+    // Valid: Successor followed by Next(not_reported) on a different occurrence of the same path
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":exact(),"witnesses":[
+            {"ordinal":0,"failure":succ_inv(0, "kept", json!([17,19]))},
+            {"ordinal":1,"failure":{"phase":"next","path":p,"occurrence":other_occ,"fault":fault(),"deadlock":"not_reported"}}
+        ]}),
+    );
+
+    // Rejected: duplicate Invariant, duplicate ActionProperty, backward SuccStep, mismatched state/fate,
+    // same-occurrence SuccessorUnassigned/Next, and same-path Deadlock or Next(reported)
+    for (first, second) in [
+        (
+            succ_inv(0, "kept", json!([17, 19])),
+            succ_inv(1, "kept", json!([17, 19])),
+        ),
+        (
+            succ_act(0, "kept", json!([17, 19]), json!({"decision": "violated"})),
+            succ_act(1, "kept", json!([17, 19]), json!({"decision": "violated"})),
+        ),
+        (
+            succ_act(0, "kept", json!([17, 19]), json!({"decision": "violated"})),
+            succ_inv(0, "kept", json!([17, 19])),
+        ),
+        (
+            succ_inv(0, "kept", json!([17, 19])),
+            json!({"phase":"successor","path":p,"successor":{"occurrence":occ,"state":[17,19]},
+                "failure":{"check":"view","fault":fault()}}),
+        ),
+        (
+            succ_inv(0, "kept", json!([17, 19])),
+            succ_act(0, "kept", json!([21, 22]), json!({"decision": "violated"})),
+        ),
+        (
+            succ_inv(0, "kept", json!([17, 19])),
+            succ_act(
+                0,
+                "pruned",
+                json!([17, 19]),
+                json!({"decision": "violated"}),
+            ),
+        ),
+        (
+            succ_inv(0, "kept", json!([17, 19])),
+            json!({"phase":"successor_unassigned","path":p,"occurrence":occ}),
+        ),
+        (
+            succ_inv(0, "kept", json!([17, 19])),
+            json!({"phase":"next","path":p,"occurrence":occ,"fault":fault(),"deadlock":"not_reported"}),
+        ),
+        (
+            succ_inv(0, "kept", json!([17, 19])),
+            json!({"phase":"deadlock","path":p}),
+        ),
+        (
+            succ_inv(0, "kept", json!([17, 19])),
+            json!({"phase":"next","path":p,"occurrence":other_occ,"fault":fault(),"deadlock":"reported"}),
+        ),
+    ] {
+        assert!(
+            matches!(
+                reject(
+                    Continue,
+                    json!({"kind":"continuation","counts":exact(),"witnesses":[
+                        {"ordinal":0,"failure":first},
+                        {"ordinal":1,"failure":second}
+                    ]})
+                ),
+                ClaimError::Continuation
+            ),
+            "expected post-init continuation contradiction to be rejected"
+        );
+    }
+
+    // InitIncomplete in Continuation must advance ordinal past prior Initial witnesses
+    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
+    let init_inv = json!({"phase":"initial","initial":init_at_0,
+        "failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}});
+    let two_init = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":2,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    roundtrip(
+        Continue,
+        json!({"kind":"continuation","counts":two_init,"witnesses":[
+            {"ordinal":0,"failure":init_inv},
+            {"ordinal":1,"failure":{"phase":"init_incomplete","ordinal":1}}
+        ]}),
+    );
+    assert!(matches!(
+        reject(
+            Continue,
+            json!({"kind":"continuation","counts":two_init,"witnesses":[
+                {"ordinal":0,"failure":init_inv},
+                {"ordinal":1,"failure":{"phase":"init_incomplete","ordinal":0}}
+            ]})
+        ),
+        ClaimError::Continuation
+    ));
+}
+
+#[test]
+fn exact_counts_and_simulation_wrong_mode_enforce_tight_bounds() {
+    let init_at_0 = json!({"ordinal":0,"state":[10,11]});
+    let step0_path = json!({"initial":init_at_0,"steps":[]});
+
+    // TemporalNext with Edge::Real requires generated - initial > steps
+    let one_state = json!({"provenance":"exact","totals":{
+        "generated":1,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    let two_gen = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    let real_temporal = json!({"phase":"temporal_next","path":step0_path,
+        "edge":{"kind":"real","occurrence":occurrence()},"atom":which(),"fault":fault()});
+    let stutter_temporal = json!({"phase":"temporal_next","path":step0_path,
+        "edge":{"kind":"stutter"},"atom":which(),"fault":fault()});
+    assert!(matches!(
+        reject(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":one_state,"failure":real_temporal})
+        ),
+        ClaimError::Counts
+    ));
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":two_gen,"failure":real_temporal}),
+    );
+    roundtrip(
+        Bfs,
+        json!({"kind":"ordered_failure","counts":one_state,"failure":stutter_temporal}),
+    );
+
+    // Post-init Exact queue cannot include the dequeued path states (distinct - (steps + 1))
+    let queued_sole = json!({"provenance":"exact","totals":{
+        "generated":2,"initial":1,"distinct":1,"diameter":1,"queue":1,"duration":0
+    }});
+    for failure in [
+        json!({"phase":"deadlock","path":step0_path}),
+        json!({"phase":"next","path":step0_path,"occurrence":occurrence(),"fault":fault(),"deadlock":"not_reported"}),
+        json!({"phase":"successor_unassigned","path":step0_path,"occurrence":occurrence()}),
+        real_temporal.clone(),
+        json!({"phase":"successor","path":step0_path,"successor":{"occurrence":occurrence(),"state":[12,13]},
+            "failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","counts":queued_sole,"failure":failure})
+            ),
+            ClaimError::Counts
+        ));
+    }
+
+    // Dfid rejects any non-zero BFS queue
+    let dfid_queued = json!({"provenance":"exact","totals":{
+        "generated":5,"initial":2,"distinct":3,"diameter":2,"queue":1,"duration":0
+    }});
+    assert!(matches!(
+        reject(
+            Dfid,
+            json!({"kind":"ordered_failure","counts":dfid_queued,"failure":{"phase":"deadlock","path":step0_path}})
+        ),
+        ClaimError::Counts
+    ));
+
+    // Search-ending Initial under Exact bounds distinct by ordinal (or ordinal + 1 when seen)
+    let five_init_one_distinct = json!({"provenance":"exact","totals":{
+        "generated":5,"initial":5,"distinct":1,"diameter":1,"queue":0,"duration":0
+    }});
+    let five_init_two_distinct = json!({"provenance":"exact","totals":{
+        "generated":5,"initial":5,"distinct":2,"diameter":1,"queue":0,"duration":0
+    }});
+    let five_init_zero_distinct = json!({"provenance":"exact","totals":{
+        "generated":5,"initial":5,"distinct":0,"diameter":1,"queue":0,"duration":0
+    }});
+    for uninserted in [
+        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"view","fault":fault()}}),
+        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"constraint","which":which(),"fault":fault()}}),
+        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"invariant","which":which(),"fate":"pruned","predicate":{"decision":"violated"}}}),
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","counts":five_init_one_distinct,"failure":uninserted})
+            ),
+            ClaimError::Counts
+        ));
+        roundtrip(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":five_init_zero_distinct,"failure":uninserted}),
+        );
+    }
+    for inserted in [
+        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"atom","which":which(),"fault":fault()}}),
+        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"invariant","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}),
+    ] {
+        assert!(matches!(
+            reject(
+                Bfs,
+                json!({"kind":"ordered_failure","counts":five_init_two_distinct,"failure":inserted})
+            ),
+            ClaimError::Counts
+        ));
+        roundtrip(
+            Bfs,
+            json!({"kind":"ordered_failure","counts":five_init_one_distinct,"failure":inserted}),
+        );
+    }
+
+    // Simulation reports WrongMode before Simulation count errors
+    for illegal_failure in [
+        real_temporal,
+        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"atom","which":which(),"fault":fault()}}),
+        json!({"phase":"initial","initial":init_at_0,"failure":{"check":"property","which":which(),"fate":"kept","predicate":{"decision":"violated"}}}),
+        json!({"phase":"successor","path":step0_path,"successor":{"occurrence":occurrence(),"state":[12,13]},
+            "failure":{"check":"view","fault":fault()}}),
+        json!({"phase":"next","path":step0_path,"occurrence":occurrence(),"fault":fault(),"deadlock":"reported"}),
+    ] {
+        assert!(matches!(
+            reject(
+                Simulate,
+                json!({"kind":"simulation","seed":1,"requested":5,"completed":4,"generated":0,
+                    "end":{"kind":"failure","failure":illegal_failure}})
+            ),
+            ClaimError::WrongMode
+        ));
     }
 }
