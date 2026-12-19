@@ -348,6 +348,7 @@ pub struct VarLayout {
     pub repr: VarRepr,
     pub bit_offset: Width,
     pub bit_width: Width,
+    pub(crate) placement: super::schema::Placement,
 }
 
 /// Complete fixed-word layout of a state (or `VIEW`)
