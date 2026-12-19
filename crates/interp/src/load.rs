@@ -648,7 +648,7 @@ pub(crate) enum LoadMode {
     /// ([`Options::counterexample`])
     Bfs,
     /// Breadth-first search whose finalizers are the cfg's own, run in the interpreter
-    /// ([`crate::run`]): a POSTCONDITION reads the counterexample after possible checks
+    /// ([`crate::run`]): a POSTCONDITION reads the counterexample. It checks no `_POSSIBLE`
     Finalized,
     /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses,
     /// whose draws start from `seed` where the simulator knows it
@@ -703,9 +703,7 @@ fn load_inner(
     })?;
     // only plain breadth-first search evaluates `_POSSIBLE` witnesses and reports their counts;
     // conformance, simulation, and `--continue` must refuse `_POSSIBLE` rather than skip witness checks
-    let allow_possible = matches!(mode, LoadMode::Bfs | LoadMode::Finalized)
-        && !opts.continue_search
-        && !opts.simulate_mode;
+    let allow_possible = mode == LoadMode::Bfs && !opts.continue_search && !opts.simulate_mode;
     if !allow_possible && !cfg.possible.is_empty() {
         return Err(unsupported("the cfg's _POSSIBLE"));
     }

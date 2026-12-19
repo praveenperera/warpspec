@@ -343,7 +343,8 @@ fn execute(
             seen_states,
             under_symmetry: None,
         };
-        let (run, verified) = ready.accept_compiled_exit(exit)?;
+        let bound = ready.bind_input(&input).expect("input from this run");
+        let (run, verified) = ready.accept_compiled_exit(&bound, exit)?;
         run.finish(verified)?
     };
     Ok(Path::Compiled(engine).finish(result))

@@ -542,6 +542,13 @@ fn a_compiled_exit_with_counts_not_taken_at_the_stop_is_refused() {
                 let unused_seen = ready
                     .prove_unused::<warpspec_interp::SeenStates>()
                     .expect("postcondition never reads seen states");
+                let snapshot = ready.snapshot().unwrap().clone();
+                let input = snapshot
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Runtime,
+                    )))
+                    .unwrap();
+                let bound = ready.bind_input(&input).unwrap();
                 let exit = warpspec_interp::CompiledSearchExit {
                     counts: counts.clone(),
                     diameter: Some(1),
@@ -551,7 +558,7 @@ fn a_compiled_exit_with_counts_not_taken_at_the_stop_is_refused() {
                     seen_states: warpspec_interp::CompiledSeenStates::Unused(unused_seen),
                     under_symmetry: None,
                 };
-                Ok(ready.accept_compiled_exit(exit).err())
+                Ok(ready.accept_compiled_exit(&bound, exit).err())
             },
         )
         .expect("startup runs");
@@ -908,6 +915,13 @@ fn dispatcher_pass_requires_the_real_self_loop_counts() {
             "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nPost == TLCGet(\"distinct\") = 1",
             "INIT Init NEXT Next POSTCONDITION Post",
             |ready| {
+                let snapshot = ready.snapshot().unwrap().clone();
+                let input = snapshot
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Runtime,
+                    )))
+                    .unwrap();
+                let bound = ready.bind_input(&input).unwrap();
                 let exit = CompiledSearchExit {
                     counts: CompiledCounts::AtStop(Stats {
                         generated,
@@ -929,7 +943,7 @@ fn dispatcher_pass_requires_the_real_self_loop_counts() {
                     under_symmetry: None,
                 };
                 Ok(ready
-                    .accept_compiled_exit(exit)
+                    .accept_compiled_exit(&bound, exit)
                     .and_then(|(run, verified)| run.finish(verified)))
             },
         );
