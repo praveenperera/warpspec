@@ -30,7 +30,7 @@ use warpspec_gpu::bfs::PlainOutcome;
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
 use warpspec_gpu::{SearchError, Totals, init_pruned_stop, resolve_init_stop};
 use warpspec_lir::meta::{
-    ChecksRefusal, InitError, ModelMeta, Pruned, PrunedCodes, Stop, first_failure,
+    ChecksRefusal, InitCutoff, InitError, ModelMeta, Pruned, PrunedCodes, Stop, first_failure,
 };
 use warpspec_trace::twopass::{Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets};
 use warpspec_trace::{BeforeInsertion, Build, Candidate, Expand, Expansion as Expanded, States};
@@ -493,7 +493,7 @@ fn an_empty_init_passes_with_nothing_generated_and_needs_no_trace() {
             generated: 0,
             distinct: 0,
             queue: 0,
-            diameter: 1,
+            diameter: 0,
         })
     );
     // an empty Init that counted states is no pass
@@ -1054,7 +1054,10 @@ fn a_report_the_ordered_walk_contradicts_is_refused() {
         got,
         Err(DeviceStop::Evidence(Evidence::Disagree(
             Disagreement::Place {
-                device: Some(1),
+                device: Some(InitCutoff {
+                    generated: 1,
+                    distinct: 1,
+                }),
                 ordered: None
             }
         )))
@@ -1157,5 +1160,92 @@ fn a_raising_constraint_names_its_check() {
     assert!(matches!(
         settle(&request(&m), Ok(search), &mut tracer),
         Err(DeviceStop::Evidence(Evidence::UnnamedConstraint(0)))
+    ));
+}
+
+#[test]
+fn a_fully_pruned_init_passes_with_depth_one() {
+    let mut m = meta(Vec::new(), true);
+    m.init_generated = 1;
+    let stream = vec![Candidate::Pruned {
+        state: vec![0],
+        code: 0,
+    }];
+    let dev = Device {
+        stream: Some(stream),
+        next: |_| Vec::new(),
+        inv: no_inv,
+    };
+    let mut tracer = Tracer::new(dev, &m, 2).unwrap();
+    let search = outcome(
+        Totals {
+            init: 0,
+            gen_all: 1,
+            gen_in: 0,
+            distinct: 0,
+            depth: 0,
+            widest: 0,
+        },
+        None,
+    );
+    let exit = settle(&request(&m), Ok(search), &mut tracer).unwrap();
+    assert_eq!(
+        exit.claim().outcome(),
+        &SearchExit::Bfs(BfsExit::Finished {
+            totals: WorkerStop {
+                initial: 1,
+                generated: 1,
+                distinct: 0,
+                queue: 0,
+                diameter: 1,
+            },
+            roots: 0,
+        })
+    );
+}
+
+#[test]
+fn a_wrong_initial_distinct_cutoff_is_refused() {
+    let inv = |s: u64| u32::from(s == 0);
+    let m = meta(vec![0], true);
+    let dev = Device {
+        stream: None,
+        next: |_| Vec::new(),
+        inv,
+    };
+    let mut tracer = Tracer::new(dev, &m, 2).unwrap();
+    let wrong_stop = Stop::in_init(
+        ERR_INVARIANT,
+        1,
+        InitCutoff {
+            generated: 1,
+            distinct: 0,
+        },
+    );
+    let search = outcome(
+        Totals {
+            init: 1,
+            gen_all: 1,
+            gen_in: 0,
+            distinct: 1,
+            depth: 0,
+            widest: 1,
+        },
+        Some(wrong_stop),
+    );
+    assert!(matches!(
+        settle(&request(&m), Ok(search), &mut tracer),
+        Err(DeviceStop::Evidence(Evidence::Disagree(
+            Disagreement::Place {
+                device: Some(InitCutoff {
+                    generated: 1,
+                    distinct: 0,
+                }),
+                ordered: Some(InitCutoff {
+                    generated: 1,
+                    distinct: 1,
+                }),
+            }
+        )))
     ));
 }

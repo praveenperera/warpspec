@@ -3605,6 +3605,37 @@ fn empty_init_and_impossible_stops_are_typed() {
         outcome(crate::Totals::default(), None).end(&meta).unwrap(),
         PlainEnd::EmptyInit
     );
+    // Init generated one state and CONSTRAINT pruned it: depth is 1 even with no kept states
+    let mut pruned_meta = base_meta(Vec::new(), vec!["Safe"]);
+    pruned_meta.init_generated = 1;
+    let pruned_model = MockBfsModel {
+        succ: |_| vec![],
+        fp: |s| s + 1,
+        inv: |_| 0,
+        deadlock: true,
+        mem_words: 0,
+    };
+    let pruned_out = run_plain(
+        &pruned_model,
+        &pruned_meta,
+        &plain_cfg(64, 64),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(pruned_out.totals.depth, 0);
+    assert_eq!(
+        pruned_out.end(&pruned_meta).unwrap(),
+        PlainEnd::Finished {
+            totals: warpspec_abi::search_counts::WorkerStop {
+                initial: 1,
+                generated: 1,
+                distinct: 0,
+                queue: 0,
+                diameter: 1,
+            },
+            seeded: 0,
+        }
+    );
     let counted = crate::Totals {
         distinct: 1,
         gen_all: 1,

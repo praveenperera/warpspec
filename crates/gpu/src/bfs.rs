@@ -292,7 +292,14 @@ impl PlainOutcome {
                         generated: t.gen_all,
                         distinct: t.distinct,
                         queue: 0,
-                        diameter: t.depth,
+                        // TLC reports depth 1 once Init generated any state, even when CONSTRAINT
+                        // pruned every candidate so no BFS level ran
+                        diameter: if t.distinct == 0 && t.depth == 0 && t.gen_all == generated.get()
+                        {
+                            1
+                        } else {
+                            t.depth
+                        },
                     },
                     seeded: t.init,
                 }),

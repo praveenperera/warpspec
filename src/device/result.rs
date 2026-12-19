@@ -26,7 +26,7 @@ use warpspec_abi::{
 use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use warpspec_gpu::bfs::{PlainEnd, PlainOutcome};
 use warpspec_gpu::{Inconsistency, SearchError, Totals};
-use warpspec_lir::meta::{ERR_INIT_VIEW, Stop};
+use warpspec_lir::meta::{ERR_INIT_VIEW, InitCutoff, Stop};
 use warpspec_trace::search::Error as TraceError;
 use warpspec_trace::{
     Admission, BeforeInsertion, Candidate, Edge, Expand, OrderedEnd, OrderedPath,
@@ -234,10 +234,10 @@ impl fmt::Display for Evidence {
 /// Where the device's search and the ordered walk disagree
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disagreement {
-    /// One stopped while checking Init and the other after it, or at another initial state
+    /// One stopped while checking Init and the other after it, or with different Init cutoff counts
     Place {
-        device: Option<u64>,
-        ordered: Option<u64>,
+        device: Option<InitCutoff>,
+        ordered: Option<InitCutoff>,
     },
     /// The ordered walk's first failure is of a kind the device did not report
     Kind { reported: u64, ordered: u64 },
@@ -290,9 +290,12 @@ impl fmt::Display for Disagreement {
     }
 }
 
-fn place(at: Option<u64>) -> String {
+fn place(at: Option<InitCutoff>) -> String {
     match at {
-        Some(n) => format!("Init's {n} states"),
+        Some(cut) => format!(
+            "Init's {} generated / {} distinct states",
+            cut.generated, cut.distinct
+        ),
         None => "a successor".to_owned(),
     }
 }
@@ -559,11 +562,13 @@ fn ordered(
     stop: Stop,
     path: &OrderedPath,
 ) -> Result<DeviceExit, DeviceStop> {
-    let ordered_at = matches!(path.end, OrderedEnd::Init).then_some(path.roots.len() as u64);
-    let device_at = stop.init.map(|cut| cut.generated);
-    if ordered_at != device_at {
+    let ordered_at = matches!(path.end, OrderedEnd::Init).then_some(InitCutoff {
+        generated: path.roots.len() as u64,
+        distinct: path.counts.distinct,
+    });
+    if ordered_at != stop.init {
         return Err(Disagreement::Place {
-            device: device_at,
+            device: stop.init,
             ordered: ordered_at,
         }
         .into());
