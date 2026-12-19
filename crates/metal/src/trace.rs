@@ -159,7 +159,7 @@ impl TraceDevice for MetalTraceDev {
             Emitted {
                 kids: States {
                     words: read(&words, k * w),
-                    fingerprints: read(&fp, k),
+                    fingerprints: read::<u64>(&fp, k).into_iter().map(u128::from).collect(),
                     codes: read(&code, k),
                 },
                 slots: read(&slot, k),

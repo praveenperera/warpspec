@@ -68,7 +68,8 @@ repository = "https://github.com/praveenperera/warpspec"
 # The published crates, each with the exact version pin `cargo package` and crates.io need on
 # a path dependency. `node npm/scripts/npm.mjs version` moves every pin with [workspace.package],
 # and with the crates that spell out their own version because `warpspec check` builds them
-# outside this workspace (warpspec-abi, warpspec-host, warpspec-intern and warpspec-store)
+# outside this workspace (warpspec-abi, warpspec-host, warpspec-intern, warpspec-store and
+# warpspec-trace)
 [workspace.dependencies]
 warpspec-abi = { path = "crates/abi", version = "=0.5.0" }
 warpspec-cachefile = { path = "crates/cachefile", version = "=0.5.0" }

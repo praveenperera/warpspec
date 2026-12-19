@@ -64,6 +64,8 @@ warpspec-abi = { path = "../abi", version = "=0.5.0", features = ["wire"] }
 warpspec-intern = { path = "../intern", version = "=0.5.0" }
 # the compact visited set, the spill tier and the memory probe, shared with the GPU backends
 warpspec-store = { path = "../store", version = "=0.5.0" }
+# the shared shortest-trace search every backend's counterexample goes through
+warpspec-trace = { path = "../trace", version = "=0.5.0" }
 warpspec-tableau = { path = "../tableau", version = "=0.5.0", default-features = false }
 libloading = { version = "0.9", optional = true }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12040"] }

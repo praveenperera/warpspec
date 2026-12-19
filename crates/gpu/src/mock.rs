@@ -3268,7 +3268,7 @@ impl TraceDevice for MockTrace {
         Ok(Emitted {
             kids: States {
                 words,
-                fingerprints: fps,
+                fingerprints: fps.into_iter().map(u128::from).collect(),
                 codes,
             },
             slots,

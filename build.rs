@@ -5,8 +5,9 @@
 //! this script
 //!
 //! The runtime packages (warpspec-host, warpspec-intern, warpspec-value, warpspec-store,
-//! warpspec-tableau and warpspec-modules) are direct dependencies whose build scripts report their source directories through their
-//! `links` keys (`DEP_WARPSPEC_HOST_ROOT` and the rest), so the same tree comes together in the
+//! warpspec-trace, warpspec-tableau and warpspec-modules) are direct dependencies whose build
+//! scripts report their source directories through their `links` keys
+//! (`DEP_WARPSPEC_HOST_ROOT` and the rest), so the same tree comes together in the
 //! repository and from packaged crates, as `cargo install warpspec` builds them. A packaged
 //! crate's original manifest, with its path dependencies, is its `Cargo.toml.orig`, and
 //! `cargo package` rewrites host's Cargo.lock to name the sibling crates from the registry, so
@@ -131,6 +132,7 @@ struct Runtime {
     intern: Package,
     store: Package,
     tableau: Package,
+    trace: Package,
     value: Package,
     modules: Package,
 }
@@ -144,6 +146,7 @@ impl Runtime {
             intern: Package::from_links("intern", "warpspec_intern", packaged)?,
             store: Package::from_links("store", "warpspec_store", packaged)?,
             tableau: Package::from_links("tableau", "warpspec_tableau", packaged)?,
+            trace: Package::from_links("trace", "warpspec_trace", packaged)?,
             value: Package::from_links("value", "warpspec_value", packaged)?,
             modules: Package::from_links("gen/modules", "warpspec_modules", packaged)?,
         })
@@ -162,6 +165,7 @@ impl Runtime {
                     self.intern.name(),
                     self.store.name(),
                     self.tableau.name(),
+                    self.trace.name(),
                     self.value.name(),
                 ],
                 out_dir,
@@ -171,6 +175,7 @@ impl Runtime {
         // intern's manifest declares this bench target, so cargo wants the file to exist
         files.extend(self.intern.entries(&["build.rs", "benches/intern.rs"]));
         files.extend(self.store.entries(&["build.rs"]));
+        files.extend(self.trace.entries(&["build.rs"]));
         // the cached runner has no workspace or semantic front end
         let manifest = out_dir.join("tableau.toml");
         write_if_changed(&manifest, format!(

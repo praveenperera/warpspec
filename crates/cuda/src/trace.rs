@@ -153,10 +153,11 @@ impl TraceDevice for CudaTraceDev {
                 ],
             )
         }?;
+        let fps: Vec<u64> = fp.download_prefix(k).map_err(drv_err)?;
         Ok(Emitted {
             kids: States {
                 words: words.download_prefix(k * w).map_err(drv_err)?,
-                fingerprints: fp.download_prefix(k).map_err(drv_err)?,
+                fingerprints: fps.into_iter().map(u128::from).collect(),
                 codes: read_u32s(&code, k)?,
             },
             slots: read_u32s(&slot, k)?,

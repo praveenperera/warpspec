@@ -177,6 +177,10 @@ struct DisplayOnly;
 impl Expand for DisplayOnly {
     type Error = String;
 
+    fn check_deadlock(&self) -> bool {
+        true
+    }
+
     fn words(&self) -> usize {
         1
     }

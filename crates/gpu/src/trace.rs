@@ -196,7 +196,7 @@ impl<D: TraceDevice> Expand for Tracer<D> {
             }
             roots.push(Candidate::Kept {
                 state: states.words[i * self.words..(i + 1) * self.words].to_vec(),
-                key: states.fingerprints[i].into(),
+                key: states.fingerprints[i],
                 code: states.codes[i],
             });
         }
@@ -277,7 +277,7 @@ impl<D: TraceDevice> Expand for Tracer<D> {
             .map_err(|e| D::stopped_error(e.to_string()))?;
         Ok(States {
             words: self.init.clone(),
-            fingerprints,
+            fingerprints: fingerprints.into_iter().map(u128::from).collect(),
             codes,
         })
     }
@@ -411,7 +411,7 @@ mod tests {
         };
         let p = run(1);
         assert_eq!(
-            p.roots[0].result,
+            p.roots()[0].result,
             Candidate::Kept {
                 state: vec![2],
                 key: Admission::New,
@@ -419,7 +419,7 @@ mod tests {
             }
         );
         assert_eq!(
-            (p.initial, p.end, p.steps.as_slice()),
+            (p.initial(), p.end, p.steps()),
             (1, OrderedEnd::Successor, &[(1, 1), (3, 0)][..])
         );
         assert_eq!(
