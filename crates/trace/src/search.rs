@@ -1308,7 +1308,9 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
                 }
             }
         }
-        if over {
+        let open_scan =
+            (0..self.goals.len()).any(|g| self.done[g].is_none() && self.goals[g].scans());
+        if over && (level_done || !open_scan) {
             // the rest of the search keeps only its frontier, which no limit bounds
             q.history.drop_paths();
             q.limit = u64::MAX;
@@ -1987,6 +1989,76 @@ mod tests {
         let p = reconstruct(&mut twice(), Target::Invariant(1), 4).unwrap();
         assert_eq!(p.states, vec![vec![0], vec![1]]);
         assert_eq!(p.slots, vec![0]);
+    }
+
+    #[test]
+    fn settle_mixed_goals_keeps_scanning_goal_path_until_level_done() {
+        // level 0 is [0, 4, 9] expanded one state per batch; 0 and 4 emit 4 successors
+        // (> limit 3) before 9 is expanded and deadlocks on the same level
+        let inv = |c: u32| c == 1;
+        let alone_dead = reconstruct_goals(
+            &mut counter(&[0, 4, 9], 9, 100, 1),
+            &[Goal::Deadlock],
+            Keep::Settle(3),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            alone_dead.path.as_ref().map(|p| &p.states),
+            Some(&vec![vec![9]])
+        );
+
+        let mixed = reconstruct_goals(
+            &mut counter(&[0, 4, 9], 9, 100, 1),
+            &[
+                Goal::Invariant {
+                    kept: Some(&inv),
+                    pruned: None,
+                },
+                Goal::Deadlock,
+            ],
+            Keep::Settle(3),
+        )
+        .unwrap();
+        assert!(matches!(mixed[0], Err(Missed::Unreached(_))));
+        let dead = mixed[1].as_ref().unwrap();
+        assert_eq!(dead.path.as_ref().map(|p| &p.states), Some(&vec![vec![9]]));
+
+        // when the invariant also fails later on the same over-limit level, Deadlock still
+        // keeps its path while Invariant drops its path just as when run alone
+        let alone_inv = reconstruct_goals(
+            &mut counter(&[0, 4, 9], 9, 6, 1),
+            &[Goal::Invariant {
+                kept: Some(&inv),
+                pruned: None,
+            }],
+            Keep::Settle(3),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+        assert!(alone_inv.path.is_none());
+
+        let both = reconstruct_goals(
+            &mut counter(&[0, 4, 9], 9, 6, 1),
+            &[
+                Goal::Invariant {
+                    kept: Some(&inv),
+                    pruned: None,
+                },
+                Goal::Deadlock,
+            ],
+            Keep::Settle(3),
+        )
+        .unwrap();
+        assert!(both[0].as_ref().unwrap().path.is_none());
+        assert_eq!(
+            both[1].as_ref().unwrap().path.as_ref().map(|p| &p.states),
+            Some(&vec![vec![9]])
+        );
     }
 
     #[test]

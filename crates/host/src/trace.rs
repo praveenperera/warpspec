@@ -1094,12 +1094,16 @@ enum StopPolicy {
     /// goal inspects kept-state invariant codes
     General { check_kept: bool },
     /// Single invariant-failure search (`first_inv_event` or single-target `reconstruct`):
-    /// once a matching kept or pruned failure is met, later siblings skip `invariants_hold`,
-    /// and once distinct unseen states in the batch pass `limit` (or immediately when `None`)
-    /// no more successors need to be collected
+    /// once a guaranteed-unseen kept failure (chunk 0 / sequential only) or pruned failure is
+    /// met, later siblings skip `invariants_hold`, and once distinct unseen states in the
+    /// batch pass `limit` (or immediately when `None`) no more successors need to be collected
     SingleInv {
         code: Option<u32>,
         kept: bool,
+        /// Only chunk 0 (and single-worker sequential expansion) has an exact `seen ∪ here`
+        /// view of earlier states in the batch; later parallel chunks must not let a kept-state
+        /// hit suppress checks or drop siblings in case an earlier chunk already emitted its fp
+        kept_stops: bool,
         pruned: bool,
         limit: Option<usize>,
     },
@@ -1113,11 +1117,25 @@ impl StopPolicy {
             return Self::SingleInv {
                 code: Some(code),
                 kept,
+                kept_stops: true,
                 pruned: pruned && checks == PrunedChecks::Checked,
                 limit: Some(usize::try_from(limit).unwrap_or(usize::MAX)),
             };
         }
         Self::General { check_kept: targets.iter().any(|t| t.inv_filter().is_some_and(|(_, k, _)| k)) }
+    }
+
+    fn for_chunk(self, chunk: usize) -> Self {
+        match self {
+            Self::SingleInv { code, kept, pruned, limit, .. } => Self::SingleInv {
+                code,
+                kept,
+                kept_stops: chunk == 0,
+                pruned,
+                limit,
+            },
+            other => other,
+        }
     }
 
     fn check_kept(self, hit: bool) -> bool {
@@ -1130,8 +1148,8 @@ impl StopPolicy {
     fn matches_kept(self, code: u32) -> bool {
         match self {
             Self::General { .. } => false,
-            Self::SingleInv { kept: true, code: want, .. } => code != 0 && want.is_none_or(|w| code == w),
-            Self::SingleInv { kept: false, .. } => false,
+            Self::SingleInv { kept: true, kept_stops: true, code: want, .. } => code != 0 && want.is_none_or(|w| code == w),
+            Self::SingleInv { .. } => false,
         }
     }
 
@@ -1168,7 +1186,7 @@ struct Collect<'a, P: Spec> {
     kept: u32,
     overflowed: bool,
     stop: StopPolicy,
-    /// True once a failing successor satisfied `StopPolicy::FirstInv`
+    /// True once a failing successor satisfied `StopPolicy::SingleInv`
     hit: bool,
     /// True once `hit` is set and no further successors are needed to decide the path limit
     done_collecting: bool,
@@ -1429,7 +1447,7 @@ impl<P: Spec> Expand for HostExpand<P> {
                 if k >= chunks || k >= stop_at.load(Ordering::Acquire) {
                     break;
                 }
-                let mut c = Collect::<P>::new(seen, stop);
+                let mut c = Collect::<P>::new(seen, stop.for_chunk(k));
                 let mut last = k * CHUNK;
                 for (i, words) in states.chunks_exact(w).enumerate().skip(k * CHUNK).take(CHUNK) {
                     c.expand(i, &P::load(words));
@@ -1665,6 +1683,7 @@ pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, tra
     let stop = StopPolicy::SingleInv {
         code: None,
         kept: true,
+        kept_stops: true,
         pruned: checks == PrunedChecks::Checked,
         limit: trace_limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX)),
     };
@@ -3564,7 +3583,7 @@ pub(crate) mod tests {
 
         let kept = |c: u32| c != 0;
         let goal = Goal::Invariant { kept: Some(&kept), pruned: None };
-        let stop = StopPolicy::SingleInv { code: None, kept: true, pruned: true, limit: Some(1) };
+        let stop = StopPolicy::SingleInv { code: None, kept: true, kept_stops: true, pruned: true, limit: Some(1) };
         let mut x = HostExpand::<RegChain>::new(1, false, false, stop);
         let reached = reconstruct_goals(&mut x, &[goal], Keep::Settle(1))
             .unwrap()
@@ -3576,5 +3595,191 @@ pub(crate) mod tests {
         // Keep::Settle dropped paths past limit=1 and told HostExpand to keep only the frontier
         assert!(x.frontier);
         assert!(x.regs.len() <= 1, "expected <=1 frontier snapshot, got {}", x.regs.len());
+    }
+
+    #[test]
+    fn multi_chunk_view_does_not_miss_later_invariant_failure() {
+        use crate::generated::{LiveMeta, ModelCode, SpecMeta};
+
+        // level 1 has 1,025 states (0..=1024), spanning two chunks when threads >= 2;
+        // parent 0 (chunk 0) emits passing state 2000 with VIEW fp 5000, while parent 1024
+        // (chunk 1) emits failing state 2001 with the same VIEW fp 5000 followed by genuine
+        // failing state 2002 with fresh fp 5001; chunk 1 must not let the shadowed fp 5000
+        // hit suppress or drop state 2002
+        struct ViewCollision;
+        impl Spec for ViewCollision {
+            const W: usize = 1;
+            type St = [u64; 1];
+            type Fp = u64;
+            fn meta() -> &'static SpecMeta {
+                static META: SpecMeta = SpecMeta {
+                    name: "view_collision",
+                    code: ModelCode::Generated(b"view_collision"),
+                    check_deadlock: false,
+                    symmetry: false,
+                    init_generated: 1,
+                    init_error: None,
+                    view: true,
+                    invariant_names: &["Inv"],
+                    inv_one_code: false,
+                    dense_key_bits: 0,
+                    var_names: &["x"],
+                    slot_names: &["Step"],
+                    tlc_action_ids: &[],
+                    init_pruned: &[],
+                    init_replay: InitReplay::Indexed(&[0]),
+                    pruned_checks: true,
+                    live: LiveMeta {
+                        on: false,
+                        state_atoms: 0,
+                        step_atoms: 0,
+                        atom_names: &[],
+                        fair: &[],
+                        init: &[],
+                        action: &[],
+                        checks: &[],
+                        tableau: None,
+                        solutions: &[],
+                        safety_sinks: &[],
+                    },
+                    intern: None,
+                    runtime: None,
+                    labels_each_copy: true,
+                };
+                &META
+            }
+            fn init() -> &'static [Self::St] {
+                static INIT: [[u64; 1]; 1] = [[0]];
+                &INIT
+            }
+            fn load(w: &[u64]) -> Self::St {
+                [w[0]]
+            }
+            fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+                match s[0] {
+                    0 => {
+                        for k in 1..=1025u64 {
+                            sink.generated();
+                            sink.emit(&[k]);
+                        }
+                        1025
+                    }
+                    1 => {
+                        sink.generated();
+                        sink.emit(&[2000]);
+                        1
+                    }
+                    1025 => {
+                        sink.generated();
+                        sink.emit(&[2001]);
+                        sink.generated();
+                        sink.emit(&[2002]);
+                        2
+                    }
+                    _ => 0,
+                }
+            }
+            fn invariants_hold(s: &Self::St) -> u32 {
+                u32::from(matches!(s[0], 2001 | 2002))
+            }
+            fn fingerprint(s: &Self::St) -> u64 {
+                match s[0] {
+                    2000 | 2001 => 5000,
+                    2002 => 5001,
+                    x => x + 1,
+                }
+            }
+            fn fingerprint_hi(s: &Self::St) -> u64 {
+                Self::fingerprint(s)
+            }
+            fn fp(s: &Self::St) -> u64 {
+                Self::fingerprint(s)
+            }
+            fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+                Some(v.run())
+            }
+            fn slot_of(fp: u64, cap: u64) -> u64 {
+                fp % cap
+            }
+            fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+                None
+            }
+            fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+                0
+            }
+            fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+                0
+            }
+            fn decode_var(_: &Self::St, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_var(_: &Self::St, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
+                match s[0] {
+                    0 => {
+                        for k in 1..=1025u64 {
+                            f(0, &[k]);
+                        }
+                    }
+                    1 => f(0, &[2000]),
+                    1025 => {
+                        f(0, &[2001]);
+                        f(0, &[2002]);
+                    }
+                    _ => {}
+                }
+            }
+            fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+            fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn decode_init_pruned_var(_: usize, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+                None
+            }
+            fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+        }
+
+        for threads in [1, 2] {
+            for limit in [None, Some(100_000)] {
+                let settled = first_inv_event::<ViewCollision>(PrunedChecks::Checked, threads, limit)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missed failure with threads={threads}, limit={limit:?}"));
+                assert!(
+                    matches!(settled.first, FirstInv::Kept(1)),
+                    "threads={threads}, limit={limit:?}: {:?}",
+                    settled.first
+                );
+            }
+            let path = reconstruct::<ViewCollision>(
+                Target::Invariant(1),
+                PrunedChecks::Checked,
+                threads,
+                100_000,
+            )
+            .unwrap_or_else(|e| panic!("reconstruct failed with threads={threads}: {e}"));
+            assert_eq!(path.states, vec![[0], [1025], [2002]], "threads={threads}");
+        }
     }
 }
