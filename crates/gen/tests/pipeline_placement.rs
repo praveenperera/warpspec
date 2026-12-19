@@ -144,6 +144,61 @@ fn exact_word_end_does_not_add_a_trailing_word() {
 }
 
 #[test]
+fn deeply_nested_functions_place_without_memory_blowup() {
+    use warpspec_value::canon::{NameTable, Tree};
+
+    let tree = Tree::new(NameTable::new(std::iter::empty()));
+    let keys: Vec<_> = (0..65).map(|i| tree.int(i)).collect();
+    let mut depth5 = VarRepr::Bool;
+    for _ in 0..5 {
+        depth5 = VarRepr::Function {
+            keys: keys.clone(),
+            range: Box::new(depth5),
+        };
+    }
+    let plan = placement(&depth5, Width::ZERO).unwrap();
+    let expected_leaves = 65u64.pow(5);
+    assert_eq!(plan.len(), expected_leaves);
+    assert_eq!(plan.end(), expected_leaves);
+    let first = plan.get(0).unwrap();
+    assert_eq!(
+        (first.word(), first.offset(), first.width().bits()),
+        (0, 0, 1)
+    );
+    let last = plan.get(expected_leaves - 1).unwrap();
+    assert_eq!(
+        (last.word(), last.offset(), last.width().bits()),
+        (
+            (expected_leaves - 1) / 64,
+            ((expected_leaves - 1) % 64) as u32,
+            1
+        )
+    );
+    assert_eq!(plan, placement(&depth5, Width::ZERO).unwrap());
+
+    let depth6 = VarRepr::Function {
+        keys: keys.clone(),
+        range: Box::new(depth5),
+    };
+    assert!(matches!(
+        placement(&depth6, Width::ZERO),
+        Err(DeclineReason::LayoutLimit { .. })
+    ));
+
+    // non-power-of-two leaf widths exercise cross-word padding at every level
+    let mut padded = int(3);
+    for _ in 0..5 {
+        padded = VarRepr::Function {
+            keys: keys.clone(),
+            range: Box::new(padded),
+        };
+    }
+    let padded_plan = placement(&padded, Width::ZERO).unwrap();
+    assert_eq!(padded_plan.len(), expected_leaves);
+    assert_eq!(padded_plan, placement(&padded, Width::ZERO).unwrap());
+}
+
+#[test]
 fn repeated_elements_place_a_billion_slots_without_expansion() {
     let set = VarRepr::SparseSet {
         cap: 1_000_000_000,

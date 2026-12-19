@@ -75,11 +75,18 @@ struct Fields<'a> {
     words: u64,
     placement: &'a Placement,
     next: u64,
-    remaining_slots: usize,
+    remaining_leaves: usize,
+    remaining_nodes: usize,
 }
 
 impl Fields<'_> {
     fn leaf(&mut self, expected: Width) -> LR<Option<Leaf>> {
+        self.remaining_leaves = self.remaining_leaves.checked_sub(1).ok_or_else(|| {
+            limit(
+                self.var,
+                "too many scalar leaves to unroll in a packed state",
+            )
+        })?;
         let Some(pos) = self.placement.get(self.next) else {
             return bug("missing scalar position");
         };
@@ -100,8 +107,8 @@ impl Fields<'_> {
         }
     }
 
-    fn charge(&mut self) -> LR<()> {
-        self.remaining_slots = self.remaining_slots.checked_sub(1).ok_or_else(|| {
+    fn charge_node(&mut self) -> LR<()> {
+        self.remaining_nodes = self.remaining_nodes.checked_sub(1).ok_or_else(|| {
             limit(
                 self.var,
                 "too many element slots to unroll in a packed state",
@@ -111,7 +118,7 @@ impl Fields<'_> {
     }
 
     fn check_budget(&self, count: usize) -> LR<()> {
-        if count > self.remaining_slots {
+        if count > self.remaining_nodes {
             return Err(limit(
                 self.var,
                 "too many element slots to unroll in a packed state",
@@ -135,7 +142,7 @@ impl Fields<'_> {
 
     fn field(&mut self, r: &VarRepr) -> LR<Field> {
         // lowering unrolls every field node, even when a singleton element takes no state bits
-        self.charge()?;
+        self.charge_node()?;
         Ok(match r {
             VarRepr::Bool => match self.leaf(Width::new(1))? {
                 Some(l) => Field::Bool(l),
@@ -318,8 +325,9 @@ impl Field {
             words,
             placement,
             next: 0,
-            // one slot per bit of the largest state the LIR can represent
-            remaining_slots: warpspec_abi::MAX_WORDS * 64,
+            // one leaf per bit of the largest state, plus room for container nodes around them
+            remaining_leaves: warpspec_abi::MAX_WORDS * 64,
+            remaining_nodes: warpspec_abi::MAX_WORDS * 64 * 4,
         };
         let f = fields.field(&v.repr)?;
         if fields.next != placement.len() {
@@ -1031,5 +1039,18 @@ mod tests {
             bits: Width::new(3),
         };
         assert!(matches!(Field::of(&layout, 1), Err(Stop::Bug(_))));
+    }
+
+    #[test]
+    fn wide_function_of_tuples_within_state_words_unrolls() {
+        let tree = Tree::new(NameTable::new(std::iter::empty()));
+        let keys: Vec<_> = (0..12_000).map(|i| tree.int(i)).collect();
+        let repr = VarRepr::Function {
+            keys,
+            range: Box::new(VarRepr::Tuple(vec![VarRepr::Bool, VarRepr::Bool])),
+        };
+        let layout = var_layout("f", repr);
+        assert_eq!(layout.bit_width.words_u64(), 375);
+        assert!(Field::of(&layout, 375).is_ok());
     }
 }

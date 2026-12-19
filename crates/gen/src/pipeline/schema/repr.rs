@@ -8,7 +8,8 @@
 //! A function's bounds are `Bounds::Tuple([FiniteDomain(keys), range])` under
 //! `Sort::Function`, since [`Bounds`] has no function variant either
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, CheckedSet, Node, Tree};
@@ -543,14 +544,74 @@ impl Position {
 }
 
 /// Ordered leaf positions with repeated runs stored as a prefix and one cycle
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Placement {
     end: u64,
     leaves: u64,
-    parts: Parts,
+    word_shift: u64,
+    parts: Arc<Parts>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl Eq for Placement {}
+
+impl std::fmt::Debug for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Placement")
+            .field("end", &self.end)
+            .field("leaves", &self.leaves)
+            .field("word_shift", &self.word_shift)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Placement {
+    fn eq(&self, other: &Self) -> bool {
+        let mut seen = HashSet::new();
+        placement_eq(self, other, &mut seen)
+    }
+}
+
+fn placement_eq(
+    a: &Placement,
+    b: &Placement,
+    seen: &mut HashSet<(*const Parts, *const Parts)>,
+) -> bool {
+    if a.end != b.end || a.leaves != b.leaves || a.word_shift != b.word_shift {
+        return false;
+    }
+    if Arc::ptr_eq(&a.parts, &b.parts) {
+        return true;
+    }
+    if !seen.insert((Arc::as_ptr(&a.parts), Arc::as_ptr(&b.parts))) {
+        return true;
+    }
+    match (a.parts.as_ref(), b.parts.as_ref()) {
+        (Parts::Scalar(x), Parts::Scalar(y)) => x == y,
+        (Parts::Group(xs), Parts::Group(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| placement_eq(x, y, seen))
+        }
+        (
+            Parts::Run {
+                samples: xs,
+                cycle_start: cs_a,
+                stride_words: sw_a,
+            },
+            Parts::Run {
+                samples: ys,
+                cycle_start: cs_b,
+                stride_words: sw_b,
+            },
+        ) => {
+            cs_a == cs_b
+                && sw_a == sw_b
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| placement_eq(x, y, seen))
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone)]
 enum Parts {
     Scalar(Position),
     Group(Vec<Placement>),
@@ -586,16 +647,18 @@ impl Placement {
         if index >= self.leaves {
             return None;
         }
-        match &self.parts {
-            Parts::Scalar(pos) => Some(*pos),
+        let mut pos = match self.parts.as_ref() {
+            Parts::Scalar(pos) => *pos,
             Parts::Group(parts) => {
+                let mut found = None;
                 for part in parts {
                     if index < part.leaves {
-                        return part.get(index);
+                        found = part.get(index);
+                        break;
                     }
                     index -= part.leaves;
                 }
-                None
+                found?
             }
             Parts::Run {
                 samples,
@@ -606,18 +669,23 @@ impl Placement {
                 let element = usize::try_from(index / per).ok()?;
                 let local = index % per;
                 if element < samples.len() {
-                    return samples[element].get(local);
+                    samples[element].get(local)?
+                } else {
+                    let period = samples.len() - cycle_start;
+                    let relative = element - cycle_start;
+                    let cycles = u64::try_from(relative / period).ok()?;
+                    let mut pos = samples[cycle_start + relative % period].get(local)?;
+                    pos.word = pos.word.checked_add(cycles.checked_mul(*stride_words)?)?;
+                    pos
                 }
-                let period = samples.len() - cycle_start;
-                let relative = element - cycle_start;
-                let cycles = u64::try_from(relative / period).ok()?;
-                let mut pos = samples[cycle_start + relative % period].get(local)?;
-                pos.word = pos.word.checked_add(cycles.checked_mul(*stride_words)?)?;
-                Some(pos)
             }
-        }
+        };
+        pos.word = pos.word.checked_add(self.word_shift)?;
+        Some(pos)
     }
 }
+
+type PlaceMemo = HashMap<(*const VarRepr, u64), Placement>;
 
 /// Place a representation from a checked bit offset
 pub fn placement(r: &VarRepr, start: Width) -> Result<Placement, DeclineReason> {
@@ -627,6 +695,56 @@ pub fn placement(r: &VarRepr, start: Width) -> Result<Placement, DeclineReason> 
 }
 
 pub(super) fn place(r: &VarRepr, at: u64, var: Option<VarId>) -> Result<Placement, DeclineReason> {
+    let mut memo = PlaceMemo::new();
+    place_memo(r, at, var, &mut memo)
+}
+
+fn shift_placement(
+    inner: &Placement,
+    word_shift: u64,
+    var: Option<VarId>,
+) -> Result<Placement, DeclineReason> {
+    let bit_shift = word_shift
+        .checked_mul(WORD_BITS)
+        .ok_or_else(|| limit(var))?;
+    let end = inner.end.checked_add(bit_shift).ok_or_else(|| limit(var))?;
+    let total_shift = inner
+        .word_shift
+        .checked_add(word_shift)
+        .ok_or_else(|| limit(var))?;
+    Ok(Placement {
+        end,
+        leaves: inner.leaves,
+        word_shift: total_shift,
+        parts: Arc::clone(&inner.parts),
+    })
+}
+
+/// Share each `(node, bit_in_word)` placement across nested repeated runs so memory stays linear in `r`
+fn place_memo(
+    r: &VarRepr,
+    at: u64,
+    var: Option<VarId>,
+    memo: &mut PlaceMemo,
+) -> Result<Placement, DeclineReason> {
+    let base_word = at / WORD_BITS;
+    let rem = at % WORD_BITS;
+    let key = (std::ptr::from_ref(r), rem);
+    if let Some(cached) = memo.get(&key) {
+        return shift_placement(cached, base_word, var);
+    }
+    let placed = place_at_word_offset(r, rem, var, memo)?;
+    let shifted = shift_placement(&placed, base_word, var)?;
+    memo.insert(key, placed);
+    Ok(shifted)
+}
+
+fn place_at_word_offset(
+    r: &VarRepr,
+    at: u64,
+    var: Option<VarId>,
+    memo: &mut PlaceMemo,
+) -> Result<Placement, DeclineReason> {
     let leaf = |width: Width| {
         let bits = u64::from(width.bits());
         if bits > WORD_BITS {
@@ -644,11 +762,12 @@ pub(super) fn place(r: &VarRepr, at: u64, var: Option<VarId>) -> Result<Placemen
         Ok(Placement {
             end: start.checked_add(bits).ok_or_else(|| limit(var))?,
             leaves: 1,
-            parts: Parts::Scalar(Position {
+            word_shift: 0,
+            parts: Arc::new(Parts::Scalar(Position {
                 word: start / WORD_BITS,
                 offset: u32::try_from(start % WORD_BITS).map_err(|_| limit(var))?,
                 width,
-            }),
+            })),
         })
     };
     let group = |parts: Vec<Placement>| {
@@ -659,7 +778,8 @@ pub(super) fn place(r: &VarRepr, at: u64, var: Option<VarId>) -> Result<Placemen
         Ok(Placement {
             end: parts.last().map_or(at, Placement::end),
             leaves,
-            parts: Parts::Group(parts),
+            word_shift: 0,
+            parts: Arc::new(Parts::Group(parts)),
         })
     };
     match r {
@@ -668,20 +788,21 @@ pub(super) fn place(r: &VarRepr, at: u64, var: Option<VarId>) -> Result<Placemen
             leaf(*bits)
         }
         VarRepr::Interned => leaf(Width::new(HANDLE_BITS)),
-        VarRepr::Tuple(xs) => group(place_parts(xs, at, var)?),
-        VarRepr::Record(fs) => group(place_parts(fs.iter().map(|(_, x)| x), at, var)?),
+        VarRepr::Tuple(xs) => group(place_parts(xs, at, var, memo)?),
+        VarRepr::Record(fs) => group(place_parts(fs.iter().map(|(_, x)| x), at, var, memo)?),
         VarRepr::Function { keys, range } => repeat(
             range,
             u32::try_from(keys.len()).map_err(|_| limit(var))?,
             at,
             var,
+            memo,
         ),
         VarRepr::Seq {
             max_len: n, elem, ..
         }
         | VarRepr::SparseSet { cap: n, elem } => {
             let length = leaf(Width::try_bits_for_count(u64::from(*n) + 1, var)?)?;
-            let run = repeat(elem, *n, length.end, var)?;
+            let run = repeat(elem, *n, length.end, var, memo)?;
             group(vec![length, run])
         }
     }
@@ -691,11 +812,12 @@ fn place_parts<'a>(
     parts: impl IntoIterator<Item = &'a VarRepr>,
     mut at: u64,
     var: Option<VarId>,
+    memo: &mut PlaceMemo,
 ) -> Result<Vec<Placement>, DeclineReason> {
     parts
         .into_iter()
         .map(|part| {
-            let placed = place(part, at, var)?;
+            let placed = place_memo(part, at, var, memo)?;
             at = placed.end;
             Ok(placed)
         })
@@ -708,8 +830,9 @@ fn repeat(
     n: u32,
     from: u64,
     var: Option<VarId>,
+    memo: &mut PlaceMemo,
 ) -> Result<Placement, DeclineReason> {
-    let mut seen = [None; 64];
+    let mut seen = [None; WORD_BITS as usize];
     let mut samples: Vec<Placement> = Vec::new();
     let mut end = from;
     let mut cycle_start = 0;
@@ -738,7 +861,7 @@ fn repeat(
             break;
         }
         *slot = Some((samples.len(), end));
-        let sample = place(elem, end, var)?;
+        let sample = place_memo(elem, end, var, memo)?;
         end = sample.end;
         samples.push(sample);
     }
@@ -750,11 +873,12 @@ fn repeat(
     Ok(Placement {
         end,
         leaves,
-        parts: Parts::Run {
+        word_shift: 0,
+        parts: Arc::new(Parts::Run {
             samples,
             cycle_start,
             stride_words,
-        },
+        }),
     })
 }
 
