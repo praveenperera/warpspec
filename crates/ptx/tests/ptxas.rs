@@ -1,4 +1,4 @@
-//! Every checked-in model (model/gen and ptx/fixtures, and the directories of generated models
+//! Each compiled model (recorded startup, typed IR and the directories of verified models
 //! `WARPSPEC_PTX_MODELS` lists) and a synthetic model of each width 1..=64 words emits PTX
 //! that ptxas assembles for sm_75, sm_80, sm_89 and sm_120, the architectures the CUDA backend
 //! meets most: the search's module, its counterexample kernels included, and the
@@ -12,9 +12,7 @@ use std::process::Command;
 use warpspec_lir::{GpuModule, VerifiedModule, verify};
 use warpspec_ptx::{Target, emit, emit_simulation};
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+mod migrated_packed;
 
 fn ptxas() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("WARPSPEC_PTXAS") {
@@ -96,35 +94,10 @@ fn every_model_assembles() {
         return;
     };
     let dir = scratch("ptxas-models");
-    let rs_in = |dir: &Path| -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-            .filter_map(|e| Some(e.ok()?.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-            .collect();
-        paths.sort();
-        paths
-    };
-    let mut paths = rs_in(&root().join("model/gen"));
-    assert!(paths.len() >= 30, "{paths:?}");
-    paths.extend(rs_in(&root().join("crates/ptx/fixtures")));
-    if let Some(dirs) = std::env::var_os("WARPSPEC_PTX_MODELS") {
-        for d in std::env::split_paths(&dirs) {
-            paths.extend(rs_in(&d));
-        }
-    }
-    let failed: Vec<String> = paths
+    let failed: Vec<String> = migrated_packed::corpus()
         .iter()
-        .filter_map(|path| {
-            let name = path.file_stem()?.to_string_lossy().into_owned();
-            let module = if path.starts_with(root().join("model/gen"))
-                || path.starts_with(root().join("crates/ptx/fixtures"))
-            {
-                warpspec_gen::fixtures::module(&name)
-            } else {
-                warpspec_lir::wire::read_gpu(path).unwrap()
-            };
-            assemble(&ptxas, &dir, &name, &module)
+        .filter_map(|(name, m, _)| {
+            assemble(&ptxas, &dir, name, m)
                 .err()
                 .map(|e| format!("{name}: {e}"))
         })
@@ -132,7 +105,98 @@ fn every_model_assembles() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
-use warpspec_gen::fixtures::width as wide_model;
+/// Construct a model with a runtime word index for each enabled slot
+fn wide_model(w: u64) -> VerifiedModule {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V, TypedVal},
+        ir::{Int, Pass, Ty},
+    };
+    let mut m = ModuleBuilder::new();
+    let u = Ty::Int(Int::U64);
+    let state = Ty::Array(Box::new(u.clone()), w);
+    let k = Ty::Int(Int::U32);
+    m.set_init(w, vec![0; w as usize], 1)
+        .set_invariants(vec!["Small".into()], true);
+    m.add_abi_model_consts().unwrap();
+    for (name, n) in [("W", w), ("SLOTS", w), ("MASK_WORDS", 1)] {
+        m.add_u64_const(name, n).unwrap();
+    }
+    m.func("enabled", Ty::Array(Box::new(u.clone()), 1), false, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        let mut b = f.body();
+        let bits = b.let_val("bits", V::u64(0))?;
+        b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(w), |b, i| {
+            let v = s
+                .get()
+                .index(i.clone().into_val())?
+                .lt(V::u64(2))?
+                .cast(Int::U64)?
+                .shift_left(i.into_val())?;
+            b.assign(bits.place(), bits.get().bit_or(v)?)
+        })?;
+        b.ret(V::fill(bits.get(), 1))
+    })
+    .unwrap();
+    m.func("build", k.clone(), false, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        let t = f.param("t", state.clone(), Pass::RefMut)?;
+        let i = f.param("k", k.clone(), Pass::Value)?.get().cast(Int::U64)?;
+        let mut b = f.body();
+        b.assign(
+            t.place().index(i.clone())?,
+            s.get().index(i)?.wrapping_add(V::u64(1))?,
+        )?;
+        b.ret(V::u32(
+            (1 << warpspec_abi::COUNT_SHIFT) | warpspec_abi::BUILT,
+        ))
+    })
+    .unwrap();
+    m.func("successors", k.clone(), true, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        let mut b = f.body();
+        let n = b.let_val("n", V::u32(0))?;
+        b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(w), |b, i| {
+            let i = i.into_val();
+            let x = s.get().index(i.clone())?;
+            b.if_then(x.clone().lt(V::u64(2))?, |b| {
+                let t = b.let_val("t", s.get())?;
+                b.assign(t.place().index(i)?, x.wrapping_add(V::u64(1))?)?;
+                b.sink_generated()?;
+                b.sink_emit(t.get())?;
+                b.assign(n.place(), n.get().wrapping_add(V::u32(1))?)
+            })
+        })?;
+        b.ret(n.get())
+    })
+    .unwrap();
+    m.func("invariants_hold", k, false, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        f.body().ret(
+            s.get()
+                .index(V::u64(w - 1))?
+                .ge(V::u64(3))?
+                .cast(Int::U32)?,
+        )
+    })
+    .unwrap();
+    m.func("fingerprint", u, false, |f| {
+        let s = f.param("s", state, Pass::Ref)?;
+        let mut b = f.body();
+        let h = b.let_val("h", V::u64(0xcbf2_9ce4_8422_2325))?;
+        b.for_range("i", TypedVal::lit(0u64), TypedVal::lit(w), |b, i| {
+            b.assign(
+                h.place(),
+                h.get()
+                    .bit_xor(s.get().index(i.into_val())?)?
+                    .wrapping_mul(V::u64(0x0100_0000_01b3))?,
+            )
+        })?;
+        b.ret(h.get().bit_or(V::u64(1))?)
+    })
+    .unwrap();
+    verify(m.finish().unwrap()).unwrap()
+}
+
 #[test]
 fn every_width_assembles() {
     let Some(ptxas) = ptxas() else {

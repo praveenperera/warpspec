@@ -8,30 +8,13 @@ use crate::trace::{NO_SITE, TRUNCATED_SITE};
 use warpspec_abi::trace_recovery::TraceSlots;
 use warpspec_lir::{VerifiedModule, VerifyError};
 
-/// The models whose lowering drops checks on pruned states, lowered with them: model/gen's,
-/// and ptx/fixtures/pruned_family.rs, whose family slot builds pruned successors from
-/// nonzero cursors
+/// Verdict modules with checks on pruned successors
 fn models_checking_pruned() -> Vec<(String, VerifiedModule)> {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut out: Vec<(String, VerifiedModule)> =
-        [here.join("../../model/gen"), here.join("fixtures")]
-            .iter()
-            .flat_map(|dir| std::fs::read_dir(dir).expect("a model directory"))
-            .map(|e| e.expect("an entry").path())
-            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-            .filter_map(|p| {
-                let name = p.file_stem()?.to_string_lossy().into_owned();
-                let m = model(&name);
-                m.meta.pruned_lowered.then_some((name, m))
-            })
-            .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
-/// model/gen's `name`, or ptx/fixtures' when model/gen has none
-fn model(name: &str) -> VerifiedModule {
-    warpspec_gen::fixtures::module(name)
+    packed::corpus()
+        .iter()
+        .filter(|(_, m, _)| m.meta.pruned_lowered)
+        .map(|(n, m, _)| (n.clone(), m.clone()))
+        .collect()
 }
 
 /// The u32s of the u32 array `a` of `n` elements
@@ -46,21 +29,20 @@ fn u32s(mc: &Machine, a: u64, n: u64) -> Vec<u32> {
 
 // ---- pruned checks in the search
 
-/// trace_pruned's Inv fails only at x = 4, which CONSTRAINT x <= 3 prunes: the kernels of a
+/// The walk's last choice fails Small past the constraint: the kernels of a
 /// module lowered with the checks stop on it as TLC does, one lowered without them is no
 /// verdict module and emits only as a probe, and every model that checks pruned states
 /// searches as the interpreter does
 #[test]
 fn pruned_checks_fold_into_the_search() {
     let target = Target::new(89).expect("sm_89");
-    let dropped = warpspec_gen::fixtures::probe("trace_pruned");
+    let (m, dropped) = packed::pair(5, 3);
     assert_eq!(
         verify(dropped.clone().into_module()),
         Err(VerifyError::DroppedPrunedChecks)
     );
     assert!(crate::emit_skipping_pruned_checks(&gpu(&dropped), target).is_ok());
 
-    let m = model("trace_pruned");
     assert!(m.meta.pruned_lowered && crate::emit(&gpu(&m), target).is_ok());
     let p = ptx(&m);
     let levels = ptx_search(&m, &p, 400, 0, u64::MAX);
@@ -170,7 +152,9 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         }
     }
     let mut sink_overflow = false;
+    let mut stopped = None;
     for (k, r, t, from) in builds {
+        let before = out.generated;
         let mut representative_failed = false;
         // a count past MULT_MAX packs as 0: one copy, and an overflow
         let dec = warpspec_abi::decode_build(r);
@@ -214,8 +198,22 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         // traces keep the fork site even when the failing representative settles the verdict
         sink_overflow |= dec.outcome == warpspec_abi::BuildOutcome::Overflow
             || (dec.fork_overflow && !representative_failed);
+        // the pipeline's search returns at the first failure, but trace kernels
+        // enumerate the entire state, including the build that failed before generation
+        if stopped.is_none() && (sink_overflow || !out.pruned.is_empty()) {
+            let mut prefix = out.clone();
+            if dec.outcome == warpspec_abi::BuildOutcome::Overflow
+                && out.site != warpspec_abi::GENERATED_SITE
+            {
+                prefix.generated = before;
+            }
+            stopped = Some((prefix, sink_overflow));
+        }
     }
-    agrees_with_successors(m, it, s, &out, sink_overflow).unwrap_or_else(|e| panic!("{s:x?}: {e}"));
+    let (search, overflow) = stopped
+        .as_ref()
+        .map_or((&out, sink_overflow), |(t, o)| (t, *o));
+    agrees_with_successors(m, it, s, search, overflow).unwrap_or_else(|e| panic!("{s:x?}: {e}"));
     Some(out)
 }
 
@@ -439,6 +437,19 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
     assert_eq!(pruned, [(1, 0), (1, 1)]);
 }
 
+/// Use the verifier's uniform fault ABI for scalar and cursor slots
+fn fault_code(it: &Interp, s: &[u64], slot: u32) -> u32 {
+    let mut args = [
+        state(s),
+        Value::Int(Int::U32, i128::from(slot)),
+        state(&[0]),
+    ];
+    scalar(
+        &it.call(warpspec_lir::traced::TRACE_FAULT_FN, &mut args, None)
+            .expect("fault runs"),
+    ) as u32
+}
+
 /// pruning_fault: x = 0 keeps x' = 1 and hits state CONSTRAINT Assert (FAULT_ASSERT |
 /// FAULT_CONSTRAINT = 7) on x' = 2; x = 1 hits ACTION_CONSTRAINT div-by-zero (FAULT_EVAL |
 /// FAULT_ACTION_CONSTRAINT | FAULT_MODULE = 26, the Integers module raising it) on x' = 3
@@ -450,10 +461,7 @@ fn trace_kernels_cover_pruning_faults() {
     assert_eq!(m.meta.tlc_action_ids, [0, 0, 1, 1]);
     let it = Interp::new(&m).expect("an interpreter");
     let p = ptx(&m);
-    let fault_code = |s: &[u64], slot: u32| -> u32 {
-        let mut args = [state(s), state(s), Value::Int(Int::U32, i128::from(slot))];
-        scalar(&it.call("fault", &mut args, None).expect("fault runs")) as u32
-    };
+
     let s0 = [0u64];
     let want0 = interp_traced(&m, &it, &s0).expect("interp x = 0");
     let got0 = ptx_traced(&p, m.meta.words, 1, &s0).expect("ptx x = 0");
@@ -466,7 +474,7 @@ fn trace_kernels_cover_pruning_faults() {
     );
     assert_ne!(got0.over, u32::MAX);
     assert_eq!(
-        fault_code(&s0, got0.over),
+        fault_code(&it, &s0, got0.over),
         3 | 4,
         "FAULT_ASSERT | FAULT_CONSTRAINT"
     );
@@ -481,7 +489,7 @@ fn trace_kernels_cover_pruning_faults() {
     );
     assert_ne!(got1.over, u32::MAX);
     assert_eq!(
-        fault_code(&s1, got1.over),
+        fault_code(&it, &s1, got1.over),
         2 | 8 | 16,
         "FAULT_EVAL | FAULT_ACTION_CONSTRAINT | FAULT_MODULE"
     );
@@ -521,12 +529,7 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
         assert_eq!(got, interp_traced(&m, &it, &s).unwrap());
         assert_eq!(got.generated, 1);
         assert!(got.kept.is_empty());
-        let mut args = [
-            state(&s),
-            state(&s),
-            Value::Int(Int::U32, i128::from(got.over)),
-        ];
-        let code = scalar(&it.call("fault", &mut args, None).unwrap()) as u32;
+        let code = fault_code(&it, &s, got.over);
         assert_eq!(FaultKind::from_code(code), Some(kind), "x = {x}");
     }
 }
@@ -541,10 +544,6 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
     let m = model("abi_faults");
     let it = Interp::new(&m).expect("an interpreter");
     let p = ptx(&m);
-    let fault_code = |s: &[u64], slot: u32| -> u32 {
-        let mut args = [state(s), state(s), Value::Int(Int::U32, i128::from(slot))];
-        scalar(&it.call("fault", &mut args, None).expect("fault runs")) as u32
-    };
 
     // x = 0: clean kept successor, no overflow
     let s0 = [0u64];
@@ -578,7 +577,7 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
         let got = ptx_traced(&p, m.meta.words, 1, &s).expect("ptx");
         assert_eq!(got, want, "x = {x}");
         assert_ne!(got.over, NO_SLOT, "x = {x}");
-        let code = fault_code(&s, got.over);
+        let code = fault_code(&it, &s, got.over);
         assert_eq!(
             FaultKind::from_code(code),
             Some(expected_kind),
@@ -601,21 +600,43 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
 
     // Verify FAULT_UNKNOWN round-trips identically through LIR lowering, LIR interpreter, and PTX
     // trace kernels alongside FAULT_MODULE.
-    let unk_m = warpspec_gen::fixtures::unknown_fault();
+    let unk_m = unknown_fault(&m);
     let unk_it = Interp::new(&unk_m).expect("an interpreter");
     let unk_p = ptx(&unk_m);
     let s3 = [3u64];
     let want3 = interp_traced(&unk_m, &unk_it, &s3).expect("interp x = 3");
     let got3 = ptx_traced(&unk_p, unk_m.meta.words, 1, &s3).expect("ptx x = 3");
     assert_eq!(got3, want3);
-    let mut args = [
-        state(&s3),
-        state(&s3),
-        Value::Int(Int::U32, i128::from(got3.over)),
-    ];
-    let code3 = scalar(&unk_it.call("fault", &mut args, None).expect("fault runs")) as u32;
+    let code3 = fault_code(&unk_it, &s3, got3.over);
     assert_eq!(FaultKind::from_code(code3), Some(FaultKind::UnknownError));
     assert_eq!(code3, FaultKind::UnknownError.to_code());
+}
+
+/// Exercise an unknown evaluation fault at the failing build of the ABI fixture
+fn unknown_fault(base: &VerifiedModule) -> VerifiedModule {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal},
+        ir::{Int, Pass, Ty},
+    };
+    let mut m = base.clone().into_module();
+    let mut b = ModuleBuilder::new();
+    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
+    b.func("fault", Ty::Int(Int::U32), false, |f| {
+        f.param("s", state.clone(), Pass::Ref)?;
+        f.param("t", state, Pass::RefMut)?;
+        f.param("k", Ty::Int(Int::U32), Pass::Value)?;
+        f.param(
+            "it",
+            Ty::Array(Box::new(Ty::Int(Int::U64)), 1),
+            Pass::RefMut,
+        )?;
+        f.body().ret(StagedVal::u32(
+            warpspec_abi::FaultKind::UnknownError.to_code(),
+        ))
+    })
+    .unwrap();
+    *m.funcs.iter_mut().find(|f| f.name == "fault").unwrap() = b.finish().unwrap().funcs.remove(0);
+    verify(m).unwrap()
 }
 
 /// wide_fork from x = 0 and from x = 2 forks 2^30 copies of one successor, past what `build`
@@ -623,7 +644,7 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
 /// `successors` emits one copy and reports overflow only if the representative passes
 #[test]
 fn trace_kernels_count_a_wide_fork_once_and_overflow() {
-    let m = model("wide_fork");
+    let m = packed::wide_fork();
     let it = Interp::new(&m).expect("an interpreter");
     let p = ptx(&m);
     let x = |s: &[u64]| s[0] & 3;
@@ -1267,7 +1288,12 @@ fn trace_kernels_keep_the_fork_site_beside_a_false_invariant() {
 fn a_failed_wide_build_reports_only_its_check() {
     let m = model("fork_fault");
     let it = Interp::new(&m).expect("an interpreter");
-    let mut args = [state(&[0]), state(&[0]), Value::Int(Int::U32, 0)];
+    let mut args = [
+        state(&[0]),
+        state(&[0]),
+        Value::Int(Int::U32, 0),
+        state(&[0]),
+    ];
     let raw = it.call("build", &mut args, None).unwrap();
     assert_eq!(scalar(&raw) as u32, warpspec_abi::OVERFLOW);
     let mut sink = Rec::default();
