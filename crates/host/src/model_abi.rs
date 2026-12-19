@@ -914,7 +914,7 @@ impl Drop for Installed {
         let loaded = unsafe { Box::from_raw(self.0) };
         let padded = loaded.padded.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, flat) in padded {
-            // SAFETY: each entry is a `Vec::leak` of `init`, which nothing borrows any more
+            // SAFETY: each entry is a `Box::leak(v.into_boxed_slice())` of `init`, which nothing borrows any more
             drop(unsafe { Box::from_raw(std::ptr::from_ref(flat).cast_mut()) });
         }
     }
@@ -1815,7 +1815,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             for (dst, src) in v.as_chunks_mut::<W>().0.iter_mut().zip(l.init.chunks_exact(l.words)) {
                 dst[..l.words].copy_from_slice(src);
             }
-            Vec::leak(v)
+            Box::leak(v.into_boxed_slice())
         });
         // SAFETY: `flat` holds a whole number of W-word states, and [u64; W] has u64's alignment
         unsafe { std::slice::from_raw_parts(flat.as_ptr().cast::<[u64; W]>(), flat.len() / W) }
@@ -2086,16 +2086,18 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             if w.end.is_some() || w.panic.is_some() {
                 return 1;
             }
-            // SAFETY: the ABI's emit contract: `cursor` holds `cursor_len` words
+            // SAFETY: the ABI's emit contract: `cursor` holds `cursor_len` words and `state` holds `w.words` words
             let cursor = unsafe { items(cursor, cursor_len, "an ordered build's cursor") };
+            let state = unsafe { items(state, w.words, "an ordered build's state") };
             let outcome = BuildOutcome::of_event(outcome, code, site);
-            let (Ok(cursor), Some(outcome), false, true, false) = (cursor, outcome, copies == 0, (slot as usize) < w.slots, state.is_null()) else {
+            let (Ok(cursor), Ok(state), Some(outcome), false, true) =
+                (cursor, state, outcome, copies == 0, (slot as usize) < w.slots)
+            else {
                 w.end = Some(OrderedWalk::Malformed);
                 return 1;
             };
             let mut t = [0u64; W];
-            // SAFETY: the ABI's emit contract: `state` holds `words` words
-            t[..w.words].copy_from_slice(unsafe { std::slice::from_raw_parts(state, w.words) });
+            t[..w.words].copy_from_slice(state);
             let build = OrderedBuild { slot, copies, cursor, outcome, state: &t };
             match catch_unwind(AssertUnwindSafe(|| (w.visit)(build))) {
                 Ok(stop) => u32::from(stop),
@@ -3551,5 +3553,72 @@ mod tests {
         assert_eq!(run_case(14, &[], None), Some(crate::generated::TraceRebuild::Unknown));
         assert_eq!(run_case(ABI_VERSION, &[], Some(overflow_next::<2>)), Some(crate::generated::TraceRebuild::Unknown));
         assert_eq!(run_case(ABI_VERSION, &[0, 1, 2], Some(overflow_next::<2>)), None);
+    }
+
+    #[test]
+    fn misaligned_ordered_build_state_is_malformed_and_claim_alone_refuses_installed_model() {
+        use std::num::NonZeroU64;
+        use warpspec_abi::wire::claim::{Request, Search};
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        type P = generated::trace_diehard::Params;
+        type D = DynamicSpec<1>;
+
+        unsafe extern "C" fn misaligned_ordered(
+            _: *mut c_void,
+            _: *const u64,
+            emit: EmitBuild,
+            user: *mut c_void,
+        ) -> u32 {
+            let words = [0u64; 2];
+            let bad = unsafe { words.as_ptr().cast::<u8>().add(1).cast::<u64>() };
+            unsafe {
+                emit(
+                    user,
+                    0,
+                    1,
+                    warpspec_abi::trace_recovery::TracedBuild::Kept.as_wire(),
+                    0,
+                    warpspec_abi::NO_SITE,
+                    std::ptr::null(),
+                    0,
+                    bad,
+                );
+            }
+            1
+        }
+
+        let vt = Bridge::<P>::vtable(true).cast_mut();
+        unsafe { (*vt).traced_ordered = Some(misaligned_ordered) };
+        unsafe { install(vt, None, ModelCode::Library(0)) }.unwrap();
+
+        let walk = D::ordered_builds(&D::init()[0], &mut |_| {
+            panic!("misaligned state must fail closed before reaching the visitor");
+        });
+        assert_eq!(walk, crate::generated::OrderedWalk::Malformed);
+
+        // while a model is installed for good, claim_alone refuses without disturbing it
+        let before = D::meta().name;
+        let req = Request {
+            model: before.to_owned().try_into().unwrap(),
+            words: NonZeroU64::MIN,
+            deadlock: D::meta().check_deadlock,
+            liveness: false,
+            search: Search::Bfs,
+        };
+        let err = unsafe {
+            claim_alone(
+                Bridge::<P>::vtable(true),
+                Width::of(1).unwrap(),
+                ModelCode::Library(0),
+                Extras::default(),
+                &req,
+            )
+        }
+        .expect_err("claim_alone must refuse while another model is installed");
+        assert!(
+            err.to_string().contains("another model is installed"),
+            "{err:#}"
+        );
+        assert_eq!(D::meta().name, before);
     }
 }

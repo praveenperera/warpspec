@@ -322,12 +322,11 @@ fn execute(
         Policy::Require(engine) => engine,
     };
     // a package or request the runner refuses never ran any of the model's code
-    let exit = match run(engine, &package, &request) {
+    let exit = match run(engine, &package, &request, output) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return fallback(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Unsupported(why)),
     };
-    output.start(Path::Compiled(engine));
     let (claim, registers, seen_states) = exit.into_parts();
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
@@ -396,19 +395,26 @@ enum Run {
 }
 
 /// The exit of `engine`'s run of `package` for `request`, decoded and bound to the request
-fn run(engine: Engine, package: &CompiledPackage, request: &ClaimRequest) -> Result<HostExit, Run> {
+fn run(
+    engine: Engine,
+    package: &CompiledPackage,
+    request: &ClaimRequest,
+    output: &mut report::Output,
+) -> Result<HostExit, Run> {
     match engine {
         Engine::Jit => {
             let jit = JitRun::new(package, request).map_err(|e| match e {
                 JitError::Host(_) => Run::Failed(format!("the JIT runner failed: {e}")),
                 _ => Run::Declined(e.to_string()),
             })?;
+            output.start(Path::Compiled(engine));
             jit.search()
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))
         }
         Engine::Rustc => {
             let source =
                 rustc::prepare(package, request).map_err(|e| Run::Declined(e.to_string()))?;
+            output.start(Path::Compiled(engine));
             let failed =
                 |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));
             let work = runner_dir().map_err(failed)?;
@@ -450,8 +456,8 @@ fn invariant_overflow<'c>(
             failure:
                 InitFault::Check(InitialCheck::Invariant {
                     which,
+                    fate: Fate::Kept,
                     predicate: Predicate::EncodingOverflow {},
-                    ..
                 }),
             checked,
             ..

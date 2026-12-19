@@ -119,10 +119,12 @@ impl JitRun {
         }
         let m = package.lir().ok_or(JitError::Probe)?;
         let name = request.model.as_str();
+        let words = usize::try_from(m.meta.words)
+            .map_err(|_| JitError::Refused(Refusal::Request("state width")))?;
         let checks = Checks {
             // the model is compiled under the request's name, which is the run's identity
             name,
-            words: m.meta.words as usize,
+            words,
             deadlock: m.meta.check_deadlock,
             liveness: package.checks_liveness(),
         };
