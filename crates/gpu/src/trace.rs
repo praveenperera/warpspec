@@ -34,12 +34,18 @@ pub trait TraceDevice {
 
     fn stopped_error(msg: String) -> Self::Error;
 
+    /// True when the model uses 128-bit fingerprints and eval cannot supply its keys
+    fn wide_keys(&self) -> bool {
+        false
+    }
+
     /// Complete Init in generation order when metadata omits pruned words or keys are wide
     fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, Self::Error> {
         Ok(None)
     }
 
     /// One record per counted build copy, including prunes and failures
+    /// Size buffers for at least one whole parent, even if it exceeds the byte budget
     fn emit_ordered(
         &mut self,
         _uploaded: &Self::Uploaded,
@@ -171,6 +177,11 @@ impl<D: TraceDevice> Expand for Tracer<D> {
             }
             return Ok(Some(stream));
         }
+        if self.dev.wide_keys() {
+            return Err(D::stopped_error(
+                "wide keys require an ordered Init stream".into(),
+            ));
+        }
         let states = self.init()?;
         if states.len() as u64 != self.init_generated || !self.init_pruned.is_empty() {
             return Err(D::stopped_error("missing pruned Init words".into()));
@@ -214,6 +225,10 @@ impl<D: TraceDevice> Expand for Tracer<D> {
                 .iter()
                 .filter(|b| matches!(b.result, Candidate::Kept { .. }))
                 .count();
+            let failed_prunes = row
+                .iter()
+                .filter(|b| matches!(b.result, Candidate::Pruned { code, .. } if code != 0))
+                .count();
             let failure = row.iter().find_map(|b| match b.result {
                 Candidate::Overflow { site, .. }
                 | Candidate::Fault { site, .. }
@@ -221,6 +236,7 @@ impl<D: TraceDevice> Expand for Tracer<D> {
                 _ => None,
             });
             if kept != c.kids[i] as usize
+                || failed_prunes != c.npruned[i] as usize
                 || failure.map_or(NO_SLOT, |f| f.0) != c.over[i]
                 || failure.is_some_and(|(_, site)| c.site[i] != NO_SITE && c.site[i] != site)
             {
@@ -297,9 +313,11 @@ mod tests {
     use warpspec_abi::search_counts::WorkerStop;
     use warpspec_trace::{Admission, Edge, OrderedEnd, reconstruct_ordered};
 
-    struct Device;
-
-    impl TraceDevice for Device {
+    struct Device<const WIDE: bool, const MISMATCH: bool>;
+    impl<const WIDE: bool, const MISMATCH: bool> TraceDevice for Device<WIDE, MISMATCH> {
+        fn wide_keys(&self) -> bool {
+            WIDE
+        }
         type Uploaded = Vec<u64>;
         type Error = String;
         fn stopped_error(msg: String) -> String {
@@ -316,7 +334,10 @@ mod tests {
                     kids: states.iter().map(|&s| u32::from(s != 3)).collect(),
                     over: vec![NO_SLOT; n],
                     site: vec![NO_SITE; n],
-                    npruned: states.iter().map(|&s| u32::from(s == 3)).collect(),
+                    npruned: states
+                        .iter()
+                        .map(|&s| u32::from((s == 3) ^ MISMATCH))
+                        .collect(),
                 },
             ))
         }
@@ -365,12 +386,28 @@ mod tests {
     }
 
     #[test]
+    fn wide_init_requires_full_keys() {
+        let meta = base_meta(vec![0], vec![]);
+        let mut tracer = Tracer::new(Device::<true, false>, &meta, 1).unwrap();
+        assert!(tracer.ordered_init().is_err());
+    }
+    #[test]
+    fn pruned_counts_must_match_each_parent() {
+        let meta = base_meta(vec![0, 3], vec!["Inv"]);
+        let mut tracer = Tracer::new(Device::<false, true>, &meta, 2).unwrap();
+        assert!(tracer.ordered_expand(&[0, 3]).is_err());
+    }
+    #[test]
     fn chunked_replay_keeps_physical_builds_and_action_positions() {
         let mut meta = base_meta(vec![0, 1, 2], vec!["Inv"]);
         meta.tlc_action_ids = vec![7, 7];
         meta.init_at = vec![2, 1, 0];
         let run = |chunk| {
-            reconstruct_ordered(&mut Tracer::new(Device, &meta, chunk).unwrap(), 100).unwrap()
+            reconstruct_ordered(
+                &mut Tracer::new(Device::<false, false>, &meta, chunk).unwrap(),
+                100,
+            )
+            .unwrap()
         };
         let p = run(1);
         assert_eq!(

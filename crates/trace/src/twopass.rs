@@ -63,6 +63,7 @@ pub struct OrderedOffsets {
 
 impl OrderedOffsets {
     /// Longest nonempty parent prefix fitting the record budget, always taking one parent
+    /// A single parent can exceed the byte budget. Devices must allocate buffers for its full row
     pub fn new(counts: &[u32], budget: usize) -> Result<Self, Saturated> {
         let mut ends = Vec::new();
         let mut total = 0usize;

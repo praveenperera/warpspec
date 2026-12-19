@@ -424,6 +424,13 @@ fn failing_discovery_is_inserted_but_not_queued() {
 fn invalid_evidence_cannot_supply_a_path() {
     let b = build(1, 3, kept(0));
     for row in [
+        vec![
+            build(0, 0, prune(1, 0)),
+            Build {
+                copy: 1,
+                ..build(0, 0, prune(1, 1))
+            },
+        ],
         vec![Build {
             copy: 1,
             ..b.clone()
@@ -456,4 +463,34 @@ fn invalid_evidence_cannot_supply_a_path() {
         OrderedOffsets::new(&[1, u32::MAX], 10).unwrap_err().state,
         1
     );
+}
+
+#[test]
+fn incomplete_init_counts_the_attempt_but_generation_failure_does_not() {
+    for (last, count) in [
+        (Incomplete(vec![None]), 2),
+        (
+            Overflow {
+                state: vec![None],
+                site: 2,
+            },
+            1,
+        ),
+    ] {
+        let p = run(vec![kept(0), last], vec![], 1);
+        assert_eq!(
+            (p.end, p.initial, p.counts),
+            (
+                OrderedEnd::Init,
+                1,
+                WorkerStop {
+                    initial: count,
+                    generated: count,
+                    distinct: 1,
+                    queue: 1,
+                    diameter: 1
+                }
+            )
+        );
+    }
 }
