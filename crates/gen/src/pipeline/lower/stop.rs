@@ -12,16 +12,16 @@ use std::fmt;
 use warpspec_lir::build::{BuildError, BuildResult};
 use warpspec_value::ResourceStop;
 
-use crate::pipeline::types::{Budget, DeclineReason};
+use crate::pipeline::types::{Budget, DeclineReason, GenerationLimit};
 
 /// Refuse the artifact without turning a generation budget into a TLC fault
 pub(super) fn budget(
     what: Budget,
     size: usize,
-    limit: std::num::NonZeroU64,
+    limit: GenerationLimit,
 ) -> Result<(), DeclineReason> {
     let size = u64::try_from(size).unwrap_or(u64::MAX);
-    if size > limit.get() {
+    if size > limit.ceiling().get() {
         return Err(DeclineReason::Budget { what, size, limit });
     }
     Ok(())

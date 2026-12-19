@@ -3,6 +3,7 @@
 use clap::Args;
 use std::num::NonZeroU64;
 use warpspec_gen::pipeline::CompileOptions;
+use warpspec_gen::pipeline::types::GenerationLimit;
 
 #[derive(Args)]
 pub(super) struct Limits {
@@ -27,9 +28,9 @@ pub(super) struct Limits {
     /// Maximum generated Rust size in MiB (0 removes the limit)
     #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(..= { u64::MAX >> 20 }))]
     max_code_mb: Option<u64>,
-    /// Maximum generated temporaries (0 removes the limit)
-    #[arg(long, value_name = "N", default_value_t = 4_000_000)]
-    max_temps: u64,
+    /// Stop above N temporaries (default: fall back above 4,000,000; 0 removes the limit)
+    #[arg(long, value_name = "N")]
+    max_temps: Option<u64>,
 }
 
 impl From<Limits> for CompileOptions {
@@ -42,7 +43,12 @@ impl From<Limits> for CompileOptions {
             set_cap: l.set_cap,
             no_auto_widen: l.no_auto_widen,
             max_code_bytes: l.max_code_mb.and_then(|n| NonZeroU64::new(n << 20)),
-            max_temps: NonZeroU64::new(l.max_temps),
+            max_temps: match l.max_temps {
+                None => Some(GenerationLimit::Automatic(
+                    NonZeroU64::new(4_000_000).unwrap(),
+                )),
+                Some(n) => NonZeroU64::new(n).map(GenerationLimit::Requested),
+            },
         }
     }
 }

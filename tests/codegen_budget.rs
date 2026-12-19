@@ -151,12 +151,13 @@ fn snapshot_fold_stays_within_budget() {
         assert_eq!(status, out.status);
         if v["result"] == "stopped" {
             assert_eq!(status.code(), Some(1), "{v}");
+            assert_eq!(v["cpu_backend"], "interp");
             assert_eq!(v["error"]["reason"], "unsupported");
             assert!(v["stats"].is_null() && v["trace"].is_null());
         } else {
             assert_eq!(status.code(), Some(exit), "{v}");
+            assert_eq!(counts(&v), (860, 1763, 9));
             if exit == 0 {
-                assert_eq!(counts(&v), (860, 1763, 9));
                 assert!(v["trace"].is_null());
             } else {
                 assert_eq!(v["violation"]["property"], "Terminates");

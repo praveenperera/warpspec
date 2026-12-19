@@ -224,9 +224,23 @@ fn compile_error(error: DeclineReason) -> Blocker {
             kind: CheckKind::Temporal,
             name,
         } => return cpu_blocker(Kind::Liveness, &error).about(SubjectKind::Property, name),
-        DeclineReason::ResourceLimit { .. } | DeclineReason::LayoutLimit { .. } => Kind::Capacity,
+        DeclineReason::Encoding { name, .. } => {
+            return cpu_blocker(Kind::Capacity, &error).about(SubjectKind::Variable, name);
+        }
+        DeclineReason::Budget { .. }
+        | DeclineReason::ResourceLimit { .. }
+        | DeclineReason::LayoutLimit { .. } => Kind::Capacity,
+        // no initial state exists to start a device search
+        DeclineReason::InitialEvaluation => Kind::Mode,
         DeclineReason::UnsupportedEffect { .. } => Kind::CpuOnlyBuiltin,
-        _ => Kind::UnsupportedConstruct,
+        DeclineReason::UncompiledCheck {
+            kind: CheckKind::Init | CheckKind::Invariant | CheckKind::Action,
+            name,
+        } => return unsupported(&error).about(SubjectKind::Property, name),
+        DeclineReason::UnsupportedFeature { .. }
+        | DeclineReason::IdentitySensitive { .. }
+        | DeclineReason::StartupAdmission { .. }
+        | DeclineReason::UnboundedRecursion { .. } => Kind::UnsupportedConstruct,
     };
     cpu_blocker(kind, error)
 }
@@ -427,6 +441,34 @@ mod tests {
     use warpspec_abi::wire::claim::ClaimError;
     use warpspec_gpu::Inconsistency;
     use warpspec_gpu::trace::OrderedRecordError;
+
+    #[test]
+    fn generation_and_layout_limits_are_capacity_blockers_before_search() {
+        use warpspec_gen::pipeline::types::{Budget, EncodingLimit, GenerationLimit};
+        for what in [Budget::CodeBytes, Budget::Temporaries] {
+            let blocker = compile_error(DeclineReason::Budget {
+                what,
+                size: 6,
+                limit: GenerationLimit::Requested(NonZeroU64::new(5).unwrap()),
+            });
+            assert_eq!(blocker.kind, Kind::Capacity);
+        }
+        let blocker = compile_error(DeclineReason::Encoding {
+            name: "x".into(),
+            limit: EncodingLimit::Integer {
+                bits: 7,
+                available: 6,
+            },
+        });
+        assert_eq!(blocker.kind, Kind::Capacity);
+        let subject = blocker.subject.unwrap();
+        assert_eq!(subject.kind, SubjectKind::Variable);
+        assert_eq!(subject.name, "x");
+        assert_eq!(
+            compile_error(DeclineReason::InitialEvaluation).kind,
+            Kind::Mode
+        );
+    }
 
     #[test]
     fn broken_evidence_and_internal_errors_are_damaged_not_declines() {

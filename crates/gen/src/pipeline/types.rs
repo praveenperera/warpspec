@@ -41,7 +41,24 @@ pub struct CompileOptions {
     /// Largest allowed generated model, in bytes
     pub max_code_bytes: Option<NonZeroU64>,
     /// Largest allowed number of core temporaries
-    pub max_temps: Option<NonZeroU64>,
+    pub max_temps: Option<GenerationLimit>,
+}
+
+/// Whether a generation limit permits another engine to check the model
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerationLimit {
+    /// The compiler's own limit permits interpreter fallback
+    Automatic(NonZeroU64),
+    /// A caller's limit stops the check
+    Requested(NonZeroU64),
+}
+
+impl GenerationLimit {
+    pub(super) fn ceiling(self) -> NonZeroU64 {
+        match self {
+            Self::Automatic(n) | Self::Requested(n) => n,
+        }
+    }
 }
 
 /// A proved storage need beyond the room the caller permitted
@@ -81,11 +98,11 @@ pub enum Budget {
 /// runtime error and never changes an answer
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeclineReason {
-    /// The generated artifact exceeds a ceiling the caller selected
+    /// The generated artifact exceeds a generation limit
     Budget {
         what: Budget,
         size: u64,
-        limit: NonZeroU64,
+        limit: GenerationLimit,
     },
     /// Init faults before producing any state for a compiled search
     InitialEvaluation,
@@ -129,7 +146,7 @@ impl fmt::Display for DeclineReason {
                     Budget::CodeBytes => "generated Rust bytes (--max-code-mb)",
                     Budget::Temporaries => "temporary count (--max-temps)",
                 };
-                write!(f, "{what}: {size} exceeds the limit of {limit}")
+                write!(f, "{what}: {size} exceeds the limit of {}", limit.ceiling())
             }
             Self::InitialEvaluation => f.write_str("Init fails before the first state"),
             Self::Encoding { name, limit } => write!(f, "encoding overflow: {name} {limit}"),

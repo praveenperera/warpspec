@@ -51,8 +51,8 @@ use super::core_ir::{
     Action, CoreProgram, Effect, Slot, Stmt, VerifiedCore, each_action_stmt, needs_runtime, prunes,
 };
 use super::types::{
-    Budget, CompiledArtifact, CompiledPackage, DeclineReason, LayoutPlan, ModelPurpose,
-    StateSchema, VarRepr,
+    Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
+    ModelPurpose, StateSchema, VarRepr,
 };
 
 fn unsupported(why: impl Into<String>) -> DeclineReason {
@@ -91,7 +91,11 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
             CompiledArtifact::Probe(m) => emit_rust(m),
         }
         .map_err(|why| unsupported(why.to_string()))?;
-        stop::budget(Budget::CodeBytes, source.len(), limit)?;
+        stop::budget(
+            Budget::CodeBytes,
+            source.len(),
+            GenerationLimit::Requested(limit),
+        )?;
     }
     if request.target().is_gpu() {
         gpu_admitted(&artifact)?;

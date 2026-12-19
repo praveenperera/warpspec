@@ -715,6 +715,38 @@ mod tests {
     }
 
     #[test]
+    fn only_an_automatic_temporary_limit_permits_fallback() {
+        use std::num::NonZeroU64;
+        use warpspec_gen::pipeline::types::GenerationLimit;
+
+        let default = NonZeroU64::new(4_000_000).unwrap();
+        assert_eq!(
+            request(&[]).compile.max_temps,
+            Some(GenerationLimit::Automatic(default))
+        );
+        assert_eq!(
+            request(&["--max-temps", "4000000"]).compile.max_temps,
+            Some(GenerationLimit::Requested(default))
+        );
+        assert_eq!(request(&["--max-temps", "0"]).compile.max_temps, None);
+
+        // exercise the same boundary with a six-temporary model instead of allocating millions
+        for (flags, exit) in [
+            (&["--cpu"][..], ExitCode::SUCCESS),
+            (&["--cpu", "--max-temps", "5"], ExitCode::FAILURE),
+            (&["--cpu", "--cpu-backend", "jit"], ExitCode::FAILURE),
+        ] {
+            let mut r = request(flags);
+            r.spec = "tests/specs/WidenCount.tla".into();
+            r.cfg = r.spec.with_extension("cfg");
+            if let Some(GenerationLimit::Automatic(n)) = &mut r.compile.max_temps {
+                *n = NonZeroU64::new(5).unwrap();
+            }
+            assert_eq!(crate::dispatch::check(r), exit, "{flags:?}");
+        }
+    }
+
+    #[test]
     fn walk_defaults_and_replay_are_resolved_before_dispatch() {
         let r = request(&["--simulate"]);
         assert_eq!(r.cfg, PathBuf::from("Ring.cfg"));

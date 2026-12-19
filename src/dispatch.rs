@@ -20,7 +20,7 @@ use warpspec_abi::wire::claim::{
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
-    EffectGrant, lower::LowerError,
+    EffectGrant, lower::LowerError, types::GenerationLimit,
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
@@ -286,8 +286,12 @@ fn execute(
         Err(LowerError::Declined(DeclineReason::Encoding { name, limit })) => {
             return Ok(report::Completion::Encoding { name, limit });
         }
-        Err(LowerError::Declined(d @ DeclineReason::Budget { .. })) => {
-            return Err(Stop::Limit(d.to_string()));
+        Err(LowerError::Declined(d @ DeclineReason::Budget { limit, .. })) => {
+            let stop = Stop::Limit(d.to_string());
+            return match limit {
+                GenerationLimit::Automatic(_) => policy.decline(ready, stop, output),
+                GenerationLimit::Requested(_) => Err(stop),
+            };
         }
         Err(LowerError::Declined(DeclineReason::ResourceLimit { stop, .. }))
             if !policy.permits_fallback() =>
