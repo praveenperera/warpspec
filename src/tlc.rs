@@ -14,7 +14,6 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use warpspec_gen::pipeline::CompileOptions;
 use warpspec_interp::{AfterAssigned, Options, SymmetryLiveness};
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
@@ -23,6 +22,7 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal  -noGenerateSpecTE
   -noGenerateSpecTEBin  -noTE  -noTEBin  --sound-symmetry-liveness
   -depth N  -aril N  (ignored outside simulation and generation)
+  --max-code-mb N  --max-temps N  (0 removes the limit)
 Recognized but not available:
   -lncheck off  -continue  -dfid N  -simulate|-generate [num=N,file=PREFIX]
   -checkpoint MIN  -recover DIR  -metadir DIR  -coverage MIN  -view  -difftrace
@@ -224,6 +224,7 @@ fn parse(
         ..Default::default()
     };
     let mut features = Features::default();
+    let (mut max_code_mb, mut max_temps) = (None, None);
     let mut warnings = vec![];
     let mut user = None;
     let mut tool = false;
@@ -354,11 +355,9 @@ fn parse(
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
             "--sound-symmetry-liveness" => opts.symmetry_liveness = SymmetryLiveness::Unreduced,
             "--max-code-mb" => {
-                features.max_code_mb = Some(limit("--max-code-mb", &value("--max-code-mb")?)?)
+                max_code_mb = Some(limit("--max-code-mb", &value("--max-code-mb")?)?)
             }
-            "--max-temps" => {
-                features.max_temps = Some(limit("--max-temps", &value("--max-temps")?)?)
-            }
+            "--max-temps" => max_temps = Some(limit("--max-temps", &value("--max-temps")?)?),
             "-difftrace" => features.diff_trace = true,
             "-view" => return Err(unsupported("-view")),
             "-coverage" => {
@@ -535,10 +534,7 @@ fn parse(
             cache,
         },
         options: opts,
-        compile: CompileOptions {
-            tlc_ints: true,
-            ..Default::default()
-        },
+        compile: request::tlc_options(max_code_mb, max_temps).map_err(ArgError::Tlc)?,
         features,
     };
     Ok(Invocation {
@@ -760,6 +756,22 @@ mod tests {
         parse(&args, &ModulePath::default(), &JvmProperties::default())
             .unwrap()
             .request
+    }
+
+    #[test]
+    fn generator_limits_use_the_shared_units_and_defaults() {
+        use std::num::NonZeroU64;
+        use warpspec_gen::pipeline::types::GenerationLimit;
+
+        let r = request(&["--max-code-mb", "3", "--max-temps", "0", "S"]);
+        assert_eq!(r.compile.max_code_bytes, NonZeroU64::new(3 << 20));
+        assert_eq!(r.compile.max_temps, None);
+        assert_eq!(
+            request(&["S"]).compile.max_temps,
+            Some(GenerationLimit::Automatic(
+                NonZeroU64::new(4_000_000).unwrap()
+            ))
+        );
     }
 
     #[test]

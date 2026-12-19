@@ -187,6 +187,7 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         &["-workers", "0"][..],
         &["-fp", "131"],
         &["-maxSetSize", "0"],
+        &["--max-code-mb", "17592186044416"],
         &["-postCondition", "X"],
         &["-view"],
         &["-lncheck", "off"],

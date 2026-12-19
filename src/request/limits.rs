@@ -5,7 +5,9 @@ use std::num::NonZeroU64;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_gen::pipeline::types::GenerationLimit;
 
-#[derive(Args)]
+const MAX_CODE_MB: u64 = u64::MAX >> 20;
+
+#[derive(Args, Default)]
 pub(super) struct Limits {
     /// Bits for an integer with an open bound, 1 to 32
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=32))]
@@ -26,11 +28,27 @@ pub(super) struct Limits {
     #[arg(long)]
     no_auto_widen: bool,
     /// Maximum generated Rust size in MiB (0 removes the limit)
-    #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(..= { u64::MAX >> 20 }))]
+    #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(..=MAX_CODE_MB))]
     max_code_mb: Option<u64>,
     /// Stop above N temporaries (default: fall back above 4,000,000; 0 removes the limit)
     #[arg(long, value_name = "N")]
     max_temps: Option<u64>,
+}
+
+pub(crate) fn tlc_options(
+    max_code_mb: Option<u64>,
+    max_temps: Option<u64>,
+) -> Result<CompileOptions, String> {
+    if max_code_mb.is_some_and(|mb| mb > MAX_CODE_MB) {
+        return Err(format!("--max-code-mb must not exceed {MAX_CODE_MB}"));
+    }
+    Ok(Limits {
+        tlc_ints: true,
+        max_code_mb,
+        max_temps,
+        ..Default::default()
+    }
+    .into())
 }
 
 impl From<Limits> for CompileOptions {
