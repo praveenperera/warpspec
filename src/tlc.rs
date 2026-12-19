@@ -1,52 +1,852 @@
-//! TLC command-line entry point
-use crate::{Cpu, java::ModulePath, jvm::JvmProperties};
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
-pub fn main(args: &[OsString], path: &ModulePath, jvm: &JvmProperties) -> ExitCode {
-    let mut opts = warpspec_interp::Options {
+//! Translate TLC's single-dash grammar before starting the search
+use crate::{
+    Cpu,
+    java::ModulePath,
+    jvm::JvmProperties,
+    request::{
+        Backend, Cache, Depth, Effects, Features, Mode, Output, Request, Seed, Storage, Table, Walk,
+    },
+};
+use std::{
+    ffi::OsString,
+    fmt,
+    fs::File,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+use warpspec_gen::pipeline::CompileOptions;
+use warpspec_interp::{AfterAssigned, Options, SymmetryLiveness};
+#[path = "commands/tool.rs"]
+pub(crate) mod tool;
+const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
+  -config FILE  -workers N|auto  -deadlock  -fp N  -seed N  -maxSetSize N
+  -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal  -noGenerateSpecTE
+  -noGenerateSpecTEBin  -noTE  -noTEBin  --sound-symmetry-liveness
+Recognized but not available:
+  -lncheck off  -continue  -dfid N  -simulate|-generate [num=N,file=PREFIX]  -depth N  -aril N
+  -checkpoint MIN  -recover DIR  -metadir DIR  -coverage MIN  -view  -difftrace
+  -dump [dot] FILE  -dumpTrace json|tla FILE  -postCondition MOD!OP";
+/// What an option TLC reads takes after it, which TLC parses as it reads the command line
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Takes {
+    Nothing,
+    /// A whole number within the bounds TLC checks
+    Integer {
+        min: i64,
+        max: i64,
+    },
+    /// A finite number, at least 0, that may have a fraction
+    Fraction,
+    /// Any one argument, such as a path
+    Text,
+}
+
+/// TLC options that only tune TLC itself, which are accepted and ignored with a warning, with
+/// what each takes and why it is ignored
+const IGNORED: &[(&str, Takes, &str)] = &[
+    (
+        "-cleanup",
+        Takes::Nothing,
+        "warpspec leaves no states directory to clean up",
+    ),
+    (
+        "-terse",
+        Takes::Nothing,
+        "warpspec prints values as TLC does without it",
+    ),
+    ("-gzip", Takes::Nothing, "warpspec compresses no checkpoint"),
+    (
+        "-fpbits",
+        Takes::Integer { min: 0, max: 30 },
+        "warpspec sizes its fingerprint table itself",
+    ),
+    (
+        "-fpmem",
+        Takes::Fraction,
+        "warpspec sizes its fingerprint table itself",
+    ),
+    (
+        "-teSpecOutDir",
+        Takes::Text,
+        "warpspec writes no trace-exploration spec",
+    ),
+];
+
+/// When TLC checks liveness, from `-lncheck`'s strategy, which TLC lowercases and compares
+/// whole (`TLCGlobals.doLiveness`, `LiveCheck.finalCheck`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivenessCheck {
+    /// `final` or `seqfinal`: once, on the complete state graph, as warpspec always does
+    Final,
+    /// `off`: never searched for cycles, so a liveness violation warpspec finds TLC misses
+    Off,
+    /// Any other strategy, TLC's `default`: also while the graph grows, which can only stop TLC
+    /// on the same violation sooner
+    Periodic,
+}
+
+impl LivenessCheck {
+    fn parse(strategy: &str) -> Self {
+        match strategy.to_lowercase().as_str() {
+            "final" | "seqfinal" => Self::Final,
+            "off" => Self::Off,
+            _ => Self::Periodic,
+        }
+    }
+}
+
+/// TLC options warpspec has no counterpart for, refused because ignoring them would lose what
+/// they ask for, with why
+const UNSUPPORTED: &[(&str, &str)] = &[
+    (
+        "-generateSpecTE",
+        "warpspec writes no trace-exploration spec",
+    ),
+    ("-debugger", "warpspec has no TLA+ debugger"),
+];
+/// Why a command line cannot run
+#[derive(Debug, PartialEq)]
+enum ArgError {
+    /// `-h` or `-help`: print the options
+    Help,
+    /// An option TLC does not have
+    Unknown(String),
+    /// A TLC option warpspec has no counterpart for, and why
+    Unsupported {
+        flag: String,
+        why: &'static str,
+    },
+    MissingValue(String),
+    BadValue {
+        flag: String,
+        value: String,
+        why: String,
+    },
+    NoSpec,
+    TwoSpecs(String, String),
+    /// Two options warpspec does not run together
+    Conflict {
+        flag: &'static str,
+        with: &'static str,
+    },
+    /// A value TLC rejects, with TLC's message
+    Tlc(String),
+}
+
+impl fmt::Display for ArgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Help => f.write_str("-help"),
+            Self::Unknown(flag) => write!(f, "unrecognized option: {flag}"),
+            Self::Unsupported { flag, why } => {
+                write!(f, "the TLC option {flag} is not supported: {why}")
+            }
+            Self::MissingValue(flag) => write!(f, "the option {flag} needs a value"),
+            Self::BadValue { flag, value, why } => {
+                write!(f, "bad value {value:?} for {flag}: {why}")
+            }
+            Self::NoSpec => f.write_str("missing input TLA+ module"),
+            Self::TwoSpecs(a, b) => write!(f, "two input TLA+ modules given: {a} and {b}"),
+            Self::Conflict { flag, with } => {
+                write!(f, "warpspec does not run {flag} together with {with}")
+            }
+            Self::Tlc(m) => f.write_str(m),
+        }
+    }
+}
+
+#[derive(Default)]
+enum Search {
+    #[default]
+    Bfs,
+    Continue,
+    Dfid(NonZeroU32),
+    Simulate(Option<String>),
+    Generate(Option<String>),
+}
+
+impl Search {
+    fn flag(&self) -> Option<&'static str> {
+        match self {
+            Self::Bfs => None,
+            Self::Continue => Some("-continue"),
+            Self::Dfid(_) => Some("-dfid"),
+            Self::Simulate(_) => Some("-simulate"),
+            Self::Generate(_) => Some("-generate"),
+        }
+    }
+    fn select(&mut self, next: Self) -> Result<(), ArgError> {
+        if let (Some(with), Some(flag)) = (self.flag(), next.flag())
+            && flag != with
+        {
+            return Err(ArgError::Conflict {
+                flag: with,
+                with: flag,
+            });
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+/// The options and spec of `warpspec tlc`, as `java tlc2.TLC` takes them
+struct Invocation {
+    request: Request,
+    tool: bool,
+    user: Option<File>,
+    warnings: Vec<(String, &'static str)>,
+}
+fn parse(
+    args: &[OsString],
+    path: &ModulePath,
+    jvm: &JvmProperties,
+) -> Result<Invocation, ArgError> {
+    let mut args = args
+        .iter()
+        .map(|a| {
+            a.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| ArgError::Tlc("expected UTF-8 arguments".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .peekable();
+    let mut spec: Option<String> = None;
+    let mut config = None;
+    let mut opts = Options {
+        workers: 1,
+        lib_first: std::env::current_dir().into_iter().collect(),
         libs: path.dirs().collect(),
         jvm: jvm.to_sema(),
+        generate_spec_te: true,
+        symmetry_liveness: SymmetryLiveness::Orbits,
         ..Default::default()
     };
-    let mut cfg = None;
-    let mut spec = None;
-    let mut args = args.iter();
-    while let Some(a) = args.next() {
-        match a.to_str() {
-            Some("-deadlock") => opts.no_deadlock = true,
-            Some("-config") => {
-                let Some(file) = args.next() else {
-                    eprintln!("-config requires a file");
-                    return ExitCode::FAILURE;
-                };
-                cfg = Some(PathBuf::from(file));
+    let mut features = Features::default();
+    let mut warnings = vec![];
+    let mut user = None;
+    let mut tool = false;
+    let mut search = Search::default();
+    let mut metadir = None;
+    let (mut depth, mut seed, mut aril) = (None, None, None);
+    while let Some(arg) = args.next() {
+        let mut value = |flag: &str| {
+            args.next()
+                .ok_or_else(|| ArgError::MissingValue(flag.to_string()))
+        };
+        match arg.as_str() {
+            "-h" | "-help" | "--help" => return Err(ArgError::Help),
+            "-config" => {
+                // TLC adds the extension a bare name lacks
+                let v = value("-config")?;
+                config = Some(PathBuf::from(if v.ends_with(".cfg") {
+                    v
+                } else {
+                    format!("{v}.cfg")
+                }));
             }
-            Some("-workers") => match args
-                .next()
-                .and_then(|v| v.to_str()?.parse::<std::num::NonZeroU32>().ok())
-            {
-                Some(n) => opts.workers = n.get(),
-                None => return ExitCode::FAILURE,
+            "-deadlock" => opts.no_deadlock = true,
+            "-workers" => opts.workers = workers(&value("-workers")?)?,
+            "-continue" => search.select(Search::Continue)?,
+            "-dfid" => {
+                let v = value("-dfid")?;
+                search.select(Search::Dfid(
+                    v.parse::<NonZeroU32>()
+                        .ok()
+                        .filter(|n| n.get() <= i32::MAX as u32)
+                        .ok_or_else(|| {
+                            bad("-dfid", &v, "expected a positive Java integer".into())
+                        })?,
+                ))?;
+            }
+            "-simulate" | "-generate" => {
+                let options = args.next_if(|n| n.contains('=') && !n.starts_with('-'));
+                search.select(if arg == "-simulate" {
+                    Search::Simulate(options)
+                } else {
+                    Search::Generate(options)
+                })?;
+            }
+            "-depth" => depth = Some(sim_depth(&value("-depth")?)?),
+            "-seed" => {
+                let v = value("-seed")?;
+                // TLC's seed is a Java long
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| bad("-seed", &v, "expected an integer".into()))?;
+                seed = Some(n);
+            }
+            "-aril" => {
+                let v = value("-aril")?;
+                // TLC's aril is a Java long
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| bad("-aril", &v, "expected an integer".into()))?;
+                aril = Some(n);
+            }
+            "-fp" => {
+                let v = value("-fp")?;
+                opts.fp =
+                    Some(v.parse().ok().filter(|n| *n <= 130).ok_or_else(|| {
+                        bad("-fp", &v, "expected an integer from 0 to 130".into())
+                    })?);
+            }
+            "-lncheck" => match LivenessCheck::parse(&value("-lncheck")?) {
+                LivenessCheck::Final => (),
+                LivenessCheck::Off => {
+                    return Err(ArgError::Unsupported {
+                        flag: "-lncheck off".into(),
+                        why: "skipping liveness would also skip initial and action properties",
+                    });
+                }
+                LivenessCheck::Periodic => {
+                    warnings.push((
+                        "-lncheck".into(),
+                        "warpspec checks liveness once the state graph is complete",
+                    ));
+                }
             },
-            Some(s) if !s.starts_with('-') && spec.is_none() => spec = Some(PathBuf::from(a)),
-            _ => {
-                eprintln!("unsupported TLC argument: {}", a.display());
-                return ExitCode::FAILURE;
+            "-maxSetSize" => {
+                let v = value("-maxSetSize")?;
+                opts.max_set_size = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (1..=i32::MAX as u64).contains(n))
+                    .ok_or_else(|| {
+                        bad(
+                            "-maxSetSize",
+                            &v,
+                            format!("expected an integer from 1 to {}", i32::MAX),
+                        )
+                    })?;
+            }
+            "-checkpoint" => {
+                let v = value("-checkpoint")?;
+                let minutes: u64 = v
+                    .parse()
+                    .map_err(|_| bad("-checkpoint", &v, "expected minutes".into()))?;
+                features.checkpoint_interval = match minutes {
+                    0 => None,
+                    n => Some(
+                        n.checked_mul(60)
+                            .ok_or_else(|| bad("-checkpoint", &v, "interval too large".into()))?,
+                    ),
+                };
+            }
+            "-recover" => features.recover = Some(PathBuf::from(value("-recover")?)),
+            "-userFile" => {
+                let v = args.next().ok_or_else(|| {
+                    ArgError::Tlc("Error: need to specify the full qualified file.".into())
+                })?;
+                let file = std::fs::File::create(&v).map_err(|_| {
+                    ArgError::Tlc("Error: Failed to create user output log file.".into())
+                })?;
+                user = Some(file);
+            }
+            "-metadir" => metadir = Some(PathBuf::from(value("-metadir")?)),
+            "-tool" => tool = true,
+            "-noGenerateSpecTE" | "-noGenerateSpecTEBin" => opts.generate_spec_te = false,
+            flag if flag.eq_ignore_ascii_case("-noTE") || flag.eq_ignore_ascii_case("-noTEBin") => {
+                opts.generate_spec_te = false;
+            }
+            "-nowarning" => opts.after_assigned = AfterAssigned::Walk,
+            // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
+            "--sound-symmetry-liveness" => opts.symmetry_liveness = SymmetryLiveness::Unreduced,
+            "--max-code-mb" => {
+                features.max_code_mb = Some(limit("--max-code-mb", &value("--max-code-mb")?)?)
+            }
+            "--max-temps" => {
+                features.max_temps = Some(limit("--max-temps", &value("--max-temps")?)?)
+            }
+            "-difftrace" => features.diff_trace = true,
+            "-view" => return Err(unsupported("-view")),
+            "-coverage" => {
+                let v = value("-coverage")?;
+                let ok = v
+                    .parse::<i64>()
+                    .is_ok_and(|n| (0..=i32::MAX as i64).contains(&n));
+                if !ok {
+                    return Err(bad(
+                        "-coverage",
+                        &v,
+                        format!("expected an integer from 0 to {}", i32::MAX),
+                    ));
+                }
+                features.coverage = true;
+            }
+            "-dump" => {
+                let first = args
+                    .next()
+                    .ok_or_else(|| ArgError::MissingValue("-dump".into()))?;
+                // TLC reads a format only from an argument starting with `dot` that another
+                // argument follows, so a last `-dump dotfile` is a plain dump
+                let file = match first.starts_with("dot") {
+                    true => args.next(),
+                    false => None,
+                };
+
+                if let Some(file) = file {
+                    if first.to_ascii_lowercase().contains("constrained") {
+                        return Err(ArgError::Unsupported {
+                            flag: "-dump dot,constrained".into(),
+                            why: "warpspec does not write the states the CONSTRAINT prunes",
+                        });
+                    }
+                    if first != "dot" {
+                        return Err(unsupported("-dump dot options"));
+                    }
+                    features.dump_dot = Some(absolute(with_extension(&file, ".dot")));
+                } else {
+                    features.dump_states = Some(absolute(with_extension(&first, ".dump")));
+                }
+            }
+            // TLC reads this option's name in any case
+            flag if flag.eq_ignore_ascii_case("-postCondition") => {
+                let v = args.next().ok_or_else(|| {
+                    ArgError::Tlc("Error: Module!Operator for postCondition required.".into())
+                })?;
+
+                if !v
+                    .trim_end_matches('!')
+                    .split_once('!')
+                    .is_some_and(|(m, o)| {
+                        !m.is_empty()
+                            && !o.is_empty()
+                            && !m.contains('.')
+                            && !o.contains(['.', '!'])
+                    })
+                {
+                    return Err(ArgError::Tlc(format!(
+                        "Module!Operator for postCondition required. Encountered: {v}"
+                    )));
+                }
+                return Err(unsupported("-postCondition"));
+            }
+            // TLC reads this option's name in any case
+            flag if flag.eq_ignore_ascii_case("-dumpTrace") => {
+                let format = value("-dumpTrace")?;
+                let file = value("-dumpTrace")?;
+
+                match format.to_ascii_lowercase().as_str() {
+                    "json" => features.dump_trace_json = Some(file.into()),
+                    "tla" => features.dump_trace_tla = Some(file.into()),
+                    _ => return Err(unsupported(&format!("-dumpTrace {format}"))),
+                }
+            }
+            flag if flag.starts_with('-') && flag.len() > 1 => {
+                if let Some(&(name, takes, why)) = IGNORED.iter().find(|(name, ..)| *name == flag) {
+                    // TLC still parses the value of an option it is told to apply
+                    let number = |v: &str, ok: bool, what: String| match ok {
+                        true => Ok(()),
+                        false => Err(bad(name, v, format!("expected {what}"))),
+                    };
+                    match takes {
+                        Takes::Nothing => {}
+                        Takes::Integer { min, max } => {
+                            let v = value(name)?;
+                            let within = v.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n));
+                            let what = match (min, max) {
+                                (i64::MIN, i64::MAX) => "an integer".to_string(),
+                                _ => format!("an integer from {min} to {max}"),
+                            };
+                            number(&v, within, what)?;
+                        }
+                        Takes::Fraction => {
+                            let v = value(name)?;
+                            let ok = v.parse::<f64>().is_ok_and(|x| x.is_finite() && x >= 0.0);
+                            number(&v, ok, "a finite number of at least 0".to_string())?;
+                        }
+                        Takes::Text => {
+                            value(name)?;
+                        }
+                    }
+                    warnings.push((name.to_string(), why));
+                } else if let Some(&(name, why)) =
+                    UNSUPPORTED.iter().find(|(name, _)| *name == flag)
+                {
+                    return Err(ArgError::Unsupported {
+                        flag: name.to_string(),
+                        why,
+                    });
+                } else {
+                    return Err(ArgError::Unknown(flag.to_string()));
+                }
+            }
+            positional => match &spec {
+                Some(first) => return Err(ArgError::TwoSpecs(first.clone(), positional.into())),
+                None => spec = Some(positional.to_string()),
+            },
+        }
+    }
+    let spec = spec.ok_or(ArgError::NoSpec)?;
+    // TLC takes the module's name with or without its extension
+    let spec = if spec.ends_with(".tla") {
+        PathBuf::from(spec)
+    } else {
+        PathBuf::from(format!("{spec}.tla"))
+    };
+    opts.seed = seed.map(|n| n as u64);
+    let mode = match search {
+        Search::Bfs => Mode::Bfs,
+        Search::Continue => Mode::Continue,
+        Search::Dfid(n) => Mode::Dfid(n),
+        Search::Simulate(options) => walk(false, options, depth, aril, &opts)?,
+        Search::Generate(options) => walk(true, options, depth, aril, &opts)?,
+    };
+    opts.continue_search = matches!(mode, Mode::Continue);
+    opts.simulate_mode = matches!(mode, Mode::Walk(_));
+    if !opts.simulate_mode {
+        for (given, flag) in [(depth.is_some(), "-depth"), (aril.is_some(), "-aril")] {
+            if given {
+                warnings.push((flag.into(), "it applies only to -simulate and -generate"));
             }
         }
     }
-    let Some(mut spec) = spec else {
-        return ExitCode::FAILURE;
-    };
-    if spec.extension().is_none() {
-        spec.set_extension("tla");
+    if features.checkpoint_interval.is_some() {
+        features.checkpoint = Some(metadir.unwrap_or_else(|| "states".into()));
+    } else if metadir.is_some() {
+        return Err(unsupported("-metadir"));
     }
-    crate::check(
-        path.find(&spec),
+    let spec = path.find(&spec);
+    opts.generate_spec_te &= !tool
+        && !opts.continue_search
+        && !spec
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains("_TTrace"));
+    let cfg = config.map_or_else(|| spec.with_extension("cfg"), |c| config_path(&c, &spec));
+    let request = Request {
+        spec,
         cfg,
-        opts,
-        Cpu::Auto,
-        false,
-        (false, false),
-        Default::default(),
-    )
+        mode,
+        storage: Storage {
+            table: Table::Growing,
+            spill: None,
+            live_spill_ram: None,
+        },
+        backend: Backend::Cpu(cpu()?),
+        effects: Effects {
+            output: Output::new(false, false),
+            no_trace: false,
+            cache: Cache::default(),
+        },
+        options: opts,
+        compile: CompileOptions {
+            tlc_ints: true,
+            ..Default::default()
+        },
+        features,
+    };
+    Ok(Invocation {
+        request,
+        tool,
+        user,
+        warnings,
+    })
+}
+
+fn walk(
+    generate: bool,
+    options: Option<String>,
+    depth: Option<Depth>,
+    aril: Option<i64>,
+    opts: &Options,
+) -> Result<Mode, ArgError> {
+    let (mut traces, mut sim_file) = (None, None);
+    let sim_flag = if generate { "-generate" } else { "-simulate" };
+    if let Some(options) = options {
+        for option in options.split(',') {
+            match option.split_once('=') {
+                Some(("num", n)) => traces = Some(sim_num(sim_flag, n)?),
+                Some(("file", f)) => {
+                    if f.is_empty() {
+                        return Err(bad(
+                            &format!("{sim_flag} file"),
+                            f,
+                            "expected a non-empty file prefix".into(),
+                        ));
+                    }
+                    sim_file = Some(absolute(PathBuf::from(f)));
+                }
+                Some(("stats", "off")) => {}
+                Some(("stats", v @ ("basic" | "full"))) => {
+                    return Err(ArgError::Unsupported {
+                        flag: format!("{sim_flag} stats={v}"),
+                        why: "warpspec does not write simulation action-flow statistics",
+                    });
+                }
+                Some(("stats", v)) => {
+                    return Err(bad(
+                        &format!("{sim_flag} stats"),
+                        v,
+                        "expected off, basic, or full".into(),
+                    ));
+                }
+                _ => {
+                    return Err(ArgError::Unsupported {
+                        flag: format!("{sim_flag} {option}"),
+                        why: if generate {
+                            "warpspec's -generate takes only num=N, file=PREFIX, and stats=off"
+                        } else {
+                            "warpspec's -simulate takes only num=N and file=PREFIX"
+                        },
+                    });
+                }
+            }
+        }
+    }
+    if sim_file.is_some() {
+        if traces.is_none_or(|n| n == i64::MAX) {
+            return Err(ArgError::Tlc(
+                "Error: You need to specify a 'num' argument when using the 'file' argument."
+                    .into(),
+            ));
+        }
+        return Err(unsupported("simulation file output"));
+    }
+    Ok(Mode::Walk(Walk {
+        generate,
+        traces: (traces.unwrap_or(i64::MAX).max(1) as u64)
+            .checked_mul(u64::from(opts.workers))
+            .ok_or_else(|| unsupported("simulation trace count"))?,
+        depth: depth.unwrap_or(Depth::Steps(100)),
+        seed: opts
+            .seed
+            .map_or(Seed::Random, |seed| Seed::Fixed { seed, replay: None }),
+        aril: if opts.seed.is_some() {
+            aril.unwrap_or_default().max(0)
+        } else {
+            0
+        },
+    }))
+}
+
+fn unsupported(flag: &str) -> ArgError {
+    ArgError::Unsupported {
+        flag: flag.into(),
+        why: "not available with this search engine",
+    }
+}
+/// `file` ending in `ext`, added when it lacks it, as TLC names its dumps
+fn with_extension(file: &str, ext: &str) -> PathBuf {
+    match file.ends_with(ext) {
+        true => PathBuf::from(file),
+        false => PathBuf::from(format!("{file}{ext}")),
+    }
+}
+
+/// `p` from the working directory, where TLC writes it, so the runner may run elsewhere
+fn absolute(p: PathBuf) -> PathBuf {
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+fn bad(flag: &str, value: &str, why: String) -> ArgError {
+    ArgError::BadValue {
+        flag: flag.to_string(),
+        value: value.to_string(),
+        why,
+    }
+}
+
+/// A generator limit, where 0 sets none
+fn limit(flag: &str, v: &str) -> Result<u64, ArgError> {
+    v.parse()
+        .map_err(|_| bad(flag, v, "expected a whole number, 0 for no limit".into()))
+}
+
+/// `-workers N|auto` as TLC parses it: a Java int, of at least 1
+fn workers(v: &str) -> Result<u32, ArgError> {
+    if v == "auto" {
+        return std::thread::available_parallelism()
+            .map_err(|e| ArgError::Tlc(e.to_string()))
+            .and_then(|n| u32::try_from(n.get()).map_err(|_| unsupported("-workers auto")));
+    }
+    let n: i32 = v.parse().map_err(|_| {
+        ArgError::Tlc(format!(
+            "Error: worker number or 'auto' required. But encountered {v}"
+        ))
+    })?;
+    u32::try_from(n)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| ArgError::Tlc("Error: at least one worker required.".into()))
+}
+
+/// `-simulate num=N` / `-generate num=N` as a Java long
+fn sim_num(flag: &str, v: &str) -> Result<i64, ArgError> {
+    v.parse().map_err(|_| {
+        bad(
+            &format!("{flag} num"),
+            v,
+            "TLC reads it as a Java long, and stops on any other value".into(),
+        )
+    })
+}
+
+/// `-depth N` as TLC parses it, a Java int: positive, or `-1` (and `i32::MAX`) for unbounded
+/// behavior length
+fn sim_depth(v: &str) -> Result<Depth, ArgError> {
+    let n: i32 = v.parse().map_err(|_| {
+        ArgError::Tlc(format!(
+            "Error: An integer for trace length required. But encountered {v}"
+        ))
+    })?;
+    if n == -1 || n == i32::MAX {
+        return Ok(Depth::Unlimited);
+    }
+    u32::try_from(n)
+        .ok()
+        .filter(|&n| n > 0)
+        .map(Depth::Steps)
+        .ok_or_else(|| {
+            bad(
+                "-depth",
+                v,
+                "warpspec walks a positive number of steps, or -1 for unbounded".into(),
+            )
+        })
+}
+
+/// The directory holding `spec`
+fn spec_dir(spec: &Path) -> PathBuf {
+    match spec.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// `-config`'s file: relative to the working directory, or else, as TLC also looks, to the
+/// spec's directory
+fn config_path(config: &Path, spec: &Path) -> PathBuf {
+    if config.is_relative() && !config.is_file() {
+        let beside = spec_dir(spec).join(config);
+        if beside.is_file() {
+            return beside;
+        }
+    }
+    config.to_path_buf()
+}
+
+fn cpu() -> Result<Cpu, ArgError> {
+    use clap::ValueEnum;
+    let Some(raw) = std::env::var_os("WARPSPEC_CPU_BACKEND") else {
+        return Ok(Cpu::Auto);
+    };
+    let value = raw
+        .to_str()
+        .ok_or_else(|| ArgError::Tlc("WARPSPEC_CPU_BACKEND must be UTF-8".into()))?
+        .trim()
+        .to_ascii_lowercase();
+    match value.as_str() {
+        "" => Ok(Cpu::Auto),
+        "interpreter" | "tier0" => Ok(Cpu::Interp),
+        "rust" => Ok(Cpu::Rustc),
+        v => Cpu::from_str(v, true).map_err(|_| {
+            ArgError::Tlc(format!(
+                "WARPSPEC_CPU_BACKEND={v:?}: expected auto, jit, rustc or interp"
+            ))
+        }),
+    }
+}
+
+/// Run a native or Java TLC invocation with the same report publisher
+pub fn main(args: &[OsString], path: &ModulePath, jvm: &JvmProperties) -> ExitCode {
+    let Invocation {
+        request,
+        tool,
+        user,
+        warnings,
+    } = match parse(args, path, jvm) {
+        Ok(inv) => inv,
+        Err(ArgError::Help) => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => return tool::bad_command(args.iter().any(|a| a == "-tool"), &e),
+    };
+    let mut output = crate::report::Output::new(&request);
+    output.tlc = Some(tool::Printer::new(tool, user, &request, warnings));
+    crate::dispatch::check_with_output(request, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(args: &[&str]) -> Request {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        parse(&args, &ModulePath::default(), &JvmProperties::default())
+            .unwrap()
+            .request
+    }
+
+    #[test]
+    fn resolves_worker_seed_and_depth_before_dispatch() {
+        let r = request(&[
+            "-workers",
+            "2",
+            "-simulate",
+            "num=4",
+            "-depth",
+            "-1",
+            "-seed",
+            "-1",
+            "-aril",
+            "3",
+            "-fp",
+            "130",
+            "-maxSetSize",
+            "17",
+            "-nowarning",
+            "-noTEBin",
+            "S",
+        ]);
+        assert_eq!(
+            r.mode,
+            Mode::Walk(Walk {
+                generate: false,
+                traces: 8,
+                depth: Depth::Unlimited,
+                seed: Seed::Fixed {
+                    seed: u64::MAX,
+                    replay: None
+                },
+                aril: 3
+            })
+        );
+        assert_eq!(r.options.seed, Some(u64::MAX));
+        assert_eq!(r.options.fp, Some(130));
+        assert_eq!(r.options.max_set_size, 17);
+        assert_eq!(r.options.after_assigned, AfterAssigned::Walk);
+        assert!(!r.options.generate_spec_te);
+        assert!(r.compile.tlc_ints);
+    }
+
+    #[test]
+    fn carries_checkpoint_paths_and_seconds_into_preflight() {
+        let r = request(&[
+            "-workers",
+            "auto",
+            "-checkpoint",
+            "2",
+            "-metadir",
+            "snapshot",
+            "-recover",
+            "old",
+            "-config",
+            "CounterInvariant",
+            "tests/specs/tlc/Counter",
+        ]);
+        assert_eq!(
+            r.options.workers as usize,
+            std::thread::available_parallelism().unwrap().get()
+        );
+        assert_eq!(r.cfg, Path::new("tests/specs/tlc/CounterInvariant.cfg"));
+        assert_eq!(r.features.checkpoint_interval, Some(120));
+        assert_eq!(
+            r.features.checkpoint.as_deref(),
+            Some(Path::new("snapshot"))
+        );
+        assert_eq!(r.features.recover.as_deref(), Some(Path::new("old")));
+    }
 }

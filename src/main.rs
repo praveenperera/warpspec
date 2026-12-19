@@ -14,7 +14,6 @@ mod sany_xml;
 mod tlc;
 mod upgrade;
 
-use dispatch::tlc_check as check;
 use request::{Cmd, Cpu};
 use std::process::ExitCode;
 
