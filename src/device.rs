@@ -16,6 +16,7 @@ use std::num::NonZeroU64;
 
 use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{Check, Request, Search};
+use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_lir::meta::{ChecksRefusal, ModelMeta, check_model_checks};
 use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady};
 
@@ -239,7 +240,7 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
-        Self::admit(
+        Self::standalone(
             Backend::of_dialect(gpu.dialect()),
             claim,
             Admitted::Runnable(gpu),
@@ -257,7 +258,7 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
-        Self::admit(
+        Self::standalone(
             Backend::Cuda(CudaCompiler::DirectPtx),
             claim,
             Admitted::Module(module),
@@ -279,13 +280,27 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
-        Self::admit(
+        Self::standalone(
             backend,
             claim,
             Admitted::Meta(meta),
             constraints,
             trace_limit,
         )
+    }
+
+    // callers with a bare artifact have no package to certify its obligations
+    fn standalone(
+        backend: Backend,
+        claim: Request,
+        admitted: Admitted<'m>,
+        constraints: ConstraintNames,
+        trace_limit: NonZeroU64,
+    ) -> Result<Self, DeviceStop> {
+        if admitted.meta().live() {
+            return Err(DeviceStop::Request(Mismatch::Liveness));
+        }
+        Self::admit(backend, claim, admitted, constraints, trace_limit)
     }
 
     fn admit(
@@ -330,9 +345,7 @@ impl<'m> DeviceRequest<'m> {
                 model: meta.check_deadlock,
             })
         })
-        // a model with a liveness pass needs a temporal verdict whether or not the request
-        // asks for one, and none crosses this boundary
-        .or_else(|| (claim.liveness || meta.live()).then_some(Mismatch::Liveness));
+        .or_else(|| claim.liveness.then_some(Mismatch::Liveness));
         if let Some(m) = mismatch {
             return Err(DeviceStop::Request(m));
         }
@@ -429,4 +442,89 @@ fn named(names: &[NonEmpty], index: usize, missing: Evidence) -> Result<Check, D
         index,
         name: name.clone(),
     })
+}
+
+/// Run only the verified artifact the package supplies for this target
+pub fn run_package(
+    target: Backend,
+    package: &CompiledPackage,
+    claim: Request,
+) -> Result<DeviceExit, DeviceStop> {
+    if package.checks_liveness() {
+        return Err(DeviceStop::Request(Mismatch::Liveness));
+    }
+    let limit = NonZeroU64::MAX;
+    let name = claim.model.as_str();
+    match target {
+        Backend::Metal => {
+            let gpu = package
+                .runnable_gpu(name, Dialect::Msl)
+                .map_err(|b| DeviceStop::Lowering(Box::new(b)))?;
+            let request = DeviceRequest::admit(
+                target,
+                claim,
+                Admitted::Runnable(&gpu),
+                Default::default(),
+                limit,
+            )?;
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            {
+                let model = warpspec_metal::Model::from_runnable(&gpu)
+                    .map_err(|_| DeviceStop::Request(Mismatch::Model))?;
+                let mut options =
+                    metal::Options::fixed(warpspec_metal::bfs::MIN_SLOTS_LOG2, 1 << 16);
+                options.max_slots_log2 = warpspec_metal::bfs::MAX_SLOTS_LOG2;
+                metal::run(&request, &model, &options)
+            }
+            #[cfg(not(all(target_os = "macos", feature = "metal")))]
+            metal::run(&request, Some(&gpu))
+        }
+        Backend::Cuda(compiler) => {
+            let opts = warpspec_cuda::search::Options {
+                device: 0,
+                slots: 1 << 18,
+                max_slots: 1 << 32,
+                frontier: 1 << 16,
+                max_frontier: u32::MAX.into(),
+                batch: 1,
+                deadlock: claim.deadlock,
+                fit_frontier: true,
+                compact: None,
+                spill: None,
+                threads: 1,
+                levels: false,
+                progress: None,
+                dense: false,
+            };
+            let model;
+            let gpu;
+            let request = match compiler {
+                CudaCompiler::DirectPtx => {
+                    model = cuda::model(package, name)?;
+                    DeviceRequest::admit(
+                        target,
+                        claim,
+                        Admitted::Module(cuda::sealed(&model)?),
+                        Default::default(),
+                        limit,
+                    )
+                }
+                CudaCompiler::Nvrtc => {
+                    gpu = package
+                        .runnable_gpu(name, Dialect::Cuda)
+                        .map_err(|b| DeviceStop::Lowering(Box::new(b)))?;
+                    model = warpspec_cuda::Model::from_runnable(&gpu)
+                        .map_err(|_| DeviceStop::Request(Mismatch::Model))?;
+                    DeviceRequest::admit(
+                        target,
+                        claim,
+                        Admitted::Runnable(&gpu),
+                        Default::default(),
+                        limit,
+                    )
+                }
+            }?;
+            cuda::run(&request, &model, &opts, None)
+        }
+    }
 }

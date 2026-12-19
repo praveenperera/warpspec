@@ -34,9 +34,7 @@ enum Refusal {
     Search(&'static str),
     Storage(&'static str),
     Cache(&'static str),
-    Backend(&'static str),
     Feature(&'static str),
-    Gpu,
 }
 
 impl Refusal {
@@ -45,9 +43,7 @@ impl Refusal {
             Self::Search(f) => ("search mode", f),
             Self::Storage(f) => ("storage mode", f),
             Self::Cache(f) => ("cache policy", f),
-            Self::Backend(f) => ("backend policy", f),
             Self::Feature(f) => ("option", f),
-            Self::Gpu => ("GPU execution", "--gpu"),
         };
         Stop::Unsupported(format!("{kind} {flag} is not supported"))
     }
@@ -55,8 +51,6 @@ impl Refusal {
 
 struct Plan {
     slots: Option<u64>,
-    // a backend refusal still owes the caller the prints from startup
-    search: Result<Cpu, Refusal>,
 }
 
 fn preflight(r: &Request) -> Result<Plan, Refusal> {
@@ -156,14 +150,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             return Err(Refusal::Feature(flag));
         }
     }
-    let search = match r.backend {
-        Backend::Cpu(cpu) | Backend::Automatic { cpu, cuda: None } => Ok(cpu),
-        Backend::Automatic { cuda: Some(_), .. } => {
-            return Err(Refusal::Backend("WARPSPEC_CUDA_BACKEND"));
-        }
-        Backend::Gpu { .. } => Err(Refusal::Gpu),
-    };
-    Ok(Plan { slots, search })
+    Ok(Plan { slots })
 }
 
 pub(crate) fn check(mut r: Request) -> ExitCode {
@@ -176,7 +163,11 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
-            return output.show(Err(reason.stop()), startup_prints);
+            let mut stop = reason.stop();
+            if let Backend::Gpu { cuda } = r.backend {
+                stop = eligibility::mode(cuda, stop.message(), &mut output);
+            }
+            return output.show(Err(stop), startup_prints);
         }
     };
     r.options.slots = plan.slots;
@@ -185,18 +176,24 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
         &r.spec,
         &r.cfg,
         RunConfig::recorded(r.options, Default::default()),
-        |outcome| match (outcome, plan.search) {
-            (StartupOutcome::Settled(r), Err(reason)) => {
-                startup_prints = r.prints;
-                Err(reason.stop())
+        |outcome| match outcome {
+            StartupOutcome::Settled(done) => {
+                if let Backend::Gpu { cuda } = r.backend {
+                    startup_prints = done.prints;
+                    Err(eligibility::mode(
+                        cuda,
+                        "startup settled the check before GPU search",
+                        &mut output,
+                    ))
+                } else {
+                    Ok(report::Completion::Answer(Box::new(
+                        report::Answer::settled(done),
+                    )))
+                }
             }
-            (StartupOutcome::Settled(r), Ok(_)) => Ok(report::Completion::Answer(Box::new(
-                report::Answer::settled(r),
-            ))),
-            (StartupOutcome::Ready(ready), search) => {
+            StartupOutcome::Ready(ready) => {
                 startup_prints = ready.startup_prints();
-                let cpu = search.map_err(Refusal::stop)?;
-                execute(ready, cpu, bounded, r.compile, &mut output)
+                eligibility::dispatch(ready, r.backend, bounded, r.compile, &mut output)
             }
         },
     );
@@ -218,7 +215,11 @@ impl Engine {
     }
 }
 
+#[path = "device/eligibility.rs"]
+pub(crate) mod eligibility;
+
 pub(crate) enum Path {
+    Device(crate::device::Backend, String),
     Compiled(Engine),
     Interpreter,
     Fallback(String),

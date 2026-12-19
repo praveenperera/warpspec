@@ -26,6 +26,7 @@ struct Invocation {
 
 #[derive(Default)]
 pub(crate) struct Output {
+    pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
     path: Option<(Path, Instant)>,
     request: Option<Invocation>,
     json: bool,
@@ -34,7 +35,10 @@ pub(crate) struct Output {
 
 impl Output {
     pub(crate) fn start(&mut self, path: Path) {
-        self.path = Some((path, Instant::now()));
+        self.start_at(path, Instant::now());
+    }
+    pub(crate) fn start_at(&mut self, path: Path, started: Instant) {
+        self.path = Some((path, started));
     }
     pub(crate) fn new(r: &Request, json: bool) -> Self {
         let mode = match r.mode {
@@ -54,6 +58,7 @@ impl Output {
             Backend::Gpu { .. } => "GPU".into(),
         };
         Self {
+            decline: None,
             path: None,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
@@ -82,7 +87,7 @@ impl Output {
             "result":result,"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
             "backend":null,"cpu_backend":null,"threads":null,"device":null,
             "stats":null,"simulation":null,"violation":null,"trace":null,"lasso_trace":null,
-            "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":null,"model":null,
+            "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":self.decline,"model":null,
             "cache":null,"checkpoint":null,"runner_log":[],"runner":null,"auto_widen":null,
             "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
             "total_s":self.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
@@ -95,6 +100,14 @@ impl Output {
             if let Some((path, started)) = &self.path {
                 out["timings"]["run_s"] = json!(started.elapsed().as_secs_f64());
                 let cpu = match path {
+                    Path::Device(backend, name) => {
+                        out["backend"] = json!(match backend {
+                            crate::device::Backend::Metal => "metal",
+                            crate::device::Backend::Cuda(_) => "gpu",
+                        });
+                        out["device"] = json!(name);
+                        return out;
+                    }
                     Path::Compiled(Engine::Jit) => "jit",
                     Path::Compiled(Engine::Rustc) => "rustc",
                     Path::Interpreter => "interp",

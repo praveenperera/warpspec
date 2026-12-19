@@ -40,6 +40,8 @@ use super::{DeviceRequest, Metadata, Mismatch};
 /// counts of a search a buffer stopped, which only a diagnostic reads
 #[derive(Debug)]
 pub struct DeviceExit {
+    // capacity can stop allocation before the search returns a device name
+    pub(crate) device: Option<String>,
     claim: ExitClaim,
     progress: Option<LevelProgress>,
 }
@@ -76,6 +78,8 @@ impl LevelProgress {
 /// Why a device run gives no claim
 #[derive(Debug)]
 pub enum DeviceStop {
+    /// The GPU lowering cannot represent the verified module
+    Lowering(Box<warpspec_lir::Blocker>),
     /// No driver or device to run on
     Device(String),
     /// The driver would not load the kernels
@@ -106,9 +110,11 @@ impl DeviceStop {
             Self::Device(_) | Self::Load(_) | Self::Memory(_) | Self::Driver(_) => {
                 ClaimStop::Internal { message: text }
             }
-            Self::Metadata(_) | Self::Request(_) | Self::Evidence(_) | Self::Claim(_) => {
-                ClaimStop::Refusal { reason: text }
-            }
+            Self::Lowering(_)
+            | Self::Metadata(_)
+            | Self::Request(_)
+            | Self::Evidence(_)
+            | Self::Claim(_) => ClaimStop::Refusal { reason: text },
         };
         ExitClaim::new(
             request.claim().clone(),
@@ -138,6 +144,7 @@ impl fmt::Display for DeviceStop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Device(m) | Self::Load(m) | Self::Memory(m) | Self::Driver(m) => f.write_str(m),
+            Self::Lowering(b) => write!(f, "{b}"),
             Self::Metadata(m) => write!(f, "{m}"),
             Self::Request(m) => write!(f, "{m}"),
             Self::Evidence(e) => write!(f, "{e}"),
@@ -345,7 +352,7 @@ where
         }
         Err(e) => return Err(DeviceStop::of_search(e)),
     };
-    match outcome.end(request.meta()).map_err(DeviceStop::of_search)? {
+    let mut exit = match outcome.end(request.meta()).map_err(DeviceStop::of_search)? {
         PlainEnd::EmptyInit => {
             let totals = InitPrefix {
                 emitted: 0,
@@ -377,7 +384,9 @@ where
                 .map_err(trace_error)?;
             ordered(request, stop, &path)
         }
-    }
+    }?;
+    exit.device = Some(outcome.device);
+    Ok(exit)
 }
 
 fn trace_error<E: fmt::Display>(e: TraceError<E>) -> DeviceStop {
@@ -401,6 +410,7 @@ fn finished(
     )
     .map_err(DeviceStop::Claim)?;
     Ok(DeviceExit {
+        device: None,
         claim,
         progress: None,
     })
@@ -421,6 +431,7 @@ fn stopped(
     )
     .map_err(DeviceStop::Claim)?;
     Ok(DeviceExit {
+        device: None,
         claim,
         progress: partial,
     })
@@ -638,6 +649,7 @@ fn ordered(
         .into());
     }
     Ok(DeviceExit {
+        device: None,
         claim,
         progress: None,
     })
