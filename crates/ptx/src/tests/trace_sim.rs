@@ -10,15 +10,6 @@ use warpspec_abi::{BuildOutcome, TracedBuild, pack_build};
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
 use warpspec_lir::{VerifiedModule, VerifyError};
 
-/// Verdict modules with checks on pruned successors
-fn models_checking_pruned() -> Vec<(String, VerifiedModule)> {
-    packed::corpus()
-        .iter()
-        .filter(|(_, m, _)| m.meta.pruned_lowered)
-        .map(|(n, m, _)| (n.clone(), m.clone()))
-        .collect()
-}
-
 /// The u32s of the u32 array `a` of `n` elements
 fn u32s(mc: &Machine, a: u64, n: u64) -> Vec<u32> {
     mc.mem
@@ -59,7 +50,7 @@ fn pruned_checks_fold_into_the_search() {
     );
 
     let mut compared = 0;
-    for (name, m) in models_checking_pruned() {
+    for (name, m, _) in trace_models().filter(|(_, m, _)| m.meta.pruned_lowered) {
         let it = Interp::new(&m).expect("an interpreter");
         let p = ptx(&m);
         let dl = m.meta.check_deadlock;
@@ -353,14 +344,13 @@ fn trace_kernels_preserve_runtime_effect_order() {
 }
 
 /// Run both policies without erasing the verified purpose of a verdict module
-fn trace_models() -> Vec<(String, VerifiedModule, ProbeModule)> {
-    let mut all = packed::compiled_models().to_vec();
-    // vary the number of pruned successors behind each nonzero cursor
-    for step in 1..=16 {
+fn trace_models() -> impl Iterator<Item = (String, VerifiedModule, ProbeModule)> {
+    // vary the number of pruned candidates following each kept step
+    let walks = (1..=16).map(|step| {
         let (m, probe) = packed::pair(25, step);
-        all.push((format!("Walk-{step}"), m, probe));
-    }
-    all
+        (format!("Walk-{step}"), m, probe)
+    });
+    packed::compiled_models().iter().cloned().chain(walks)
 }
 
 /// A simulator entry for a single build at a cursor supplied by the verified walk
@@ -444,7 +434,6 @@ fn compare_builds(mc: &mut Machine, it: &Interp, family: bool, s: &[u64]) {
 /// cursors, on reachable states and on flipped ones
 #[test]
 fn trace_kernels_match_the_slot_functions() {
-    let all = trace_models();
     #[derive(Default)]
     struct Coverage {
         checked: usize,
@@ -476,7 +465,7 @@ fn trace_kernels_match_the_slot_functions() {
         stats.families += usize::from(shape.family);
     }
     let mut stats = Coverage::default();
-    for (name, verdict, probe) in all {
+    for (name, verdict, probe) in trace_models() {
         check(&name, &verdict, &mut stats);
         check(&name, &probe, &mut stats);
     }
@@ -504,12 +493,17 @@ fn trace_kernels_match_the_slot_functions() {
 fn trace_kernels_report_trace_pruned_s_pruned_successors() {
     let m = model("trace_pruned");
     let it = Interp::new(&m).expect("an interpreter");
-    let x = |s: &[u64]| (s[0] >> 11) & 3;
-    let s = sample(&m, &it, 20)
-        .into_iter()
-        .find(|s| x(s) == 3)
-        .expect("a reachable x = 3");
-    let got = ptx_traced(&ptx(&m), m.meta.words, 1, &s).expect("no trap");
+    // follow Up(1), Up(2) so the test is independent of the packed field positions
+    let mut s = m.meta.init.clone();
+    for slot in [0, 1] {
+        let mut rec = Rec::default();
+        interp_call(&it, "successors", &s, Some(&mut rec)).unwrap();
+        assert_eq!(rec.emitted.len(), 2);
+        s = rec.emitted.swap_remove(slot);
+    }
+    let shape = m.runner_shape().unwrap();
+    let got = ptx_traced(&ptx(&m), shape.words, shape.famw, &s).expect("no trap");
+    assert_eq!(Some(&got), interp_traced(&m, &it, &s).as_ref());
     assert_eq!((got.kept.len(), got.generated, got.over), (0, 2, u32::MAX));
     let pruned: Vec<(u32, u32)> = got.pruned.iter().map(|p| (p.code, p.slot)).collect();
     assert_eq!(pruned, [(1, 0), (1, 1)]);
@@ -738,32 +732,90 @@ fn trace_kernels_count_a_wide_fork_once_and_overflow() {
 /// expands each copy, so use verified LIR to reach the count limits without that expansion
 fn packed_slots(slots: &[(BuildOutcome, u32)]) -> VerifiedModule {
     use warpspec_lir::{
-        build::{ModuleBuilder, StagedVal as V},
+        build::{ModuleBuilder, StagedVal as V, TypedVal, abi},
         ir::{Pass, Ty},
     };
     let w = slots.len() as u64;
     let mut m = warpspec_gen::fixtures::width(w).into_module();
     let mut b = ModuleBuilder::new();
-    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), w);
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), w);
     let u32t = Ty::Int(Int::U32);
+    if slots.iter().any(|&(o, _)| o == BuildOutcome::Constrained) {
+        m.meta.pruned_checks = true;
+        m.meta.pruned_lowered = true;
+        *b.meta_mut() = m.meta.clone();
+        b.func("pruned", u32t.clone(), false, |f| {
+            f.param("s", state_ty.clone(), Pass::Ref)?;
+            f.param("k", u32t.clone(), Pass::Value)?;
+            f.param("it", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
+            f.body().ret(V::u32(1))
+        })
+        .unwrap();
+    }
     b.func("build", u32t.clone(), false, |f| {
-        f.param("s", state.clone(), Pass::Ref)?;
-        let t = f.param("t", state, Pass::RefMut)?;
+        f.param("s", state_ty.clone(), Pass::Ref)?;
+        let t = f.param("t", state_ty, Pass::RefMut)?;
         let k = f
             .param("k", u32t.clone(), Pass::Value)?
             .get()
             .cast(Int::U64)?;
         let mut b = f.body();
         b.assign(t.place().index(k.clone())?, V::u64(1))?;
-        let packed = slots
-            .iter()
-            .map(|&(outcome, n)| V::u32(pack_build(outcome, n)))
-            .collect();
-        b.ret(V::array(u32t, packed)?.index(k)?)
+        let outcomes = slots.iter().map(|(o, _)| V::u32(o.to_bits())).collect();
+        let counts = slots.iter().map(|&(_, n)| V::u32(n)).collect();
+        let outcome = TypedVal::from_val(V::array(u32t.clone(), outcomes)?.index(k.clone())?)?;
+        let count = TypedVal::from_val(V::array(u32t, counts)?.index(k)?)?;
+        let packed = abi::pack_build(&mut b, outcome, count)?;
+        b.ret(packed)
     })
     .unwrap();
-    *m.funcs.iter_mut().find(|f| f.name == "build").unwrap() = b.finish().unwrap().funcs.remove(0);
-    verify(m).unwrap()
+    m.funcs.retain(|f| f.name != "build");
+    m.funcs.extend(b.finish().unwrap().funcs);
+    let m = verify(m).unwrap();
+    let it = Interp::new(&m).unwrap();
+    for (index, &(outcome, count)) in slots.iter().enumerate() {
+        let s = state(&m.meta.init);
+        let mut args = [s.clone(), s, Value::Int(Int::U32, index as i128)];
+        let raw = it.call("build", &mut args, None).unwrap();
+        assert_eq!(scalar(&raw), u64::from(pack_build(outcome, count)));
+    }
+    m
+}
+
+#[test]
+fn saturated_builds_preserve_pruned_payload_and_fault_priority() {
+    let wide = warpspec_abi::MULT_MAX + 1;
+    let m = packed_slots(&[
+        (BuildOutcome::Built, 3),
+        (BuildOutcome::Constrained, wide),
+        (BuildOutcome::Overflow, wide),
+    ]);
+    let s = &m.meta.init;
+    let it = Interp::new(&m).unwrap();
+    let p = ptx(&m);
+    compare_builds(&mut Machine::new(&build_program(&m)), &it, false, s);
+    let got = ptx_traced(&p, 3, 1, s).unwrap();
+    assert_eq!(
+        (got.generated, got.over, got.site),
+        (5, 1, TraceSlots::FORK_SITE)
+    );
+    assert_eq!(
+        got.pruned,
+        [PrunedRec {
+            code: 1,
+            slot: 1,
+            after_kids: 3,
+            from: vec![0]
+        }]
+    );
+    let ordered = ptx_ordered(&p, 3, 1, s);
+    assert_eq!(ordered, interp_ordered(&it, s));
+    let records = ordered.unwrap().1.unwrap();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records[3].outcome, TracedBuild::Fork.as_wire());
+    assert_eq!(records[4].outcome, TracedBuild::Failed.as_wire());
+    assert_eq!(records[4].site, 0);
+    assert_eq!(records[4].code, warpspec_abi::FAULT_OVERFLOW);
 }
 
 #[test]
@@ -1679,9 +1731,8 @@ fn ordered_trace_kernel_covers_every_outcome() {
 /// that check pruned successors included
 #[test]
 fn ordered_trace_kernel_matches_the_interpreter() {
-    let all = trace_models();
     let mut seen = Seen::default();
-    for (name, m, probe) in all {
+    for (name, m, probe) in trace_models() {
         compare_ordered(&name, &m, &mut seen);
         compare_ordered(&name, &probe, &mut seen);
     }
