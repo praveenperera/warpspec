@@ -33,7 +33,7 @@ class WindowsShards(unittest.TestCase):
                          ["crates", "cli", "cache_eviction", "widen", "xtask",
                           *["check"] * 8, *["tlc"] * 3])
         suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen",
-                  "cross_product", "upgrade", "cuda_matrix"]
+                  "cross_product", "upgrade", "cuda_matrix", "metal_matrix"]
         with patch.object(ci, "test_targets", return_value=suites), \
                 patch.object(ci, "cargo") as cargo:
             ci.main(["run", "cli"])
@@ -228,16 +228,18 @@ class TimingWeightedShards(unittest.TestCase):
             shards = json.loads(out.getvalue().splitlines()[0].split("=", 1)[1])
             self.assertEqual(len(shards), 12)
 
-    def test_cuda_suite_must_exist_and_stay_out_of_cpu_jobs(self):
+    def test_gpu_suites_must_exist_and_stay_out_of_cpu_jobs(self):
         cpu = set(ci.ALL_SHARDED) | ci.SEPARATE_CLI | ci.SERIAL_CLI
-        with patch.object(ci, "test_targets", return_value=sorted(cpu)), \
-                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            ci.cli_suites()
-        self.assertIn("cuda_matrix", err.getvalue())
-        with patch.object(ci, "CLI_JOBS", {"cli": ("cuda_matrix",)}), \
-                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            ci.validate_groups()
-        self.assertIn("cuda_matrix", err.getvalue())
+        for suite in ["cuda_matrix", "metal_matrix"]:
+            others = sorted(cpu | (ci.GPU_ONLY_SUITES - {suite}))
+            with patch.object(ci, "test_targets", return_value=others), \
+                    redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                ci.cli_suites()
+            self.assertIn(suite, err.getvalue())
+            with patch.object(ci, "CLI_JOBS", {"cli": (suite,)}), \
+                    redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                ci.validate_groups()
+            self.assertIn(suite, err.getvalue())
 
     def test_validate_groups_rejects_duplicate_cli_jobs_suites(self):
         with patch.object(ci, "CLI_JOBS", {"a": ("widen",), "b": ("widen",)}), \

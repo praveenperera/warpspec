@@ -8,7 +8,7 @@ use serde_json::Value;
 use warpspec_gpu::abi::inv_key;
 use warpspec_gpu::bfs::{
     BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, PlainOutcome, SymCommitResult,
-    SymExpandResult, run_plain,
+    SymExpandResult, first_fit, growth_sizes, run_plain,
 };
 use warpspec_gpu::{SearchError, init_pruned_stop};
 use warpspec_lir::meta::{ChecksRefusal, InitError, ModelMeta};
@@ -31,6 +31,10 @@ pub struct Options {
     pub slots_log2: u32,
     /// States each of the two frontier buffers holds
     pub frontier: u64,
+    /// The frontiers may grow, fourfold at a time, up to this many states: before a level
+    /// that would hold a quarter of them, and from scratch after a level that overflowed
+    /// them. Equal to `frontier`, they never grow and a full one stops the search
+    pub max_frontier: u64,
     /// Threads per threadgroup
     pub group: usize,
     /// Print each level's size and time on stderr, which takes one command buffer a level
@@ -60,6 +64,7 @@ impl Options {
         Self {
             slots_log2,
             frontier,
+            max_frontier: frontier,
             group: 256,
             levels: false,
             batch: BATCH,
@@ -142,6 +147,7 @@ const CTL_SNAP: usize = 4;
 #[derive(Clone, Copy)]
 struct StepArgs {
     grow_at: u64,
+    front_at: u64,
     group: u32,
     pad: u32,
 }
@@ -391,7 +397,7 @@ impl BfsDevice for MetalBfs<'_> {
         n_init: u64,
         symmetry: bool,
         grow_at: u64,
-        _front_at: u64,
+        front_at: u64,
     ) -> Result<InFlight> {
         let args = Args {
             n: n_init,
@@ -403,6 +409,7 @@ impl BfsDevice for MetalBfs<'_> {
         };
         let step_args = StepArgs {
             grow_at,
+            front_at,
             group: self.group_u32,
             pad: 0,
         };
@@ -511,12 +518,43 @@ impl BfsDevice for MetalBfs<'_> {
 
     fn grow_frontier(
         &self,
-        _state: &mut MetalBfsState,
-        _to: u64,
-        _cur: usize,
-        _n: u64,
+        state: &mut MetalBfsState,
+        to: u64,
+        cur: usize,
+        n: u64,
     ) -> Result<Option<u64>> {
-        Ok(None)
+        let frontier = |s: u64| self.gpu.buffer(state_bytes(s, self.words)?, "frontier");
+        // free the inactive frontier first so the new pair can take its memory
+        state.front[1 - cur] = frontier(0)?;
+        let pair = |s: u64| -> Result<Option<[Buffer; 2]>> {
+            let fit = || match frontier(s) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if Self::is_capacity_error(&e) => Ok(None),
+                Err(e) => Err(e),
+            };
+            let Some(a) = fit()? else { return Ok(None) };
+            let Some(b) = fit()? else { return Ok(None) };
+            Ok(Some([a, b]))
+        };
+        let Some((to, front)) = first_fit(growth_sizes(state.frontier, to), pair)? else {
+            state.front[1 - cur] = frontier(state.frontier)?;
+            return Ok(None);
+        };
+        let words = usize::try_from(n)
+            .ok()
+            .filter(|_| n <= state.frontier)
+            .and_then(|n| n.checked_mul(self.words))
+            .ok_or_else(|| eyre!("a level of {n} states past its {} frontier", state.frontier))?;
+        // SAFETY: the batch that wrote `front[cur]` finished and nothing is queued, the old
+        // buffer holds the level's `words` and the larger new one has room for them
+        unsafe {
+            front[cur]
+                .slice_mut::<u64>(words)
+                .copy_from_slice(state.front[cur].slice::<u64>(words));
+        }
+        state.front = front;
+        state.frontier = to;
+        Ok(Some(to))
     }
 
     fn resume(&self, state: &mut MetalBfsState, ctl: &BfsControl, refill: bool) -> Result<()> {
@@ -739,18 +777,18 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
             opts.slots_log2, opts.max_slots_log2
         ))));
     }
+    if opts.max_frontier > MAX_FRONTIER || opts.frontier > opts.max_frontier {
+        return Err(eyre::Report::new(SearchError::Capacity(format!(
+            "the Metal frontier holds at most 2^32 - 1 states and grows from {} to at most {}",
+            opts.frontier, opts.max_frontier
+        ))));
+    }
     let n_init = model.init_states() as u64;
-    if n_init > opts.frontier {
+    if n_init > opts.max_frontier {
         return Err(eyre::Report::new(warpspec_gpu::CapacityLimit::new(
             warpspec_gpu::CapacityKind::FrontierOverflow,
             "frontier smaller than Init",
         )));
-    }
-    if opts.frontier > MAX_FRONTIER {
-        return Err(eyre::Report::new(SearchError::Capacity(format!(
-            "the Metal frontier holds at most 2^32 - 1 states, not {}",
-            opts.frontier
-        ))));
     }
 
     let gpu = Gpu::new().map_err(|e| eyre::Report::new(SearchError::Device(e.to_string())))?;
@@ -803,7 +841,7 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
         slots: 1u64 << slots_log2,
         max_slots: 1u64 << max_slots_log2,
         frontier: opts.frontier,
-        max_frontier: opts.frontier,
+        max_frontier: opts.max_frontier,
         batch: opts.batch,
         grow_load: opts.grow_load,
         // k + 2 <= 26 <=> k <= 24 <=> slots < 1 << 25
@@ -855,6 +893,10 @@ pub(crate) fn search_error(e: eyre::Report) -> SearchError {
     };
     let e = match e.downcast::<InitError>() {
         Ok(i) => return SearchError::Init(i),
+        Err(e) => e,
+    };
+    let e = match e.downcast::<warpspec_gpu::trace::OrderedRecordError>() {
+        Ok(r) => return SearchError::OrderedRecord(r),
         Err(e) => e,
     };
     match e.downcast::<ChecksRefusal>() {
@@ -1006,6 +1048,22 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
             "device: no GPU"
         );
         assert_eq!(typed(eyre!("lost the device")), "stopped: lost the device");
+        // the trace walk's records keep their typed error, as CUDA's tracer does
+        let record = warpspec_gpu::trace::OrderedRecordError::Copy { at: 3 };
+        assert!(matches!(
+            search_error(eyre::Report::new(record)),
+            SearchError::OrderedRecord(r) if r == record
+        ));
+    }
+
+    #[test]
+    fn invalid_frontier_bounds_take_precedence_over_init_overflow() {
+        let mut opts = Options::fixed(MIN_SLOTS_LOG2, 1);
+        opts.max_frontier = 0;
+        assert!(matches!(
+            search(&stepper(), &opts),
+            Err(SearchError::Capacity(_))
+        ));
     }
 
     /// MSL Metal will not compile stays a `CompileError` callers of `run` and

@@ -4387,6 +4387,11 @@ fn pruned_state_checks_run_on_the_gpu() {
 #[path = "cuda_matrix/initial.rs"]
 pub mod cuda_fixture;
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[allow(dead_code)]
+#[path = "metal_matrix/fixture.rs"]
+pub mod metal_fixture;
+
 /// A forced GPU check must refuse cleanly or return TLC's pruned initial violation
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -4966,55 +4971,89 @@ mod metal {
         assert_eq!(v["trace"][2]["pruned"], true, "{v}");
     }
 
+    /// Two counters stepping from 0 to 255: TLC generates 130,561 states, 65,536 distinct, to
+    /// depth 511, with no CHECK_DEADLOCK
+    const GRID: &str = "---- MODULE Grid ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
+        \\/ y < 255 /\\ y' = y + 1 /\\ x' = x
+====
+";
+    const GRID_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    /// The compact set and the spill tier keep TLC's counts on Metal. The CLI takes neither
+    /// mode on the GPU yet, so the Metal searches run on the model the check compiles, beside
+    /// the CPU's exact check of the same spec. Skipped only under `WARPSPEC_NO_GPU`; with it
+    /// unset a missing Metal device fails the test
     #[test]
     fn compact_and_spill_on_metal_keep_tlc_counts() {
-        // 1,024 buckets hold about 8,000 states, so PaxosCommit's 1.3 M flush the compact set
-        // into runs many times, and 64 KiB of host memory sends most runs and chunks to files
-        let dir = target().join("spill-cli-metal");
-        std::fs::create_dir_all(&dir).expect("spill dir");
-        let out = run(&[
-            "check",
-            PAXOS_COMMIT[0],
-            PAXOS_COMMIT[1],
-            "--gpu",
-            "--compact",
-            "1024",
-            "--frontier",
-            "2^12",
-            "--spill",
-            dir.to_str().expect("utf-8"),
-            "--spill-ram",
-            "64K",
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(v["backend"], "metal");
-        assert_eq!(counts(&v), PAXOS_COMMIT_COUNTS);
-        let spill = &v["runner"]["extra"]["spill"];
-        assert!(spill["flushes"].as_u64().expect("flushes") > 100, "{v}");
-        assert!(spill["file_runs"].as_u64().expect("file runs") > 0, "{v}");
-        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+        use metal_fixture::{compact_options, growing, package, settle};
+        use warpspec_abi::search_counts::WorkerStop;
+        use warpspec_abi::wire::claim::{BfsExit, SearchExit};
 
-        // without --spill a set too small for the model stops as a capacity error
-        let full = run(&[
-            "check",
-            PAXOS_COMMIT[0],
-            PAXOS_COMMIT[1],
-            "--gpu",
-            "--compact",
-            "2^14",
-            "--json",
-        ]);
-        let v = json(&full);
-        assert_eq!(v["backend"], "metal");
-        assert_eq!(v["error"]["kind"], "capacity", "{v}");
+        if std::env::var_os("WARPSPEC_NO_GPU").is_some_and(|v| !v.is_empty()) {
+            eprintln!("skipped Metal compact and spill because WARPSPEC_NO_GPU is set");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = dir.path().join("Grid.tla");
+        std::fs::write(&spec, GRID).expect("write spec");
+        std::fs::write(spec.with_extension("cfg"), GRID_CFG).expect("write cfg");
+        let cpu = run(&["check", spec.to_str().expect("utf-8"), "--cpu", "--json"]);
+        let v = json(&cpu);
+        assert_eq!(cpu.status.code(), Some(0), "{v}");
+        assert_eq!(counts(&v), (65_536, 130_561, 511), "{v}");
+
+        let gpu = metal_fixture::gpu();
+        let art = package("Grid", GRID, GRID_CFG, Some(32))
+            .runnable_gpu("Grid", warpspec_lir::Dialect::Msl)
+            .expect("an MSL artifact");
+        let exit = settle(&art, &[], &growing(1 << 16)).expect("an exact Metal search");
+        assert_eq!(
+            exit.claim().outcome(),
+            &SearchExit::Bfs(BfsExit::Finished {
+                totals: WorkerStop {
+                    initial: 1,
+                    generated: 130_561,
+                    distinct: 65_536,
+                    queue: 0,
+                    diameter: 511,
+                },
+                roots: 1,
+            })
+        );
+
+        // 1,024 buckets hold about 8,000 states, so the 65,536 flush the compact set into
+        // runs many times, and 64 KiB of host memory sends runs and chunks to files
+        let model = metal_fixture::model(&art);
+        let spill = dir.path().join("spill");
+        std::fs::create_dir_all(&spill).expect("spill dir");
+        let out =
+            warpspec_metal::compact::run(&model, &compact_options(1024, Some((&spill, 64 << 10))))
+                .expect("a spilled Metal search");
+        assert_eq!(out.device, gpu.name());
+        assert_eq!(out.stop, None);
+        let t = out.totals;
+        assert_eq!((t.distinct, t.gen_all, t.depth), (65_536, 130_561, 511));
+        let report = out.spill.expect("the spill tier's report");
+        assert!(report["flushes"].as_u64().expect("flushes") > 4, "{report}");
         assert!(
-            v["error"]["hint"]
-                .as_str()
-                .expect("hint")
-                .contains("--compact"),
-            "{v}"
+            report["file_runs"].as_u64().expect("file runs") > 0,
+            "{report}"
+        );
+        assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
+
+        // without --spill the set too small for the model stops on its typed capacity limit
+        let full = warpspec_metal::compact::run(&model, &compact_options(1024, None))
+            .expect_err("a compact set of 1,024 buckets cannot hold 65,536 states");
+        assert!(
+            matches!(
+                full.downcast_ref::<warpspec_gpu::Limit>(),
+                Some(warpspec_gpu::Limit::SetFull { buckets: 1024, .. })
+            ),
+            "{full:#}"
         );
     }
 

@@ -1164,6 +1164,93 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
     ));
 }
 
+/// A tracer whose device has no memory for the ordered walk's buffers
+struct OutOfMemory;
+
+const OUT_OF_MEMORY: &str = "trace level: Metal could not allocate 64 GiB";
+
+impl OutOfMemory {
+    fn error() -> SearchError {
+        SearchError::Capacity(OUT_OF_MEMORY.into())
+    }
+}
+
+impl Expand for OutOfMemory {
+    type Error = SearchError;
+
+    fn ordered_init(&mut self) -> Result<Option<Vec<Candidate>>, SearchError> {
+        Err(Self::error())
+    }
+
+    fn ordered_expand(
+        &mut self,
+        _: &[u64],
+    ) -> Result<Option<Vec<warpspec_trace::Row>>, SearchError> {
+        Err(Self::error())
+    }
+
+    fn action_ids(&self) -> &[u32] {
+        &[0]
+    }
+
+    fn check_deadlock(&self) -> bool {
+        true
+    }
+
+    fn words(&self) -> usize {
+        1
+    }
+
+    fn init(&mut self) -> Result<States, SearchError> {
+        Err(Self::error())
+    }
+
+    fn expand(&mut self, _: &[u64]) -> Result<Expanded, SearchError> {
+        Err(Self::error())
+    }
+
+    fn max_run(&self) -> usize {
+        1
+    }
+
+    fn init_pruned(&self) -> &[u32] {
+        &[]
+    }
+}
+
+/// A trace walk the device has no memory for stops the run as a search out of memory would,
+/// in a failure's walk and a drained search's ordered Init alike, never as damaged evidence
+#[test]
+fn a_trace_walk_out_of_memory_is_a_memory_stop() {
+    let m = meta(vec![0], true);
+    let failed = outcome(
+        Totals {
+            init: 1,
+            gen_all: 2,
+            distinct: 2,
+            depth: 2,
+            ..Totals::default()
+        },
+        Some(Stop::invariant(1)),
+    );
+    let drained = outcome(
+        Totals {
+            init: 1,
+            gen_all: 2,
+            distinct: 1,
+            depth: 1,
+            ..Totals::default()
+        },
+        None,
+    );
+    for end in [failed, drained] {
+        match settle(&request(&m), Ok(end), &mut OutOfMemory) {
+            Err(DeviceStop::Memory(why)) => assert_eq!(why, OUT_OF_MEMORY),
+            other => panic!("expected a memory stop, got {other:?}"),
+        }
+    }
+}
+
 /// A device report the ordered walk contradicts settles nothing
 #[test]
 fn a_report_the_ordered_walk_contradicts_is_refused() {

@@ -87,9 +87,10 @@ SHARD_THREADS = {"check": 1, "soundness_audit": 2}
 CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade"), "widen": ("widen", "cross_product")}
 SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 
-# these integration binaries require a GPU and run separately in the GPU queue
-# (`cargo test --locked --test cuda_matrix -- --ignored --test-threads=1`)
-GPU_ONLY_SUITES = {"cuda_matrix"}
+# these integration binaries require a GPU and run separately in the GPU queue, on an NVIDIA
+# GPU (`cargo test --locked --test cuda_matrix -- --ignored --test-threads=1`) and on Apple
+# silicon (`cargo test --locked --test metal_matrix -- --ignored --test-threads=1`)
+GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 
 # Windows PRs check process exits, stream framing, paths and both compiled CPU backends
 WINDOWS_TLC_SMOKE = {

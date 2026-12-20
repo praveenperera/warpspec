@@ -476,6 +476,8 @@ pub fn run_package(
                 let mut options =
                     metal::Options::fixed(warpspec_metal::bfs::MIN_SLOTS_LOG2, 1 << 16);
                 options.max_slots_log2 = warpspec_metal::bfs::MAX_SLOTS_LOG2;
+                // as CUDA's, the frontiers grow while the device has memory for them
+                options.max_frontier = warpspec_metal::bfs::MAX_FRONTIER;
                 metal::run(&request, &model, &options)
             }
             #[cfg(not(all(target_os = "macos", feature = "metal")))]
