@@ -167,6 +167,8 @@ pub struct Run {
     /// The CPU backend warpspec's report names
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// The interpreter supplied a result after another engine declined the search
+    pub(super) fallback: bool,
     /// warpspec's cached model directory when this run created it, for the session to remove
     /// ([`Warpspec::check`] clears it for one that was there before)
     #[serde(skip)]
@@ -192,6 +194,7 @@ impl Run {
             before_stop: None,
             detail: detail.into(),
             backend: None,
+            fallback: false,
             model_dir: None,
             cache: super::diff::CacheState::Unreported,
             generated: None,
@@ -337,7 +340,7 @@ pub struct Tlc {
     pub cache: crate::tlc_cache::TlcCache,
     pub java: PathBuf,
     pub jar: PathBuf,
-    /// Extra Java bindings for module override cases
+    /// Verified Java bindings for differential campaigns
     pub community: Option<PathBuf>,
     /// Source modules used by the replay spec loader
     pub modules: PathBuf,
@@ -346,12 +349,10 @@ pub struct Tlc {
 
 impl Tlc {
     fn classpath(&self) -> Vec<PathBuf> {
-        vec![
-            self.jar.clone(),
-            self.community
-                .clone()
-                .unwrap_or_else(|| self.jar.with_file_name("CommunityModules-deps.jar")),
-        ]
+        std::iter::once(&self.jar)
+            .chain(&self.community)
+            .cloned()
+            .collect()
     }
 
     /// Replay native reports before the isolated model directory goes away
@@ -683,6 +684,17 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         run.finite_trace =
             *finite || matches!(run.outcome, Outcome::Invariant(_) | Outcome::Deadlock);
     }
+    if matches!(mode, TlcMode::Walk(_))
+        && run.finite_trace
+        && (run.states.is_empty()
+            || run.states.iter().any(String::is_empty)
+            || run.trace != Some(run.states.len() as u64))
+    {
+        return Run::new(
+            Outcome::Unanswered(Unanswered::Tlc),
+            "incomplete walk trace",
+        );
+    }
     if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
         // a tied finite property needs its own TLC prefix, not the first failure's
         let fatal = matches!(run.outcome, Outcome::EvalError(_)) && !errors.is_empty();
@@ -882,6 +894,21 @@ fn unsupported(message: &str) -> bool {
 }
 
 fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcMode) -> Run {
+    // the compatibility CLI rejects unknown options before it prints any TLC output
+    let flag = match mode {
+        TlcMode::Walk(walk) => Some(walk.flag()),
+        TlcMode::ContinueDeadlock | TlcMode::Continue => Some("-continue"),
+        TlcMode::Bfs | TlcMode::Dfid(_) => None,
+    };
+    if code == Some(1)
+        && stdout.is_empty()
+        && stderr
+            .trim()
+            .strip_prefix("unsupported TLC argument: ")
+            .is_some_and(|arg| Some(arg) == flag)
+    {
+        return Run::new(Outcome::Unanswered(Unanswered::Backend), stderr.trim());
+    }
     let mut run = parse_tlc_streams(stdout, stderr, code, mode);
     if matches!(run.outcome, Outcome::Unanswered(_)) {
         let message = run.detail.strip_prefix("Error: ").unwrap_or(&run.detail);
@@ -1043,6 +1070,14 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     }
     let mut run = Run::new(outcome, message);
     run.backend = report.cpu_backend;
+    // auto can settle a check in tier zero before attempting compilation
+    run.fallback = run.outcome.answered()
+        && run.backend.as_deref() == Some("interp")
+        && match backend {
+            CpuBackend::Interp => false,
+            CpuBackend::Auto => raw["tier0"]["outcome"] != "checked",
+            CpuBackend::Jit | CpuBackend::Rustc => true,
+        };
     run.before_stop = report.invariants_before_stop;
     let totals = if run.before_stop.is_some() {
         match (&raw["compiled_bfs"], &raw["stopped_bfs"]) {

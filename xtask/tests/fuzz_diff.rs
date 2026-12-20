@@ -4,10 +4,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use xtask::fuzz::diff::coverage::Terminal;
+use xtask::fuzz::diff::coverage::{Shortfall, Tally, Terminal, Threshold};
 use xtask::fuzz::diff::{self, Case, Check, CheckResult, Oracles, Session};
 use xtask::fuzz::minimize;
 use xtask::fuzz::oracle::{CpuBackend, Outcome, Stats, TlcMode, Walk, WsMode};
@@ -32,12 +32,20 @@ fn warpspec() -> PathBuf {
         if let Some(bin) = std::env::var_os("WARPSPEC_BIN") {
             return PathBuf::from(bin);
         }
-        let target = xtask::util::cache_dir().unwrap().join("target-fuzz");
+        let target = root().join("target");
         let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args(["build", "--release", "--quiet", "-p", "warpspec"])
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--quiet",
+                "-p",
+                "warpspec",
+            ])
             .arg("--manifest-path")
             .arg(root().join("Cargo.toml"))
-            .env("CARGO_TARGET_DIR", &target)
+            .arg("--target-dir")
+            .arg(&target)
             .status()
             .expect("run cargo build for warpspec");
         assert!(status.success(), "building warpspec failed");
@@ -47,25 +55,36 @@ fn warpspec() -> PathBuf {
 }
 
 fn oracles(cache: &Path) -> Oracles {
+    // a fresh checkout installs the verified jar on the first call
+    static SETUP: Mutex<()> = Mutex::new(());
+    let _setup = SETUP.lock().unwrap();
     let jar = std::env::var_os("TLA2TOOLS_JAR").map(PathBuf::from);
+    let java = std::env::var_os("JAVA").unwrap_or_else(|| "java".into());
     let mut oracles = diff::oracles(
         &root(),
         Some(&warpspec()),
         jar.as_deref(),
-        Path::new("java"),
+        Path::new(&java),
         cache.to_path_buf(),
         300,
     )
-    .unwrap_or_else(|e| panic!("{e}; set TLA2TOOLS_JAR to a tla2tools.jar"));
-    oracles.tlc.cache = xtask::tlc_cache::TlcCache::new(xtask::tlc_cache::CacheSettings::Store {
-        dir: cache.join("tlc"),
-        reads: xtask::tlc_cache::Reads::Use,
-    });
+    .unwrap();
+    use xtask::tlc_cache::{CacheSettings, Reads, TlcCache};
+    oracles.tlc.cache = TlcCache::new(
+        if std::env::var("WARPSPEC_LIVE_TLC").as_deref() == Ok("1") {
+            CacheSettings::LiveOnly
+        } else {
+            CacheSettings::Store {
+                dir: cache.join("tlc"),
+                reads: Reads::Use,
+            }
+        },
+    );
     oracles
 }
 
 #[test]
-fn every_mode_agrees_with_tlc_on_the_feature_spec() {
+fn only_searches_that_answer_count_on_the_feature_spec() {
     // records, a variant record, a sequence with Append, Tail, Head and SelectSeq, a function
     // with EXCEPT, CHOOSE, LOCAL definitions, quantifiers, div and % on negative values, a
     // CONSTRAINT and an ACTION_CONSTRAINT
@@ -86,27 +105,17 @@ fn every_mode_agrees_with_tlc_on_the_feature_spec() {
             depth: Some(14)
         })
     );
-    assert_eq!(session.ws(WsMode::Bfs).unwrap().stats, tlc.stats);
-    // the JIT checks the states the constraints prune, as TLC does, so every check agrees
+    let interp = session.ws(WsMode::Backend(CpuBackend::Interp)).unwrap();
+    assert_eq!(interp.backend.as_deref(), Some("interp"));
+    assert_eq!(interp.stats, tlc.stats);
     for check in Template::Random.default_checks() {
-        assert_eq!(
-            session.check(check).unwrap(),
-            CheckResult::Agree,
-            "{}",
-            check.label()
-        );
+        let result = session.check(check).unwrap();
+        let expected = match check {
+            Check::Interp => Terminal::Matched,
+            _ => Terminal::Unsupported,
+        };
+        assert_eq!(result.terminal(), expected, "{check:?}: {result:?}");
     }
-    // the reference runs on the rustc runner and the zero-rustc check on its own backend, so
-    // no backend is compared with itself
-    assert_eq!(
-        session.ws(WsMode::Bfs).unwrap().backend.as_deref(),
-        Some("rustc")
-    );
-    let b = CpuBackend::Jit;
-    assert_eq!(
-        session.ws(WsMode::Backend(b)).unwrap().backend.as_deref(),
-        Some(b.name())
-    );
 }
 
 #[test]
@@ -130,13 +139,29 @@ fn deadlock_beside_a_deeper_violation_agrees_with_tlc() {
     let ws = session.ws(WsMode::Bfs).unwrap();
     assert_eq!(ws.outcome, Outcome::Invariant("Inv".into()), "{ws:?}");
     assert_eq!(ws.trace, Some(2));
-    for check in [Check::Bfs, Check::Jit, Check::Threads] {
+    for check in [Check::Bfs, Check::Jit, Check::Interp] {
         assert_eq!(
             session.check(check).unwrap(),
             CheckResult::Agree,
             "{check:?}"
         );
     }
+    assert_eq!(
+        session.ws(WsMode::Bfs).unwrap().backend.as_deref(),
+        Some("rustc")
+    );
+    assert_eq!(
+        session
+            .ws(WsMode::Backend(CpuBackend::Jit))
+            .unwrap()
+            .backend
+            .as_deref(),
+        Some("jit")
+    );
+    assert_eq!(
+        session.check(Check::Threads).unwrap().terminal(),
+        Terminal::Unsupported
+    );
 }
 
 fn int(n: i64) -> Box<Expr> {
@@ -203,13 +228,17 @@ fn a_violation_on_a_pruned_state_agrees_with_tlc() {
         Outcome::Invariant("Inv1".into())
     );
     assert_eq!(
-        session.ws(WsMode::Bfs).unwrap().outcome,
+        session
+            .ws(WsMode::Backend(CpuBackend::Interp))
+            .unwrap()
+            .outcome,
         Outcome::Invariant("Inv1".into())
     );
+    assert_eq!(session.check(Check::Interp).unwrap(), CheckResult::Agree);
     for check in [Check::Bfs, Check::Continue, Check::Dfid] {
         assert_eq!(
-            session.check(check).unwrap(),
-            CheckResult::Agree,
+            session.check(check).unwrap().terminal(),
+            Terminal::Unsupported,
             "{}",
             check.label()
         );
@@ -324,100 +353,206 @@ fn the_minimizer_shrinks_a_spec_under_a_real_tlc_predicate() {
     );
 }
 
+fn assert_no_comparisons(tally: Tally, attempted: u64) {
+    let minimum = Threshold {
+        min_compared: 1,
+        min_coverage_pct: 0,
+    };
+    assert_eq!(
+        minimum.shortfall(&tally),
+        Some(Shortfall::NoComparisons { attempted })
+    );
+}
+
 #[test]
-fn every_template_agrees_with_tlc_through_the_differential_checks() {
-    // each adversarial family's first two specs that TLC answers and that order their model
-    // values by text, as warpspec does (tests/cross_product.rs's tlc_value_order holds the
-    // rest), under TLC and warpspec's exact, spilling and JIT searches
+fn module_overrides_need_the_community_jar() {
     let scratch = tempfile::tempdir().unwrap();
-    let mut oracles = oracles(&scratch.path().join("cache"));
-    // use the same pinned overrides as the campaign even with a standalone TLC jar
-    oracles.tlc.community = Some(xtask::verify::suites::community_jar(&root()).unwrap());
+    let dir = scratch.path();
+    let mut oracles = oracles(&dir.join("cache"));
+    let (case, _) = Case::generate(Template::ModuleOverrides, 0);
+    case.write(dir).unwrap();
+    // isolate the TLC jar so its manifest cannot load a sibling instead of the explicit entry
+    let bare = dir.join("tla2tools.jar");
+    std::fs::copy(&oracles.tlc.jar, &bare).unwrap();
+    oracles.tlc.jar = bare;
+    let mut session = Session::for_spec(&oracles, dir, 3);
+    let run = session.tlc(TlcMode::Bfs).unwrap();
+    assert_eq!(run.outcome, Outcome::Pass);
+    assert_eq!(
+        run.stats,
+        Some(Stats {
+            generated: 2,
+            distinct: 1,
+            depth: Some(1)
+        })
+    );
+    assert_eq!(session.check(Check::Interp).unwrap(), CheckResult::Agree);
+    drop(session);
+
+    oracles.tlc.community = None;
+    let mut session = Session::for_spec(&oracles, dir, 3);
+    let run = session.tlc(TlcMode::Bfs).unwrap();
+    assert_eq!(run.outcome, Outcome::Rejected(150));
+    assert_eq!(run.stats, None);
+    assert_eq!(
+        session.check(Check::Interp).unwrap().terminal(),
+        Terminal::Mismatched
+    );
+    std::fs::write(dir.join("CommunityModules-deps.jar"), b"stale").unwrap();
+    assert!(
+        diff::oracles(
+            &root(),
+            Some(&warpspec()),
+            Some(&oracles.tlc.jar),
+            &oracles.tlc.java,
+            dir.join("cache"),
+            300,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn hostile_text_counts_invalid_inputs_and_unsupported_backends_separately() {
+    let scratch = tempfile::tempdir().unwrap();
+    let oracles = oracles(&scratch.path().join("cache"));
+    let dir = scratch.path();
+    let (case, _) = Case::generate(Template::HostileText, 0);
+    case.write(dir).unwrap();
+    let mut session = Session::for_spec(&oracles, dir, 3);
+    let mut tally = Tally::default();
+    let reference = session.tlc(TlcMode::Bfs).unwrap();
+    assert_eq!(reference.outcome, Outcome::Invariant("Inv1".into()));
+    assert_eq!(reference.trace, Some(3));
+    for check in [Check::Interp, Check::Jit, Check::ColdAuto] {
+        tally.record(session.check(check).unwrap().terminal());
+    }
+    assert_eq!(
+        session
+            .ws(WsMode::Backend(CpuBackend::Auto))
+            .unwrap()
+            .backend
+            .as_deref(),
+        Some("interp")
+    );
+    drop(session);
+
+    let module = dir.join("Fuzz.tla");
+    let source = std::fs::read_to_string(&module).unwrap();
+    std::fs::write(module, source.replacen("VARIABLES ", "VARIABLES 42, ", 1)).unwrap();
+    let mut session = Session::for_spec(&oracles, dir, 3);
+    assert_eq!(
+        session.tlc(TlcMode::Bfs).unwrap().outcome,
+        Outcome::Rejected(150)
+    );
+    tally.record(session.check(Check::Interp).unwrap().terminal());
+    assert_eq!(tally.attempted(), 4);
+    assert_eq!(tally.compared(), 1);
+    assert_eq!(tally.matched(), 1);
+    assert_eq!(tally.count(Terminal::Unsupported), 2);
+    assert_eq!(tally.no_reference(), 1);
+    assert_eq!(
+        Threshold {
+            min_compared: 1,
+            min_coverage_pct: 50
+        }
+        .shortfall(&tally),
+        Some(Shortfall::LowCoverage {
+            compared: 1,
+            attempted: 4,
+            min_pct: 50
+        })
+    );
+}
+
+#[test]
+fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
+    let scratch = tempfile::tempdir().unwrap();
+    let oracles = oracles(&scratch.path().join("cache"));
     for t in Template::ADVERSARIAL {
-        // temporal cases and seeded walks have their own oracle tests below
+        // temporal cases and seeded walks have their own oracle tests
         if matches!(t, Template::Temporal | Template::SimulationOrder) {
             continue;
         }
-        let mut agreed = 0;
-        for seed in 0..20 {
-            let (case, features) = Case::generate(t, seed);
-            if features.contains(&"unordered_names") {
-                continue;
-            }
+        let mut interpreted = Tally::default();
+        for seed in 0..2 {
+            let (case, _) = Case::generate(t, seed);
             let dir = scratch.path().join(format!("{}-{seed}", t.label()));
             case.write(&dir).unwrap();
             let mut s = Session::for_spec(&oracles, &dir, 3);
-            let bfs = s.check(Check::Bfs).unwrap();
-            if t == Template::ModuleOverrides && seed == 0 {
-                let run = s.tlc(TlcMode::Bfs).unwrap();
-                assert_eq!(run.outcome, Outcome::Pass);
+            let reference = s.tlc(TlcMode::Bfs).unwrap();
+            assert!(
+                !matches!(
+                    reference.outcome,
+                    Outcome::Rejected(_) | Outcome::Unanswered(_)
+                ),
+                "{t:?} {seed}: {reference:?}"
+            );
+            if matches!(t, Template::CommunityIo | Template::StatementCache) {
+                assert_eq!(reference.outcome, Outcome::Pass);
                 assert_eq!(
-                    run.stats,
+                    reference.stats,
                     Some(Stats {
                         generated: 2,
                         distinct: 1,
                         depth: Some(1)
                     })
                 );
-                assert_eq!(bfs, CheckResult::Agree);
             }
-            assert!(
-                !matches!(bfs, CheckResult::Mismatch { .. }),
-                "{} seed {seed}: {bfs:?}",
-                t.label()
-            );
-            if bfs != CheckResult::Agree {
-                continue;
-            }
-            // `--compact` and `--spill` refuse any cfg with a VIEW before they run
-            let view = features.iter().any(|f| f.starts_with("view"));
             let checks = match t {
                 Template::ContinuedDeadlock
                 | Template::StatementCache
                 | Template::CommunityIo
                 | Template::MixedFailures => t.default_checks(),
-                _ => vec![Check::Spill, Check::Jit],
+                _ => vec![Check::Bfs, Check::Spill, Check::Jit, Check::Interp],
             };
             for check in checks {
-                if t.skip_reason(check).is_some() || (view && check == Check::Spill) {
-                    continue;
-                }
                 let result = s.check(check).unwrap();
-                if check == Check::ContinueTlc
-                    && (features.contains(&"action_property")
-                        || features.contains(&"postcondition"))
-                {
-                    assert_eq!(result.terminal(), Terminal::Unsupported, "{result:?}");
-                    continue;
-                }
+                let expected = match (check, t, seed) {
+                    (_, Template::CommunityIo | Template::StatementCache, _) => {
+                        Terminal::Unsupported
+                    }
+                    (Check::Interp, Template::TlcgetKey, 0) => Terminal::Unsupported,
+                    (Check::Interp, _, _) | (Check::ColdAuto, Template::ContinuedDeadlock, _) => {
+                        Terminal::Matched
+                    }
+                    (Check::Bfs | Check::Jit, Template::ContinuedDeadlock, _)
+                    | (Check::Bfs | Check::Jit, Template::Multiplicity, 0) => Terminal::Matched,
+                    (Check::Bfs | Check::Jit, Template::RuntimeSetTuple, _) => Terminal::Refused,
+                    _ => Terminal::Unsupported,
+                };
                 assert_eq!(
-                    result,
-                    CheckResult::Agree,
-                    "{} seed {seed} {}",
-                    t.label(),
-                    check.label()
+                    result.terminal(),
+                    expected,
+                    "{t:?} {seed} {check:?}: {result:?}"
                 );
-            }
-            agreed += 1;
-            if agreed == 2 {
-                break;
+                if check == Check::Interp {
+                    interpreted.record(result.terminal());
+                }
             }
         }
-        assert_eq!(agreed, 2, "{}: too few specs TLC answers", t.label());
+        match t {
+            Template::CommunityIo | Template::StatementCache => {
+                assert_no_comparisons(interpreted, 2)
+            }
+            Template::TlcgetKey => assert_eq!(interpreted.matched(), 1),
+            _ => assert_eq!(interpreted.matched(), 2, "{t:?}"),
+        }
     }
 }
 
 #[test]
-fn seeded_walks_compare_counterexamples_and_distinguish_stops() {
+fn seeded_walks_keep_tlc_order_and_report_unavailable_modes() {
     let scratch = tempfile::tempdir().unwrap();
     let oracles = oracles(&scratch.path().join("cache"));
-    for (index, feature, expected) in [
-        (0, "live_deadlock", Terminal::Matched),
-        (1, "random_element", Terminal::Unsupported),
-        (2, "successor_order", Terminal::Matched),
-        (6, "ordered_trace", Terminal::Matched),
-        (8, "walk_deadlock", Terminal::Matched),
-        (11, "bounded_walk", Terminal::Matched),
+    let mut tally = Tally::default();
+    for (index, feature) in [
+        (0, "live_deadlock"),
+        (1, "random_element"),
+        (2, "successor_order"),
+        (6, "ordered_trace"),
+        (8, "walk_deadlock"),
+        (11, "bounded_walk"),
     ] {
         let (case, features) = Case::generate(
             Template::SimulationOrder,
@@ -426,36 +561,40 @@ fn seeded_walks_compare_counterexamples_and_distinguish_stops() {
         assert_eq!(features, [feature]);
         case.write(scratch.path()).unwrap();
         let mut session = Session::for_spec(&oracles, scratch.path(), 3);
-        for check in Template::SimulationOrder.default_checks() {
+        for (check, walk) in [
+            (Check::Simulate, Walk::Simulate),
+            (Check::Generate, Walk::Generate),
+        ] {
+            let run = session.tlc(TlcMode::Walk(walk)).unwrap();
+            match feature {
+                "successor_order" => {
+                    assert_eq!(run.outcome, Outcome::Invariant("Second".into()));
+                    assert_eq!(run.states, ["x = 0\n", "x = 55\n"]);
+                    assert_eq!(run.generated, Some(2));
+                }
+                "ordered_trace" => {
+                    assert_eq!(run.outcome, Outcome::Invariant("First".into()));
+                    assert_eq!(run.states, ["x = 0\n", "x = 17\n", "x = 18\n"]);
+                    assert_eq!(run.generated, Some(3));
+                }
+                "bounded_walk" => {
+                    assert_eq!(run.outcome, Outcome::Pass);
+                    assert_eq!(run.generated, Some(7));
+                }
+                "live_deadlock" | "walk_deadlock" => assert_eq!(run.outcome, Outcome::Deadlock),
+                "random_element" => assert_eq!(run.outcome, Outcome::Invariant("Second".into())),
+                _ => unreachable!(),
+            }
             let result = session.check(check).unwrap();
-            let expected = if feature == "successor_order" && check == Check::Generate {
-                Terminal::Refused
-            } else {
-                expected
-            };
             assert_eq!(
                 result.terminal(),
-                expected,
+                Terminal::Unsupported,
                 "{check:?} {feature}: {result:?}"
             );
-        }
-        if feature == "successor_order" {
-            for run in [
-                session.tlc(TlcMode::Walk(Walk::Simulate)).unwrap(),
-                session.ws(WsMode::Walk(Walk::Simulate)).unwrap(),
-            ] {
-                assert_eq!(run.outcome, Outcome::Invariant("Second".into()));
-                assert_eq!(run.states, ["x = 0\n", "x = 55\n"]);
-                assert_eq!(run.generated, Some(2));
-            }
-        }
-        if feature == "ordered_trace" {
-            let run = session.tlc(TlcMode::Walk(Walk::Simulate)).unwrap();
-            assert_eq!(run.outcome, Outcome::Invariant("First".into()));
-            assert_eq!(run.states.len(), 3);
-            assert_eq!(run.generated, Some(3));
+            tally.record(result.terminal());
         }
     }
+    assert_no_comparisons(tally, 12);
 }
 
 #[test]
@@ -482,7 +621,11 @@ fn temporal_template_specs_parse_and_run_in_tlc() {
             "temporal seed {seed} was not answered by TLC: {tlc:?}"
         );
         if seed == 39 {
-            assert_eq!(s.check(Check::Bfs).unwrap(), CheckResult::Agree);
+            assert_eq!(s.check(Check::Interp).unwrap(), CheckResult::Agree);
+            assert_eq!(
+                s.check(Check::Bfs).unwrap().terminal(),
+                Terminal::Unsupported
+            );
         }
         match tlc.outcome {
             Outcome::Pass => saw_pass = true,
