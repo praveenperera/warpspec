@@ -45,7 +45,7 @@ use warpspec_abi::MULT_MAX;
 
 use crate::generated::{BuildOutcome, GenArgs, InvFailure, OrderedWalk, Spec, WithModel, in_order, parse_inv_failure, rt_begin, writes_registers};
 use crate::trace;
-use observe::{FalsePredicate, Observation, RawLog, mixed_violation_note, undecidable_note};
+use observe::{FalsePredicate, Observation, RawLog, first_action_note, mixed_violation_note, undecidable_note};
 
 #[derive(Debug)]
 enum MatchStop {
@@ -361,12 +361,13 @@ fn wrong<P: Spec>(o: &Observation, s: &P::St, all: bool) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// Whether the step `via` may take the system to observation `o`
+/// Whether the step `via` may take the system to observation `o`: the first observation is
+/// matched against Init's states whatever action it names, as [`first_action_note`] reports
 fn allowed(o: &Observation, via: Via) -> bool {
     match (&o.action, via) {
-        (None, _) => true,
+        (None, _) | (_, Via::Init) => true,
         (Some(a), Via::Slot(k)) => a.allows(k),
-        (Some(_), _) => false,
+        (Some(_), Via::Stutter) => false,
     }
 }
 
@@ -1381,10 +1382,7 @@ fn walk<P: Spec>(raw: &RawLog, c: &MatchOptions, skip_liveness: bool) -> Result<
     for &code in meta.init_pruned {
         checks.pruned::<P>(code, checks.init)?;
     }
-    let mut notes = Vec::new();
-    if let Some(a) = &log.steps[0].action {
-        notes.push(format!("line {} names action {}, but the first observation is matched against Init, so it is not checked", log.steps[0].line, a.name));
-    }
+    let mut notes: Vec<String> = first_action_note(&log.steps[0]).into_iter().collect();
     let unchecked: Vec<&str> = meta.live.checks.iter().map(|(p, _, _)| *p).collect();
     // TLC's runtime as the search starts: the ASSUMEs' and Init's register writes done, their
     // prints muted, as conform reports only its verdict

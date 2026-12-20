@@ -671,7 +671,10 @@ impl Execution {
             finish(&runner)
         } else {
             let jit = JitRun::with_image(&package, &request, || {
-                keyed.as_ref()?.image(&package).map(|(artifact, _)| artifact)
+                keyed
+                    .as_ref()?
+                    .image(&package)
+                    .map(|(artifact, _)| artifact)
             })
             .map_err(Failure::declined)?;
             self.backend = Some("jit");

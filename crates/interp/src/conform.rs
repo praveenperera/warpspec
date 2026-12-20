@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use serde_json::{Value as Json, json};
 use warpspec_abi::wire::observe::{
-    Actual, FalsePredicate, LogError, Observation as Obs, RawLog, mixed_violation_note,
-    undecidable_note,
+    Actual, FalsePredicate, LogError, Observation as Obs, RawLog, first_action_note,
+    mixed_violation_note, undecidable_note,
 };
 use warpspec_sema::hir::{Expr, ExprKind};
 
@@ -131,11 +131,6 @@ pub(crate) fn run<'p>(
     limits: Limits,
     stack: usize,
 ) -> Result<Json, ConformStop> {
-    if prog.possible {
-        return Err(ConformStop::Stop(Stop::Unsupported(
-            "the cfg's _POSSIBLE".into(),
-        )));
-    }
     let start = Instant::now();
     let cutoff = crate::value::Cutoff {
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
@@ -164,11 +159,19 @@ pub(crate) fn run_started<'a>(
     opts: &ConformOptions<RawLog>,
     limits: &Limits,
 ) -> Result<Json, ConformStop> {
+    // every entry to matching comes through here, so what it cannot answer is refused here
+    let unsupported = |what: &str| ConformStop::Stop(Stop::Unsupported(what.into()));
+    // the walk checks no `_POSSIBLE` witness, which TLC reports on after its search
+    if m.prog.possible {
+        return Err(unsupported("the cfg's _POSSIBLE"));
+    }
     // the walk keeps no behavior prefix per state, so `Trace` would show only the current one
     if m.prog.uses_trace {
-        return Err(ConformStop::Stop(Stop::Unsupported(
-            "conform does not support TLCExt!Trace".into(),
-        )));
+        return Err(unsupported("conform does not support TLCExt!Trace"));
+    }
+    // the walk keeps no seen-state set, which `PickSuccessor` reads
+    if m.prog.uses_pick_successor {
+        return Err(unsupported("conform does not support TLCExt!PickSuccessor"));
     }
     let r = walk(m, started, opts, Instant::now());
     if let Some(why) = m.memory.stopped() {
@@ -241,13 +244,7 @@ fn walk<'a>(
         names
     };
 
-    let mut notes: Vec<String> = Vec::new();
-    if steps[0].action.is_some() {
-        notes.push(format!(
-            "log line {} names an action, which is not checked against Init",
-            steps[0].line
-        ));
-    }
+    let mut notes: Vec<String> = first_action_note(&steps[0]).into_iter().collect();
 
     // only the full prepared state can answer observations, even under VIEW or SYMMETRY
     let prepare = |t: Succ<'_>, known: &Known, source: Option<(&[Value], u64)>, level| {

@@ -1801,3 +1801,140 @@ Next == \E p \in {1, 2}: Step(p)";
         assert_eq!(other_stuck, stuck, "{backend}");
     }
 }
+
+/// The interpreter holds a function on strings as a record whatever its keys, and a compiled
+/// engine holds one whose keys are not names as a function: every spelling of such a value
+/// matches it alike on every engine, and a pair given twice matches it on none
+#[test]
+fn string_keyed_functions_match_every_spelling_on_every_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["a-b", "#set", "", "1"] {
+        let key_tla = serde_json::to_string(key).unwrap();
+        let model =
+            format!("VARIABLE x\nInit == x = [k \\in {{{key_tla}}} |-> 1]\nNext == UNCHANGED x");
+        let spellings = [
+            serde_json::json!({ "x": [[key, 1]] }),
+            serde_json::json!({ "x": { key: 1 } }),
+            serde_json::json!({ "x": { "#map": [[key, 1]] } }),
+        ];
+        let twice = serde_json::json!({ "x": [[key, 1], [key, 1]] }).to_string();
+        for backend in CPU_SELECTIONS {
+            for line in &spellings {
+                let line = line.to_string();
+                let (code, v) = case(dir.path(), &model, "", &[&line], &[], backend);
+                assert_eq!(code, 0, "{backend} {line}: {v}");
+                assert_eq!(v["verdict"], "conforms", "{backend} {line}");
+                assert_eq!(v["matched"], 1, "{backend} {line}");
+            }
+            let (code, v) = case(dir.path(), &model, "", &[&twice], &[], backend);
+            assert_eq!(code, 20, "{backend} {twice}: {v}");
+            assert_eq!(v["verdict"], "init_mismatch", "{backend} {twice}");
+            assert_eq!(v["mismatch"]["line"], 1, "{backend} {twice}");
+            assert_eq!(
+                v["mismatch"]["nearest"][0]["distance"], 1,
+                "{backend} {twice}"
+            );
+        }
+    }
+}
+
+/// The first observation is matched against Init, so an action it names neither counts
+/// against the nearest initial state nor ranks it, on any engine
+#[test]
+fn an_action_on_the_first_line_is_not_held_against_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1";
+    let mut reports = Vec::new();
+    for backend in ["interp", "jit", "rustc"] {
+        let (code, v) = case(
+            dir.path(),
+            model,
+            "",
+            &[r#"{"x":5,"action":"Next"}"#],
+            &[],
+            backend,
+        );
+        assert_eq!(code, 20, "{backend}: {v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(v["verdict"], "init_mismatch", "{backend}");
+        let nearest = &v["mismatch"]["nearest"][0];
+        assert_eq!(nearest["action_matches"], true, "{backend}: {v}");
+        assert_eq!(nearest["distance"], 1, "{backend}: {v}");
+        assert_eq!(nearest["diff"][0]["var"], "x", "{backend}: {v}");
+        assert_eq!(
+            v["notes"].as_array().map(Vec::len),
+            Some(1),
+            "{backend}: {v}"
+        );
+        reports.push((backend, v["mismatch"].clone(), v["notes"].clone()));
+    }
+    let (_, mismatch, notes) = &reports[0];
+    for (backend, other_mismatch, other_notes) in &reports[1..] {
+        assert_eq!(other_mismatch, mismatch, "{backend}");
+        assert_eq!(other_notes, notes, "{backend}");
+    }
+}
+
+/// Matching keeps no seen-state set and checks no `_POSSIBLE` witness, so a model that needs
+/// either is refused before any line is matched, on every engine
+#[test]
+fn pick_successor_and_possible_are_refused_on_every_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = "EXTENDS Naturals, TLCExt\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1";
+    for (body, config) in [
+        (
+            format!("{base}\nKeep == PickSuccessor(TRUE)"),
+            "ACTION_CONSTRAINT Keep",
+        ),
+        (format!("{base}\nSeen == x = 1"), "_POSSIBLE Seen"),
+    ] {
+        for backend in CPU_SELECTIONS {
+            let (code, v) = case(dir.path(), &body, config, &[r#"{"x":0}"#], &[], backend);
+            assert_stop(code, &v, "generation");
+        }
+    }
+}
+
+/// A rustc runner conform builds is kept as a cached runner and reused, and under a cache
+/// limit of 0 nothing is left in the cache directory
+#[test]
+fn rustc_runners_follow_the_cache_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let twos = log(dir.path(), "twos.jsonl", &[r#"{"x": 0}"#, r#"{"x": 2}"#]);
+    let kept = dir.path().join("kept");
+    let kept_arg = kept.to_str().unwrap();
+    let runners = || -> Vec<PathBuf> {
+        std::fs::read_dir(kept.join("v1/models"))
+            .map(|entries| {
+                entries
+                    .map(|e| {
+                        e.unwrap()
+                            .path()
+                            .join(format!("runner{}", std::env::consts::EXE_SUFFIX))
+                    })
+                    .filter(|p| p.is_file())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let flags = ["--skip-liveness", "--cpu-backend", "rustc", "--cache-dir"];
+    for _ in 0..2 {
+        let (code, v) = conform_json(ACT_FIRST, &twos, &[&flags[..], &[kept_arg]].concat());
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(v["verdict"], "conforms");
+        assert_eq!(runners().len(), 1, "{:?}", runners());
+    }
+
+    let empty = dir.path().join("empty");
+    let empty_arg = empty.to_str().unwrap();
+    let (code, v) = conform_json(
+        ACT_FIRST,
+        &twos,
+        &[&flags[..], &[empty_arg, "--cache-max", "0"]].concat(),
+    );
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["verdict"], "conforms");
+    for area in ["v1/targets", "v1/models"] {
+        assert!(!empty.join(area).exists(), "{area} left behind");
+    }
+}

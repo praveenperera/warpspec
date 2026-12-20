@@ -458,6 +458,14 @@ impl Observed {
             (Self::List(xs), Actual::Fun(kv)) => {
                 on_one_to_n(xs, kv) || as_pairs(xs).is_some_and(|ps| map_matches(&ps, kv))
             }
+            // the interpreter gives a function on strings as a record whatever its keys, where a
+            // compiled engine gives one whose keys are not names as a function, so `[[k, v]]`
+            // pairs must mean the same against either
+            (Self::List(xs), Actual::Rec(gs)) => as_pairs(xs).is_some_and(|ps| {
+                paired(Pairing::Exact, &ps, gs, |(pk, pv), (n, v)| {
+                    matches!(pk, Self::Text(t) if t == n) && pv.matches(v)
+                })
+            }),
             (Self::Tuple(xs), Actual::Fun(kv)) => on_one_to_n(xs, kv),
             (Self::List(xs) | Self::Set(xs), Actual::Set(ys)) => {
                 paired(Pairing::Set, xs, ys, |x, y| x.matches(y))
@@ -649,6 +657,17 @@ impl Observation {
     }
 }
 
+/// Report an action the first observation names, none when it names none: that observation
+/// is matched against Init's states, so no step and no action leads to it
+pub fn first_action_note(first: &Observation) -> Option<String> {
+    first.action.as_ref().map(|a| {
+        format!(
+            "log line {} names action {}, which is not checked against Init",
+            first.line, a.name
+        )
+    })
+}
+
 /// Report a check that fails on only some consistent paths
 pub fn undecidable_note(kind: FalsePredicate, name: &str, multiple_checks: bool) -> String {
     let caveat = if multiple_checks {
@@ -735,5 +754,26 @@ mod tests {
             entry(set(2)),
             entry(sequence(2))
         ])));
+    }
+
+    #[test]
+    fn pairs_on_string_keys_match_a_record_and_a_function_alike() {
+        let rec = |k: &str| Rec(vec![(k.into(), Int(1))]);
+        let fun = |k: &str| Fun(vec![(Text(k.into()), Int(1))]);
+        for key in ["a-b", "#set", "", "1"] {
+            for value in [
+                json!([[key, 1]]),
+                json!({ key: 1 }),
+                json!({"#map": [[key, 1]]}),
+            ] {
+                let observed = Observed::parse(&value).unwrap();
+                assert!(observed.matches(&rec(key)), "{value} against a record");
+                assert!(observed.matches(&fun(key)), "{value} against a function");
+            }
+            // one entry cannot pair with two occurrences
+            let twice = Observed::parse(&json!([[key, 1], [key, 1]])).unwrap();
+            assert!(!twice.matches(&rec(key)), "{key} twice against a record");
+            assert!(!twice.matches(&fun(key)), "{key} twice against a function");
+        }
     }
 }
