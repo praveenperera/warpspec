@@ -1840,6 +1840,8 @@ pub fn ends_pruned<P: Spec>(mut path: Path<P::St>, code: u32) -> Result<Path<P::
     let regs = crate::rt::snapshot();
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
+    // the saved expansion records this level, which a stale thread level would replace
+    crate::rt::set_thread_level(None);
     crate::rt::set_level(path.states.len() as u64);
     crate::rt::expand_begin();
     let found = first_pruned::<P, _>(last, code, PrunedEnd::successor);

@@ -385,6 +385,9 @@ pub enum HostFn {
     PrEnd,
     /// `expand_begin() -> u64`: `successors` starts expanding a state
     ExpandBegin,
+    /// `draw(fx: u64, bound: u32) -> u32`: saved zero-based element index, or
+    /// `u32::MAX` when no draw is available, which the caller must check before indexing
+    Draw,
     /// `visit_int(v: i64)`: a trace decoder's integer ([`PrunedTrace`]); not the runtime's, so
     /// not in [`HostFn::ALL`], and only the interpreter answers it
     VisitInt,
@@ -408,19 +411,6 @@ pub enum HostFn {
 }
 
 impl HostFn {
-    pub const ALL: [HostFn; 10] = [
-        HostFn::Level,
-        HostFn::RegHas,
-        HostFn::RegGet,
-        HostFn::RegSet,
-        HostFn::PrBegin,
-        HostFn::PrText,
-        HostFn::PrInt,
-        HostFn::PrNext,
-        HostFn::PrEnd,
-        HostFn::ExpandBegin,
-    ];
-
     /// Its name in the generated model, after `rt::`
     pub const fn name(self) -> &'static str {
         match self {
@@ -434,6 +424,7 @@ impl HostFn {
             HostFn::PrNext => "pr_next",
             HostFn::PrEnd => "pr_end",
             HostFn::ExpandBegin => "expand_begin",
+            HostFn::Draw => "draw",
             HostFn::VisitInt => "visit_int",
             HostFn::VisitBool => "visit_bool",
             HostFn::VisitString => "visit_string",
@@ -456,30 +447,18 @@ impl HostFn {
 
     /// Its parameter types and result type
     pub fn sig(self) -> (Vec<Ty>, Ty) {
-        let (b, i, u32_, u) = (
-            Ty::Bool,
-            Ty::Int(Int::I64),
-            Ty::Int(Int::U32),
-            Ty::Int(Int::U64),
-        );
         match self {
-            HostFn::Level => (vec![], i),
-            HostFn::ExpandBegin => (vec![], u),
-            HostFn::RegHas => (vec![u.clone(), i], b),
-            HostFn::RegGet => (vec![u.clone(), i.clone()], i),
-            HostFn::RegSet => (vec![b, u.clone(), i.clone(), i], u),
-            HostFn::PrBegin => (vec![b, u.clone()], u),
-            HostFn::PrText => (vec![u.clone(), b, u.clone(), u32_], u),
-            HostFn::PrInt => (vec![u.clone(), b, i], u),
-            HostFn::PrNext | HostFn::PrEnd => (vec![u.clone(), b], u),
-            HostFn::VisitInt => (vec![i], Ty::Unit),
-            HostFn::VisitBool => (vec![b], Ty::Unit),
+            HostFn::VisitInt => (vec![Ty::Int(Int::I64)], Ty::Unit),
+            HostFn::VisitBool => (vec![Ty::Bool], Ty::Unit),
             HostFn::VisitString
             | HostFn::VisitModelValue
             | HostFn::VisitOpen
             | HostFn::VisitField
-            | HostFn::VisitHandle => (vec![u32_], Ty::Unit),
+            | HostFn::VisitHandle => (vec![Ty::Int(Int::U32)], Ty::Unit),
             HostFn::VisitClose => (vec![], Ty::Unit),
+            runtime => runtime
+                .runtime_sig()
+                .expect("each runtime import has a signature"),
         }
     }
 }
@@ -1232,9 +1211,11 @@ pub struct Meta {
     /// Whether the model calls the checker's runtime ([`HostFn`]), with `rt_start` replaying
     /// what Init printed and set
     pub runtime: bool,
-    /// Whether the search must run on one worker, as the model writes TLC's registers
+    /// Whether the search runs on one worker, as the model writes TLC's registers or draws as
+    /// it searches; Init's writes, and the search's reads and prints, leave it false
     pub one_worker: bool,
-    /// Whether the model prints with Print or PrintT, so one worker checks in TLC's order
+    /// Whether the search prints with Print or PrintT, so one worker checks in TLC's order;
+    /// Init's prints alone, which `rt_start` replays, leave it false
     #[serde(default)]
     pub prints: bool,
     /// Effects evaluated again when TLC recovers a behavior

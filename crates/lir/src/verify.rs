@@ -25,8 +25,8 @@ use std::ops::Deref;
 
 use crate::gpu::{Blocker, Kind, PRUNED_HINT};
 use crate::ir::{
-    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Liveness, Module, Pass,
-    Place, SinkCall, SinkProtocol, Stmt, Ty, UnOp,
+    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Liveness, Module,
+    Pass, Place, SinkCall, SinkProtocol, Stmt, Ty, UnOp,
 };
 use crate::traced::{self, SlotShape, TraceWalk};
 
@@ -85,6 +85,10 @@ type R<T> = Result<T, String>;
 
 /// The item a [`VerifyError::Malformed`] names for a fault of the module as a whole
 pub const MODULE: &str = "the module";
+
+/// The entry that replays what the ASSUMEs and Init printed and set, which only the host calls,
+/// once before the search
+const RT_START: &str = "rt_start";
 
 pub(crate) fn malformed(item: &str) -> impl Fn(String) -> VerifyError + '_ {
     move |reason| VerifyError::Malformed {
@@ -427,7 +431,7 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
         .ok_or_else(|| malformed("invariant_failed")("missing dispatcher".into()))?;
     check_invariant_failed_dispatch(failed, m.meta.invariant_names.len())?;
     if m.meta.runtime {
-        entry("rt_start", &m.funcs, &[], false, &word)?;
+        entry(RT_START, &m.funcs, &[], false, &word)?;
     }
     if m.meta.pruned_lowered {
         match &m.pruned_trace {
@@ -795,6 +799,7 @@ fn check_module(m: &Module, shape: Option<&SlotShape>) -> Result<(), VerifyError
     for f in all {
         Checker {
             m,
+            model: shape.is_some() || funcs.contains_key("successors"),
             consts: &consts,
             funcs: &funcs,
             f,
@@ -841,6 +846,7 @@ enum Scope {
 
 struct Checker<'a> {
     m: &'a Module,
+    model: bool,
     consts: &'a HashMap<&'a str, &'a Ty>,
     funcs: &'a HashMap<&'a str, &'a Func>,
     f: &'a Func,
@@ -857,6 +863,38 @@ fn want(what: &str, got: &Ty, expected: &Ty) -> R<()> {
 }
 
 impl Checker<'_> {
+    /// Whether the module's metadata declares what runtime call `f` does, as the host reads
+    /// only the metadata to schedule the search: a register write in the search or a draw
+    /// serializes the workers (`one_worker`), and a print in the search is declared by
+    /// `prints`; a read leaves the registers alone, so it needs only `runtime`. Init's writes
+    /// and prints, which `rt_start` replays before the workers start and only the host calls,
+    /// need neither
+    fn runtime_covers(&self, f: HostFn) -> bool {
+        let meta = &self.m.meta;
+        let start = self.f.name == RT_START;
+        meta.runtime
+            && match f {
+                HostFn::Level | HostFn::ExpandBegin | HostFn::RegHas | HostFn::RegGet => true,
+                // Init's writes finish before the workers start
+                HostFn::RegSet => meta.one_worker || start,
+                HostFn::Draw => meta.one_worker,
+                // the host reads Init's prints from what `rt_start` records
+                HostFn::PrBegin
+                | HostFn::PrText
+                | HostFn::PrInt
+                | HostFn::PrNext
+                | HostFn::PrEnd => meta.prints || start,
+                HostFn::VisitInt
+                | HostFn::VisitBool
+                | HostFn::VisitString
+                | HostFn::VisitModelValue
+                | HostFn::VisitOpen
+                | HostFn::VisitField
+                | HostFn::VisitClose
+                | HostFn::VisitHandle => true,
+            }
+    }
+
     fn func(&mut self) -> R<()> {
         let f = self.f;
         if f.labels as usize > u32::MAX as usize {
@@ -1171,6 +1209,12 @@ impl Checker<'_> {
                 want("a field", ty, t)
             }
             ExprKind::Call { func, args, sink } => {
+                // `rt_start` is exempt from `one_worker` and `prints` as Init's replay, which
+                // the host makes once before the search; a call from model code would hide its
+                // writes and prints from the metadata the host schedules by
+                if self.model && func == RT_START {
+                    return Err(format!("a call of {RT_START}, which only the host makes"));
+                }
                 let g = *self
                     .funcs
                     .get(func.as_str())
@@ -1260,6 +1304,10 @@ impl Checker<'_> {
                 want("a sink call", ty, &ret)
             }
             ExprKind::Host(f, xs) => {
+                // the host schedules from metadata, and the trace uses it to visit every slot
+                if self.model && !f.is_visit() && !self.runtime_covers(*f) {
+                    return Err(format!("runtime metadata does not cover rt::{}", f.name()));
+                }
                 let (params, ret) = f.sig();
                 self.args(&format!("rt::{}", f.name()), xs, &params)?;
                 want(&format!("rt::{}", f.name()), ty, &ret)
@@ -1325,9 +1373,99 @@ impl Checker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MODULE, VerifyError, verify, verify_probe};
-    use crate::build::ModuleBuilder;
-    use crate::ir::Ty;
+    use super::{MODULE, VerifyError, check_module, verify, verify_probe};
+    use crate::build::{ModuleBuilder, StagedVal as V};
+    use crate::ir::{HostFn, Int, Ty};
+
+    #[test]
+    fn runtime_metadata_declares_each_call_it_schedules_by() {
+        // `successors` makes the module a model whose runtime calls the host schedules
+        let module = |at: &str, f: HostFn, args: Vec<V>, one_worker: bool, prints: bool| {
+            let mut b = ModuleBuilder::new();
+            for name in ["successors", "rt_start"] {
+                b.func(name, Ty::Int(Int::U32), false, |func| {
+                    let mut body = func.body();
+                    if name == at {
+                        body.host_stmt(f, args.clone())?;
+                    }
+                    body.ret(V::u32(0))
+                })
+                .unwrap();
+            }
+            let mut m = b.finish().unwrap();
+            (m.meta.runtime, m.meta.one_worker, m.meta.prints) = (true, one_worker, prints);
+            m
+        };
+        let covered = |at, f, args: Vec<V>, one_worker, prints| {
+            check_module(&module(at, f, args, one_worker, prints), None).is_ok()
+        };
+        let set = || vec![V::bool(true), V::u64(1), V::i64(1), V::i64(2)];
+        let read = || vec![V::u64(1), V::i64(1)];
+        let draw = || vec![V::u64(1), V::u32(3)];
+        let begin = || vec![V::bool(true), V::u64(1)];
+        let text = || vec![V::u64(0), V::bool(true), V::u64(0), V::u32(0)];
+        let end = || vec![V::u64(0), V::bool(true)];
+        // a search that only reads leaves the registers as Init left them
+        assert!(covered("successors", HostFn::RegGet, read(), false, false));
+        assert!(covered("successors", HostFn::RegHas, read(), false, false));
+        // Init's writes finish before the workers start; a search write serializes them
+        assert!(covered("rt_start", HostFn::RegSet, set(), false, false));
+        assert!(!covered("successors", HostFn::RegSet, set(), false, false));
+        assert!(covered("successors", HostFn::RegSet, set(), true, false));
+        assert!(!covered("successors", HostFn::Draw, draw(), false, false));
+        assert!(covered("successors", HostFn::Draw, draw(), true, false));
+        // every piece of a search print needs `prints`; Init's, which `rt_start` replays
+        // before the workers start, needs neither flag
+        for (f, args) in [
+            (HostFn::PrBegin, begin()),
+            (HostFn::PrText, text()),
+            (HostFn::PrNext, end()),
+            (HostFn::PrEnd, end()),
+            (HostFn::PrInt, vec![V::u64(0), V::bool(true), V::i64(3)]),
+        ] {
+            assert!(
+                !covered("successors", f, args.clone(), true, false),
+                "{f:?}"
+            );
+            assert!(covered("successors", f, args.clone(), false, true), "{f:?}");
+            assert!(covered("rt_start", f, args.clone(), false, false), "{f:?}");
+        }
+        let mut pure = module("successors", HostFn::RegGet, read(), false, false);
+        pure.meta.runtime = false;
+        assert!(check_module(&pure, None).is_err());
+    }
+
+    #[test]
+    fn only_the_host_calls_rt_start() {
+        // `rt_start` writes and prints without `one_worker` or `prints`, so a call from the
+        // search or a helper it runs would hide those effects from the host's schedule
+        let module = |caller: &str, callee: &str| {
+            let mut b = ModuleBuilder::new();
+            for name in ["rt_start", "replay", "helper", "successors"] {
+                b.func(name, Ty::Int(Int::U32), false, |func| {
+                    let mut body = func.body();
+                    if name == caller {
+                        body.call_stmt(callee, vec![])?;
+                    }
+                    body.ret(V::u32(0))
+                })
+                .unwrap();
+            }
+            let mut m = b.finish().unwrap();
+            m.meta.runtime = true;
+            check_module(&m, None)
+        };
+        for caller in ["successors", "helper"] {
+            assert_eq!(module(caller, "replay"), Ok(()), "{caller}");
+            assert!(
+                matches!(
+                    module(caller, "rt_start"),
+                    Err(VerifyError::Malformed { item, .. }) if item == caller
+                ),
+                "{caller}"
+            );
+        }
+    }
 
     #[test]
     fn executable_slots_require_an_ordered_action_map() {

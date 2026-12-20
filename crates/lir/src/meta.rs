@@ -289,9 +289,11 @@ pub fn first_failure(a: u32, b: u32) -> u32 {
 /// What the runner needs to know of a model that calls the checker's runtime
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Runtime {
-    /// The search must run on one worker, as the model writes TLC's registers
+    /// The search runs on one worker, as the model writes TLC's registers or draws as it
+    /// searches; Init's writes, and the search's reads and prints, leave it false
     pub one_worker: bool,
-    /// The model prints with Print or PrintT, so one worker checks in TLC's order
+    /// The search prints with Print or PrintT, so one worker checks in TLC's order; Init's
+    /// prints alone, which `rt_start` replays, leave it false
     #[serde(default)]
     pub prints: bool,
     /// Runtime operations visible during trace recovery

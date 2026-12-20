@@ -85,6 +85,7 @@ imports! {
     7 => Host(HostFn::PrNext),
     8 => Host(HostFn::PrEnd),
     9 => Host(HostFn::ExpandBegin),
+    10 => Host(HostFn::Draw),
     64 => Arena(ArenaFn::Boolean),
     65 => Arena(ArenaFn::Int),
     66 => Arena(ArenaFn::Interval),
@@ -796,7 +797,7 @@ mod tests {
 
     #[test]
     fn import_ids_are_unique_and_reversible() {
-        assert_eq!(IMPORT_HASH, 0xa42e_389e_d83a_e98f);
+        assert_eq!(IMPORT_HASH, 0x6da7_8412_e0f3_8ec3);
         let mut seen = [false; 256];
         for import in HostFn::ALL
             .into_iter()

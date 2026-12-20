@@ -38,9 +38,9 @@ use warpspec_host::model_abi::{
 };
 use warpspec_host::rt::{HOOKS, Hooks};
 use warpspec_intern::{ArenaVal, InternArena, Rt, gm};
-use warpspec_lir::cpu::{CpuLowered, lower_cpu_module};
+use warpspec_lir::cpu::{CpuLowered, RuntimeHooks, lower_cpu_module};
 use warpspec_lir::interp;
-use warpspec_lir::ir::{ArenaFn, HostFn, InitStop, VisitOp};
+use warpspec_lir::ir::{ArenaFn, InitStop, VisitOp};
 use warpspec_lir::meta::{LiveMeta, Liveness, ModelMeta};
 use warpspec_lir::pruned::{ArenaHost, Decoder};
 use warpspec_lir::traced::{Event as WalkEvent, TraceWalk};
@@ -557,32 +557,23 @@ impl Hold {
     }
 }
 
-/// The host's runtime functions, which the compiled code calls by address
+/// The host's runtime functions, which the compiled code calls by address, each typed as the
+/// signature `warpspec_lir::ir::HostFn::sig` gives it
 fn runtime() -> Runtime {
     let h: &Hooks = &HOOKS;
-    let addrs = HostFn::ALL.map(|f| match f {
-        HostFn::Level => h.level as usize,
-        HostFn::RegHas => h.reg_has as usize,
-        HostFn::RegGet => h.reg_get as usize,
-        HostFn::RegSet => h.reg_set as usize,
-        HostFn::PrBegin => h.pr_begin as usize,
-        HostFn::PrText => h.pr_text as usize,
-        HostFn::PrInt => h.pr_int as usize,
-        HostFn::PrNext => h.pr_next as usize,
-        HostFn::PrEnd => h.pr_end as usize,
-        HostFn::ExpandBegin => h.expand_begin as usize,
-        HostFn::VisitInt
-        | HostFn::VisitBool
-        | HostFn::VisitString
-        | HostFn::VisitModelValue
-        | HostFn::VisitOpen
-        | HostFn::VisitField
-        | HostFn::VisitClose
-        | HostFn::VisitHandle => unreachable!("HostFn::ALL lists only the runtime's functions"),
-    });
-    // SAFETY: each hook is a static `extern "C"` function whose signature `Hooks` fixes to the
-    // one `HostFn::sig` gives, and the runtime it calls is thread safe
-    unsafe { Runtime::new(addrs) }
+    Runtime::from(RuntimeHooks {
+        level: h.level,
+        reg_has: h.reg_has,
+        reg_get: h.reg_get,
+        reg_set: h.reg_set,
+        pr_begin: h.pr_begin,
+        pr_text: h.pr_text,
+        pr_int: h.pr_int,
+        pr_next: h.pr_next,
+        pr_end: h.pr_end,
+        expand_begin: h.expand_begin,
+        draw: warpspec_host::rt::draw,
+    })
 }
 
 fn model<'a>(ctx: *mut c_void) -> &'a JitModel {
