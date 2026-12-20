@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use serde_json::{Value as Json, json};
 use warpspec_abi::wire::observe::{
-    Actual, LogError, Observation as Obs, RawLog, mixed_violation_note, undecidable_note,
+    Actual, LogError, Observation as Obs, Observed, RawLog, mixed_violation_note, undecidable_note,
 };
 use warpspec_sema::hir::{Expr, ExprKind};
 
@@ -20,7 +20,7 @@ use crate::eval::{Ctx, Machine, St, Stage};
 use crate::load::Program;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
-use crate::render::show_state;
+use crate::render::show_observation;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{Budget, Value};
 
@@ -335,7 +335,7 @@ fn walk<'a>(
             }
             Ok(true)
         };
-        let mut sink = Sink::new(&mut emit);
+        let mut sink = Sink::Observe(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
     m.enter_stage(Stage::Search);
@@ -643,7 +643,7 @@ fn walk<'a>(
                     }
                     Ok(true)
                 };
-                let mut sink = Sink::new(&mut emit);
+                let mut sink = Sink::Observe(&mut emit);
                 if let Err(e) = enumerate_named(m, &src, &mut buf, &mut sink) {
                     return Err(match e.fault {
                         f if f.is_refusal() => ConformStop::Stop(crate::check::stop(f)),
@@ -1272,7 +1272,7 @@ fn check_step_and_state<'a>(
 }
 
 fn state_vals_json(prog: &Program, state: &[Value]) -> R<Json> {
-    let (_, vars, tla) = show_state(prog, state.iter().map(Some))?;
+    let (_, vars, tla) = show_observation(prog, state)?;
     Ok(json!({ "vars": vars, "tla": tla }))
 }
 
@@ -1289,7 +1289,7 @@ fn build_trace(prog: &Program, nodes: &[Node], end: usize) -> R<Vec<Json>> {
         .enumerate()
         .map(|(i, id)| {
             let n = &nodes[id];
-            let (_, vars, tla) = show_state(prog, n.state.iter().map(Some))?;
+            let (_, vars, tla) = show_observation(prog, &n.state)?;
             let mut step = json!({
                 "state": (i + 1) as u64,
                 "line": n.line,
@@ -1396,10 +1396,10 @@ fn rank_step_candidates(
 }
 
 fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<Vec<Json>> {
-    let (_, vars, tla) = show_state(prog, st.iter().map(Some))?;
+    let (_, vars, tla) = show_observation(prog, st)?;
     let mut diffs = Vec::new();
     for v in &obs.vars {
-        if !v.value.matches(&actual(&st[v.var], budget)?) {
+        if !matches_value(&v.value, &st[v.var], budget)? {
             let name = &prog.hir.vars[v.var];
             diffs.push(json!({
                 "var": name, "expected": v.raw,
@@ -1412,11 +1412,26 @@ fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) ->
 
 fn matches_obs(st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<bool> {
     for v in &obs.vars {
-        if !v.value.matches(&actual(&st[v.var], budget)?) {
+        if !matches_value(&v.value, &st[v.var], budget)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn matches_value(obs: &Observed, v: &Value, budget: Budget<'_>) -> R<bool> {
+    match v {
+        Value::Lazy(_) if !matches!(obs, Observed::Set(_) | Observed::List(_)) => Ok(false),
+        Value::LazyFun(_)
+            if matches!(
+                obs,
+                Observed::Int(_) | Observed::Bool(_) | Observed::Text(_) | Observed::Set(_)
+            ) =>
+        {
+            Ok(false)
+        }
+        _ => Ok(obs.matches(&actual(v, budget)?)),
+    }
 }
 
 fn actual(v: &Value, budget: Budget<'_>) -> R<Actual> {
@@ -1437,8 +1452,21 @@ fn actual(v: &Value, budget: Budget<'_>) -> R<Actual> {
                 .map(|(k, v)| Ok((decode(k)?, decode(v)?)))
                 .collect::<R<_>>()?,
         ),
+        Value::Lazy(_) | Value::LazyFun(_) if crate::value::unenumerable(v, budget)? => {
+            Actual::Unenumerable
+        }
         Value::LazyFun(id) => return decode(&budget.lazy_eval()?.fun_materialize(*id)?),
-        Value::Lazy(_) => Actual::Set(v.members(budget)?.iter().map(decode).collect::<R<_>>()?),
+        Value::Lazy(_) => {
+            // a tuple and a set can share a JSON spelling even when TLC cannot sort them
+            if let Some(xs) = crate::value::unsorted_enum(v) {
+                let mut members: Vec<_> = xs.iter().collect();
+                members.sort_unstable();
+                members.dedup();
+                Actual::Set(members.into_iter().map(decode).collect::<R<_>>()?)
+            } else {
+                Actual::Set(v.members(budget)?.iter().map(decode).collect::<R<_>>()?)
+            }
+        }
     })
 }
 

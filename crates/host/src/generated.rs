@@ -2761,7 +2761,7 @@ impl<T> Answer for Result<T> {
 
 /// `f`, given up once it ends if the model's arena left an operation unanswered
 /// ([`InternHooks::unanswered`])
-struct Settled<F>(F);
+pub(crate) struct Settled<F>(pub(crate) F);
 
 impl<F: WithModel<Out: Answer>> WithModel for Settled<F> {
     type Out = F::Out;

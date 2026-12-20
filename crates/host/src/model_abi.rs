@@ -950,7 +950,7 @@ pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode,
 /// As for [`claim_alone`], the caller must keep the table and callbacks valid until return
 pub unsafe fn conform_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, log: crate::conform::Match<'_>) -> Result<serde_json::Value> {
     // SAFETY: the caller keeps the table alive for this call
-    unsafe { run_alone(vt, width, code, extras, log) }
+    unsafe { run_alone(vt, width, code, extras, crate::generated::Settled(log)) }
 }
 
 unsafe fn run_alone<T>(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, run: impl crate::generated::WithModel<Out = Result<T>>) -> Result<T> {
@@ -3347,6 +3347,33 @@ mod tests {
         // SAFETY: the ABI's write contract: `why` is readable for the call
         unsafe { write(user, why.as_ptr(), why.len()) };
         1
+    }
+
+    #[test]
+    fn conform_alone_discards_an_answer_with_an_unanswered_arena_operation() {
+        use crate::conform::{Match, MatchOptions, observe::RawLog};
+        type P = generated::trace_diehard::Params;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let log = RawLog::parse("{}").unwrap();
+        let options = MatchOptions { hidden: 0, no_stutter: false, no_invariants: false, max_frontier: 10, nearest: 1, behavior: false };
+        let run = |unanswered| {
+            let arena = ModelIntern { export: Some(noop_export), install: Some(noop_install), unanswered: Some(unanswered) };
+            let vt = Bridge::<P>::vtable(true).cast_mut();
+            let job = Match { log: &log, options: &options, skip_liveness: true };
+            // SAFETY: the bridge owns a fresh table and the arena lives through the scoped call
+            unsafe {
+                (*vt).intern = &arena;
+                conform_alone(vt, Width::of(P::words()).unwrap(), P::meta().code, Extras::default(), job)
+            }
+        };
+        // the other serialized ABI tests leave their bridge installed between runs
+        let previous = CURRENT.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        let settled = run(all_answered);
+        let declined = run(one_declined);
+        CURRENT.store(previous, Ordering::Release);
+        assert_eq!(settled.unwrap()["conform"]["matched"], 1);
+        let stop = declined.unwrap_err().downcast::<crate::HostStop>().unwrap();
+        assert_eq!(stop.reason, warpspec_abi::StopReason::Unsettled);
     }
 
     unsafe extern "C" fn zero_fingerprint(_: *mut c_void, _: *const u64) -> u64 {

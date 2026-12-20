@@ -331,7 +331,7 @@ pub enum Observed {
     List(Vec<Observed>),
     /// `{"#tup": [...]}`: a sequence, or a function on `1..n`, in order
     Tuple(Vec<Observed>),
-    /// `{"#set": [...]}`: a set, duplicates dropped
+    /// `{"#set": [...]}`: a set, retaining ambiguous repeats until matching
     Set(Vec<Observed>),
     /// An object: a record, or a function whose keys print as the object's keys (integers in
     /// decimal, Booleans as `TRUE` and `FALSE`, strings and model values as themselves)
@@ -496,11 +496,11 @@ fn covers(xs: &[Observed], ys: &[Actual]) -> bool {
         && xs.iter().all(|x| ys.iter().any(|y| x.matches(y)))
 }
 
-/// `xs` without repeats, the first of each kept
+/// Drop only repeats that cannot denote different members with the same JSON spelling
 fn distinct(xs: Vec<Observed>) -> Vec<Observed> {
     let mut out: Vec<Observed> = Vec::with_capacity(xs.len());
     for x in xs {
-        if !out.iter().any(|o| o.same(&x)) {
+        if !x.unambiguous() || !out.iter().any(|o| o.same(&x)) {
             out.push(x);
         }
     }
@@ -599,6 +599,8 @@ fn key_text(k: &Actual) -> Option<String> {
 /// A decoded variable with the distinctions that JSON alone loses
 #[derive(Debug)]
 pub enum Actual {
+    /// A set or function with no finite JSON representation, including inside a container
+    Unenumerable,
     Int(i64),
     Bool(bool),
     Text(String),
@@ -660,6 +662,16 @@ mod tests {
     use super::{Actual::*, Observed};
     use serde_json::json;
     use std::vec;
+
+    #[test]
+    fn tagged_sets_keep_ambiguous_members_until_matching() {
+        let texts = Observed::parse(&json!({"#set": ["a", "a"]})).unwrap();
+        assert!(texts.matches(&Set(vec![Text("a".into()), Text("a".into())])));
+        let lists = Observed::parse(&json!({"#set": [[1], [1]]})).unwrap();
+        assert!(lists.matches(&Set(vec![Seq(vec![Int(1)]), Set(vec![Int(1)])])));
+        let ints = Observed::parse(&json!({"#set": [1, 1]})).unwrap();
+        assert!(matches!(ints, Observed::Set(xs) if matches!(xs.as_slice(), [Observed::Int(1)])));
+    }
 
     #[test]
     fn map_keys_need_distinct_matches_even_when_arrays_are_ambiguous() {

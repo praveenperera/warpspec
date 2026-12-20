@@ -25,6 +25,24 @@ pub(crate) fn show_state<'v>(
     prog: &Program,
     s: impl IntoIterator<Item = Option<&'v Value>>,
 ) -> R<(String, Json, Json)> {
+    render_state(prog, s, Display::Trace)
+}
+
+/// Log diagnostics can show an opaque function without claiming its text can be replayed
+pub(crate) fn show_observation(prog: &Program, state: &[Value]) -> R<(String, Json, Json)> {
+    render_state(prog, state.iter().map(Some), Display::Observation)
+}
+
+enum Display {
+    Trace,
+    Observation,
+}
+
+fn render_state<'v>(
+    prog: &Program,
+    s: impl IntoIterator<Item = Option<&'v Value>>,
+    display: Display,
+) -> R<(String, Json, Json)> {
     let mut text = String::new();
     let mut vars = Map::new();
     let mut tla = Map::new();
@@ -40,7 +58,7 @@ pub(crate) fn show_state<'v>(
         let mut shown = String::new();
         match v {
             Some(v) => {
-                if v.has_opaque_lazy() {
+                if matches!(display, Display::Trace) && v.has_opaque_lazy() {
                     return Err(Fault::unsupported(
                         "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
                     ));

@@ -214,6 +214,9 @@ pub enum Conformance<T> {
     Limit {
         message: String,
     },
+    Incomplete {
+        message: String,
+    },
 }
 
 /// Match the log captured before startup and check the child's status against its reply
@@ -264,6 +267,7 @@ pub fn conform_child<T: serde::de::DeserializeOwned>(
     let expected = match report {
         Conformance::Ok { .. } => 0,
         Conformance::Nonconforming { .. }
+        | Conformance::Incomplete { .. }
         | Conformance::LogError { .. }
         | Conformance::Limit { .. } => 1,
     };

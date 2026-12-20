@@ -2,7 +2,9 @@
 
 `warpspec conform Spec.tla Spec.cfg log.jsonl` checks that a log of a real system's execution is a behavior of the spec. Each observation can include all or part of a state and the action that led to it. The command answers with an exit code and, when the log does not conform, the first line no behavior of the spec explains, the spec states matched just before it and the spec states nearest to what the log says.
 
-The command reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. By default, it tries the Cranelift JIT. If the compiler cannot represent the model, matching continues on the same interpreter run. This can occur with initial-state or action properties, TLC registers, or complex value shapes. Use `--cpu-backend interp` to select the interpreter directly. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 if that engine cannot run the model.
+The command reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. By default, it tries the Cranelift JIT. If the compiler cannot represent the model, the interpreter checks the log from the first observation with the same startup values. This also happens if an invariant exceeds the compiled encoding or the compiled model cannot evaluate every successor. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
+
+If compilation exceeds a limit you set with `--max-temps` or `--max-code-mb`, the command stops with exit 1 even under `auto`. These limits do not apply to `interp`.
 
 ```sh
 warpspec conform specs/ewd998/EWD998.tla specs/ewd998/EWD998_N3_safety.cfg run.jsonl
@@ -55,17 +57,19 @@ A value matches the TLA+ values whose JSON forms it has, as `warpspec check --js
 | an array | a sequence, or a function on `1..n`, with these elements in order; or a set of these elements in any order, repeats ignored (two arrays are repeats when they match the same element, so `[[1, 2], [2, 1]]` is `{{1, 2}}`); or, when every element is a `[key, value]` pair, a function with exactly these pairs |
 | an object | a record with exactly these fields, a function whose domain prints as these keys (integers in decimal, Booleans as `TRUE` and `FALSE`, strings and model values as themselves), or a sequence whose indices print as these keys |
 | `{"#tup": [...]}` | a sequence or a function on `1..n` only |
-| `{"#set": [...]}` | a set only |
+| `{"#set": [...]}` | a set only. Repeated entries can match distinct members with the same JSON spelling, such as the string `"a"` and the model value `a` |
 | `{"#map": [[k, v], ...]}` | a function (or a record or sequence) with exactly these pairs, for keys an object cannot hold. Each pair must match a distinct entry, even when a string and a model value have the same JSON spelling |
 | `{"#bigint": "123"}` | that integer |
 
 The `#` forms are the [Informal Trace Format](https://apalache-mc.org/docs/adr/015adr-trace.html)'s. Only an object whose one key is `#set`, `#tup` or `#map` holding an array, or `#bigint` holding a string, is read as one. Any other key starting with `#` is a plain field or key, as is a tag holding anything else: `check --json` writes the function `"#set" :> 1` as `{"#set": 1}`. Sets and records compare in any order, nested ones included. Numbers with a fraction or beyond 64 bits, and `null`, are refused.
 
+An infinite set or a function on an infinite domain cannot match a finite JSON value. The interpreter can still match another state or an observation that omits the variable. Mismatch reports show `Nat` for the natural numbers and `<function>` for a function whose text is unavailable.
+
 ### Action names
 
-An action is named as TLC names the actions of `Next` and as counterexamples print them. `Send` matches every step `Send` takes, and the call `Send(p1,0)` only the step with those arguments, where TLC splits `Next` into one action per constant argument. TLC splits `Next` no further than an `\E` over a set known only at run time: in KeyValueStore, `\E t \in tx : CloseTx(t)` is part of the action `Next`, not an action `CloseTx`, while `\E t \in TxId : OpenTx(t)` gives `OpenTx(t1)`, `OpenTx(t2)` and `OpenTx(t3)`. The error for an unknown action lists the names the spec has.
+An action is named as TLC names the actions of `Next` and as counterexamples print them. `Send` matches every step `Send` takes, and the call `Send(p1, 0)` only the step with those arguments, where TLC splits `Next` into one action per constant argument. TLC splits `Next` no further than an `\E` over a set known only at run time: in KeyValueStore, `\E t \in tx : CloseTx(t)` is part of the action `Next`, not an action `CloseTx`, while `\E t \in TxId : OpenTx(t)` gives `OpenTx(t1)`, `OpenTx(t2)` and `OpenTx(t3)`. The error for an unknown action lists the names the spec has.
 
-The first line is matched against `Init`, so an action it names is not checked, with a note saying so.
+For example, `{"x": 1, "action": "Step(1)"}` selects the call with argument 1. The matching behavior shows `"action": "Step"` and `"call": "Step(1)"`. The first line is matched against `Init`, so an action it names is not checked, with a note saying so.
 
 ## Matching
 
@@ -78,7 +82,7 @@ Successors the `CONSTRAINT` prunes never match, as they are not states of the mo
 
 A spec that calls TLC's runtime operators runs as `check` runs it. The `ASSUMEs`' and `Init`'s register writes (`TLCSet`) happen before the first line is matched, and nothing the spec prints is shown. `TLCGet("level")` is the length of the behavior up to the state, counting hidden steps but not stuttering ones, with `Init`'s states at level 1, so a `CONSTRAINT` on the level bounds the log as it bounds the search. A state reached at two levels is matched at each. A spec that writes registers in `Next` reads the values left by the order in which `conform` explores the steps. This order can differ from the system’s or TLC’s order. The matcher keeps a shortest path to each state for each outcome, so a later observation can distinguish a clean path from one that failed a check.
 
-`--max-frontier N` (default 2^20) bounds the states one line may match and the states one hidden step may reach; past it the command stops with exit code 1, as a log that observes too little, or too many hidden steps, makes the search as large as the model's.
+`--max-frontier N` (default 2^20) limits the number of distinct states one line may match or one hidden step may reach. Duplicate initial states count once for this limit and for `init_states` in a mismatch report. The command stops with exit code 1 if the count exceeds the limit.
 
 ## Checks along the log
 

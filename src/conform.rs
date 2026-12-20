@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::{
-    self, CompileOptions, CompileRequest, CompileTarget, EffectGrant, lower::LowerError,
+    self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+    lower::LowerError, types::GenerationLimit,
 };
 use warpspec_host::conform::{Match, MatchOptions, observe::RawLog};
 use warpspec_interp::{
@@ -273,6 +274,7 @@ impl Conformance<Run> {
                 Ok(*conform)
             }
             Self::LogError { log_error } => Err(Failure::usage(log_error)),
+            Self::Incomplete { message } => Err(Failure::declined(message)),
             Self::Limit { message } => Err(Failure {
                 kind: StopKind::Capacity,
                 message,
@@ -615,6 +617,15 @@ impl Execution {
         let input = snap.compiler_input(request).map_err(Failure::declined)?;
         let package = pipeline::compile(&input, flags).map_err(|e| match e {
             LowerError::Internal(e) => Failure::runner(e),
+            LowerError::Declined(
+                d @ DeclineReason::Budget {
+                    limit: GenerationLimit::Requested(_),
+                    ..
+                },
+            ) => Stop::Limit(d.to_string()).into(),
+            LowerError::Declined(DeclineReason::ResourceLimit { stop, .. }) if cpu != Cpu::Auto => {
+                Stop::Limit(stop.to_string()).into()
+            }
             LowerError::Declined(d) => Failure::declined(d),
         })?;
         let model = package

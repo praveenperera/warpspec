@@ -1545,3 +1545,255 @@ fn a_false_assumption_stops_before_matching_or_selecting_an_engine() {
         assert!(v["cpu_backend"].is_null() && v["matched"].is_null());
     }
 }
+
+const CPU_SELECTIONS: [&str; 4] = [harness::AUTO_COLD, "interp", "jit", "rustc"];
+
+fn case(
+    dir: &Path,
+    body: &str,
+    config: &str,
+    lines: &[&str],
+    flags: &[&str],
+    backend: &str,
+) -> (i32, Value) {
+    let spec = dir.join("Observation.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        format!("---- MODULE Observation ----\n{body}\n====\n"),
+    )
+    .unwrap();
+    std::fs::write(&cfg, format!("INIT Init\nNEXT Next\n{config}\n")).unwrap();
+    let (code, report) = conform_json(
+        [spec.to_str().unwrap(), cfg.to_str().unwrap()],
+        &log(dir, "observed.jsonl", lines),
+        &[&["--cpu-backend", backend][..], flags].concat(),
+    );
+    let code = code.unwrap();
+    assert_eq!(report["exit_code"], code, "{backend}: {report}");
+    (code, report)
+}
+
+fn assert_stop(code: i32, report: &Value, kind: &str) {
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["verdict"], "error", "{report}");
+    assert_eq!(report["error"]["kind"], kind, "{report}");
+    for key in [
+        "matched",
+        "frontier",
+        "explored",
+        "mismatch",
+        "violation",
+        "behavior",
+    ] {
+        assert!(report.get(key).is_none(), "{key}: {report}");
+    }
+}
+
+#[test]
+fn incomplete_compiled_checks_cannot_decide_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    // the dynamic singleton needs a set member absent from the compiled universe
+    for (body, config, frontier) in [
+        (
+            "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == {x} /= {}",
+            "INVARIANT Inv",
+            1,
+        ),
+        (
+            r"VARIABLE x
+Init == x = 0
+Next == {x} /= {} /\ x' = 1",
+            "",
+            1,
+        ),
+        (
+            r"VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == (x' = 1 /\ y' = 1) \/ ({x} /= {} /\ x' = 1 /\ y' = 0)
+Inv == y = 0",
+            "INVARIANT Inv",
+            2,
+        ),
+    ] {
+        for backend in CPU_SELECTIONS {
+            let (code, v) = case(
+                dir.path(),
+                body,
+                config,
+                &[r#"{"x":0}"#, r#"{"x":1}"#],
+                &["--behavior"],
+                backend,
+            );
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(v["cpu_backend"], backend, "{v}");
+                assert_stop(code, &v, "generation");
+            } else {
+                assert_eq!(code, 0, "{backend}: {v}");
+                assert_eq!(v["cpu_backend"], "interp");
+                assert_eq!(v["verdict"], "conforms");
+                assert_eq!(v["matched"], 2);
+                assert_eq!(v["frontier"], frontier);
+                assert_eq!(v["behavior"][1]["vars"]["x"], 1);
+                if frontier == 2 {
+                    assert_eq!(v["behavior"][1]["vars"]["y"], 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_successor_is_not_a_transition_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    for backend in CPU_SELECTIONS {
+        let (code, v) = case(
+            dir.path(),
+            r"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1 \div x",
+            "",
+            &[r#"{"x":0}"#, r#"{"x":1}"#],
+            &[],
+            backend,
+        );
+        assert_stop(code, &v, "generation");
+        assert_eq!(
+            v["cpu_backend"],
+            if backend == harness::AUTO_COLD {
+                "interp"
+            } else {
+                backend
+            }
+        );
+    }
+}
+
+#[test]
+fn distinct_initial_states_and_parameterized_calls_match_on_every_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = r"VARIABLE x
+Init == x = 0 \/ x = 0
+Step(p) == x' = p
+Next == \E p \in {1, 2}: Step(p)";
+    for backend in CPU_SELECTIONS {
+        let run = |lines: &[&str]| {
+            case(
+                dir.path(),
+                model,
+                "",
+                lines,
+                &["--max-frontier", "1", "--behavior"],
+                backend,
+            )
+        };
+        let (code, v) = run(&[r#"{"x":0}"#, r#"{"x":1,"action":"Step(1)"}"#]);
+        assert_eq!(code, 0, "{backend}: {v}");
+        assert_eq!(
+            v["cpu_backend"],
+            if backend == harness::AUTO_COLD {
+                "jit"
+            } else {
+                backend
+            }
+        );
+        assert_eq!(v["verdict"], "conforms");
+        assert_eq!(v["matched"], 2);
+        assert_eq!(v["frontier_max"], 1);
+        assert_eq!(v["behavior"][1]["action"], "Step");
+        assert_eq!(v["behavior"][1]["call"], "Step(1)");
+        let (code, v) = run(&[r#"{"x":1}"#]);
+        assert_eq!(code, 20, "{backend}: {v}");
+        assert_eq!(v["verdict"], "init_mismatch");
+        assert_eq!(v["mismatch"]["init_states"], 1);
+        assert_eq!(v["mismatch"]["nearest"][0]["state"]["vars"]["x"], 0);
+        let (code, v) = run(&[r#"{"x":0}"#, r#"{"x":2,"action":"Step(1)"}"#]);
+        assert_eq!(code, 21, "{backend}: {v}");
+        assert_eq!(v["mismatch"]["nearest"][0]["call"], "Step(1)");
+    }
+}
+
+#[test]
+fn unenumerable_observations_are_nonmatches_and_have_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    for (init, line, shown) in [
+        (r"x \in {0, Nat}", r#"{"x":0}"#, None),
+        ("x = Nat", r#"{"x":[]}"#, Some("Nat")),
+        (r"x = [n \in Nat |-> n]", r#"{"x":{}}"#, Some("<function>")),
+    ] {
+        let model = format!("EXTENDS Naturals\nVARIABLE x\nInit == {init}\nNext == x' = x");
+        for backend in CPU_SELECTIONS {
+            let (code, v) = case(dir.path(), &model, "", &[line], &[], backend);
+            if matches!(backend, "jit" | "rustc") {
+                assert_stop(code, &v, "generation");
+                continue;
+            }
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            if let Some(text) = shown {
+                assert_eq!(code, 20, "{v}");
+                assert_eq!(v["verdict"], "init_mismatch");
+                let diff = &v["mismatch"]["nearest"][0]["diff"][0];
+                assert_eq!(diff["var"], "x");
+                assert_eq!(diff["actual_tla"], text);
+                assert_eq!(diff["actual"], text);
+            } else {
+                assert_eq!(code, 0, "{v}");
+                assert_eq!(v["verdict"], "conforms");
+                assert_eq!(v["frontier"], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_json_members_can_denote_distinct_set_elements() {
+    let dir = tempfile::tempdir().unwrap();
+    for (model, config, line) in [
+        (
+            r#"CONSTANT a
+VARIABLE x
+Init == x = {"a", a}
+Next == x' = x"#,
+            "CONSTANT a = a",
+            r##"{"x":{"#set":["a","a"]}}"##,
+        ),
+        (
+            "VARIABLE x\nInit == x = {<<1>>, {1}}\nNext == x' = x",
+            "",
+            r##"{"x":{"#set":[[1],[1]]}}"##,
+        ),
+    ] {
+        for backend in CPU_SELECTIONS {
+            let (code, v) = case(dir.path(), model, config, &[line], &[], backend);
+            if matches!(backend, "jit" | "rustc") {
+                assert_stop(code, &v, "generation");
+            } else {
+                assert_eq!(code, 0, "{v}");
+                assert_eq!(v["verdict"], "conforms");
+                assert_eq!(v["matched"], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_explicit_compiler_budget_stops_automatic_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    for backend in CPU_SELECTIONS {
+        let (code, v) = case(
+            dir.path(),
+            "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1",
+            "",
+            &[r#"{"x":0}"#],
+            &["--max-temps", "1"],
+            backend,
+        );
+        if backend == "interp" {
+            assert_eq!(code, 0, "{v}");
+            assert_eq!(v["matched"], 1);
+        } else {
+            assert_stop(code, &v, "capacity");
+        }
+    }
+}
