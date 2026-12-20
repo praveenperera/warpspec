@@ -413,9 +413,11 @@ fn run(
                 _ => Run::Declined(e.to_string()),
             })?;
             output.start(Path::Compiled(engine));
+            let exit = jit
+                .search()
+                .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))?;
             output.cached(used);
-            jit.search()
-                .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))
+            Ok(exit)
         }
         Engine::Rustc => {
             let source =
@@ -426,9 +428,9 @@ fn run(
             let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
             if let Some(keyed) = keyed.filter(|k| k.keeps_runners()) {
                 let held = keyed.runner(&source).map_err(failed)?;
-                let exit = held.runner.run(&cwd);
+                let exit = held.runner.run(&cwd).map_err(failed)?;
                 output.cached(Some(held.code.clone()));
-                return exit.map_err(failed);
+                return Ok(exit);
             }
             // a runner nothing keeps runs from a directory of its own, which no other check
             // building the same code can remove or replace while it runs

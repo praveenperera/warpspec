@@ -29,6 +29,9 @@ pub(crate) enum PinError {
     Locate(String),
     /// The file at `path` is no longer the binary this process runs
     Replaced(PathBuf),
+    /// The install directory's upgrade lock exists or can be made but could not be held, so
+    /// nothing keeps an upgrade from replacing this warpspec while the run writes
+    Lock { path: PathBuf, why: String },
     /// This platform has no way to tell whether the file at its path is the binary this
     /// process runs, so no run can rule out a replaced one
     Unverifiable,
@@ -43,6 +46,10 @@ impl PinError {
                 "{} was replaced before this check acquired the upgrade lock, so this warpspec no longer matches the installed binary",
                 path.display()
             ),
+            Self::Lock { path, why } => format!(
+                "hold the upgrade lock {} shared: {why}",
+                path.display()
+            ),
             Self::Unverifiable => "this platform cannot confirm the running warpspec is the installed binary, so it cannot run checks safely beside `warpspec upgrade`".into(),
         }
     }
@@ -50,7 +57,7 @@ impl PinError {
     /// What the user can do about it
     pub(crate) fn hint(&self) -> Option<&'static str> {
         match self {
-            Self::Locate(_) | Self::Unverifiable => None,
+            Self::Locate(_) | Self::Lock { .. } | Self::Unverifiable => None,
             Self::Replaced(_) => Some("run the check again with the installed warpspec"),
         }
     }
@@ -76,12 +83,26 @@ impl Pinned {
             return Err(PinError::Unverifiable);
         }
         let exe = std::env::current_exe().map_err(|e| PinError::Locate(e.to_string()))?;
-        let path = std::path::absolute(&exe)
-            .map_err(|e| PinError::Locate(format!("{}: {e}", exe.display())))?;
+        Self::at(&exe)
+    }
+
+    /// Pins the executable this process was started as through `exe`, a path that may pass
+    /// through symlinks
+    fn at(exe: &Path) -> Result<Self, PinError> {
+        // `warpspec upgrade` replaces and locks the file the links lead to, so the pin holds
+        // that file's directory, as `upgrade`'s install does; a path that no longer resolves,
+        // as Linux reports a deleted executable, was replaced
+        let path = std::fs::canonicalize(exe).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => PinError::Replaced(exe.to_owned()),
+            _ => PinError::Locate(format!("{}: {e}", exe.display())),
+        })?;
         let before = Identity::of(&path);
         // taken before the file is checked, so an upgrade either finished first and is found
         // below or waits until this run drops the hold
-        let hold = path.parent().and_then(hold_shared);
+        let hold = match path.parent() {
+            Some(dir) => hold_shared(dir)?,
+            None => None,
+        };
         let unchanged = before.is_some() && Identity::of(&path) == before;
         if unchanged && matches_running_exe(&path) {
             Ok(Self { _hold: hold })
@@ -117,18 +138,40 @@ impl Identity {
     }
 }
 
-/// A shared lock on `dir`'s upgrade lock file, created if missing; none when the file cannot
-/// be opened, created or locked
-fn hold_shared(dir: &Path) -> Option<File> {
-    let file = std::fs::OpenOptions::new()
+/// A shared lock on `dir`'s upgrade lock file, created if missing; none only in a read-only
+/// install, where the file cannot be created and does not exist, so no `warpspec upgrade` can
+/// lock it either. Any other failure to open or lock it is an error, so a run never goes on
+/// unpinned beside an upgrade that can still lock the directory
+fn hold_shared(dir: &Path) -> Result<Option<File>, PinError> {
+    use std::io::ErrorKind;
+    let path = dir.join(UPGRADE_LOCK);
+    let failed = |e: std::io::Error| PinError::Lock {
+        path: path.clone(),
+        why: e.to_string(),
+    };
+    let file = match std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join(UPGRADE_LOCK))
-        .or_else(|_| File::open(dir.join(UPGRADE_LOCK)))
-        .ok()?;
-    file.lock_shared().ok()?;
-    Some(file)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            match File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(failed(e)),
+            }
+        }
+        Err(e) => return Err(failed(e)),
+    };
+    file.lock_shared().map_err(failed)?;
+    Ok(Some(file))
 }
 
 /// Whether [`matches_running_exe`] can tell anything on this platform
@@ -325,8 +368,13 @@ fn matches_running_exe(exe: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// Held by each test that pins the test binary, since they all lock its directory and
+    /// assert who else holds that lock
+    static BINARY_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn the_test_binary_pins_itself_and_holds_the_lock_shared() {
+        let _serial = BINARY_DIR.lock().unwrap_or_else(|e| e.into_inner());
         let pinned = Pinned::acquire().expect("the running test binary is the file at its path");
         let dir = std::env::current_exe().unwrap();
         let lock = File::open(dir.parent().unwrap().join(UPGRADE_LOCK)).unwrap();
@@ -340,6 +388,49 @@ mod tests {
         lock.unlock().unwrap();
         drop(pinned);
         lock.try_lock().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_executable_holds_the_lock_upgrade_takes() {
+        let _serial = BINARY_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("warpspec");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        let pinned = Pinned::at(&link).expect("the link leads to the running test binary");
+        // `warpspec upgrade` locks the directory of the file the link leads to
+        assert!(!links.path().join(UPGRADE_LOCK).exists());
+        let lock = File::open(exe.parent().unwrap().join(UPGRADE_LOCK)).unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(pinned);
+        lock.try_lock().unwrap();
+    }
+
+    #[test]
+    fn a_missing_executable_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("warpspec (deleted)");
+        assert!(matches!(
+            Pinned::at(&gone),
+            Err(PinError::Replaced(path)) if path == gone
+        ));
+    }
+
+    #[test]
+    fn an_upgrade_lock_that_cannot_be_held_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(UPGRADE_LOCK)).unwrap();
+        assert!(matches!(
+            hold_shared(dir.path()),
+            Err(PinError::Lock { path, .. }) if path == dir.path().join(UPGRADE_LOCK)
+        ));
+        let writable = tempfile::tempdir().unwrap();
+        assert!(hold_shared(writable.path()).unwrap().is_some());
+        assert!(writable.path().join(UPGRADE_LOCK).is_file());
     }
 
     #[test]

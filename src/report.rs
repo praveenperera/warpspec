@@ -45,10 +45,13 @@ impl Output {
     pub(crate) fn start(&mut self, path: Path) {
         self.start_at(path, Instant::now());
     }
+    /// Starts the run that answers the check; a new path drops any cache entry an earlier
+    /// path recorded, since that path's code answers nothing
     pub(crate) fn start_at(&mut self, path: Path, started: Instant) {
         self.path = Some((path, started));
+        self.cache = None;
     }
-    /// Records the cache entry the compiled code came from
+    /// Records the cache entry the compiled code came from, once its runner has exited
     pub(crate) fn cached(&mut self, code: Option<crate::cache::CodeUse>) {
         self.cache = code;
     }
@@ -114,6 +117,14 @@ impl Output {
         }
     }
 
+    /// The cache entry an answer's code came from; a stopped check reports none
+    fn cache_entry(&self) -> Value {
+        self.cache.as_ref().map_or(Value::Null, |c| {
+            // the pipeline compiles the model on every check, so only its code is ever cached
+            json!({"key":c.key.to_string(),"inputs_hit":false,"hit":c.hit,"dir":c.dir})
+        })
+    }
+
     fn envelope(&self, result: &str, code: u8, prints: &[Vec<String>]) -> Value {
         let mut out = json!({
             "tool":"warpspec","version":env!("CARGO_PKG_VERSION"),"schema_version":1,
@@ -125,11 +136,6 @@ impl Output {
             "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
             "total_s":self.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
         });
-        if let Some(c) = &self.cache {
-            // the pipeline compiles the model on every check, so only its code is ever cached
-            out["cache"] =
-                json!({"key":c.key.to_string(),"inputs_hit":false,"hit":c.hit,"dir":c.dir});
-        }
         if let Some(r) = &self.request {
             out["spec"] = json!(r.spec);
             out["cfg"] = json!(r.cfg);
@@ -183,5 +189,49 @@ fn lines(prints: &[Vec<String>]) -> Vec<String> {
 impl Completion {
     pub(crate) fn finished(result: warpspec_interp::FinalReport) -> Self {
         Self::Answer(Box::new(Answer::finished(result)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::{CodeUse, key::Key};
+
+    /// Every interpreter fallback starts a new path, which drops the entry the JIT recorded,
+    /// and a stopped report names no entry even while the compiled path holds one
+    #[test]
+    fn only_the_answering_path_names_its_cache_entry() {
+        let mut output = Output {
+            json: true,
+            request: Some(Invocation {
+                spec: "S.tla".into(),
+                cfg: "S.cfg".into(),
+                mode: "exhaustive",
+                workers: 1,
+                requested: "CPU (auto)".into(),
+                started: Instant::now(),
+            }),
+            ..Default::default()
+        };
+        let key = "a".repeat(64);
+        output.start(Path::Compiled(Engine::Jit));
+        output.cached(Some(CodeUse {
+            key: Key::parse(&key).unwrap(),
+            hit: true,
+            dir: "/cache/v1/code".into(),
+        }));
+        assert_eq!(
+            output.cache_entry(),
+            json!({"key":key,"inputs_hit":false,"hit":true,"dir":"/cache/v1/code"})
+        );
+        let stopped = output.envelope("stopped", 1, &[]);
+        assert_eq!(stopped["cpu_backend"], "jit");
+        assert!(stopped["cache"].is_null(), "{stopped}");
+
+        output.start(Path::Fallback("the JIT runner stopped".into()));
+        assert!(output.cache_entry().is_null());
+        let answered = output.envelope("ok", 0, &[]);
+        assert_eq!(answered["cpu_backend"], "interp");
+        assert!(answered["cache"].is_null(), "{answered}");
     }
 }

@@ -84,6 +84,7 @@
     },
     "model": { "type": ["string", "null"], "description": "A one-line summary of the generated model" },
     "cache": {
+      "description": "The cache entry the answer's compiled code came from; null when the check cached nothing, when the interpreter answered, and on every stopped report",
       "oneOf": [
         { "type": "null" },
         {

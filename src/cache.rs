@@ -176,6 +176,12 @@ impl Store {
         })
     }
 
+    /// Whether rustc runners and their shared build directory may be kept: a cache limit of
+    /// 0 keeps nothing under the cache directory
+    pub(crate) fn keeps_runners(&self) -> bool {
+        self.limits.limit != CacheLimit::Bytes(0)
+    }
+
     /// The cache a check reads and writes, none under `--no-cache`; the pin keeps an upgrade
     /// from replacing this warpspec while the check writes there
     pub(crate) fn for_check(request: &Request, _pinned: &Pinned) -> Result<Option<Self>> {
@@ -254,9 +260,9 @@ impl Keyed<'_> {
         Some((artifact, code))
     }
 
-    /// Whether rustc runners may be kept: a cache limit of 0 keeps nothing
+    /// Whether rustc runners may be kept ([`Store::keeps_runners`])
     pub(crate) fn keeps_runners(&self) -> bool {
-        self.store.limits.limit != CacheLimit::Bytes(0)
+        self.store.keeps_runners()
     }
 
     /// The runner of `source`, from the cache or built under the cache's shared target
@@ -280,34 +286,56 @@ impl Keyed<'_> {
             written: (!hit).then_some(store),
             guard: Some(guard),
         };
-        if read_text(&dir, MODEL_MARKER).is_some_and(|m| m == marker)
-            && let Some(bytes) = read_bytes(&dir, &exe)
-            && read_text(&dir, RUNNER_STAMP)
-                .is_some_and(|s| s == runner_stamp(&self.key, source.label(), &bytes))
-        {
+        let path = dir.path().join(&exe);
+        // a complete entry is one whose stamp names this key, this model and the runner's bytes
+        let stamped = || {
+            read_text(&dir, MODEL_MARKER).is_some_and(|m| m == marker)
+                && read_bytes(&dir, &exe).is_some_and(|bytes| {
+                    read_text(&dir, RUNNER_STAMP)
+                        .is_some_and(|s| s == runner_stamp(&self.key, source.label(), &bytes))
+                })
+        };
+        if stamped() {
             warpspec_cachefile::touch_if_stale(&dir.open_regular(&exe)?);
-            return Ok(held(source.runner_at(dir.path().join(&exe)), true));
+            return Ok(held(source.runner_at(path), true));
         }
-        // an entry is warpspec's by its stamp; a directory of this name without one is not
-        if !dir.create_dir()? && read_text(&dir, MODEL_MARKER).is_none_or(|m| m != marker) {
-            return Err(eyre!(
-                "{} is not a warpspec runner directory",
-                dir.path().display()
-            ));
-        }
-        dir.write_atomic(MODEL_MARKER, marker.as_bytes(), Replace::Any)?;
         let work = RunnerDir::open(Some(store))?;
-        let runner = source.build_into(work.path(), |built, _| {
-            dir.copy_atomic(built, &exe, Replace::Any)?;
-            Ok(dir.path().join(&exe))
-        })?;
-        let bytes = read_bytes(&dir, &exe).ok_or_else(|| eyre!("read the cached runner"))?;
-        dir.write_atomic(
-            RUNNER_STAMP,
-            runner_stamp(&self.key, source.label(), &bytes).as_bytes(),
-            Replace::Any,
+        // every check building this key shares the build lock, which spans claiming the entry,
+        // building and stamping, so a check that lost the race reuses the winner's runner
+        // rather than replace it under a running check or stamp bytes it did not write
+        let built = source.build_or_reuse(
+            work.path(),
+            || {
+                // an entry is warpspec's by its stamp; a directory of this name without one is not
+                if !dir.create_dir()? && read_text(&dir, MODEL_MARKER).is_none_or(|m| m != marker) {
+                    return Err(eyre!(
+                        "{} is not a warpspec runner directory",
+                        dir.path().display()
+                    ));
+                }
+                if stamped() {
+                    return Ok(Some(path.clone()));
+                }
+                dir.write_atomic(MODEL_MARKER, marker.as_bytes(), Replace::Any)?;
+                Ok(None)
+            },
+            |built, _| {
+                dir.copy_atomic(built, &exe, Replace::Any)?;
+                // the stamp hashes the bytes the entry holds, not the ones cargo wrote
+                let bytes =
+                    read_bytes(&dir, &exe).ok_or_else(|| eyre!("read the cached runner"))?;
+                dir.write_atomic(
+                    RUNNER_STAMP,
+                    runner_stamp(&self.key, source.label(), &bytes).as_bytes(),
+                    Replace::Any,
+                )?;
+                Ok(path.clone())
+            },
         )?;
-        Ok(held(runner, false))
+        Ok(match built {
+            rustc::Built::Reused(runner) => held(runner, true),
+            rustc::Built::Compiled(runner) => held(runner, false),
+        })
     }
 }
 
@@ -405,8 +433,10 @@ pub(crate) enum RunnerDir {
 }
 
 impl RunnerDir {
+    /// The shared build directory of `store`, or a temporary one when there is no store or
+    /// it keeps no runners ([`Store::keeps_runners`])
     pub(crate) fn open(store: Option<&Store>) -> Result<Self> {
-        let Some(store) = store else {
+        let Some(store) = store.filter(|s| s.keeps_runners()) else {
             return Ok(Self::Temporary(tempfile::tempdir()?));
         };
         let root = &store.root;
@@ -414,6 +444,10 @@ impl RunnerDir {
         let name = crate::runner::runtime::Tree::hash();
         let dir = CacheDir::under(root, Path::new("v1/targets").join(name));
         let (marker, stamp) = eviction::target_stamp(name);
+        // creating the directory and stamping it is one step to every other check, so none
+        // finds it created but not yet stamped and refuses it as not warpspec's
+        let creating = CacheDir::under(root, "v1").open_or_create_lock("targets.lock")?;
+        creating.lock()?;
         if dir.create_dir()? {
             dir.write_atomic(marker, stamp.as_bytes(), Replace::Any)?;
         } else {

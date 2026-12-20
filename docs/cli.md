@@ -195,7 +195,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--gpu-report` | Report whether the GPU can check the spec, and every reason it cannot, without checking it ([above](#can-it-run-on-the-gpu)) |
 | `--json` | Print one JSON object on stdout ([schema](schema/check-v1.json)) |
 | `--quiet`, `-q` | Print no notes and no live progress on stderr |
-| `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache` | Select the [cache](#warpspec-cache), set its size limit, or bypass it. With `--no-cache`, the rustc runner builds in a temporary directory. |
+| `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache` | Select the [cache](#warpspec-cache), set its size limit, or bypass it. With `--no-cache` or a limit of 0, the rustc runner builds in a temporary directory and nothing is kept. |
 
 ## `warpspec gen`
 

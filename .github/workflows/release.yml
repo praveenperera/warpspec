@@ -491,8 +491,8 @@ jobs:
 
       # the archived binaries check the skill's example and a violating spec from a
       # directory outside the checkout, so a release never ships a warpspec that can't
-      # find its generator; the default CPU check runs on the tier-0 interpreter and
-      # --cpu-backend jit on the Cranelift JIT, neither falling back to rustc
+      # find its generator; the default CPU check picks its backend itself, so only its
+      # answer is checked, while --cpu-backend interp and jit must each report that backend
       - name: Check specs with the archived binaries
         shell: bash
         run: |

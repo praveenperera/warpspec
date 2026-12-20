@@ -18,7 +18,8 @@ impl std::fmt::Display for Key {
     }
 }
 impl Key {
-    pub(super) fn parse(name: &str) -> Option<Self> {
+    /// The key a cache file name gives, when it is one: 64 hex digits
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         (name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Self(name.into()))
     }
     pub(crate) fn bytes(&self) -> &[u8] {

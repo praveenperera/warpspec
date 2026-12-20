@@ -15,7 +15,6 @@ mod settled;
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::process::Command;
 
 use runner::runtime::Tree;
 use runner::rustc::{self, Refused};
@@ -279,6 +278,7 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
 /// A runner built for a four-state ring, a model of its own, inside its own work directory,
 /// for a request under `model` when given or else the run's own identity, which each startup
 /// numbers anew
+#[cfg(unix)]
 fn ring_runner(work: &Path, dir: &Path, model: Option<&Request>) -> rustc::Runner {
     let fixture = dir.join("Ring.tla");
     let config = dir.join("Ring.cfg");
@@ -320,6 +320,7 @@ fn ring_runner(work: &Path, dir: &Path, model: Option<&Request>) -> rustc::Runne
 #[test]
 fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
     let work = work_dir();
     let dir = tempfile::tempdir().unwrap();
     let runner = ring_runner(work.path(), dir.path(), None);

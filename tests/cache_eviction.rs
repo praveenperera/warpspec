@@ -1,11 +1,170 @@
+#[path = "support/harness.rs"]
+mod harness;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    process::Command,
+    path::Path,
+    process::{Command, Stdio},
     time::{Duration, SystemTime},
 };
 use warpspec_cuda::compile::{CUBIN_CACHE_MAGIC, PTX_CACHE_HEADER};
+
+const LOCK: &str = "skills/warpspec/examples/Lock.tla";
+
+/// The exit code and JSON report of a CPU check of `spec` with `args`, caching under `cache`
+fn check_cached(spec: &str, cache: &Path, args: &[&str]) -> (Option<i32>, Value) {
+    let out = harness::warpspec(&["check", spec, "--cpu", "--json", "--threads", "1"])
+        .args(args)
+        .arg("--cache-dir")
+        .arg(cache)
+        .output()
+        .unwrap();
+    (out.status.code(), harness::json(&out))
+}
+
+/// A cache limit of 0 keeps nothing, so a rustc check builds its runner in a directory of
+/// its own and leaves neither the shared build area nor a runner entry under the cache
+#[test]
+fn a_zero_cache_limit_keeps_no_rustc_build_or_runner() {
+    for (flag, env) in [(true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let mut cmd = harness::warpspec(&[
+            "check",
+            LOCK,
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--json",
+            "--threads",
+            "1",
+        ]);
+        cmd.arg("--cache-dir").arg(&cache);
+        if flag {
+            cmd.args(["--cache-max", "0"]);
+        }
+        if env {
+            cmd.env("WARPSPEC_CACHE_MAX", "0");
+        }
+        let out = cmd.output().unwrap();
+        let v = harness::json(&out);
+        assert_eq!(out.status.code(), Some(0), "flag {flag}: {v}");
+        assert_eq!(v["cpu_backend"], "rustc", "{v}");
+        assert_eq!(v["stats"]["distinct"], 20, "{v}");
+        assert!(v["cache"].is_null(), "{v}");
+        for area in ["v1/targets", "v1/models"] {
+            assert!(
+                !cache.join(area).exists(),
+                "flag {flag}: {area} was written"
+            );
+        }
+    }
+}
+
+/// Two cold rustc checks of one model race for its cache entry: one builds and stamps the
+/// runner, the other waits on the build and runs that runner rather than replace it
+#[test]
+fn racing_cold_rustc_checks_share_one_stamped_runner() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let spawn = || {
+        harness::warpspec(&[
+            "check",
+            LOCK,
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--json",
+            "--threads",
+            "1",
+        ])
+        .arg("--cache-dir")
+        .arg(&cache)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+    };
+    let racers = [spawn(), spawn()];
+    let reports: Vec<Value> = racers
+        .into_iter()
+        .map(|child| {
+            let out = child.wait_with_output().unwrap();
+            let v = harness::json(&out);
+            assert_eq!(out.status.code(), Some(0), "{v}");
+            assert_eq!(v["cpu_backend"], "rustc", "{v}");
+            assert_eq!(v["stats"]["distinct"], 20, "{v}");
+            assert_eq!(v["stats"]["generated"], 49, "{v}");
+            v
+        })
+        .collect();
+    let mut hits: Vec<bool> = reports
+        .iter()
+        .map(|v| v["cache"]["hit"].as_bool().expect("a cache entry"))
+        .collect();
+    hits.sort();
+    assert_eq!(hits, [false, true], "{reports:?}");
+    assert_eq!(reports[0]["cache"]["key"], reports[1]["cache"]["key"]);
+    assert_eq!(reports[0]["cache"]["dir"], reports[1]["cache"]["dir"]);
+    let entry = Path::new(reports[0]["cache"]["dir"].as_str().unwrap());
+    let stamp = fs::read_to_string(entry.join(".warpspec-runner")).unwrap();
+    assert!(stamp.starts_with("warpspec-runner\n"), "{stamp}");
+    let (code, warm) = check_cached(LOCK, &cache, &["--cpu-backend", "rustc"]);
+    assert_eq!(code, Some(0), "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(warm["cache"]["dir"], reports[0]["cache"]["dir"]);
+    assert_eq!(
+        fs::read_to_string(entry.join(".warpspec-runner")).unwrap(),
+        stamp
+    );
+}
+
+/// Only an answer names the cache entry its code came from: a check stopped after the JIT
+/// ran its search, cold or from the cache, reports none
+#[test]
+fn a_stop_after_the_jit_ran_reports_no_cache_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Seeded.tla");
+    fs::write(
+        &spec,
+        r#"---- MODULE Seeded ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Post == TLCGet("config").seed >= 0
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    let spec = spec.to_str().unwrap();
+    let cache = dir.path().join("cache");
+    for attempt in 0..2 {
+        let (code, stopped) = check_cached(spec, &cache, &["--cpu-backend", "jit"]);
+        assert_eq!(code, Some(1), "{attempt}: {stopped}");
+        assert_eq!(stopped["result"], "stopped", "{stopped}");
+        assert_eq!(stopped["error"]["reason"], "unsupported", "{stopped}");
+        assert_eq!(stopped["cpu_backend"], "jit", "{stopped}");
+        assert!(stopped["cache"].is_null(), "{attempt}: {stopped}");
+        // the JIT wrote its code on the first run and read it on the second
+        let images = fs::read_dir(cache.join("v1/code")).unwrap().count();
+        assert_eq!(images, 1, "{attempt}");
+    }
+    // an answer from that cache names its entry
+    let (code, ok) = check_cached(LOCK, &cache, &["--cpu-backend", "jit"]);
+    assert_eq!(code, Some(0), "{ok}");
+    assert_eq!(ok["cache"]["hit"], false, "{ok}");
+    let (code, ok) = check_cached(LOCK, &cache, &["--cpu-backend", "jit"]);
+    assert_eq!(code, Some(0), "{ok}");
+    assert_eq!(ok["cache"]["hit"], true, "{ok}");
+}
 
 #[test]
 fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {

@@ -30,7 +30,7 @@ use super::native::{Checks, Refusal};
 use super::runtime::Tree;
 
 /// The module the runner's one model is generated in; the host finds the model by the label
-/// `models!` gives it, the request's model
+/// `models!` gives it, the label of the code it was built from ([`Source::label`])
 const MODULE: &str = "user_spec";
 
 /// Why a package cannot become a standalone runner, found before any build starts
@@ -165,6 +165,20 @@ impl Source {
         work: &Path,
         keep: impl FnOnce(&Path, &Path) -> Result<PathBuf>,
     ) -> Result<Runner> {
+        match self.build_or_reuse(work, || Ok(None), keep)? {
+            Built::Reused(runner) | Built::Compiled(runner) => Ok(runner),
+        }
+    }
+
+    /// [`Self::build_into`], but first asks `reuse`, under the build lock, for a runner
+    /// another build already kept, and builds nothing when there is one; the lock spans
+    /// `reuse`, the build and `keep`, so no other build under `work` runs between them
+    pub fn build_or_reuse(
+        &self,
+        work: &Path,
+        reuse: impl FnOnce() -> Result<Option<PathBuf>>,
+        keep: impl FnOnce(&Path, &Path) -> Result<PathBuf>,
+    ) -> Result<Built> {
         let work = std::path::absolute(work).wrap_err("resolve the work directory")?;
         let tree = Tree::extract(&work)?;
         let target = work.join("target");
@@ -180,6 +194,9 @@ impl Source {
             .open(target.join(".warpspec-runner.lock"))
             .wrap_err("open the build lock")?;
         lock.lock().wrap_err("take the build lock")?;
+        if let Some(exe) = reuse()? {
+            return Ok(Built::Reused(self.runner_at(exe)));
+        }
         let model_dir = work.join("models").join(&self.label);
         fs::create_dir_all(&model_dir)
             .wrap_err_with(|| format!("create {}", model_dir.display()))?;
@@ -237,8 +254,17 @@ impl Source {
             .ok_or_else(|| eyre!("cargo reported no warpspec-host executable"))?;
         let exe = keep(&built, &model_dir)?;
         drop(lock);
-        Ok(self.runner_at(exe))
+        Ok(Built::Compiled(self.runner_at(exe)))
     }
+}
+
+/// How [`Source::build_or_reuse`] came by its runner
+#[derive(Debug)]
+pub enum Built {
+    /// Another build had already kept it, so cargo never ran
+    Reused(Runner),
+    /// Cargo built it and `keep` kept it
+    Compiled(Runner),
 }
 
 /// A built runner, which answers only the request it was prepared for

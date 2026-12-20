@@ -382,6 +382,7 @@ impl Answer {
         let no_trace = output.no_trace;
         if output.json {
             let mut out = output.envelope(result, code, &a.prints);
+            out["cache"] = output.cache_entry();
             out["notes"]
                 .as_array_mut()
                 .unwrap()
