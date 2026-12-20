@@ -121,7 +121,7 @@ pub(crate) struct Limits {
 }
 
 impl Store {
-    /// The compiler's kernel directory when caching is enabled and writable
+    /// The compiler's kernel directory, created on the first cache write
     pub(crate) fn cuda_cache(&self, compiler: crate::device::CudaCompiler) -> Option<CacheDir> {
         if self.limits.limit == CacheLimit::Bytes(0) {
             return None;
@@ -130,9 +130,7 @@ impl Store {
             crate::device::CudaCompiler::DirectPtx => "v1/ptx",
             crate::device::CudaCompiler::Nvrtc => "v1/cuda",
         };
-        let dir = CacheDir::under(&self.root, area);
-        dir.ensure_dir().ok()?;
-        Some(dir)
+        Some(CacheDir::under(&self.root, area))
     }
 
     pub(crate) fn for_check(request: &Request) -> Result<Option<Self>> {
@@ -241,5 +239,35 @@ impl RunnerDir {
             Self::Managed { path, .. } => path,
             Self::Temporary(dir) => dir.path(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::CudaCompiler;
+
+    #[test]
+    fn probing_cuda_caches_creates_no_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: dir.path().to_owned(),
+            spec: PathBuf::new(),
+            cfg: PathBuf::new(),
+            options: Default::default(),
+            limits: Limits::new(None, None),
+        };
+        for (compiler, area) in [
+            (CudaCompiler::DirectPtx, "v1/ptx"),
+            (CudaCompiler::Nvrtc, "v1/cuda"),
+        ] {
+            let cache = store.cuda_cache(compiler).unwrap();
+            assert_eq!(cache.path(), dir.path().join(area));
+            assert_eq!(
+                cache.open_regular("missing.cubin").unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        assert!(!dir.path().join("v1").exists());
     }
 }

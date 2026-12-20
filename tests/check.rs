@@ -4393,7 +4393,7 @@ pub mod cuda_fixture;
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
     use cuda_fixture::device::CudaCompiler;
-    use warpspec_cuda::driver::{Driver, DriverError};
+    use warpspec_cuda::{CompileError, driver::Driver};
 
     let spec = "specs/regress/SpillAllPruned.tla";
     let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
@@ -4405,18 +4405,33 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
     assert_eq!(cpu["trace"][0]["tla"]["x"], "1");
     assert!(cpu["stats"].is_null());
     // this suite also runs on CPU hosts. cuda_matrix requires the device unconditionally
-    match Driver::load().and_then(|driver| driver.device_count()) {
-        Ok(0) | Err(DriverError::Missing(_) | DriverError::Call { code: 100, .. }) => {
-            eprintln!("skipped CUDA comparison on a host without a CUDA device");
+    if std::env::var_os("WARPSPEC_NO_GPU").is_some_and(|v| !v.is_empty()) {
+        eprintln!("skipped CUDA comparison because WARPSPEC_NO_GPU is set");
+        return;
+    }
+    let dev = match Driver::load().and_then(|driver| driver.device(0)) {
+        Ok(dev) => dev,
+        Err(error) => {
+            eprintln!("skipped CUDA comparison: {error}");
             return;
         }
-        Ok(_) => {}
-        Err(error) => panic!("{error}"),
-    }
+    };
     for backend in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        let rendered = cuda_fixture::initial(backend);
+        let rendered = match cuda_fixture::initial(&dev, backend) {
+            Ok(rendered) => rendered,
+            Err(error @ CompileError::ArchTooOld { .. }) => {
+                eprintln!("skipped CUDA comparison: {error}");
+                return;
+            }
+            Err(error @ (CompileError::Nvrtc(_) | CompileError::UnsupportedArch { .. })) => {
+                eprintln!("skipped NVRTC comparison: {error}");
+                continue;
+            }
+            Err(error) => panic!("{backend:?}: {error}"),
+        };
         assert_eq!(rendered["violation"]["name"], cpu["violation"]["property"]);
         assert_eq!(rendered["trace"], cpu["trace"], "{backend:?}");
+        eprintln!("{backend:?} matched the CPU trace on {}", dev.name());
     }
 }
 

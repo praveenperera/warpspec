@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::Read;
 use std::time::Instant;
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, digest::Output};
 
 use crate::driver::{Device, DriverError, Image, Module};
 use warpspec_cachefile::{CacheDir, Replace};
@@ -561,12 +561,18 @@ fn capability(arch: &str) -> Option<u32> {
 type Cached = (Option<Vec<u8>>, Option<String>);
 
 // bind the bytes to the requested inputs even when a cache file was moved or truncated
-fn stamp(key: &str, bytes: &[u8]) -> [u8; 32] {
+fn stamp(key: &str, bytes: &[u8]) -> Output<Sha256> {
     Sha256::new()
         .chain_update(key)
         .chain_update(bytes)
         .finalize()
-        .into()
+}
+
+// the separator owns its newline so the original PTX round-trips with or without one
+const PTX_STAMP: &str = "\n// warpspec-sha256 ";
+
+fn ptx_stamp(key: &str, body: &str) -> String {
+    format!("{:x}", stamp(key, body.as_bytes()))
 }
 
 fn write_program(dir: &CacheDir, key: &str, cubin: Option<&[u8]>, ptx: Option<&str>) -> bool {
@@ -646,14 +652,16 @@ pub(crate) fn read_cached_with_prefix(
     let cubin = read_owned_kernel(dir, &format!("{key}.cubin"), true, |c| {
         let bytes = c.strip_prefix(CUBIN_CACHE_MAGIC)?;
         let (image, tag) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
-        (tag == stamp(key, image)).then(|| image.to_vec())
+        (tag == &stamp(key, image)[..]).then(|| image.to_vec())
     });
     let ptx = read_owned_kernel(dir, &format!("{key}.ptx"), false, |bytes| {
         let text = String::from_utf8(bytes).ok()?;
-        let body = text.strip_prefix(PTX_CACHE_HEADER)?;
-        ptx_prefix
-            .is_none_or(|prefix| body.starts_with(prefix))
-            .then(|| body.to_string())
+        let (body, tag) = text
+            .strip_prefix(PTX_CACHE_HEADER)?
+            .strip_suffix('\n')?
+            .rsplit_once(PTX_STAMP)?;
+        (ptx_prefix.is_none_or(|prefix| body.starts_with(prefix)) && tag == ptx_stamp(key, body))
+            .then(|| body.to_owned())
     });
     (cubin.is_some() || ptx.is_some()).then_some((cubin, ptx))
 }
@@ -720,7 +728,8 @@ pub(crate) fn write_kernels(
             write(format!("{key}.cubin"), &stamped, true)?;
         }
         if let Some(p) = ptx {
-            let stamped = format!("{PTX_CACHE_HEADER}{p}");
+            let tag = ptx_stamp(key, p);
+            let stamped = format!("{PTX_CACHE_HEADER}{p}{PTX_STAMP}{tag}\n");
             write(format!("{key}.ptx"), stamped.as_bytes(), false)?;
         }
         Ok(())
@@ -829,6 +838,34 @@ mod tests {
             assert!(read_program(&cache, &other).is_none());
         }
         assert_ne!(current(nvrtc("13.2")), current(nvrtc("13.1")));
+    }
+
+    #[test]
+    fn damaged_or_unstamped_ptx_is_rebuilt() {
+        let (model, _) = wide_model();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CacheDir::root(dir.path());
+        let build = || compile_direct(&model, "sm_89", Some(&cache)).unwrap();
+        let first = build();
+        let path = dir.path().join(format!("{}.ptx", first.key()));
+        let original = std::fs::read_to_string(&path).unwrap();
+        let (unstamped, _) = original.rsplit_once(PTX_STAMP).unwrap();
+        let mut modified = original.as_bytes().to_vec();
+        modified[unstamped.len() - 1] ^= 1;
+        for damage in [
+            &modified[..],
+            &unstamped.as_bytes()[..unstamped.len() / 2],
+            unstamped.as_bytes(),
+            &original.as_bytes()[..original.len() - 1],
+        ] {
+            std::fs::write(&path, damage).unwrap();
+            assert!(read_program(&cache, first.key()).is_none());
+            let rebuilt = build();
+            assert!(!rebuilt.cached() && rebuilt.cache_written());
+            assert_eq!(rebuilt.ptx(), first.ptx());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert!(build().cached());
+        }
     }
 
     #[test]

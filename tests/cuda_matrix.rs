@@ -1,4 +1,4 @@
-//! RTX 5090 integration tests. Run the prebuilt test binary in the GPU queue.
+//! CUDA integration tests. Run the prebuilt test binary in the GPU queue.
 //! The expected exits, counts and state sequences come from single-worker TLC
 
 #[path = "cuda_matrix/initial.rs"]
@@ -79,7 +79,8 @@ fn build_only(backend: CudaCompiler) {
     opts.frontier = 0;
     let build = || cuda::build(&request, &model, &opts, Some(&cache)).unwrap();
     let cold = build();
-    assert_eq!(cold.arch(), "sm_120");
+    let dev = device();
+    assert_eq!(cold.arch(), dev.arch());
     assert!(matches!(
         (backend, cold.compiler()),
         (CudaCompiler::DirectPtx, Compiler::DirectPtx) | (CudaCompiler::Nvrtc, Compiler::Nvrtc(_))
@@ -93,7 +94,7 @@ fn build_only(backend: CudaCompiler) {
         CudaCompiler::DirectPtx => CudaCompiler::Nvrtc,
         CudaCompiler::Nvrtc => CudaCompiler::DirectPtx,
     };
-    let foreign = compile(other, &model, Program::Search, Some(&cache));
+    let foreign = compile(&dev, other, &model, Program::Search, Some(&cache)).unwrap();
     assert_ne!(foreign.key(), cold.key());
     let path = |k: &Kernels| dir.path().join(format!("{}.cubin", k.key()));
     fs::copy(path(&foreign), path(&cold)).unwrap();
@@ -120,7 +121,7 @@ fn storage(backend: CudaCompiler) {
     ir.meta.dense_key_bits = pkg.plan().schema.total_bits.bits();
     let module = warpspec_lir::GpuModule::try_from(warpspec_lir::verify(ir).unwrap()).unwrap();
     let model = Model::from_module(module, "Ring").unwrap();
-    let kernels = compile(backend, &model, Program::Search, None);
+    let kernels = compile(&device(), backend, &model, Program::Search, None).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(&model);
     opts.dense = true;
@@ -157,7 +158,7 @@ fn storage(backend: CudaCompiler) {
 
 fn full_table(backend: CudaCompiler) {
     let model = cuda::model(&package("Ring", RING, CFG), "Ring").unwrap();
-    let kernels = compile(backend, &model, Program::Search, None);
+    let kernels = compile(&device(), backend, &model, Program::Search, None).unwrap();
     let mut opts = options(&model);
     opts.slots = 1;
     opts.max_slots = 1;
@@ -196,7 +197,9 @@ fn report(cmd: &mut Command, expected: i32) -> Value {
     assert_eq!(v["exit_code"], expected, "{v}");
     if expected != 1 {
         assert_eq!(v["backend"], "gpu", "{v}");
-        assert!(v["device"].as_str().unwrap().contains("RTX 5090"), "{v}");
+        let dev = device();
+        assert!(!dev.name().trim().is_empty());
+        assert_eq!(v["device"], dev.name(), "{v}");
         assert!(v["gpu_ineligible"].is_null(), "{v}");
     }
     v
@@ -236,8 +239,7 @@ fn pruned_successor(backend: &str) {
             .unwrap()
             .path()
             .extension()
-            .unwrap()
-            == "cubin")
+            .is_some_and(|e| e == "cubin"))
     );
 }
 
@@ -297,7 +299,7 @@ macro_rules! matrix {
             }
             #[test]
             fn initial_endpoint() {
-                let result = fixture::initial($backend);
+                let result = fixture::initial(&device(), $backend).unwrap();
                 assert_eq!(result["violation"]["name"], "Inv");
                 assert_eq!(result["trace"], json!([{"action":"Initial predicate","pruned":true,"state":1,"tla":{"x":"1"},"vars":{"x":1}}]));
             }
@@ -318,10 +320,11 @@ matrix!(nvrtc, CudaCompiler::Nvrtc);
 #[test]
 fn installed_nvrtc_supports_the_device() {
     let dev = device();
-    assert!(dev.name().contains("RTX 5090"), "unexpected GPU: {dev:?}");
-    assert_eq!(dev.arch(), "sm_120");
+    let (major, minor) = dev.compute_capability();
+    let capability = u32::try_from(major * 10 + minor).unwrap();
+    assert_eq!(dev.arch(), format!("sm_{capability}"));
     let compiler = Nvrtc::for_device(&dev).expect("NVRTC with matching builtins");
-    assert!(compiler.supported_archs().unwrap().contains(&120));
+    assert!(compiler.supported_archs().unwrap().contains(&capability));
     assert!(!compiler.builtins.is_empty());
 }
 
@@ -338,6 +341,7 @@ fn unset_selects_direct_ptx_and_missing_nvrtc_never_changes_a_forced_backend() {
             assert_eq!(v["result"], "stopped");
             assert!(v["stats"].is_null() && v["trace"].is_null());
             assert!(!dir.path().join("v1/ptx").exists());
+            assert!(!dir.path().join("v1/cuda").exists());
         } else {
             let v = report(&mut cmd, 0);
             assert_eq!(counts(&v), json!([4, 3, 3, 0]));

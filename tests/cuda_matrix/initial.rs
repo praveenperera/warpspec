@@ -7,7 +7,7 @@ pub mod pipeline;
 
 use device::CudaCompiler;
 use warpspec_cuda::{
-    CacheDir, Kernels, Model, Program,
+    CacheDir, CompileError, Kernels, Model, Program,
     compile::compile_direct_for_device,
     compile_program,
     driver::{Device, Driver},
@@ -47,27 +47,26 @@ pub fn options(model: &Model) -> Options {
 
 /// Compile using only the specified backend for the assigned device
 pub fn compile(
+    dev: &Device,
     backend: CudaCompiler,
     model: &Model,
     program: Program,
     cache: Option<&CacheDir>,
-) -> Kernels {
-    let dev = device();
+) -> Result<Kernels, CompileError> {
     match backend {
-        CudaCompiler::DirectPtx => compile_direct_for_device(model, program, &dev, cache),
+        CudaCompiler::DirectPtx => compile_direct_for_device(model, program, dev, cache),
         CudaCompiler::Nvrtc => compile_program(
-            &Nvrtc::for_device(&dev).unwrap(),
+            &Nvrtc::for_device(dev).map_err(CompileError::Nvrtc)?,
             model,
             program,
             &dev.arch(),
             cache,
         ),
     }
-    .unwrap()
 }
 
 /// Run the verified SpillAllPruned model and return its display trace
-pub fn initial(backend: CudaCompiler) -> serde_json::Value {
+pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value, CompileError> {
     let source = include_str!("../../specs/regress/SpillAllPruned.tla");
     let cfg = include_str!("../../specs/regress/SpillAllPruned.cfg");
     // give the generator one reachable parent to prove Next, then remove that
@@ -91,8 +90,8 @@ pub fn initial(backend: CudaCompiler) -> serde_json::Value {
     let decoder = Decoder::new(verified.module()).unwrap();
     let module = GpuModule::try_from(verified).unwrap();
     let model = Model::from_module(module, "SpillAllPruned").unwrap();
-    let kernels = compile(backend, &model, Program::Search, None);
-    let simulation = compile(backend, &model, Program::Simulate, None);
+    let kernels = compile(dev, backend, &model, Program::Search, None)?;
+    let simulation = compile(dev, backend, &model, Program::Simulate, None)?;
     let codes = Simulator::open(&simulation, 0)
         .unwrap()
         .init_codes()
@@ -145,12 +144,12 @@ pub fn initial(backend: CudaCompiler) -> serde_json::Value {
         name,
         kind: InvKind::Violated,
     };
-    render(
+    Ok(render(
         package.layout(),
         &first.path,
         &failure,
         Some(&[Val::Int(*x)]),
     )
     .unwrap()
-    .json
+    .json)
 }
