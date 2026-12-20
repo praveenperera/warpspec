@@ -8,19 +8,21 @@ use std::time::Instant;
 
 use serde_json::{Value as Json, json};
 use warpspec_abi::wire::observe::{
-    Actual, LogError, Observation as Obs, Observed, RawLog, mixed_violation_note, undecidable_note,
+    Actual, FalsePredicate, LogError, Observation as Obs, RawLog, mixed_violation_note,
+    undecidable_note,
 };
 use warpspec_sema::hir::{Expr, ExprKind};
 
 use crate::action::{Sink, Succ, enumerate_init, enumerate_named};
-use crate::check::{Limits, Stop, Verdict};
+use crate::check::{Breach, Checks, InModel, Limits, Stop, Verdict, first_invariant};
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine, St, Stage};
+use crate::eval::{Machine, St, Stage};
+use crate::fingerprint::{self, State};
 use crate::load::Program;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
-use crate::render::show_observation;
+use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{Budget, Value};
 
@@ -99,7 +101,7 @@ struct Node {
 struct Failed {
     node: usize,
     obs_line: usize,
-    kind: &'static str,
+    kind: FalsePredicate,
     name: String,
 }
 
@@ -109,7 +111,7 @@ struct FrontierEntry {
     level: u64,
     clean: Option<usize>,
     violated: Option<(usize, Failed)>,
-    failures: Vec<(&'static str, String)>,
+    failures: Vec<(FalsePredicate, String)>,
 }
 
 impl FrontierEntry {
@@ -186,6 +188,7 @@ fn walk<'a>(
         init: init_expr,
         props,
         plan: temporal_plan,
+        perms,
         ..
     } = started;
     let actions = m
@@ -239,6 +242,34 @@ fn walk<'a>(
         ));
     }
 
+    // only the full prepared state can answer observations, even under VIEW or SYMMETRY
+    let prepare = |t: Succ<'_>, known: &Known, source: Option<(&[Value], u64)>, level| {
+        m.with_levels(level, None, || -> R<Option<Vec<Value>>> {
+            m.budget().tick()?;
+            let parent = source.map(|(s, _)| s);
+            match m
+                .judge(parent, t.st(), level, known, Checks::All)
+                .map_err(|(_, f)| f)?
+            {
+                InModel::NotBoolean(_, why) => Err(Fault::eval(why)),
+                InModel::Pruned => {
+                    // a pruned state cannot witness a violation, but TLC still runs its checks
+                    if opts.invariants {
+                        check_predicates(m, &props, source, t.st(), level)?;
+                    }
+                    Ok(None)
+                }
+                InModel::Kept => {
+                    let key = fingerprint::state_key(m, prog, &perms, State::Held(t), level)?;
+                    Ok(Some(match key.state {
+                        Some(state) => state.to_vec(),
+                        None => t.iter().cloned().collect(),
+                    }))
+                }
+            }
+        })
+    };
+
     // Stream Init states kept by CONSTRAINT, deduplicated through budgeted containers,
     // matching observation 0 and enforcing --max-frontier while enumerating.
     let first = &steps[0];
@@ -253,12 +284,10 @@ fn walk<'a>(
     m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
-        let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
-            m.budget().tick()?;
-            let vals: Vec<Value> = t.iter().cloned().collect();
-            if !state_kept(m, prog, None, &vals, 1)? {
+        let mut emit = |t: Succ<'_>, _act: &crate::action::Act, known: &Known| {
+            let Some(vals) = prepare(t, known, None, 1)? else {
                 return Ok(true);
-            }
+            };
             let h = hash_state(&vals);
             if init_seen_table
                 .find(h, |&idx| init_seen_states[idx] == vals)
@@ -301,7 +330,7 @@ fn walk<'a>(
                     || "conformance trace nodes".into(),
                 )?;
                 let fail = if opts.invariants {
-                    check_init_state(m, &props, temporal_plan.as_ref(), &vals, 1)?
+                    check_init_state(m, &props, temporal_plan.as_ref(), &vals)?
                 } else {
                     None
                 };
@@ -335,7 +364,7 @@ fn walk<'a>(
             }
             Ok(true)
         };
-        let mut sink = Sink::Observe(&mut emit);
+        let mut sink = Sink::Succ(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
     m.enter_stage(Stage::Search);
@@ -537,18 +566,20 @@ fn walk<'a>(
                 buf.fill(None);
                 m.level.set(level);
                 let mut limit = None;
-                let mut emit = |t: Succ<'_>, act: &crate::action::Act, _known: &Known| {
-                    m.budget().tick()?;
-                    explored = explored.saturating_add(1);
-                    let st: Vec<Value> = t.iter().cloned().collect();
+                let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| {
+                    explored = explored
+                        .checked_add(1)
+                        .ok_or_else(|| Fault::unsupported("successor count overflow"))?;
                     let next = if track_level {
-                        level.saturating_add(1)
+                        level
+                            .checked_add(1)
+                            .ok_or_else(|| Fault::unsupported("level overflow"))?
                     } else {
                         level
                     };
-                    if !state_kept(m, prog, Some(&src), &st, next)? {
+                    let Some(st) = prepare(t, known, Some((&src, level)), next)? else {
                         return Ok(true);
-                    }
+                    };
                     let label = act.label();
                     let action = label.name.to_string();
                     let call = label.call();
@@ -643,7 +674,7 @@ fn walk<'a>(
                     }
                     Ok(true)
                 };
-                let mut sink = Sink::Observe(&mut emit);
+                let mut sink = Sink::Succ(&mut emit);
                 if let Err(e) = enumerate_named(m, &src, &mut buf, &mut sink) {
                     return Err(match e.fault {
                         f if f.is_refusal() => ConformStop::Stop(crate::check::stop(f)),
@@ -677,7 +708,13 @@ fn walk<'a>(
                 (None, None) => continue,
             };
             let failure = if opts.invariants && src.clean.is_some() {
-                check_step_and_state(m, &props, &src.state, &dst.state, src.level, dst.level)?
+                check_predicates(
+                    m,
+                    &props,
+                    Some((&src.state, src.level)),
+                    St::Full(&dst.state),
+                    dst.level,
+                )?
             } else {
                 None
             };
@@ -800,7 +837,7 @@ fn walk<'a>(
     }
 
     // All observations conformed; note any undecidable checks under partial observations.
-    let mut undecidable: Vec<(&'static str, String)> = Vec::new();
+    let mut undecidable: Vec<(FalsePredicate, String)> = Vec::new();
     for fe in frontier.iter() {
         for f in &fe.failures {
             if !undecidable.contains(f) {
@@ -998,20 +1035,20 @@ impl From<Fault> for ConformStop {
 struct AdvancedPaths {
     clean: Option<usize>,
     violated: Option<(usize, Failed)>,
-    failures: Vec<(&'static str, String)>,
+    failures: Vec<(FalsePredicate, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn advance_paths(
     src_clean: Option<usize>,
     src_violated: Option<&(usize, Failed)>,
-    src_failures: &[(&'static str, String)],
+    src_failures: &[(FalsePredicate, String)],
     state: &[Value],
     action: &str,
     call: Option<String>,
     node_line: Option<usize>,
     obs_line: usize,
-    step_fail: Option<(&'static str, String)>,
+    step_fail: Option<(FalsePredicate, String)>,
     nodes: &mut BudgetedVec<Node>,
     gate: Option<&Gate>,
 ) -> Result<AdvancedPaths, Fault> {
@@ -1040,7 +1077,7 @@ fn advance_paths(
                     Failed {
                         node: id,
                         obs_line,
-                        kind,
+                        kind: *kind,
                         name: name.clone(),
                     },
                 ));
@@ -1075,46 +1112,35 @@ fn advance_paths(
     })
 }
 
-fn state_kept<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    cur: Option<&[Value]>,
-    next: &[Value],
+fn check_predicates<'p>(
+    m: &Machine<'p>,
+    props: &crate::live::ResolvedProps<'p>,
+    source: Option<(&[Value], u64)>,
+    state: St<'_>,
     level: u64,
-) -> Result<bool, Fault> {
-    let prev = m.level.get();
-    let out = (|| -> Result<bool, Fault> {
-        m.level.set(level);
-        for c in &prog.plan.constraints {
-            match m.eval(c, &None, &Ctx::succ(None, St::Full(next)))? {
-                Value::Bool(true) => {}
-                Value::Bool(false) => return Ok(false),
-                v => {
-                    return Err(Fault::eval(format!(
-                        "CONSTRAINT evaluated to non-Boolean {v}"
-                    )));
+) -> R<Option<(FalsePredicate, String)>> {
+    m.with_levels(level, None, || {
+        let failed = |kind, name: &str, breach| match breach {
+            Breach::False => Ok(Some((kind, name.to_owned()))),
+            Breach::Error { message, .. } => Err(Fault::eval(message)),
+        };
+        if let Some((i, breach)) = first_invariant(m, props, state)? {
+            return failed(FalsePredicate::Invariant, &props.invariants[i].name, breach);
+        }
+        match source {
+            None => {
+                if let Some((i, breach)) = m.init_properties(props, state)? {
+                    return failed(FalsePredicate::Initial, &props.init_props[i].name, breach);
+                }
+            }
+            Some((parent, level)) => {
+                if let Some((i, breach)) = m.action_properties(props, parent, state, level)? {
+                    return failed(FalsePredicate::Action, &props.action_props[i].name, breach);
                 }
             }
         }
-        if let Some(cur) = cur {
-            m.level.set(level.saturating_sub(1));
-            let cx = Ctx::succ(Some(cur), St::Full(next));
-            for c in &prog.plan.action_constraints {
-                match m.eval(c, &None, &cx)? {
-                    Value::Bool(true) => {}
-                    Value::Bool(false) => return Ok(false),
-                    v => {
-                        return Err(Fault::eval(format!(
-                            "ACTION_CONSTRAINT evaluated to non-Boolean {v}"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(true)
-    })();
-    m.level.set(prev);
-    out
+        Ok(None)
+    })
 }
 
 fn check_init_state<'p>(
@@ -1122,157 +1148,28 @@ fn check_init_state<'p>(
     props: &crate::live::ResolvedProps<'p>,
     temporal_plan: Option<&crate::live::Plan<'p>>,
     state: &[Value],
-    level: u64,
-) -> Result<Option<(&'static str, String)>, Fault> {
-    let prev = m.level.get();
-    let out = (|| -> Result<Option<(&'static str, String)>, Fault> {
-        m.level.set(level);
-        // TLC checks an initial state in order:
-        // 1. Initial tableau temporal atoms (`LiveCheck.addInitState`),
-        // 2. Invariants,
-        // 3. Initial-state PROPERTY conjuncts in cfg order,
-        // 4. Remaining temporal state atoms (`OrderOfSolution.checkState`).
+) -> R<Option<(FalsePredicate, String)>> {
+    m.with_levels(1, None, || {
+        // TLC adds the initial state to the tableau before the safety checks
         if let Some(plan) = temporal_plan {
-            for &atom_idx in &plan.tableau_atoms {
-                let atom = &plan.state[atom_idx];
-                match crate::live::eval_state_raw(m, atom, state) {
-                    Ok(_) => {}
-                    Err(f) if f.is_refusal() => return Err(f),
-                    Err(_) => {
-                        let prop_name = atom.label.split(':').next().unwrap_or(&atom.label).trim();
-                        return Ok(Some((
-                            "property evaluation error",
-                            format!("temporal property {prop_name}"),
-                        )));
-                    }
-                }
+            for &i in &plan.tableau_atoms {
+                crate::live::eval_state_raw(m, &plan.state[i], state)?;
             }
         }
-        for inv in &props.invariants {
-            match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("invariant", inv.name.clone()))),
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Ok(Some(("invariant evaluation error", inv.name.clone())));
-                }
-                Err(u) => return Err(u),
+        let failure = check_predicates(m, props, None, St::Full(state), 1)?;
+        if failure.is_none()
+            && let Some(plan) = temporal_plan
+        {
+            for &i in &plan.source_atoms {
+                crate::live::eval_state_raw(m, &plan.state[i], state)?;
             }
         }
-        for prop in &props.init_props {
-            match m.eval(prop.expr, &prop.env, &Ctx::succ(None, St::Full(state))) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => {
-                    return Ok(Some(("initial-state property", prop.name.clone())));
-                }
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Ok(Some(("property evaluation error", prop.name.clone())));
-                }
-                Err(u) => return Err(u),
-            }
-        }
-        if let Some(plan) = temporal_plan {
-            for &atom_idx in &plan.source_atoms {
-                let atom = &plan.state[atom_idx];
-                match crate::live::eval_state_raw(m, atom, state) {
-                    Ok(_) => {}
-                    Err(f) if f.is_refusal() => return Err(f),
-                    Err(_) => {
-                        let prop_name = atom.label.split(':').next().unwrap_or(&atom.label).trim();
-                        return Ok(Some((
-                            "property evaluation error",
-                            format!("temporal property {prop_name}"),
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(None)
-    })();
-    m.level.set(prev);
-    out
-}
-
-fn check_step_and_state<'a>(
-    m: &Machine<'a>,
-    props: &crate::live::ResolvedProps<'a>,
-    cur: &[Value],
-    next: &[Value],
-    cur_level: u64,
-    next_level: u64,
-) -> Result<Option<(&'static str, String)>, Fault> {
-    let prev = m.level.get();
-    let out = (|| -> Result<Option<(&'static str, String)>, Fault> {
-        m.level.set(next_level);
-        for inv in &props.invariants {
-            match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(next))) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("invariant", inv.name.clone()))),
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Ok(Some(("invariant evaluation error", inv.name.clone())));
-                }
-                Err(u) => return Err(u),
-            }
-        }
-        m.level.set(cur_level);
-        let cx = Ctx::succ(Some(cur), St::Full(next));
-        for prop in &props.action_props {
-            match m.eval(prop.expr, &prop.env, &cx) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("action property", prop.name.clone()))),
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Ok(Some(("property evaluation error", prop.name.clone())));
-                }
-                Err(u) => return Err(u),
-            }
-        }
-        Ok(None)
-    })();
-    m.level.set(prev);
-    out
+        Ok(failure)
+    })
 }
 
 fn state_vals_json(prog: &Program, state: &[Value]) -> R<Json> {
-    let (_, vars, tla) = show_observation(prog, state)?;
+    let (_, vars, tla) = show_state(prog, state.iter().map(Some))?;
     Ok(json!({ "vars": vars, "tla": tla }))
 }
 
@@ -1289,7 +1186,7 @@ fn build_trace(prog: &Program, nodes: &[Node], end: usize) -> R<Vec<Json>> {
         .enumerate()
         .map(|(i, id)| {
             let n = &nodes[id];
-            let (_, vars, tla) = show_observation(prog, &n.state)?;
+            let (_, vars, tla) = show_state(prog, n.state.iter().map(Some))?;
             let mut step = json!({
                 "state": (i + 1) as u64,
                 "line": n.line,
@@ -1396,10 +1293,10 @@ fn rank_step_candidates(
 }
 
 fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<Vec<Json>> {
-    let (_, vars, tla) = show_observation(prog, st)?;
+    let (_, vars, tla) = show_state(prog, st.iter().map(Some))?;
     let mut diffs = Vec::new();
     for v in &obs.vars {
-        if !matches_value(&v.value, &st[v.var], budget)? {
+        if !v.value.matches(&actual(&st[v.var], budget)?) {
             let name = &prog.hir.vars[v.var];
             diffs.push(json!({
                 "var": name, "expected": v.raw,
@@ -1412,26 +1309,11 @@ fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) ->
 
 fn matches_obs(st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<bool> {
     for v in &obs.vars {
-        if !matches_value(&v.value, &st[v.var], budget)? {
+        if !v.value.matches(&actual(&st[v.var], budget)?) {
             return Ok(false);
         }
     }
     Ok(true)
-}
-
-fn matches_value(obs: &Observed, v: &Value, budget: Budget<'_>) -> R<bool> {
-    match v {
-        Value::Lazy(_) if !matches!(obs, Observed::Set(_) | Observed::List(_)) => Ok(false),
-        Value::LazyFun(_)
-            if matches!(
-                obs,
-                Observed::Int(_) | Observed::Bool(_) | Observed::Text(_) | Observed::Set(_)
-            ) =>
-        {
-            Ok(false)
-        }
-        _ => Ok(obs.matches(&actual(v, budget)?)),
-    }
 }
 
 fn actual(v: &Value, budget: Budget<'_>) -> R<Actual> {
@@ -1452,21 +1334,8 @@ fn actual(v: &Value, budget: Budget<'_>) -> R<Actual> {
                 .map(|(k, v)| Ok((decode(k)?, decode(v)?)))
                 .collect::<R<_>>()?,
         ),
-        Value::Lazy(_) | Value::LazyFun(_) if crate::value::unenumerable(v, budget)? => {
-            Actual::Unenumerable
-        }
         Value::LazyFun(id) => return decode(&budget.lazy_eval()?.fun_materialize(*id)?),
-        Value::Lazy(_) => {
-            // a tuple and a set can share a JSON spelling even when TLC cannot sort them
-            if let Some(xs) = crate::value::unsorted_enum(v) {
-                let mut members: Vec<_> = xs.iter().collect();
-                members.sort_unstable();
-                members.dedup();
-                Actual::Set(members.into_iter().map(decode).collect::<R<_>>()?)
-            } else {
-                Actual::Set(v.members(budget)?.iter().map(decode).collect::<R<_>>()?)
-            }
-        }
+        Value::Lazy(_) => Actual::Set(v.members(budget)?.iter().map(decode).collect::<R<_>>()?),
     })
 }
 

@@ -12,15 +12,6 @@ pub use warpspec_tlc_value::{
 };
 pub use warpspec_value::LIST_LIMIT;
 
-/// Whether a finite observation cannot list this set or the domain of this function
-pub(crate) fn unenumerable(v: &Value, budget: Budget<'_>) -> crate::error::R<bool> {
-    match v {
-        Value::Lazy(_) => definitely_non_enumerable(v, budget),
-        Value::LazyFun(_) => definitely_non_enumerable(&v.domain(budget)?, budget),
-        _ => Ok(false),
-    }
-}
-
 /// Visits every `Value::Lazy` handle reachable from `v` in deterministic pre-order that
 /// matches wire encoding/decoding order, so coordinator and worker traversals assign
 /// identical indices to every nested `LazySet`.

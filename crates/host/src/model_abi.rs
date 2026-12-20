@@ -950,7 +950,7 @@ pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode,
 /// As for [`claim_alone`], the caller must keep the table and callbacks valid until return
 pub unsafe fn conform_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, log: crate::conform::Match<'_>) -> Result<serde_json::Value> {
     // SAFETY: the caller keeps the table alive for this call
-    unsafe { run_alone(vt, width, code, extras, crate::generated::Settled(log)) }
+    crate::conform::reply(unsafe { run_alone(vt, width, code, extras, crate::generated::Settled(log)) })
 }
 
 unsafe fn run_alone<T>(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, run: impl crate::generated::WithModel<Out = Result<T>>) -> Result<T> {
@@ -3372,8 +3372,9 @@ mod tests {
         let declined = run(one_declined);
         CURRENT.store(previous, Ordering::Release);
         assert_eq!(settled.unwrap()["conform"]["matched"], 1);
-        let stop = declined.unwrap_err().downcast::<crate::HostStop>().unwrap();
-        assert_eq!(stop.reason, warpspec_abi::StopReason::Unsettled);
+        let stop = declined.unwrap();
+        assert_eq!(stop["status"], "incomplete");
+        assert!(stop.get("conform").is_none());
     }
 
     unsafe extern "C" fn zero_fingerprint(_: *mut c_void, _: *const u64) -> u64 {

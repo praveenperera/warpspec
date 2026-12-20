@@ -1359,7 +1359,7 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
         Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, no_dense_bitmap, live_spill_dir, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref(), ck: &checkpoint, diag: &diag })??,
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
         Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec_64::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,
-        Cmd::GenCpuConform { model, conform } => generated::with_spec_64::<M, _>(&model, conform::Conform { args: &model, conform: &conform })??,
+        Cmd::GenCpuConform { model, conform } => conform::reply(generated::with_spec_64::<M, _>(&model, conform::Conform { args: &model, conform: &conform })?)?,
         #[cfg(feature = "gpu")]
         Cmd::GenGpuBfs { model, slots, frontier, candidates, levels, compact, spill } => M::with(model.compiled("the GPU driver")?, generated::gpu::Bfs { args: &model, slots, frontier, cands: candidates.unwrap_or(frontier), levels, compact, spill: &spill })??,
         #[cfg(feature = "gpu")]

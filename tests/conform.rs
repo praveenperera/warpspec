@@ -431,53 +431,14 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     let either = log(dir.path(), "either.jsonl", &[r#"{}"#, r#"{"x": 2}"#]);
     for backend in ["auto", "interp"] {
         let (code, v) = conform_json(TEMPORAL, &either, &["--cpu-backend", backend]);
-        assert_eq!(code, Some(22), "{backend}: {v}");
-        assert_eq!(
-            v["violation"]["kind"], "property evaluation error",
-            "{backend}: {v}"
-        );
-        assert!(
-            v["violation"]["name"]
-                .as_str()
-                .is_some_and(|n| n.contains("temporal property")),
-            "{backend}: {v}"
-        );
-        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
-        assert_eq!(
-            v["unchecked_properties"],
-            serde_json::json!(["Eventually"]),
-            "{backend}: {v}"
-        );
-        // TLC evaluates Eventually's temporal atom as it adds x = 0, before MustBeOne, which is
-        // false there: TLC 2.19 reports the atom's error first and exits 255
+        assert_stop(code.unwrap(), &v, "generation");
+        // TLC encounters the temporal error before the false initial predicate
         let zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#]);
-        let (code, v) = conform_json(INIT_ERROR, &zero, &["--cpu-backend", backend]);
-        assert_eq!(code, Some(22), "{backend}: {v}");
-        assert_eq!(
-            v["violation"]["kind"], "property evaluation error",
-            "{backend}: {v}"
-        );
-        assert!(
-            v["violation"]["name"]
-                .as_str()
-                .is_some_and(|n| n.contains("temporal property")),
-            "{backend}: {v}"
-        );
-        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
-        // on x = 1, MustBeOne holds, and Eventually's temporal atom error stops the run
         let one = log(dir.path(), "one.jsonl", &[r#"{"x": 1}"#]);
-        let (code, v) = conform_json(INIT_ERROR, &one, &["--cpu-backend", backend]);
-        assert_eq!(code, Some(22), "{backend}: {v}");
-        assert_eq!(
-            v["violation"]["kind"], "property evaluation error",
-            "{backend}: {v}"
-        );
-        assert!(
-            v["violation"]["name"]
-                .as_str()
-                .is_some_and(|n| n.contains("temporal property")),
-            "{backend}: {v}"
-        );
+        for input in [&zero, &one] {
+            let (code, v) = conform_json(INIT_ERROR, input, &["--cpu-backend", backend]);
+            assert_stop(code.unwrap(), &v, "generation");
+        }
         // --no-invariants checks no property, so neither error nor MustBeOne stops it
         let (code, v) = conform_json(
             INIT_ERROR,
@@ -499,17 +460,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     let zero = log(dir.path(), "temp_only.jsonl", &[r#"{"x": 0}"#]);
     for backend in ["auto", "interp"] {
         let (code, v) = conform_json(temp_only, &zero, &["--cpu-backend", backend]);
-        assert_eq!(code, Some(22), "{backend}: {v}");
-        assert_eq!(
-            v["violation"]["kind"], "property evaluation error",
-            "{backend}: {v}"
-        );
-        assert!(
-            v["violation"]["name"]
-                .as_str()
-                .is_some_and(|n| n.contains("temporal property")),
-            "{backend}: {v}"
-        );
+        assert_stop(code.unwrap(), &v, "generation");
         let (code, v) = conform_json(
             temp_only,
             &zero,
@@ -549,12 +500,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
         assert_eq!(v["violation"]["name"], "P", "PQ {backend}: {v}");
 
         let (code, v) = conform_json(qp, &zero, &["--cpu-backend", backend]);
-        assert_eq!(code, Some(22), "QP {backend}: {v}");
-        assert_eq!(
-            v["violation"]["kind"], "property evaluation error",
-            "QP {backend}: {v}"
-        );
-        assert_eq!(v["violation"]["name"], "Q", "QP {backend}: {v}");
+        assert_stop(code.unwrap(), &v, "generation");
     }
 
     // TLC checks an initial state's invariants before its initial predicates: on x = 0, Inv
@@ -1715,64 +1661,39 @@ Next == \E p \in {1, 2}: Step(p)";
 }
 
 #[test]
-fn unenumerable_observations_are_nonmatches_and_have_diagnostics() {
+fn fingerprint_errors_stop_even_when_a_log_could_match() {
     let dir = tempfile::tempdir().unwrap();
-    for (init, line, shown) in [
-        (r"x \in {0, Nat}", r#"{"x":0}"#, None),
-        ("x = Nat", r#"{"x":[]}"#, Some("Nat")),
-        (r"x = [n \in Nat |-> n]", r#"{"x":{}}"#, Some("<function>")),
+    for (init, line) in [
+        (r"x \in {0, Nat}", r#"{"x":0}"#),
+        ("x = Nat", r#"{"x":[]}"#),
+        ("x = Nat", "{}"),
+        (r"x = [n \in Nat |-> n]", r#"{"x":{}}"#),
+        (r"x = 0 \/ x = Nat", r#"{"x":0}"#),
+        ("x = {<<1>>, {1}}", r##"{"x":{"#set":[[1],[1]]}}"##),
     ] {
         let model = format!("EXTENDS Naturals\nVARIABLE x\nInit == {init}\nNext == x' = x");
         for backend in CPU_SELECTIONS {
             let (code, v) = case(dir.path(), &model, "", &[line], &[], backend);
-            if matches!(backend, "jit" | "rustc") {
-                assert_stop(code, &v, "generation");
-                continue;
-            }
-            assert_eq!(v["cpu_backend"], "interp", "{v}");
-            if let Some(text) = shown {
-                assert_eq!(code, 20, "{v}");
-                assert_eq!(v["verdict"], "init_mismatch");
-                let diff = &v["mismatch"]["nearest"][0]["diff"][0];
-                assert_eq!(diff["var"], "x");
-                assert_eq!(diff["actual_tla"], text);
-                assert_eq!(diff["actual"], text);
-            } else {
-                assert_eq!(code, 0, "{v}");
-                assert_eq!(v["verdict"], "conforms");
-                assert_eq!(v["frontier"], 1);
-            }
+            assert_stop(code, &v, "generation");
         }
     }
 }
 
 #[test]
-fn identical_json_members_can_denote_distinct_set_elements() {
+fn finite_functions_and_constant_views_use_tlc_fingerprinting() {
     let dir = tempfile::tempdir().unwrap();
-    for (model, config, line) in [
-        (
-            r#"CONSTANT a
-VARIABLE x
-Init == x = {"a", a}
-Next == x' = x"#,
-            "CONSTANT a = a",
-            r##"{"x":{"#set":["a","a"]}}"##,
-        ),
-        (
-            "VARIABLE x\nInit == x = {<<1>>, {1}}\nNext == x' = x",
-            "",
-            r##"{"x":{"#set":[[1],[1]]}}"##,
-        ),
+    for (init, config, line) in [
+        (r"x = [n \in 1..2 |-> n]", "", r#"{"x":[1,2]}"#),
+        ("x = Nat", "VIEW V", "{}"),
     ] {
-        for backend in CPU_SELECTIONS {
-            let (code, v) = case(dir.path(), model, config, &[line], &[], backend);
-            if matches!(backend, "jit" | "rustc") {
-                assert_stop(code, &v, "generation");
-            } else {
-                assert_eq!(code, 0, "{v}");
-                assert_eq!(v["verdict"], "conforms");
-                assert_eq!(v["matched"], 1);
-            }
+        let model =
+            format!("EXTENDS Naturals\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\nV == 0");
+        for backend in [harness::AUTO_COLD, "interp"] {
+            let (code, v) = case(dir.path(), &model, config, &[line], &[], backend);
+            assert_eq!(code, 0, "{backend}: {v}");
+            assert_eq!(v["verdict"], "conforms");
+            assert_eq!(v["matched"], 1);
+            assert_eq!(v["frontier"], 1);
         }
     }
 }

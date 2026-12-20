@@ -4368,6 +4368,47 @@ mod tests {
         const KEPT: BuildOutcome = BuildOutcome::Kept;
 
         #[test]
+        fn conform_counts_copies_without_repeating_edges() {
+            use crate::conform::{Match, MatchOptions, observe::RawLog, test_support::expansion};
+            use crate::generated::WithModel;
+            use warpspec_abi::MULT_MAX;
+
+            SCRIPT.with_borrow_mut(|s| *s = Script {
+                builds: vec![(0, MULT_MAX, KEPT, 1)], count: Count::Exact, malformed: false,
+            });
+            assert_eq!(expansion::<Scripted>().unwrap(), (MULT_MAX, vec![(0, [1])]));
+            let log = RawLog::parse("[{},{}]").unwrap();
+            let options = MatchOptions { hidden: 0, no_stutter: true, no_invariants: false, max_frontier: 1, nearest: 1, behavior: false };
+            let report = Match { log: &log, options: &options, skip_liveness: false }.run::<Scripted>().unwrap();
+            let answer = &report["conform"];
+            assert_eq!(answer["verdict"], "conforms");
+            assert_eq!(answer["explored"], MULT_MAX);
+            assert_eq!(answer["matched"], 2);
+            assert_eq!(answer["frontier"], 1);
+        }
+
+        #[test]
+        fn conform_refuses_unfinished_walks() {
+            use crate::conform::test_support::expansion;
+            use warpspec_abi::{INV_EVAL_ERROR, MULT_MAX, PRUNED_TRUNCATED};
+
+            for (copies, outcome, count, malformed) in [
+                (1, KEPT, Count::Exact, true),
+                (1, KEPT, Count::Saturated, false),
+                (1, KEPT, Count::OneShort, false),
+                (0, KEPT, Count::Exact, false),
+                (MULT_MAX + 1, KEPT, Count::Exact, false),
+                (1, BuildOutcome::Fork, Count::Exact, false),
+                (1, BuildOutcome::Failed { fault: FAULT_EVAL, site: 0 }, Count::Exact, false),
+                (1, BuildOutcome::Pruned { code: PRUNED_TRUNCATED }, Count::Exact, false),
+                (1, BuildOutcome::Pruned { code: INV_EVAL_ERROR | 1 }, Count::Exact, false),
+            ] {
+                SCRIPT.with_borrow_mut(|s| *s = Script { builds: vec![(0, copies, outcome, 1)], count, malformed });
+                assert!(expansion::<Scripted>().is_err(), "{copies} {outcome:?}");
+            }
+        }
+
+        #[test]
         fn replay_coordinates_count_each_tlc_action_and_every_copy() {
             let _runtime = crate::rt::test_support::runtime_alone();
             // A twice (the second build with 2 copies), B once: TLC actions 0, 0, 0, 1

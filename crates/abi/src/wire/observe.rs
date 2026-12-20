@@ -373,7 +373,7 @@ impl Observed {
             _ => Err(format!("{what} takes an array")),
         };
         Ok(match tag {
-            "#set" => Self::Set(distinct(items("#set")?)),
+            "#set" => Self::Set(items("#set")?),
             "#tup" => Self::Tuple(items("#tup")?),
             "#map" => {
                 let malformed = || "#map takes an array of [key, value] pairs".to_string();
@@ -431,11 +431,17 @@ impl Observed {
             (Self::List(a), Self::List(b)) | (Self::Tuple(a), Self::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y))
             }
-            (Self::Set(a), Self::Set(b)) => paired(a, b, |x, y| x.same(y)),
-            (Self::Object(a), Self::Object(b)) => {
-                paired(a, b, |(m, x), (n, y)| m == n && x.same(y))
+            (Self::Set(a), Self::Set(b)) => {
+                // these are unambiguous map keys, so repeats denote the same member
+                a.iter().all(|x| b.iter().any(|y| x.same(y)))
+                    && b.iter().all(|y| a.iter().any(|x| x.same(y)))
             }
-            (Self::Map(a), Self::Map(b)) => paired(a, b, |(j, x), (k, y)| j.same(k) && x.same(y)),
+            (Self::Object(a), Self::Object(b)) => {
+                paired(Pairing::Exact, a, b, |(m, x), (n, y)| m == n && x.same(y))
+            }
+            (Self::Map(a), Self::Map(b)) => paired(Pairing::Exact, a, b, |(j, x), (k, y)| {
+                j.same(k) && x.same(y)
+            }),
             _ => false,
         }
     }
@@ -453,23 +459,35 @@ impl Observed {
                 on_one_to_n(xs, kv) || as_pairs(xs).is_some_and(|ps| map_matches(&ps, kv))
             }
             (Self::Tuple(xs), Actual::Fun(kv)) => on_one_to_n(xs, kv),
-            (Self::List(xs) | Self::Set(xs), Actual::Set(ys)) => covers(xs, ys),
-            (Self::Object(fs), Actual::Rec(gs)) => {
-                paired(fs, gs, |(m, x), (n, v)| m == n && x.matches(v))
+            (Self::List(xs) | Self::Set(xs), Actual::Set(ys)) => {
+                paired(Pairing::Set, xs, ys, |x, y| x.matches(y))
             }
-            (Self::Object(fs), Actual::Fun(kv)) => paired(fs, kv, |(m, x), (k, v)| {
-                key_text(k).as_deref() == Some(m) && x.matches(v)
-            }),
-            (Self::Object(fs), Actual::Seq(ys)) => paired(fs, &indexed(ys), |(m, x), (i, v)| {
-                *m == i.to_string() && x.matches(v)
-            }),
+            (Self::Object(fs), Actual::Rec(gs)) => {
+                paired(Pairing::Exact, fs, gs, |(m, x), (n, v)| {
+                    m == n && x.matches(v)
+                })
+            }
+            (Self::Object(fs), Actual::Fun(kv)) => {
+                paired(Pairing::Exact, fs, kv, |(m, x), (k, v)| {
+                    key_text(k).as_deref() == Some(m) && x.matches(v)
+                })
+            }
+            (Self::Object(fs), Actual::Seq(ys)) => {
+                paired(Pairing::Exact, fs, &indexed(ys), |(m, x), (i, v)| {
+                    *m == i.to_string() && x.matches(v)
+                })
+            }
             (Self::Map(ps), Actual::Fun(kv)) => map_matches(ps, kv),
-            (Self::Map(ps), Actual::Rec(gs)) => paired(ps, gs, |(pk, pv), (n, v)| {
-                matches!(pk, Self::Text(t) if t == n) && pv.matches(v)
-            }),
-            (Self::Map(ps), Actual::Seq(ys)) => paired(ps, &indexed(ys), |(pk, pv), (i, v)| {
-                matches!(pk, Self::Int(k) if k == i) && pv.matches(v)
-            }),
+            (Self::Map(ps), Actual::Rec(gs)) => {
+                paired(Pairing::Exact, ps, gs, |(pk, pv), (n, v)| {
+                    matches!(pk, Self::Text(t) if t == n) && pv.matches(v)
+                })
+            }
+            (Self::Map(ps), Actual::Seq(ys)) => {
+                paired(Pairing::Exact, ps, &indexed(ys), |(pk, pv), (i, v)| {
+                    matches!(pk, Self::Int(k) if k == i) && pv.matches(v)
+                })
+            }
             _ => false,
         }
     }
@@ -486,44 +504,28 @@ fn is_tag(tag: &str, inner: &Value) -> bool {
     }
 }
 
-/// Whether the observed elements `xs`, repeats allowed, are the set `ys`: every element of
-/// one matches an element of the other. Repeats are judged by the spec's elements, not by how
-/// the log writes them, so `[[1, 2], [2, 1]]` is the set `{{1, 2}}` whose element both arrays
-/// match
-fn covers(xs: &[Observed], ys: &[Actual]) -> bool {
-    xs.len() >= ys.len()
-        && ys.iter().all(|y| xs.iter().any(|x| x.matches(y)))
-        && xs.iter().all(|x| ys.iter().any(|y| x.matches(y)))
+enum Pairing {
+    Exact,
+    Set,
 }
 
-/// Drop only repeats that cannot denote different members with the same JSON spelling
-fn distinct(xs: Vec<Observed>) -> Vec<Observed> {
-    let mut out: Vec<Observed> = Vec::with_capacity(xs.len());
-    for x in xs {
-        if !x.unambiguous() || !out.iter().any(|o| o.same(&x)) {
-            out.push(x);
+/// Assign each actual entry a distinct occurrence, allowing only matching repeats in sets
+fn paired<A, B>(mode: Pairing, obs: &[A], spec: &[B], m: impl Fn(&A, &B) -> bool) -> bool {
+    if obs.len() < spec.len() || (matches!(mode, Pairing::Exact) && obs.len() != spec.len()) {
+        return false;
+    }
+    let mut adj = vec![Vec::new(); spec.len()];
+    for (i, a) in obs.iter().enumerate() {
+        let mut found = false;
+        for (j, b) in spec.iter().enumerate() {
+            if m(a, b) {
+                adj[j].push(i);
+                found = true;
+            }
         }
-    }
-    out
-}
-
-/// Whether the observed and actual entries admit a one-to-one matching
-fn paired<A, B>(obs: &[A], spec: &[B], m: impl Fn(&A, &B) -> bool) -> bool {
-    if obs.len() != spec.len() {
-        return false;
-    }
-    let n = obs.len();
-    let adj: Vec<Vec<usize>> = obs
-        .iter()
-        .map(|a| {
-            spec.iter()
-                .enumerate()
-                .filter_map(|(i, b)| m(a, b).then_some(i))
-                .collect()
-        })
-        .collect();
-    if adj.iter().any(Vec::is_empty) {
-        return false;
+        if !found {
+            return false;
+        }
     }
     fn augment(
         u: usize,
@@ -543,9 +545,9 @@ fn paired<A, B>(obs: &[A], spec: &[B], m: impl Fn(&A, &B) -> bool) -> bool {
         }
         false
     }
-    let mut matched: Vec<Option<usize>> = vec![None; n];
-    for u in 0..n {
-        let mut seen = vec![false; n];
+    let mut matched: Vec<Option<usize>> = vec![None; obs.len()];
+    for u in 0..spec.len() {
+        let mut seen = vec![false; obs.len()];
         if !augment(u, &adj, &mut seen, &mut matched) {
             return false;
         }
@@ -583,7 +585,9 @@ fn as_pairs(xs: &[Observed]) -> Option<Vec<(Observed, Observed)>> {
 
 /// Whether the function `kv` has exactly the pairs `ps`, no key twice
 fn map_matches(ps: &[(Observed, Observed)], kv: &[(Actual, Actual)]) -> bool {
-    paired(ps, kv, |(pk, pv), (k, v)| pk.matches(k) && pv.matches(v))
+    paired(Pairing::Exact, ps, kv, |(pk, pv), (k, v)| {
+        pk.matches(k) && pv.matches(v)
+    })
 }
 
 /// A function key as an object key prints it, as a trace writes one
@@ -596,11 +600,34 @@ fn key_text(k: &Actual) -> Option<String> {
     }
 }
 
+/// The kind of predicate that evaluated to FALSE on a matching path
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FalsePredicate {
+    /// A state invariant
+    #[serde(rename = "invariant")]
+    Invariant,
+    /// An initial-state property
+    #[serde(rename = "initial-state property")]
+    Initial,
+    /// A property of a step
+    #[serde(rename = "action property")]
+    Action,
+}
+
+impl FalsePredicate {
+    /// The predicate kind in a conformance report
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Invariant => "invariant",
+            Self::Initial => "initial-state property",
+            Self::Action => "action property",
+        }
+    }
+}
+
 /// A decoded variable with the distinctions that JSON alone loses
 #[derive(Debug)]
 pub enum Actual {
-    /// A set or function with no finite JSON representation, including inside a container
-    Unenumerable,
     Int(i64),
     Bool(bool),
     Text(String),
@@ -621,35 +648,25 @@ impl Observation {
         serde_json::json!({"vars":values,"action":self.action.as_ref().map(|a| &a.name)})
     }
 }
-fn format_failure_label(kind: &str, name: &str) -> String {
-    match kind {
-        "invariant" | "action property" | "initial-state property" => format!("{kind} {name}"),
-        other => format!("{other} in {name}"),
-    }
-}
 
 /// Report a check that fails on only some consistent paths
-pub fn undecidable_note(kind: &str, name: &str, multiple_checks: bool) -> String {
+pub fn undecidable_note(kind: FalsePredicate, name: &str, multiple_checks: bool) -> String {
     let caveat = if multiple_checks {
         " (each violating path stops at its first failure, so later checks along those paths are not separately evaluated)"
     } else {
         ""
     };
-    match kind {
-        "invariant" | "action property" | "initial-state property" => format!(
-            "undecidable check: {kind} {name} holds on some spec behaviors consistent with the log and is violated on others{caveat}; observe more variables or lower --hidden to decide it"
-        ),
-        other => format!(
-            "undecidable check: {other} in {name} occurs on some spec behaviors consistent with the log while other consistent behaviors satisfy all checks{caveat}; observe more variables or lower --hidden to decide it"
-        ),
-    }
+    let kind = kind.label();
+    format!(
+        "undecidable check: {kind} {name} holds on some spec behaviors consistent with the log and is violated on others{caveat}; observe more variables or lower --hidden to decide it"
+    )
 }
 
 /// Explain why one witness cannot represent every failing path
-pub fn mixed_violation_note(obs_line: usize, failures: &[(&'static str, String)]) -> String {
+pub fn mixed_violation_note(obs_line: usize, failures: &[(FalsePredicate, String)]) -> String {
     let names: Vec<String> = failures
         .iter()
-        .map(|(k, n)| format_failure_label(k, n))
+        .map(|(k, n)| format!("{} {n}", k.label()))
         .collect();
     format!(
         "every spec behavior consistent with the log up to log line {obs_line} fails a check, though different consistent behaviors have different first failures ({}); the reported violation is one witness",
@@ -670,7 +687,31 @@ mod tests {
         let lists = Observed::parse(&json!({"#set": [[1], [1]]})).unwrap();
         assert!(lists.matches(&Set(vec![Seq(vec![Int(1)]), Set(vec![Int(1)])])));
         let ints = Observed::parse(&json!({"#set": [1, 1]})).unwrap();
-        assert!(matches!(ints, Observed::Set(xs) if matches!(xs.as_slice(), [Observed::Int(1)])));
+        assert!(ints.matches(&Set(vec![Int(1)])));
+        assert!(
+            Observed::parse(&json!({"#map": [
+                [{"#set": [1, 1]}, true], [{"#set": [1]}, false]
+            ]}))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn each_actual_member_needs_its_own_occurrence() {
+        let actual = Set(vec![Text("a".into()), Text("a".into()), Text("b".into())]);
+        for (items, expected) in [
+            (json!(["a", "b", "b"]), false),
+            (json!(["b", "a", "a"]), true),
+            (json!(["b", "a", "a", "c"]), false),
+            (json!(["b", "a", "a", "b"]), true),
+        ] {
+            for value in [items.clone(), json!({"#set":items})] {
+                assert_eq!(Observed::parse(&value).unwrap().matches(&actual), expected);
+            }
+        }
+        let actual = Set(vec![Seq(vec![Int(1)]), Set(vec![Int(1)])]);
+        let value = json!([[1], {"#tup":[1]}]);
+        assert!(Observed::parse(&value).unwrap().matches(&actual));
     }
 
     #[test]

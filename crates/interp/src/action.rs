@@ -142,8 +142,6 @@ pub(crate) enum Sink<'s> {
     /// Each successor, every variable assigned: the next state, the action's name, and what
     /// the enumeration asked of its CONSTRAINT
     Succ(&'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>),
-    /// A log can distinguish alternatives without ordering infinite values against scalars
-    Observe(&'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>),
     /// Finish the matching action without entering another action during TLC recovery
     Recovery(&'s std::cell::Cell<Option<u64>>, &'s mut RecoveryVisit<'s>),
     /// Each ENABLED witness: the successor as far as the action assigned it, which TLC's
@@ -951,7 +949,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     .m
                     .with_levels(self.outer_level, None, || emit(self.next, act));
             }
-            Sink::Succ(emit) | Sink::Observe(emit) => emit,
+            Sink::Succ(emit) => emit,
         };
         let Some(t) = Succ::complete(self.next) else {
             let missing: Vec<&str> = self
@@ -1221,15 +1219,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let cx = self.cx();
                         self.m.eval(set, env, &cx)?
                     };
-                    if matches!(self.sink, Sink::Observe(_))
-                        && let Some(xs) = value::unsorted_enum(&s)
-                    {
-                        for x in xs.iter() {
-                            if value::unenumerable(x, self.m.budget())? {
-                                return self.assign_each(i, Members::Walk(xs.clone()), k, act);
-                            }
-                        }
-                    }
                     return self.assign_each(i, self.m.assignment_members(set, &s)?, k, act);
                 }
                 self.guard(e, env, k, act)
@@ -1530,7 +1519,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         // Tool.java `nss.incrementStatesGenerated(sz)`: Worker counts intermediate states as
         // generated, while `StateVec` (left operand of `\cdot` or `ENABLED`) and the anonymous
         // `INextStateFunctor` wrapper (right operand of `\cdot`) inherit the no-op default
-        if self.count_compose && matches!(self.sink, Sink::Succ(_) | Sink::Observe(_)) {
+        if self.count_compose && matches!(self.sink, Sink::Succ(_)) {
             self.extra_generated += iss.len() as u64;
         }
         for t in &iss {

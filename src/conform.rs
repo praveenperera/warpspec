@@ -14,7 +14,10 @@ use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
     lower::LowerError, types::GenerationLimit,
 };
-use warpspec_host::conform::{Match, MatchOptions, observe::RawLog};
+use warpspec_host::conform::{
+    Match, MatchOptions,
+    observe::{FalsePredicate, RawLog},
+};
 use warpspec_interp::{
     self as interp, ConformStop, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop,
 };
@@ -147,9 +150,7 @@ struct Violation {
     line: Option<u64>,
     /// The failing state was reached in a hidden step before `line`
     hidden: bool,
-    /// `invariant`, `invariant evaluation error`, `invariant encoding overflow`,
-    /// `initial-state property`, `action property` or `property evaluation error`
-    kind: String,
+    kind: FalsePredicate,
     name: String,
     trace: Vec<Step>,
 }
@@ -418,12 +419,11 @@ fn print_human(run: &Run) {
             }
         }
         Verdict::Violation { violation: v } => {
-            let what = match v.kind.as_str() {
-                "invariant" => format!("Invariant {} is violated", v.name),
-                "action property" | "initial-state property" => {
+            let what = match v.kind {
+                FalsePredicate::Invariant => format!("Invariant {} is violated", v.name),
+                FalsePredicate::Action | FalsePredicate::Initial => {
                     format!("Property {} is violated", v.name)
                 }
-                other => format!("{} in {}", capitalize(other), v.name),
             };
             let at = match (v.line, v.hidden) {
                 (Some(l), true) => format!(" in a hidden step before log line {l}"),
@@ -444,12 +444,6 @@ fn print_human(run: &Run) {
 }
 fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
-}
-
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 fn indent(s: &str, by: &str) -> String {
