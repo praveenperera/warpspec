@@ -3408,7 +3408,9 @@ pub mod claim {
         }
 
         fn exit(&mut self, x: &'a SearchExit) -> ResultOf<ClosingTotals> {
-            require(self.request.admit_search().is_ok())?;
+            self.request
+                .admit_search()
+                .map_err(|_| ClaimError::WrongMode)?;
             match x {
                 SearchExit::Startup(start) => {
                     if matches!(start, Startup::TemporalError { .. }) {
