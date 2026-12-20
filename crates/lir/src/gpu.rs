@@ -462,20 +462,13 @@ pub(crate) fn metadata<P: Purpose>(
     Ok(meta)
 }
 
-/// Check runtime, temporal and width limits after admitting the model's checks
-pub fn check_safety_limits(meta: &ModelMeta, limit: IntegerLimit) -> Result<(), Blocker> {
+/// Check runtime and width limits after model admission has checked liveness
+pub fn check_search_limits(meta: &ModelMeta, limit: IntegerLimit) -> Result<(), Blocker> {
     if meta.runtime.is_some() {
         return Err(Blocker::new(
             Kind::CpuOnlyBuiltin,
             "the model needs the CPU runtime",
             "check it on the CPU",
-        ));
-    }
-    if meta.live() {
-        return Err(Blocker::new(
-            Kind::Liveness,
-            "the device search cannot report a temporal verdict",
-            "check liveness on the CPU",
         ));
     }
     check_widths(meta, limit)

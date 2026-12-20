@@ -213,7 +213,7 @@ pub(crate) fn emit_model<P: Purpose>(
     };
     let limit = d.integer_limit().min(requested);
     if P::VERDICT {
-        gpu::check_safety_limits(&meta, limit)?;
+        gpu::check_search_limits(&meta, limit)?;
     } else {
         gpu::check_widths(&meta, limit)?;
     }
@@ -227,7 +227,8 @@ pub(crate) fn emit_model<P: Purpose>(
     ) {
         (Pruned::None, false, false) => PrunedCoverage::NotRequired,
         (Pruned::Skipped, false, false) => PrunedCoverage::Skipped,
-        (Pruned::Checked(_), true, true) => PrunedCoverage::Checked,
+        // initialization can prune states even when every successor is kept
+        (Pruned::Checked(_), true, _) => PrunedCoverage::Checked,
         _ => return Err(Blocker::pruned_checks(d.backend())),
     };
     let capabilities = Capabilities {
@@ -256,7 +257,7 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
     }
     let mut protos = String::new();
     let mut fns = String::new();
-    // a pruned call in a helper the search never invokes cannot cover a missing check
+    // only reachable calls can contradict a search that declares no pruned checks
     let by_name: HashMap<_, _> = m.all_funcs().map(|f| (f.name.as_str(), f)).collect();
     let mut reachable = HashSet::new();
     let mut search = HashSet::new();

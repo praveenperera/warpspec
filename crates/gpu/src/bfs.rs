@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use warpspec_abi::search_counts::WorkerStop;
 use warpspec_lir::meta::{ChecksRefusal, InitCutoff, InitEmission, ModelMeta, Stop, first_failure};
 
-use crate::abi::{ERR_FRONTIER_FULL, ERR_TABLE_FULL, SPAN_FULL, STOP_DONE, STOP_PAUSE, span_full};
+use crate::abi::{ERR_FRONTIER_FULL, ERR_TABLE_FULL, STOP_DONE, STOP_PAUSE, span_full};
 use crate::error::{CapacityKind, Inconsistency, SearchError};
 use crate::{LevelStop, Progress, Totals, level_stop};
 
@@ -181,14 +181,9 @@ pub fn next(
 }
 
 fn retry(err: u64, (slots, max_slots): (u64, u64), (frontier, max_frontier): (u64, u64)) -> Next {
-    // A full table short-circuits emit before invariant checks, so any spec error recorded
-    // in the same level is incomplete: restart when the frontier also overflowed and can
-    // grow, or refill when only the table filled and can grow.
+    // a lost frontier state makes every failure in this level provisional
     let table_full = err & ERR_TABLE_FULL != 0;
-    if err & ERR_FRONTIER_FULL != 0
-        && (err & !SPAN_FULL == 0 || table_full)
-        && frontier < max_frontier
-    {
+    if err & ERR_FRONTIER_FULL != 0 && frontier < max_frontier {
         Next::Restart
     } else if table_full && err & ERR_FRONTIER_FULL == 0 && slots < max_slots {
         Next::Refill
@@ -1209,11 +1204,9 @@ fn run_plain_symmetry<D: BfsDevice>(
                         level_inv = first_failure(level_inv, commit_inv);
                         if next_offset > frontier {
                             level_err |= ERR_FRONTIER_FULL;
-                            if frontier < max_frontier && level_err & !SPAN_FULL == 0 {
-                                level_err |= exp.err;
-                                level_inv = first_failure(level_inv, exp.inv);
-                                break;
-                            }
+                            level_err |= exp.err;
+                            level_inv = first_failure(level_inv, exp.inv);
+                            break;
                         }
                     }
                 }

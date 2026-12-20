@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use warpspec_abi::{RaisedKind, SATURATED};
-use warpspec_gpu::abi::{ERR_INVARIANT, ERR_TABLE_FULL, STOP_DONE};
+use warpspec_gpu::abi::{
+    ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL, STOP_DONE,
+};
 use warpspec_gpu::bfs::{
     BfsControl, BfsDevice, BfsStats, PlainConfig, PlainEnd, SymCommitResult, SymExpandResult,
     run_plain,
@@ -78,16 +80,16 @@ struct Plain {
 
 enum Table {
     Dense(AtomicBitmap),
-    Orbits { slots: u64, keys: HashSet<u64> },
+    Hash { slots: u64, keys: HashSet<u64> },
 }
 
 impl Table {
     fn insert(&mut self, key: u64) -> Insert {
         match self {
             Self::Dense(table) => table.insert(key),
-            Self::Orbits { keys, .. } if keys.contains(&key) => Insert::Present,
-            Self::Orbits { slots, keys } if keys.len() as u64 == *slots => Insert::Outside,
-            Self::Orbits { keys, .. } => {
+            Self::Hash { keys, .. } if keys.contains(&key) => Insert::Present,
+            Self::Hash { slots, keys } if keys.len() as u64 == *slots => Insert::Outside,
+            Self::Hash { keys, .. } => {
                 keys.insert(key);
                 Insert::Added
             }
@@ -96,6 +98,7 @@ impl Table {
 }
 
 struct State {
+    frontier: u64,
     table: Table,
     candidate: u64,
     cur: Vec<u64>,
@@ -117,16 +120,22 @@ impl BfsDevice for Plain {
     fn is_capacity_error(_: &SearchError) -> bool {
         false
     }
-    fn init_state(&self, slots: u64, _: u64, m: &ModelMeta) -> Result<Self::State, SearchError> {
+    fn init_state(
+        &self,
+        slots: u64,
+        frontier: u64,
+        m: &ModelMeta,
+    ) -> Result<Self::State, SearchError> {
         let table = match plain_key(m, true, 8) {
             Some(key) => Table::Dense(AtomicBitmap::new(key)),
-            None if m.symmetry => Table::Orbits {
+            None if m.symmetry || m.live() => Table::Hash {
                 slots,
                 keys: HashSet::new(),
             },
             None => panic!("expected a bitmap"),
         };
         Ok(RefCell::new(State {
+            frontier,
             table,
             candidate: 0,
             cur: m.init.clone(),
@@ -177,6 +186,9 @@ impl BfsDevice for Plain {
                 }
             }
             s.ctl.n = s.cur.len() as u64;
+            if level == 1 && s.frontier == 2 {
+                s.stats.err |= ERR_FRONTIER_FULL | ERR_DEADLOCK;
+            }
             if s.cur.is_empty() || s.stats.err != 0 {
                 s.ctl.stopped = STOP_DONE;
             } else {
@@ -273,24 +285,68 @@ impl BfsDevice for Plain {
     }
 }
 
+fn plain_config(batch: u32, max_in_flight: usize) -> PlainConfig {
+    PlainConfig {
+        slots: 3,
+        max_slots: 3,
+        frontier: 8,
+        max_frontier: 8,
+        batch,
+        grow_load: 1.,
+        fourfold_below: 8,
+        max_in_flight,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    }
+}
+
+#[path = "../crates/cranelift/tests/support/ir.rs"]
+mod fixtures;
+
+#[test]
+fn lowered_liveness_can_size_the_graph() {
+    let live = warpspec_lir::lower_module(
+        fixtures::live_increment(),
+        "increment",
+        warpspec_lir::Dialect::Msl,
+    )
+    .unwrap();
+    let mut m = model();
+    m.pruned = Pruned::None;
+    m.liveness = live.meta().liveness.clone();
+    assert!(m.live());
+    let cfg = PlainConfig {
+        slots: 8,
+        max_slots: 8,
+        ..plain_config(1, 1)
+    };
+    let out = run_plain(&Plain { fail_at: None }, &m, &cfg, Instant::now()).unwrap();
+    assert_eq!(out.stop, None);
+    assert_eq!(out.totals, TOTALS);
+}
+
+#[test]
+fn frontier_loss_with_a_deadlock_restarts_from_init() {
+    let m = model();
+    let cfg = PlainConfig {
+        frontier: 2,
+        max_frontier: 4,
+        ..plain_config(1, 1)
+    };
+    let out = run_plain(&Plain { fail_at: None }, &m, &cfg, Instant::now()).unwrap();
+    assert_eq!(out.frontier_restarts.len(), 1);
+    assert_eq!(out.frontier, 4);
+    assert_eq!(out.stop, None);
+    assert_eq!(out.totals, TOTALS);
+}
+
 #[test]
 fn dense_batches_preserve_duplicates_and_never_settle_an_incomplete_level() {
     for (batch, max_in_flight) in [(1, 1), (1, 2), (16, 2)] {
-        let cfg = PlainConfig {
-            slots: 3,
-            max_slots: 3,
-            frontier: 8,
-            max_frontier: 8,
-            batch,
-            grow_load: 1.,
-            fourfold_below: 8,
-            max_in_flight,
-            progress_every: Duration::ZERO,
-            levels: false,
-            progress: None,
-            log2_grows: false,
-            log_post_level: false,
-        };
+        let cfg = plain_config(batch, max_in_flight);
         let mut m = model();
         let run = |m: &ModelMeta, fail_at| {
             run_plain(&Plain { fail_at }, m, &cfg, Instant::now()).unwrap()
@@ -327,6 +383,7 @@ fn dense_batches_preserve_duplicates_and_never_settle_an_incomplete_level() {
 }
 
 struct Compact {
+    candidate_limit: u64,
     chunk: usize,
     slots: usize,
     fail_at: Option<u64>,
@@ -344,7 +401,7 @@ impl SpillDevice for Compact {
         self.chunk
     }
     fn cands(&self) -> u64 {
-        16
+        self.candidate_limit
     }
     fn level_slots(&self) -> u64 {
         self.slots as u64
@@ -370,6 +427,8 @@ impl SpillDevice for Compact {
         for p in words {
             let row = if seed {
                 std::slice::from_ref(p)
+            } else if self.candidate_limit == 1 && *p == 2 {
+                &[3, 4, 5]
             } else {
                 children(*p)
             };
@@ -432,9 +491,17 @@ impl SpillDevice for Compact {
 #[test]
 fn compact_and_spill_replay_only_complete_levels_across_chunks() {
     for chunk in [1, 16] {
-        for (slots, fail_at) in [(4, None), (2, Some(3)), (1, None), (1, Some(3))] {
+        for (slots, fail_at, candidate_limit) in [
+            (4, None, 16),
+            (2, Some(3), 16),
+            (1, None, 16),
+            (1, Some(3), 16),
+            // parent zero fills the candidate buffer, then parent one fills the level table
+            (2, None, 1),
+        ] {
             let adapter = || {
                 SpillAdapter::new(Compact {
+                    candidate_limit,
                     chunk,
                     slots,
                     fail_at,
@@ -465,7 +532,7 @@ fn compact_and_spill_replay_only_complete_levels_across_chunks() {
                     Err(LevelStop::Capacity(CapacityKind::TableFull))
                 }
             };
-            let expected = if slots == 1 {
+            let expected = if slots == 1 || candidate_limit == 1 {
                 Err(LevelStop::Capacity(CapacityKind::TableFull))
             } else if fail_at.is_some() {
                 Err(LevelStop::Replay(Stop::invariant(1)))

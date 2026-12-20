@@ -15,8 +15,8 @@ use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
 use warpspec_store::cset;
 use warpspec_store::spill::{Counts, Expanded, Faults, Misses, batch_len, par_sort};
 
-use crate::abi::{ERR_FRONTIER_FULL, ERR_SET_FULL, ERR_TABLE_FULL, inv_code, span_full};
-use crate::error::{Full, Limit, SearchError};
+use crate::abi::{ERR_SET_FULL, inv_code, span_full};
+use crate::error::{Limit, SearchError};
 use crate::spill::{SpillAdapter, SpillDevice};
 use crate::{Progress, Totals, level_stop};
 
@@ -386,7 +386,7 @@ struct HostCompact<'a, D: SpillDevice> {
     threads: usize,
     depth: u64,
     held: u64,
-    full: Option<Limit>,
+    set_full: Option<Limit>,
     levels: Option<Vec<Value>>,
     init_faults: Faults,
     orbits: bool,
@@ -421,7 +421,7 @@ pub fn run_host_compact<D: SpillDevice>(
         threads: threads.max(1),
         depth: 0,
         held: 0,
-        full: None,
+        set_full: None,
         levels: levels.then(Vec::new),
         init_faults: Faults {
             err: init_pruned.err,
@@ -484,7 +484,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             acc.expand.add(self.init_faults);
         }
         while let Some(words) = cur.pop() {
-            if self.orbits && self.full.is_some() {
+            if self.orbits && self.limit().is_some() {
                 break;
             }
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
@@ -501,7 +501,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         // this level, never return a spec verdict (such as a deadlock on a parent after an
         // unchecked invariant-violating successor); return the capacity stop alone.
         if self.orbits
-            && let Some(l) = self.full.take()
+            && let Some(l) = self.limit()
         {
             return Err(Halt::Fail(l.into()));
         }
@@ -511,15 +511,12 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             // Preserve any capacity overflow that dropped candidates or compact-set entries in
             // this level so the caller knows deferred invariant checks were skipped.
             f.err |= self.adapter.overflow_bits();
-            if let Some(limit) = self.full.take() {
-                f.err |= limit_err_bit(&limit);
-            }
-            if had_blind {
+            if self.set_full.is_some() || had_blind {
                 f.err |= ERR_SET_FULL;
             }
             return Err(Halt::Stop(Stop::new(f.err, f.inv)));
         }
-        if let Some(l) = self.full.take() {
+        if let Some(l) = self.limit() {
             return Err(Halt::Fail(l.into()));
         }
         next.seal();
@@ -548,7 +545,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         let n = words.len() / w;
         let mut a = 0;
         while a < n {
-            if self.orbits && self.full.is_some() {
+            if self.orbits && self.limit().is_some() {
                 break;
             }
             let b = (a + self.span).min(n);
@@ -568,13 +565,12 @@ impl<D: SpillDevice> HostCompact<'_, D> {
                     }
                 }
                 Expanded::Overflow(o) if b - a == 1 => {
-                    let which = self.adapter.last_overflow().ok_or_else(|| {
+                    self.adapter.last_overflow().ok_or_else(|| {
                         eyre::eyre!("a single-parent overflow has no device limit")
                     })?;
                     if !self.orbits {
                         acc.expand.add(o.before);
                     }
-                    self.full.get_or_insert(Limit::Span(which));
                     a = b;
                     self.spanned(out, next, acc)?;
                     if self.orbits {
@@ -653,7 +649,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
 
         acc.reached.add(self.adapter.check_new(&fresh.words)?);
         let has_err = (acc.expand.err | acc.reached.err) != 0;
-        if has_err || self.full.is_some() {
+        if has_err || self.limit().is_some() {
             if kind == DrainKind::Last {
                 return Ok(());
             }
@@ -666,8 +662,15 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         self.insert(&fresh.words, &fresh.fps)
     }
 
+    fn limit(&self) -> Option<Limit> {
+        self.adapter
+            .last_overflow()
+            .map(Limit::Span)
+            .or(self.set_full)
+    }
+
     fn blinded(&self) -> bool {
-        self.blind.is_some() || (self.orbits && self.full.is_some())
+        self.blind.is_some() || (self.orbits && self.limit().is_some())
     }
 
     fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<()> {
@@ -678,9 +681,9 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         let lost = self.adapter.insert_all(words, fps)?;
         if lost > 0 {
             self.held -= lost;
-            if !matches!(self.full, Some(Limit::SetFull { .. })) {
+            if self.set_full.is_none() {
                 let g = self.adapter.dev().geo();
-                self.full = Some(Limit::SetFull {
+                self.set_full = Some(Limit::SetFull {
                     depth: self.depth,
                     lost,
                     held: self.held,
@@ -691,14 +694,6 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             }
         }
         Ok(())
-    }
-}
-
-fn limit_err_bit(limit: &Limit) -> u64 {
-    match limit {
-        Limit::Span(Full::LevelTable) => ERR_TABLE_FULL,
-        Limit::Span(Full::Candidates) => ERR_FRONTIER_FULL,
-        Limit::SetFull { .. } => ERR_SET_FULL,
     }
 }
 

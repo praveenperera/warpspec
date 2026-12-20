@@ -11,7 +11,7 @@ use warpspec_gen::pipeline::{
     CheckKind, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, ProbePlatform,
 };
 use warpspec_lir::gpu::{EntryPoint, IntegerLimit, Kind, PrunedCoverage, Reducer};
-use warpspec_lir::ir::{Const, ConstVal, Expr, ExprKind, Int, Intern, Liveness, Stmt, Ty};
+use warpspec_lir::ir::{Const, ConstVal, Int, Intern, Liveness, Ty};
 use warpspec_lir::meta::Pruned;
 use warpspec_lir::{Dialect, GpuModule, emit, lower_module, verify};
 
@@ -199,26 +199,44 @@ fn a_probe_that_omits_pruned_checks_stays_a_probe() {
 }
 
 #[test]
-fn an_unused_pruned_helper_cannot_supply_the_search_check() {
+fn a_pruned_helper_cannot_replace_the_required_slot() {
     let mut raw = package("CONSTRAINT Keep\n")
         .lir()
         .unwrap()
         .clone()
         .into_module();
-    let search = raw
-        .funcs
+    raw.funcs
         .iter_mut()
-        .find(|f| f.name == EntryPoint::Successors.name())
+        .find(|f| f.name == "pruned")
+        .unwrap()
+        .name = "unused".into();
+    assert!(matches!(
+        verify(raw),
+        Err(warpspec_lir::VerifyError::Malformed { .. })
+    ));
+}
+
+#[test]
+fn init_only_constraint_preserves_the_initial_invariant_failure() {
+    let source = r"---- MODULE InitOnly ----
+VARIABLE x
+Init == x \in {0, 1}
+Next == x' = 0
+Keep == x = 0
+Safe == x = 0
+====";
+    let pkg = Fixture::load("InitOnly", source, &format!("{CFG}CONSTRAINT Keep\n"))
+        .unwrap()
+        .compile(GPU, Default::default())
         .unwrap();
-    let mut unused = search.clone();
-    unused.name = "unused".into();
-    search.body.stmts = vec![Stmt::Return(Some(Expr {
-        kind: ExprKind::Int(0),
-        ty: Ty::Int(Int::U32),
-    }))];
-    raw.funcs.push(unused);
-    let gpu = GpuModule::try_from(verify(raw).unwrap()).unwrap();
     for dialect in [Dialect::Cuda, Dialect::Msl] {
-        assert_eq!(emit(&gpu, dialect).unwrap_err().kind, Kind::PrunedChecks);
+        let run = pkg.runnable_gpu("InitOnly", dialect).unwrap();
+        assert_eq!(run.capabilities().pruned, PrunedCoverage::Checked);
+        assert_eq!(run.meta().init_generated, 2);
+        assert_eq!(run.meta().init_states(), 1);
+        assert_eq!(
+            run.meta().init_evidence().unwrap().pruned_stop(),
+            warpspec_lir::meta::Stop::invariant(1)
+        );
     }
 }
