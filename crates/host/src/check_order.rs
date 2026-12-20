@@ -689,11 +689,6 @@ pub fn distinct_init<P: Spec>() -> u64 {
     seen.len() as u64
 }
 
-/// Runs Init's effects a search does before checking the state at place `at`.
-pub fn start_through<P: Spec>(at: u32) {
-    crate::rt::start_through(P::meta().init_replay.effects_through(at));
-}
-
 /// The first failure a search that stops at it meets in Init, `F` saying how it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stop<F> {

@@ -1502,17 +1502,19 @@ fn explore<P: Spec>(
     }
     let budget = usize::try_from(mem.budget).unwrap_or(usize::MAX);
 
-    // Init, through the same steps as the safety driver's seed, with the place in Init's order
-    // of each state the graph keeps
-    let mut places = Vec::new();
-    for (k, s) in P::init().iter().enumerate() {
+    // assign graph ids in replay order so only the first occurrence of each root is checked
+    let mut roots = Vec::new();
+    let init = P::init();
+    for (_, item) in crate::init_order::items::<P>() {
+        let crate::init_order::Item::Kept(k) = item else { continue };
+        let s = &init[k];
         tot.gen_in += 1;
         let fp = nodes.fp::<P>(s);
         if !index.contains_ram(fp) {
             index.insert(fp, g.states() as u32);
             g.init.push(g.states() as u32);
             g.states.extend_from_slice(s.as_ref());
-            places.push(P::meta().init_replay.place(k));
+            roots.push(k);
         }
     }
 
@@ -1541,8 +1543,8 @@ fn explore<P: Spec>(
             )));
         }
     }
-    let fx = ordered.then(|| InitFx { places: &places, stop: end.and_then(|e| e.stop_at()) });
-    let got = admit::<P>(&mut g, 0, threads, safety, ordered, sw, fx)?;
+    let fx = ordered.then(|| InitFx { roots: &roots, stop: end.and_then(|e| e.stop_at()) });
+    let got = admit::<P>(&mut g, 0, threads, safety, sw, fx)?;
     tot.init = g.states() as u64;
     tot.distinct = tot.init;
     if let Some(end) = end {
@@ -1829,7 +1831,7 @@ fn explore<P: Spec>(
             }
 
             // an ordered search checked the new states' invariants as it met them
-            let got = admit::<P>(&mut g, from, threads, safety && !ordered, false, sw, None)?;
+            let got = admit::<P>(&mut g, from, threads, safety && !ordered, sw, None)?;
             ierr |= got.err;
             iinv = first_failure(iinv, got.inv);
             if iaerr == 0 {
@@ -2371,21 +2373,19 @@ fn check_view_stem_replay<P: Spec>(
 /// search checks them one at a time in id order and halts at the first failure, as TLC stops
 /// at the first initial state that fails, evaluating none after it, and does Init's effects as
 /// `fx` places them
-fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordered: bool, sw: usize, fx: Option<InitFx<'_>>) -> Result<Admitted> {
+fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, sw: usize, fx: Option<InitFx<'_>>) -> Result<Admitted> {
     let n = g.states();
+    let ordered = fx.is_some();
     let initial = from == 0 && safety;
     let parts = {
         let words = g.states.range(from * P::W, n * P::W)?;
-        par_range(
-            0,
+        admit_range::<P, _>(
             n - from,
-            if ordered { 1 } else { threads },
+            threads,
+            fx,
             || (Vec::<u64>::new(), 0u64, 0u32, 0u32, None, None),
             |(bits, err, inv, aerr, first, src), i| {
                 let s = P::load(&words[i * P::W..(i + 1) * P::W]);
-                if let Some(fx) = fx {
-                    fx.before::<P>(i);
-                }
                 let at = bits.len();
                 bits.resize(at + sw, 0);
                 // only the first call admits the initial states; a search for the temporal
@@ -2442,9 +2442,6 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
         }
         out.src = out.src.or(src);
     }
-    if let Some(fx) = fx {
-        fx.end::<P>();
-    }
 
     Ok(out)
 }
@@ -2452,49 +2449,47 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
 /// Why a run that prints stops when an initial state's temporal atom raises an error
 const INIT_REPLAY_PRINTS: &str = "an initial state's temporal atom raised an error, after which TLC computes Init again and does its prints a second time, after the error it reports; warpspec cannot print in that order (--skip-liveness checks safety only)";
 
-/// Init's effects the admission of the initial states does in Init's order, on one worker:
-/// the place in Init's order of each state the graph keeps, and the place TLC's walk over Init
-/// stops at, if it does
-#[derive(Clone, Copy)]
+/// The Init indices of the first occurrences the graph kept and the ordinal of the first failure
 struct InitFx<'p> {
-    places: &'p [u32],
+    roots: &'p [usize],
     stop: Option<u32>,
 }
 
-impl InitFx<'_> {
-    /// Does Init's effects before the kept state `i` is checked: those TLC does as it
-    /// generates it, unless its walk stopped before it, which halts the effects there
-    fn before<P: Spec>(self, i: usize) {
-        if crate::rt::halted() {
-            return;
-        }
-        match self.stop {
-            Some(stop) if self.places[i] > stop => {
-                crate::init_order::start_through::<P>(stop);
-                crate::rt::halt();
-            }
-            _ => crate::init_order::start_through::<P>(self.places[i]),
-        }
-    }
+fn admit_range<P: Spec, S: Send>(
+    count: usize,
+    threads: usize,
+    fx: Option<InitFx<'_>>,
+    init: impl Fn() -> S + Sync,
+    check: impl Fn(&mut S, usize) + Sync,
+) -> Vec<(usize, S)> {
+    use crate::init_order::{Item, replay};
+    use warpspec_abi::check_order::CheckMode;
 
-    /// Does what is left of Init's effects once its kept states are checked: through the
-    /// place TLC's walk stopped at, halting there, or all of them, recording the registers
-    /// the search starts with
-    fn end<P: Spec>(self) {
-        if crate::rt::halted() {
-            return;
+    let Some(fx) = fx else {
+        return par_range(0, count, threads, init, check);
+    };
+    let mut part = init();
+    let mut next = 0;
+    for (at, item) in replay::<P>(CheckMode::Bfs) {
+        if let Item::Kept(k) = item && fx.roots.get(next) == Some(&k) {
+            check(&mut part, next);
+            next += 1;
         }
-        match self.stop {
-            Some(stop) => {
-                crate::init_order::start_through::<P>(stop);
-                crate::rt::halt();
-            }
-            None => {
-                crate::rt::start_rest();
-                crate::rt::started();
-            }
+        if fx.stop == Some(at) || crate::rt::halted() {
+            crate::rt::halt();
+            break;
         }
     }
+    if crate::rt::halted() {
+        // the graph needs an atom row for every root even after a failure muted effects
+        for i in next..count {
+            check(&mut part, i);
+        }
+    } else {
+        crate::rt::start_rest();
+        crate::rt::started();
+    }
+    vec![(0, part)]
 }
 
 /// What [`admit`] found on the states it admitted

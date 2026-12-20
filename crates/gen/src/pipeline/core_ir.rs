@@ -756,6 +756,19 @@ pub fn prunes(a: &Action) -> bool {
     }
 }
 
+/// Visit statements executed by search workers, including successor constraints
+pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
+    for slot in &p.next {
+        each_action_stmt(&slot.body, f);
+    }
+    for inv in &p.invariants {
+        each_block_stmt(&inv.body, f);
+    }
+    if let Some(v) = &p.view {
+        each_block_stmt(v, f);
+    }
+}
+
 /// Whether the run must replay an Init effect or call the runtime during search
 pub fn needs_runtime(p: &CoreProgram) -> bool {
     let mut found = false;
@@ -769,15 +782,7 @@ pub fn needs_runtime(p: &CoreProgram) -> bool {
                 }
         );
     };
-    for slot in &p.next {
-        each_action_stmt(&slot.body, &mut any);
-    }
-    for inv in &p.invariants {
-        each_block_stmt(&inv.body, &mut any);
-    }
-    if let Some(v) = &p.view {
-        each_block_stmt(v, &mut any);
-    }
+    each_search_stmt(p, &mut any);
     each_action_stmt(&p.init, &mut any);
     found
 }

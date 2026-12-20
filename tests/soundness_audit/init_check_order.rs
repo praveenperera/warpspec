@@ -239,6 +239,71 @@ fn simulation_checks_an_initial_state_before_its_constraint() {
     }
 }
 
+/// Simulation counts the full batch and prints only the passing state's constraint
+#[test]
+fn simulation_replays_a_pruned_constraint_before_a_later_failure() {
+    let tla = r"---- MODULE SimPrune ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in 0..1
+Next == UNCHANGED x
+Keep == PrintT(x) /\ x # 0
+Inv == x # 1
+====";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check("SimPrune", tla, cfg, b, MODES[5]);
+        // dispatch can refuse simulation before backend selection
+        if code == Some(1) {
+            assert_unsupported(b, code, &v);
+            continue;
+        }
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(xs(&v), [1], "{b}: {v}");
+        assert_eq!(v["prints"], serde_json::json!(["0"]), "{b}: {v}");
+        assert_eq!(v["simulation"]["init_generated"], 2, "{b}: {v}");
+        assert_eq!(v["simulation"]["states_generated"], 2, "{b}: {v}");
+        assert_eq!(v["simulation"]["traces_completed"], 0, "{b}: {v}");
+    }
+}
+
+/// The second emission is a duplicate, but Next reads its register write
+#[test]
+fn bfs_replays_a_duplicate_initial_write() {
+    let tla = r"---- MODULE DupWrite ----
+EXTENDS TLC
+VARIABLE x
+Init == (TLCSet(1, 3) \/ TLCSet(1, 4)) /\ x = 0
+Next == PrintT(TLCGet(1)) /\ UNCHANGED x
+====";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check("DupWrite", tla, "INIT Init\nNEXT Next\n", b, &[]);
+        if matches!(b, "jit" | "rustc") {
+            assert_unsupported(b, code, &v);
+            continue;
+        }
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["result"], "ok", "{b}: {v}");
+        assert_eq!(counts(&v), (1, 3, 1), "{b}: {v}");
+        assert_eq!(v["stats"]["init_generated"], 2, "{b}: {v}");
+        assert_eq!(v["stats"]["init"], 1, "{b}: {v}");
+        assert_eq!(v["prints"], serde_json::json!(["4"]), "{b}: {v}");
+        assert!(v["trace"].is_null(), "{b}: {v}");
+    }
+}
+
+fn assert_unsupported(b: &str, code: Option<i32>, v: &Value) {
+    assert_eq!(code, Some(1), "{b}: {v}");
+    assert_eq!(v["result"], "stopped", "{b}: {v}");
+    assert_eq!(v["error"]["kind"], "runner", "{b}: {v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
+    assert_eq!(v["prints"], serde_json::json!([]), "{b}: {v}");
+    for field in ["stats", "simulation", "violation", "trace"] {
+        assert!(v[field].is_null(), "{b} {field}: {v}");
+    }
+}
+
 /// The CONSTRAINT keeps x = 0 and x = 1, which fail B and A, before x = 2's Assert: TLC
 /// 2.19 reports B, the first failure, with trace x = 0 (exit 12), in every mode and in
 /// simulation

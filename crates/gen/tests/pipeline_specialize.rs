@@ -1208,10 +1208,12 @@ fn init_disjunction_of_register_writes_forks_only_before_assignment() {
         (r"(TLCSet(1, 3) \/ TLCSet(1, 4)) /\ x = 0", 2, 3, 4),
         (r"x = 0 /\ (TLCSet(1, 3) \/ TLCSet(1, 4))", 1, 2, 3),
     ] {
-        for (next, expected_prints) in [
-            ("UNCHANGED x", vec![]),
+        for (next, one_worker, expected_prints) in [
+            ("UNCHANGED x", false, vec![]),
+            (r"TLCSet(2, 7) /\ UNCHANGED x", true, vec![]),
             (
                 r"PrintT(TLCGet(1)) /\ UNCHANGED x",
+                false,
                 vec![vec![last.to_string()]],
             ),
         ] {
@@ -1232,7 +1234,8 @@ Next == {next}
                 ModelPurpose::VerdictReady,
             );
             let m = verdict(&ran);
-            assert!(m.meta.runtime && m.meta.one_worker);
+            assert!(m.meta.runtime);
+            assert_eq!(m.meta.one_worker, one_worker, "{next}");
             assert_eq!(passed(&ran), (1, generated));
             assert_eq!(
                 ran.core.as_ref().map(|c| c.init_alternatives),

@@ -4,9 +4,8 @@
 mod harness;
 #[path = "support/pipeline.rs"]
 mod pipeline;
-#[allow(dead_code)]
 #[path = "../src/runner.rs"]
-mod runner;
+pub mod runner;
 
 use std::num::NonZeroU64;
 
@@ -132,7 +131,8 @@ Keep == {keep}
     )
     .unwrap();
     let meta = &package.lir().unwrap().meta;
-    assert!(meta.runtime && meta.one_worker);
+    assert!(meta.runtime);
+    let generated = meta.init_generated;
     let request = Request {
         model: "Replay".to_owned().try_into().unwrap(),
         words: NonZeroU64::new(meta.words).unwrap(),
@@ -146,7 +146,11 @@ Keep == {keep}
             Some(register_image(package.lir().unwrap(), expected))
         }),
     };
-    run.unwrap().search().unwrap()
+    let exit = run.unwrap().search().unwrap();
+    if let SearchExit::Simulate(walk) = exit.claim().outcome() {
+        assert_eq!(walk.stats.initial, generated);
+    }
+    exit
 }
 
 fn recorded(value: i64) -> Registers {
@@ -259,13 +263,14 @@ fn compiled_walks_apply_only_constraints_before_the_failing_state() {
     const THREE: &str = r"TLCSet(1, 0) /\ x \in 0..2";
     const PRUNE_FIRST: &str = r"TLCSet(1, x + 1) /\ x # 0";
     const PRUNE_MIDDLE: &str = r"TLCSet(1, x + 1) /\ x # 1";
-    for (init, inv, keep, ordinal, last) in [
-        (ONE, State("x # 0"), "TLCSet(1, 9)", 0, 0),
+    for (init, inv, keep, batch, ordinal, last) in [
+        (ONE, State("x # 0"), "TLCSet(1, 9)", 1, 0, 0),
         // the first invariant reads zero, the second reads the first constraint's write
-        (TWO, Register(0), "TLCSet(1, 9)", 1, 9),
-        (TWO, Register(0), PRUNE_FIRST, 1, 1),
-        (TWO, State("x # 1"), PRUNE_FIRST, 1, 1),
-        (THREE, State("x # 2"), PRUNE_MIDDLE, 2, 2),
+        (TWO, Register(0), "TLCSet(1, 9)", 2, 1, 9),
+        (TWO, Register(0), PRUNE_FIRST, 2, 1, 1),
+        (TWO, State("x # 1"), PRUNE_FIRST, 2, 1, 1),
+        (THREE, State("x # 1"), PRUNE_FIRST, 3, 1, 1),
+        (THREE, State("x # 2"), PRUNE_MIDDLE, 3, 2, 2),
     ] {
         for search in [Search::Simulate(WALK), Search::Generate(WALK)] {
             let (claim, registers, seen) = compiled(init, inv, keep, search).into_parts();
@@ -273,8 +278,8 @@ fn compiled_walks_apply_only_constraints_before_the_failing_state() {
                 claim.outcome(),
                 &SearchExit::Simulate(SimulationExit {
                     stats: WalkStats {
-                        initial: ordinal + 1,
-                        generated: ordinal + 1,
+                        initial: batch,
+                        generated: batch,
                         completed_walks: 0
                     },
                     end: WalkEnd::Init(WalkInit::Check {

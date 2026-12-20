@@ -49,7 +49,7 @@ use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
-    Action, CoreProgram, Effect, InitAction, Slot, Stmt, VerifiedCore, each_action_stmt,
+    Action, CoreProgram, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
     needs_runtime, prunes,
 };
 use super::types::{
@@ -1012,20 +1012,19 @@ fn runtime_plan(
             },
         ));
     }
-    let mut writes = init.writes_registers();
+    // Init finishes before workers start, so only search writes serialize them
+    let mut search_writes = false;
     let mut prints = start
         .iter()
         .any(|(_, e)| matches!(e, StartEffect::Print(_)));
-    for slot in &program.next {
-        each_action_stmt(&slot.body, &mut |s| {
-            if let Stmt::Effect { effect, .. } = s {
-                match effect {
-                    Effect::WriteRegister { .. } => writes = true,
-                    Effect::Print { .. } | Effect::PrintT { .. } => prints = true,
-                }
+    each_search_stmt(program, &mut |s| {
+        if let Stmt::Effect { effect, .. } = s {
+            match effect {
+                Effect::WriteRegister { .. } => search_writes = true,
+                Effect::Print { .. } | Effect::PrintT { .. } => prints = true,
             }
-        });
-    }
+        }
+    });
     let last = through.last().copied().unwrap_or(0);
     let through = if last == 0 {
         Vec::new()
@@ -1044,7 +1043,7 @@ fn runtime_plan(
     };
     Ok(Some(RuntimePlan {
         start,
-        one_worker: writes,
+        one_worker: search_writes,
         prints,
         recovery: RecoveryEffects {
             seeds,
