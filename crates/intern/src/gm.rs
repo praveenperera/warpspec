@@ -211,10 +211,7 @@ impl Model {
                     shard_bits: 0,
                     shard_capacity: 0,
                 });
-                a.note(&match e {
-                    RtError::Stop(_) | RtError::Decline(_) | RtError::InvalidHandle(_) => e,
-                    RtError::Tlc(_) | RtError::Callback(_) => Decline::Layout(e.to_string()).into(),
-                });
+                note_fatal(&a, e);
                 a
             })
         })
@@ -966,15 +963,35 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
     (true, true)
 }
 
+/// Records any error from a state-only helper that has no success flag to report it
+fn note_fatal(a: &InternArena, e: RtError) {
+    a.note(&match e {
+        RtError::Stop(_) | RtError::Decline(_) | RtError::InvalidHandle(_) => e,
+        RtError::Tlc(_) | RtError::Callback(_) => Decline::Layout(e.to_string()).into(),
+    });
+}
+
 /// Structural order within an orbit already admitted by [`orbit_ok`]
 pub fn sym_less(a: &InternArena, x: u32, y: u32) -> bool {
     // this state-only comparison has no success bit to propagate a failed operand
-    ok(a, a.rt_cmp(h(x), h(y)).map(|order| order.is_lt()), false).0
+    match a.rt_cmp(h(x), h(y)) {
+        Ok(order) => order.is_lt(),
+        Err(e) => {
+            note_fatal(a, e);
+            false
+        }
+    }
 }
 
 /// The image of handle `x` under `p` in an orbit admitted by [`orbit_ok`]
 pub fn permute(a: &InternArena, x: u32, p: &Perm) -> u32 {
-    ok(a, a.rt_permute_handle(h(x), p), Handle::FAILED).0.raw()
+    match a.rt_permute_handle(h(x), p) {
+        Ok(img) => img.raw(),
+        Err(e) => {
+            note_fatal(a, e);
+            Handle::FAILED.raw()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1179,5 +1196,44 @@ mod tests {
             }
             assert_eq!((cmp, eq, len, bytes, image), (22, true, 23, 24, 25));
         }
+    }
+
+    #[test]
+    fn state_only_symmetry_helpers_record_tlc_and_callback_errors_as_unanswered() {
+        let a = InternArena::new();
+        let one = int(&a, 1).0;
+        let text = a.intern(&DynVal::Str("a".into())).unwrap().raw();
+        assert!(!sym_less(&a, one, text));
+        assert!(matches!(
+            a.unanswered(),
+            Some(crate::Unanswered::Declined(Decline::Layout(_)))
+        ));
+
+        let b = InternArena::new();
+        let a1 = b.intern(&DynVal::Model("a_1".into())).unwrap();
+        let a2 = b.intern(&DynVal::Model("a_2".into())).unwrap();
+        let b1 = b.intern(&DynVal::Model("b_1".into())).unwrap();
+        let pair = set_of(&b, &[a1.raw(), a2.raw()]).0;
+        let id_a1 = match b.get(a1) {
+            ArenaVal::Model(id) => *id,
+            _ => unreachable!(),
+        };
+        let id_b1 = match b.get(b1) {
+            ArenaVal::Model(id) => *id,
+            _ => unreachable!(),
+        };
+        let swap = Perm::new(&[(id_a1, id_b1), (id_b1, id_a1)]).unwrap();
+        assert_eq!(permute(&b, pair, &swap), FAILED);
+        assert!(matches!(
+            b.unanswered(),
+            Some(crate::Unanswered::Declined(_))
+        ));
+
+        let c = InternArena::new();
+        note_fatal(&c, RtError::Callback(1));
+        assert!(matches!(
+            c.unanswered(),
+            Some(crate::Unanswered::Declined(Decline::Layout(_)))
+        ));
     }
 }
