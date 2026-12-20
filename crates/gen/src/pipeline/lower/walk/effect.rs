@@ -5,8 +5,7 @@
 //! ([`EffectSite`]), the same in every walk of its slot: the runtime does a numbered print or
 //! write once per state expanded, and reads a numbered register once, so `build` and `fault`
 //! replaying the walk `successors` made repeat nothing, and a trace replayed to rebuild a step
-//! does what TLC did there. An effect without a number (inside a loop over a set known only at
-//! run time, or one TLC does per evaluation of an invariant or the VIEW) is declined
+//! does what TLC did there. An invariant runs afresh for each check, not once per parent
 //!
 //! A print passes TLC's one-line form of each value: text known at compile time as bytes, and
 //! the parts known only at run time (a Boolean, an integer, a set's members) piece by piece in
@@ -82,6 +81,7 @@ impl Ctx<'_> {
     fn effect_number(&self, site: &EffectSite) -> LR<StagedVal> {
         let in_slot = matches!(self.role, Role::Search | Role::Build | Role::Fault);
         match (site.phase, site.number) {
+            (EffectPhase::State, None) if matches!(self.role, Role::Invariant(_)) => Ok(u64v(0)),
             (EffectPhase::Successor, Some(n)) if in_slot => Ok(u64v(n)),
             (EffectPhase::Successor, None) => self.l.no_effect(
                 "a print or register access inside a loop over a set known only at run time",

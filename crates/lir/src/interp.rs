@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use crate::cpu::RuntimeHooks;
 use crate::ir::{
     ArenaFn, Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
     Module, Pass, Place, SinkCall, Stmt, TraceEvent, Ty, UnOp,
@@ -179,6 +180,7 @@ pub const STACK_BUDGET: usize = 384 << 10;
 
 /// An interpreter over one module, whose constants it evaluates once
 pub struct Interp<'m> {
+    runtime: Option<RuntimeHooks>,
     funcs: HashMap<&'m str, &'m Func>,
     consts: HashMap<&'m str, Value>,
     fuel: u64,
@@ -219,11 +221,18 @@ impl<'m> Interp<'m> {
             }
         }
         Ok(Interp {
+            runtime: None,
             funcs,
             consts,
             fuel: DEFAULT_FUEL,
             stack_budget: STACK_BUDGET,
         })
+    }
+
+    /// Use the native runtime even in entries without a search sink, such as invariants
+    pub fn with_runtime(mut self, runtime: RuntimeHooks) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     /// The same interpreter with `fuel` steps per call: each statement and each loop
@@ -835,13 +844,16 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
             }
             ExprKind::Host(f, xs) => {
                 let args = xs.iter().map(|x| self.expr(fr, x)).collect::<R<Vec<_>>>()?;
-                let sink = self.sink.as_deref_mut().ok_or_else(|| {
-                    Error::Malformed(format!(
-                        "rt::{}: the interpreter has no checker runtime",
-                        f.name()
-                    ))
-                })?;
-                sink.runtime(*f, &args)?
+                match (self.it.runtime, self.sink.as_deref_mut()) {
+                    (Some(runtime), _) => runtime.call(*f, &args)?,
+                    (None, Some(sink)) => sink.runtime(*f, &args)?,
+                    (None, None) => {
+                        return malformed(format!(
+                            "rt::{}: the interpreter has no checker runtime",
+                            f.name()
+                        ));
+                    }
+                }
             }
             // the model's arena is the sink's, as only a host that keeps one can answer
             ExprKind::Arena(f, xs) => {

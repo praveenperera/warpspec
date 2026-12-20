@@ -85,6 +85,12 @@ pub use traced::{FirstFailure, TracedModel};
 #[derive(Clone, Copy, Debug)]
 pub struct Runtime([usize; HostFn::ALL.len()]);
 
+impl From<warpspec_lir::cpu::RuntimeHooks> for Runtime {
+    fn from(hooks: warpspec_lir::cpu::RuntimeHooks) -> Self {
+        Self(hooks.addresses())
+    }
+}
+
 impl Runtime {
     /// A runtime of these function addresses, in [`HostFn::ALL`]'s order
     ///

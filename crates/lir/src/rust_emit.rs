@@ -939,7 +939,7 @@ pub(super) fn emit_meta_consts(
     if meta.runtime || (runner.is_none() && (meta.one_worker || meta.prints)) {
         put(
             "RT_ONE_WORKER",
-            "Whether the search runs on one worker, as a model that writes TLC's registers must",
+            "Whether the search must serialize register accesses, draws or prints",
             "bool",
             meta.one_worker.to_string(),
         );

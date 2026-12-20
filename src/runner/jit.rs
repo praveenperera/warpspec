@@ -571,6 +571,7 @@ fn runtime() -> Runtime {
         HostFn::PrNext => h.pr_next as usize,
         HostFn::PrEnd => h.pr_end as usize,
         HostFn::ExpandBegin => h.expand_begin as usize,
+        HostFn::Draw => warpspec_host::rt::draw as *const () as usize,
         HostFn::VisitInt
         | HostFn::VisitBool
         | HostFn::VisitString

@@ -7,7 +7,8 @@
 //! dropped), a state wider than the drivers hold, or invariant flags not at the ABI's bits
 
 use crate::gpu::{Blocker, Kind};
-use crate::ir;
+use crate::interp::{Error, Value};
+use crate::ir::{self, HostFn, Int, Ty};
 use crate::meta::{self, ModelMeta};
 use crate::verify::VerifiedModule;
 
@@ -77,4 +78,101 @@ fn no_atoms(why: &str) -> Blocker {
         format!("the CPU lowering cannot translate the liveness atoms: {why}"),
         "rerun with --skip-liveness to check safety only, leaving the liveness PROPERTIES unchecked",
     )
+}
+
+trait Scalar: Sized {
+    const TY: Ty;
+    fn read(value: &Value) -> Option<Self>;
+    fn value(self) -> Value;
+}
+
+macro_rules! integer {
+    ($ty:ty, $kind:ident) => {
+        impl Scalar for $ty {
+            const TY: Ty = Ty::Int(Int::$kind);
+
+            fn read(value: &Value) -> Option<Self> {
+                let Value::Int(Int::$kind, n) = value else {
+                    return None;
+                };
+                Self::try_from(*n).ok()
+            }
+
+            fn value(self) -> Value {
+                Value::Int(Int::$kind, self.into())
+            }
+        }
+    };
+}
+
+integer!(i64, I64);
+integer!(u64, U64);
+integer!(u32, U32);
+
+impl Scalar for bool {
+    const TY: Ty = Ty::Bool;
+    fn read(value: &Value) -> Option<Self> {
+        let Value::Bool(b) = value else { return None };
+        Some(*b)
+    }
+    fn value(self) -> Value {
+        Value::Bool(self)
+    }
+}
+
+// the interpreter and native code must call exactly the signature the verifier checked
+macro_rules! runtime_hooks {
+    ($($op:ident => $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty),+ $(,)?) => {
+        /// Typed CPU runtime imports, shared by the interpreter and native compiler
+        #[derive(Clone, Copy, Debug)]
+        pub struct RuntimeHooks {
+            $(
+                #[doc = concat!("Implementation of HostFn::", stringify!($op))]
+                pub $name: extern "C" fn($($ty),*) -> $ret,
+            )+
+        }
+
+        impl RuntimeHooks {
+            /// The native import addresses in [`HostFn::ALL`] order
+            pub fn addresses(self) -> [usize; HostFn::ALL.len()] {
+                [$(self.$name as usize),+]
+            }
+
+            pub(crate) fn call(self, op: HostFn, args: &[Value]) -> Result<Value, Error> {
+                let invalid = || Error::Malformed(format!("invalid arguments to rt::{}", op.name()));
+                match (op, args) {
+                    $((HostFn::$op, [$($arg),*]) => Ok((self.$name)(
+                        $(<$ty>::read($arg).ok_or_else(invalid)?),*
+                    ).value()),)+
+                    _ => Err(invalid()),
+                }
+            }
+        }
+
+        impl HostFn {
+            /// Runtime imports in native table order
+            pub const ALL: [Self; [$(Self::$op),+].len()] = [$(Self::$op),+];
+
+            pub(crate) fn runtime_sig(self) -> Option<(Vec<Ty>, Ty)> {
+                match self {
+                    $(Self::$op => Some((vec![$(<$ty>::TY),*], <$ret>::TY)),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+runtime_hooks! {
+    Level => level() -> i64,
+    RegHas => reg_has(fx: u64, i: i64) -> bool,
+    RegGet => reg_get(fx: u64, i: i64) -> i64,
+    RegSet => reg_set(on: bool, fx: u64, i: i64, value: i64) -> u64,
+    PrBegin => pr_begin(on: bool, fx: u64) -> u64,
+    PrText => pr_text(token: u64, on: bool, word: u64, n: u32) -> u64,
+    PrInt => pr_int(token: u64, on: bool, value: i64) -> u64,
+    PrNext => pr_next(token: u64, on: bool) -> u64,
+    PrEnd => pr_end(token: u64, on: bool) -> u64,
+    ExpandBegin => expand_begin() -> u64,
+    Draw => draw(fx: u64, bound: u32) -> u32,
 }

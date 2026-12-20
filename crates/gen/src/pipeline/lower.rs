@@ -49,7 +49,7 @@ use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
-    Action, CoreProgram, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
+    Action, CoreProgram, Def, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
     needs_runtime, prunes,
 };
 use super::types::{
@@ -1012,18 +1012,21 @@ fn runtime_plan(
             },
         ));
     }
-    // Init finishes before workers start, so only search writes serialize them
-    let mut search_writes = false;
+    // Init seeds the registers before workers start
+    let mut search_registers = false;
     let mut prints = start
         .iter()
         .any(|(_, e)| matches!(e, StartEffect::Print(_)));
-    each_search_stmt(program, &mut |s| {
-        if let Stmt::Effect { effect, .. } = s {
-            match effect {
-                Effect::WriteRegister { .. } => search_writes = true,
-                Effect::Print { .. } | Effect::PrintT { .. } => prints = true,
-            }
-        }
+    each_search_stmt(program, &mut |s| match s {
+        Stmt::Let {
+            def: Def::ReadRegister { .. },
+            ..
+        } => search_registers = true,
+        Stmt::Effect { effect, .. } => match effect {
+            Effect::WriteRegister { .. } => search_registers = true,
+            Effect::Print { .. } | Effect::PrintT { .. } => prints = true,
+        },
+        _ => {}
     });
     let last = through.last().copied().unwrap_or(0);
     let through = if last == 0 {
@@ -1043,7 +1046,7 @@ fn runtime_plan(
     };
     Ok(Some(RuntimePlan {
         start,
-        one_worker: search_writes,
+        one_worker: search_registers || prints,
         prints,
         recovery: RecoveryEffects {
             seeds,

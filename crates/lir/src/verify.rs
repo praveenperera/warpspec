@@ -25,8 +25,8 @@ use std::ops::Deref;
 
 use crate::gpu::{Blocker, Kind, PRUNED_HINT};
 use crate::ir::{
-    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Liveness, Module, Pass,
-    Place, SinkCall, SinkProtocol, Stmt, Ty, UnOp,
+    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Liveness, Module,
+    Pass, Place, SinkCall, SinkProtocol, Stmt, Ty, UnOp,
 };
 use crate::traced::{self, SlotShape, TraceWalk};
 
@@ -795,6 +795,7 @@ fn check_module(m: &Module, shape: Option<&SlotShape>) -> Result<(), VerifyError
     for f in all {
         Checker {
             m,
+            model: shape.is_some() || funcs.contains_key("successors"),
             consts: &consts,
             funcs: &funcs,
             f,
@@ -841,6 +842,7 @@ enum Scope {
 
 struct Checker<'a> {
     m: &'a Module,
+    model: bool,
     consts: &'a HashMap<&'a str, &'a Ty>,
     funcs: &'a HashMap<&'a str, &'a Func>,
     f: &'a Func,
@@ -1260,6 +1262,21 @@ impl Checker<'_> {
                 want("a sink call", ty, &ret)
             }
             ExprKind::Host(f, xs) => {
+                // the host schedules from metadata, and the trace uses it to visit every slot
+                if self.model && !f.is_visit() {
+                    let meta = &self.m.meta;
+                    let ordered = match f {
+                        HostFn::Level | HostFn::ExpandBegin => false,
+                        HostFn::RegSet => self.f.name != "rt_start",
+                        _ => true,
+                    };
+                    if !meta.runtime
+                        || (!meta.one_worker && ordered)
+                        || (!meta.prints && *f == HostFn::PrBegin)
+                    {
+                        return Err(format!("runtime metadata does not cover rt::{}", f.name()));
+                    }
+                }
                 let (params, ret) = f.sig();
                 self.args(&format!("rt::{}", f.name()), xs, &params)?;
                 want(&format!("rt::{}", f.name()), ty, &ret)

@@ -464,3 +464,360 @@ Next == x < 2 /\ x' = x + 1 /\ {guard}TLCSet(1, 0) /\ N /\ TLCGet(1) = 5
         }
     }
 }
+
+mod compiled_slots {
+    use std::ops::ControlFlow;
+    use std::process::Command;
+
+    use warpspec_abi::{BuildOutcome, FAULT_ASSERT, pack_build};
+    use warpspec_cranelift::{CompiledModel, CompiledProbe, Hosts, StateBuf, TracedModel};
+    use warpspec_host::rt::{self, ExpansionReads, HOOKS};
+    use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
+    use warpspec_lir::cpu::RuntimeHooks;
+    use warpspec_lir::interp::{Error, Interp, Sink, Value};
+    use warpspec_lir::ir::{HostFn, Int, Pass, Ty};
+    use warpspec_lir::traced::{Event, Outcome, TraceWalk};
+    use warpspec_lir::{GpuModule, RustOptions, VerifiedModule, emit_rust_with, verify};
+
+    fn hooks() -> RuntimeHooks {
+        RuntimeHooks {
+            level: HOOKS.level,
+            reg_has: HOOKS.reg_has,
+            reg_get: HOOKS.reg_get,
+            reg_set: HOOKS.reg_set,
+            pr_begin: HOOKS.pr_begin,
+            pr_text: HOOKS.pr_text,
+            pr_int: HOOKS.pr_int,
+            pr_next: HOOKS.pr_next,
+            pr_end: HOOKS.pr_end,
+            expand_begin: HOOKS.expand_begin,
+            draw: rt::draw,
+        }
+    }
+
+    // the mask deliberately omits both actions: a runtime walk must still visit them in order
+    fn fixture() -> VerifiedModule {
+        let mut m = ModuleBuilder::new();
+        m.set_init(1, vec![0], 1);
+        m.meta_mut().runtime = true;
+        m.meta_mut().prints = true;
+        m.meta_mut().one_worker = true;
+        m.meta_mut().tlc_action_ids = vec![0, 1];
+        m.add_abi_model_consts().unwrap();
+        m.add_u64_const("SLOTS", 2).unwrap();
+        let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+        let code = Ty::Int(Int::U32);
+        let word = Ty::Int(Int::U64);
+        m.func("rt_start", word.clone(), false, |f| {
+            f.body().ret(V::host(
+                HostFn::RegSet,
+                vec![V::bool(true), V::u64(0), V::i64(1), V::i64(4)],
+            )?)
+        })
+        .unwrap();
+        m.func("fingerprint", word.clone(), false, |f| {
+            let s = f.param("s", state.clone(), Pass::Ref)?;
+            f.body().ret(s.get().index(V::u64(0))?)
+        })
+        .unwrap();
+        m.func("invariants_hold", code.clone(), false, |f| {
+            f.param("s", state.clone(), Pass::Ref)?;
+            let v = V::host(HostFn::RegGet, vec![V::u64(0), V::i64(1)])?;
+            f.body().ret(v.ne(V::i64(7))?.cast(Int::U32)?)
+        })
+        .unwrap();
+        m.func("enabled", state.clone(), false, |f| {
+            f.param("s", state.clone(), Pass::Ref)?;
+            f.body().ret(V::fill(V::u64(0), 1))
+        })
+        .unwrap();
+        m.func("advance", word, false, |f| {
+            let mut b = f.body();
+            let old = b.let_val("old", V::host(HostFn::RegGet, vec![V::u64(1), V::i64(1)])?)?;
+            let draw = b.let_val("index", V::host(HostFn::Draw, vec![V::u64(2), V::u32(10)])?)?;
+            b.if_then(draw.get().eq(V::u32(u32::MAX))?, |b| {
+                b.ret(V::u64(u64::MAX))
+            })?;
+            let next = old
+                .get()
+                .wrapping_add(draw.get().cast(Int::I64)?)?
+                .wrapping_add(V::host(HostFn::Level, vec![])?)?;
+            let next = b.let_val("next", next)?;
+            b.host_stmt(
+                HostFn::RegSet,
+                vec![V::bool(true), V::u64(3), V::i64(1), next.get()],
+            )?;
+            let t = V::host(HostFn::PrBegin, vec![V::bool(true), V::u64(4)])?;
+            let t = V::host(HostFn::PrInt, vec![t, V::bool(true), old.get()])?;
+            let t = V::host(HostFn::PrNext, vec![t, V::bool(true)])?;
+            let t = V::host(HostFn::PrInt, vec![t, V::bool(true), next.get()])?;
+            b.host_stmt(HostFn::PrEnd, vec![t, V::bool(true)])?;
+            b.ret(next.get().cast(Int::U64)?)
+        })
+        .unwrap();
+        m.func("successors", code.clone(), true, |f| {
+            f.param("s", state.clone(), Pass::Ref)?;
+            let mut b = f.body();
+            b.host_stmt(HostFn::ExpandBegin, vec![])?;
+            let next = b.let_val("next", b.call("advance", vec![])?)?;
+            b.sink_generated()?;
+            b.sink_emit(V::fill(next.get(), 1))?;
+            b.sink_overflow()?;
+            b.ret(V::u32(1))
+        })
+        .unwrap();
+        for name in ["build", "fault"] {
+            m.func(name, code.clone(), false, |f| {
+                f.param("s", state.clone(), Pass::Ref)?;
+                let t = f.param("t", state.clone(), Pass::RefMut)?;
+                let k = f.param("k", code.clone(), Pass::Value)?;
+                let mut b = f.body();
+                if name == "fault" {
+                    return b.ret(V::u32(FAULT_ASSERT));
+                }
+                b.if_then(k.get().eq(V::u32(0))?, |b| {
+                    b.assign(t.place(), V::fill(b.call("advance", vec![])?, 1))?;
+                    b.ret(V::u32(pack_build(BuildOutcome::Built, 1)))
+                })?;
+                b.assign(t.place(), V::fill(V::u64(19), 1))?;
+                b.ret(V::u32(pack_build(BuildOutcome::Overflow, 1)))
+            })
+            .unwrap();
+        }
+        verify(m.finish().unwrap()).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Rows {
+        generated: u32,
+        emitted: Vec<Value>,
+        overflows: u32,
+        builds: Vec<(u32, Outcome, u64)>,
+    }
+
+    impl Sink for Rows {
+        fn generated(&mut self) {
+            self.generated += 1;
+        }
+        fn emit(&mut self, s: Value) {
+            self.emitted.push(s);
+        }
+        fn overflow(&mut self) {
+            self.overflows += 1;
+        }
+        fn pruned(&mut self, _: u32) {
+            panic!("no pruned states")
+        }
+        fn trace(&mut self, event: Event<'_>) -> Result<bool, Error> {
+            let Event::Build {
+                slot,
+                outcome,
+                state,
+                ..
+            } = event
+            else {
+                panic!("ordered build")
+            };
+            self.builds.push((slot, outcome, state[0]));
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn saved_inputs_drive_recounts_and_fault_walks() {
+        let m = fixture();
+        assert!(GpuModule::try_from(m.clone()).is_err());
+        assert!(CompiledProbe::compile(&m.clone().into()).is_err());
+        let mut invalid = m.clone().into_module();
+        invalid.meta.one_worker = false;
+        assert!(verify(invalid).is_err());
+        let hosts = Hosts::new(&m, Some(hooks().into()));
+        let jit = CompiledModel::compile_in(&m, &hosts).unwrap();
+        let trace = TracedModel::compile_with(&m, &hosts).unwrap();
+        let interp = Interp::new(&m).unwrap().with_runtime(hooks());
+        let zero = || Value::Array(vec![Value::int(Int::U64, 0)]);
+        let expected = [
+            (0, Outcome::Kept, 7),
+            (
+                1,
+                Outcome::Failed {
+                    fault: FAULT_ASSERT,
+                    site: 19,
+                },
+                19,
+            ),
+        ];
+        for native in [false, true] {
+            rt::begin();
+            rt::set_level(1);
+            let mut draws = [2, 9].into_iter();
+            rt::set_draw_source(move |_| draws.next().unwrap_or(u32::MAX));
+            interp.call("rt_start", &mut [], None).unwrap();
+            assert_eq!(jit.invariants_hold(&[0]), 1);
+            let before = rt::effects();
+            let search = || {
+                if native {
+                    let mut out = StateBuf::new(1);
+                    assert_eq!(jit.successors(&[0], &mut out), 1);
+                    assert_eq!(out.states().collect::<Vec<_>>(), [&[7]]);
+                    assert_eq!(out.overflow_at(), Some(1));
+                } else {
+                    let mut rows = Rows::default();
+                    let count = interp
+                        .call("successors", &mut [zero()], Some(&mut rows))
+                        .unwrap();
+                    assert_eq!(count, Value::int(Int::U32, 1));
+                    assert_eq!((rows.generated, rows.overflows), (1, 1));
+                    assert_eq!(rows.emitted, [Value::Array(vec![Value::int(Int::U64, 7)])]);
+                }
+            };
+            search();
+            assert_eq!(rt::effects() - before, 3);
+            assert_eq!(jit.invariants_hold(&[7]), 0);
+            assert_eq!(
+                interp.call("invariants_hold", &mut [zero()], None).unwrap(),
+                Value::int(Int::U32, 0)
+            );
+            let saved = ExpansionReads::current();
+            rt::expand_begin();
+            rt::set_level(6);
+            rt::reg_set(true, 0, 1, 99);
+            let after = rt::effects();
+            saved.replay(search).unwrap();
+            let mut rows = Rows::default();
+            saved
+                .replay(|| interp.call(TraceWalk::Ordered.name(), &mut [zero()], Some(&mut rows)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows.builds, expected);
+            let mut builds = Vec::new();
+            saved
+                .replay(|| {
+                    trace.walk(TraceWalk::Ordered, &[0], &mut |event| {
+                        let Event::Build {
+                            slot,
+                            outcome,
+                            state,
+                            ..
+                        } = event
+                        else {
+                            panic!("ordered build")
+                        };
+                        builds.push((slot, outcome, state[0]));
+                        ControlFlow::Continue(())
+                    })
+                })
+                .unwrap();
+            assert_eq!(builds, expected);
+            assert_eq!(saved.replay(|| rt::draw(2, 11)), None);
+            assert_eq!(rt::effects(), after);
+            assert_eq!(
+                (rt::reg_get(0, 1), rt::level(), rt::draw(2, 10)),
+                (99, 6, 9)
+            );
+        }
+    }
+
+    #[test]
+    fn emitted_calls_run_in_slot_order() {
+        let emitted = emit_rust_with(&fixture(), &RustOptions::default()).unwrap();
+        assert!(emitted.features.host_fns.contains(&HostFn::Draw));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slots.rs");
+        let exe = dir.path().join("slots");
+        std::fs::write(&path, emitted.code + r#"
+mod rt {
+    pub fn expand_begin() -> u64 { println!("begin"); 0 }
+    pub fn reg_get(fx: u64, i: i64) -> i64 { println!("read {fx} {i}"); 4 }
+    pub fn draw(fx: u64, bound: u32) -> u32 { println!("draw {fx} {bound}"); 2 }
+    pub fn level() -> i64 { println!("level"); 1 }
+    pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 { assert!(on); println!("set {fx} {i} {v}"); 0 }
+    pub fn pr_begin(on: bool, fx: u64) -> u64 { assert!(on); fx }
+    pub fn pr_int(t: u64, on: bool, v: i64) -> u64 { assert!(on); print!("{v}"); t }
+    pub fn pr_next(t: u64, on: bool) -> u64 { assert!(on); print!("  "); t }
+    pub fn pr_end(t: u64, on: bool) -> u64 { assert!(on); println!(); t }
+}
+struct Rows;
+impl Sink for Rows {
+    fn generated(&mut self) { println!("generated"); }
+    fn emit(&mut self, s: &State) { println!("kept {}", s[0]); }
+    fn overflow(&mut self) { println!("fault"); }
+    fn pruned(&mut self, _: u32) { panic!() }
+}
+fn main() {
+    rt_start();
+    assert_eq!(successors(&[0], &mut Rows), 1);
+}
+"#).unwrap();
+        let output = Command::new("rustc")
+            .args(["--edition=2024", "-Dwarnings"])
+            .arg(path)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let run = Command::new(exe).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8(run.stdout).unwrap(),
+            "set 0 1 4\nbegin\nread 1 1\ndraw 2 10\nlevel\nset 3 1 7\n4  7\ngenerated\nkept 7\nfault\n"
+        );
+    }
+}
+
+#[test]
+fn prints_alone_require_an_ordered_worker() {
+    use warpspec_gen::pipeline::{
+        self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, EffectGrant,
+    };
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, config) = write_spec(
+        dir.path(),
+        "PrintOnly",
+        r#"---- MODULE PrintOnly ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = Print(Print("left", 2), Print("right", 0))
+Next == \/ PrintT(4) /\ x' = 1 /\ x' = 2
+        \/ PrintT(5) /\ x' = 2
+        \/ PrintT(6) /\ UNCHANGED x
+Keep == x < 2
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\n",
+    );
+    let snapshot = startup(
+        &spec,
+        &config,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected startup snapshot")
+            };
+            Ok(ready.snapshot().unwrap().clone())
+        },
+    )
+    .unwrap();
+    let compile = |target| {
+        let input = snapshot
+            .compiler_input(CompileRequest::verdict(target))
+            .unwrap();
+        pipeline::compile(&input, CompileOptions::default())
+    };
+    for target in [CompileTarget::Cpu(EffectGrant::Denied), CompileTarget::Gpu] {
+        assert!(compile(target).is_err());
+    }
+    let package = compile(CompileTarget::Cpu(EffectGrant::Runtime)).unwrap();
+    let CompiledArtifact::Verdict(m) = package.artifact() else {
+        panic!("expected a verdict module")
+    };
+    assert!(m.meta.runtime && m.meta.one_worker && m.meta.prints);
+    assert_eq!(m.meta.init_generated, 1);
+}

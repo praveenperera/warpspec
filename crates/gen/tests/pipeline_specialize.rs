@@ -505,6 +505,7 @@ fn jit_runtime() -> warpspec_cranelift::Runtime {
     entry!(next, PrNext, u64, t: u64, on: u8);
     entry!(end, PrEnd, u64, t: u64, on: u8);
     entry!(expand, ExpandBegin, u64,);
+    entry!(draw, Draw, u32, x: u64, bound: u32);
     // SAFETY: each function above has the C ABI HostFn::sig gives its HostFn, in
     // HostFn::ALL's order, and lives for the whole test binary
     unsafe {
@@ -520,6 +521,7 @@ fn jit_runtime() -> warpspec_cranelift::Runtime {
                 next as *const (),
                 end as *const (),
                 expand as *const (),
+                draw as *const (),
             ]
             .map(|p| p as usize),
         )
@@ -1213,7 +1215,7 @@ fn init_disjunction_of_register_writes_forks_only_before_assignment() {
             (r"TLCSet(2, 7) /\ UNCHANGED x", true, vec![]),
             (
                 r"PrintT(TLCGet(1)) /\ UNCHANGED x",
-                false,
+                true,
                 vec![vec![last.to_string()]],
             ),
         ] {
