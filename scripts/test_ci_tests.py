@@ -32,8 +32,9 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual([job["part"] for job in jobs],
                          ["crates", "cli", "cache_eviction", "widen", "xtask",
                           *["check"] * 8, *["tlc"] * 3])
-        suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen", "cross_product", "upgrade"]
-        with patch.object(ci, "cli_suites", return_value=suites), \
+        suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen",
+                  "cross_product", "upgrade", "cuda_matrix"]
+        with patch.object(ci, "test_targets", return_value=suites), \
                 patch.object(ci, "cargo") as cargo:
             ci.main(["run", "cli"])
             cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
@@ -226,6 +227,17 @@ class TimingWeightedShards(unittest.TestCase):
                 ci.audit_matrix(modules)
             shards = json.loads(out.getvalue().splitlines()[0].split("=", 1)[1])
             self.assertEqual(len(shards), 12)
+
+    def test_cuda_suite_must_exist_and_stay_out_of_cpu_jobs(self):
+        cpu = set(ci.ALL_SHARDED) | ci.SEPARATE_CLI | ci.SERIAL_CLI
+        with patch.object(ci, "test_targets", return_value=sorted(cpu)), \
+                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            ci.cli_suites()
+        self.assertIn("cuda_matrix", err.getvalue())
+        with patch.object(ci, "CLI_JOBS", {"cli": ("cuda_matrix",)}), \
+                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            ci.validate_groups()
+        self.assertIn("cuda_matrix", err.getvalue())
 
     def test_validate_groups_rejects_duplicate_cli_jobs_suites(self):
         with patch.object(ci, "CLI_JOBS", {"a": ("widen",), "b": ("widen",)}), \

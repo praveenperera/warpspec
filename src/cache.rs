@@ -121,6 +121,20 @@ pub(crate) struct Limits {
 }
 
 impl Store {
+    /// The compiler's kernel directory when caching is enabled and writable
+    pub(crate) fn cuda_cache(&self, compiler: crate::device::CudaCompiler) -> Option<CacheDir> {
+        if self.limits.limit == CacheLimit::Bytes(0) {
+            return None;
+        }
+        let area = match compiler {
+            crate::device::CudaCompiler::DirectPtx => "v1/ptx",
+            crate::device::CudaCompiler::Nvrtc => "v1/cuda",
+        };
+        let dir = CacheDir::under(&self.root, area);
+        dir.ensure_dir().ok()?;
+        Some(dir)
+    }
+
     pub(crate) fn for_check(request: &Request) -> Result<Option<Self>> {
         let cache = &request.effects.cache;
         let (dir, limit) = match &cache.policy {

@@ -1,11 +1,8 @@
-//! Compiling a model's whole program (prelude, model, kernels) with NVRTC, and caching what
-//! NVRTC made on disk, so a second check of the same model loads its kernels without
-//! compiling. The cache key covers everything that changes the output: the source, the
-//! target, the options and NVRTC's own version
+//! Cache CUDA programs by backend, compiler version, target architecture, ABI, verified
+//! model and compiler inputs so a warm check can load the matching binary directly
 //!
-//! [`compile_direct`] writes the same kernels as PTX with warpspec-ptx instead, with no NVRTC,
-//! which the driver compiles when it loads them, and [`compile_direct_program`] the
-//! simulation's too
+//! [`compile_direct`] emits PTX offline. [`compile_direct_for_device`] also assembles
+//! it into a CUBIN with the CUDA driver for the selected device's real architecture
 
 use std::fmt;
 use std::io::Read;
@@ -13,17 +10,18 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use crate::driver::{Device, DriverError, Image, Module};
 use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_gpu::ChecksRefusal;
 use warpspec_lir::gpu::Blocker;
 use warpspec_ptx::Target;
+use warpspec_trace::GENERATOR_CONTRACT_HASH;
 
 use crate::nvrtc::{Nvrtc, NvrtcError};
 use crate::{Model, Program};
 
 /// A model's kernels, compiled or read from the cache, with the model they were compiled
-/// from. Only [`compile`] makes one, so the state layout the search sizes its buffers by is
-/// always the one the kernels were built for
+/// from. The state layout the search sizes its buffers by is the one the kernels were built for
 #[derive(Clone, Debug)]
 pub struct Kernels {
     model: Model,
@@ -57,6 +55,26 @@ impl fmt::Display for Compiler {
 }
 
 impl Kernels {
+    pub(crate) fn load(&self, device: &Device) -> Result<Module, DriverError> {
+        let image = match (self.cubin(), self.ptx()) {
+            (Some(_), _) if self.arch != device.arch() => {
+                return Err(DriverError::Invalid {
+                    call: "cuModuleLoadData",
+                    why: format!("binary for {} cannot run on {}", self.arch, device.arch()),
+                });
+            }
+            (Some(bytes), _) => Image::cubin(bytes)?,
+            (None, Some(text)) => Image::ptx(text)?,
+            (None, None) => {
+                return Err(DriverError::Invalid {
+                    call: "cuModuleLoadData",
+                    why: "no kernels to load".into(),
+                });
+            }
+        };
+        device.load_module(image)
+    }
+
     /// The model they were compiled from
     pub fn model(&self) -> &Model {
         &self.model
@@ -123,6 +141,8 @@ pub enum CompileError {
     Compile { log: String },
     /// No NVRTC, or an NVRTC call failed outside compilation
     Nvrtc(NvrtcError),
+    /// The driver could not assemble direct PTX for the device
+    Driver(DriverError),
     /// The direct PTX emitter does not translate the model
     Direct(Blocker),
     /// The GPU is older than the direct PTX emitter's oldest target ([`warpspec_ptx::MIN_SM`]);
@@ -151,6 +171,7 @@ impl fmt::Display for CompileError {
             }
             Self::Compile { log } => write!(f, "NVRTC could not compile the model:\n{log}"),
             Self::Nvrtc(e) => write!(f, "{e}"),
+            Self::Driver(e) => write!(f, "{e}"),
             Self::Direct(b) => write!(f, "{b}"),
             Self::ArchTooOld { arch } => write!(
                 f,
@@ -202,6 +223,59 @@ fn check_nvrtc_model(model: &Model, limit: u32) -> Result<(), CompileError> {
     fits_nvrtc(model, limit)
 }
 
+/// The code producer and all inputs outside the verified module
+enum Producer<'a> {
+    Direct {
+        driver: Option<(i32, i32)>,
+    },
+    Nvrtc {
+        version: &'a str,
+        options: &'a [String],
+        source: &'a str,
+    },
+}
+
+impl Producer<'_> {
+    fn key(&self, arch: &str, program: Program, name: &str, digest: &str, abi: u64) -> String {
+        let mut hash = Sha256::new();
+        let mut add = |part: &str| {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        };
+        add("warpspec-cuda-v2");
+        add(&abi.to_string());
+        add(arch);
+        add(match program {
+            Program::Search => "search",
+            Program::Simulate => "simulate",
+        });
+        add(name);
+        add(digest);
+        match self {
+            Self::Direct { driver } => {
+                add("ptx");
+                add(warpspec_ptx::SOURCES);
+                if let Some((major, minor)) = driver {
+                    add(&format!("driver {major}.{minor}"));
+                }
+            }
+            Self::Nvrtc {
+                version,
+                options,
+                source,
+            } => {
+                add("nvrtc");
+                add(version);
+                add(source);
+                for option in *options {
+                    add(option);
+                }
+            }
+        }
+        format!("{:x}", hash.finalize())
+    }
+}
+
 /// The search kernels of `model` for `arch` (such as `sm_120`): from `cache`, a directory,
 /// when it holds them, else compiled with `nvrtc` and stored there
 pub fn compile(
@@ -234,29 +308,16 @@ pub fn compile_program(
         .program_source(program)
         .map_err(|e| CompileError::Compile { log: e.to_string() })?;
     let opts = options(arch);
-    let key = {
-        let mut h = Sha256::new();
-        for part in [
-            "warpspec-nvrtc",
-            &digest,
-            &meta.name,
-            version.as_str(),
-            arch,
-            &opts.join(" "),
-            &src,
-        ] {
-            h.update((part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
-        }
-        let d = h.finalize();
-        d.iter()
-            .take(10)
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
+    let key = Producer::Nvrtc {
+        version: &version,
+        options: &opts,
+        source: &src,
+    }
+    .key(arch, program, &meta.name, &digest, GENERATOR_CONTRACT_HASH);
 
     if let Some(dir) = cache
-        && let Some((cubin, ptx)) = read_cached(dir, &key)
+        && let Some((cubin, ptx)) = read_program(dir, &key)
+        && (!arch.starts_with("sm_") || cubin.is_some())
     {
         return Ok(Kernels {
             model: model.clone(),
@@ -292,9 +353,8 @@ pub fn compile_program(
         })?;
     // a cache that cannot be written costs the next check a compile, nothing more; a cubin
     // that landed before the PTX failed still grew the cache, so the session trims it
-    let cache_written = cache.is_some_and(|dir| {
-        write_kernels(dir, &key, out.cubin.as_deref(), out.ptx.as_deref()).landed > 0
-    });
+    let cache_written =
+        cache.is_some_and(|dir| write_program(dir, &key, out.cubin.as_deref(), out.ptx.as_deref()));
     Ok(Kernels {
         model: model.clone(),
         program,
@@ -327,6 +387,27 @@ pub fn compile_direct_program(
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
+    direct(model, program, arch, None, cache)
+}
+
+/// Compile a binary for the device's real architecture with the driver's PTX compiler.
+/// This does not load a module, allocate search buffers or launch a kernel
+pub fn compile_direct_for_device(
+    model: &Model,
+    program: Program,
+    device: &Device,
+    cache: Option<&CacheDir>,
+) -> Result<Kernels, CompileError> {
+    direct(model, program, &device.arch(), Some(device), cache)
+}
+
+fn direct(
+    model: &Model,
+    program: Program,
+    arch: &str,
+    device: Option<&Device>,
+    cache: Option<&CacheDir>,
+) -> Result<Kernels, CompileError> {
     let lir = model.module().ok_or_else(|| {
         CompileError::Direct(Blocker::construct(
             warpspec_ptx::BACKEND,
@@ -342,35 +423,23 @@ pub fn compile_direct_program(
     let ir_digest = warpspec_lir::wire::module_digest(lir)
         .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
 
-    let which = match program {
-        Program::Search => "search",
-        Program::Simulate => "simulate",
-    };
-    let key = {
-        let mut h = Sha256::new();
-        for part in [
-            "warpspec-ptx-ir",
-            warpspec_ptx::SOURCES,
-            which,
-            arch,
-            &meta.name,
-            &ir_digest,
-        ] {
-            h.update((part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
-        }
-        let d = h.finalize();
-        d.iter()
-            .take(10)
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
-    let kernels = |ptx: String, cached: bool, cache_written: bool| Kernels {
+    let driver = device
+        .map(Device::compiler_version)
+        .transpose()
+        .map_err(CompileError::Driver)?;
+    let key = Producer::Direct { driver }.key(
+        arch,
+        program,
+        &meta.name,
+        &ir_digest,
+        GENERATOR_CONTRACT_HASH,
+    );
+    let kernels = |cubin, ptx, cached, cache_written| Kernels {
         model: model.clone(),
         program,
         arch: arch.to_string(),
-        cubin: None,
-        ptx: Some(ptx),
+        cubin,
+        ptx,
         key: key.clone(),
         cached,
         cache_written,
@@ -378,17 +447,27 @@ pub fn compile_direct_program(
         compiler: Compiler::DirectPtx,
     };
     if let Some(dir) = cache
-        && let Some((_, Some(ptx))) = read_cached(dir, &key)
+        && let Some((cubin, ptx)) = read_program(dir, &key)
+        && if device.is_some() {
+            cubin.is_some()
+        } else {
+            ptx.is_some()
+        }
     {
-        return Ok(kernels(ptx, true, false));
+        return Ok(kernels(cubin, ptx, true, false));
     }
     let ptx = match program {
         Program::Search => warpspec_ptx::emit(lir, target),
         Program::Simulate => warpspec_ptx::emit_simulation(lir, target),
     }
     .map_err(CompileError::Direct)?;
-    let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
-    Ok(kernels(ptx, false, cache_written))
+    let cubin = device
+        .map(|d| d.assemble(&ptx))
+        .transpose()
+        .map_err(CompileError::Driver)?;
+    let cache_written =
+        cache.is_some_and(|dir| write_program(dir, &key, cubin.as_deref(), Some(&ptx)));
+    Ok(kernels(cubin, Some(ptx), false, cache_written))
 }
 
 /// Whether the typed module agrees with the metadata the host runs it by:
@@ -481,6 +560,26 @@ fn capability(arch: &str) -> Option<u32> {
 
 type Cached = (Option<Vec<u8>>, Option<String>);
 
+// bind the bytes to the requested inputs even when a cache file was moved or truncated
+fn stamp(key: &str, bytes: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(key)
+        .chain_update(bytes)
+        .finalize()
+        .into()
+}
+
+fn write_program(dir: &CacheDir, key: &str, cubin: Option<&[u8]>, ptx: Option<&str>) -> bool {
+    let text = ptx.map(|p| format!("// warpspec {key}\n{p}"));
+    write_kernels(dir, key, cubin, text.as_deref()).landed > 0
+}
+
+fn read_program(dir: &CacheDir, key: &str) -> Option<Cached> {
+    let prefix = format!("// warpspec {key}\n");
+    let (cubin, ptx) = read_cached_with_prefix(dir, key, Some(&prefix))?;
+    Some((cubin, ptx.map(|s| s[prefix.len()..].to_owned())))
+}
+
 /// How many leading bytes of a cached kernel file [`is_kernel_head`] reads
 pub const KERNEL_HEAD: u64 = 8192;
 
@@ -488,7 +587,7 @@ pub const KERNEL_HEAD: u64 = 8192;
 /// so a foreign PTX file from another CUDA tool is never mistaken for warpspec's own
 pub const PTX_CACHE_HEADER: &str = "// warpspec-ptx-v1\n";
 
-/// Ownership magic prepended to every `.cubin` file written to the cache (`v1/cuda/`) so a
+/// Ownership magic prepended to every cached `.cubin` (`v1/ptx/`, `v1/cuda/`) so a
 /// foreign ELF binary or CUBIN is never mistaken for warpspec's own
 pub const CUBIN_CACHE_MAGIC: &[u8] = b"WSCUBIN1";
 
@@ -539,24 +638,15 @@ fn owns_kernel(cubin: bool, file: &mut std::fs::File) -> bool {
     file.take(KERNEL_HEAD).read_to_end(&mut head).is_ok() && is_kernel_head(cubin, &head, false)
 }
 
-/// The cached CUBIN and PTX under `key`, when there is at least one. A file lacking warpspec's
-/// cache header ([`is_kernel_head`]), as another tool may leave, reads as absent after reading
-/// at most [`KERNEL_HEAD`] bytes, so the caller compiles again and keeps the file. Valid hits
-/// refresh stale modification times at most once per hour so LRU pruning keeps recently used
-/// kernels
-pub(crate) fn read_cached(dir: &CacheDir, key: &str) -> Option<Cached> {
-    read_cached_with_prefix(dir, key, None)
-}
-
-/// Like [`read_cached`], requiring any cached PTX body (after [`PTX_CACHE_HEADER`]) to start
-/// with `ptx_prefix` when given before accepting it or refreshing its modification time
 pub(crate) fn read_cached_with_prefix(
     dir: &CacheDir,
     key: &str,
     ptx_prefix: Option<&str>,
 ) -> Option<Cached> {
     let cubin = read_owned_kernel(dir, &format!("{key}.cubin"), true, |c| {
-        Some(c[CUBIN_CACHE_MAGIC.len()..].to_vec())
+        let bytes = c.strip_prefix(CUBIN_CACHE_MAGIC)?;
+        let (image, tag) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+        (tag == stamp(key, image)).then(|| image.to_vec())
     });
     let ptx = read_owned_kernel(dir, &format!("{key}.ptx"), false, |bytes| {
         let text = String::from_utf8(bytes).ok()?;
@@ -623,9 +713,10 @@ pub(crate) fn write_kernels(
     };
     let wrote = (|| -> std::io::Result<()> {
         if let Some(c) = cubin {
-            let mut stamped = Vec::with_capacity(CUBIN_CACHE_MAGIC.len() + c.len());
+            let mut stamped = Vec::with_capacity(CUBIN_CACHE_MAGIC.len() + c.len() + 32);
             stamped.extend_from_slice(CUBIN_CACHE_MAGIC);
             stamped.extend_from_slice(c);
+            stamped.extend_from_slice(&stamp(key, c));
             write(format!("{key}.cubin"), &stamped, true)?;
         }
         if let Some(p) = ptx {
@@ -687,6 +778,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_binary_belongs_to_one_compiler_target_program_and_abi() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CacheDir::root(dir.path());
+        let direct = |version| Producer::Direct {
+            driver: Some(version),
+        };
+        let nvrtc = |version| Producer::Nvrtc {
+            version,
+            options: &[],
+            source: "model",
+        };
+        let key = |producer: Producer<'_>, arch, program, abi| {
+            producer.key(arch, program, "M", "module", abi)
+        };
+        let current = |producer| key(producer, "sm_120", Program::Search, GENERATOR_CONTRACT_HASH);
+        let ptx = direct((13, 2));
+        let binary = b"\x7fELFmodel";
+        let path = |key: &str| dir.path().join(format!("{key}.cubin"));
+        let original = current(ptx);
+        assert!(write_program(&cache, &original, Some(binary), None));
+        assert_eq!(
+            read_program(&cache, &original),
+            Some((Some(binary.to_vec()), None))
+        );
+        for other in [
+            current(nvrtc("13.2")),
+            current(direct((13, 1))),
+            key(
+                direct((13, 2)),
+                "sm_121",
+                Program::Search,
+                GENERATOR_CONTRACT_HASH,
+            ),
+            key(
+                direct((13, 2)),
+                "sm_120",
+                Program::Simulate,
+                GENERATOR_CONTRACT_HASH,
+            ),
+            key(
+                direct((13, 2)),
+                "sm_120",
+                Program::Search,
+                GENERATOR_CONTRACT_HASH ^ 1,
+            ),
+        ] {
+            assert_ne!(original, other);
+            std::fs::copy(path(&original), path(&other)).unwrap();
+            assert!(read_program(&cache, &other).is_none());
+        }
+        assert_ne!(current(nvrtc("13.2")), current(nvrtc("13.1")));
+    }
+
+    #[test]
     fn targets_name_their_compute_capability() {
         assert_eq!(capability("sm_120"), Some(120));
         assert_eq!(capability("compute_75"), Some(75));
@@ -709,7 +854,7 @@ mod tests {
         for name in [format!("{key}.cubin"), format!("{key}.ptx")] {
             std::fs::write(dir.path().join(&name), notes).unwrap();
         }
-        assert!(read_cached(&cache, key).is_none());
+        assert!(read_cached_with_prefix(&cache, key, None).is_none());
         // the foreign cubin stops the write before anything lands
         let refused = write_kernels(&cache, key, Some(cubin), Some(ptx));
         assert_eq!(refused.landed, 0);
@@ -726,7 +871,10 @@ mod tests {
         assert_eq!(partial.landed, 1);
         let refused = partial.error.expect("the foreign PTX stops the write");
         assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(read_cached(&cache, key), Some((Some(cubin.to_vec()), None)));
+        assert_eq!(
+            read_cached_with_prefix(&cache, key, None),
+            Some((Some(cubin.to_vec()), None))
+        );
         assert_eq!(
             std::fs::read_to_string(dir.path().join(format!("{key}.ptx"))).unwrap(),
             notes
@@ -736,7 +884,7 @@ mod tests {
         // is refused and kept intact
         std::fs::write(dir.path().join(format!("{key}.cubin")), cubin).unwrap();
         std::fs::write(dir.path().join(format!("{key}.ptx")), ptx).unwrap();
-        assert!(read_cached(&cache, key).is_none());
+        assert!(read_cached_with_prefix(&cache, key, None).is_none());
         assert_eq!(
             write_cached(&cache, key, Some(cubin), Some(ptx))
                 .unwrap_err()
@@ -764,7 +912,7 @@ mod tests {
         let newer = ".version 8.5\n.target sm_89\n";
         write_cached(&cache, key, Some(cubin), Some(newer)).unwrap();
         assert_eq!(
-            read_cached(&cache, key),
+            read_cached_with_prefix(&cache, key, None),
             Some((Some(cubin.to_vec()), Some(newer.to_string())))
         );
     }
@@ -1126,7 +1274,7 @@ mod tests {
             f.write_all(b"foreign cache file\n").unwrap();
             f.set_len(5u64 << 30).unwrap();
         }
-        assert!(read_cached(&dir, key).is_none());
+        assert!(read_cached_with_prefix(&dir, key, None).is_none());
     }
 
     #[test]

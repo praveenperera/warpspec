@@ -4383,54 +4383,40 @@ fn pruned_state_checks_run_on_the_gpu() {
     );
 }
 
-/// Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it, so every
-/// CUDA search and the simulation must too, though the GPU has no initial state to expand.
-/// Skipped where no CUDA device runs the search
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[path = "cuda_matrix/initial.rs"]
+pub mod cuda_fixture;
+
+/// TLC fails on Init's only state even though the constraint leaves no state to expand.
+/// The CUDA matrix also checks this endpoint in compact, spill and simulation kernels
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    let spill = tempfile::tempdir().expect("a spill directory");
-    let spill = spill.path().to_str().expect("utf-8 path");
-    let cpu = json(&run(&[
-        "check",
-        "specs/regress/SpillAllPruned.tla",
-        "--cpu",
-        "--json",
-    ]));
+    use cuda_fixture::device::CudaCompiler;
+    use warpspec_cuda::driver::{Driver, DriverError};
+
+    let spec = "specs/regress/SpillAllPruned.tla";
+    let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
+    let cpu = json(&reference);
+    assert_eq!(reference.status.code(), Some(12), "{cpu}");
     assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
-    for extra in [
-        &[][..],
-        &["--compact", "1024"][..],
-        &["--compact", "1024", "--spill", spill][..],
-        &["--simulate"][..],
-    ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args([
-                "check",
-                "specs/regress/SpillAllPruned.tla",
-                "--gpu",
-                "--json",
-            ])
-            .args(extra)
-            .arg("--cache-dir")
-            .arg(cache.path())
-            .env_remove("WARPSPEC_CUDA_BACKEND")
-            .env_remove("WARPSPEC_NO_GPU")
-            .env_remove("WARPSPEC_ARCH")
-            .stdin(std::process::Stdio::null())
-            .current_dir(repo())
-            .output()
-            .expect("run warpspec");
-        let v = json(&out);
-        if v["error"]["kind"] == "gpu_unavailable" {
-            eprintln!("skipped: no CUDA device runs the search here: {v}");
+    assert_eq!(cpu["trace"].as_array().unwrap().len(), 1);
+    assert_eq!(cpu["trace"][0]["pruned"], true);
+    assert_eq!(cpu["trace"][0]["tla"]["x"], "1");
+    assert!(cpu["stats"].is_null());
+    // this suite also runs on CPU hosts. cuda_matrix requires the device unconditionally
+    match Driver::load().and_then(|driver| driver.device_count()) {
+        Ok(0) | Err(DriverError::Missing(_) | DriverError::Call { code: 100, .. }) => {
+            eprintln!("skipped CUDA comparison on a host without a CUDA device");
             return;
         }
-        assert_eq!(out.status.code(), Some(12), "{extra:?}: {v}");
-        assert_eq!(v["backend"], "gpu", "{extra:?}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
-        assert_eq!(v["trace"], cpu["trace"], "{extra:?}: {v}");
+        Ok(_) => {}
+        Err(error) => panic!("{error}"),
+    }
+    for backend in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
+        let rendered = cuda_fixture::initial(backend);
+        assert_eq!(rendered["violation"]["name"], cpu["violation"]["property"]);
+        assert_eq!(rendered["trace"], cpu["trace"], "{backend:?}");
     }
 }
 

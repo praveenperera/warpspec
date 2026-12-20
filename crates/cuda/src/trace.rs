@@ -10,7 +10,7 @@ use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
 pub use warpspec_gpu::trace::MAX_RUN;
 
 use crate::compile::Kernels;
-use crate::driver::{Arg, Buffer, Device, Driver, Function, Image};
+use crate::driver::{Arg, Buffer, Device, Driver, Function};
 use crate::search::{R, SearchError, drv_err};
 use crate::{Model, Program};
 
@@ -264,14 +264,8 @@ impl Tracer {
         let dev = drv
             .device(device)
             .map_err(|e| SearchError::Device(e.to_string()))?;
-        let image = match (kernels.cubin(), kernels.ptx()) {
-            (Some(c), _) => Image::cubin(c),
-            (None, Some(p)) => Image::ptx(p),
-            (None, None) => return Err(SearchError::Load("no kernels to load".into())),
-        }
-        .map_err(|e| SearchError::Load(e.to_string()))?;
-        let module = dev
-            .load_module(image)
+        let module = kernels
+            .load(&dev)
             .map_err(|e| SearchError::Load(e.to_string()))?;
         let f = |name: &str| {
             module

@@ -28,7 +28,7 @@ pub use warpspec_gpu::{Progress, SearchError, Totals};
 
 use crate::compile::Kernels;
 use crate::cset;
-use crate::driver::{Arg, Buffer, Device, Driver, DriverError, Function, Image};
+use crate::driver::{Arg, Buffer, Device, Driver, DriverError, Function};
 use crate::{Model, ModelMeta, Stop};
 
 /// Threads a block
@@ -199,14 +199,8 @@ impl Gpu {
         let dev = drv
             .device(opts.device)
             .map_err(|e| SearchError::Device(e.to_string()))?;
-        let image = match (kernels.cubin(), kernels.ptx()) {
-            (Some(c), _) => Image::cubin(c),
-            (None, Some(p)) => Image::ptx(p),
-            (None, None) => return Err(SearchError::Load("no kernels to load".into())),
-        }
-        .map_err(|e| SearchError::Load(e.to_string()))?;
-        let module = dev
-            .load_module(image)
+        let module = kernels
+            .load(&dev)
             .map_err(|e| SearchError::Load(e.to_string()))?;
         let f = |name: &str| {
             module

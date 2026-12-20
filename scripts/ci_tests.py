@@ -4,7 +4,7 @@
 The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
 
   crates             cargo test for every workspace crate but warpspec, doc tests included
-  cli                warpspec's unit tests and every integration suite not listed below
+  cli                warpspec's unit tests and unsharded CPU integration suites
   widen, cache_eviction  paired CLI suites, each with its own cache
   macos-tlc K/2      half of tlc.rs on hosted macOS
   xtask              xtask's tests but the ones that need TLC
@@ -20,7 +20,8 @@ exactly one shard and a new test or module joins one automatically. Each shard t
 that libtest ran exactly the tests it was given, so a filter that matched more or fewer
 fails the job, and refuses libtest arguments that could change which tests run (filters,
 `--skip`, `--exact`, `--ignored`). A new suite under tests/ runs in `cli` unless it is added
-to SHARDED, RELEASE_ONLY_SHARDED, or CLI_JOBS.
+to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue runs the
+prebuilt GPU suites separately.
 
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
@@ -85,6 +86,9 @@ SHARD_THREADS = {"check": 1, "soundness_audit": 2}
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
 CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade"), "widen": ("widen", "cross_product")}
 SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
+
+# these integration binaries require a GPU and run separately in the GPU queue
+GPU_ONLY_SUITES = {"cuda_matrix"}
 
 # Windows PRs check process exits, stream framing, paths and both compiled CPU backends
 WINDOWS_TLC_SMOKE = {
@@ -154,6 +158,9 @@ def validate_groups():
             seen_cli.add(suite)
     if dup_cli:
         fail("suites duplicated across CLI_JOBS: " + ", ".join(sorted(dup_cli)))
+    overlap = GPU_ONLY_SUITES & (set(ALL_SHARDED) | seen_cli | SERIAL_CLI)
+    if overlap:
+        fail("GPU suites assigned to CPU jobs: " + ", ".join(sorted(overlap)))
     separate_overlap = set(ALL_SHARDED) & SEPARATE_CLI
     if separate_overlap:
         fail("suites in both sharded groups and CLI_JOBS: "
@@ -168,10 +175,10 @@ def cli_suites():
     whose tests would otherwise run nowhere"""
     validate_groups()
     suites = test_targets("warpspec")
-    configured = set(ALL_SHARDED) | SEPARATE_CLI | SERIAL_CLI
+    configured = set(ALL_SHARDED) | SEPARATE_CLI | SERIAL_CLI | GPU_ONLY_SUITES
     missing = sorted(configured - set(suites))
     if missing:
-        fail("SHARDED/RELEASE_ONLY_SHARDED/SEPARATE_CLI/SERIAL_CLI names suites warpspec "
+        fail("configured test groups name suites warpspec "
              f"does not have: {', '.join(missing)}")
     return suites
 
@@ -375,7 +382,7 @@ def run(part, shard, extra):
     elif part == "crates":
         cargo("test", "--locked", "--workspace", "--exclude", "warpspec", *tail)
     elif part == "cli":
-        excluded = set(ALL_SHARDED) | SEPARATE_CLI
+        excluded = set(ALL_SHARDED) | SEPARATE_CLI | GPU_ONLY_SUITES
         all_suites = [s for s in cli_suites() if s not in excluded]
         parallel_suites = [s for s in all_suites if s not in SERIAL_CLI]
         serial_suites = [s for s in all_suites if s in SERIAL_CLI]

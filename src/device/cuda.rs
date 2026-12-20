@@ -17,7 +17,7 @@ use super::{
     Module, Runner, settle_with,
 };
 use warpspec_cuda::{
-    self as cuda, CacheDir, Model, ModelRefusal,
+    self as cuda, CacheDir, Kernels, Model, ModelRefusal, Program,
     driver::Driver,
     nvrtc::Nvrtc,
     search::{self, Options},
@@ -57,6 +57,19 @@ pub fn run(
     opts: &Options,
     cache: Option<&CacheDir>,
 ) -> Result<DeviceExit, DeviceStop> {
+    let kernels = build(request, model, opts, cache)?;
+    settle_with(request, search::verdict(&kernels, opts), || {
+        Tracer::open(&kernels, opts.device).map(Box::new)
+    })
+}
+
+/// Compile or load the admitted search binary without starting a search
+pub fn build(
+    request: &DeviceRequest<'_>,
+    model: &Model,
+    opts: &Options,
+    cache: Option<&CacheDir>,
+) -> Result<Kernels, DeviceStop> {
     let compiler = match request.backend() {
         Backend::Cuda(compiler) => compiler,
         other @ Backend::Metal => {
@@ -86,19 +99,17 @@ pub fn run(
     if opts.compact.is_some() || opts.spill.is_some() {
         return Err(DeviceStop::Request(Mismatch::Storage));
     }
-    let arch = Driver::load()
+    let device = Driver::load()
         .and_then(|driver| driver.device(opts.device))
-        .map_err(|e| DeviceStop::Device(e.to_string()))?
-        .arch();
-    let kernels = match compiler {
-        CudaCompiler::DirectPtx => cuda::compile_direct(model, &arch, cache),
+        .map_err(|e| DeviceStop::Device(e.to_string()))?;
+    match compiler {
+        CudaCompiler::DirectPtx => {
+            cuda::compile::compile_direct_for_device(model, Program::Search, &device, cache)
+        }
         CudaCompiler::Nvrtc => {
-            let nvrtc = Nvrtc::load().map_err(|e| DeviceStop::Load(e.to_string()))?;
-            cuda::compile(&nvrtc, model, &arch, cache)
+            let nvrtc = Nvrtc::for_device(&device).map_err(|e| DeviceStop::Load(e.to_string()))?;
+            cuda::compile(&nvrtc, model, &device.arch(), cache)
         }
     }
-    .map_err(|e| DeviceStop::Load(e.to_string()))?;
-    settle_with(request, search::verdict(&kernels, opts), || {
-        Tracer::open(&kernels, opts.device).map(Box::new)
-    })
+    .map_err(|e| DeviceStop::Load(e.to_string()))
 }
