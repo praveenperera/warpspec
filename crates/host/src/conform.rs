@@ -44,7 +44,22 @@ use warpspec_abi::ViolationKind;
 
 use crate::generated::{GenArgs, InvFailure, OverflowAction, Spec, WithModel, parse_inv_failure, rt_begin, writes_registers};
 use crate::trace;
-use observe::{Observation, RawLog};
+use observe::{Observation, RawLog, mixed_violation_note, undecidable_note};
+
+#[derive(Debug)]
+struct FrontierLimit(String);
+
+impl std::fmt::Display for FrontierLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FrontierLimit {}
+
+macro_rules! frontier_limit {
+    ($($arg:tt)*) => { bail!(FrontierLimit(format!($($arg)*))) };
+}
 
 /// What `gen-cpu-conform` checks and reports
 #[derive(clap::Args, Clone, Debug)]
@@ -52,6 +67,13 @@ pub struct ConformArgs {
     /// The log to check: JSON Lines or a JSON array of objects (see `observe`)
     #[arg(long, value_name = "PATH")]
     pub log: PathBuf,
+    #[command(flatten)]
+    pub options: MatchOptions,
+}
+
+/// How to match a sequence of observations against a CPU model
+#[derive(clap::Args, Clone, Debug)]
+pub struct MatchOptions {
     /// Unobserved steps of Next the system may take before each logged step
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub hidden: u32,
@@ -248,10 +270,10 @@ struct Checks {
 }
 
 impl Checks {
-    fn of<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Self {
+    fn of<P: Spec>(skip_liveness: bool, c: &MatchOptions) -> Self {
         let live = &P::meta().live;
         // the model has liveness tables only when `live.on`, so no atom is read without them
-        let props = !c.no_invariants && !args.skip_liveness && live.on;
+        let props = !c.no_invariants && !skip_liveness && live.on;
         Self {
             invariants: !c.no_invariants,
             state_atoms: props && (!live.init.is_empty() || live.state_atoms > 0),
@@ -297,43 +319,12 @@ fn inv_kind(f: InvFailure) -> (&'static str, &'static str) {
     }
 }
 
-fn format_failure_label(kind: &str, name: &str) -> String {
-    match kind {
-        "invariant" | "action property" | "initial-state property" => format!("{kind} {name}"),
-        other => format!("{other} in {name}"),
-    }
-}
-
-fn undecidable_note(kind: &str, name: &str, multiple_checks: bool) -> String {
-    let caveat = if multiple_checks {
-        " (each violating path stops at its first failure, so later checks along those paths are not separately evaluated)"
-    } else {
-        ""
-    };
-    match kind {
-        "invariant" | "action property" | "initial-state property" => format!(
-            "undecidable check: {kind} {name} holds on some spec behaviors consistent with the log and is violated on others{caveat}; observe more variables or lower --hidden to decide it"
-        ),
-        other => format!(
-            "undecidable check: {other} in {name} occurs on some spec behaviors consistent with the log while other consistent behaviors satisfy all checks{caveat}; observe more variables or lower --hidden to decide it"
-        ),
-    }
-}
-
-fn mixed_violation_note(obs_line: usize, failures: &[(&'static str, String)]) -> String {
-    let names: Vec<String> = failures.iter().map(|(k, n)| format_failure_label(k, n)).collect();
-    format!(
-        "every spec behavior consistent with the log up to log line {obs_line} fails a check, though different consistent behaviors have different first failures ({}); the reported violation is one witness",
-        names.join(", ")
-    )
-}
-
 /// The indices into `o.vars` of the variables `s` disagrees with, all of them when `all`,
 /// else at most the first
 fn wrong<P: Spec>(o: &Observation, s: &P::St, all: bool) -> Result<Vec<usize>> {
     let mut out = Vec::new();
     for (i, v) in o.vars.iter().enumerate() {
-        if !v.value.matches(&P::decode_var(s, v.var)?) {
+        if !v.value.matches(&P::decode_var(s, v.var)?.into()) {
             out.push(i);
             if !all {
                 break;
@@ -437,7 +428,7 @@ struct Diagnosis<St> {
 }
 
 struct Engine<'a, P: Spec> {
-    c: &'a ConformArgs,
+    c: &'a MatchOptions,
     nodes: Vec<Node<P::St>>,
     checks: Checks,
     /// Successors computed
@@ -635,7 +626,7 @@ impl<P: Spec> Engine<'_, P> {
                 return Ok(idx);
             }
             if found.len() >= max {
-                bail!("more than --max-frontier {max} spec states match log line {}; observe more variables, or raise --max-frontier", o.line);
+                frontier_limit!("more than --max-frontier {max} spec states match log line {}; observe more variables, or raise --max-frontier", o.line);
             }
             let idx = found.len();
             found.push(FoundMatch { state, level, clean: None, violated: None, failures: Vec::new() });
@@ -741,7 +732,7 @@ impl<P: Spec> Engine<'_, P> {
                             Entry::Occupied(e) => *e.get(),
                             Entry::Vacant(e) => {
                                 if next.len() >= max {
-                                    bail!(
+                                    frontier_limit!(
                                         "more than --max-frontier {} states lie {} hidden step(s) past the states matched before log line {}; observe more variables, lower --hidden, or raise --max-frontier",
                                         self.c.max_frontier,
                                         depth + 1,
@@ -801,7 +792,7 @@ impl<P: Spec> Engine<'_, P> {
                 return Ok(idx);
             }
             if matches.len() >= max {
-                bail!("more than --max-frontier {max} spec states match log line {}; observe more variables, or raise --max-frontier", o.line);
+                frontier_limit!("more than --max-frontier {max} spec states match log line {}; observe more variables, or raise --max-frontier", o.line);
             }
             let idx = matches.len();
             matches.push(WalkMatch { state, level, edges: Vec::new() });
@@ -854,7 +845,7 @@ impl<P: Spec> Engine<'_, P> {
                             }
                             Entry::Vacant(e) => {
                                 if next.len() >= max {
-                                    bail!(
+                                    frontier_limit!(
                                         "more than --max-frontier {} states lie {} hidden step(s) past the states matched before log line {}; observe more variables, lower --hidden, or raise --max-frontier",
                                         self.c.max_frontier,
                                         depth + 1,
@@ -1084,7 +1075,7 @@ impl<P: Spec> Engine<'_, P> {
                         tmp.push(NearestTmp { state: t, parent: r, slot: k, level: level + 1 });
                         next.push(Ref::Tmp(tmp.len() - 1));
                         if next.len() > self.max() {
-                            bail!(
+                            frontier_limit!(
                                 "more than --max-frontier {} states lie {} hidden step(s) past the states matched before log line {}; observe more variables, lower --hidden, or raise --max-frontier",
                                 self.c.max_frontier,
                                 depth + 1,
@@ -1178,7 +1169,7 @@ impl<P: Spec> Engine<'_, P> {
                     let v = &o.vars[i];
                     let actual = P::decode_var(&c.state, v.var)?;
                     let mut tla = String::new();
-                    P::fmt_var(&c.state, v.var, &mut tla)?;
+                    actual.write_tla(&mut tla);
                     Ok(json!({"var": P::meta().var_names[v.var], "expected": v.raw, "actual": actual.to_json(), "actual_tla": tla}))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1273,16 +1264,48 @@ impl Drop for Runtime {
 
 /// Checks the log `c.log` against the model `P`
 pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
-    let start = Instant::now();
     let text = std::fs::read_to_string(&c.log).wrap_err_with(|| format!("read the log {}", c.log.display()))?;
+    let mut options = c.options.clone();
+    options.behavior |= !args.trace.no_trace;
+    let log = match RawLog::parse(&text) {
+        Ok(log) => log,
+        Err(e) => return Ok(log_error(e)),
+    };
+    Match { log: &log, options: &options, skip_liveness: args.skip_liveness }.run::<P>()
+}
+
+fn log_error(error: observe::LogError) -> Value {
+    json!({"status": "log_error", "log_error": error})
+}
+
+/// A captured log and the checks selected for this model
+pub struct Match<'a> {
+    pub log: &'a RawLog,
+    pub options: &'a MatchOptions,
+    pub skip_liveness: bool,
+}
+
+impl WithModel for Match<'_> {
+    type Out = Result<Value>;
+
+    fn run<P: Spec>(self) -> Result<Value> {
+        match walk::<P>(self.log, self.options, self.skip_liveness) {
+            Err(e) if e.is::<FrontierLimit>() => Ok(json!({"status":"limit", "message":e.to_string()})),
+            result => result,
+        }
+    }
+}
+
+fn walk<P: Spec>(raw: &RawLog, c: &MatchOptions, skip_liveness: bool) -> Result<Value> {
+    let start = Instant::now();
     let meta = P::meta();
     // a log the spec's names do not resolve is the caller's to fix, which the report says
     // apart from the runner's own errors
-    let log = match RawLog::parse(&text).and_then(|raw| raw.resolve(meta.var_names, meta.slot_names)) {
+    let log = match raw.resolve(meta.var_names, meta.slot_names) {
         Ok(log) => log,
-        Err(e) => return Ok(json!({"status": "log_error", "log_error": {"line": e.line, "message": e.message}})),
+        Err(e) => return Ok(log_error(e)),
     };
-    let checks = Checks::of::<P>(args, c);
+    let checks = Checks::of::<P>(skip_liveness, c);
     let mut notes = Vec::new();
     if let Some(a) = &log.steps[0].action {
         notes.push(format!("line {} names action {}, but the first observation is matched against Init, so it is not checked", log.steps[0].line, a.name));
@@ -1308,7 +1331,7 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
     for s in P::init() {
         if wrong::<P>(first, s, false)?.is_empty() {
             if initial.len() >= e.max() {
-                bail!("more than --max-frontier {} initial states match log line {}; observe more variables, or raise --max-frontier", c.max_frontier, first.line);
+                frontier_limit!("more than --max-frontier {} initial states match log line {}; observe more variables, or raise --max-frontier", c.max_frontier, first.line);
             }
             e.nodes.push(Node { state: *s, parent: None, via: Via::Init, line: Some(first.line), level: 1 });
             let id = e.nodes.len() - 1;
@@ -1366,9 +1389,6 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
             notes.push(undecidable_note(kind, name, total_checked > 1));
         }
     }
-    // `warpspec conform` passes `--no-trace` unless `--behavior` is requested; `--behavior`
-    // also enables the conforming behavior trace even alongside `--no-trace`
-    let want_behavior = c.behavior || !args.trace.no_trace;
     let mut report = json!({
         "observations": log.steps.len(),
         "matched": matched,
@@ -1383,7 +1403,7 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
         "notes": notes,
     });
     if conforms
-        && want_behavior
+        && c.behavior
         && let Some(clean_id) = frontier.iter().find_map(|fs| fs.clean)
     {
         report["behavior"] = e.trace(clean_id)?;

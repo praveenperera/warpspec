@@ -940,7 +940,20 @@ fn fresh_runtime() {
 /// As [`install_with`], for the duration of the call: `vt`, what it points at and the code its
 /// callbacks run must stay valid until this returns, and are never called after
 pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request, storage: &crate::Storage) -> Result<crate::HostExit> {
-    use crate::generated::WithModel;
+    // SAFETY: the caller keeps the table alive for this call
+    unsafe { run_alone(vt, width, code, extras, crate::generated::ClaimSearch { model: request.model.as_str(), request, storage }) }
+}
+
+/// Match a log with the model installed only for the duration of this call
+///
+/// # Safety
+/// As for [`claim_alone`], the caller must keep the table and callbacks valid until return
+pub unsafe fn conform_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, log: crate::conform::Match<'_>) -> Result<serde_json::Value> {
+    // SAFETY: the caller keeps the table alive for this call
+    unsafe { run_alone(vt, width, code, extras, log) }
+}
+
+unsafe fn run_alone<T>(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, run: impl crate::generated::WithModel<Out = Result<T>>) -> Result<T> {
     let _alone = alone();
     // a model installed for good is another run's, which this one must not replace
     ensure!(CURRENT.load(Ordering::Acquire).is_null(), "another model is installed in this process");
@@ -951,7 +964,7 @@ pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode,
     let loaded = unsafe { parse_checked(vt, None, code, extras, Some(width.words))? };
     installed.0 = Box::into_raw(Box::new(loaded));
     CURRENT.store(installed.0, Ordering::Release);
-    crate::model_abi::with_width!(width.driver, P, (crate::generated::ClaimSearch { model: request.model.as_str(), request, storage }).run::<P>())
+    crate::model_abi::with_width!(width.driver, P, run.run::<P>())
 }
 
 /// `len` items at `ptr`, which may be null only when `len` is 0

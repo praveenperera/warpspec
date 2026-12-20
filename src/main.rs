@@ -1,6 +1,7 @@
 //! Check a specification from a single interpreter startup
 mod cache;
 mod commands;
+mod conform;
 pub mod device;
 mod dispatch;
 mod download;
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
         Err(code) => return code,
     };
     match cmd {
+        Cmd::Conform(args) => conform::run(*args),
         Cmd::Gen(args) => commands::finish(generate::run(*args)),
         Cmd::Cache(args) => commands::finish(commands::cache::run(args)),
         Cmd::Doctor(args) => commands::finish(commands::doctor::run(args)),

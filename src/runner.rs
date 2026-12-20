@@ -197,3 +197,80 @@ fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
         }
     }
 }
+
+/// The host's conformance reply, separate from a search claim
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Conformance<T> {
+    Ok {
+        conform: Box<T>,
+    },
+    Nonconforming {
+        conform: Box<T>,
+    },
+    LogError {
+        log_error: warpspec_abi::wire::observe::LogError,
+    },
+    Limit {
+        message: String,
+    },
+}
+
+/// Match the log captured before startup and check the child's status against its reply
+pub fn conform_child<T: serde::de::DeserializeOwned>(
+    runner: &rustc::Runner,
+    job: warpspec_host::conform::Match<'_>,
+    text: &str,
+) -> Result<Conformance<T>> {
+    use std::io::Write;
+    // the runner must see exactly what was read before startup
+    let mut log = tempfile::NamedTempFile::new()?;
+    log.write_all(text.as_bytes())?;
+    let c = job.options;
+    let mut command = Command::new(runner.path());
+    command
+        .env_remove(EXIT_REQUEST_ENV)
+        .args([
+            "gen-cpu-conform",
+            "--model",
+            runner.model(),
+            "--no-trace",
+            "--log",
+        ])
+        .arg(log.path())
+        .arg("--hidden")
+        .arg(c.hidden.to_string())
+        .arg("--nearest")
+        .arg(c.nearest.to_string())
+        .arg("--max-frontier")
+        .arg(c.max_frontier.to_string());
+    for (enabled, flag) in [
+        (c.no_stutter, "--no-stutter"),
+        (c.no_invariants, "--no-invariants"),
+        (c.behavior, "--behavior"),
+        (job.skip_liveness, "--skip-liveness"),
+    ] {
+        if enabled {
+            command.arg(flag);
+        }
+    }
+    let out = command.output()?;
+    let report = serde_json::from_slice::<Conformance<T>>(&out.stdout).map_err(|e| {
+        color_eyre::eyre::eyre!(
+            "invalid conformance report ({e}): {}",
+            tail(&String::from_utf8_lossy(&out.stderr), 60)
+        )
+    })?;
+    let expected = match report {
+        Conformance::Ok { .. } => 0,
+        Conformance::Nonconforming { .. }
+        | Conformance::LogError { .. }
+        | Conformance::Limit { .. } => 1,
+    };
+    ensure!(
+        out.status.code() == Some(expected),
+        "conformance report disagrees with runner exit ({})",
+        out.status
+    );
+    Ok(report)
+}

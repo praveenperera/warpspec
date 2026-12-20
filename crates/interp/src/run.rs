@@ -472,6 +472,14 @@ impl<'run, P: Phase, C: RunGrant> ReferenceMachine<'run, P, C> {
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
+    /// Consume this machine to match observations without repeating startup
+    pub fn conform(
+        self,
+        options: &crate::ConformOptions<warpspec_abi::wire::observe::RawLog>,
+    ) -> Result<serde_json::Value, crate::ConformStop> {
+        crate::conform::run_started(&self.m, *self.phase.started, options, &self.limits)
+    }
+
     /// The prints and notes made before search, even when freezing startup failed
     pub fn startup_output(&self) -> &StartupOutput {
         &self.output

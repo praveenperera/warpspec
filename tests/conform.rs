@@ -376,7 +376,7 @@ fn ambiguous_action_property_conforms_with_undecidable_note_until_all_paths_viol
     let from_one = log(dir.path(), "one.jsonl", &[r#"{"x": 1}"#, r#"{"x": 2}"#]);
     let from_zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#, r#"{"x": 2}"#]);
 
-    for backend in ["jit", "rustc"] {
+    for backend in ["auto", "interp"] {
         // partial observation allows clean path 0 -> 2, so conform reports no false violation
         let (code, v) = conform_json(MERGE, &either, &["--behavior", "--cpu-backend", backend]);
         assert_eq!(code, Some(0), "{backend}: {v}");
@@ -429,7 +429,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     let dir = tempfile::tempdir().expect("temp dir");
     // Small holds on Init's states, and Eventually's temporal atom then fails to evaluate
     let either = log(dir.path(), "either.jsonl", &[r#"{}"#, r#"{"x": 2}"#]);
-    for backend in ["jit", "rustc"] {
+    for backend in ["auto", "interp"] {
         let (code, v) = conform_json(TEMPORAL, &either, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "{backend}: {v}");
         assert_eq!(
@@ -497,7 +497,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     std::fs::write(&temp_only_cfg, "SPECIFICATION Spec\nPROPERTY Eventually\n").expect("write cfg");
     let temp_only = [TEMPORAL[0], temp_only_cfg.to_str().expect("UTF-8 cfg path")];
     let zero = log(dir.path(), "temp_only.jsonl", &[r#"{"x": 0}"#]);
-    for backend in ["jit", "rustc", "interp"] {
+    for backend in ["auto", "interp"] {
         let (code, v) = conform_json(temp_only, &zero, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "{backend}: {v}");
         assert_eq!(
@@ -539,7 +539,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     let tla_s = order_tla.to_str().expect("UTF-8 tla path");
     let pq = [tla_s, pq_cfg.to_str().expect("UTF-8 pq path")];
     let qp = [tla_s, qp_cfg.to_str().expect("UTF-8 qp path")];
-    for backend in ["jit", "rustc"] {
+    for backend in ["auto", "interp"] {
         let (code, v) = conform_json(pq, &zero, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "PQ {backend}: {v}");
         assert_eq!(
@@ -582,7 +582,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
         inv_tla.to_str().expect("UTF-8 tla path"),
         inv_cfg.to_str().expect("UTF-8 cfg path"),
     ];
-    for backend in ["jit", "rustc"] {
+    for backend in ["auto", "interp"] {
         let (code, v) = conform_json(inv_q, &zero, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "InvQ {backend}: {v}");
         assert_eq!(v["violation"]["kind"], "invariant", "InvQ {backend}: {v}");
@@ -620,7 +620,7 @@ P == (x = 1) /\\ []<>(1 \\div x = 1)
         cfg.to_str().expect("a UTF-8 path"),
     ];
     let zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#]);
-    for backend in ["jit", "rustc"] {
+    for backend in ["auto", "interp"] {
         let (code, v) = conform_json(spec, &zero, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "{backend}: {v}");
         assert_eq!(
@@ -817,7 +817,11 @@ fn no_cache_keeps_the_build_until_the_runner_exits() {
     let dir = tempfile::tempdir().expect("temp dir");
     let twos = log(dir.path(), "twos.jsonl", &[r#"{"x": 0}"#, r#"{"x": 2}"#]);
     for backend in ["jit", "rustc"] {
-        let (code, v) = conform_json(ACT_FIRST, &twos, &["--no-cache", "--cpu-backend", backend]);
+        let (code, v) = conform_json(
+            ACT_FIRST,
+            &twos,
+            &["--no-cache", "--skip-liveness", "--cpu-backend", backend],
+        );
         assert_eq!(code, Some(0), "{backend}: {v}");
     }
     // check shares the build step, so its scratch space must outlive the run as well
@@ -1036,9 +1040,9 @@ fn behavior_flag_outputs_complete_matching_behavior_in_text_and_json() {
     assert_eq!(plain_text.status.code(), Some(0));
     assert!(!stdout(&plain_text).contains("Matching behavior:"));
 
-    // with --behavior, both jit and rustc emit the full spec behavior including hidden steps
+    // --behavior includes hidden steps even when the model needs the interpreter
     let mut first_behavior: Option<Value> = None;
-    for backend in ["jit", "rustc"] {
+    for backend in ["auto", "interp"] {
         let (code, v) = conform_json(
             KVS,
             &commits,
@@ -1127,7 +1131,7 @@ fn partial_observation_sound_violation_and_delayed_disambiguation() {
     );
     let immediate_bad = log(dir.path(), "imm_bad.jsonl", &[r#"{"x": 0, "y": 1}"#]);
 
-    for backend in ["jit", "rustc"] {
+    for backend in ["interp", "jit", "rustc"] {
         // omitted y at Init: y = 0 satisfies Inv while y = 1 violates it -> conforms with undecidable note
         let (code, v) = conform_json(
             inv_spec,
@@ -1172,7 +1176,8 @@ fn partial_observation_sound_violation_and_delayed_disambiguation() {
         assert_eq!(code, Some(22), "{backend}: {v}");
         assert_eq!(v["violation"]["name"], "Inv", "{backend}: {v}");
         assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
-
+    }
+    for backend in ["auto", "interp"] {
         // initial-state property follows the same sound semantics
         let (code, v) = conform_json(prop_spec, &ambiguous, &["--cpu-backend", backend]);
         assert_eq!(code, Some(0), "{backend}: {v}");
@@ -1232,7 +1237,7 @@ fn dead_end_hidden_invariants_do_not_run_and_mixed_violations_distinguish_witnes
         rt_cfg.to_str().expect("UTF-8"),
     ];
     let jump = log(dir.path(), "jump.jsonl", &[r#"{"x": 0}"#, r#"{"x": 3}"#]);
-    for backend in ["jit", "rustc"] {
+    for backend in ["auto", "interp"] {
         let (code, v) = conform_json(
             rt_spec,
             &jump,
@@ -1327,7 +1332,7 @@ fn dead_end_hidden_invariants_do_not_run_and_mixed_violations_distinguish_witnes
         once_cfg.to_str().expect("UTF-8"),
     ];
     let obs_once = log(dir.path(), "once.jsonl", &[r#"{"x": 0}"#, r#"{}"#]);
-    for backend in ["jit", "rustc"] {
+    for backend in ["auto", "interp"] {
         let (code, v) = conform_json(
             once_spec,
             &obs_once,
@@ -1379,4 +1384,164 @@ fn dead_end_hidden_invariants_do_not_run_and_mixed_violations_distinguish_witnes
             })),
         "{v}"
     );
+}
+
+#[test]
+fn issue_200_let_tuple_matches_the_observed_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("TupleLet.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE TupleLet ----
+VARIABLE y
+Init == y = 0
+Next == LET a == <<0>> IN IF y = 0 /\ a[1] = 0 THEN y' = 1 ELSE y' = a[1]
+TypeOK == y \in {0, 1}
+===="#,
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n").unwrap();
+    let model = [spec.to_str().unwrap(), cfg.to_str().unwrap()];
+    let advance = log(dir.path(), "advance.jsonl", &[r#"{"y":0}"#, r#"{"y":1}"#]);
+    let repeat = log(dir.path(), "repeat.jsonl", &[r#"{"y":0}"#, r#"{"y":0}"#]);
+    let wrong = log(dir.path(), "wrong.jsonl", &[r#"{"y":0}"#, r#"{"y":2}"#]);
+    for backend in [harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let run = |path: &Path, flags: &[&str]| {
+            let (code, v) = conform_json(
+                model,
+                path,
+                &[&["--cpu-backend", backend][..], flags].concat(),
+            );
+            assert_eq!(
+                code,
+                v["exit_code"].as_i64().map(|n| i32::try_from(n).unwrap()),
+                "{backend}: {v}"
+            );
+            if backend != harness::AUTO_COLD {
+                assert_eq!(v["cpu_backend"], backend, "{v}");
+            }
+            v
+        };
+        for skip in [false, true] {
+            let mut flags = vec!["--behavior", "--no-stutter"];
+            if skip {
+                flags.push("--no-invariants");
+            }
+            let v = run(&advance, &flags);
+            assert_eq!(v["exit_code"], 0, "{backend}: {v}");
+            assert_eq!(v["verdict"], "conforms");
+            assert_eq!(v["matched"], 2);
+            assert_eq!(v["frontier"], 1);
+            assert_eq!(
+                v["checked"]["invariants"],
+                if skip {
+                    serde_json::json!([])
+                } else {
+                    serde_json::json!(["TypeOK"])
+                }
+            );
+            assert_eq!(v["behavior"][0]["vars"]["y"], 0);
+            assert_eq!(v["behavior"][1]["vars"]["y"], 1);
+        }
+        let v = run(&repeat, &["--behavior"]);
+        assert_eq!(v["exit_code"], 0, "{v}");
+        assert_eq!(v["behavior"][1]["action"], "Stuttering");
+        // stuttering and a complete cycle reach the same state
+        let v = run(&repeat, &["--hidden", "1", "--max-frontier", "1"]);
+        assert_eq!(v["exit_code"], 0, "{v}");
+        assert_eq!(v["frontier"], 1);
+        for (path, expected) in [(&repeat, 0), (&wrong, 2)] {
+            let v = run(path, &["--no-stutter", "--nearest", "1"]);
+            assert_eq!(v["exit_code"], 21, "{v}");
+            assert_eq!(v["matched"], 1);
+            assert_eq!(v["mismatch"]["line"], 2);
+            let candidate = &v["mismatch"]["nearest"][0];
+            assert_eq!(candidate["distance"], 1);
+            assert_eq!(candidate["diff"][0]["expected"], expected);
+            assert_eq!(candidate["diff"][0]["actual"], 1);
+            assert_eq!(v["mismatch"]["trace"][0]["vars"]["y"], 0);
+        }
+    }
+}
+
+#[test]
+fn frontier_limit_stops_without_a_partial_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let partial = log(dir.path(), "partial.jsonl", &["{}"]);
+    for backend in ["interp", "jit", "rustc"] {
+        let (code, v) = conform_json(
+            VIEW_INIT,
+            &partial,
+            &["--cpu-backend", backend, "--max-frontier", "1"],
+        );
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["verdict"], "error");
+        assert_eq!(v["exit_code"], 1);
+        assert_eq!(v["error"]["kind"], "capacity", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--max-frontier"),
+            "{v}"
+        );
+        assert!(v["matched"].is_null() && v["behavior"].is_null());
+    }
+}
+
+#[test]
+fn explicit_compilers_refuse_unsupported_properties_runtime_and_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let partial = log(dir.path(), "partial.jsonl", &["{}"]);
+    for model in [MERGE, TEMPORAL, INIT_ERROR, RUNTIME_REGISTERS, KVS] {
+        for backend in ["jit", "rustc"] {
+            let (code, v) = conform_json(model, &partial, &["--cpu-backend", backend]);
+            assert_eq!(code, Some(1), "{backend}: {v}");
+            assert_eq!(v["verdict"], "error");
+            assert_eq!(v["exit_code"], 1);
+            assert_eq!(v["error"]["kind"], "generation");
+            assert!(v["matched"].is_null() && v["behavior"].is_null());
+        }
+    }
+}
+
+#[test]
+fn invalid_frontier_and_missing_spec_report_json_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let partial = log(dir.path(), "partial.jsonl", &["{}"]);
+    for (model, flags, kind) in [
+        (COUNTDOWN, &["--max-frontier", "0"][..], "usage"),
+        (["Missing.tla", COUNTDOWN[1]], &[][..], "spec"),
+        ([COUNTDOWN[0], "Missing.cfg"], &[][..], "config"),
+    ] {
+        let (code, v) = conform_json(model, &partial, flags);
+        assert_eq!(code, Some(1), "{v}");
+        assert_eq!(v["exit_code"], 1);
+        assert_eq!(v["verdict"], "error");
+        assert_eq!(v["error"]["kind"], kind, "{v}");
+        assert!(v["matched"].is_null());
+    }
+}
+
+#[test]
+fn a_false_assumption_stops_before_matching_or_selecting_an_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Assumption.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE Assumption ----\nVARIABLE x\nASSUME FALSE\nInit == x = 0\nNext == UNCHANGED x\n====",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+    let model = [spec.to_str().unwrap(), cfg.to_str().unwrap()];
+    let initial = log(dir.path(), "initial.jsonl", &[r#"{"x":0}"#]);
+    for backend in [harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = conform_json(model, &initial, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["verdict"], "error");
+        assert_eq!(v["error"]["kind"], "spec", "{v}");
+        assert!(v["cpu_backend"].is_null() && v["matched"].is_null());
+    }
 }

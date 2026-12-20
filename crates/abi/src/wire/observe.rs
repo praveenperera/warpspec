@@ -1,0 +1,680 @@
+//! The observation log `warpspec conform` reads: either JSON Lines (one JSON object per line)
+//! or a single top-level JSON array of JSON objects (`[{...}, {...}]`), each a full or partial
+//! assignment of the spec's variables with an optional action name
+//!
+//! Parsing is in two steps. [`RawLog::parse`] reads the JSON alone, so a malformed log stops
+//! before any model is built. [`RawLog::resolve`] then reads each observation against the spec's
+//! variable and action names into a [`Log`], whose observations name variables by index and
+//! actions by the slots that build them, so matching never looks at a name again
+//!
+//! An observation is either flat, `{"x": 1, "msgs": [...], "action": "Send"}`, or an envelope,
+//! `{"state": {"x": 1}, "action": "Send", "timestamp": 123, "trace_id": "t1"}`. It is an
+//! envelope when `"state"` holds a JSON object and the spec has no variable named `state`: its
+//! variable assignments come from `"state"` (where unknown variable names are rejected), its
+//! optional action from `"action"`, and extra non-spec top-level metadata keys (timestamps,
+//! trace IDs, etc.) are ignored; top-level keys that name a spec variable (other than `action`)
+//! or mistype `action`'s casing are rejected so misplaced constraints never silently become
+//! wildcards. In a flat observation, `"action"` names the action unless the spec has a variable
+//! of that name, and every other key must name a variable of the spec so typos are rejected
+//! instead of silently turning into wildcard observations
+
+use std::{
+    fmt, format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+use serde_json::Value;
+
+/// A line of the log that did not parse, or names what the spec lacks
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct LogError {
+    /// The 1-based line of the log file, or `None` for the log as a whole
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+impl fmt::Display for LogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.line {
+            Some(n) => write!(f, "log line {n}: {}", self.message),
+            None => write!(f, "log: {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for LogError {}
+
+fn at(line: usize, message: impl Into<String>) -> LogError {
+    LogError {
+        line: Some(line),
+        message: message.into(),
+    }
+}
+
+/// One observation of the log as JSON gave it, before the spec's names resolve it
+#[derive(Debug, Clone)]
+struct RawLine {
+    /// The 1-based line of a JSON Lines log, or 1-based element number in a JSON array log
+    line: usize,
+    fields: serde_json::Map<String, Value>,
+}
+
+/// The log's observations as JSON objects; blank lines in JSON Lines are skipped while keeping
+/// the file's line numbering
+#[derive(Debug, Clone)]
+pub struct RawLog {
+    lines: Vec<RawLine>,
+}
+
+impl RawLog {
+    /// Reads `text` as either a single top-level JSON array of JSON objects (`[{...}, ...]`)
+    /// or JSON Lines (each non-blank line one JSON object)
+    pub fn parse(text: &str) -> Result<Self, LogError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(LogError {
+                line: None,
+                message: "the log holds no observations".to_string(),
+            });
+        }
+        if trimmed.starts_with('[') {
+            let items = match serde_json::from_str::<Value>(text) {
+                Ok(Value::Array(items)) => items,
+                Ok(other) => {
+                    return Err(at(
+                        1,
+                        format!("expected a JSON array, found {}", kind_of(&other)),
+                    ));
+                }
+                Err(e) => return Err(at(e.line().max(1), format!("malformed JSON: {e}"))),
+            };
+            if items.is_empty() {
+                return Err(LogError {
+                    line: None,
+                    message: "the log holds no observations".to_string(),
+                });
+            }
+            let mut lines = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                let pos = i + 1;
+                match item {
+                    Value::Object(fields) => lines.push(RawLine { line: pos, fields }),
+                    other => {
+                        return Err(at(
+                            pos,
+                            format!("expected a JSON object, found {}", kind_of(&other)),
+                        ));
+                    }
+                }
+            }
+            return Ok(Self { lines });
+        }
+        let mut lines = Vec::new();
+        for (i, l) in text.lines().enumerate() {
+            let line = i + 1;
+            if l.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(l) {
+                Ok(Value::Object(fields)) => lines.push(RawLine { line, fields }),
+                Ok(other) => {
+                    return Err(at(
+                        line,
+                        format!("expected a JSON object, found {}", kind_of(&other)),
+                    ));
+                }
+                Err(e) => return Err(at(line, format!("malformed JSON: {e}"))),
+            }
+        }
+        if lines.is_empty() {
+            return Err(LogError {
+                line: None,
+                message: "the log holds no observations".to_string(),
+            });
+        }
+        Ok(Self { lines })
+    }
+
+    /// Reads each line against the spec's variables (`vars`, in `decode_var` order) and the
+    /// action of each slot (`slots`)
+    pub fn resolve(&self, vars: &[&str], slots: &[&str]) -> Result<Log, LogError> {
+        let steps = self
+            .lines
+            .iter()
+            .map(|l| Observation::resolve(l, vars, slots))
+            .collect::<Result<_, _>>()?;
+        Ok(Log { steps })
+    }
+}
+
+/// The log, resolved against the spec
+#[derive(Debug, Clone)]
+pub struct Log {
+    /// One observation per non-blank line, in order; never empty
+    pub steps: Vec<Observation>,
+}
+
+/// What one observation of the log saw
+#[derive(Debug, Clone)]
+pub struct Observation {
+    /// The 1-based line of a JSON Lines log, or 1-based element number in a JSON array log
+    pub line: usize,
+    /// The variables it gives, ascending by variable index; the others match any value
+    pub vars: Vec<VarObs>,
+    /// The action that took the step to this state, when the line names one
+    pub action: Option<ActionFilter>,
+}
+
+/// One observed variable
+#[derive(Debug, Clone)]
+pub struct VarObs {
+    /// The variable's index, as `decode_var` numbers it
+    pub var: usize,
+    pub value: Observed,
+    /// The value as the log wrote it, for reports
+    pub raw: Value,
+}
+
+/// An action a line names, with the slots whose action it is
+#[derive(Debug, Clone)]
+pub struct ActionFilter {
+    pub name: String,
+    /// Never empty: a name no slot has is refused when the log is resolved
+    pub slots: Vec<u32>,
+}
+
+impl ActionFilter {
+    /// Whether this numbered action matches the observation
+    pub fn allows(&self, slot: u32) -> bool {
+        self.slots.contains(&slot)
+    }
+}
+
+/// The operator an action names: `Send` for the call `Send(p1,0)`
+fn op_name(action: &str) -> &str {
+    action.split_once('(').map_or(action, |(op, _)| op)
+}
+
+impl Observation {
+    fn resolve(raw: &RawLine, vars: &[&str], slots: &[&str]) -> Result<Self, LogError> {
+        let line = raw.line;
+        let has_var = |n: &str| vars.contains(&n);
+        let envelope =
+            !has_var("state") && matches!(raw.fields.get("state"), Some(Value::Object(_)));
+        let (assigned, action) = if envelope {
+            for k in raw.fields.keys() {
+                if k == "state" || k == "action" {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("action") {
+                    return Err(at(
+                        line,
+                        format!(
+                            "unknown envelope key {k}; use \"action\" to filter by action name"
+                        ),
+                    ));
+                }
+                if has_var(k) {
+                    return Err(at(
+                        line,
+                        format!(
+                            "spec variable {k} sits outside \"state\" in an envelope observation; move it inside \"state\""
+                        ),
+                    ));
+                }
+            }
+            let Some(Value::Object(state)) = raw.fields.get("state") else {
+                unreachable!("checked above")
+            };
+            (state.iter().collect::<Vec<_>>(), raw.fields.get("action"))
+        } else {
+            let action = if has_var("action") {
+                None
+            } else {
+                raw.fields.get("action")
+            };
+            (
+                raw.fields
+                    .iter()
+                    .filter(|(k, _)| has_var(k) || *k != "action")
+                    .collect(),
+                action,
+            )
+        };
+
+        let mut obs = Vec::with_capacity(assigned.len());
+        for (name, v) in assigned {
+            let Some(var) = vars.iter().position(|n| n == name) else {
+                return Err(at(
+                    line,
+                    format!(
+                        "unknown variable {name}; the spec's variables are {}",
+                        vars.join(", ")
+                    ),
+                ));
+            };
+            let value =
+                Observed::parse(v).map_err(|e| at(line, format!("variable {name}: {e}")))?;
+            obs.push(VarObs {
+                var,
+                value,
+                raw: v.clone(),
+            });
+        }
+        obs.sort_by_key(|o| o.var);
+
+        let action = match action {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => {
+                let matching: Vec<u32> = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| **s == name || op_name(s) == name)
+                    .map(|(k, _)| u32::try_from(k).map_err(|_| at(line, "too many action slots")))
+                    .collect::<Result<_, _>>()?;
+                if matching.is_empty() {
+                    let mut known: Vec<&str> = slots.iter().map(|s| op_name(s)).collect();
+                    known.dedup();
+                    return Err(at(
+                        line,
+                        format!(
+                            "unknown action {name}; the spec's actions are {}",
+                            known.join(", ")
+                        ),
+                    ));
+                }
+                Some(ActionFilter {
+                    name: name.clone(),
+                    slots: matching,
+                })
+            }
+            Some(other) => {
+                return Err(at(
+                    line,
+                    format!("the action must be a string, found {}", kind_of(other)),
+                ));
+            }
+        };
+        Ok(Self {
+            line,
+            vars: obs,
+            action,
+        })
+    }
+}
+
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a Boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// A value the log gives, which matches TLA+ values as their JSON forms do. The `#set`,
+/// `#tup`, `#map` and `#bigint` objects are the Informal Trace Format's, for a log that must
+/// say which kind of value it means
+#[derive(Debug, Clone)]
+pub enum Observed {
+    Int(i64),
+    Bool(bool),
+    /// A string: a TLA+ string or a model value of that name
+    Text(String),
+    /// An array: a sequence or a function on `1..n` in order, a set in any order, or, when
+    /// every element is a `[key, value]` pair, a function of those pairs, as a trace writes a
+    /// function whose keys an object cannot hold
+    List(Vec<Observed>),
+    /// `{"#tup": [...]}`: a sequence, or a function on `1..n`, in order
+    Tuple(Vec<Observed>),
+    /// `{"#set": [...]}`: a set, duplicates dropped
+    Set(Vec<Observed>),
+    /// An object: a record, or a function whose keys print as the object's keys (integers in
+    /// decimal, Booleans as `TRUE` and `FALSE`, strings and model values as themselves)
+    Object(Vec<(String, Observed)>),
+    /// `{"#map": [[k, v], ...]}`: a function, record or sequence of these pairs, no key twice
+    Map(Vec<(Observed, Observed)>),
+}
+
+impl Observed {
+    /// The value JSON `v` stands for
+    pub fn parse(v: &Value) -> Result<Self, String> {
+        Ok(match v {
+            Value::Null => return Err("null is no TLA+ value".to_string()),
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(n) => Self::Int(n.as_i64().ok_or_else(|| {
+                format!("{n} is not a 64-bit integer; TLA+ values here are integers")
+            })?),
+            Value::String(s) => Self::Text(s.clone()),
+            Value::Array(xs) => Self::List(xs.iter().map(Self::parse).collect::<Result<_, _>>()?),
+            Value::Object(m) => match m.iter().next() {
+                Some((tag, inner)) if m.len() == 1 && is_tag(tag, inner) => {
+                    Self::tagged(tag, inner)?
+                }
+                // any other key, `#` or not, is a record field or a function key, as is a tag's
+                // name holding what the tag does not take: `check --json` writes the function
+                // `"#set" :> 1` as `{"#set": 1}`
+                _ => Self::Object(
+                    m.iter()
+                        .map(|(k, v)| Ok((k.clone(), Self::parse(v)?)))
+                        .collect::<Result<_, String>>()?,
+                ),
+            },
+        })
+    }
+
+    fn tagged(tag: &str, inner: &Value) -> Result<Self, String> {
+        let items = |what: &str| match inner {
+            Value::Array(xs) => xs.iter().map(Self::parse).collect::<Result<Vec<_>, _>>(),
+            _ => Err(format!("{what} takes an array")),
+        };
+        Ok(match tag {
+            "#set" => Self::Set(distinct(items("#set")?)),
+            "#tup" => Self::Tuple(items("#tup")?),
+            "#map" => {
+                let malformed = || "#map takes an array of [key, value] pairs".to_string();
+                let Value::Array(pairs) = inner else {
+                    return Err(malformed());
+                };
+                let mut out: Vec<(Observed, Observed)> = Vec::with_capacity(pairs.len());
+                for p in pairs {
+                    let Value::Array(kv) = p else {
+                        return Err(malformed());
+                    };
+                    let [k, v] = kv.as_slice() else {
+                        return Err(malformed());
+                    };
+                    let k = Self::parse(k)?;
+                    if out.iter().any(|(o, _)| o.same(&k)) {
+                        return Err(format!(
+                            "#map gives the key {} twice",
+                            serde_json::to_string(&kv[0]).unwrap_or_default()
+                        ));
+                    }
+                    out.push((k, Self::parse(v)?));
+                }
+                Self::Map(out)
+            }
+            "#bigint" => match inner {
+                Value::String(s) => Self::Int(
+                    s.parse()
+                        .map_err(|_| format!("#bigint {s} is not a 64-bit integer"))?,
+                ),
+                _ => return Err("#bigint takes a string of digits".to_string()),
+            },
+            _ => unreachable!("only tags reach here"),
+        })
+    }
+
+    /// Whether two observed values say the same thing: sets, objects and maps compare in any
+    /// order
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::List(a), Self::List(b)) | (Self::Tuple(a), Self::Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y))
+            }
+            (Self::Set(a), Self::Set(b)) => paired(a, b, |x, y| x.same(y)),
+            (Self::Object(a), Self::Object(b)) => {
+                paired(a, b, |(m, x), (n, y)| m == n && x.same(y))
+            }
+            (Self::Map(a), Self::Map(b)) => paired(a, b, |(j, x), (k, y)| j.same(k) && x.same(y)),
+            _ => false,
+        }
+    }
+
+    /// Whether the spec's value `v` is this value
+    pub fn matches(&self, v: &Actual) -> bool {
+        match (self, v) {
+            (Self::Int(a), Actual::Int(b)) => a == b,
+            (Self::Bool(a), Actual::Bool(b)) => a == b,
+            (Self::Text(a), Actual::Text(b)) => a == b,
+            (Self::List(xs) | Self::Tuple(xs), Actual::Seq(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.matches(y))
+            }
+            (Self::List(xs), Actual::Fun(kv)) => {
+                on_one_to_n(xs, kv) || as_pairs(xs).is_some_and(|ps| map_matches(&ps, kv))
+            }
+            (Self::Tuple(xs), Actual::Fun(kv)) => on_one_to_n(xs, kv),
+            (Self::List(xs) | Self::Set(xs), Actual::Set(ys)) => covers(xs, ys),
+            (Self::Object(fs), Actual::Rec(gs)) => {
+                paired(fs, gs, |(m, x), (n, v)| m == n && x.matches(v))
+            }
+            (Self::Object(fs), Actual::Fun(kv)) => paired(fs, kv, |(m, x), (k, v)| {
+                key_text(k).as_deref() == Some(m) && x.matches(v)
+            }),
+            (Self::Object(fs), Actual::Seq(ys)) => paired(fs, &indexed(ys), |(m, x), (i, v)| {
+                *m == i.to_string() && x.matches(v)
+            }),
+            (Self::Map(ps), Actual::Fun(kv)) => map_matches(ps, kv),
+            (Self::Map(ps), Actual::Rec(gs)) => paired(ps, gs, |(pk, pv), (n, v)| {
+                matches!(pk, Self::Text(t) if t == n) && pv.matches(v)
+            }),
+            (Self::Map(ps), Actual::Seq(ys)) => paired(ps, &indexed(ys), |(pk, pv), (i, v)| {
+                matches!(pk, Self::Int(k) if k == i) && pv.matches(v)
+            }),
+            _ => false,
+        }
+    }
+}
+
+/// Whether the one-key object `{tag: inner}` is an Informal Trace Format tag rather than a
+/// record or function: a tag's name with what that tag takes, an array, or for `#bigint` a
+/// string
+fn is_tag(tag: &str, inner: &Value) -> bool {
+    match tag {
+        "#set" | "#tup" | "#map" => inner.is_array(),
+        "#bigint" => inner.is_string(),
+        _ => false,
+    }
+}
+
+/// Whether the observed elements `xs`, repeats allowed, are the set `ys`: every element of
+/// one matches an element of the other. Repeats are judged by the spec's elements, not by how
+/// the log writes them, so `[[1, 2], [2, 1]]` is the set `{{1, 2}}` whose element both arrays
+/// match
+fn covers(xs: &[Observed], ys: &[Actual]) -> bool {
+    xs.len() >= ys.len()
+        && ys.iter().all(|y| xs.iter().any(|x| x.matches(y)))
+        && xs.iter().all(|x| ys.iter().any(|y| x.matches(y)))
+}
+
+/// `xs` without repeats, the first of each kept
+fn distinct(xs: Vec<Observed>) -> Vec<Observed> {
+    let mut out: Vec<Observed> = Vec::with_capacity(xs.len());
+    for x in xs {
+        if !out.iter().any(|o| o.same(&x)) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// Whether the observed entries `obs`, no two the same, and the spec's `spec` pair up: as
+/// many of each, every spec entry matching an observed one and every observed one a spec
+/// entry, so one observed entry never stands for two
+fn paired<A, B>(obs: &[A], spec: &[B], m: impl Fn(&A, &B) -> bool) -> bool {
+    if obs.len() != spec.len() {
+        return false;
+    }
+    let n = obs.len();
+    let adj: Vec<Vec<usize>> = obs
+        .iter()
+        .map(|a| {
+            spec.iter()
+                .enumerate()
+                .filter_map(|(i, b)| m(a, b).then_some(i))
+                .collect()
+        })
+        .collect();
+    if adj.iter().any(Vec::is_empty) {
+        return false;
+    }
+    fn augment(
+        u: usize,
+        adj: &[Vec<usize>],
+        seen: &mut [bool],
+        matched: &mut [Option<usize>],
+    ) -> bool {
+        for &v in &adj[u] {
+            if seen[v] {
+                continue;
+            }
+            seen[v] = true;
+            if matched[v].is_none_or(|prev| augment(prev, adj, seen, matched)) {
+                matched[v] = Some(u);
+                return true;
+            }
+        }
+        false
+    }
+    let mut matched: Vec<Option<usize>> = vec![None; n];
+    for u in 0..n {
+        let mut seen = vec![false; n];
+        if !augment(u, &adj, &mut seen, &mut matched) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The elements of a sequence with their positions from 1
+fn indexed(ys: &[Actual]) -> Vec<(i64, &Actual)> {
+    ys.iter()
+        .enumerate()
+        .map(|(i, y)| (i as i64 + 1, y))
+        .collect()
+}
+
+/// Whether `kv` is a function on exactly `1..n` whose value at `i + 1` is `xs[i]`
+fn on_one_to_n(xs: &[Observed], kv: &[(Actual, Actual)]) -> bool {
+    kv.len() == xs.len()
+        && kv.iter().all(|(k, v)| match k {
+            Actual::Int(i) if (1..=xs.len() as i64).contains(i) => xs[*i as usize - 1].matches(v),
+            _ => false,
+        })
+}
+
+/// An array as `[key, value]` pairs, when every element is one and no key repeats
+fn as_pairs(xs: &[Observed]) -> Option<Vec<(Observed, Observed)>> {
+    let mut out: Vec<(Observed, Observed)> = Vec::with_capacity(xs.len());
+    for x in xs {
+        let Observed::List(kv) = x else { return None };
+        let [k, v] = kv.as_slice() else { return None };
+        if out.iter().any(|(o, _)| o.same(k)) {
+            return None;
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    Some(out)
+}
+
+/// Whether the function `kv` has exactly the pairs `ps`, no key twice
+fn map_matches(ps: &[(Observed, Observed)], kv: &[(Actual, Actual)]) -> bool {
+    paired(ps, kv, |(pk, pv), (k, v)| pk.matches(k) && pv.matches(v))
+}
+
+/// A function key as an object key prints it, as a trace writes one
+fn key_text(k: &Actual) -> Option<String> {
+    match k {
+        Actual::Int(i) => Some(i.to_string()),
+        Actual::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
+        Actual::Text(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+/// A decoded variable with the distinctions that JSON alone loses
+#[derive(Debug)]
+pub enum Actual {
+    Int(i64),
+    Bool(bool),
+    Text(String),
+    Set(Vec<Self>),
+    Seq(Vec<Self>),
+    Rec(Vec<(String, Self)>),
+    Fun(Vec<(Self, Self)>),
+}
+
+impl Observation {
+    /// The variables as written in the log, for a mismatch report
+    pub fn expected(&self, vars: &[String]) -> Value {
+        let values: serde_json::Map<_, _> = self
+            .vars
+            .iter()
+            .map(|v| (vars[v.var].clone(), v.raw.clone()))
+            .collect();
+        serde_json::json!({"vars":values,"action":self.action.as_ref().map(|a| &a.name)})
+    }
+}
+fn format_failure_label(kind: &str, name: &str) -> String {
+    match kind {
+        "invariant" | "action property" | "initial-state property" => format!("{kind} {name}"),
+        other => format!("{other} in {name}"),
+    }
+}
+
+/// Report a check that fails on only some consistent paths
+pub fn undecidable_note(kind: &str, name: &str, multiple_checks: bool) -> String {
+    let caveat = if multiple_checks {
+        " (each violating path stops at its first failure, so later checks along those paths are not separately evaluated)"
+    } else {
+        ""
+    };
+    match kind {
+        "invariant" | "action property" | "initial-state property" => format!(
+            "undecidable check: {kind} {name} holds on some spec behaviors consistent with the log and is violated on others{caveat}; observe more variables or lower --hidden to decide it"
+        ),
+        other => format!(
+            "undecidable check: {other} in {name} occurs on some spec behaviors consistent with the log while other consistent behaviors satisfy all checks{caveat}; observe more variables or lower --hidden to decide it"
+        ),
+    }
+}
+
+/// Explain why one witness cannot represent every failing path
+pub fn mixed_violation_note(obs_line: usize, failures: &[(&'static str, String)]) -> String {
+    let names: Vec<String> = failures
+        .iter()
+        .map(|(k, n)| format_failure_label(k, n))
+        .collect();
+    format!(
+        "every spec behavior consistent with the log up to log line {obs_line} fails a check, though different consistent behaviors have different first failures ({}); the reported violation is one witness",
+        names.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Actual::*, Observed};
+    use serde_json::json;
+    use std::vec;
+
+    #[test]
+    fn map_keys_need_distinct_matches_even_when_arrays_are_ambiguous() {
+        let observed = Observed::parse(&json!({"#map": [
+            [[1], true], [{"#tup": [1]}, true], [[2], true]
+        ]}))
+        .unwrap();
+        let entry = |key| (key, Bool(true));
+        let sequence = |i| Seq(vec![Int(i)]);
+        let set = |i| Set(vec![Int(i)]);
+        // the first key must leave the sequence for the explicit tuple
+        assert!(observed.matches(&Fun(vec![
+            entry(sequence(1)),
+            entry(set(1)),
+            entry(sequence(2))
+        ])));
+        // both keys for 1 now need the same entry, even though each side covers the other
+        assert!(!observed.matches(&Fun(vec![
+            entry(sequence(1)),
+            entry(set(2)),
+            entry(sequence(2))
+        ])));
+    }
+}

@@ -1,8 +1,8 @@
 # Trace conformance
 
-`warpspec conform Spec.tla Spec.cfg log.jsonl` checks that a log of a real system's execution is a behavior of the spec. Each line of the log is a state the system was observed in, in full or in part, optionally with the action that took it there. The command answers with an exit code and, when the log does not conform, the first line no behavior of the spec explains, the spec states matched just before it and the spec states nearest to what the log says.
+`warpspec conform Spec.tla Spec.cfg log.jsonl` checks that a log of a real system's execution is a behavior of the spec. Each observation can include all or part of a state and the action that led to it. The command answers with an exit code and, when the log does not conform, the first line no behavior of the spec explains, the spec states matched just before it and the spec states nearest to what the log says.
 
-The model is generated and compiled as `warpspec check --cpu` compiles it: in-process with Cranelift by default, or with rustc under `--cpu-backend rustc`, both cached the same way. The log is walked on one CPU thread with the model's own `Init` and `Next`. Under `--cpu-backend auto` (the default), if the generator refuses a spec (such as one with variables over `Nat`, `Seq(S)`, or dynamic shapes), `warpspec conform` automatically falls back to the in-process tier-0 interpreter (`warpspec-interp`). Pass `--cpu-backend interp` to run conformance directly on the interpreter without code generation.
+The command reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. By default, it tries the Cranelift JIT. If the compiler cannot represent the model, matching continues on the same interpreter run. This can occur with initial-state or action properties, TLC registers, or complex value shapes. Use `--cpu-backend interp` to select the interpreter directly. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 if that engine cannot run the model.
 
 ```sh
 warpspec conform specs/ewd998/EWD998.tla specs/ewd998/EWD998_N3_safety.cfg run.jsonl
@@ -22,6 +22,10 @@ warpspec conform DynamicSpec.tla DynamicSpec.cfg trace.json --cpu-backend interp
 | `--nearest N` | `3` | Number of matched states and nearest candidate states shown on a mismatch |
 | `--skip-liveness` | off | Drop non-invariant `PROPERTIES` from the model |
 | `--cpu-backend <auto\|jit\|rustc\|interp>` | `auto` | Execution engine (`auto` compiles via Cranelift and falls back to `interp` if codegen refuses) |
+| `--lib DIR` | none | Add a module search directory. Repeat for more directories |
+| `--cache-dir DIR` | as for `check` | Set the compiled model cache directory |
+| `--cache-max SIZE` | as for `check` | Limit the cache size |
+| `--no-cache` | off | Build without reading or writing the model cache |
 | `--json` | off | Print a single structured JSON object on stdout |
 
 ## The log
@@ -72,7 +76,7 @@ The first line is matched against `Init`'s states (those the `CONSTRAINT` keeps)
 
 Successors the `CONSTRAINT` prunes never match, as they are not states of the model. The states a line matches, deduplicated by their values (not by a `VIEW` or `SYMMETRY`), are where the next line starts.
 
-A spec that calls TLC's runtime operators runs as `check` runs it. The `ASSUMEs`' and `Init`'s register writes (`TLCSet`) happen before the first line is matched, and nothing the spec prints is shown. `TLCGet("level")` is the length of the behavior up to the state, counting hidden steps but not stuttering ones, with `Init`'s states at level 1, so a `CONSTRAINT` on the level bounds the log as it bounds the search. A state reached at two levels is matched at each. A spec that writes registers in `Next` reads what conform's own order of steps left in them, which need not be the system's or TLC's order, and a note says so. Each keeps the first path found to it, the one with the fewest hidden steps, which traces and later lines extend.
+A spec that calls TLC's runtime operators runs as `check` runs it. The `ASSUMEs`' and `Init`'s register writes (`TLCSet`) happen before the first line is matched, and nothing the spec prints is shown. `TLCGet("level")` is the length of the behavior up to the state, counting hidden steps but not stuttering ones, with `Init`'s states at level 1, so a `CONSTRAINT` on the level bounds the log as it bounds the search. A state reached at two levels is matched at each. A spec that writes registers in `Next` reads the values left by the order in which `conform` explores the steps. This order can differ from the system’s or TLC’s order. The matcher keeps a shortest path to each state for each outcome, so a later observation can distinguish a clean path from one that failed a check.
 
 `--max-frontier N` (default 2^20) bounds the states one line may match and the states one hidden step may reach; past it the command stops with exit code 1, as a log that observes too little, or too many hidden steps, makes the search as large as the model's.
 
@@ -82,13 +86,13 @@ The cfg's invariants are checked on every matched state and on every hidden stat
 
 Under partial observations or hidden steps, a log prefix may be consistent with multiple spec behaviors where some satisfy all checks and others violate a check. `warpspec conform` reports a violation (exit code 22) only when **every** spec behavior consistent with the log up to that observation violates a check; if at least one consistent behavior remains clean, matching continues along both clean and violating paths and a conforming run emits a note naming the undecidable check. A line that pins down the hidden variables resolves the ambiguity.
 
-Temporal `PROPERTIES` (`<>P`, `~>`, fairness) are not checked: no finite log violates them. The report lists them under `unchecked_properties`. Each state's checks run in TLC's order. On an initial state, the temporal properties' state atoms come first, as TLC evaluates them when it adds the state, then the invariants, then the initial-state properties in cfg order. On a successor, the invariants come before the action properties. An error in a temporal property's state atom is therefore a failure (`property evaluation error`, exit 22), as it is in TLC, even when an invariant or an initial-state property also fails on that state. A `PROPERTY` of the form `[]P`, with `P` a state predicate, is an invariant to `warpspec`, as it is to TLC, so it is checked as one and stays checked under `--skip-liveness`. `--no-invariants` checks neither the invariants nor the `PROPERTIES`, and `--skip-liveness` drops the other `PROPERTIES` from the model, as for `check`.
+Temporal `PROPERTIES` (`<>P`, `~>`, fairness) are not checked: no finite log violates them. The report lists them under `unchecked_properties`. Each state's checks run in TLC's order. On an initial state, TLC evaluates the temporal atoms needed to build the initial tableau, then invariants, then initial-state properties in cfg order, then the remaining temporal state atoms. On a successor, the invariants come before the action properties. An error in a temporal state atom that TLC evaluates is a failure (`property evaluation error`, exit 22). The first failing check determines the report. A `PROPERTY` of the form `[]P`, with `P` a state predicate, is an invariant to `warpspec`, as it is to TLC, so it is checked as one and stays checked under `--skip-liveness`. `--no-invariants` checks neither the invariants nor the `PROPERTIES`, and `--skip-liveness` drops the other `PROPERTIES` from the model, as for `check`.
 
 ## When the log does not conform
 
 The report names the first line no state matches, what it observed, and the candidates nearest to it: `Init`'s states for the first line, else every state the previous line's matches reach as the matching does (stuttering, and up to `--hidden` + 1 steps). Candidates are ranked by how many observed variables they get wrong, plus one when their action is not the one the line names; on a tie, one with the line's action comes first, then a step of `Next` before a stuttering step, then the order the search met them. For each it gives the actions from the matched state, its state, and each wrong variable with the log's value and the spec's. A transition mismatch also gives the states the previous line matched and the behavior up to the state the nearest candidate steps from. `--nearest N` (default 3) sets how many matched states and candidates are shown.
 
-When any state the previous line matched has a successor the model could not compute (a value outside the state encoding, or an error TLC raises too), the report notes the action, once per action, as that step can never match.
+If the interpreter cannot finish evaluating an action, matching stops with exit 1. A compiled mismatch can include a note about an action that overflowed the state encoding or raised an evaluation error.
 
 ## Exit codes
 
@@ -119,6 +123,6 @@ When any state the previous line matched has a successor the model could not com
 | `violation` | For exit 22: `line`, `hidden` (whether the failing state was a hidden step before `line`), `kind` (`invariant`, `action property`, `initial-state property`, or an evaluation error), `name` and `trace` |
 | `behavior` | For exit 0 with `--behavior`: one full-state matching spec behavior (array of trace steps) |
 | `error` | For exit 1: `kind`, `message` and `hint` |
-| `notes`, `cache`, `timings` | As for `check` |
+| `notes`, `cache`, `timings` | Model and engine notes, a null cache report, and elapsed times in seconds |
 
 Each state in `trace`, `nearest` and `last_matched` has `vars` (JSON values, as the log writes them) and `tla` (TLA+ text). Each trace step also has `state` (its number from 1), `line` (the log line it matched, `null` for a hidden step) and `action`, with `call` for an action with arguments.

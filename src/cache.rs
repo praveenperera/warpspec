@@ -184,8 +184,26 @@ impl Store {
 
     /// The cache a check reads and writes, none under `--no-cache`; the pin keeps an upgrade
     /// from replacing this warpspec while the check writes there
-    pub(crate) fn for_check(request: &Request, _pinned: &Pinned) -> Result<Option<Self>> {
-        let cache = &request.effects.cache;
+    pub(crate) fn for_check(request: &Request, pinned: &Pinned) -> Result<Option<Self>> {
+        Self::for_model(
+            &request.spec,
+            &request.cfg,
+            &request.options,
+            &request.effects.cache,
+            pinned,
+        )
+    }
+
+    /// The cache a run of the model `spec` and `cfg` name reads and writes under `cache`'s
+    /// policy, none under `--no-cache`; the pin keeps an upgrade from replacing this warpspec
+    /// while the run writes there
+    pub(crate) fn for_model(
+        spec: &Path,
+        cfg: &Path,
+        options: &warpspec_interp::Options,
+        cache: &crate::request::Cache,
+        _pinned: &Pinned,
+    ) -> Result<Option<Self>> {
         let (dir, limit) = match &cache.policy {
             CachePolicy::Bypass => return Ok(None),
             CachePolicy::Default => (None, None),
@@ -194,9 +212,9 @@ impl Store {
         };
         Ok(Some(Self {
             root: resolve(dir)?,
-            spec: request.spec.clone(),
-            cfg: request.cfg.clone(),
-            options: request.options.clone(),
+            spec: spec.to_owned(),
+            cfg: cfg.to_owned(),
+            options: options.clone(),
             limits: Limits::new(limit, cache.code_limit),
         }))
     }

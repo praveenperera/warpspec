@@ -1,4 +1,5 @@
 //! The private runner protocol, shared by native and subprocess checks
+pub mod observe;
 use crate::check_order::{ReplayCheck, ViolatedCheck};
 use crate::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,

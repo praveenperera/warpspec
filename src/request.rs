@@ -16,6 +16,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
+    /// Check whether a JSON log matches a behavior of the specification
+    Conform(Box<crate::conform::Conform>),
     /// Generate code from a verified model
     #[command(alias = "__gen")]
     Gen(Box<crate::commands::generate::Gen>),
@@ -98,7 +100,9 @@ pub(crate) fn parse() -> Result<Cmd, ExitCode> {
                 return Err(ExitCode::SUCCESS);
             }
             if json {
-                if is_pcal {
+                if args.get(1).is_some_and(|a| a == "conform") {
+                    crate::conform::usage(&e.render().to_string());
+                } else if is_pcal {
                     println!("{}", pcal::usage_error_json(&pcal_usage_message(&e)));
                 } else {
                     crate::report::usage(&e.render().to_string());
@@ -126,7 +130,10 @@ fn read_utf8_trimmed(
     Ok(Some(text.to_owned()))
 }
 
-fn cpu_backend(flag: Option<Cpu>, env: &impl Fn(&str) -> Option<OsString>) -> Result<Cpu, String> {
+pub(crate) fn cpu_backend(
+    flag: Option<Cpu>,
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> Result<Cpu, String> {
     if let Some(cpu) = flag {
         return Ok(cpu);
     }
@@ -177,7 +184,7 @@ fn env_bytes(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Result<Optio
 }
 
 #[derive(Args)]
-struct GeneratorFlags {
+pub(crate) struct GeneratorFlags {
     /// Extra directory to search for EXTENDS and INSTANCE modules; repeatable
     #[arg(long = "lib", value_name = "DIR")]
     libs: Vec<PathBuf>,
@@ -186,6 +193,19 @@ struct GeneratorFlags {
     /// Skip liveness, action, and initial-state PROPERTY checks
     #[arg(long)]
     skip_liveness: bool,
+}
+
+impl GeneratorFlags {
+    pub(crate) fn conform(self) -> (Options, CompileOptions) {
+        (
+            Options {
+                libs: self.libs,
+                skip_liveness: self.skip_liveness,
+                ..Options::default()
+            },
+            self.limits.into(),
+        )
+    }
 }
 
 #[derive(Args)]
@@ -377,7 +397,7 @@ pub(crate) fn parse_bytes(s: &str) -> Result<u64, String> {
     n.checked_mul(1u64 << shift)
         .ok_or_else(|| format!("{s:?} is too large"))
 }
-fn parse_limit(s: &str) -> Result<CacheLimit, String> {
+pub(crate) fn parse_limit(s: &str) -> Result<CacheLimit, String> {
     let t = s.trim();
     if t.eq_ignore_ascii_case("unlimited") {
         return Ok(CacheLimit::Unlimited);
