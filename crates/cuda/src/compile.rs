@@ -1378,4 +1378,45 @@ mod tests {
             Err(CompileError::IncompleteChecks(ChecksRefusal::DroppedChecks))
         ));
     }
+
+    #[test]
+    fn read_cached_with_prefix_checks_prefix_and_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CacheDir::root(dir.path());
+        let key = "0123456789abcdef0123";
+        let prefix = format!("// warpspec liveness tables {key}\n");
+        let body = ".version 8.0\n.target sm_89\n";
+        let full = format!("{prefix}{body}");
+
+        assert!(write_cached(&cache, key, None, Some(&full)).is_ok());
+        assert_eq!(
+            read_cached_with_prefix(&cache, key, Some(&prefix)),
+            Some((None, Some(full.clone())))
+        );
+
+        let file = dir.path().join(format!("{key}.ptx"));
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        let expected_tag = ptx_stamp(key, &full);
+        assert_eq!(
+            on_disk,
+            format!("{PTX_CACHE_HEADER}{full}{PTX_STAMP}{expected_tag}\n")
+        );
+
+        // a validly stamped entry missing the required prefix misses on the prefix check
+        let untabled_tag = ptx_stamp(key, body);
+        std::fs::write(
+            &file,
+            format!("{PTX_CACHE_HEADER}{body}{PTX_STAMP}{untabled_tag}\n"),
+        )
+        .unwrap();
+        assert_eq!(read_cached_with_prefix(&cache, key, Some(&prefix)), None);
+        assert_eq!(
+            read_cached_with_prefix(&cache, key, None),
+            Some((None, Some(body.to_owned())))
+        );
+
+        // an entry with the right prefix but no trailing integrity stamp misses
+        std::fs::write(&file, format!("{PTX_CACHE_HEADER}{full}")).unwrap();
+        assert_eq!(read_cached_with_prefix(&cache, key, Some(&prefix)), None);
+    }
 }

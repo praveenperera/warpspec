@@ -4451,6 +4451,15 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
             assert_eq!(out.status.code(), Some(1), "{v}");
             return;
         }
+        if v["error"]["kind"] == "build"
+            && let Ok(dev) = warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0))
+            && let (major, minor) = dev.compute_capability()
+            && major * 10 + minor < warpspec_ptx::MIN_SM as i32
+        {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            eprintln!("skipped CUDA CLI check on pre-Volta GPU {}", dev.arch());
+            return;
+        }
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["backend"], "gpu", "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");

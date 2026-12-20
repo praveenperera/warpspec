@@ -538,22 +538,39 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
     assert_eq!((hit.key(), hit.ptx()), (fresh.key(), fresh.ptx()));
 
     // warpspec's own PTX under the key without the tables' line is written again
+    let stamp_ptx = |key: &str, body: &str| {
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::new()
+            .chain_update(key)
+            .chain_update(body.as_bytes())
+            .finalize();
+        format!(
+            "{}{body}\n// warpspec-sha256 {digest:x}\n",
+            warpspec_cuda::compile::PTX_CACHE_HEADER
+        )
+    };
     let file = dir.path().join(format!("{}.ptx", fresh.key()));
     let stamped = std::fs::read_to_string(&file).expect("the entry");
-    assert_eq!(
-        stamped,
-        format!(
-            "{}{}",
-            warpspec_cuda::compile::PTX_CACHE_HEADER,
-            fresh.ptx()
-        )
-    );
+    assert_eq!(stamped, stamp_ptx(fresh.key(), fresh.ptx()));
     let body = fresh.ptx().split_once('\n').expect("the header line").1;
-    let untabled = format!("{}{body}", warpspec_cuda::compile::PTX_CACHE_HEADER);
+    let untabled = stamp_ptx(fresh.key(), body);
     std::fs::write(&file, &untabled).expect("overwrite the entry");
     let rewritten = live::compile_direct_live(&model, "sm_89", Some(&cache)).expect("a rewrite");
     assert!(!rewritten.cached() && rewritten.cache_written());
     assert_eq!(rewritten.ptx(), fresh.ptx());
+    assert_eq!(std::fs::read_to_string(&file).expect("the entry"), stamped);
+
+    // warpspec's own PTX missing its integrity stamp is also rewritten
+    let unstamped = format!(
+        "{}{}",
+        warpspec_cuda::compile::PTX_CACHE_HEADER,
+        fresh.ptx()
+    );
+    std::fs::write(&file, &unstamped).expect("drop integrity stamp");
+    let restamped = live::compile_direct_live(&model, "sm_89", Some(&cache)).expect("restamp");
+    assert!(!restamped.cached() && restamped.cache_written());
+    assert_eq!(restamped.ptx(), fresh.ptx());
     assert_eq!(std::fs::read_to_string(&file).expect("the entry"), stamped);
 
     // PTX without warpspec's cache header, as another tool may leave, is never read or
