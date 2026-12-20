@@ -271,9 +271,12 @@ jobs:
             tests/specs/Jugs.tla tests/specs/Jugs.cfg "$work/"
           cd "$work"
           "$bin" --version
+          # the default CPU check picks its backend itself, so only its answer is pinned
+          "$bin" check Lock.tla --cpu --json --cache-dir "$RUNNER_TEMP/cache" > lock-default.json
+          cat lock-default.json
+          jq -e '.result == "ok" and .stats.distinct == 20 and .stats.generated == 49 and .stats.depth == 5' lock-default.json
           for backend in interp jit; do
-            args=(--cpu --json --cache-dir "$RUNNER_TEMP/cache")
-            if [ "$backend" = jit ]; then args+=(--cpu-backend jit); fi
+            args=(--cpu --cpu-backend "$backend" --json --cache-dir "$RUNNER_TEMP/cache")
             "$bin" check Lock.tla "${args[@]}" > "lock-$backend.json"
             cat "lock-$backend.json"
             jq -e --arg b "$backend" '.result == "ok" and .stats.distinct == 20 and .stats.generated == 49 and .stats.depth == 5 and .cpu_backend == $b' "lock-$backend.json"
@@ -503,9 +506,12 @@ jobs:
             tests/specs/Jugs.tla tests/specs/Jugs.cfg "$work/"
           cd "$work"
           "$bin" --version
+          # the default CPU check picks its backend itself, so only its answer is pinned
+          "$bin" check Lock.tla --cpu --json --cache-dir "$RUNNER_TEMP/cache" > lock-default.json
+          cat lock-default.json
+          jq -e '.result == "ok" and .stats.distinct == 20 and .stats.generated == 49 and .stats.depth == 5' lock-default.json
           for backend in interp jit; do
-            args=(--cpu --json --cache-dir "$RUNNER_TEMP/cache")
-            if [ "$backend" = jit ]; then args+=(--cpu-backend jit); fi
+            args=(--cpu --cpu-backend "$backend" --json --cache-dir "$RUNNER_TEMP/cache")
             "$bin" check Lock.tla "${args[@]}" > "lock-$backend.json"
             cat "lock-$backend.json"
             jq -e --arg b "$backend" '.result == "ok" and .stats.distinct == 20 and .stats.generated == 49 and .stats.depth == 5 and .cpu_backend == $b' "lock-$backend.json"
