@@ -1997,6 +1997,31 @@ pub struct Adapter<'a, K>(pub &'a mut K);
 /// Forwards a generated module's `trace::Visit` calls to a `trace::Builder`
 pub struct Visitor(pub trace::Builder);
 
+/// The outcome of a generated decoder, including the unit return of packed fixtures
+pub trait DecodeStatus {
+    /// Fail before the builder can mistake a decode error for an unprintable value
+    fn check(self) -> Result<()>;
+}
+
+impl DecodeStatus for () {
+    fn check(self) -> Result<()> { Ok(()) }
+}
+
+impl<E: std::fmt::Debug> DecodeStatus for Result<(), E> {
+    fn check(self) -> Result<()> {
+        self.map_err(|e| eyre!("cannot decode trace value: {e:?}"))
+    }
+}
+
+impl Visitor {
+    /// Build one trace value only after its decoder succeeds
+    pub fn decode<S: DecodeStatus>(decode: impl FnOnce(&mut Self) -> S) -> Result<trace::Val> {
+        let mut visitor = Self(trace::Builder::default());
+        decode(&mut visitor).check()?;
+        visitor.0.finish()
+    }
+}
+
 /// A computation over one generated model, which a [`Registry`] runs with the model's type
 pub trait WithModel {
     type Out;
@@ -2281,9 +2306,7 @@ macro_rules! models {
                 }
 
                 fn decode_var(s: &Self::St, i: usize) -> $crate::ModelResult<$crate::trace::Val> {
-                    let mut b = $crate::generated::Visitor($crate::trace::Builder::default());
-                    $name::trace::var(s, i, &mut b);
-                    b.0.finish()
+                    $crate::generated::Visitor::decode(|v| $name::trace::var(s, i, v))
                 }
 
                 fn fmt_var(s: &Self::St, i: usize, out: &mut String) -> $crate::ModelResult<()> {
@@ -2382,15 +2405,11 @@ macro_rules! models {
                 }
 
                 fn decode_pruned_var(s: &Self::St, k: u32, it: &[u64], i: usize) -> $crate::ModelResult<$crate::trace::Val> {
-                    let mut b = $crate::generated::Visitor($crate::trace::Builder::default());
-                    $name::trace::pruned_var(s, k, it, i, &mut b);
-                    b.0.finish()
+                    $crate::generated::Visitor::decode(|v| $name::trace::pruned_var(s, k, it, i, v))
                 }
 
                 fn decode_init_pruned_var(j: usize, i: usize) -> $crate::ModelResult<$crate::trace::Val> {
-                    let mut b = $crate::generated::Visitor($crate::trace::Builder::default());
-                    $name::trace::init_pruned_var(j, i, &mut b);
-                    b.0.finish()
+                    $crate::generated::Visitor::decode(|v| $name::trace::init_pruned_var(j, i, v))
                 }
 
                 fn fmt_pruned_var(s: &Self::St, k: u32, it: &[u64], i: usize, out: &mut String) -> $crate::ModelResult<()> {
@@ -2446,9 +2465,7 @@ macro_rules! models {
                     });
                     match first {
                         Some((slot, code, it)) if $crate::generated::Stage::of_code(code).is_pruning() => {
-                            let mut b = $crate::generated::Visitor($crate::trace::Builder::default());
-                            $name::trace::pruned_var(s, slot, &it, i, &mut b);
-                            b.0.finish()
+                            Self::decode_pruned_var(s, slot, &it, i)
                         }
                         _ => Err($crate::ModelError::msg("no CONSTRAINT or ACTION_CONSTRAINT check stopped a successor Next built from the state")),
                     }
@@ -6806,6 +6823,18 @@ impl WithModel for ClaimSearch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_failure_takes_precedence_over_visitor_output() {
+        use warpspec_trace::layout::DecodeError;
+
+        let result = Visitor::decode(|visitor| {
+            visitor.0.int(7);
+            Err(DecodeError::InvalidHandle(u32::MAX))
+        });
+        assert!(result.is_err());
+        assert_eq!(Visitor::decode(|visitor| visitor.0.int(7)).unwrap(), trace::Val::Int(7));
+    }
 
     // the registry a build with no models of its own lists, as the packaged crate's default
     // build does, under the release build's `-D warnings`, beside a caller's own `drop`

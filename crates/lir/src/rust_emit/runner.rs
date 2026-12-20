@@ -498,13 +498,22 @@ fn trace(
     o.push_str(
         "/// State decoding and slot-tagged successors for counterexample traces, compiled for the\n/// host only so the device code is unchanged\n#[cfg(not(target_arch = \"nvptx64\"))]\npub mod trace {\n",
     );
-    let handle = if handles {
-        "\n    /// Visits the interned value the handle `h` names\n    fn handle(&mut self, h: u32)\n    where\n        Self: Sized,\n    {\n        super::gm::arena().visit(h, &mut ArenaVisit(self));\n    }\n"
+    let (visitor, pruned_body, init_body) = if pruned.is_some_and(|p| p.uses_handle) {
+        (
+            "PrunedVisit as Visit",
+            "collect(v, |p| ws_pruned::pruned_var(s, k, &ws_cursor(it), i as u64, p))",
+            "collect(v, |p| ws_pruned::init_pruned_var(j, i, p))",
+        )
     } else {
-        ""
+        (
+            "Visit",
+            "ws_pruned::pruned_var(s, k, &ws_cursor(it), i as u64, v); Ok(())",
+            "ws_pruned::init_pruned_var(j, i, v); Ok(())",
+        )
     };
     let body = TRACE
-        .replace("@HANDLE@", handle)
+        .replace("@PRUNED_BODY@", pruned_body)
+        .replace("@INIT_BODY@", init_body)
         .replace("@FAMW@", &shape.famw.to_string())
         .replace("@FAMILY@", &shape.family.to_string())
         .replace("@PRUNED_WALK@", &shape.pruned.to_string())
@@ -522,7 +531,7 @@ fn trace(
         indent(ARENA_VISIT, o);
     }
     indent(&super::decode::decoders(layout, handles)?, o);
-    o.push_str("\n    /// The module's decoders of pruned successors\n    mod ws_pruned {\n        use super::{Kind, Visit};\n        use super::super::*;\n\n");
+    writeln!(o, "\n    /// The module's decoders of pruned successors\n    mod ws_pruned {{\n        use super::{{Kind, {visitor}}};\n        use super::super::*;\n").unwrap();
     match pruned {
         Some(d) => {
             let mut inner = String::new();
@@ -565,7 +574,7 @@ pub trait Visit {
     fn field(&mut self, name: &'static str);
     /// Ends the innermost compound value
     fn close(&mut self);
-@HANDLE@}
+}
 
 /// Writes a decoded value as TLA+ text, the way TLC prints it
 pub struct Text<'a, W: Write> {
@@ -691,10 +700,8 @@ pub fn try_var<V: Visit>(s: &State, i: usize, v: &mut V) -> Result<(), DecodeErr
     packed::read(s, i, v)
 }
 
-/// The host builder rejects an empty visit when a variable cannot be decoded
-pub fn var<V: Visit>(s: &State, i: usize, v: &mut V) {
-    let _ = try_var(s, i, v);
-}
+/// The host's entry point for a kept value
+pub use try_var as var;
 
 /// Writes variable `i` of `s` as TLA+ text
 pub fn fmt_var<W: Write>(s: &State, i: usize, w: &mut W) -> fmt::Result {
@@ -725,26 +732,26 @@ fn ws_named(cursor: &[u64]) -> &[u64] {
 /// Decodes variable `i` (an index into `VAR_NAMES`) of the successor slot `k` builds from `s`
 /// with its cursor at `it`, from the values the slot computes before encoding them, so a
 /// successor past a CONSTRAINT bound decodes too
-pub fn pruned_var<V: Visit>(s: &State, k: u32, it: &[u64], i: usize, v: &mut V) {
-    ws_pruned::pruned_var(s, k, &ws_cursor(it), i as u64, v)
+pub fn pruned_var<V: Visit>(s: &State, k: u32, it: &[u64], i: usize, v: &mut V) -> Result<(), DecodeError> {
+    @PRUNED_BODY@
 }
 
 /// Decodes variable `i` of the initial state at index `j` of `INIT_PRUNED`
-pub fn init_pruned_var<V: Visit>(j: usize, i: usize, v: &mut V) {
-    ws_pruned::init_pruned_var(j, i, v)
+pub fn init_pruned_var<V: Visit>(j: usize, i: usize, v: &mut V) -> Result<(), DecodeError> {
+    @INIT_BODY@
 }
 
 /// Writes `pruned_var` as TLA+ text
 pub fn fmt_pruned_var<W: Write>(s: &State, k: u32, it: &[u64], i: usize, w: &mut W) -> fmt::Result {
     let mut t = Text::new(w);
-    pruned_var(s, k, it, i, &mut t);
+    pruned_var(s, k, it, i, &mut t).map_err(|_| fmt::Error)?;
     t.finish()
 }
 
 /// Writes `init_pruned_var` as TLA+ text
 pub fn fmt_init_pruned_var<W: Write>(j: usize, i: usize, w: &mut W) -> fmt::Result {
     let mut t = Text::new(w);
-    init_pruned_var(j, i, &mut t);
+    init_pruned_var(j, i, &mut t).map_err(|_| fmt::Error)?;
     t.finish()
 }
 
@@ -862,6 +869,72 @@ pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: 
 
 /// Forwards the arena's walk of an interned value to a trace visitor
 const ARENA_VISIT: &str = r#"
+// a pruned decoder can encounter a bad handle after opening a record or sequence
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Op {
+    Int(i64), Bool(bool), String(&'static str), Model(&'static str),
+    Open(Kind), Field(&'static str), Close,
+}
+
+fn replay(ops: Vec<Op>, v: &mut impl Visit) {
+    for op in ops {
+        match op {
+            Op::Int(x) => v.int(x),
+            Op::Bool(x) => v.boolean(x),
+            Op::String(x) => v.string(x),
+            Op::Model(x) => v.model_value(x),
+            Op::Open(k) => v.open(k),
+            Op::Field(n) => v.field(n),
+            Op::Close => v.close(),
+        }
+    }
+}
+
+struct Pending(Result<Vec<Op>, DecodeError>);
+
+impl Pending {
+    fn push(&mut self, op: Op) {
+        if let Ok(ops) = &mut self.0 {
+            ops.push(op);
+        }
+    }
+}
+
+impl Visit for Pending {
+    fn int(&mut self, x: i64) { self.push(Op::Int(x)); }
+    fn boolean(&mut self, x: bool) { self.push(Op::Bool(x)); }
+    fn string(&mut self, x: &'static str) { self.push(Op::String(x)); }
+    fn model_value(&mut self, x: &'static str) { self.push(Op::Model(x)); }
+    fn open(&mut self, k: Kind) { self.push(Op::Open(k)); }
+    fn field(&mut self, n: &'static str) { self.push(Op::Field(n)); }
+    fn close(&mut self) { self.push(Op::Close); }
+}
+
+trait PrunedVisit: Visit {
+    fn handle(&mut self, id: u32);
+}
+
+impl PrunedVisit for Pending {
+    fn handle(&mut self, id: u32) {
+        if self.0.is_ok() && super::gm::arena().try_visit(id, &mut ArenaVisit(self)).is_err() {
+            self.0 = Err(DecodeError::InvalidHandle(id));
+        }
+    }
+}
+
+fn resolve(id: u32) -> Result<Vec<Op>, DecodeError> {
+    let mut pending = Pending(Ok(Vec::new()));
+    pending.handle(id);
+    pending.0
+}
+
+fn collect(v: &mut impl Visit, decode: impl FnOnce(&mut Pending)) -> Result<(), DecodeError> {
+    let mut pending = Pending(Ok(Vec::new()));
+    decode(&mut pending);
+    replay(pending.0?, v);
+    Ok(())
+}
+
 /// Forwards the arena's walk of an interned value to a trace visitor
 struct ArenaVisit<'v, V: Visit>(&'v mut V);
 

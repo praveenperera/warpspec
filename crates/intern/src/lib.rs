@@ -39,7 +39,7 @@ mod value;
 
 pub use arena::{ArenaConfig, InternArena, NameOrder};
 pub use error::{Rt, RtError, RtStatus, Unanswered};
-pub use snapshot::{Name, Snapshot, SnapshotError};
+pub use snapshot::{Name, RestoreError, Snapshot, SnapshotError};
 pub use symmetry::{Perm, Permuter};
 pub use value::{ArenaVal, DynVal, Handle, ModelId, StrId};
 pub use warpspec_value::canon::{Decline, OpFault, ResourceStop};

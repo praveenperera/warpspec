@@ -2425,3 +2425,138 @@ fn main() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn invalid_handles_reject_the_whole_rustc_trace_value() {
+    use warpspec_lir::ir::{Intern, LayoutId, PrunedTrace};
+    use warpspec_trace::Layout;
+    use warpspec_trace::layout::{Lay, Map, Pos, Ty as Field, Var};
+
+    // a bad sequence element must not shift the next record field
+    let leaf = |off, width, ty| Lay::Leaf {
+        at: Pos {
+            word: 0,
+            off,
+            width,
+        },
+        ty,
+    };
+    let record = Lay::Map(Map::Rec(vec![
+        (
+            "a".into(),
+            Lay::Map(Map::Seq(vec![
+                leaf(32, 1, Field::Bool),
+                leaf(0, 32, Field::Handle),
+            ])),
+        ),
+        ("b".into(), leaf(33, 1, Field::Bool)),
+    ]));
+    let base = ordered_model("A B Fault\nCONSTRAINT Keep");
+    let layout = Layout::new(
+        1,
+        vec![Var {
+            name: "x".into(),
+            lay: record,
+        }],
+        base.layout.slot_names().to_vec(),
+        vec![],
+    )
+    .unwrap();
+    let mut decoder = ModuleBuilder::new();
+    let words = |n| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
+    decoder
+        .func("pruned_var", Ty::Unit, false, |f| {
+            let state = f.param("s", words(1), Pass::Ref)?;
+            f.param("k", Ty::Int(Int::U32), Pass::Value)?;
+            f.param(
+                "it",
+                words(base.module.runner_shape().unwrap().famw),
+                Pass::Ref,
+            )?;
+            f.param("i", Ty::Int(Int::U64), Pass::Value)?;
+            let mut b = f.body();
+            b.host_stmt(HostFn::VisitOpen, vec![StagedVal::u32(1)])?;
+            b.host_stmt(HostFn::VisitInt, vec![StagedVal::i64(7)])?;
+            b.host_stmt(
+                HostFn::VisitHandle,
+                vec![state.get().index(StagedVal::u64(0))?.cast(Int::U32)?],
+            )?;
+            b.host_stmt(HostFn::VisitClose, vec![])?;
+            b.ret_unit()
+        })
+        .unwrap();
+    let mut m = base.module.into_module();
+    m.meta.layout = Some(LayoutId::of(&layout));
+    m.intern = Some(Intern::default());
+    m.pruned_trace = Some(Ok(PrunedTrace {
+        funcs: decoder.finish().unwrap().funcs,
+        strings: vec![],
+        init: vec![],
+    }));
+    let src = emit_runner(
+        &verify(m).unwrap(),
+        &RunnerSource {
+            header: &[],
+            layout: &layout,
+        },
+    )
+    .unwrap();
+    let dir = scratch("invalid-handles");
+    std::fs::write(dir.join("model.rs"), src.code).unwrap();
+    std::fs::write(
+        dir.join("main.rs"),
+        r#"mod model;
+use model::trace::{self, DecodeError, Text};
+use warpspec_intern::{Handle, Unanswered};
+
+fn main() {
+    let arena = model::gm::arena();
+    let good = [u64::from(arena.boolean(true))];
+    let mut out = String::new();
+    trace::fmt_var(&good, 0, &mut out).unwrap();
+    assert_eq!(out, "[a |-> <<FALSE, TRUE>>, b |-> FALSE]");
+    out.clear();
+    trace::fmt_pruned_var(&good, 0, &[], 0, &mut out).unwrap();
+    assert_eq!(out, "<<7, TRUE>>");
+    out.clear();
+    for id in [u32::MAX, u32::MAX - 1] {
+        let bad = [u64::from(id)];
+        let err = Err(DecodeError::InvalidHandle(id));
+        let mut v = Text::new(&mut out);
+        assert_eq!(trace::try_var(&bad, 0, &mut v), err);
+        assert_eq!(trace::var(&bad, 0, &mut v), err);
+        assert_eq!(trace::pruned_var(&bad, 0, &[], 0, &mut v), err);
+        assert!(trace::fmt_var(&bad, 0, &mut out).is_err());
+        assert!(trace::fmt_pruned_var(&bad, 0, &[], 0, &mut out).is_err());
+        assert_eq!(out, "");
+    }
+    assert_eq!(arena.unanswered(), Some(&Unanswered::InvalidHandle(Handle::FAILED)));
+    println!("ok");
+}"#,
+    )
+    .unwrap();
+    let value = dir.join("libwarpspec_value.rlib");
+    let intern = dir.join("libwarpspec_intern.rlib");
+    compile_lib(
+        &root().join("crates/value/src/lib.rs"),
+        &value,
+        &["--crate-name=warpspec_value"],
+    )
+    .unwrap();
+    compile_lib(
+        &root().join("crates/intern/src/lib.rs"),
+        &intern,
+        &[
+            "--crate-name=warpspec_intern",
+            "--extern",
+            &format!("warpspec_value={}", value.display()),
+        ],
+    )
+    .unwrap();
+    let args = ["-L", dir.to_str().unwrap(), "--extern", "warpspec_intern"];
+    assert_eq!(
+        compile_and_run_bin(&dir.join("main.rs"), &dir.join("check"), &args),
+        "ok\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

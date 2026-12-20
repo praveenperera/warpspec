@@ -23,10 +23,14 @@ pub(super) fn decoders(layout: &Layout, handles: bool) -> R<String> {
         .map(|(i, mask)| format!("({i}, {mask})"))
         .collect::<Vec<_>>()
         .join(",");
-    let handle = if handles {
-        "v.handle(h)"
+    let (variant, visit, resolver) = if handles {
+        (
+            "Interned(Vec<super::Op>),",
+            "Val::Interned(ops) => super::replay(ops, v),",
+            "Some(&|id| super::resolve(id).ok().map(Val::Interned))",
+        )
     } else {
-        "unreachable!(\"no handles in layout\")"
+        ("", "", "None")
     };
     let words = layout.words();
     Ok(format!(
@@ -47,10 +51,10 @@ mod packed {{
         masks: BTreeMap<usize, u64>,
     }}
 
-    // the visitor borrows static strings and resolves arena handles itself
+    // every handle must resolve before even the first field reaches the visitor
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Val {{
-        Int(i64), Bool(bool), Str(&'static str), Model(&'static str), Handle(u32),
+        Int(i64), Bool(bool), Str(&'static str), Model(&'static str), {variant}
         Seq(Vec<Val>), Set(Vec<Val>), Rec(Vec<(&'static str, Val)>), Fun(Vec<(Val, Val)>),
     }}
 
@@ -61,7 +65,7 @@ mod packed {{
                 Val::Bool(x) => v.boolean(x),
                 Val::Str(x) => v.string(x),
                 Val::Model(x) => v.model_value(x),
-                Val::Handle(h) => {handle},
+                {visit}
                 Val::Seq(xs) => {{
                     v.open(Kind::Seq);
                     for x in xs {{ x.visit(v); }}
@@ -94,7 +98,7 @@ mod packed {{
             univs: {univs},
             masks: BTreeMap::from([{masks}]),
         }});
-        layout.read_var(s, i, Some(&Val::Handle))?.visit(v);
+        layout.read_var(s, i, {resolver})?.visit(v);
         Ok(())
     }}
 }}

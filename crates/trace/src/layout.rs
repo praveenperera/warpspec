@@ -358,12 +358,12 @@ impl Layout {
         self.try_decode_var(state, i).ok()
     }
 
-    /// Decode one variable, resolving handles through the model's arena
+    /// Decode one variable, rejecting the entire value if any arena lookup fails
     pub fn decode_var_with(
         &self,
         state: &[u64],
         i: usize,
-        handle: &dyn Fn(u32) -> Val,
+        handle: &dyn Fn(u32) -> Option<Val>,
     ) -> Option<Val> {
         self.read_var(state, i, Some(handle)).ok()
     }

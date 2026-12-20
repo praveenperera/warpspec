@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::Handle;
+
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{CheckError, Decline, OpError, OpFault};
 
@@ -20,6 +22,8 @@ pub enum RtError {
     Decline(Decline),
     /// The arena cannot build or hold the value, such as when its table is full
     Stop(ResourceStop),
+    /// A raw id that names no value in this arena, including a failed result
+    InvalidHandle(Handle),
     /// A callback passed to a C helper returned this nonzero status
     Callback(i32),
 }
@@ -67,6 +71,7 @@ impl fmt::Display for RtError {
             RtError::Tlc(e) => e.fmt(f),
             RtError::Decline(d) => d.fmt(f),
             RtError::Stop(s) => s.fmt(f),
+            RtError::InvalidHandle(h) => write!(f, "no value for arena handle {h}"),
             RtError::Callback(code) => write!(f, "a callback failed with status {code}"),
         }
     }
@@ -78,6 +83,8 @@ impl std::error::Error for RtError {}
 /// it, or the arena could not hold the result. A run that met one has no verdict of its own
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unanswered {
+    /// A state or compiled operation named a value the arena does not hold
+    InvalidHandle(Handle),
     /// TLC's answer is not proven here
     Declined(Decline),
     /// The arena ran out of room or met a value larger than it builds
@@ -91,6 +98,7 @@ impl RtError {
         match self {
             RtError::Decline(d) => Some(Unanswered::Declined(d.clone())),
             RtError::Stop(s) => Some(Unanswered::Stopped(s.clone())),
+            RtError::InvalidHandle(h) => Some(Unanswered::InvalidHandle(*h)),
             RtError::Tlc(_) | RtError::Callback(_) => None,
         }
     }
@@ -99,6 +107,7 @@ impl RtError {
 impl fmt::Display for Unanswered {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            Unanswered::InvalidHandle(h) => RtError::InvalidHandle(*h).fmt(f),
             Unanswered::Declined(d) => write!(f, "the value core declined an operation: {d}"),
             Unanswered::Stopped(s) => write!(f, "the interned-value arena stopped: {s}"),
         }
@@ -122,7 +131,7 @@ pub enum RtStatus {
     TooLarge = 9,
     Capacity = 10,
     Callback = 11,
-    /// A null pointer or invalid UTF-8 passed to a C helper
+    /// An unknown id, null pointer or invalid UTF-8 passed to a C helper
     InvalidArgument = 12,
     /// The output buffer of `warpspec_rt_fmt_tlc` is too small; the length it needs is
     /// written
@@ -152,6 +161,7 @@ impl RtError {
                 | ResourceStop::Deadline,
             ) => RtStatus::TooLarge,
             RtError::Stop(ResourceStop::Capacity { .. }) => RtStatus::Capacity,
+            RtError::InvalidHandle(_) => RtStatus::InvalidArgument,
             RtError::Callback(_) => RtStatus::Callback,
         }
     }
