@@ -40,24 +40,40 @@ pub(super) fn show(
     startup: Vec<Vec<String>>,
     post: Option<Value>,
 ) -> ExitCode {
+    shown(output, stop, startup, &[], post)
+}
+
+/// [`show`], once startup printed `startup` and warned of the constant-level INVARIANTs
+/// `warned`, which TLC's message stream shows before a stop on the cfg
+fn shown(
+    output: &Output,
+    stop: Stop,
+    startup: Vec<Vec<String>>,
+    warned: &[String],
+    post: Option<Value>,
+) -> ExitCode {
     let message = stop.message().to_owned();
     let (mut kind, mut reason, prints) = match stop {
-        Stop::Startup { stop, prints } => return show(output, *stop, prints, post),
+        Stop::Startup {
+            stop,
+            prints,
+            warned,
+        } => return shown(output, *stop, prints, &warned, post),
         Stop::UnsupportedAfterStartup { startup, .. } => {
             (StopKind::Runner, Some("unsupported"), startup)
         }
         Stop::Unsupported(_) => (StopKind::Runner, Some("unsupported"), startup),
         Stop::MaybeEval(_) => (StopKind::Runner, Some("unsettled"), startup),
         Stop::Spec(_) => (StopKind::Spec, None, startup),
-        Stop::ConstantCheck { warned, .. } => {
+        Stop::ConstantCheck { .. } => {
             if let Some(tlc) = &output.tlc {
-                return tlc.configuration(2230, &message, &startup, &warned);
+                return tlc.configuration(2230, &message, &startup, warned);
             }
             (StopKind::Config, None, startup)
         }
-        Stop::MissingNext { warned } => {
+        Stop::MissingNext => {
             if let Some(tlc) = &output.tlc {
-                return tlc.configuration(2232, &message, &startup, &warned);
+                return tlc.configuration(2232, &message, &startup, warned);
             }
             (StopKind::Config, None, startup)
         }
@@ -67,7 +83,12 @@ pub(super) fn show(
             }
             (StopKind::Config, None, startup)
         }
-        Stop::Config(_) => (StopKind::Config, None, startup),
+        Stop::Config(_) => {
+            if let Some(tlc) = &output.tlc {
+                return tlc.configuration(5002, &message, &startup, warned);
+            }
+            (StopKind::Config, None, startup)
+        }
         Stop::TableFull(p) => (StopKind::Capacity, None, p.prints),
         Stop::Memory(_) | Stop::Limit(_) => (StopKind::Capacity, None, startup),
     };

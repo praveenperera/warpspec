@@ -11,6 +11,7 @@ pub(crate) mod split;
 
 use std::rc::Rc;
 
+use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
@@ -20,7 +21,7 @@ use crate::eval::{
 use crate::list::List;
 use crate::value::{self, Value};
 use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpId, VarId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, VarId};
 
 /// TLC prints operator arguments as part of the call but they are not state values
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -580,7 +581,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 if member < ms.len() {
                     self.skipping = false;
                     let x = ms.get(member, budget)?;
-                    self.assign(i, x, None, k, act)?;
+                    self.assign(i, x, ValueSource::Unknown, k, act)?;
                 }
                 // the coordinator emits what follows the choice
                 self.skipping = true;
@@ -603,7 +604,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let budget = self.m.budget();
         for j in from..ms.len() {
             let x = ms.get(j, budget)?;
-            if !self.assign(i, x, None, k, act)? {
+            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
                 return Ok(false);
             }
         }
@@ -627,7 +628,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let mut j = 0;
         while j < n && !fan.wants(n, j) {
             let x = ms.get(j, budget)?;
-            if !self.assign(i, x, None, k, act)? {
+            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
                 return Ok(false);
             }
             j += 1;
@@ -893,6 +894,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     | Fault::Undefined(why)
                     | Fault::Module(why)
                     | Fault::Arithmetic(_, why)
+                    | Fault::EmptySequence(why)
                     | Fault::Overflow(why)
                     | Fault::Assert(why)
                         if *refuse_partial
@@ -986,27 +988,21 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             .with_levels(self.outer_level, None, || emit(t, act, known))
     }
 
-    /// Assigns `x'` to `v` for the rest of the conjuncts, the value the expression `origin`
-    /// built when the interpreter knows it
+    /// Assigns `x'` to `v` for the rest of the conjuncts, a value from `source`
     fn assign(
         &mut self,
         i: u32,
         v: Value,
-        origin: Option<ExprId>,
+        source: ValueSource,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let init = self.walk == Walk::Init;
-        if init {
-            self.m.assigned_from(i as usize, origin);
-        }
+        let held = self.m.hold_source(i as usize, source);
         self.next[i as usize] = Some(v);
         let asked = self.ask();
         let r = self.proceed(k, act);
         self.next[i as usize] = None;
-        if init {
-            self.m.assigned_from(i as usize, None);
-        }
+        self.m.hold_source(i as usize, held);
         self.unask(asked);
         r
     }
@@ -1206,14 +1202,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             ExprKind::Eq(lhs, rhs) => {
                 if let Some(i) = self.target(lhs, env)? {
-                    let v = {
+                    let (v, source) = {
                         let cx = self.cx();
-                        self.m.eval(rhs, env, &cx)?
+                        let v = self.m.eval(rhs, env, &cx)?;
+                        (v, self.m.built_by(rhs, env, &cx))
                     };
-                    // the tuple or record TLC's call-stack tool builds there keeps its source
-                    let origin = matches!(rhs.kind, ExprKind::Tuple(_) | ExprKind::Record(_))
-                        .then(|| rhs.id());
-                    return self.assign(i, v, origin, k, act);
+                    return self.assign(i, v, source, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1437,10 +1431,13 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 let now = self.m.var(self.s, i)?;
                 match &self.next[i.index()] {
                     None => {
+                        // the state the step leaves holds the value, with no source
+                        let held = self.m.hold_source(i.index(), ValueSource::Unsourced);
                         self.next[i.index()] = Some(now);
                         let asked = self.ask();
                         let r = self.unchanged(more, k, act);
                         self.next[i.index()] = None;
+                        self.m.hold_source(i.index(), held);
                         self.unask(asked);
                         r
                     }

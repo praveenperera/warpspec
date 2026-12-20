@@ -161,8 +161,9 @@ impl Printer {
         }
     }
 
-    /// TLC's stop on the configuration, `id`, after the warnings TLC printed for the constant
-    /// invariants it met first, `warned`
+    /// TLC's stop on the configuration, `id`, after what startup printed computing the
+    /// constants and the warnings TLC printed then for the constant invariants it met first,
+    /// `warned`
     pub(crate) fn configuration(
         &self,
         id: u16,
@@ -176,12 +177,12 @@ impl Printer {
             return self.finish(1);
         }
         self.start(&[]);
+        self.prints(prints);
         if self.warn {
             for inv in warned {
                 self.constant_invariant(inv);
             }
         }
-        self.prints(prints);
         self.stream.emit(id, 1, message);
         self.finish(StopKind::Config.exit_code())
     }
@@ -250,8 +251,10 @@ impl Printer {
             return self.finish(1);
         }
         self.start(&resolved.warnings);
+        // TLC computes the constants, warns of the cfg's checks, then checks the ASSUMEs
+        self.prints(prepared.startup.constants);
         self.warnings(messages, symmetry);
-        self.prints(prepared.startup);
+        self.prints(prepared.startup.assumptions);
         for event in prepared.events {
             match event {
                 Event::Frame(id, class, text) => s.emit(id, class, text),
@@ -387,9 +390,31 @@ enum Event<'a> {
     Summary(&'a Stats),
 }
 
+/// What startup printed, either side of TLC's warnings on the cfg's checks
+#[derive(Default)]
+struct StartupPrints<'a> {
+    /// Computing the constants and reading the cfg
+    constants: &'a [Vec<String>],
+    /// Checking the ASSUMEs
+    assumptions: &'a [Vec<String>],
+}
+
+impl<'a> StartupPrints<'a> {
+    fn split(prints: &'a [Vec<String>], messages: &CheckMessages) -> Self {
+        let at = messages
+            .before_assumptions
+            .map_or(prints.len(), |n| n.min(prints.len()));
+        let (constants, assumptions) = prints.split_at(at);
+        Self {
+            constants,
+            assumptions,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PreparedTranscript<'a> {
-    startup: &'a [Vec<String>],
+    startup: StartupPrints<'a>,
     diagnostic: &'a [Vec<String>],
     events: Vec<Event<'a>>,
 }
@@ -414,7 +439,7 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
         let mut out = Self::default();
         let report = match a {
             Answer::Settled(r) => {
-                out.startup = &r.prints;
+                out.startup = StartupPrints::split(&r.prints, &r.messages);
                 out.header(verdict, &resolved.message, states.0.first(), None, None)?;
                 return Ok(out);
             }
@@ -423,9 +448,9 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
         let groups = report
             .print_groups()
             .ok_or(TranscriptError::InvalidPrintRange)?;
-        out.startup = groups.startup;
-        out.diagnostic = groups.diagnostic;
         let messages = &report.messages;
+        out.startup = StartupPrints::split(groups.startup, messages);
+        out.diagnostic = groups.diagnostic;
         out.emit(2189, 0, "Computing initial states...");
         out.prints(groups.initial);
         if let Some(init) = report.stats.init {
@@ -696,9 +721,9 @@ impl<'a> PreparedTranscript<'a> {
                         ),
                     Some(TlcException::Eval) | None => self.emit(check_code(message), 1, message),
                 },
-                CheckError::EmptySequence(_)
-                | CheckError::Incomplete(_)
-                | CheckError::Unprintable(_) => self.emit(check_code(message), 1, message),
+                CheckError::Incomplete(_) | CheckError::Unprintable(_) => {
+                    self.emit(check_code(message), 1, message)
+                }
             },
             Verdict::InitError {
                 at: InitStep::Incomplete,
@@ -838,6 +863,14 @@ impl<'a> PreparedTranscript<'a> {
                 let positions = positions(frames.iter().chain([source]).chain(pushed));
                 self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n{positions}\n\nReason:\n{fault}"));
             }
+            // `FingerprintException.getTrace` with no call stack numbers its one entry itself
+            Some(EvaluationDiagnostic {
+                stack: DiagnosticStack::State { source },
+                fault,
+            }) => {
+                let at = source.location();
+                self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) {at}\n\nReason:\n{fault}"));
+            }
             Some(EvaluationDiagnostic {
                 stack: DiagnosticStack::Nested(frames),
                 ..
@@ -889,7 +922,6 @@ fn positions<'a>(frames: impl Iterator<Item = &'a warpspec_interp::SpecLoc>) -> 
 fn check_code(message: &CheckError) -> u16 {
     match message {
         CheckError::Raised(error) => fault_code(error),
-        CheckError::EmptySequence(_) => 2184,
         CheckError::Incomplete(_) => 2109,
         CheckError::NonBoolean(_) => 2215,
         CheckError::NoChoice(_) | CheckError::Unprintable(_) => 1000,
@@ -901,6 +933,7 @@ fn fault_code(f: &TlcError) -> u16 {
         TlcError::Arithmetic(ArithmeticFault::DivisionByZero, _) => 2179,
         TlcError::Arithmetic(ArithmeticFault::InvalidModulo, _) => 2169,
         TlcError::Arithmetic(ArithmeticFault::InvalidPower, _) => 2180,
+        TlcError::EmptySequence(_) => 2184,
         TlcError::Overflow(_) => 2178,
         TlcError::Undefined(_) => 2280,
         TlcError::Eval(_) | TlcError::Method(_) | TlcError::Sourced(_) | TlcError::Module(_) => {

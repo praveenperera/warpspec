@@ -15,6 +15,7 @@ use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 use warpspec_tlc_value::order::OrderStamp;
 
 use crate::check::MemoryLimit;
+use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, TlcError};
 use crate::load::Program;
 use crate::memory::{BudgetedVec, Gate};
@@ -72,7 +73,7 @@ pub(crate) enum Binding<'p> {
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
 #[derive(Clone)]
 enum Callable<'p> {
-    Val(Value, Option<ExprId>),
+    Val(Value, ValueSource),
     Lambda {
         binds: &'p [Bind],
         sets: Vec<Value>,
@@ -93,7 +94,7 @@ enum CachedEnv<'p> {
 /// whose direct back-reference to its owning `LET` frame is replaced by [`CachedEnv::SelfFrame`]
 #[derive(Clone)]
 enum Cached<'p> {
-    Val(Value, Option<ExprId>),
+    Val(Value, ValueSource),
     Lambda {
         binds: &'p [Bind],
         sets: Vec<Value>,
@@ -354,7 +355,7 @@ impl<'p> Memo<'p> {
         if cx.primed {
             return;
         }
-        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::Val(v.clone(), None)));
+        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::Val(v.clone(), ValueSource::Unknown)));
     }
 
     /// Keeps `c` (either a materialized value or a lazy function closure), computed in `cx`,
@@ -2094,6 +2095,7 @@ impl<'p> Machine<'p> {
                     | Fault::Undefined(why)
                     | Fault::Module(why)
                     | Fault::Arithmetic(_, why)
+                    | Fault::EmptySequence(why)
                     | Fault::Overflow(why)
                     | Fault::Assert(why),
                 ) if !reducible && set.is_set() => {
@@ -2244,6 +2246,7 @@ impl<'p> Machine<'p> {
                         | Fault::Undefined(_)
                         | Fault::Module(_)
                         | Fault::Arithmetic(_, _)
+                        | Fault::EmptySequence(_)
                         | Fault::Overflow(_)
                         | Fault::Assert(_),
                     ) => {
@@ -2792,6 +2795,7 @@ impl<'p> Machine<'p> {
                 | Fault::Undefined(why)
                 | Fault::Module(why)
                 | Fault::Arithmetic(_, why)
+                | Fault::EmptySequence(why)
                 | Fault::Overflow(why)
                 | Fault::Assert(why)
                 | Fault::MaybeEval(why),
@@ -2888,7 +2892,7 @@ impl<'p> Machine<'p> {
                             cx,
                             FunctionBuild::Construct(self.effects.get()),
                         )
-                        .map(|v| Callable::Val(v, None));
+                        .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
                 Ok(Callable::Lambda {
                     binds,
@@ -2938,7 +2942,9 @@ impl<'p> Machine<'p> {
                         let c = Closure::Let(d, frame.clone());
                         self.call_closure_lazy(&c, args, env, cx, mode)
                     }
-                    Binding::Val(v) if args.is_empty() => Ok(Callable::Val(v.clone(), None)),
+                    Binding::Val(v) if args.is_empty() => {
+                        Ok(Callable::Val(v.clone(), ValueSource::Unknown))
+                    }
                     _ => Err(Fault::unsupported("applying a value as an operator")),
                 }
             }
@@ -2971,23 +2977,86 @@ impl<'p> Machine<'p> {
                     {
                         self.call_global_lazy(*id, &[], env, cx, mode)
                     }
-                    _ => self.local(*s, env, cx).map(|v| Callable::Val(v, None)),
+                    _ => self
+                        .local(*s, env, cx)
+                        .map(|v| Callable::Val(v, ValueSource::Unknown)),
                 }
             }
-            // Tool.evalAppl sets the source of the TupleValue and RecordValue it builds
-            ExprKind::Tuple(_) | ExprKind::Record(_) => self
-                .eval_node(e, env, cx)
-                .map(|v| Callable::Val(v, Some(e.id()))),
-            // TLC's second pass over Init holds the value object an assignment built
-            ExprKind::Var(i)
-                if !cx.primed
-                    && let Some(origin) = self.origin(i.index()) =>
-            {
-                self.eval_node(e, env, cx)
-                    .map(|v| Callable::Val(v, Some(origin)))
+            _ => {
+                let v = self.eval_node(e, env, cx)?;
+                Ok(Callable::Val(v, self.built_by(e, env, cx)))
             }
-            _ => self.eval_node(e, env, cx).map(|v| Callable::Val(v, None)),
         }
+    }
+
+    /// Which expression built the value `e` evaluates to in `env` and `cx`, as TLC's call-stack
+    /// tool records it as the value's source: the one owner of a value's source for an
+    /// assignment and for a function application's receiver. It follows only the bindings and
+    /// definitions that pass a value on unchanged, and is [`ValueSource::Unknown`] wherever
+    /// the value's source depends on more than the expression
+    pub(crate) fn built_by(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> ValueSource {
+        if !self.in_diagnostic() {
+            return ValueSource::Unknown;
+        }
+        let (mut e, mut env, mut cx) = (e, env.clone(), *cx);
+        // a chain of definitions longer than this is refused rather than followed
+        for _ in 0..32 {
+            match &e.kind {
+                // fingerprinting a state evaluates with no call-stack tool, which sets none
+                ExprKind::Tuple(_) | ExprKind::Record(_) if self.untraced() => {
+                    return ValueSource::Unsourced;
+                }
+                // Tool.evalAppl sets the source of the TupleValue and RecordValue it builds
+                ExprKind::Tuple(_) | ExprKind::Record(_) => return ValueSource::Built(e.id()),
+                // a cfg constant, or a definition SpecProcessor computed at startup
+                ExprKind::Const(_) => return ValueSource::Unsourced,
+                ExprKind::Var(i) => return self.var_source(i.index(), false, &cx),
+                ExprKind::Primed(i) => return self.var_source(i.index(), true, &cx),
+                ExprKind::Prime(x) if !cx.primed => {
+                    e = x;
+                    cx = cx.primed();
+                }
+                ExprKind::Label(x) => e = x,
+                ExprKind::Let(g, body) => {
+                    env = let_frame(g, &env, LetFrom::Expression);
+                    e = body;
+                }
+                ExprKind::Local(s) => {
+                    let (b, frame) = lookup(&env, *s);
+                    match b {
+                        Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
+                            let tenv = tenv.clone();
+                            e = x;
+                            env = tenv;
+                        }
+                        Binding::Let(d, ..) if d.params.is_empty() => {
+                            let frame = Some(frame.clone());
+                            e = &d.body;
+                            env = frame;
+                        }
+                        Binding::Val(_) | Binding::Op(_) | Binding::Let(..) => {
+                            return ValueSource::Unknown;
+                        }
+                    }
+                }
+                ExprKind::Call(id, args) if args.is_empty() => {
+                    let op = &self.prog.hir.ops[*id];
+                    if !op.params.is_empty() || op.rec_fn {
+                        return ValueSource::Unknown;
+                    }
+                    if self.kept(*id) {
+                        return match self.prog.cache(*id).memo.borrow().is_some() {
+                            true => ValueSource::Unsourced,
+                            false => ValueSource::Unknown,
+                        };
+                    }
+                    e = &op.body;
+                    env = None;
+                }
+                _ => return ValueSource::Unknown,
+            }
+        }
+        ValueSource::Unknown
     }
 
     /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through nullary `LET`,
@@ -3199,7 +3268,14 @@ impl<'p> Machine<'p> {
                         if mode == FunctionTarget::KeepLazy
                             && f.is_tlc_error()
                             && !self.prog.plan.startup.eager[id.index()] => {}
-                    result => return result.map(|v| Callable::Val(v, None)),
+                    result => {
+                        // only a value SpecProcessor kept at startup holds no source
+                        let source = match cache.memo.borrow().is_some() {
+                            true => ValueSource::Unsourced,
+                            false => ValueSource::Unknown,
+                        };
+                        return result.map(|v| Callable::Val(v, source));
+                    }
                 }
             }
             if op.rec_fn
@@ -3222,7 +3298,7 @@ impl<'p> Machine<'p> {
             // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
-                    return Ok(Callable::Val(v, None));
+                    return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
                 }
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
                 if let Callable::Val(v, _) = &res {
@@ -3232,7 +3308,9 @@ impl<'p> Machine<'p> {
             }
             if let Some(memo) = &cache.state_memo {
                 let key = match memo.get(self, op, cx)? {
-                    Memoized::Hit(v) => return Ok(Callable::Val(v, None)),
+                    Memoized::Hit(v) => {
+                        return Ok(Callable::Val(v, self.built_by(&op.body, &None, cx)));
+                    }
                     Memoized::Miss(key) => key,
                 };
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
@@ -3335,19 +3413,26 @@ impl<'p> Machine<'p> {
                 }
                 let k = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
-                    return self.lazy_fun_apply(id, &k).map(|v| Callable::Val(v, None));
+                    return self
+                        .lazy_fun_apply(id, &k)
+                        .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
                 return fv
                     .select_placing_miss(&k, self.budget(), |reason| {
-                        if source.is_some() {
-                            self.freeze(
+                        match source {
+                            ValueSource::Built(at) => self.freeze(
                                 crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
-                                source,
-                            );
+                                Some(at),
+                            ),
+                            ValueSource::Unsourced => self.freeze(
+                                crate::CheckError::Raised(TlcError::Eval(reason.clone())),
+                                None,
+                            ),
+                            ValueSource::Unknown => {}
                         }
                         Fault::eval(reason)
                     })
-                    .map(|v| Callable::Val(v, None));
+                    .map(|v| Callable::Val(v, ValueSource::Unknown));
             }
             Callable::Lambda {
                 binds,
@@ -3382,7 +3467,8 @@ impl<'p> Machine<'p> {
         if let Some(mode) = result_mode {
             self.eval_lazy_mode(body, &inner, cx, mode)
         } else {
-            self.eval(body, &inner, cx).map(|v| Callable::Val(v, None))
+            self.eval(body, &inner, cx)
+                .map(|v| Callable::Val(v, ValueSource::Unknown))
         }
     }
 
@@ -4465,6 +4551,7 @@ fn lazily<T>(r: R<T>, what: &str) -> R<T> {
         | Fault::Undefined(why)
         | Fault::Module(why)
         | Fault::Arithmetic(_, why)
+        | Fault::EmptySequence(why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::unsupported(format!(
             "an error in {what}, which TLC evaluates only where it is used: {why}"

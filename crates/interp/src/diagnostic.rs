@@ -6,7 +6,7 @@ use warpspec_sema::hir::{Expr, ExprId};
 use crate::{
     CheckError,
     error::{Fault, R},
-    eval::Machine,
+    eval::{Ctx, Machine, St},
     load::SpecLoc,
 };
 
@@ -34,6 +34,13 @@ pub enum DiagnosticStack {
         /// failure
         pushed: Vec<SpecLoc>,
     },
+    /// The operation failed fingerprinting the state (`TLCState.fingerPrint`, as a VIEW
+    /// is), which runs outside TLC's call-stack tool, so the trace holds only the receiver's
+    /// construction site
+    State {
+        /// The expression that constructed the receiver
+        source: SpecLoc,
+    },
 }
 
 impl DiagnosticStack {
@@ -42,6 +49,8 @@ impl DiagnosticStack {
         match self {
             DiagnosticStack::Nested(frames) => frames.extend(later),
             DiagnosticStack::Fingerprint { pushed, .. } => pushed.extend(later),
+            // the exception holds no call stack to freeze
+            DiagnosticStack::State { .. } => {}
         }
     }
 }
@@ -76,26 +85,43 @@ struct GoneOn {
     pushed: Vec<ExprId>,
 }
 
-/// What a diagnostic evaluation replays, which decides whether the values it builds hold
-/// the expression that built them
+/// What a diagnostic evaluation replays: TLC's call-stack tool gives every tuple and record
+/// it builds there its source, which a variable of the state the pass builds keeps
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiagnosticPass {
-    /// TLC's second pass over Init, with its call-stack tool: a variable holds the value
-    /// object the pass built, with its source
+    /// TLC's second pass over Init, which builds each initial state
     Init,
-    /// A step from a state the search kept, whose variables hold values built before the
-    /// replay, with no source
+    /// A step from a state the search kept, which builds each successor, while the state it
+    /// leaves holds values the search built before the replay, with no source
     Step,
+}
+
+/// Where a value an operation applies to came from, as TLC's call-stack tool records it,
+/// which decides how a diagnostic pass raises the operation's error
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueSource {
+    /// The pass built it at this tuple or record (`Tool.evalAppl` sets its source): the
+    /// operation's error is a `FingerprintException` naming the expression
+    Built(ExprId),
+    /// TLC holds it with no source, as a constant computed at startup or a value of the state
+    /// a step leaves: the operation's error is raised where the operation is
+    Unsourced,
+    /// The interpreter cannot tell which, so it leaves the error unplaced ([`Thrown::Unplaced`])
+    /// and a pass that must place it refuses
+    Unknown,
 }
 
 #[derive(Default)]
 pub(crate) struct CallStack {
     pass: Cell<Option<DiagnosticPass>>,
+    /// Whether the pass is fingerprinting a state ([`Machine::fingerprinting`]), outside the
+    /// call-stack tool
+    untraced: Cell<bool>,
     frames: RefCell<Vec<ExprId>>,
     failure: RefCell<Option<Frozen>>,
-    /// The expression that built each variable's value in the Init pass, where the
-    /// interpreter knows it
-    origins: RefCell<Vec<Option<ExprId>>>,
+    /// The source of each variable's value in the state the pass builds: Init's state, or
+    /// the successor of the step it replays
+    built: RefCell<Vec<ValueSource>>,
     /// The frozen stack of a pass going past its failure
     gone_on: RefCell<Option<GoneOn>>,
 }
@@ -105,36 +131,82 @@ impl Machine<'_> {
         self.calls.pass.set(Some(pass));
         self.calls.failure.take();
         self.calls.gone_on.take();
-        self.calls.origins.borrow_mut().clear();
+        self.calls.built.borrow_mut().clear();
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
         self.calls.pass.set(None);
         self.calls.gone_on.take();
-        self.calls.origins.borrow_mut().clear();
+        self.calls.built.borrow_mut().clear();
         self.calls.failure.take().map(|f| f.diagnostic)
     }
 
-    /// Records that Init's pass assigned variable `var` the value `origin` built, or a value
-    /// the interpreter cannot trace to one expression when `origin` is none
-    pub(crate) fn assigned_from(&self, var: usize, origin: Option<ExprId>) {
-        if self.calls.pass.get() != Some(DiagnosticPass::Init) {
-            return;
+    /// Records that the walk building the pass's state assigned variable `var` a value from
+    /// `source`, giving the source it held before, which the walk restores as it backtracks
+    pub(crate) fn hold_source(&self, var: usize, source: ValueSource) -> ValueSource {
+        if self.calls.pass.get().is_none() {
+            return ValueSource::Unknown;
         }
-        let mut origins = self.calls.origins.borrow_mut();
-        if origins.len() <= var {
-            origins.resize(var + 1, None);
+        let mut built = self.calls.built.borrow_mut();
+        if built.len() <= var {
+            built.resize(var + 1, ValueSource::Unknown);
         }
-        origins[var] = origin;
+        std::mem::replace(&mut built[var], source)
     }
 
-    /// The expression that built the value variable `var` holds, when Init's pass built it
-    /// there with its source
-    pub(crate) fn origin(&self, var: usize) -> Option<ExprId> {
-        if self.calls.pass.get() != Some(DiagnosticPass::Init) {
-            return None;
+    /// The source of each variable of the state the walk has built so far, which its checks
+    /// read once the walk has moved on ([`Self::checking_built`])
+    pub(crate) fn built_sources(&self) -> Vec<ValueSource> {
+        self.calls.built.borrow().clone()
+    }
+
+    /// Runs `check` over a state the pass built, whose variables hold values from `sources`
+    pub(crate) fn checking_built<T>(
+        &self,
+        sources: Vec<ValueSource>,
+        check: impl FnOnce() -> T,
+    ) -> T {
+        let walk = self.calls.built.replace(sources);
+        let result = check();
+        self.calls.built.replace(walk);
+        result
+    }
+
+    /// The source of the value of variable `var` read in `cx`, `primed` for a read of `x'`:
+    /// a read of the state the pass builds has the source its walk recorded, and one of the
+    /// state a step leaves, which the search built before the pass, has none
+    pub(crate) fn var_source(&self, var: usize, primed: bool, cx: &Ctx<'_>) -> ValueSource {
+        if self.calls.pass.get().is_none() {
+            return ValueSource::Unknown;
         }
-        self.calls.origins.borrow().get(var).copied().flatten()
+        // with no next state the evaluation reads only the state the pass builds: Init's
+        // predicate, a check of that state, or the inside of a prime
+        if primed || matches!(cx.next, St::None) {
+            let built = self.calls.built.borrow();
+            built.get(var).copied().unwrap_or(ValueSource::Unknown)
+        } else {
+            ValueSource::Unsourced
+        }
+    }
+
+    /// Whether a diagnostic pass is running, where values hold their sources
+    pub(crate) fn in_diagnostic(&self) -> bool {
+        self.calls.pass.get().is_some()
+    }
+
+    /// Whether the pass is fingerprinting a state, where TLC evaluates with no call-stack
+    /// tool: it pushes no frame and gives the values it builds no source
+    pub(crate) fn untraced(&self) -> bool {
+        self.calls.untraced.get()
+    }
+
+    /// Runs `run`, an evaluation TLC makes fingerprinting a state (`TLCState.fingerPrint`,
+    /// which evaluates a VIEW), outside the call-stack tool
+    pub(crate) fn fingerprinting<T>(&self, run: impl FnOnce() -> T) -> T {
+        let outer = self.calls.untraced.replace(true);
+        let result = run();
+        self.calls.untraced.set(outer);
+        result
     }
 
     /// How TLC raises the failure the diagnostic evaluation holds, none when it holds none
@@ -144,14 +216,16 @@ impl Machine<'_> {
             .borrow()
             .as_ref()
             .map(|f| match (&f.diagnostic.stack, f.placed) {
-                (DiagnosticStack::Fingerprint { .. }, _) => Thrown::Fingerprint,
+                (DiagnosticStack::Fingerprint { .. } | DiagnosticStack::State { .. }, _) => {
+                    Thrown::Fingerprint
+                }
                 (DiagnosticStack::Nested(_), true) => Thrown::Nested,
                 (DiagnosticStack::Nested(_), false) => Thrown::Unplaced,
             })
     }
 
     pub(crate) fn frame<T>(&self, e: &Expr, run: impl FnOnce() -> R<T>) -> R<T> {
-        if self.calls.pass.get().is_none() {
+        if self.calls.pass.get().is_none() || self.untraced() {
             return run();
         }
         if let Some(g) = self.calls.gone_on.borrow_mut().as_mut()
@@ -243,6 +317,9 @@ impl Machine<'_> {
         }
         drop(ids);
         let stack = match source.and_then(|id| self.prog.locations.get(&id)) {
+            Some(source) if self.untraced() => DiagnosticStack::State {
+                source: source.clone(),
+            },
             Some(source) => DiagnosticStack::Fingerprint {
                 frames,
                 source: source.clone(),
@@ -255,12 +332,6 @@ impl Machine<'_> {
             placed,
             top,
         }
-    }
-
-    pub(crate) fn empty_sequence(&self, op: &str) -> Fault {
-        let message = format!("Attempted to apply {op} to the empty sequence.");
-        self.freeze(CheckError::EmptySequence(message.clone()), None);
-        Fault::module(message)
     }
 
     pub(crate) fn failed_choose(&self, expr: &Expr) -> Fault {

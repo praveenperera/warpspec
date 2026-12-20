@@ -436,12 +436,14 @@ fn begin<'run, C: RunGrant, T>(
     };
     let started = match begun.map_err(|stop| {
         let prints = m.prints.take();
-        if prints.is_empty() {
+        let warned = std::mem::take(&mut m.messages.borrow_mut().constant_invariants);
+        if prints.is_empty() && warned.is_empty() {
             stop
         } else {
             Stop::Startup {
                 stop: Box::new(stop),
                 prints,
+                warned,
             }
         }
     })? {

@@ -10,7 +10,9 @@ use warpspec_syntax::{
 use super::SpecLoc;
 
 impl SpecLoc {
-    pub(crate) fn location(&self) -> String {
+    /// The range as TLC prints a source location (`Location.toString`), as in a fingerprint
+    /// trace raised outside its call-stack tool
+    pub fn location(&self) -> String {
         format!(
             "line {}, col {} to line {}, col {} of module {}",
             self.begin_line, self.begin_col, self.end_line, self.end_col, self.module

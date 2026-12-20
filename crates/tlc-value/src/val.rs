@@ -4173,6 +4173,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
             | Fault::Undefined(why)
             | Fault::Module(why)
             | Fault::Arithmetic(_, why)
+            | Fault::EmptySequence(why)
             | Fault::Overflow(why)
             | Fault::Assert(why),
         ) => {
@@ -4632,6 +4633,7 @@ pub(crate) fn unsorted(r: R<()>, what: &str) -> R<()> {
         | Fault::Undefined(why)
         | Fault::Module(why)
         | Fault::Arithmetic(_, why)
+        | Fault::EmptySequence(why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::maybe_eval(format!(
             "sorting {what}, which TLC sorts only when it must: {why}"

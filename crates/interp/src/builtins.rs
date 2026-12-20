@@ -96,6 +96,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
         | Fault::Undefined(why)
         | Fault::Module(why)
         | Fault::Arithmetic(_, why)
+        | Fault::EmptySequence(why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::maybe_eval(format!(
             "listing {what}, which TLC lists only when it must: {why}"
@@ -974,20 +975,20 @@ impl<'p> Machine<'p> {
                 let xs = seq_of(&ev(0)?, "Head")?;
                 xs.first()
                     .cloned()
-                    .ok_or_else(|| self.empty_sequence("Head"))
+                    .ok_or_else(|| Fault::empty_sequence("Head"))
             }
             BuiltinId::Tail => {
                 let v = ev(0)?;
                 if let Value::Str(a) = &v {
                     let units = self.budget().collect(a.as_str().encode_utf16())?;
                     if units.is_empty() {
-                        return Err(self.empty_sequence("Tail"));
+                        return Err(Fault::empty_sequence("Tail"));
                     }
                     return self.string(&units[1..]);
                 }
                 let xs = seq_of(&v, "Tail")?;
                 if xs.is_empty() {
-                    return Err(self.empty_sequence("Tail"));
+                    return Err(Fault::empty_sequence("Tail"));
                 }
                 Ok(Value::tuple(self.budget().items_of(&xs[1..])?))
             }

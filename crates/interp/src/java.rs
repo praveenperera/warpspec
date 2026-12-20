@@ -2215,6 +2215,7 @@ impl<'p> Machine<'p> {
                 | Fault::Undefined(m)
                 | Fault::Module(m)
                 | Fault::Arithmetic(_, m)
+                | Fault::EmptySequence(m)
                 | Fault::Overflow(m)
                 | Fault::Assert(m),
             ) => {

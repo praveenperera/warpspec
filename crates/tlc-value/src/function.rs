@@ -665,6 +665,7 @@ impl Value {
             | Fault::Undefined(_)
             | Fault::Module(_)
             | Fault::Arithmetic(_, _)
+            | Fault::EmptySequence(_)
             | Fault::Assert(_)
                 if self.unbuilt() =>
             {

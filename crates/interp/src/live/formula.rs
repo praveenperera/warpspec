@@ -1152,6 +1152,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                 | Fault::Undefined(_)
                 | Fault::Module(_)
                 | Fault::Arithmetic(_, _)
+                | Fault::EmptySequence(_)
                 | Fault::Overflow(_)
                 | Fault::Assert(_),
             ) => Ok(None),

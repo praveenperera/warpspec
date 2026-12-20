@@ -1599,28 +1599,185 @@ fn initial_check_runtime_errors_replay_init_with_the_raising_stack() {
 }
 
 #[test]
-fn initial_check_refuses_a_failure_on_a_value_it_cannot_place() {
+fn initial_check_places_a_constant_and_refuses_a_value_it_cannot_place() {
     let dir = tempfile::tempdir().unwrap();
-    // TLC places a failure on a precomputed constant outside Init (2103) and one on a
-    // member of an enumerated set Init picked from inside it (2147); the interpreter
-    // tracks neither value's source, so it stops rather than guess the stack
-    for init in ["x = Stored", r"x \in {<<1>>, <<2>>}"] {
-        let spec = fixture(
-            dir.path(),
-            &format!(
-                "VARIABLE x\nStored == <<1>>\nInit == {init}\nNext == x' = x\nInv == x[2] = 1"
-            ),
-            "INIT Init NEXT Next INVARIANT Inv",
-        );
-        let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{text}");
+    let body = |init: &str| {
+        format!("VARIABLE x\nStored == <<1>>\nInit == {init}\nNext == x' = x\nInv == x[2] = 1")
+    };
+    // SpecProcessor computed the constant at startup, with no source, so TLC raises the
+    // failure on it where the operation is
+    let spec = fixture(
+        dir.path(),
+        &body("x = Stored"),
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    let (tool, plain) = diagnostic(&spec, 75, "2102:1");
+    let ids = events(&tool);
+    assert_eq!(
+        ids[ids.iter().position(|&id| id == "2102:1").unwrap() + 1],
+        "2103:1"
+    );
+    for text in [&tool, &plain] {
         assert!(
-            text.contains("@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state"),
+            text.contains("While working on the initial state:\nx = <<1>>\n"),
             "{text}"
         );
-        assert!(!text.contains("states generated"), "{text}");
-        assert!(!text.contains("2102:1"), "{text}");
+        assert_totals(text, 1, 1, 1, 1);
+    }
+    // TLC places a failure on a member of an enumerated set Init picked from inside it
+    // (2147); the interpreter does not track that member's source, so it stops rather than
+    // guess the stack
+    let spec = fixture(
+        dir.path(),
+        &body(r"x \in {<<1>>, <<2>>}"),
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state"),
+        "{text}"
+    );
+    assert!(!text.contains("states generated"), "{text}");
+    assert!(!text.contains("2102:1"), "{text}");
+}
+
+/// The fingerprint stack TLC prints for a failure on a value: the frames active at the
+/// operation, then the source of the value it applied to
+fn fingerprint_stack(text: &str) -> Vec<&str> {
+    let at = text
+        .find("Fingerprint Stack Trace:\n")
+        .unwrap_or_else(|| panic!("{text}"));
+    text[at..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty() && !l.starts_with("Reason:"))
+        .collect()
+}
+
+#[test]
+fn values_a_step_builds_keep_their_source_through_its_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = "VARIABLE x\nInit == x = <<>>\n";
+    // each value the step assigns is built at the tuple on the last row of the stack
+    for (next, cfg, first, source) in [
+        (
+            r"Next == x' = <<1>> /\ x'[2] = 1",
+            "",
+            "1000:1",
+            "Line 5, column 14 to line 5, column 18 in Order",
+        ),
+        (
+            r"Next == LET v == <<1>> IN x' = v /\ x'[2] = 1",
+            "",
+            "1000:1",
+            "Line 5, column 18 to line 5, column 22 in Order",
+        ),
+        (
+            "Next == x' = <<1>>\nCon == x = <<>> \\/ x[2] = 1",
+            "CONSTRAINT Con",
+            "1000:1",
+            "Line 5, column 14 to line 5, column 18 in Order",
+        ),
+        (
+            "Next == x' = <<1>>\nAct == [][x'[2] = 1]_x",
+            "PROPERTY Act",
+            "2113:1",
+            "Line 5, column 14 to line 5, column 18 in Order",
+        ),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("{head}{next}"),
+            &format!("INIT Init NEXT Next {cfg}"),
+        );
+        let (tool, plain) = diagnostic(&spec, 75, first);
+        let ids = events(&tool);
+        assert_eq!(ids[7], first, "{tool}");
+        assert_eq!(ids[ids.len() - 5], "2147:1", "{tool}");
+        assert!(!ids.contains(&"2103:1"), "{tool}");
+        for text in [&tool, &plain] {
+            // each row is numbered by its depth in the stack
+            let last = fingerprint_stack(text)
+                .last()
+                .map(|row| row.split_once(". ").unwrap().1);
+            assert_eq!(last, Some(source), "{text}");
+            assert!(
+                text.contains(
+                    "Attempted to access index 2 of tuple\n<<1>>\nwhich is out of bounds."
+                )
+            );
+        }
+    }
+    // a constant SpecProcessor computed and a value of the state the step leaves hold no
+    // source, so TLC raises the failure where the operation is
+    for next in [
+        "Stored == <<1>>\nNext == x' = Stored /\\ x'[2] = 1",
+        "Next == x' = <<1>> /\\ x[2] = 1",
+    ] {
+        let spec = fixture(dir.path(), &format!("{head}{next}"), "INIT Init NEXT Next");
+        let (tool, _) = diagnostic(&spec, 75, "1000:1");
+        let ids = events(&tool);
+        assert_eq!(ids[ids.len() - 5], "2103:1", "{tool}");
+        assert!(!ids.contains(&"2147:1"), "{tool}");
+    }
+}
+
+#[test]
+fn a_step_failure_on_a_value_of_unknown_source_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // TLC gives the set's member the source of the tuple it enumerates (2147), which the
+    // interpreter does not track, so it stops rather than print a nested stack (2103)
+    let spec = fixture(
+        dir.path(),
+        "VARIABLE x\nInit == x = <<>>\nNext == x' \\in {<<1>>} /\\ x'[2] = 1",
+        "INIT Init NEXT Next",
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "@!@!@STARTMSG 1000:1 @!@!@\nan error in a step that TLC's call-stack replay"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("2103:1"), "{text}");
+    assert!(!text.contains("2147:1"), "{text}");
+    assert!(!text.contains("states generated"), "{text}");
+}
+
+#[test]
+fn empty_sequence_errors_keep_their_code_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    for (init, next, exit, first) in [
+        // Init reports a standard module's error inside an unexpected-exception frame
+        ("x = Head(<<>>)", "x' = x", 75, "1000:1"),
+        ("x = 0", "x' = Tail(<<>>)", 255, "2184:1"),
+        ("x = 0", "x' = Head(<<>>)", 255, "2184:1"),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("LOCAL INSTANCE Sequences\nVARIABLE x\nInit == {init}\nNext == {next}"),
+            "INIT Init NEXT Next",
+        );
+        let (tool, plain) = diagnostic(&spec, exit, first);
+        let ids = events(&tool);
+        assert!(ids.contains(&"2184:0") || first == "2184:1", "{tool}");
+        if first == "1000:1" {
+            assert!(ids.windows(2).any(|p| p == ["1000:1", "2184:0"]), "{tool}");
+        }
+        assert_eq!(ids[ids.len() - 5], "2103:1", "{tool}");
+        let op = if next.contains("Tail") {
+            "Tail"
+        } else {
+            "Head"
+        };
+        let reason = format!("Attempted to apply {op} to the empty sequence.");
+        for text in [&tool, &plain] {
+            assert!(text.contains(&reason), "{text}");
+        }
     }
 }
 
@@ -1951,4 +2108,120 @@ fn constant_invariant_warnings_precede_configuration_stops() {
         let quiet = run(&["tlc", "-nowarning", "-workers", "1", &spec]);
         assert!(!String::from_utf8(quiet.stdout).unwrap().contains("Warning"));
     }
+}
+
+#[test]
+fn configuration_warnings_fall_between_constant_and_assumption_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = "VARIABLE x\nD == PrintT(\"def\")\nASSUME PrintT(\"assume\")\nInit == x = 0\nNext == x' = x\n";
+    // TLC evaluates constant definitions, then warns about the configuration, then checks
+    // each ASSUME
+    for (body, cfg, warnings) in [
+        (
+            "T == TRUE\nProp == x = 0",
+            "INIT Init NEXT Next INVARIANT T PROPERTY Prop",
+            &["2149:3", "2255:3"][..],
+        ),
+        (
+            "Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <>(x = 0)",
+            "SPECIFICATION Spec PROPERTY Live",
+            &["2212:0"],
+        ),
+    ] {
+        let spec = fixture(dir.path(), &format!("{head}{body}"), cfg);
+        let text = compare(&[&spec], 0);
+        let mut expected = vec!["2185:0", r#""def""#];
+        expected.extend(warnings);
+        expected.extend([r#""assume""#, "2189:0"]);
+        assert_eq!(&events(&text)[4..4 + expected.len()], expected, "{text}");
+    }
+    // a plain run prints them in the same order
+    let spec = fixture(
+        dir.path(),
+        &format!("{head}T == TRUE"),
+        "INIT Init NEXT Next INVARIANT T",
+    );
+    let out = run(&["tlc", "-workers", "1", &spec]);
+    assert_eq!(out.status.code(), Some(0));
+    let plain = String::from_utf8(out.stdout).unwrap();
+    let at = |needle: &str| plain.find(needle).unwrap_or_else(|| panic!("{plain}"));
+    assert!(at(r#""def""#) < at("Warning: The invariant T"), "{plain}");
+    assert!(
+        at("Warning: The invariant T") < at(r#""assume""#),
+        "{plain}"
+    );
+}
+
+#[test]
+fn constant_invariant_warnings_precede_a_trivially_false_specification() {
+    let dir = tempfile::tempdir().unwrap();
+    // TLC finds the constant invariant before it finds the specification false, and stops
+    // before it checks any ASSUME
+    let spec = fixture(
+        dir.path(),
+        "VARIABLE x\nD == PrintT(\"def\")\nASSUME PrintT(\"assume\")\nT == TRUE\nF == FALSE\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x /\\ F",
+        "SPECIFICATION Spec INVARIANT T",
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(151), "{text}");
+    let ids = events(&text);
+    assert_eq!(&ids[4..7], ["2185:0", r#""def""#, "2149:3"], "{text}");
+    assert!(ids[7].ends_with(":1"), "{text}");
+    assert_eq!(&ids[8..], ["2186:0"], "{text}");
+    assert!(!text.contains("\"assume\""), "{text}");
+}
+
+#[test]
+fn an_initial_view_failure_is_traced_as_tlc_fingerprints_the_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let body =
+        |init: &str, view: &str| format!("VARIABLE x\nInit == {init}\nNext == x' = x\nV == {view}");
+    // TLC evaluates the VIEW outside its call-stack tool: a failure on a value Init built
+    // names only that value's source
+    let spec = fixture(
+        dir.path(),
+        &body("x = <<1>>", "x[2]"),
+        "INIT Init NEXT Next VIEW V",
+    );
+    let (tool, plain) = diagnostic(&spec, 75, "2102:1");
+    for text in [&tool, &plain] {
+        assert_eq!(
+            fingerprint_stack(text),
+            ["0) line 4, col 13 to line 4, col 17 of module Order"],
+            "{text}"
+        );
+        assert_totals(text, 1, 0, 0, 1);
+    }
+    // a tuple the VIEW builds has no source, so the failure is nested in Init's frames
+    let spec = fixture(
+        dir.path(),
+        &body("x = 0", "<<x>>[2]"),
+        "INIT Init NEXT Next VIEW V",
+    );
+    let (tool, plain) = diagnostic(&spec, 75, "2102:1");
+    let ids = events(&tool);
+    assert_eq!(
+        ids[ids.iter().position(|&id| id == "2102:1").unwrap() + 1],
+        "2103:1"
+    );
+    assert!(
+        tool.contains("positions:\n0. Line 4, column 9 to line 4, column 13 in Order\n"),
+        "{tool}"
+    );
+    assert_totals(&plain, 1, 0, 0, 1);
+    // a value read out of a record Init built has a source the interpreter does not track
+    let spec = fixture(
+        dir.path(),
+        &body("x = [a |-> <<1>>]", "x.a[2]"),
+        "INIT Init NEXT Next VIEW V",
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state"),
+        "{text}"
+    );
+    assert!(!text.contains("2147:1"), "{text}");
 }

@@ -131,7 +131,8 @@ pub enum FaultClass {
     Sourced,
     /// [`Fault::Undefined`]: an identifier evaluation reaches with no value.
     Undefined,
-    /// [`Fault::Module`] or [`Fault::Arithmetic`]: a standard module's operator raises it.
+    /// [`Fault::Module`], [`Fault::Arithmetic`] or [`Fault::EmptySequence`]: a standard module's
+    /// operator raises it.
     Module,
     /// [`Fault::Overflow`]: a standard module's result past TLC's 32-bit integers.
     Overflow,
@@ -250,6 +251,9 @@ pub enum Fault {
     Module(String),
     /// A standard module arithmetic error with its original operation
     Arithmetic(ArithmeticFault, String),
+    /// `Head` or `Tail` of the empty sequence, which `Sequences` raises as an
+    /// `EvalException` of its own code (`EC.TLC_MODULE_APPLY_EMPTY_SEQ`, 2184)
+    EmptySequence(String),
     /// Arithmetic overflow in a standard module (EvalException, code 2178)
     Overflow(String),
     /// An `Assert` whose first argument is `FALSE`, which TLC stops on with this message and,
@@ -281,6 +285,8 @@ pub enum TlcError {
     Module(String),
     /// A standard module arithmetic error with its original operation
     Arithmetic(ArithmeticFault, String),
+    /// [`Fault::EmptySequence`].
+    EmptySequence(String),
     /// [`Fault::Overflow`].
     Overflow(String),
     /// [`Fault::Assert`].
@@ -308,6 +314,7 @@ impl TlcError {
             Self::Undefined(m) => Fault::Undefined(m),
             Self::Module(m) => Fault::Module(m),
             Self::Arithmetic(op, m) => Fault::Arithmetic(op, m),
+            Self::EmptySequence(m) => Fault::EmptySequence(m),
             Self::Overflow(m) => Fault::Overflow(m),
             Self::Assert(m) => Fault::Assert(m),
         }
@@ -319,7 +326,9 @@ impl TlcError {
             Self::Eval(_) | Self::Method(_) | Self::Undefined(_) | Self::Sourced(_) => {
                 EvalErrorKind::Core
             }
-            Self::Module(_) | Self::Arithmetic(..) | Self::Overflow(_) => EvalErrorKind::Module,
+            Self::Module(_) | Self::Arithmetic(..) | Self::EmptySequence(_) | Self::Overflow(_) => {
+                EvalErrorKind::Module
+            }
             Self::Assert(_) => EvalErrorKind::Assert,
         }
     }
@@ -330,7 +339,7 @@ impl TlcError {
             Self::Eval(_) | Self::Method(_) => FaultClass::Core,
             Self::Sourced(_) => FaultClass::Sourced,
             Self::Undefined(_) => FaultClass::Undefined,
-            Self::Module(_) | Self::Arithmetic(..) => FaultClass::Module,
+            Self::Module(_) | Self::Arithmetic(..) | Self::EmptySequence(_) => FaultClass::Module,
             Self::Overflow(_) => FaultClass::Overflow,
             Self::Assert(_) => FaultClass::Assert,
         }
@@ -345,6 +354,7 @@ impl TlcError {
             | Self::Undefined(m)
             | Self::Module(m)
             | Self::Arithmetic(_, m)
+            | Self::EmptySequence(m)
             | Self::Overflow(m)
             | Self::Assert(m) => m,
         }
@@ -427,6 +437,12 @@ impl Fault {
         Fault::Module(m.into())
     }
 
+    /// `Sequences`' error for `op` (`Head` or `Tail`) applied to the empty sequence, with
+    /// TLC's message.
+    pub fn empty_sequence(op: &str) -> Self {
+        Fault::EmptySequence(format!("Attempted to apply {op} to the empty sequence."))
+    }
+
     /// A standard module's result past TLC's 32-bit integers.
     pub fn overflow(m: impl Into<String>) -> Self {
         Fault::Overflow(m.into())
@@ -459,6 +475,7 @@ impl Fault {
         match self {
             Fault::Module(m)
             | Fault::Arithmetic(_, m)
+            | Fault::EmptySequence(m)
             | Fault::Overflow(m)
             | Fault::Undefined(m) => Fault::Eval(m),
             other => other,
@@ -479,7 +496,9 @@ impl Fault {
             Fault::Eval(_) | Fault::Method(_) => FaultClass::Core,
             Fault::Sourced(_) => FaultClass::Sourced,
             Fault::Undefined(_) => FaultClass::Undefined,
-            Fault::Module(_) | Fault::Arithmetic(..) => FaultClass::Module,
+            Fault::Module(_) | Fault::Arithmetic(..) | Fault::EmptySequence(_) => {
+                FaultClass::Module
+            }
             Fault::Overflow(_) => FaultClass::Overflow,
             Fault::Assert(_) => FaultClass::Assert,
             Fault::MaybeEval(_) => FaultClass::MaybeEval,
@@ -523,6 +542,7 @@ impl Fault {
             Fault::Undefined(m) => Ok(TlcError::Undefined(m)),
             Fault::Module(m) => Ok(TlcError::Module(m)),
             Fault::Arithmetic(op, m) => Ok(TlcError::Arithmetic(op, m)),
+            Fault::EmptySequence(m) => Ok(TlcError::EmptySequence(m)),
             Fault::Overflow(m) => Ok(TlcError::Overflow(m)),
             Fault::Assert(m) => Ok(TlcError::Assert(m)),
             Fault::MaybeEval(m) => Err(Refusal::MaybeEval(m)),
@@ -566,7 +586,11 @@ impl Fault {
             Fault::Module(m) | Fault::Overflow(m) => module_error(m.clone()),
             Fault::EffectRequired => return Err(self),
             Fault::Unsupported(m) => m.clone(),
-            Fault::Arithmetic(..) | Fault::Sourced(_) | Fault::Assert(_) | Fault::MaybeEval(_) => {
+            Fault::Arithmetic(..)
+            | Fault::EmptySequence(_)
+            | Fault::Sourced(_)
+            | Fault::Assert(_)
+            | Fault::MaybeEval(_) => {
                 return Err(self);
             }
         };
@@ -586,6 +610,7 @@ impl Fault {
             | Fault::Undefined(m)
             | Fault::Module(m)
             | Fault::Arithmetic(_, m)
+            | Fault::EmptySequence(m)
             | Fault::Overflow(m)
             | Fault::Assert(m)
             | Fault::MaybeEval(m)
@@ -604,6 +629,7 @@ impl fmt::Display for Fault {
             | Fault::Undefined(m)
             | Fault::Module(m)
             | Fault::Arithmetic(_, m)
+            | Fault::EmptySequence(m)
             | Fault::Overflow(m)
             | Fault::Assert(m) => f.write_str(m),
             Fault::EffectRequired => f.write_str(EFFECT_REQUIRED),
@@ -835,13 +861,14 @@ mod tests {
 
     #[test]
     fn splitting_a_fault_keeps_tlc_errors_apart_from_refusals() {
-        let tlc = Fault::module("Attempted to apply Head to the empty sequence.");
+        let tlc = Fault::empty_sequence("Head");
         assert_eq!(
             tlc.clone().split(),
-            Failure::Tlc(TlcError::Module(
+            Failure::Tlc(TlcError::EmptySequence(
                 "Attempted to apply Head to the empty sequence.".into()
             ))
         );
+        assert_eq!(tlc.class(), FaultClass::Module);
         assert_eq!(tlc.clone().split().into_fault(), tlc);
         assert_eq!(
             Fault::maybe_eval("deferred").split().catch(),

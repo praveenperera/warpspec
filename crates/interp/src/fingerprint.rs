@@ -114,7 +114,7 @@ pub(crate) fn state_key<'p>(
             order::settle(v.clone(), budget)?;
         }
         m.level.set(level);
-        let key = m.eval(view, &None, &Ctx::succ(None, t.st()))?;
+        let key = m.fingerprinting(|| m.eval(view, &None, &Ctx::succ(None, t.st())))?;
         return Ok(StateKey {
             key: Some(fingerprint(key, budget)?),
             state: None,
@@ -158,7 +158,7 @@ pub(crate) fn state_key<'p>(
             None
         };
         let key = m
-            .eval(view, &None, &Ctx::succ(None, St::Full(&orbit.state)))
+            .fingerprinting(|| m.eval(view, &None, &Ctx::succ(None, St::Full(&orbit.state))))
             .and_then(|v| fingerprint(v, budget));
         if let Some(prev) = saved_trace {
             *m.trace_prefix.borrow_mut() = prev;

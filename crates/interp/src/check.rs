@@ -136,8 +136,6 @@ struct Diagnostic<'a> {
 pub enum CheckError {
     /// Evaluation raised this exception
     Raised(TlcError),
-    /// Head or Tail applied to an empty sequence
-    EmptySequence(String),
     /// No member of the domain satisfied the CHOOSE predicate
     NoChoice(String),
     /// A predicate returned a value other than TRUE or FALSE
@@ -153,10 +151,20 @@ impl CheckError {
     pub fn exception(&self) -> Option<TlcException> {
         match self {
             Self::Raised(error) => error.class().tlc_exception(),
-            Self::EmptySequence(_) => Some(TlcException::Eval),
             Self::NonBoolean(_) | Self::NoChoice(_) => Some(TlcException::Runtime),
             Self::Incomplete(_) => None,
             Self::Unprintable(_) => Some(TlcException::Fingerprint),
+        }
+    }
+
+    /// The kind of error this is where a diagnostic pass raised it, none for one no pass
+    /// raises: an incomplete assignment, or a value TLC could not print
+    fn replayed(&self) -> Option<Raised> {
+        match self {
+            Self::Raised(error) => Raised::of(&error.to_fault()),
+            Self::NoChoice(_) => Some(Raised::Tlc),
+            Self::NonBoolean(_) => Some(Raised::NotBoolean),
+            Self::Incomplete(_) | Self::Unprintable(_) => None,
         }
     }
 
@@ -192,8 +200,14 @@ impl CheckError {
                 }
                 NextCause::Eval
             }
-            TlcError::Module(_) | TlcError::Arithmetic(..) if composed => NextCause::Composed,
-            TlcError::Module(_) | TlcError::Arithmetic(..) => NextCause::Module,
+            TlcError::Module(_) | TlcError::Arithmetic(..) | TlcError::EmptySequence(_)
+                if composed =>
+            {
+                NextCause::Composed
+            }
+            TlcError::Module(_) | TlcError::Arithmetic(..) | TlcError::EmptySequence(_) => {
+                NextCause::Module
+            }
             TlcError::Overflow(_) => NextCause::Overflow,
             TlcError::Assert(_) => NextCause::Assert,
         };
@@ -207,7 +221,9 @@ impl CheckError {
             | TlcError::Method(_)
             | TlcError::Sourced(_)
             | TlcError::Undefined(_) => NextCause::ConstraintEval(by),
-            TlcError::Module(_) | TlcError::Arithmetic(..) => NextCause::ConstraintModule(by),
+            TlcError::Module(_) | TlcError::Arithmetic(..) | TlcError::EmptySequence(_) => {
+                NextCause::ConstraintModule(by)
+            }
             TlcError::Overflow(_) => NextCause::ConstraintOverflow(by),
             TlcError::Assert(_) => NextCause::ConstraintAssert(by),
         };
@@ -220,8 +236,7 @@ impl std::ops::Deref for CheckError {
     fn deref(&self) -> &str {
         match self {
             Self::Raised(error) => error.message(),
-            Self::EmptySequence(message)
-            | Self::NoChoice(message)
+            Self::NoChoice(message)
             | Self::NonBoolean(message)
             | Self::Incomplete(message)
             | Self::Unprintable(message) => message,
@@ -504,11 +519,11 @@ pub(crate) enum Raised {
     Runtime,
 }
 
-/// How TLC's second pass over Init, with its call-stack tool, raises an error of kind
-/// `raised` checking an initial state, from where the replay placed it: an operation on a
-/// value the pass built raises a `FingerprintException`, which the pass goes past, counting
-/// every initial state, and any other error stops it. None when the interpreter cannot tell
-/// which TLC raises, as it does not track the source of a value the pass built there
+/// How a diagnostic pass with TLC's call-stack tool raises an error of kind `raised`, from
+/// where the replay placed it: an operation on a value the pass built raises a
+/// `FingerprintException` (which TLC's second pass over Init goes past, counting every initial
+/// state), and any other error is raised where it is. None when the interpreter cannot tell
+/// which TLC raises, as it does not know the source of the value the operation applied to
 fn replayed(raised: Raised, thrown: Option<Thrown>) -> Option<Raised> {
     match (raised, thrown) {
         (Raised::Tlc | Raised::Sourced, Some(Thrown::Fingerprint)) => Some(Raised::Sourced),
@@ -527,14 +542,21 @@ fn replayed(raised: Raised, thrown: Option<Thrown>) -> Option<Raised> {
     }
 }
 
-/// [`replayed`], or the refusal when the interpreter cannot tell how TLC raises it
-fn replayed_or_refuse(raised: Raised, thrown: Option<Thrown>) -> R<Raised> {
+/// [`replayed`] in `pass`, or the refusal when the interpreter cannot tell how TLC raises it
+fn replayed_or_refuse(pass: DiagnosticPass, raised: Raised, thrown: Option<Thrown>) -> R<Raised> {
     replayed(raised, thrown).ok_or_else(|| {
-        Fault::unsupported(
-            "an error checking an initial state that TLC's second pass over Init raises as a \
-             FingerprintException only when an operation on a value the pass built raised it, \
-             which the interpreter does not track",
-        )
+        Fault::unsupported(match pass {
+            DiagnosticPass::Init => {
+                "an error checking an initial state that TLC's second pass over Init raises as \
+                 a FingerprintException only when an operation on a value the pass built raised \
+                 it, which the interpreter does not track"
+            }
+            DiagnosticPass::Step => {
+                "an error in a step that TLC's call-stack replay raises as a \
+                 FingerprintException only when an operation on a value the replay built raised \
+                 it, which the interpreter does not track"
+            }
+        })
     })
 }
 
@@ -799,8 +821,13 @@ impl Outdegree {
 pub struct CheckMessages {
     /// On-disk modules checked by SANY
     pub modules: Vec<std::path::PathBuf>,
-    /// Constant-level invariants that evaluated to TRUE and were dropped
+    /// Constant-level invariants that evaluated to TRUE and were dropped, each once in the
+    /// cfg's order, as far as startup got: TLC warns of each as it finds it
     pub constant_invariants: Vec<String>,
+    /// How many of startup's prints came before TLC checked the ASSUMEs, which it warns of
+    /// the cfg's checks and counts the tableau's branches before; none where startup ended
+    /// before the ASSUMEs, after all of them
+    pub before_assumptions: Option<usize>,
     /// State predicates supplied as properties
     pub state_properties: Vec<String>,
     /// Number of temporal solutions, absent without temporal checking
@@ -919,10 +946,14 @@ impl Report {
 /// Why a check did not finish here
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// Startup failed after printing values, before the run could hand its machine to the caller
+    /// Startup failed after printing values or warning of the cfg's checks, before the run
+    /// could hand its machine to the caller
     Startup {
         stop: Box<Stop>,
         prints: Vec<Vec<String>>,
+        /// The constant-level INVARIANTs equal to TRUE TLC warned about before it stopped,
+        /// each once, in the cfg's order ([`CheckMessages::constant_invariants`])
+        warned: Vec<String>,
     },
     /// The search passed a limit
     Limit(String),
@@ -945,19 +976,12 @@ pub enum Stop {
     Config(String),
     /// Reading or parsing the configuration failed before SANY
     ConfigFile(warpspec_syntax::cfg::ErrorKind, String),
-    /// The checks require a next-state predicate the configuration omitted, once TLC warned
-    /// about each constant-level INVARIANT equal to TRUE
-    MissingNext {
-        /// The constant-level invariants TLC warned about, each once, in the cfg's order
-        warned: Vec<String>,
-    },
-    /// A configured constant check evaluated to a value other than TRUE, once TLC warned
-    /// about each constant-level INVARIANT equal to TRUE before it
+    /// The checks require a next-state predicate the configuration omitted
+    MissingNext,
+    /// A configured constant check evaluated to a value other than TRUE
     ConstantCheck {
         /// TLC's message
         message: String,
-        /// The constant-level invariants TLC warned about, each once, in the cfg's order
-        warned: Vec<String>,
     },
     /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
     /// table of that many slots fills, with what it printed before then
@@ -992,9 +1016,7 @@ impl Stop {
             | Stop::Memory(m) => m,
             Stop::UnsupportedAfterStartup { why, .. } => why,
             Stop::TableFull(_) => "table full",
-            Stop::MissingNext { .. } => {
-                "The configuration file did not specify the next state predicate."
-            }
+            Stop::MissingNext => "The configuration file did not specify the next state predicate.",
         }
     }
 }
@@ -2307,6 +2329,7 @@ pub(crate) fn stop(f: Fault) -> Stop {
         | Fault::Undefined(w)
         | Fault::Module(w)
         | Fault::Arithmetic(_, w)
+        | Fault::EmptySequence(w)
         | Fault::Overflow(w)
         | Fault::Assert(w) => Stop::MaybeEval(format!("an evaluation error outside a state: {w}")),
     }
@@ -5988,7 +6011,8 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                         Err(f) => match Raised::of(&f) {
                             Some(r) => {
-                                let r = replayed_or_refuse(r, this.m.thrown())?;
+                                let r =
+                                    replayed_or_refuse(DiagnosticPass::Init, r, this.m.thrown())?;
                                 *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
                                 if r.counts_past() {
                                     *pass2_past = Some(*pass2_gen);
@@ -6017,7 +6041,11 @@ impl<'m, 'p> Search<'m, 'p> {
                             }
                             Err(f) => match Raised::of(&f) {
                                 Some(r) => {
-                                    let r = replayed_or_refuse(r, this.m.thrown())?;
+                                    let r = replayed_or_refuse(
+                                        DiagnosticPass::Init,
+                                        r,
+                                        this.m.thrown(),
+                                    )?;
                                     *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
                                     if r.counts_past() {
                                         *pass2_past = Some(*pass2_gen);
@@ -6068,7 +6096,11 @@ impl<'m, 'p> Search<'m, 'p> {
                                     return Ok(false);
                                 }
                                 Breach::Error { message, raised } => {
-                                    let raised = replayed_or_refuse(raised, this.m.thrown())?;
+                                    let raised = replayed_or_refuse(
+                                        DiagnosticPass::Init,
+                                        raised,
+                                        this.m.thrown(),
+                                    )?;
                                     *pass2_stop = Some(Pass2::InvError {
                                         k,
                                         state: t.clone(),
@@ -6093,7 +6125,11 @@ impl<'m, 'p> Search<'m, 'p> {
                                     return Ok(false);
                                 }
                                 Breach::Error { message, raised } => {
-                                    let raised = replayed_or_refuse(raised, this.m.thrown())?;
+                                    let raised = replayed_or_refuse(
+                                        DiagnosticPass::Init,
+                                        raised,
+                                        this.m.thrown(),
+                                    )?;
                                     *pass2_stop = Some(Pass2::InitPropError { k, message, raised });
                                     if raised.counts_past() {
                                         *pass2_past = Some(*pass2_gen);
@@ -6686,7 +6722,11 @@ impl<'m, 'p> Search<'m, 'p> {
                             .try_reserve(growth)
                             .map_err(|_| recovery("diagnostic successor storage"))?;
                     }
-                    states.push((Succ::complete(vars).map(Succ::to_list), act.label()));
+                    states.push((
+                        Succ::complete(vars).map(Succ::to_list),
+                        act.label(),
+                        m.built_sources(),
+                    ));
                     Ok(true)
                 };
                 let built = crate::action::diagnostic_action(m, s, buf, index, &mut collect);
@@ -6700,7 +6740,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         kind: Some(kind),
                     };
                 }
-                for (state, label) in states {
+                for (state, label, sources) in states {
                     let t = state.ok_or_else(|| recovery("an incomplete diagnostic successor"))?;
                     step += 1;
                     let saved = self.prog.uses_random_search.then(|| {
@@ -6711,17 +6751,20 @@ impl<'m, 'p> Search<'m, 'p> {
                         );
                         r
                     });
-                    let stop = self.replayed(
-                        i,
-                        parent_at,
-                        step - 1,
-                        s,
-                        t,
-                        label,
-                        &Known::NONE,
-                        depth,
-                        &mut queued,
-                    )?;
+                    // its checks read the values the walk built it from, with their sources
+                    let stop = m.checking_built(sources, || {
+                        self.replayed(
+                            i,
+                            parent_at,
+                            step - 1,
+                            s,
+                            t,
+                            label,
+                            &Known::NONE,
+                            depth,
+                            &mut queued,
+                        )
+                    })?;
                     if let Some(r) = saved {
                         m.set_rng_state(r);
                     }
@@ -6734,6 +6777,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Replay::Quiet
         };
+        let thrown = m.thrown();
         let caught = m.finish_diagnostic();
         m.set_rng_state(rng);
         self.stats.queue += queued;
@@ -6747,6 +6791,13 @@ impl<'m, 'p> Search<'m, 'p> {
             && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
         {
             return Err(recovery("a different failure during the call-stack replay"));
+        }
+        // TLC prints these failures with the stack its replay raised them with, which the
+        // replay here must have placed as TLC does
+        if expected.is_some()
+            && let Some(raised) = caught.as_ref().and_then(|d| d.fault.replayed())
+        {
+            replayed_or_refuse(DiagnosticPass::Step, raised, thrown)?;
         }
         if matches!(
             origin,

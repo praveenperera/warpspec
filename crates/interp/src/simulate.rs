@@ -522,8 +522,8 @@ fn run_inner<'a>(
                         } else {
                             match f {
                                 Fault::Assert(_) => NextCause::Assert,
-                                Fault::Module(_) | Fault::Arithmetic(_, _) if e.in_compose => NextCause::Composed,
-                                Fault::Module(_) | Fault::Arithmetic(_, _) => NextCause::Module,
+                                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) if e.in_compose => NextCause::Composed,
+                                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) => NextCause::Module,
                                 Fault::Overflow(_) => NextCause::Overflow,
                                 _ => NextCause::Eval,
                             }
@@ -908,7 +908,9 @@ fn step_failure(
         SimFail::Constraint(by, f) => {
             let cause = match f {
                 Fault::Assert(_) => NextCause::ConstraintAssert(by),
-                Fault::Module(_) | Fault::Arithmetic(_, _) => NextCause::ConstraintModule(by),
+                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) => {
+                    NextCause::ConstraintModule(by)
+                }
                 Fault::Overflow(_) => NextCause::ConstraintOverflow(by),
                 _ => NextCause::ConstraintEval(by),
             };

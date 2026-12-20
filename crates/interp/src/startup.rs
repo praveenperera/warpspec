@@ -112,8 +112,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     });
     m.startup_at.set(None);
     startup?;
-    let constant_invariants = constant_checks(m, prog, CheckKind::Invariant, &[])?;
-    m.messages.borrow_mut().constant_invariants = constant_invariants.clone();
+    let constant_invariants = constant_checks(m, prog, CheckKind::Invariant)?;
     for c in &prog.spec_checks {
         let name = match c {
             SpecConstant::False(n) => n,
@@ -134,6 +133,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                     | Fault::Undefined(_)
                     | Fault::Module(_)
                     | Fault::Arithmetic(_, _)
+                    | Fault::EmptySequence(_)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
@@ -164,7 +164,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         ))
         .into());
     }
-    let constant_properties = constant_checks(m, prog, CheckKind::Property, &constant_invariants)?;
+    let constant_properties = constant_checks(m, prog, CheckKind::Property)?;
     m.messages.borrow_mut().state_properties = prog
         .state_properties
         .iter()
@@ -195,13 +195,10 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
             && props.invariants.is_empty()
             && props.temporal.is_empty())
     {
-        return Err(Stop::MissingNext {
-            warned: constant_invariants,
-        }
-        .into());
+        return Err(Stop::MissingNext.into());
     }
-    constant_checks(m, prog, CheckKind::Constraint, &constant_invariants)?;
-    constant_checks(m, prog, CheckKind::ActionConstraint, &constant_invariants)?;
+    constant_checks(m, prog, CheckKind::Constraint)?;
+    constant_checks(m, prog, CheckKind::ActionConstraint)?;
     use crate::action::split::SplitFailure;
     m.next_actions().map_err(|e| match e {
         SplitFailure::Startup(message) => StartupFail::ActionSplit(message),
@@ -240,17 +237,11 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<AssumptionFail
 
 /// Stops as TLC does on a constant INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT of
 /// `kind` whose cfg value is not TRUE or whose constant definition computed to anything but
-/// TRUE, after the warnings TLC printed: `warned` for the checks before this kind, and for
-/// the invariants each one equal to TRUE before the one refused. Returns names of constant
-/// definitions that computed to TRUE, each once, as TLC's `MP.printWarning` prints a warning
-/// it has printed before no more, while a definition that failed to compute is checked on
-/// each state instead
-fn constant_checks(
-    m: &Machine<'_>,
-    prog: &Program,
-    kind: CheckKind,
-    warned: &[String],
-) -> Result<Vec<String>, Stop> {
+/// TRUE. Returns names of constant definitions that computed to TRUE, each once, as TLC's
+/// `MP.printWarning` prints a warning it has printed before no more, while a definition that
+/// failed to compute is checked on each state instead. TLC warns of each such INVARIANT as
+/// it finds it, so the warnings recorded are the ones before any stop
+fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<Vec<String>, Stop> {
     let mut true_defs: Vec<String> = Vec::new();
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
         let shown = match &c.target {
@@ -280,6 +271,7 @@ fn constant_checks(
                     | Fault::Undefined(_)
                     | Fault::Module(_)
                     | Fault::Arithmetic(_, _)
+                    | Fault::EmptySequence(_)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => continue,
@@ -289,18 +281,17 @@ fn constant_checks(
         let Some(shown) = shown else {
             if !true_defs.contains(&c.name) {
                 true_defs.push(c.name.clone());
+                if kind == CheckKind::Invariant {
+                    m.messages
+                        .borrow_mut()
+                        .constant_invariants
+                        .push(c.name.clone());
+                }
             }
             continue;
         };
-        let warned = match kind {
-            CheckKind::Invariant => true_defs,
-            CheckKind::Property | CheckKind::Constraint | CheckKind::ActionConstraint => {
-                warned.to_vec()
-            }
-        };
         return Err(Stop::ConstantCheck {
             message: format!("The {} of {} is equal to {shown}", kind.word(), c.name),
-            warned,
         });
     }
     Ok(true_defs)
@@ -377,6 +368,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
     m.diameter.set(Some(1));
     m.queue.set(crate::eval::Queue::Running);
     m.distinct.set(Some(0));
+    m.messages.borrow_mut().before_assumptions = Some(m.prints.borrow().len());
     if let Some((message, error)) = check_assumptions(m)? {
         return Ok(Begun::Settled {
             verdict: Verdict::Assumption { message, error },

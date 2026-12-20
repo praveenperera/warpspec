@@ -256,7 +256,7 @@ impl From<Stop> for Failure {
             Stop::Spec(_) => StopKind::Spec,
             Stop::Config(_)
             | Stop::ConfigFile(..)
-            | Stop::MissingNext { .. }
+            | Stop::MissingNext
             | Stop::ConstantCheck { .. } => StopKind::Config,
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
             Stop::Unsupported(_) | Stop::UnsupportedAfterStartup { .. } | Stop::MaybeEval(_) => {
