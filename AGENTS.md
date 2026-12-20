@@ -4,6 +4,29 @@ warpspec must give TLC's verdict, counts and trace, or stop with an error. It mu
 answer differently from TLC. These rules come from soundness bugs that a fix in one
 place left open somewhere else.
 
+## TLC compatibility boundary
+
+- Aim for TLA+ correctness first and trustworthy drop-in `warpspec tlc` parity for
+  supported inputs (configuration resolution, evaluation errors, exit codes, counts,
+  counterexamples, and observable effects of supported operators).
+- Exercise judgment before chasing obscure TLC quirks. Implement a stable rule once when
+  it covers a whole class of inputs; do not emulate fragile Java internals (object
+  identity, shared lazy-set cache mutation, or obscure diagnostic replay) solely to
+  support a contrived case.
+- When a backend cannot establish parity cleanly, decline before producing an answer.
+  Automatic selection may fall back to another backend that can; if none can, return
+  `Stop::Unsupported` with exit 1 and no answer.
+- Keep intentional refusals narrow to the uncertain operation and conditions so ordinary
+  uses stay supported. Never infer safety from a canonical value, an absent search effect,
+  or missing analysis information, and never classify internal defects as intentional
+  refusals.
+- Every intentional refusal needs a typed reason, a regression test, a neighboring
+  supported case, and documentation. When a correctness-vs-quirk judgment call is unclear,
+  get an independent architectural second opinion before committing to brittle emulation.
+- A documented divergence in verdict, exit code, counts, trace, or supported model effects
+  is still a soundness defect; only differences outside the compatibility contract (such
+  as JVM stack formatting or progress timing) are acceptable.
+
 ## Backend parity
 
 - A soundness fix in one engine or storage mode lands in every sibling, with a test on
@@ -68,8 +91,9 @@ place left open somewhere else.
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
   formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`
-  on `SpecProcessor`, `Liveness`, `LiveCheck`, etc.) and implement TLC's whole rule for the
-  bug class rather than special-casing a single AST shape.
+  on `SpecProcessor`, `Liveness`, `LiveCheck`, etc.) and implement either TLC's whole rule
+  or a complete, narrow refusal rule for that bug class rather than special-casing a
+  single AST shape.
 - Keep `xtask/src/fuzz/templates.rs` (`Template::ADVERSARIAL`, including `temporal`)
   covering every soundness bug class so differential fuzzing exercises each class against TLC.
 
