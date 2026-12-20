@@ -401,6 +401,25 @@ type CountFn = unsafe extern "C" fn(*mut c_int) -> Status;
 type ArchsFn = unsafe extern "C" fn(*mut c_int) -> Status;
 
 impl Nvrtc {
+    /// Load an installed NVRTC and its builtins for the selected device, respecting
+    /// an explicit library override even when it cannot serve that architecture
+    pub fn for_device(device: &crate::driver::Device) -> Result<Self, NvrtcError> {
+        let (major, minor) = device.compute_capability();
+        let cap = u32::try_from(major * 10 + minor).map_err(|_| NvrtcError::Call {
+            call: "cuDeviceGetAttribute",
+            status: "invalid compute capability".into(),
+        })?;
+        let loaded = Self::load_for(&[], Some(cap))?;
+        if !loaded.fits {
+            let (major, minor) = loaded.nvrtc.version;
+            return Err(NvrtcError::Call {
+                call: "nvrtcGetSupportedArchs",
+                status: format!("NVRTC {major}.{minor} does not compile for sm_{cap}"),
+            });
+        }
+        Ok(loaded.nvrtc)
+    }
+
     /// The first NVRTC library that loads, looking nowhere warpspec installed one
     pub fn load() -> Result<Self, NvrtcError> {
         Self::load_from(&[])

@@ -1,10 +1,12 @@
-use super::key::Key;
+use super::{CudaCompiler, kernel_dir, key::Key};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use warpspec_cachefile::{ExistingDir, probe_real_dir_under};
+use warpspec_cachefile::{CacheDir, ExistingDir, probe_real_dir_under};
+use warpspec_cuda::compile::{KERNEL_HEAD, is_kernel_head};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -21,8 +23,30 @@ pub(crate) struct Entry {
     pub old: bool,
     pub size: u64,
     pub used: SystemTime,
+    /// Only a native image can be inspected by the JIT or charged to its separate limit
     pub key: Option<Key>,
 }
+
+fn owned_kernel(dir: &CacheDir, name: &str) -> bool {
+    let Some((key, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let cubin = match extension {
+        "cubin" => true,
+        "ptx" => false,
+        _ => return false,
+    };
+    // accept 64-digit keys and 20-digit legacy or liveness keys; ownership still requires the header
+    if !matches!(key.len(), 20 | 64) || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let mut head = Vec::new();
+    dir.open_regular(name)
+        .and_then(|file| file.take(KERNEL_HEAD).read_to_end(&mut head))
+        .is_ok()
+        && is_kernel_head(cubin, &head, false)
+}
+
 fn measure(path: &Path) -> io::Result<(u64, SystemTime)> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_symlink() {
@@ -115,6 +139,40 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
             }
         }
     }
+    for (compiler, legacy_rel) in [
+        (CudaCompiler::DirectPtx, "ptx"),
+        (CudaCompiler::Nvrtc, "cuda"),
+    ] {
+        for (dir, old) in [
+            (kernel_dir(root, compiler), false),
+            (CacheDir::under(root, legacy_rel), true),
+        ] {
+            if !matches!(probe_real_dir_under(root, dir.rel())?, ExistingDir::Real) {
+                continue;
+            }
+            for item in fs::read_dir(dir.path())? {
+                let item = item?;
+                if !item.file_type()?.is_file()
+                    || !item
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| owned_kernel(&dir, name))
+                {
+                    continue;
+                }
+                let path = item.path();
+                let (size, used) = measure(&path)?;
+                entries.push(Entry {
+                    path,
+                    area: Area::Code,
+                    old,
+                    size,
+                    used,
+                    key: None,
+                });
+            }
+        }
+    }
     entries.sort_by(|a, b| (a.used, &a.path).cmp(&(b.used, &b.path)));
     Ok(entries)
 }
@@ -136,10 +194,9 @@ pub(crate) fn trim(entries: Vec<Entry>, limit: Limit, dry: bool) -> io::Result<(
             _ => {}
         }
         if !dry {
-            if entry.key.is_some() {
-                fs::remove_file(entry.path)?
-            } else {
-                fs::remove_dir_all(entry.path)?
+            match entry.area {
+                Area::Code => fs::remove_file(entry.path)?,
+                Area::Models | Area::Target | Area::Nvrtc => fs::remove_dir_all(entry.path)?,
             }
         }
         count += 1;

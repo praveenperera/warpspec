@@ -185,12 +185,13 @@ pub(super) fn dispatch(
             cpu_blocker(Kind::Mode, "unsupported CUDA compiler: oxide")
                 .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"),
         ),
-        (Platform::Metal, _) => attempt(&ready, Backend::Metal, bounded, opts, output),
+        (Platform::Metal, _) => attempt(&ready, Backend::Metal, bounded, opts, cache, output),
         (Platform::Cuda, Some(CudaBackend::Nvrtc)) => attempt(
             &ready,
             Backend::Cuda(CudaCompiler::Nvrtc),
             bounded,
             opts,
+            cache,
             output,
         ),
         (Platform::Cuda, _) => attempt(
@@ -198,6 +199,7 @@ pub(super) fn dispatch(
             Backend::Cuda(CudaCompiler::DirectPtx),
             bounded,
             opts,
+            cache,
             output,
         ),
     };
@@ -313,6 +315,7 @@ fn attempt<'a>(
     target: Backend,
     bounded: bool,
     opts: CompileOptions,
+    cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
 ) -> Attempt<BoundClaim<'a>> {
     if bounded {
@@ -379,7 +382,11 @@ fn attempt<'a>(
         Err(e) => return Attempt::Declined(unsupported(e.message())),
     };
     let started = Instant::now();
-    let exit = match run_package(target, &package, request, constraints) {
+    let session = match target {
+        Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
+        Backend::Metal => None,
+    };
+    let exit = match run_package(target, &package, request, constraints, session) {
         Ok(exit) => exit,
         Err(error) => return classify_device_stop(error),
     };

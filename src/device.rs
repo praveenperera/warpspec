@@ -450,6 +450,7 @@ pub fn run_package(
     package: &CompiledPackage,
     claim: Request,
     constraints: ConstraintNames,
+    cache: Option<impl cuda::KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
     let checks_liveness = package.checks_liveness();
     // preflight refuses --trace-limit until device search wires a user cap
@@ -527,7 +528,7 @@ pub fn run_package(
                     )
                 }
             }?;
-            cuda::run(&request, &model, &opts, None)
+            cuda::run(&request, &model, &opts, cache)
         }
     }
 }

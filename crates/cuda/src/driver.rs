@@ -168,6 +168,22 @@ type CtxSetCurrentFn = unsafe extern "system" fn(CuContext) -> CuResult;
 type CtxSynchronizeFn = unsafe extern "system" fn() -> CuResult;
 type MemGetInfoFn = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type ModuleLoadDataFn = unsafe extern "system" fn(*mut CuModule, *const c_void) -> CuResult;
+type LinkState = *mut c_void;
+type LinkCreateFn =
+    unsafe extern "system" fn(c_uint, *mut c_int, *mut *mut c_void, *mut LinkState) -> CuResult;
+type LinkAddDataFn = unsafe extern "system" fn(
+    LinkState,
+    c_int,
+    *mut c_void,
+    usize,
+    *const c_char,
+    c_uint,
+    *mut c_int,
+    *mut *mut c_void,
+) -> CuResult;
+type LinkCompleteFn =
+    unsafe extern "system" fn(LinkState, *mut *mut c_void, *mut usize) -> CuResult;
+type LinkDestroyFn = unsafe extern "system" fn(LinkState) -> CuResult;
 type ModuleUnloadFn = unsafe extern "system" fn(CuModule) -> CuResult;
 type ModuleGetFunctionFn =
     unsafe extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult;
@@ -207,6 +223,10 @@ struct Api {
     ctx_synchronize: CtxSynchronizeFn,
     mem_get_info: MemGetInfoFn,
     module_load_data: ModuleLoadDataFn,
+    link_create: LinkCreateFn,
+    link_add_data: LinkAddDataFn,
+    link_complete: LinkCompleteFn,
+    link_destroy: LinkDestroyFn,
     module_unload: ModuleUnloadFn,
     module_get_function: ModuleGetFunctionFn,
     mem_alloc: MemAllocFn,
@@ -253,6 +273,10 @@ impl Api {
             ctx_synchronize: sym!("cuCtxSynchronize"),
             mem_get_info: sym!("cuMemGetInfo_v2"),
             module_load_data: sym!("cuModuleLoadData"),
+            link_create: sym!("cuLinkCreate_v2"),
+            link_add_data: sym!("cuLinkAddData_v2"),
+            link_complete: sym!("cuLinkComplete"),
+            link_destroy: sym!("cuLinkDestroy"),
             module_unload: sym!("cuModuleUnload"),
             module_get_function: sym!("cuModuleGetFunction"),
             mem_alloc: sym!("cuMemAlloc_v2"),
@@ -866,6 +890,65 @@ pub enum Arg<'a> {
 }
 
 impl Device {
+    pub(crate) fn compiler_version(&self) -> Result<(i32, i32), DriverError> {
+        Driver {
+            api: self.ctx.api.clone(),
+        }
+        .version()
+    }
+
+    /// Assemble PTX for this context's real SM without loading or launching a kernel
+    pub(crate) fn assemble(&self, ptx: &str) -> Result<Vec<u8>, DriverError> {
+        use std::ptr::null_mut;
+        const CU_JIT_INPUT_PTX: c_int = 1;
+        let mut input = CString::new(ptx)
+            .map_err(|_| DriverError::Invalid {
+                call: "cuLinkAddData",
+                why: "the PTX contains a NUL byte".into(),
+            })?
+            .into_bytes_with_nul();
+        self.ctx.bind()?;
+        let api = &self.ctx.api;
+        let mut state = null_mut();
+        // SAFETY: zero options selects the current context's architecture
+        api.check("cuLinkCreate", unsafe {
+            (api.link_create)(0, null_mut(), null_mut(), &mut state)
+        })?;
+        let mut link = || {
+            // SAFETY: input is writable, NUL-terminated and live for the call
+            api.check("cuLinkAddData", unsafe {
+                (api.link_add_data)(
+                    state,
+                    CU_JIT_INPUT_PTX,
+                    input.as_mut_ptr().cast(),
+                    input.len(),
+                    c"model.ptx".as_ptr(),
+                    0,
+                    null_mut(),
+                    null_mut(),
+                )
+            })?;
+            let mut image = null_mut();
+            let mut len = 0;
+            // SAFETY: both outputs are live and state owns the image until cuLinkDestroy
+            api.check("cuLinkComplete", unsafe {
+                (api.link_complete)(state, &mut image, &mut len)
+            })?;
+            if image.is_null() || len == 0 || len > isize::MAX as usize {
+                return Err(DriverError::Invalid {
+                    call: "cuLinkComplete",
+                    why: "invalid CUBIN size or address".into(),
+                });
+            }
+            // SAFETY: copy the driver's len bytes before releasing the link state
+            Ok(unsafe { std::slice::from_raw_parts(image.cast::<u8>(), len) }.to_vec())
+        };
+        let result = link();
+        // SAFETY: release the successfully created state once, including on link errors
+        unsafe { (api.link_destroy)(state) };
+        result
+    }
+
     /// The ordinal the device was opened with
     pub fn ordinal(&self) -> usize {
         self.info.ordinal

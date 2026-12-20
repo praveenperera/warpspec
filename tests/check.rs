@@ -4383,54 +4383,139 @@ fn pruned_state_checks_run_on_the_gpu() {
     );
 }
 
-/// Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it, so every
-/// CUDA search and the simulation must too, though the GPU has no initial state to expand.
-/// Skipped where no CUDA device runs the search
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[path = "cuda_matrix/initial.rs"]
+pub mod cuda_fixture;
+
+/// A forced GPU check must refuse cleanly or return TLC's pruned initial violation
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn cuda_pruned_initial_cli_never_reports_success() {
+    let spec = "specs/regress/SpillAllPruned.tla";
+    let cache = tempfile::tempdir().unwrap();
+    let out = warpspec(&["check", spec, "--gpu", "--json", "--cache-dir"])
+        .arg(cache.path())
+        .output()
+        .unwrap();
+    let gpu = json(&out);
+    assert_eq!(gpu["exit_code"], out.status.code().unwrap(), "{gpu}");
+    assert!(gpu["stats"].is_null(), "{gpu}");
+    match out.status.code() {
+        Some(1) => {
+            assert_eq!(gpu["result"], "stopped", "{gpu}");
+            assert_eq!(gpu["gpu_ineligible"]["outcome"], "refused", "{gpu}");
+            for field in ["backend", "violation", "trace", "lasso_trace", "simulation"] {
+                assert!(gpu[field].is_null(), "{field}: {gpu}");
+            }
+        }
+        Some(12) => {
+            let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
+            let cpu = json(&reference);
+            assert_eq!(reference.status.code(), Some(12), "{cpu}");
+            assert_eq!(gpu["result"], "violation", "{gpu}");
+            assert_eq!(gpu["backend"], "gpu", "{gpu}");
+            assert_eq!(gpu["violation"]["property"], "Inv", "{gpu}");
+            assert_eq!(gpu["trace"], cpu["trace"], "{gpu}");
+        }
+        _ => panic!("unexpected GPU result: {gpu}"),
+    }
+}
+
+/// A cold kernel write trims the cache even when the search ends at a pruned successor
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn cuda_pruned_successor_cli_trims_new_kernels() {
+    let dir = tempfile::tempdir().unwrap();
+    for (compiler, area) in [("ptx", "v1/ptx"), ("nvrtc", "v1/cuda")] {
+        if compiler == "nvrtc" {
+            let dev = cuda_fixture::device();
+            if let Err(error) = warpspec_cuda::nvrtc::Nvrtc::for_device(&dev) {
+                eprintln!("skipped NVRTC comparison: {error}");
+                continue;
+            }
+        }
+        let out = warpspec(&[
+            "check",
+            "specs/regress/SpillFullPruned.tla",
+            "--gpu",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(dir.path())
+        .env("WARPSPEC_CUDA_BACKEND", compiler)
+        .env("WARPSPEC_CACHE_MAX", "1")
+        .output()
+        .unwrap();
+        let v = json(&out);
+        if v["error"]["kind"] == "gpu_unavailable" {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            return;
+        }
+        if compiler == "ptx"
+            && v["error"]["kind"] == "build"
+            && let Ok(dev) = warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0))
+            && let (major, minor) = dev.compute_capability()
+            && major * 10 + minor < warpspec_ptx::MIN_SM as i32
+        {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            eprintln!("skipped CUDA CLI check on pre-Volta GPU {}", dev.arch());
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["backend"], "gpu", "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(counts(&v), (64, 66, 2));
+        assert_eq!(v["trace"][1]["pruned"], true, "{v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 64, "{v}");
+        assert_eq!(std::fs::read_dir(dir.path().join(area)).unwrap().count(), 0);
+    }
+}
+
+/// TLC fails on Init's only state even though the constraint leaves no state to expand.
+/// The CUDA matrix also checks this endpoint in compact, spill and simulation kernels
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    let spill = tempfile::tempdir().expect("a spill directory");
-    let spill = spill.path().to_str().expect("utf-8 path");
-    let cpu = json(&run(&[
-        "check",
-        "specs/regress/SpillAllPruned.tla",
-        "--cpu",
-        "--json",
-    ]));
+    use cuda_fixture::device::CudaCompiler;
+    use warpspec_cuda::{CompileError, driver::Driver};
+
+    let spec = "specs/regress/SpillAllPruned.tla";
+    let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
+    let cpu = json(&reference);
+    assert_eq!(reference.status.code(), Some(12), "{cpu}");
     assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
-    for extra in [
-        &[][..],
-        &["--compact", "1024"][..],
-        &["--compact", "1024", "--spill", spill][..],
-        &["--simulate"][..],
-    ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args([
-                "check",
-                "specs/regress/SpillAllPruned.tla",
-                "--gpu",
-                "--json",
-            ])
-            .args(extra)
-            .arg("--cache-dir")
-            .arg(cache.path())
-            .env_remove("WARPSPEC_CUDA_BACKEND")
-            .env_remove("WARPSPEC_NO_GPU")
-            .env_remove("WARPSPEC_ARCH")
-            .stdin(std::process::Stdio::null())
-            .current_dir(repo())
-            .output()
-            .expect("run warpspec");
-        let v = json(&out);
-        if v["error"]["kind"] == "gpu_unavailable" {
-            eprintln!("skipped: no CUDA device runs the search here: {v}");
+    assert_eq!(cpu["trace"].as_array().unwrap().len(), 1);
+    assert_eq!(cpu["trace"][0]["pruned"], true);
+    assert_eq!(cpu["trace"][0]["tla"]["x"], "1");
+    assert!(cpu["stats"].is_null());
+    // this suite also runs on CPU hosts. cuda_matrix requires the device unconditionally
+    if std::env::var_os("WARPSPEC_NO_GPU").is_some_and(|v| !v.is_empty()) {
+        eprintln!("skipped CUDA comparison because WARPSPEC_NO_GPU is set");
+        return;
+    }
+    let dev = match Driver::load().and_then(|driver| driver.device(0)) {
+        Ok(dev) => dev,
+        Err(error) => {
+            eprintln!("skipped CUDA comparison: {error}");
             return;
         }
-        assert_eq!(out.status.code(), Some(12), "{extra:?}: {v}");
-        assert_eq!(v["backend"], "gpu", "{extra:?}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
-        assert_eq!(v["trace"], cpu["trace"], "{extra:?}: {v}");
+    };
+    for backend in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
+        let rendered = match cuda_fixture::initial(&dev, backend) {
+            Ok(rendered) => rendered,
+            Err(error @ CompileError::ArchTooOld { .. }) => {
+                eprintln!("skipped CUDA comparison: {error}");
+                continue;
+            }
+            Err(error @ (CompileError::Nvrtc(_) | CompileError::UnsupportedArch { .. })) => {
+                eprintln!("skipped NVRTC comparison: {error}");
+                continue;
+            }
+            Err(error) => panic!("{backend:?}: {error}"),
+        };
+        assert_eq!(rendered["violation"]["name"], cpu["violation"]["property"]);
+        assert_eq!(rendered["trace"], cpu["trace"], "{backend:?}");
+        eprintln!("{backend:?} matched the CPU trace on {}", dev.name());
     }
 }
 

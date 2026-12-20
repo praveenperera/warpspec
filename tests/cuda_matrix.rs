@@ -1,0 +1,372 @@
+//! CUDA integration tests. Run the prebuilt test binary in the GPU queue.
+//! The expected exits, counts and state sequences come from single-worker TLC
+
+#[path = "cuda_matrix/initial.rs"]
+pub mod fixture;
+use fixture::{
+    compile, device,
+    device::{CudaCompiler, DeviceRequest, cuda},
+    options, pipeline,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    num::NonZeroU64,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
+use warpspec_abi::wire::claim::{Request, Search};
+use warpspec_cuda::{
+    CacheDir, Compiler, Kernels, Model, Program,
+    nvrtc::Nvrtc,
+    search::{self, SpillConfig},
+};
+use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledPackage};
+use warpspec_gpu::{CapacityKind, LevelStop};
+use warpspec_lir::Dialect;
+
+const RING: &str = "---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Safe == x < 2
+Keep == x < 2
+====
+";
+const CFG: &str = "INIT Init\nNEXT Next\n";
+const PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Safe\n";
+
+fn package(name: &str, src: &str, cfg: &str) -> CompiledPackage {
+    pipeline::Fixture::load(name, src, cfg)
+        .unwrap()
+        .compile(
+            CompileRequest::verdict(CompileTarget::Gpu),
+            CompileOptions::default(),
+        )
+        .unwrap()
+}
+
+fn build_only(backend: CudaCompiler) {
+    let pkg = package("Ring", RING, CFG);
+    let model = cuda::model(&pkg, "Ring").unwrap();
+    let claim = Request {
+        model: "Ring".to_owned().try_into().unwrap(),
+        words: NonZeroU64::MIN,
+        deadlock: model.meta().check_deadlock,
+        search: Search::Bfs,
+        liveness: false,
+    };
+    let gpu;
+    let request = match backend {
+        CudaCompiler::DirectPtx => DeviceRequest::for_module(
+            claim,
+            cuda::sealed(&model).unwrap(),
+            Default::default(),
+            NonZeroU64::MAX,
+        ),
+        CudaCompiler::Nvrtc => {
+            gpu = pkg.runnable_gpu("Ring", Dialect::Cuda).unwrap();
+            DeviceRequest::for_runnable(claim, &gpu, Default::default(), NonZeroU64::MAX)
+        }
+    }
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = CacheDir::root(dir.path());
+    let mut opts = options(&model);
+    // starting a search would fail before allocating any buffers
+    opts.frontier = 0;
+    let build = || cuda::build(&request, &model, &opts, Some(&cache)).unwrap();
+    let cold = build();
+    let dev = device();
+    assert_eq!(cold.arch(), dev.arch());
+    assert!(matches!(
+        (backend, cold.compiler()),
+        (CudaCompiler::DirectPtx, Compiler::DirectPtx) | (CudaCompiler::Nvrtc, Compiler::Nvrtc(_))
+    ));
+    assert!(!cold.cached() && cold.cache_written());
+    assert!(cold.cubin().unwrap().starts_with(b"\x7fELF"));
+    let warm = build();
+    assert!(warm.cached() && !warm.cache_written());
+    assert_eq!(warm.cubin(), cold.cubin());
+    let other = match backend {
+        CudaCompiler::DirectPtx => CudaCompiler::Nvrtc,
+        CudaCompiler::Nvrtc => CudaCompiler::DirectPtx,
+    };
+    let foreign = compile(&dev, other, &model, Program::Search, Some(&cache)).unwrap();
+    assert_ne!(foreign.key(), cold.key());
+    let path = |k: &Kernels| dir.path().join(format!("{}.cubin", k.key()));
+    fs::copy(path(&foreign), path(&cold)).unwrap();
+    let rebuilt = build();
+    assert!(!rebuilt.cached() && rebuilt.cache_written());
+    assert!(build().cached());
+    opts.frontier = 64;
+    let result = search::run(&rebuilt, &opts).unwrap();
+    assert_eq!(result.stop, None);
+    assert_eq!(
+        (
+            result.totals.gen_all,
+            result.totals.distinct,
+            result.totals.depth
+        ),
+        (4, 3, 3)
+    );
+}
+
+fn storage(backend: CudaCompiler) {
+    let pkg = package("Ring", RING, CFG);
+    let mut ir = pkg.lir().unwrap().clone().into_module();
+    // exercise the bitmap with the verified width of this one-word state
+    ir.meta.dense_key_bits = pkg.plan().schema.total_bits.bits();
+    let module = warpspec_lir::GpuModule::try_from(warpspec_lir::verify(ir).unwrap()).unwrap();
+    let model = Model::from_module(module, "Ring").unwrap();
+    let kernels = compile(&device(), backend, &model, Program::Search, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(&model);
+    opts.dense = true;
+    let dense = search::run(&kernels, &opts).unwrap();
+    assert!(dense.extra["dense"].is_object(), "{dense:?}");
+    assert_eq!(dense.stop, None);
+    assert_eq!(
+        (
+            dense.totals.gen_all,
+            dense.totals.distinct,
+            dense.totals.depth
+        ),
+        (4, 3, 3)
+    );
+    opts.compact = Some(1024);
+    for spill in [
+        None,
+        Some(SpillConfig {
+            dir: dir.path().into(),
+            ram: 1,
+        }),
+    ] {
+        opts.spill = spill;
+        let out = search::run(&kernels, &opts).unwrap();
+        assert_eq!(out.extra["compact"]["buckets"], 1024);
+        assert_eq!(out.extra["spill"].is_object(), opts.spill.is_some());
+        assert_eq!(out.stop, None);
+        assert_eq!(
+            (out.totals.gen_all, out.totals.distinct, out.totals.depth),
+            (4, 3, 3)
+        );
+    }
+}
+
+fn full_table(backend: CudaCompiler) {
+    let model = cuda::model(&package("Ring", RING, CFG), "Ring").unwrap();
+    let kernels = compile(&device(), backend, &model, Program::Search, None).unwrap();
+    let mut opts = options(&model);
+    opts.slots = 1;
+    opts.max_slots = 1;
+    let start = Instant::now();
+    let out = search::verdict(&kernels, &opts).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(15));
+    let stop = out.stop.expect("two distinct states cannot fit one slot");
+    assert_eq!(stop.err, search::ERR_TABLE_FULL);
+    assert_eq!(
+        LevelStop::try_from(stop).unwrap(),
+        LevelStop::Capacity(CapacityKind::TableFull)
+    );
+    assert_eq!(out.totals.distinct, 1);
+}
+
+fn cli(spec: &Path, cache: &Path, backend: Option<&str>) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.arg("check")
+        .arg(spec)
+        .args(["--gpu", "--json", "--cache-dir"])
+        .arg(cache)
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_ARCH")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_CACHE_MAX");
+    if let Some(b) = backend {
+        cmd.env("WARPSPEC_CUDA_BACKEND", b);
+    }
+    cmd
+}
+
+fn report(cmd: &mut Command, expected: i32) -> Value {
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(expected), "{cmd:?}: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["exit_code"], expected, "{v}");
+    if expected != 1 {
+        assert_eq!(v["backend"], "gpu", "{v}");
+        let dev = device();
+        assert!(!dev.name().trim().is_empty());
+        assert_eq!(v["device"], dev.name(), "{v}");
+        assert!(v["gpu_ineligible"].is_null(), "{v}");
+    }
+    v
+}
+
+fn ring(dir: &Path, cfg: &str) -> std::path::PathBuf {
+    let spec = dir.join("Ring.tla");
+    fs::write(&spec, RING).unwrap();
+    fs::write(spec.with_extension("cfg"), cfg).unwrap();
+    spec
+}
+
+fn counts(v: &Value) -> Value {
+    let s = &v["stats"];
+    json!([s["generated"], s["distinct"], s["depth"], s["queue"]])
+}
+
+fn pruned_successor(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = ring(dir.path(), PRUNED);
+    let v = report(&mut cli(&spec, dir.path(), Some(backend)), 12);
+    assert_eq!(v["violation"]["property"], "Safe");
+    assert_eq!(counts(&v), json!([3, 2, 2, 0]));
+    let trace = v["trace"].as_array().unwrap();
+    assert_eq!(trace.len(), 3);
+    for (i, step) in trace.iter().enumerate() {
+        assert_eq!(step["vars"]["x"], i);
+        assert_eq!(step.get("pruned"), (i == 2).then_some(&Value::Bool(true)));
+    }
+    let area = if backend == "ptx" {
+        "v1/ptx"
+    } else {
+        "v1/cuda"
+    };
+    assert!(
+        fs::read_dir(dir.path().join(area)).unwrap().any(|e| e
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|e| e == "cubin"))
+    );
+}
+
+fn wide(backend: &str) {
+    const WIDE: &str = r"---- MODULE Wide ----
+EXTENDS Naturals
+VARIABLES a, b, c, d
+Init == /\ a = 0 /\ b = 0 /\ c = 0 /\ d = 0
+Next == /\ a' = a + 1 /\ b' = b + 2 /\ c' = c + 3 /\ d' = d + 4
+Safe == d < 12
+====
+";
+    const CONFIG: &str = "INIT Init\nNEXT Next\nINVARIANT Safe\n";
+    let pkg = pipeline::Fixture::load("Wide", WIDE, CONFIG)
+        .unwrap()
+        .compile(
+            CompileRequest::verdict(CompileTarget::Gpu),
+            CompileOptions {
+                int_bits: Some(32),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(pkg.layout().words(), 2);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Wide.tla");
+    fs::write(&spec, WIDE).unwrap();
+    fs::write(spec.with_extension("cfg"), CONFIG).unwrap();
+    let v = report(
+        cli(&spec, dir.path(), Some(backend)).args(["--int-bits", "32"]),
+        12,
+    );
+    assert_eq!(v["violation"]["property"], "Safe");
+    assert_eq!(counts(&v), json!([4, 4, 4, 0]));
+    let trace = v["trace"].as_array().unwrap();
+    assert_eq!(trace.len(), 4);
+    for (i, step) in trace.iter().enumerate() {
+        assert_eq!(step["vars"], json!({"a": i, "b": i*2, "c": i*3, "d": i*4}));
+    }
+}
+
+macro_rules! matrix {
+    ($name:ident, $backend:expr) => {
+        mod $name {
+            use super::*;
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn build_only_and_rebuild() {
+                build_only($backend);
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn dense_compact_and_spill() {
+                storage($backend);
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn fixed_table_fills() {
+                full_table($backend);
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn initial_endpoint() {
+                let result = fixture::initial(&device(), $backend).unwrap();
+                assert_eq!(result["violation"]["name"], "Inv");
+                assert_eq!(result["trace"], json!([{"action":"Initial predicate","pruned":true,"state":1,"tla":{"x":"1"},"vars":{"x":1}}]));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn successor_endpoint() {
+                pruned_successor(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn wide_trace() {
+                wide(stringify!($name));
+            }
+        }
+    };
+}
+matrix!(ptx, CudaCompiler::DirectPtx);
+matrix!(nvrtc, CudaCompiler::Nvrtc);
+
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+fn installed_nvrtc_supports_the_device() {
+    let dev = device();
+    let (major, minor) = dev.compute_capability();
+    let capability = u32::try_from(major * 10 + minor).unwrap();
+    assert_eq!(dev.arch(), format!("sm_{capability}"));
+    let compiler = Nvrtc::for_device(&dev).expect("NVRTC with matching builtins");
+    assert!(compiler.supported_archs().unwrap().contains(&capability));
+    assert!(!compiler.builtins.is_empty());
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+fn unset_selects_direct_ptx_and_missing_nvrtc_never_changes_a_forced_backend() {
+    for backend in [None, Some("ptx"), Some("nvrtc")] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ring(dir.path(), CFG);
+        let mut cmd = cli(&spec, dir.path(), backend);
+        cmd.env("WARPSPEC_NVRTC", dir.path().join("missing.so"));
+        if backend == Some("nvrtc") {
+            let v = report(&mut cmd, 1);
+            assert_eq!(v["error"]["kind"], "build", "{v}");
+            assert_eq!(v["result"], "stopped");
+            assert!(v["stats"].is_null() && v["trace"].is_null());
+            assert!(!dir.path().join("v1/ptx").exists());
+            assert!(!dir.path().join("v1/cuda").exists());
+        } else {
+            let v = report(&mut cmd, 0);
+            assert_eq!(counts(&v), json!([4, 3, 3, 0]));
+            assert!(v["trace"].is_null());
+            assert!(dir.path().join("v1/ptx").is_dir());
+            assert!(!dir.path().join("v1/cuda").exists());
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+fn invalid_compilers_are_usage_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["unknown", "pt x", "nvr\ttc"] {
+        let v = report(&mut cli(&ring(dir.path(), CFG), dir.path(), Some(bad)), 1);
+        assert_eq!(v["error"]["kind"], "usage");
+        assert!(v["backend"].is_null() && v["stats"].is_null());
+    }
+}

@@ -101,7 +101,10 @@ fn lookup(root: &Path, key: &Key, m: &VerifiedModule) -> Result<Lookup> {
     Ok(Lookup::Written(image))
 }
 
-use crate::request::{CacheLimit, CachePolicy, Request};
+use crate::{
+    device::{CudaCompiler, cuda::KernelCache},
+    request::{CacheLimit, CachePolicy, Request},
+};
 use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
 use warpspec_interp::CompilerInput;
 
@@ -120,7 +123,44 @@ pub(crate) struct Limits {
     code: CacheLimit,
 }
 
+struct CudaSession<'a> {
+    store: &'a Store,
+    dir: CacheDir,
+    guard: std::fs::File,
+}
+
+impl KernelCache for CudaSession<'_> {
+    fn directory(&self) -> &CacheDir {
+        &self.dir
+    }
+
+    fn written(self) {
+        drop(self.guard);
+        self.store.limits.trim(&self.store.root);
+    }
+}
+
+fn kernel_dir(root: &Path, compiler: CudaCompiler) -> CacheDir {
+    let area = match compiler {
+        CudaCompiler::DirectPtx => "v1/ptx",
+        CudaCompiler::Nvrtc => "v1/cuda",
+    };
+    CacheDir::under(root, area)
+}
+
 impl Store {
+    /// Bypass the cache if disabled or if the layout cannot be locked
+    pub(crate) fn cuda_session(&self, compiler: CudaCompiler) -> Option<impl KernelCache + '_> {
+        if self.limits.limit == CacheLimit::Bytes(0) {
+            return None;
+        }
+        Some(CudaSession {
+            store: self,
+            dir: kernel_dir(&self.root, compiler),
+            guard: lock(&self.root, false).ok()?,
+        })
+    }
+
     pub(crate) fn for_check(request: &Request) -> Result<Option<Self>> {
         let cache = &request.effects.cache;
         let (dir, limit) = match &cache.policy {
@@ -174,14 +214,14 @@ impl Limits {
 
     fn trim(self, root: &Path) {
         if let Ok(_lock) = lock(root, true) {
-            for (limit, only_code) in [(self.code, true), (self.limit, false)] {
+            for (limit, only_jit) in [(self.code, true), (self.limit, false)] {
                 if let CacheLimit::Bytes(bytes) = limit
                     && let Ok(mut entries) = eviction::scan(root)
                 {
                     entries.retain(|e| {
                         !e.old
-                            && if only_code {
-                                e.area == eviction::Area::Code
+                            && if only_jit {
+                                e.key.is_some()
                             } else {
                                 e.area != eviction::Area::Nvrtc
                             }
@@ -227,5 +267,92 @@ impl RunnerDir {
             Self::Managed { path, .. } => path,
             Self::Temporary(dir) => dir.path(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probing_cuda_caches_creates_no_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        for (compiler, area) in [
+            (CudaCompiler::DirectPtx, "v1/ptx"),
+            (CudaCompiler::Nvrtc, "v1/cuda"),
+        ] {
+            let cache = kernel_dir(dir.path(), compiler);
+            assert_eq!(cache.path(), dir.path().join(area));
+            assert_eq!(
+                cache.open_regular("missing.cubin").unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        assert!(!dir.path().join("v1").exists());
+    }
+
+    #[test]
+    fn default_limit_evicts_an_oversized_kernel() {
+        use std::{fs::File, io::Write};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = kernel_dir(dir.path(), CudaCompiler::DirectPtx);
+        cache.ensure_dir().unwrap();
+        let path = cache.path().join(format!("{}.cubin", "c".repeat(64)));
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"WSCUBIN1\x7fELF").unwrap();
+        file.set_len((128 << 20) + 1).unwrap();
+        drop(file);
+        let limits = Limits::new(None, None);
+        let shared = lock(dir.path(), false).unwrap();
+        limits.trim(dir.path());
+        assert!(path.exists());
+        drop(shared);
+        limits.trim(dir.path());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cuda_writes_release_the_layout_before_trimming_both_compilers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut store = Store {
+            root: root.to_owned(),
+            spec: PathBuf::new(),
+            cfg: PathBuf::new(),
+            options: Default::default(),
+            limits: Limits::new(Some(CacheLimit::Bytes(0)), None),
+        };
+        assert!(store.cuda_session(CudaCompiler::DirectPtx).is_none());
+        assert!(!root.join("v1").exists());
+        store.limits = Limits::new(None, Some(CacheLimit::Bytes(0)));
+        for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
+            let session = store.cuda_session(compiler).unwrap();
+            assert!(lock(root, true).is_err());
+            let dir = session.directory();
+            dir.ensure_dir().unwrap();
+            let name = format!("{}.cubin", "a".repeat(64));
+            dir.write_atomic(name, b"WSCUBIN1\x7fELF", Replace::Any)
+                .unwrap();
+            session.written();
+        }
+        let entries = eviction::scan(root).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.key.is_none() && !e.old));
+
+        store.limits = Limits::new(Some(CacheLimit::Bytes(1)), None);
+        let session = store.cuda_session(CudaCompiler::Nvrtc).unwrap();
+        drop(session);
+        assert_eq!(eviction::scan(root).unwrap().len(), 2);
+        let session = store.cuda_session(CudaCompiler::Nvrtc).unwrap();
+        session
+            .directory()
+            .write_atomic(
+                format!("{}.ptx", "b".repeat(64)),
+                b"// warpspec-ptx-v1\n.version 8.0\n",
+                Replace::Any,
+            )
+            .unwrap();
+        session.written();
+        assert!(eviction::scan(root).unwrap().is_empty());
     }
 }
