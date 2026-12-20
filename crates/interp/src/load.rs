@@ -105,6 +105,128 @@ pub(crate) struct SpecInfo {
     pub(crate) constraints: Option<Vec<SpecEntry>>,
 }
 
+/// A derived read takes precedence even if another coordinate retains the variable
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewRead {
+    Omitted,
+    Direct,
+    Derived,
+}
+
+#[derive(Default)]
+pub(crate) struct ViewProjection {
+    reads: Vec<ViewRead>,
+    uses_ctx: bool,
+    state_level: bool,
+}
+
+impl ViewProjection {
+    pub(crate) fn order_independent(&self, moved: &[bool]) -> bool {
+        // fixed coordinates never break orbit ties. Moving coordinates must either
+        // be invisible or identify the entire orbit without observing its minimum
+        let mut visible = None;
+        for (i, &moves) in moved.iter().enumerate() {
+            if moves {
+                let read = self.reads[i];
+                if read == ViewRead::Derived || visible.is_some_and(|prev| prev != read) {
+                    return false;
+                }
+                visible = Some(read);
+            }
+        }
+        !self.uses_ctx
+    }
+
+    fn analyze(view: &Expr, ops: &[OpDef], vars: usize) -> Self {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Position {
+            Coordinate,
+            Expression,
+        }
+        #[derive(Clone, Copy, Default)]
+        enum Visit {
+            #[default]
+            New,
+            Active,
+            Done,
+        }
+        fn walk(
+            e: &Expr,
+            pos: Position,
+            ops: &[OpDef],
+            visits: &mut [[Visit; 2]],
+            out: &mut ViewProjection,
+        ) {
+            use ExprKind::*;
+            use Position::Expression;
+            let mut children = Expression;
+            match &e.kind {
+                Var(i) => {
+                    let read = &mut out.reads[i.index()];
+                    if pos == Expression {
+                        *read = ViewRead::Derived;
+                    } else if *read == ViewRead::Omitted {
+                        *read = ViewRead::Direct;
+                    }
+                }
+                // SANY rejects duplicate record fields before lowering
+                Tuple(_) | Record(_) | Label(_) => children = pos,
+                Call(id, _) | OpRef(id) => {
+                    let op = &ops[id.index()];
+                    let role = if matches!(&e.kind, Call(_, args) if args.is_empty())
+                        && op.params.is_empty()
+                        && !op.recursive
+                    {
+                        pos
+                    } else {
+                        Expression
+                    };
+                    // a shared definition may occur both as a coordinate and inside a test
+                    let slot = role as usize;
+                    match visits[id.index()][slot] {
+                        Visit::Active | Visit::Done => {}
+                        Visit::New => {
+                            visits[id.index()][slot] = Visit::Active;
+                            walk(&op.body, role, ops, visits, out);
+                            visits[id.index()][slot] = Visit::Done;
+                        }
+                    }
+                }
+                Primed(_) | Prime(_) | Unchanged(_) | Enabled(_) => out.uses_ctx = true,
+                Builtin(bi, _) => match bi {
+                    BuiltinId::TlcGet | BuiltinId::TlcSet | BuiltinId::Java(JavaNative::Trace) => {
+                        out.uses_ctx = true;
+                        out.state_level = true;
+                    }
+                    _ if bi.impure() || matches!(bi, BuiltinId::Java(JavaNative::TlcFp)) => {
+                        out.uses_ctx = true;
+                    }
+                    _ => {}
+                },
+                Lit(..) | Const(..) | EvalError(..) | Unsupported(..) | Local(..) | Fresh(..)
+                | CallLocal(..) | Lambda(..) | And(..) | Or(..) | Not(..) | Implies(..)
+                | Equiv(..) | Eq(..) | Neq(..) | In(..) | NotIn(..) | If(..) | Case(..)
+                | Let(..) | Quant(..) | Choose(..) | SetEnum(..) | SetFilter(..) | SetMap(..)
+                | FuncCons(..) | FuncSet(..) | RecordSet(..) | Except(..) | App(..) | Field(..)
+                | Product(..) | SquareAct(..) | AngleAct(..) | Compose(..) | Temporal(..) => {}
+            }
+            e.each_child(&mut |child| walk(child, children, ops, visits, out));
+        }
+        let mut out = Self {
+            reads: vec![ViewRead::Omitted; vars],
+            ..Self::default()
+        };
+        walk(
+            view,
+            Position::Coordinate,
+            ops,
+            &mut vec![[Visit::New; 2]; ops.len()],
+            &mut out,
+        );
+        out
+    }
+}
+
 /// A spec and its cfg, ready to check, as one machine reads it: the [`FrozenProgram`] every
 /// machine of the run shares, and what this machine alone holds of it, its interner, the atoms
 /// of the program's strings in that interner, the cfg constants' values and its caches
@@ -234,10 +356,7 @@ pub struct FrozenProgram {
     pub(crate) uses_random_search: bool,
     /// Metadata for `TLCGet("spec")`
     pub(crate) spec_info: SpecInfo,
-    /// Per state variable, whether `view` can read that variable
-    pub(crate) view_reads_var: Vec<bool>,
-    /// Whether `view` can read checker context (`TLCGet`, `Trace`, or impure operators)
-    pub(crate) view_uses_ctx: bool,
+    pub(crate) view_projection: ViewProjection,
     /// Whether any `ACTION_CONSTRAINT` reaches `TLCExt!PickSuccessor`
     pub(crate) uses_pick_successor: bool,
     /// How many strings and names were interned when the spec loaded, before evaluation
@@ -3705,74 +3824,10 @@ impl<'a> Loader<'a> {
             .as_ref()
             .map(|n| state_level("VIEW", n, &levels))
             .transpose()?;
-        let (view_reads_var, view_uses_ctx, view_state_level) = match &view {
-            Some(v) => {
-                let mut reads = vec![false; self.var_names.len()];
-                let mut ctx = false;
-                let mut state_level = false;
-                let mut seen_ops = vec![false; ops.len()];
-                fn walk_view(
-                    e: &Expr,
-                    ops: &[OpDef],
-                    seen_ops: &mut [bool],
-                    reads: &mut [bool],
-                    ctx: &mut bool,
-                    state_level: &mut bool,
-                ) {
-                    match &e.kind {
-                        ExprKind::Var(i) | ExprKind::Primed(i) => {
-                            if let Some(slot) = reads.get_mut(i.index()) {
-                                *slot = true;
-                            }
-                        }
-                        ExprKind::Prime(_) | ExprKind::Unchanged(_) | ExprKind::Enabled(_) => {
-                            reads.fill(true);
-                            *ctx = true;
-                        }
-                        ExprKind::Call(id, _) | ExprKind::OpRef(id) => {
-                            let idx = id.index();
-                            if !seen_ops[idx] {
-                                seen_ops[idx] = true;
-                                walk_view(&ops[idx].body, ops, seen_ops, reads, ctx, state_level);
-                            }
-                        }
-                        ExprKind::Builtin(bi, _) => match bi {
-                            BuiltinId::TlcGet | BuiltinId::TlcSet => {
-                                *ctx = true;
-                                *state_level = true;
-                            }
-                            BuiltinId::Print
-                            | BuiltinId::PrintT
-                            | BuiltinId::RandomElement
-                            | BuiltinId::JavaTime
-                            | BuiltinId::DotDiGraph => *ctx = true,
-                            BuiltinId::Java(JavaNative::Trace) => {
-                                *ctx = true;
-                                *state_level = true;
-                            }
-                            BuiltinId::Java(j)
-                                if matches!(j, JavaNative::TlcFp) || !j.id().pure() =>
-                            {
-                                *ctx = true;
-                            }
-                            _ => {}
-                        },
-                        _ => {}
-                    }
-                    e.each_child(&mut |c| walk_view(c, ops, seen_ops, reads, ctx, state_level));
-                }
-                walk_view(
-                    v,
-                    &ops,
-                    &mut seen_ops,
-                    &mut reads,
-                    &mut ctx,
-                    &mut state_level,
-                );
-                (reads, ctx, state_level)
-            }
-            None => (Vec::new(), false, false),
-        };
+        let view_projection = view
+            .as_ref()
+            .map(|v| ViewProjection::analyze(v, &ops, self.var_names.len()))
+            .unwrap_or_default();
         // TLC computes a constant VIEW at startup and refuses it where it normalizes, and
         // keeps it as an expression where it does not, which the interpreter does not follow;
         // a bare numeral or string it never computes, so that VIEW is the same on every state;
@@ -3780,7 +3835,7 @@ impl<'a> Loader<'a> {
         // whereas constant-level builtins like PrintT still are.
         if let (Some(n), Some(e)) = (&cfg.view, &view)
             && level(e) == Level::Constant
-            && !view_state_level
+            && !view_projection.state_level
             && !matches!(&e.kind, ExprKind::Call(id, _) if ops[id.index()].body.is_bare_literal())
         {
             return Err(unsupported(format!("the VIEW {n}, a constant")));
@@ -4171,8 +4226,7 @@ impl<'a> Loader<'a> {
             uses_trace,
             uses_random_search,
             spec_info,
-            view_reads_var,
-            view_uses_ctx,
+            view_projection,
             uses_pick_successor,
             interned_at_load,
             hir: ResolvedProgram {

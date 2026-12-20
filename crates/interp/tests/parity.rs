@@ -3598,7 +3598,7 @@ Next == UNCHANGED st
     assert_eq!((r1.stats.distinct, r1.stats.generated), (2, 4));
     assert_eq!((r4.stats.distinct, r4.stats.generated), (2, 4));
 
-    // 2b. Multi-variable VIEW reading a moved variable depends on SANY's Hashtable variable order -> refused
+    // dropping one of two moving variables can expose the choice of representative
     let multi_var_view = r#"---- MODULE ViewSymMultiVar ----
 EXTENDS TLC
 CONSTANTS s1, s2
@@ -3609,6 +3609,19 @@ Init == (b = s1 /\ a = s2) \/ (b = s2 /\ a = s2)
 Next == UNCHANGED <<b, a>>
 ====
 "#;
+    let complete = multi_var_view.replace("V == a", "V == <<b, a>>");
+    for options in [&o1, &o4] {
+        let result = check_temp(
+            "ViewSymMultiVar",
+            &complete,
+            cfg,
+            options,
+            Limits::default(),
+        )
+        .expect("the projection keeps both moving variables");
+        assert_eq!(result.verdict, Verdict::Passed);
+        assert_eq!((result.stats.distinct, result.stats.generated), (2, 4));
+    }
     let rm1 = check_temp(
         "ViewSymMultiVar",
         multi_var_view,
