@@ -4408,6 +4408,37 @@ mod tests {
             }
         }
 
+        /// A pruned successor its slot cut short holds no value to check, which stops matching
+        /// only while a check is on, as the interpreter checks a pruned state only then
+        #[test]
+        fn conform_stops_on_a_cut_pruned_successor_only_while_checking() {
+            use crate::conform::{Match, MatchOptions, observe::RawLog, reply};
+            use crate::generated::WithModel;
+            use warpspec_abi::PRUNED_TRUNCATED;
+
+            let log = RawLog::parse("[{},{}]").unwrap();
+            for no_invariants in [true, false] {
+                SCRIPT.with_borrow_mut(|s| *s = Script {
+                    builds: vec![(0, 1, BuildOutcome::Pruned { code: PRUNED_TRUNCATED }, 2), (0, 1, KEPT, 1)],
+                    count: Count::Exact,
+                    malformed: false,
+                });
+                let options = MatchOptions { hidden: 0, no_stutter: true, no_invariants, max_frontier: 1, nearest: 1, behavior: false };
+                let report = reply(Match { log: &log, options: &options, skip_liveness: false }.run::<Scripted>()).unwrap();
+                if no_invariants {
+                    assert_eq!(report["status"], "ok", "{report}");
+                    let answer = &report["conform"];
+                    assert_eq!(answer["verdict"], "conforms");
+                    assert_eq!(answer["explored"], 2);
+                    assert_eq!(answer["matched"], 2);
+                    assert_eq!(answer["frontier"], 1);
+                } else {
+                    assert_eq!(report["status"], "incomplete", "{report}");
+                    assert!(report.get("conform").is_none(), "{report}");
+                }
+            }
+        }
+
         #[test]
         fn replay_coordinates_count_each_tlc_action_and_every_copy() {
             let _runtime = crate::rt::test_support::runtime_alone();

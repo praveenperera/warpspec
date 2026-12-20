@@ -19,13 +19,50 @@ fn check(
     exit: i32,
     verify: impl Fn(&Value),
 ) {
+    check_with(
+        Setup::default(),
+        model,
+        config,
+        log,
+        compilation,
+        exit,
+        verify,
+    );
+}
+
+/// What a case adds to `check`'s module and command line
+#[derive(Clone, Copy, Default)]
+struct Setup<'a> {
+    /// Standard modules the spec extends beside Naturals
+    modules: &'a [&'a str],
+    /// More matching flags
+    flags: &'a [&'a str],
+}
+
+fn check_with(
+    Setup { modules, flags }: Setup<'_>,
+    model: &str,
+    config: &str,
+    log: Value,
+    compilation: Compilation,
+    exit: i32,
+    verify: impl Fn(&Value),
+) {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Log.tla");
     let cfg = spec.with_extension("cfg");
     let input = spec.with_extension("json");
     fs::write(
         &spec,
-        format!("---- MODULE Log ----\nEXTENDS Naturals\n{model}\n====\n"),
+        format!(
+            "---- MODULE Log ----\nEXTENDS {}\n{model}\n====\n",
+            ["Naturals"]
+                .iter()
+                .chain(modules)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     )
     .unwrap();
     fs::write(&cfg, format!("INIT Init\nNEXT Next\n{config}\n")).unwrap();
@@ -41,7 +78,10 @@ fn check(
             "--no-stutter",
             "--cpu-backend",
             backend,
-        ]);
+        ]
+        .into_iter()
+        .chain(flags.iter().copied())
+        .collect::<Vec<_>>());
         let report = json(&output);
         let (engine, code) = match (backend, compilation) {
             ("interp", _) => (Some("interp"), exit),
@@ -373,6 +413,70 @@ fn pruned_checks_can_stop_but_cannot_violate_the_log() {
                     assert_eq!(v["mismatch"]["nearest"][0]["state"]["vars"]["x"], 1);
                     assert_eq!(path(&v["mismatch"]["trace"]), [1]);
                 }
+            },
+        );
+    }
+}
+
+#[test]
+fn a_spec_reading_its_trace_stops_rather_than_seeing_one_state() {
+    // TLC exits 12 as Len(Trace) = 2 at x = 1, and its Next takes no step from x = 1, so x = 2
+    // is unreachable; matching keeps no prefix, so it must not report either log as conforming
+    for (body, config, log) in [
+        (
+            "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == Len(Trace) <= 1",
+            "INVARIANT Inv",
+            json!([{"x":0},{"x":1}]),
+        ),
+        (
+            "VARIABLE x\nInit == x = 0\nNext == Len(Trace) = 1 /\\ x' = x + 1",
+            "",
+            json!([{"x":0},{"x":1},{"x":2}]),
+        ),
+    ] {
+        check_with(
+            Setup {
+                modules: &["Sequences", "TLCExt"],
+                flags: &[],
+            },
+            body,
+            config,
+            log,
+            Compilation::Unsupported,
+            1,
+            |_| unreachable!(),
+        );
+    }
+}
+
+#[test]
+fn a_hidden_state_leading_to_no_match_is_not_checked() {
+    // x = 2 is a dead end the log never reaches; only 0 -> 1 -> 3 explains it, so neither an
+    // error nor a value past the encoding (the set's 41 members) in Inv at x = 2 may stop it
+    for fault in [
+        r"1 \div (x - 2) = 1",
+        r"Cardinality({x * 500 + i : i \in 0..40}) > 0",
+    ] {
+        let body = format!(
+            "VARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' \\in {{1, 2}}) \\/ (x = 1 /\\ x' = 3)\nInv == IF x = 2 THEN {fault} ELSE TRUE"
+        );
+        check_with(
+            Setup {
+                modules: &["FiniteSets"],
+                flags: &["--hidden", "1"],
+            },
+            &body,
+            "INVARIANT Inv",
+            json!([{"x":0},{"x":3}]),
+            Compilation::Complete,
+            0,
+            |v| {
+                assert_eq!(v["verdict"], "conforms", "{v}");
+                assert_eq!(v["matched"], 2);
+                assert_eq!(v["explored"], 3);
+                assert_eq!(v["frontier"], 1);
+                assert_eq!(path(&v["behavior"]), [0, 1, 3]);
+                assert_eq!(v["behavior"][1]["line"], Value::Null);
             },
         );
     }

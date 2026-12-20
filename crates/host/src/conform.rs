@@ -9,9 +9,9 @@
 //! the frontier the next observation starts from; each keeps a clean (non-violating) path and,
 //! when one exists, a violating witness path, each with the fewest hidden steps
 //!
-//! Along the way the invariants are checked on matched states and hidden states (pure models
-//! stream checks along the walk and discard dead-end failures; register-writing models with
-//! `--hidden > 0` walk first and check only the useful hidden subgraph), initial-state
+//! Along the way the invariants are checked on matched states and on the hidden states that
+//! lead to a match (with `--hidden > 0` the walk comes first, so a hidden state that leads to
+//! no match is never checked and its errors cannot stop the run), initial-state
 //! PROPERTIES on the first observation's matches, and `[][A]_v` PROPERTIES on steps of Next.
 //! Under partial observations or hidden steps, a violation is reported only when every spec
 //! behavior consistent with the log up to that observation fails a check; if at least one
@@ -297,7 +297,9 @@ impl Checks {
             Some(PrunedCheck::Property { index, error }) => {
                 !properties.is_empty() && (index >= properties.len() || error.is_some())
             }
-            Some(PrunedCheck::Truncated) | None => true,
+            // the cut state holds no value to check, which matters only when a check is on
+            Some(PrunedCheck::Truncated) => self.invariants || !properties.is_empty(),
+            None => true,
         };
         if incomplete {
             bail!(MatchStop::Incomplete(format!("incomplete check on a pruned state ({code:#x})")));
@@ -382,6 +384,12 @@ fn via_names<P: Spec>(via: Via) -> (&'static str, Option<&'static str>) {
             (trace::op_name(call), call.contains('(').then_some(call))
         }
     }
+}
+
+/// How a step names `via`: its call with constant arguments where it has them, else its action
+fn via_label<P: Spec>(via: Via) -> &'static str {
+    let (action, call) = via_names::<P>(via);
+    call.unwrap_or(action)
 }
 
 fn state_json<P: Spec>(s: &P::St) -> Result<Value> {
@@ -645,15 +653,15 @@ impl<P: Spec> Engine<'_, P> {
     /// violating reachability separately per state so a violation is reported only when every
     /// consistent behavior fails a check.
     ///
-    /// Pure models, `hidden == 0`, and `--no-invariants` runs stream checks directly in
-    /// `O(frontier + hidden * layer)` memory without storing transition edge lists. Models
-    /// that write TLC registers (`TLCSet`) with `--hidden > 0` and checks enabled walk first
-    /// and then check only the useful hidden subgraph (caching each transition so none is
-    /// checked twice), so dead-end hidden states never execute speculative register-mutating
-    /// checks.
+    /// `hidden == 0` and `--no-invariants` runs stream checks directly in
+    /// `O(frontier + hidden * layer)` memory without storing transition edge lists. Runs with
+    /// `--hidden > 0` and checks enabled walk first and then check only the useful hidden
+    /// subgraph (caching each transition so none is checked twice), so a dead-end hidden
+    /// state never runs a check: neither its register writes nor its evaluation errors or
+    /// encoding overflows can change the verdict, as in the interpreter
     fn advance(&mut self, frontier: &[FrontierState], o: &Observation, step_bits: &mut [u64]) -> Result<Vec<FrontierState>> {
         let has_checks = self.checks.invariants || !self.checks.action.is_empty();
-        if writes_registers::<P>() && self.c.hidden > 0 && has_checks {
+        if self.c.hidden > 0 && has_checks {
             self.advance_deferred(frontier, o, step_bits)
         } else {
             self.advance_streaming(frontier, o, step_bits)
@@ -851,9 +859,9 @@ impl<P: Spec> Engine<'_, P> {
         Ok(self.materialize_found(found, &tmp, o.line))
     }
 
-    /// Deferred two-stage advance for models that write TLC registers (`TLCSet`) with
-    /// `--hidden > 0`: walks first, marks only hidden states leading to a match as useful, and
-    /// checks each useful transition at most once via `edge_cache`
+    /// Deferred two-stage advance for `--hidden > 0` with checks enabled: walks first, marks
+    /// only hidden states leading to a match as useful, and checks each useful transition at
+    /// most once via `edge_cache`
     fn advance_deferred(&mut self, frontier: &[FrontierState], o: &Observation, step_bits: &mut [u64]) -> Result<Vec<FrontierState>> {
         let hidden = self.c.hidden;
         let max = self.max();
@@ -1242,7 +1250,7 @@ impl<P: Spec> Engine<'_, P> {
                 "distance": c.distance(),
                 "action": action,
                 "action_matches": c.action_ok,
-                "steps": steps.iter().map(|&v| via_names::<P>(v).0).collect::<Vec<_>>(),
+                "steps": steps.iter().map(|&v| via_label::<P>(v)).collect::<Vec<_>>(),
                 "state": state_json::<P>(&c.state)?,
                 "diff": diff,
             });

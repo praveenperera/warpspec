@@ -2,6 +2,7 @@
 //! of real system states (JSON Lines or JSON array, flat or envelope, full or partial) is a
 //! behavior of a spec, emitting the exact JSON schema that `src/conform.rs` deserializes.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
@@ -163,6 +164,12 @@ pub(crate) fn run_started<'a>(
     opts: &ConformOptions<RawLog>,
     limits: &Limits,
 ) -> Result<Json, ConformStop> {
+    // the walk keeps no behavior prefix per state, so `Trace` would show only the current one
+    if m.prog.uses_trace {
+        return Err(ConformStop::Stop(Stop::Unsupported(
+            "conform does not support TLCExt!Trace".into(),
+        )));
+    }
     let r = walk(m, started, opts, Instant::now());
     if let Some(why) = m.memory.stopped() {
         return Err(ConformStop::Stop(Stop::Memory(why)));
@@ -503,6 +510,7 @@ fn walk<'a>(
                         .push(
                             RawCandidate {
                                 state: fe.state.clone(),
+                                level: fe.level,
                                 action: "Stuttering".to_string(),
                                 call: None,
                                 action_matches: action_ok,
@@ -605,6 +613,7 @@ fn walk<'a>(
                             candidates.push(
                                 RawCandidate {
                                     state: st.clone(),
+                                    level: next,
                                     action: action.clone(),
                                     call: call.clone(),
                                     action_matches,
@@ -753,13 +762,19 @@ fn walk<'a>(
                 .map(|fe| state_vals_json(prog, &fe.state))
                 .collect::<R<Vec<_>>>()
                 .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
-            let (nearest, trace) = rank_step_candidates(
+            let (nearest, from_node) = rank_step_candidates(
                 prog,
-                nodes.as_slice(),
                 candidates.drain(..).collect(),
                 obs,
                 opts.nearest,
                 m.budget(),
+            )
+            .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+            // with no candidate, as when a matched state deadlocks, show how the first was reached
+            let trace = build_trace(
+                prog,
+                nodes.as_slice(),
+                from_node.unwrap_or_else(|| frontier[0].rep_node()),
             )
             .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
             return Ok(build_run_json(
@@ -1204,6 +1219,8 @@ fn build_trace(prog: &Program, nodes: &[Node], end: usize) -> R<Vec<Json>> {
 
 struct RawCandidate {
     state: Vec<Value>,
+    /// The level it was reached at, which tells states apart as the frontier does
+    level: u64,
     action: String,
     call: Option<String>,
     action_matches: bool,
@@ -1246,14 +1263,15 @@ fn rank_init_candidates(
         .collect())
 }
 
+/// The `limit` candidates nearest to `obs`, each state once at its best rank, and the node the
+/// nearest one steps from
 fn rank_step_candidates(
     prog: &Program,
-    nodes: &[Node],
     cands: Vec<RawCandidate>,
     obs: &Obs,
     limit: usize,
     budget: Budget<'_>,
-) -> R<(Vec<Json>, Option<Vec<Json>>)> {
+) -> R<(Vec<Json>, Option<usize>)> {
     let mut ranked: Vec<(u64, bool, bool, usize, RawCandidate, Vec<Json>)> = cands
         .into_iter()
         .enumerate()
@@ -1266,13 +1284,25 @@ fn rank_step_candidates(
         })
         .collect::<R<Vec<_>>>()?;
     ranked.sort_by_key(|(d, am, st, idx, _, _)| (*d, *am, *st, *idx));
-    let trace = ranked
-        .first()
-        .map(|(_, _, _, _, c, _)| build_trace(prog, nodes, c.from_node))
-        .transpose()?;
+    // sorted, the first offer of each state is its best one, and the earliest at that rank
+    let mut kept: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut first = vec![false; ranked.len()];
+    for (i, (_, _, _, _, c, _)) in ranked.iter().enumerate() {
+        let same = kept.entry(hash_state_level(&c.state, c.level)).or_default();
+        if !same.iter().any(|&j| {
+            let k = &ranked[j].4;
+            k.level == c.level && k.state == c.state
+        }) {
+            same.push(i);
+            first[i] = true;
+        }
+    }
+    let mut first = first.into_iter();
+    ranked.retain(|_| first.next().unwrap_or(false));
+    ranked.truncate(limit);
+    let from_node = ranked.first().map(|(_, _, _, _, c, _)| c.from_node);
     let out = ranked
         .into_iter()
-        .take(limit)
         .map(|(dist, _, _, _, c, diff)| {
             let mut obj = json!({
                 "distance": dist,
@@ -1289,7 +1319,7 @@ fn rank_step_candidates(
             Ok(obj)
         })
         .collect::<R<Vec<_>>>()?;
-    Ok((out, trace))
+    Ok((out, from_node))
 }
 
 fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<Vec<Json>> {

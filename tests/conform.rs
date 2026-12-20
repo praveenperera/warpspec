@@ -1718,3 +1718,86 @@ fn an_explicit_compiler_budget_stops_automatic_selection() {
         }
     }
 }
+
+/// Every CPU backend ranks the same candidates, names their steps alike and, when a matched
+/// state has no successor, gives the behavior to it
+#[test]
+fn every_cpu_backend_reports_the_same_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |body: &str, lines: &[&str], flags: &[&str], backend: &str| {
+        let (code, v) = case(dir.path(), body, "", lines, flags, backend);
+        assert_eq!(code, 21, "{backend}: {v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(v["verdict"], "transition_mismatch");
+        v["mismatch"].clone()
+    };
+
+    // 2 and 3 are each reached twice, and 0 both by stuttering and in two steps; each shows
+    // once, at its best rank, with the calls that reach it
+    let ring = r"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Step(p) == x' = (x + p) % 4
+Next == \E p \in {1, 2}: Step(p)";
+    let ring_lines = [r#"{"x":0}"#, r#"{"x":9}"#];
+    let ring_flags = ["--hidden", "1", "--nearest", "10"];
+    // a deadlocked state has no candidate, so the trace is the behavior to it
+    let stuck = "VARIABLE x\nInit == x = 0\nNext == x = 0 /\\ x' = 1";
+    let stuck_lines = [r#"{"x":0}"#, r#"{"x":1}"#, r#"{"x":2}"#];
+    let stuck_flags = ["--no-stutter"];
+
+    let mut reports = Vec::new();
+    for backend in ["interp", "jit", "rustc"] {
+        let ring = run(ring, &ring_lines, &ring_flags, backend);
+        let xs: Vec<&Value> = ring["nearest"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .map(|c| &c["state"]["vars"]["x"])
+            .collect();
+        assert_eq!(xs, [1, 2, 3, 0], "{backend}: {ring}");
+        let steps: Vec<&Value> = ring["nearest"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .map(|c| &c["steps"])
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                &serde_json::json!(["Step(1)"]),
+                &serde_json::json!(["Step(2)"]),
+                &serde_json::json!(["Step(1)", "Step(2)"]),
+                &serde_json::json!(["Step(2)", "Step(2)"]),
+            ],
+            "{backend}: {ring}"
+        );
+        assert_eq!(ring["nearest"][3]["action"], "Step", "{backend}: {ring}");
+        assert_eq!(ring["nearest"][3]["call"], "Step(2)", "{backend}: {ring}");
+
+        let stuck = run(stuck, &stuck_lines, &stuck_flags, backend);
+        assert_eq!(stuck["line"], 3, "{backend}: {stuck}");
+        assert_eq!(
+            stuck["nearest"],
+            serde_json::json!([]),
+            "{backend}: {stuck}"
+        );
+        let trace: Vec<(&Value, &Value)> = stuck["trace"]
+            .as_array()
+            .expect("a trace to the deadlocked state")
+            .iter()
+            .map(|s| (&s["vars"]["x"], &s["line"]))
+            .collect();
+        assert_eq!(
+            trace,
+            [(&0.into(), &1.into()), (&1.into(), &2.into())],
+            "{backend}: {stuck}"
+        );
+        reports.push((backend, ring, stuck));
+    }
+    let (_, ring, stuck) = &reports[0];
+    for (backend, other_ring, other_stuck) in &reports[1..] {
+        assert_eq!(other_ring, ring, "{backend}");
+        assert_eq!(other_stuck, stuck, "{backend}");
+    }
+}
