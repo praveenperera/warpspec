@@ -1352,8 +1352,29 @@ mod pprint {
     }
 }
 
+/// The lock the crate's tests take to run the checker's process-wide runtime
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// Held by every test that runs the runtime: its registers, Init's pending effects, the
+    /// print log, muting and the halt are shared by every thread, so a search, a trace
+    /// rebuild or the runtime's own tests running beside another would see its effects
+    static RT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Holds the runtime for the calling test until the guard drops, starting it as a new
+    /// process has it, whatever a test that panicked holding it left behind
+    pub(crate) fn runtime_alone() -> MutexGuard<'static, ()> {
+        let guard = RT_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        super::begin();
+        super::set_level(0);
+        guard
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::runtime_alone;
     use super::*;
 
     #[test]
@@ -1373,6 +1394,7 @@ mod tests {
 
     #[test]
     fn checks_read_each_slot_once_and_replay_without_effects() {
+        let _runtime = runtime_alone();
         begin();
         set_level(3);
         reg_set(true, 0, 1, 4);
@@ -1428,6 +1450,7 @@ mod tests {
 
     #[test]
     fn unnumbered_reads_between_slots_are_not_saved() {
+        let _runtime = runtime_alone();
         begin();
         set_thread_level(None);
         set_level(2);
@@ -1466,6 +1489,7 @@ mod tests {
 
     #[test]
     fn rebuilds_read_only_saved_inputs_and_their_own_writes() {
+        let _runtime = runtime_alone();
         begin();
         set_thread_level(None);
         reg_set(true, 0, 1, 4);
@@ -1487,6 +1511,7 @@ mod tests {
 
     #[test]
     fn rebuilds_leave_other_workers_and_the_shared_halt_alone() {
+        let _runtime = runtime_alone();
         fn start() {
             reg_set(true, 1, 3, 9);
             let token = pr_begin(true, 2);
@@ -1550,6 +1575,7 @@ mod tests {
 
     #[test]
     fn start_prints_reads_init_prints_without_doing_them() {
+        let _runtime = runtime_alone();
         fn writes() {
             reg_set(true, 1, 3, 9);
         }
@@ -1569,6 +1595,7 @@ mod tests {
 
     #[test]
     fn worker_hooks_keep_expansions_and_prints_separate() {
+        let _runtime = runtime_alone();
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             for depth in [5, 8] {
@@ -1605,6 +1632,7 @@ mod tests {
 
     #[test]
     fn nested_recovery_restores_the_outer_capture_on_success_and_failure() {
+        let _runtime = runtime_alone();
         let (inner, outer) = capture_recovery(|| {
             print_line("before");
             let (_, inner) = capture_recovery(|| {
@@ -1665,6 +1693,7 @@ mod tests {
 
     #[test]
     fn a_shared_effect_happens_once_per_expansion() {
+        let _runtime = runtime_alone();
         expand_begin();
         assert!(fresh(7));
         assert!(!fresh(7));

@@ -3503,6 +3503,7 @@ mod tests {
 
     #[test]
     fn init_order_interleaves_pruned_and_kept_and_respects_symmetry_candidates() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Place 0 is Pruned(0) failing InvB (code 2), which precedes Kept(0) at place 1.
         let stop = first_init_safety_failure::<MockModel>(PrunedChecks::Checked, Candidates::Distinct)
             .expect("pruned init fails first");
@@ -3532,6 +3533,7 @@ mod tests {
 
     #[test]
     fn initial_property_runs_after_invariants_and_in_cfg_order() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Kept(0) ([10]) passes invariants, then InitP holds and InitQ (index 1) fails before
         // Kept(2) ([20]) is even reached.
         let stop =
@@ -3555,6 +3557,7 @@ mod tests {
 
     #[test]
     fn invariant_scan_hook_supports_first_failure_and_all_until_fatal() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         assert_eq!(CheckMode::Continue.invariant_scan(true), InvariantScan::AllUntilFatal);
         assert_eq!(CheckMode::Continue.invariant_scan(false), InvariantScan::FirstFailure);
 
@@ -3582,6 +3585,7 @@ mod tests {
 
     #[test]
     fn continue_init_walk_accumulates_nonfatal_pruned_and_kept_failures() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let mut hits = Vec::new();
         let walk = walk_init_continue::<MockModel>(None, |at, code| hits.push((at, code)));
         assert_eq!(walk.end, ContinueInitEnd::Done);
@@ -3594,6 +3598,7 @@ mod tests {
 
     #[test]
     fn continue_ranking_and_fatal_precedence() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let mut fs = vec![
             ContinueFailure::Deadlock,
             ContinueFailure::Overflow,
@@ -3623,6 +3628,7 @@ mod tests {
 
     #[test]
     fn pruned_checks_fold_into_a_safety_search_and_name_the_hosts_faults() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let (mut err, mut inv) = (0, 0);
         PrunedCheck::parse(2 | INV_EVAL).fold_safety(&mut err, &mut inv);
         assert_eq!((err, inv), (ERR_INVARIANT, 2 | INV_EVAL));
@@ -3650,6 +3656,7 @@ mod tests {
 
     #[test]
     fn ordered_step_enforces_overflow_vs_deadlock_and_pruned_vs_overflow() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // 1. State 101: Next raises Eval error with 0 successors -> Raised outranks Deadlock,
         //    and Next-stage failure decrements generated back to 0.
         let mut seen = FpSet::default();
@@ -3700,6 +3707,7 @@ mod tests {
 
     #[test]
     fn ordered_step_checks_invariant_before_action_property_and_replays_eval_error() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // State 103 emits kept [20], which fails BOTH InvA and ActP -> InvA wins!
         let mut seen = FpSet::default();
         let mut step = OrderedStep::<MockModel, _, _, _>::new(
@@ -3797,6 +3805,7 @@ mod tests {
 
     #[test]
     fn ordered_step_continue_fatal_records_nonfatal_before_fatal_stop() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // State 107 emits [20] (non-fatal InvA) then [21] (fatal EvalError InvB).
         let mut seen = FpSet::default();
         let mut step = OrderedStep::<MockModel, _, _, _>::new(
@@ -3820,6 +3829,7 @@ mod tests {
 
     #[test]
     fn deadlock_and_overflow_precedence_helpers() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Exhaustive / DFID: overflow outranks deadlock; all-pruned (n > 0) is NOT deadlock.
         assert!(deadlock_on_expansion(0, true, false));
         assert!(!deadlock_on_expansion(0, true, true));
@@ -4031,6 +4041,7 @@ mod tests {
 
     #[test]
     fn init_stop_precedence_distinguishes_eval_constraint_and_view() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Pre-walk check (DFID / simulator): only Eval stops before checking earlier Init states;
         // Constraint and View errors wait until after earlier Init states are checked.
         assert!(check_pre_init_eval::<MockInitStop<0>>().is_err());
@@ -4061,6 +4072,7 @@ mod tests {
 
     #[test]
     fn spill_level_gate_enforces_init_stop_before_level_one() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let gate = SpillLevelGate::new(true, true);
         let err = gate.check_level::<MockInitStop<1>>(0, 0).unwrap_err();
         assert!(err.downcast_ref::<InitError>().is_some());
@@ -4068,6 +4080,7 @@ mod tests {
 
     #[test]
     fn too_large_replay_marks_mixed_and_table_full_levels_ambiguous() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let ambiguous = |err: u64, inv: u32, multi_inv: bool, sym: bool| -> bool {
             let e = if sym {
                 settle_level_stop::<MockModel>(err, inv, multi_inv, || StopReplay::TooLarge)
@@ -4356,6 +4369,7 @@ mod tests {
 
         #[test]
         fn replay_coordinates_count_each_tlc_action_and_every_copy() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             // A twice (the second build with 2 copies), B once: TLC actions 0, 0, 0, 1
             let exit = settle_with(vec![(0, 1, KEPT, 1), (0, 2, KEPT, 2), (1, 1, KEPT, 9)], Count::Exact, Search::Bfs, false);
             let e = expansion(&exit);
@@ -4392,6 +4406,7 @@ mod tests {
 
         #[test]
         fn bitmap_returns_the_original_discovery() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             let exit = indexed_claim(&Default::default(), 255);
             let row = &expansion(&exit).history.rows[0];
             assert_eq!(row.emissions[0].candidate.admission, Admission::New);
@@ -4401,6 +4416,7 @@ mod tests {
 
         #[test]
         fn wide_claims_keep_colliding_low_words_after_the_index_moves_to_disk() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             use crate::{Storage, StorageTable};
             let dir = std::env::temp_dir().join(format!("warpspec-wide-{}", std::process::id()));
             // x = 256 has the same low hash as the root but a different high word
@@ -4418,6 +4434,7 @@ mod tests {
 
         #[test]
         fn a_pass_counts_pruned_successors_as_generated() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             let exit = settle(vec![(0, 1, KEPT, 1), (0, 2, BuildOutcome::Pruned { code: 0 }, 5)]);
             let SearchExit::Bfs(BfsExit::Finished { totals, roots: 1 }) = exit else { panic!("{exit:?}") };
             assert_eq!((totals.initial, totals.generated, totals.distinct, totals.queue), (1, 4, 2, 0));
@@ -4425,6 +4442,7 @@ mod tests {
 
         #[test]
         fn a_pruned_failure_settles_by_its_code() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             let pruned = |code| settle(vec![(0, 1, KEPT, 1), (1, 1, BuildOutcome::Pruned { code }, 5)]);
             let exit = pruned(1);
             let e = expansion(&exit);
@@ -4457,6 +4475,7 @@ mod tests {
 
         #[test]
         fn a_failed_build_settles_as_the_gpu_records_do() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             let failed = |fault, site| settle(vec![(0, 1, KEPT, 1), (0, 1, BuildOutcome::Failed { fault, site }, 0)]);
             // an error Next raises, at the occurrence after the kept one
             for site in [0, 3, warpspec_abi::COMPOSED_SITE] {
@@ -4487,6 +4506,7 @@ mod tests {
 
         #[test]
         fn a_fork_is_an_encoding_limit_and_a_fault_is_no_deadlock() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             let exit = settle(vec![(0, 1, KEPT, 1), (1, 1, BuildOutcome::Fork, 0)]);
             assert_eq!(encoding(&exit), warpspec_abi::FORK_SITE);
             let SearchExit::Stopped(EngineStop { progress, .. }) = &exit else { panic!() };
@@ -4503,6 +4523,7 @@ mod tests {
 
         #[test]
         fn counts_the_walk_cannot_vouch_for_are_refused() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             let builds = || vec![(0, 1, KEPT, 1), (0, 1, KEPT, 2)];
             assert!(matches!(settle_with(builds(), Count::Exact, Search::Bfs, false), SearchExit::Bfs(BfsExit::Finished { .. })));
             for count in [Count::Saturated, Count::OneShort] {
@@ -4522,6 +4543,7 @@ mod tests {
 
         #[test]
         fn build_events_parse_as_the_ordered_walk_writes_them() {
+            let _runtime = crate::rt::test_support::runtime_alone();
             use warpspec_abi::trace_recovery::TracedBuild;
             let (kept, pruned, failed, fork) = (TracedBuild::Kept.as_wire(), TracedBuild::Pruned.as_wire(), TracedBuild::Failed.as_wire(), TracedBuild::Fork.as_wire());
             let none = warpspec_abi::NO_SITE;

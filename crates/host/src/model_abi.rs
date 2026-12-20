@@ -2956,6 +2956,7 @@ mod tests {
     /// Every width has its driver, the widths rise, and the widest takes `MAX_WORDS`
     #[test]
     fn every_width_has_a_driver() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         assert!(WIDTHS.windows(2).all(|p| p[0] < p[1]), "{WIDTHS:?}");
         assert_eq!(WIDTHS.last(), Some(&MAX_WORDS));
         for &w in WIDTHS {
@@ -2973,6 +2974,7 @@ mod tests {
     /// A run admits only a width some driver holds whole, and names the driver that holds it
     #[test]
     fn a_run_admits_only_driven_widths() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         for words in [0, MAX_WORDS + 1, usize::MAX] {
             assert_eq!(Width::of(words), Err(WidthRefusal { words }));
         }
@@ -2984,12 +2986,14 @@ mod tests {
 
     #[test]
     fn diehard_violation_and_trace_match() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         same::<generated::trace_diehard::Params>(None, true);
         same::<generated::trace_diehard::Params>(Some(1 << 10), false);
     }
 
     #[test]
     fn multiword_values_and_deadlock_match() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         same::<generated::trace_rich::Params>(None, true);
         same_with::<generated::trace_values::Params>(None, false, true);
         same::<generated::trace_deadlock::Params>(None, false);
@@ -3000,6 +3004,7 @@ mod tests {
 
     #[test]
     fn pruned_checks_and_traces_match() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         same::<generated::trace_pruned::Params>(None, true);
         same::<generated::trace_pruned_init::Params>(None, false);
         same::<generated::pruned_kept_trace::Params>(None, false);
@@ -3008,6 +3013,7 @@ mod tests {
 
     #[test]
     fn liveness_matches() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         same::<generated::live_weak::Params>(None, false);
         same::<generated::live_unfair::Params>(None, false);
         same::<generated::live_stayslow::Params>(None, false);
@@ -3018,6 +3024,7 @@ mod tests {
 
     #[test]
     fn overflow_trace_names_the_action_overflow_slot_gives() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // the overflow event names no slot, so the action is `overflow_slot`'s, and a table
         // without it (version 1's or one that leaves it out) gives the path with no action
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3069,6 +3076,7 @@ mod tests {
     /// TLC does, unless it also has SYMMETRY, whose liveness pass walks single states
     #[test]
     fn view_library_liveness() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         type P = generated::live_loop::Params;
         let spill = SpillArgs { spill: None, spill_ram: None };
@@ -3109,6 +3117,7 @@ mod tests {
     /// slot's successor once, so the labeled search refuses it, while the plain search runs it
     #[test]
     fn labeled_search_needs_version_3() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         type P = generated::trace_diehard::Params;
         let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };
@@ -3149,6 +3158,7 @@ mod tests {
     /// does not define is refused there, with the library named, rather than met later
     #[test]
     fn a_pruned_event_carries_only_a_code_the_abi_defines() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let read = |code: u32| pruned_code(true, &u64::from(code));
         assert_eq!(read(warpspec_abi::INV_EVAL_ERROR | 1), Ok(warpspec_abi::INV_EVAL_ERROR | 1));
         assert_eq!(read(warpspec_abi::PRUNED_TRUNCATED), Ok(warpspec_abi::PRUNED_TRUNCATED));
@@ -3160,6 +3170,7 @@ mod tests {
 
     #[test]
     fn bad_tables_are_refused() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         type P = generated::trace_diehard::Params;
         let refuse = |edit: &dyn Fn(&mut ModelVTable, &mut ModelAbiMeta), want: &str| {
@@ -3387,6 +3398,7 @@ mod tests {
     /// rather than checking a different state space or aborting inside the model's frames
     #[test]
     fn contract_breaks_stop_the_runner() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         type P = generated::trace_diehard::Params;
         type D = DynamicSpec<1>;
@@ -3451,6 +3463,7 @@ mod tests {
     /// it in the kept successor's slot
     #[test]
     fn v14_absent_overflow_next_marks_trace_rebuild_unknown() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
         unsafe extern "C" fn init(_: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
@@ -3564,6 +3577,7 @@ mod tests {
 
     #[test]
     fn misaligned_ordered_build_state_is_malformed_and_claim_alone_refuses_installed_model() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         use std::num::NonZeroU64;
         use warpspec_abi::wire::claim::{Request, Search};
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

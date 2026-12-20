@@ -1738,6 +1738,7 @@ mod tests {
     /// a worker that saw none keeps a failure whole
     #[test]
     fn a_failure_met_at_no_place_keeps_what_is_known() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let inv = Failure::Invariant(7);
         let pruned = |x: u64| Some(([x], 7));
         let seen = |f: &Found<[u64; 1]>| f.failures[&inv];
@@ -1766,6 +1767,7 @@ mod tests {
 
     #[test]
     fn every_invariant_with_tlc_totals() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC -continue on TraceTwoInv: 7 generated, 3 distinct, depth 2, A and B violated once
         // each, at x = 2 and x = 1
         let v = run::<trace_twoinv::Params>(false, 4, &Sizing::Fixed(1 << 10), args(false), true).unwrap();
@@ -1781,6 +1783,7 @@ mod tests {
 
     #[test]
     fn every_invariant_an_initial_state_fails() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC -continue on ContinueAll: the one initial state violates Inv1 and Inv2, and each
         // is reported with that state as its trace
         let v = run::<continue_all::Params>(false, 2, &Sizing::Fixed(1 << 10), args(false), continue_all::Params::meta().check_deadlock).unwrap();
@@ -1796,6 +1799,7 @@ mod tests {
 
     #[test]
     fn deadlocks_are_counted_and_the_search_goes_on() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC -continue -deadlock on TraceDeadlock explores 13 distinct states to depth 7; TLC
         // -continue with deadlock checking stops at the first of the two deadlocks
         let v = run::<trace_deadlock::Params>(false, 3, &Sizing::Fixed(1 << 10), args(false), true).unwrap();
@@ -1808,6 +1812,7 @@ mod tests {
 
     #[test]
     fn pruned_states_fail_each_time_generated() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC -continue on TracePruned: 13 generated, 6 distinct, depth 3, and Inv violated 6
         // times, all by CONSTRAINT-pruned states, the first at x = 4 after 0 -> 2
         let v = run::<trace_pruned::Params>(false, 4, &Sizing::Fixed(1 << 10), args(false), trace_pruned::Params::meta().check_deadlock).unwrap();
@@ -1827,6 +1832,7 @@ mod tests {
 
     #[test]
     fn ranks_failures_for_the_exit_code() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let mut fs = vec![Failure::Deadlock, Failure::Overflow, Failure::Invariant(2 | warpspec_abi::INV_EVAL_ERROR), Failure::Invariant(2), Failure::Invariant(1 | warpspec_abi::INV_OVERFLOW), Failure::Invariant(1)];
         fs.sort_by_key(|f| rank(*f));
         assert_eq!(fs, vec![Failure::Invariant(1), Failure::Invariant(2), Failure::Invariant(2 | warpspec_abi::INV_EVAL_ERROR), Failure::Invariant(1 | warpspec_abi::INV_OVERFLOW), Failure::Overflow, Failure::Deadlock]);
