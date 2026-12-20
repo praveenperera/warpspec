@@ -562,6 +562,11 @@ impl Execution {
                 }
             };
             self.notes.extend_from_slice(&ready.startup_output().notes);
+            // refused before dispatch, so a compiled runner that never reaches the construct
+            // cannot answer what the interpreter refuses
+            if let Err(stop) = ready.conform_refusal() {
+                return Ok(Err(stop.into()));
+            }
             if cpu != Cpu::Interp {
                 let job = Match {
                     log: &log,

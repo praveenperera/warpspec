@@ -480,6 +480,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         crate::conform::run_started(&self.m, *self.phase.started, options, &self.limits)
     }
 
+    /// Whether matching refuses this run's program, checked before any backend matches so a
+    /// compiled runner cannot answer what [`Self::conform`] would refuse
+    pub fn conform_refusal(&self) -> Result<(), crate::ConformStop> {
+        crate::conform::refusal(self.prog)
+    }
+
     /// The prints and notes made before search, even when freezing startup failed
     pub fn startup_output(&self) -> &StartupOutput {
         &self.output

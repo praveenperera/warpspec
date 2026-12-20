@@ -1891,6 +1891,8 @@ fn pick_successor_and_possible_are_refused_on_every_backend() {
         for backend in CPU_SELECTIONS {
             let (code, v) = case(dir.path(), &body, config, &[r#"{"x":0}"#], &[], backend);
             assert_stop(code, &v, "generation");
+            // refused before an engine is chosen
+            assert!(v["cpu_backend"].is_null(), "{backend}: {v}");
         }
     }
 }

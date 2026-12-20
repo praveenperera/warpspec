@@ -153,6 +153,25 @@ pub(crate) fn run<'p>(
     run_started(&m, *started, &options, &limits)
 }
 
+/// Why matching cannot answer for this program, decided from the program alone so every
+/// backend refuses it before matching, whether or not the walk would reach the construct
+pub(crate) fn refusal(prog: &Program) -> Result<(), ConformStop> {
+    let unsupported = |what: &str| Err(ConformStop::Stop(Stop::Unsupported(what.into())));
+    // the walk checks no `_POSSIBLE` witness, which TLC reports on after its search
+    if prog.possible {
+        return unsupported("the cfg's _POSSIBLE");
+    }
+    // the walk keeps no behavior prefix per state, so `Trace` would show only the current one
+    if prog.uses_trace {
+        return unsupported("conform does not support TLCExt!Trace");
+    }
+    // the walk keeps no seen-state set, which `PickSuccessor` reads
+    if prog.uses_pick_successor {
+        return unsupported("conform does not support TLCExt!PickSuccessor");
+    }
+    Ok(())
+}
+
 pub(crate) fn run_started<'a>(
     m: &Machine<'a>,
     started: Started<'a>,
@@ -160,19 +179,7 @@ pub(crate) fn run_started<'a>(
     limits: &Limits,
 ) -> Result<Json, ConformStop> {
     // every entry to matching comes through here, so what it cannot answer is refused here
-    let unsupported = |what: &str| ConformStop::Stop(Stop::Unsupported(what.into()));
-    // the walk checks no `_POSSIBLE` witness, which TLC reports on after its search
-    if m.prog.possible {
-        return Err(unsupported("the cfg's _POSSIBLE"));
-    }
-    // the walk keeps no behavior prefix per state, so `Trace` would show only the current one
-    if m.prog.uses_trace {
-        return Err(unsupported("conform does not support TLCExt!Trace"));
-    }
-    // the walk keeps no seen-state set, which `PickSuccessor` reads
-    if m.prog.uses_pick_successor {
-        return Err(unsupported("conform does not support TLCExt!PickSuccessor"));
-    }
+    refusal(m.prog)?;
     let r = walk(m, started, opts, Instant::now());
     if let Some(why) = m.memory.stopped() {
         return Err(ConformStop::Stop(Stop::Memory(why)));
@@ -502,7 +509,7 @@ fn walk<'a>(
                             obs.line, opts.max_frontier
                         ))));
                     }
-                } else if next_frontier.is_empty() {
+                } else if next_frontier.is_empty() && opts.nearest > 0 {
                     candidates
                         .push(
                             RawCandidate {

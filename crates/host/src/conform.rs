@@ -324,6 +324,17 @@ fn at_level(level: u64) {
     crate::rt::set_thread_level(Some(level));
 }
 
+/// Each property name once, in first-seen order, as a property may contribute several checks
+fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for name in names {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 fn push_failure(list: &mut Vec<(FalsePredicate, String)>, kind: FalsePredicate, name: &str) {
     if !list.iter().any(|(k, n)| *k == kind && n == name) {
         list.push((kind, name.to_string()));
@@ -787,6 +798,10 @@ impl<P: Spec> Engine<'_, P> {
                     let step_fail = if clean_ref.is_some() { self.check_step(&s, &t, level, step_bits)? } else { None };
                     if matches_obs {
                         let idx = ensure_found(&mut found, &mut found_at, t, next_level)?;
+                        // the source's failures come before this step's, as on the interpreter
+                        if let Some((_, ref v_fails)) = viol_src {
+                            merge_failures(&mut found[idx].failures, v_fails);
+                        }
                         if let Some(c_ref) = clean_ref {
                             match &step_fail {
                                 None => {
@@ -802,11 +817,10 @@ impl<P: Spec> Engine<'_, P> {
                                 }
                             }
                         }
-                        if let Some((ref v_ref, ref v_fails)) = viol_src {
-                            merge_failures(&mut found[idx].failures, v_fails);
-                            if found[idx].violated.is_none() {
-                                found[idx].violated = Some(FoundViol::Inherited { parent: v_ref.clone(), via: Via::Slot(k) });
-                            }
+                        if let Some((ref v_ref, _)) = viol_src
+                            && found[idx].violated.is_none()
+                        {
+                            found[idx].violated = Some(FoundViol::Inherited { parent: v_ref.clone(), via: Via::Slot(k) });
                         }
                     }
                     if need_hidden {
@@ -830,6 +844,9 @@ impl<P: Spec> Engine<'_, P> {
                             }
                         };
                         let slot_tmp = tmp[ti].as_mut().expect("streaming hidden state is populated");
+                        if let Some((_, ref v_fails)) = viol_src {
+                            merge_failures(&mut slot_tmp.failures, v_fails);
+                        }
                         if let Some(c_ref) = clean_ref {
                             match step_fail {
                                 None => {
@@ -845,11 +862,10 @@ impl<P: Spec> Engine<'_, P> {
                                 }
                             }
                         }
-                        if let Some((ref v_ref, ref v_fails)) = viol_src {
-                            merge_failures(&mut slot_tmp.failures, v_fails);
-                            if slot_tmp.violated.is_none() {
-                                slot_tmp.violated = Some(TmpViol::Inherited { parent: v_ref.clone(), slot: k });
-                            }
+                        if let Some((ref v_ref, _)) = viol_src
+                            && slot_tmp.violated.is_none()
+                        {
+                            slot_tmp.violated = Some(TmpViol::Inherited { parent: v_ref.clone(), slot: k });
                         }
                     }
                 }
@@ -1005,6 +1021,9 @@ impl<P: Spec> Engine<'_, P> {
                         )
                     }
                 };
+                if let Some((_, ref v_fails)) = viol_src {
+                    merge_failures(&mut failures, v_fails);
+                }
                 if let Some(c_ref) = clean_ref {
                     let ck = (edge.from, dst_key.clone());
                     let step_fail = match edge_cache.get(&ck) {
@@ -1029,11 +1048,10 @@ impl<P: Spec> Engine<'_, P> {
                         }
                     }
                 }
-                if let Some((v_ref, v_fails)) = viol_src {
-                    merge_failures(&mut failures, &v_fails);
-                    if violated.is_none() {
-                        violated = Some(TmpViol::Inherited { parent: v_ref, slot: edge.slot });
-                    }
+                if let Some((v_ref, _)) = viol_src
+                    && violated.is_none()
+                {
+                    violated = Some(TmpViol::Inherited { parent: v_ref, slot: edge.slot });
                 }
             }
             tmp[ti] = Some(Tmp { state: wt.state, level: wt.level, clean, violated, failures });
@@ -1084,6 +1102,9 @@ impl<P: Spec> Engine<'_, P> {
                         }
                     }
                 } else {
+                    if let Some((_, ref v_fails)) = viol_src {
+                        merge_failures(&mut failures, v_fails);
+                    }
                     if let Some(c_ref) = clean_ref {
                         let ck = (edge.from, dst_key.clone());
                         let step_fail = match edge_cache.get(&ck) {
@@ -1108,11 +1129,10 @@ impl<P: Spec> Engine<'_, P> {
                             }
                         }
                     }
-                    if let Some((v_ref, v_fails)) = viol_src {
-                        merge_failures(&mut failures, &v_fails);
-                        if violated.is_none() {
-                            violated = Some(FoundViol::Inherited { parent: v_ref, via: edge.via });
-                        }
+                    if let Some((v_ref, _)) = viol_src
+                        && violated.is_none()
+                    {
+                        violated = Some(FoundViol::Inherited { parent: v_ref, via: edge.via });
                     }
                 }
             }
@@ -1383,7 +1403,7 @@ fn walk<P: Spec>(raw: &RawLog, c: &MatchOptions, skip_liveness: bool) -> Result<
         checks.pruned::<P>(code, checks.init)?;
     }
     let mut notes: Vec<String> = first_action_note(&log.steps[0]).into_iter().collect();
-    let unchecked: Vec<&str> = meta.live.checks.iter().map(|(p, _, _)| *p).collect();
+    let unchecked = distinct(meta.live.checks.iter().map(|(p, _, _)| *p));
     // TLC's runtime as the search starts: the ASSUMEs' and Init's register writes done, their
     // prints muted, as conform reports only its verdict
     let _runtime = Runtime(crate::rt::mute(crate::rt::Mute::Prints));
@@ -1391,7 +1411,7 @@ fn walk<P: Spec>(raw: &RawLog, c: &MatchOptions, skip_liveness: bool) -> Result<
     if writes_registers::<P>() {
         notes.push("the model writes TLC's registers with TLCSet as it steps, so a register it reads holds what conform's own order of steps left there, which need not be the order of the system's or of TLC's search".to_string());
     }
-    let checked_props: Vec<&str> = checks.init.iter().chain(checks.action).map(|(p, _)| *p).collect();
+    let checked_props = distinct(checks.init.iter().chain(checks.action).map(|(p, _)| *p));
     let total_checked = (if checks.invariants { meta.invariant_names.len() } else { 0 }) + checked_props.len();
     // retain the first occurrence in TLC order, including for nearest-state ties
     let mut seen = HashSet::new();

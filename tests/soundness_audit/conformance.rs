@@ -9,6 +9,8 @@ enum Compilation {
     Complete,
     Unsupported,
     Incomplete,
+    /// Matching refuses the model before any engine is chosen, on every backend
+    Refused,
 }
 
 fn check(
@@ -67,6 +69,7 @@ fn check_with(
     .unwrap();
     fs::write(&cfg, format!("INIT Init\nNEXT Next\n{config}\n")).unwrap();
     fs::write(&input, log.to_string()).unwrap();
+    let mut refusals = Vec::new();
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let output = run(&[
             "conform",
@@ -84,6 +87,7 @@ fn check_with(
         .collect::<Vec<_>>());
         let report = json(&output);
         let (engine, code) = match (backend, compilation) {
+            (_, Compilation::Refused) => (None, 1),
             ("interp", _) => (Some("interp"), exit),
             (AUTO_COLD, Compilation::Complete) => (Some("jit"), exit),
             (AUTO_COLD, _) => (Some("interp"), exit),
@@ -120,10 +124,17 @@ fn check_with(
             ] {
                 assert!(report.get(key).is_none(), "{key} survived a stop: {report}");
             }
+            refusals.push((report["error"].clone(), report["notes"].clone()));
             continue;
         }
         assert_eq!(report["observations"], log.as_array().unwrap().len());
         verify(&report);
+    }
+    if matches!(compilation, Compilation::Refused) {
+        assert!(
+            refusals.windows(2).all(|w| w[0] == w[1]),
+            "{model}: {refusals:?}"
+        );
     }
 }
 
@@ -442,7 +453,48 @@ fn a_spec_reading_its_trace_stops_rather_than_seeing_one_state() {
             body,
             config,
             log,
-            Compilation::Unsupported,
+            Compilation::Refused,
+            1,
+            |_| unreachable!(),
+        );
+    }
+}
+
+#[test]
+fn constructs_matching_cannot_answer_are_refused_even_where_unreached() {
+    // a compiled engine that never evaluates the construct must still refuse what the
+    // interpreter refuses, rather than answer the log
+    for (body, config, log) in [
+        (
+            "VARIABLE x\nInit == x = 0\nNext == FALSE /\\ x' = 0\nSeen == x = 1",
+            "_POSSIBLE Seen",
+            json!([{"x":0}]),
+        ),
+        (
+            "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nBound == FALSE\nSeen == x = 1",
+            "CONSTRAINT Bound\n_POSSIBLE Seen",
+            json!([{"x":0}]),
+        ),
+        (
+            "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == IF FALSE THEN PickSuccessor(TRUE) ELSE TRUE",
+            "ACTION_CONSTRAINT Keep",
+            json!([{"x":0},{"x":1}]),
+        ),
+        (
+            "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == IF FALSE THEN Len(Trace) <= 1 ELSE TRUE",
+            "INVARIANT Inv",
+            json!([{"x":0},{"x":1}]),
+        ),
+    ] {
+        check_with(
+            Setup {
+                modules: &["Sequences", "TLCExt"],
+                flags: &[],
+            },
+            body,
+            config,
+            log,
+            Compilation::Refused,
             1,
             |_| unreachable!(),
         );
