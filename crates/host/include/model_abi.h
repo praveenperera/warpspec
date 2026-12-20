@@ -210,9 +210,11 @@ typedef struct {
     void (*install)(void *ctx, const ws_runtime *runtime);
     /* required: replays what Init printed and set; called once, before the search */
     void (*start)(void *ctx);
-    bool one_worker; /* the search must run on one worker, as the model writes registers */
-    /* version 12: the model prints with Print or PrintT as it searches, so one worker checks
-       in TLC's order; Init's prints alone, which start records, leave it false */
+    /* the search runs on one worker, as it writes TLC's registers or draws; Init's writes,
+       which start records, and the search's reads and prints leave it false */
+    bool one_worker;
+    /* version 12: the model prints with Print or PrintT, in Init or as it searches, so one
+       worker checks in TLC's order */
     bool prints;
     /* version 19: startup seeds precede Init, Next effect ids are positive and
        increase in action order; check effects are zero or above the last cut */

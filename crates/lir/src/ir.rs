@@ -1211,9 +1211,11 @@ pub struct Meta {
     /// Whether the model calls the checker's runtime ([`HostFn`]), with `rt_start` replaying
     /// what Init printed and set
     pub runtime: bool,
-    /// Whether the search must serialize register accesses, draws or prints
+    /// Whether the search runs on one worker, as the model writes TLC's registers or draws as
+    /// it searches; Init's writes, and the search's reads and prints, leave it false
     pub one_worker: bool,
-    /// Whether the model prints with Print or PrintT, so one worker checks in TLC's order
+    /// Whether the model prints with Print or PrintT, in Init or as it searches, so one worker
+    /// checks in TLC's order
     #[serde(default)]
     pub prints: bool,
     /// Effects evaluated again when TLC recovers a behavior

@@ -46,7 +46,8 @@ pub struct RecoveryEffects {
 /// What a driver reads about a model that runs TLC's runtime operators
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeMeta {
-    /// The search must serialize register accesses, draws or prints
+    /// The search runs on one worker, as the model writes TLC's registers or draws as it
+    /// searches; Init's writes, and the search's reads and prints, leave it false
     pub one_worker: bool,
     /// The model prints with Print or PrintT, so one worker checks in TLC's order
     pub prints: bool,
@@ -146,10 +147,20 @@ enum ActionReplay {
     Unplaced,
 }
 
+/// An input a numbered site consumed while expanding one state. Unnumbered (0) reads and
+/// draws happen afresh on each evaluation, as an invariant's do, so no expansion saves them
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Observation {
     Register { fx: u64, key: i64, value: Option<i64> },
     Draw { fx: u64, bound: NonZeroU32, index: u32 },
+}
+
+impl Observation {
+    fn fx(self) -> u64 {
+        match self {
+            Observation::Register { fx, .. } | Observation::Draw { fx, .. } => fx,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -439,17 +450,27 @@ impl ExpansionReads {
         Self { level: level(), reads: worker(|w| w.reads.clone()) }
     }
 
-    /// Rebuild this expansion with no visible effects, refusing any unsaved input
+    /// Rebuild this expansion with no visible effects, refusing any unsaved input. Each
+    /// numbered site sees what it saw in the search, whichever slots the rebuild walks and in
+    /// whatever order; a site that consumes another input than it saved, or one never saved,
+    /// makes the rebuild `None`
     pub fn replay<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
         rehearse(|| {
             expand_begin();
             worker(|w| {
                 w.level = Some(self.level);
+                // a rebuild nested in a recovery's action cut still rebuilds the whole expansion
+                w.cut = ActionReplay::Search;
                 w.inputs = Inputs::Saved(self.clone());
             });
             let result = run();
             worker(|w| matches!(w.inputs, Inputs::Saved(_))).then_some(result)
         })
+    }
+
+    /// What site `fx` consumed in the search; numbered sites consume once per expansion
+    fn at(&self, fx: u64) -> Option<Observation> {
+        self.reads.iter().copied().find(|o| o.fx() == fx)
     }
 }
 
@@ -457,16 +478,20 @@ impl ExpansionReads {
 /// the slots that share it see alike, and afresh for 0
 fn read(fx: u64, i: i64) -> Option<i64> {
     worker(|w| {
-        let lookup = |obs: &Observation| match *obs {
+        if fx == 0 { return current(w, i); }
+        let seen = w.reads.iter().find_map(|o| match *o {
             Observation::Register { fx: n, key, value } if (n, key) == (fx, i) => Some(value),
-            _ => None,
-        };
-        if fx != 0 && let Some(v) = w.reads.iter().find_map(lookup) { return v; }
+            Observation::Register { .. } | Observation::Draw { .. } => None,
+        });
+        if let Some(v) = seen { return v; }
         let v = match &w.inputs {
             Inputs::Live => current(w, i),
-            Inputs::Saved(saved) => match saved.reads.get(w.reads.len()).and_then(lookup) {
-                Some(v) => v,
-                None => { w.inputs = Inputs::Missing; return None; }
+            Inputs::Saved(saved) => match saved.at(fx) {
+                Some(Observation::Register { key, value, .. }) if key == i => value,
+                Some(Observation::Register { .. } | Observation::Draw { .. }) | None => {
+                    w.inputs = Inputs::Missing;
+                    return None;
+                }
             },
             Inputs::Missing => return None,
         };
@@ -498,30 +523,40 @@ pub fn set_draw_source(source: impl FnMut(NonZeroU32) -> u32 + 'static) {
 }
 
 /// Draw once per numbered site, or return `u32::MAX` for an unavailable element
-/// (empty set, missing stream or missing replay input)
+/// (empty set, missing stream or missing replay input). A rebuild ([`ExpansionReads::replay`])
+/// gives a numbered site the index it drew in the search, and refuses an unnumbered draw, a
+/// site that saved none, or one that draws from a set of another size, an empty one included
 pub extern "C" fn draw(fx: u64, bound: u32) -> u32 {
-    let Some(bound) = NonZeroU32::new(bound) else { return u32::MAX };
+    let bound = NonZeroU32::new(bound);
     worker(|w| {
-        let lookup = |obs: &Observation| match *obs {
-            Observation::Draw { fx: n, bound: size, index } if n == fx && size == bound => Some(index),
-            _ => None,
-        };
-        if fx != 0 && let Some(index) = w.reads.iter().find_map(lookup) { return index; }
-        let index = match &w.inputs {
-            Inputs::Saved(saved) => match saved.reads.get(w.reads.len()).and_then(lookup) {
-                Some(index) => index,
-                _ => { w.inputs = Inputs::Missing; return u32::MAX; }
+        let seen = w.reads.iter().find_map(|o| match *o {
+            Observation::Draw { fx: n, bound: size, index } if fx != 0 && n == fx && Some(size) == bound => Some(index),
+            Observation::Register { .. } | Observation::Draw { .. } => None,
+        });
+        if let Some(index) = seen { return index; }
+        let (bound, index) = match &w.inputs {
+            Inputs::Saved(saved) => match (saved.at(fx), bound) {
+                (Some(Observation::Draw { bound: size, index, .. }), Some(bound)) if size == bound => (bound, index),
+                // the search met the same empty set here and drew nothing
+                (None, None) => return u32::MAX,
+                (Some(Observation::Register { .. } | Observation::Draw { .. }) | None, Some(_) | None) => {
+                    w.inputs = Inputs::Missing;
+                    return u32::MAX;
+                }
             },
-            Inputs::Live if muted() == Mute::Off && w.recording.is_none() => {
-                if w.draws.is_none() || !w.fresh(fx) { return u32::MAX; }
+            Inputs::Live => {
+                let Some(bound) = bound else { return u32::MAX };
+                if muted() != Mute::Off || w.recording.is_some() || w.draws.is_none() || !w.fresh(fx) { return u32::MAX; }
                 let index = w.draws.as_mut().expect("a live draw source")(bound);
                 if index >= bound.get() { return u32::MAX; }
                 committed();
-                index
+                (bound, index)
             }
-            Inputs::Live | Inputs::Missing => return u32::MAX,
+            Inputs::Missing => return u32::MAX,
         };
-        w.reads.push(Observation::Draw { fx, bound, index });
+        if fx != 0 {
+            w.reads.push(Observation::Draw { fx, bound, index });
+        }
         index
     })
 }
@@ -1297,7 +1332,8 @@ mod tests {
             pr_end(token, true);
             assert_eq!(reg_get(1, 1), before);
             assert_eq!(draw(2, 10), first);
-            (before, first, reg_get(0, 1), draw(0, 10))
+            // an unnumbered read sees this expansion's write, afresh each time
+            (before, first, reg_get(0, 1))
         };
         let (result, log) = PrintLog::collect(true, || {
             let result = run();
@@ -1305,17 +1341,67 @@ mod tests {
             reg_set(true, 0, 1, 77);
             let n = effects();
             assert_eq!(saved.replay(run), Some(result));
+            // a site that reads another register, draws from a set of another size (an empty
+            // one included), consumes another kind of input or saved none diverges
             assert_eq!(saved.replay(|| reg_get(1, 2)), None);
-            assert_eq!(saved.replay(|| draw(2, 10)), None);
+            assert_eq!(saved.replay(|| draw(2, 11)), None);
+            assert_eq!(saved.replay(|| draw(2, 0)), None);
+            assert_eq!(saved.replay(|| draw(1, 10)), None);
+            assert_eq!(saved.replay(|| reg_get(2, 1)), None);
+            assert_eq!(saved.replay(|| draw(7, 0)), Some(u32::MAX));
+            // no unnumbered draw is saved, so a rebuild cannot make one
+            assert_eq!(saved.replay(|| draw(0, 10)), None);
+            // each numbered site sees what it saw, whichever slots the rebuild walks first
+            assert_eq!(saved.replay(|| (reg_get(5, 1), draw(2, 10), reg_get(1, 1))), Some((5, 2, 4)));
+            // a rebuild inside a recovery's action cut still does every write of the expansion
+            let cut = worker(|w| std::mem::replace(&mut w.cut, ActionReplay::Through(0)));
+            assert_eq!(saved.replay(run), Some(result));
+            worker(|w| w.cut = cut);
             assert_eq!(effects(), n);
             assert_eq!(reg_get(0, 1), 77);
-            assert_eq!(draw(0, 10), 6);
+            assert_eq!(draw(0, 10), 9);
             result
         });
-        assert_eq!(result, (4, 2, 5, 9));
+        assert_eq!(result, (4, 2, 5));
         assert_eq!(log.into_lines(), ["4  5"]);
         begin();
         assert_eq!(draw(1, 10), u32::MAX);
+    }
+
+    #[test]
+    fn unnumbered_reads_between_slots_are_not_saved() {
+        begin();
+        set_thread_level(None);
+        set_level(2);
+        reg_set(true, 0, 1, 4);
+        // slot 1, an invariant checked inline, then slot 2, as `successors` runs them
+        let search = |inline: bool| {
+            expand_begin();
+            let a = reg_get(1, 1);
+            let checked = inline.then(|| reg_get(0, 1));
+            let b = reg_get(2, 1);
+            (a, checked, b)
+        };
+        assert_eq!(search(true), (4, Some(4), 4));
+        let saved = ExpansionReads::current();
+        assert_eq!(saved.reads, [
+            Observation::Register { fx: 1, key: 1, value: Some(4) },
+            Observation::Register { fx: 2, key: 1, value: Some(4) },
+        ]);
+        // a pruned successor's walk that skips the inline check reads what the search did
+        search(false);
+        assert_eq!(ExpansionReads::current(), saved);
+        // a kept state's build walks slot 2 alone
+        assert_eq!(saved.replay(|| reg_get(2, 1)), Some(4));
+        assert_eq!(saved.replay(|| search(true)), Some((4, Some(4), 4)));
+        // invariant checks outside any expansion leave nothing behind
+        expand_begin();
+        set_draw_source(|_| 1);
+        for _ in 0..1000 {
+            assert_eq!(reg_get(0, 1), 4);
+            assert_eq!(draw(0, 10), 1);
+        }
+        assert!(ExpansionReads::current().reads.is_empty());
     }
 
     #[test]

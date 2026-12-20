@@ -770,29 +770,46 @@ fn main() {
     }
 }
 
-#[test]
-fn prints_alone_require_an_ordered_worker() {
+/// Specs whose search prints or reads the registers Init set, but writes none. TLC 2026.11.28
+/// with one worker answers each alike: Inv fails on x = 2 (exit 12) with 3 states generated,
+/// 3 distinct, depth 3, and the trace x = 0, 1, 2; a spec that prints prints "init", 3 and 4
+/// as it searches, and again each time it rebuilds the trace
+const PRINTS: &str = r#"---- MODULE PrintSteps ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ PrintT("init")
+Next == x < 3 /\ PrintT(x + 3) /\ x' = x + 1
+Inv == x < 2
+====
+"#;
+
+const PRINT_READS: &str = r#"---- MODULE PrintReads ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(1, 3) /\ PrintT("init")
+Next == x < 3 /\ PrintT(x + TLCGet(1)) /\ x' = x + 1
+Inv == x < 2
+====
+"#;
+
+const READS: &str = r#"---- MODULE ReadOnly ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(1, 3)
+Next == x < 3 /\ x' = x + TLCGet(1) - 2
+Inv == x < 2
+====
+"#;
+
+/// The verdict module's runtime metadata for `tla`: whether it calls the runtime, runs on one
+/// worker and prints
+fn runtime_flags(dir: &std::path::Path, name: &str, tla: &str, cfg: &str) -> (bool, bool, bool) {
     use warpspec_gen::pipeline::{
         self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, EffectGrant,
     };
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
-    let dir = tempfile::tempdir().unwrap();
-    let (spec, config) = write_spec(
-        dir.path(),
-        "PrintOnly",
-        r#"---- MODULE PrintOnly ----
-EXTENDS Naturals, TLC
-VARIABLE x
-Init == x = Print(Print("left", 2), Print("right", 0))
-Next == \/ PrintT(4) /\ x' = 1 /\ x' = 2
-        \/ PrintT(5) /\ x' = 2
-        \/ PrintT(6) /\ UNCHANGED x
-Keep == x < 2
-====
-"#,
-        "INIT Init\nNEXT Next\nCONSTRAINT Keep\n",
-    );
+    let (spec, config) = write_spec(dir, name, tla, cfg);
     let snapshot = startup(
         &spec,
         &config,
@@ -812,12 +829,110 @@ Keep == x < 2
         pipeline::compile(&input, CompileOptions::default())
     };
     for target in [CompileTarget::Cpu(EffectGrant::Denied), CompileTarget::Gpu] {
-        assert!(compile(target).is_err());
+        assert!(compile(target).is_err(), "{name}");
     }
     let package = compile(CompileTarget::Cpu(EffectGrant::Runtime)).unwrap();
     let CompiledArtifact::Verdict(m) = package.artifact() else {
         panic!("expected a verdict module")
     };
-    assert!(m.meta.runtime && m.meta.one_worker && m.meta.prints);
-    assert_eq!(m.meta.init_generated, 1);
+    (m.meta.runtime, m.meta.one_worker, m.meta.prints)
+}
+
+/// A search that prints, or whose only writes are Init's, is not declared as one that writes
+/// registers: only a search write serializes the workers
+#[test]
+fn prints_and_init_writes_leave_the_search_parallel() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (name, tla, cfg, flags) in [
+        (
+            "PrintOnly",
+            r#"---- MODULE PrintOnly ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = Print(Print("left", 2), Print("right", 0))
+Next == \/ PrintT(4) /\ x' = 1 /\ x' = 2
+        \/ PrintT(5) /\ x' = 2
+        \/ PrintT(6) /\ UNCHANGED x
+Keep == x < 2
+====
+"#,
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\n",
+            (true, false, true),
+        ),
+        ("PrintSteps", PRINTS, cfg, (true, false, true)),
+        (
+            "InitWrites",
+            r#"---- MODULE InitWrites ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(1, 3) /\ PrintT("init")
+Next == x < 3 /\ x' = x + 1
+====
+"#,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (true, false, true),
+        ),
+        (
+            "SearchWrites",
+            r#"---- MODULE SearchWrites ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ TLCSet(1, x) /\ x' = x + 1
+====
+"#,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (true, true, false),
+        ),
+    ] {
+        assert_eq!(runtime_flags(dir.path(), name, tla, cfg), flags, "{name}");
+    }
+}
+
+/// Every CPU backend gives TLC's verdict, counts, trace and prints for a search that prints or
+/// reads registers without writing one, or stops with no part of an answer
+#[test]
+fn prints_and_reads_answer_as_tlc_or_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let xs = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+        v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a trace: {v}"))
+            .iter()
+            .map(|s| s["vars"]["x"].clone())
+            .collect()
+    };
+    let printed: Vec<&str> = ["\"init\"", "3", "4"].repeat(3);
+    for (name, tla, prints) in [
+        ("PrintSteps", PRINTS, printed.clone()),
+        ("PrintReads", PRINT_READS, printed),
+        ("ReadOnly", READS, vec![]),
+    ] {
+        let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            let (code, v) = check(&tla, &cfg, backend, &["--threads".into(), "1".into()]);
+            if matches!(backend, AUTO_COLD | "interp") {
+                assert_eq!(code, Some(12), "{name} {backend}: {v}");
+                assert_eq!(v["result"], "violation", "{name} {backend}: {v}");
+                assert_eq!(counts(&v), (3, 3, 3), "{name} {backend}: {v}");
+                assert_eq!(xs(&v), [0, 1, 2], "{name} {backend}: {v}");
+                assert_eq!(
+                    v["prints"],
+                    serde_json::json!(prints),
+                    "{name} {backend}: {v}"
+                );
+            } else {
+                // the compiled backends do not run these effects yet
+                assert_eq!(code, Some(1), "{name} {backend}: {v}");
+                assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+                assert!(
+                    v["stats"].is_null() && v["trace"].is_null(),
+                    "{name} {backend}: {v}"
+                );
+                assert_eq!(v["prints"], serde_json::json!([]), "{name} {backend}: {v}");
+            }
+        }
+    }
 }

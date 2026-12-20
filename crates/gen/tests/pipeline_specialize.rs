@@ -1210,11 +1210,14 @@ fn init_disjunction_of_register_writes_forks_only_before_assignment() {
         (r"(TLCSet(1, 3) \/ TLCSet(1, 4)) /\ x = 0", 2, 3, 4),
         (r"x = 0 /\ (TLCSet(1, 3) \/ TLCSet(1, 4))", 1, 2, 3),
     ] {
-        for (next, one_worker, expected_prints) in [
-            ("UNCHANGED x", false, vec![]),
-            (r"TLCSet(2, 7) /\ UNCHANGED x", true, vec![]),
+        // only a search that writes registers serializes the workers: Init's writes finish
+        // before they start, and a read or a print leaves the registers as Init left them
+        for (next, one_worker, prints, expected_prints) in [
+            ("UNCHANGED x", false, false, vec![]),
+            (r"TLCSet(2, 7) /\ UNCHANGED x", true, false, vec![]),
             (
                 r"PrintT(TLCGet(1)) /\ UNCHANGED x",
+                false,
                 true,
                 vec![vec![last.to_string()]],
             ),
@@ -1237,7 +1240,11 @@ Next == {next}
             );
             let m = verdict(&ran);
             assert!(m.meta.runtime);
-            assert_eq!(m.meta.one_worker, one_worker, "{next}");
+            assert_eq!(
+                (m.meta.one_worker, m.meta.prints),
+                (one_worker, prints),
+                "{next}"
+            );
             assert_eq!(passed(&ran), (1, generated));
             assert_eq!(
                 ran.core.as_ref().map(|c| c.init_alternatives),
@@ -2933,6 +2940,55 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     for (name, p, want) in cases {
         assert_eq!(verify_program(p).err(), Some(want), "{name}");
     }
+    // an invariant may read a register afresh on each check, but never print or write one:
+    // TLC does those on every check, which no numbered effect or trace recovery replays
+    let state = EffectSite {
+        phase: EffectPhase::State,
+        number: None,
+    };
+    let checked = |stmts: Vec<Stmt>| {
+        let mut p = program(vec![], vec![Sort::Int, Sort::Int], keep(x.clone()));
+        p.invariants
+            .push(warpspec_gen::pipeline::core_ir::Invariant {
+                index: 0,
+                property: "Inv".into(),
+                name: "Inv".into(),
+                source: warpspec_sema::hir::Expr::bool(true).id(),
+                scope: Default::default(),
+                body: Block {
+                    stmts,
+                    end: End::Yield(yes.clone()),
+                },
+            });
+        verify_program(p).err()
+    };
+    for effect in [
+        Effect::PrintT { value: one.clone() },
+        Effect::WriteRegister {
+            key: warpspec_sema::startup::StartupRegister::Index(1),
+            value: one.clone(),
+        },
+    ] {
+        assert_eq!(
+            checked(vec![Stmt::Effect {
+                effect: effect.clone(),
+                site: state
+            }]),
+            Some(CoreVerifyError::StateEffect),
+            "{effect:?}"
+        );
+    }
+    assert_eq!(
+        checked(vec![Stmt::Let {
+            dst: TempId(1),
+            sort: Sort::Int,
+            def: Def::ReadRegister {
+                key: warpspec_sema::startup::StartupRegister::Index(1),
+                site: state,
+            },
+        }]),
+        None
+    );
     // the same frame with a guarded division and a numbered print verifies
     let ok = program(
         vec![

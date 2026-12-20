@@ -74,6 +74,9 @@ pub enum CoreVerifyError {
         expected: EffectPhase,
         found: EffectPhase,
     },
+    /// A print or register write in an invariant or the VIEW, which TLC does on every check of
+    /// a state: neither the runtime's numbered effects nor a trace's recovery replays it
+    StateEffect,
     /// A successor effect whose number is not the next in walk order, or a number where the
     /// runtime counts none
     EffectNumber {
@@ -501,6 +504,9 @@ impl Verifier<'_> {
                     }
                 }
                 Stmt::Effect { effect, site } => {
+                    if r == Region::State {
+                        return Err(CoreVerifyError::StateEffect);
+                    }
                     match effect {
                         super::Effect::Print { label, value } => {
                             self.operand(label)?;
