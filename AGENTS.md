@@ -1,31 +1,70 @@
 # Agent notes for warpspec
 
-warpspec must give TLC's verdict, counts and trace, or stop with an error. It must never
-answer differently from TLC. These rules come from soundness bugs that a fix in one
-place left open somewhere else.
+WarpSpec must produce a sound answer for every supported input or stop without an answer.
+Match TLC's verdict, counts, execution errors, observable model effects and counterexample
+contract except where a documented TLC soundness bug (recorded in
+`docs/tlc-compatibility.md`) or the documented integer policy applies (all modes check
+runtime `+`, `-`, `*`, unary `-` and `\div` against TLC's 32-bit signed range; `--tlc-ints`
+and `warpspec tlc` also encode open integer bounds to TLC's 32-bit limits, report numerals
+outside that range in loaded modules with TLC's `TLC can't handle a number this big` error,
+and report oversized cfg integers with TLC's general error, both exit 255; see
+`docs/cli.md` and `docs/architecture.md`). Never copy a known TLC soundness bug for parity;
+do not extend the deprecated legacy `--unsafe-symmetry-liveness` /
+`SymmetryLiveness::Orbits` path (scheduled for removal from verdict paths).
 
 ## TLC compatibility boundary
 
-- Aim for TLA+ correctness first and trustworthy drop-in `warpspec tlc` parity for
-  supported inputs (configuration resolution, evaluation errors, exit codes, counts,
-  counterexamples, and observable effects of supported operators).
-- Exercise judgment before chasing obscure TLC quirks. Implement a stable rule once when
-  it covers a whole class of inputs; do not emulate fragile Java internals (object
-  identity, shared lazy-set cache mutation, or obscure diagnostic replay) solely to
-  support a contrived case.
-- When a backend cannot establish parity cleanly, decline before producing an answer.
-  Automatic selection may fall back to another backend that can; if none can, return
-  `Stop::Unsupported` with exit 1 and no answer.
+Classify every TLC difference before changing code or test expectations:
+
+1. **Supported semantics and CLI behavior.** Implement one stable rule for the class.
+   Include configuration resolution, evaluation order, documented user-facing CLI limits
+   (such as `-maxSetSize`, `-depth`, and `-deadlock`), tool frames, exit codes and
+   observable model effects.
+2. **Java implementation accidents.** Refuse the smallest affected operation and
+   conditions, except where the bounded interpreter compatibility rule below applies. Do
+   not add new code reproducing shared cache mutation, Java object identity, incidental
+   hash or sort traversal that changes model-visible results, accidental JVM crashes or
+   diagnostic re-execution solely for parity. Existing legacy Java-order and crash
+   emulations already on `master` (such as OpenJDK `System.getenv()` order in
+   `warpspec-sema`, Java TimSort in `warpspec-tlc-value` and `warpspec-interp`, SANY
+   `Hashtable` symbol order in `warpspec-syntax`, lazy-set source/cache tracking in
+   `warpspec-tlc-value`, oversized cfg integer general-error exit 255 under `--tlc-ints`,
+   and legacy `StackOverflowError`/`ClassCastException` paths in `warpspec-interp`) are
+   frozen: do not expand them into new compiler features, and replace accidental crash
+   emulations with narrow typed refusals as those areas are updated.
+3. **Known TLC soundness bugs and artificial implementation limits.** Compute the
+   mathematically sound result where supported; otherwise refuse. Artificial limits are
+   JVM or TLC implementation ceilings (such as TLC's integer overflow when sizing temporal
+   formulas in `Github742`, or TLC's 32-bit numeral limit when `--tlc-ints` is off), not
+   documented CLI flags. Record every confirmed TLC soundness bug's affected inputs,
+   observed TLC behavior, independent correctness evidence and required WarpSpec result in
+   `docs/tlc-compatibility.md`. The known wrong TLC answer must fail verification.
+4. **Non-semantic differences.** Ignore arbitrary choices between valid counterexamples,
+   JVM diagnostic wording and formatting details outside the supported CLI contract.
+   Validate the selected witness and all observable model effects.
+
+- Do not refuse valid TLA+ specs that TLC accepts properly. Reserve top-level
+  `Stop::Unsupported` refusals for genuinely unsupported features, Java implementation
+  accidents where parity depends on fragile JVM internals, or known unsound TLC paths
+  where a sound answer cannot yet be produced. When a compiled backend cannot establish
+  soundness and compatibility cleanly, decline before producing any answer or effect and
+  let automatic selection fall back to the interpreter whenever it can answer cleanly;
+  return `Stop::Unsupported` with exit 1 and no answer only when no backend can answer
+  soundly.
+- Keep Java object identity, mutable cache history and normalization history out of
+  compiler analysis and lowering. The interpreter may retain a bounded compatibility rule
+  for a demonstrated model-visible requirement; refuse when correctness depends on
+  uncertain implementation history.
 - Keep intentional refusals narrow to the uncertain operation and conditions so ordinary
   uses stay supported. Never infer safety from a canonical value, an absent search effect,
-  or missing analysis information, and never classify internal defects as intentional
-  refusals.
+  or missing analysis information.
+- A Java exception class or exit code alone does not establish a semantic requirement.
+  Distinguish supported evaluation errors from JVM failures.
+- Never classify compiler defects, invalid claims, protocol failures, failed writes or
+  missing evidence as intentional refusals.
 - Every intentional refusal needs a typed reason, a regression test, a neighboring
   supported case, and documentation. When a correctness-vs-quirk judgment call is unclear,
   get an independent architectural second opinion before committing to brittle emulation.
-- A documented divergence in verdict, exit code, counts, trace, or supported model effects
-  is still a soundness defect; only differences outside the compatibility contract (such
-  as JVM stack formatting or progress timing) are acceptable.
 
 ## Backend parity
 
@@ -72,13 +111,17 @@ place left open somewhere else.
 
 - Keep `tests/soundness_audit.rs` (one module per bug class) green, including
   `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include a cold default check with tier 0
-  on (`AUTO_COLD`), since tier 0's verdict is final there: never turn tier 0 off for it. A new soundness bug gets a case there on both CPU
-  backends, with TLC's verdict, confirmed with a TLC jar where one is available.
+  on (`AUTO_COLD`), since tier 0's verdict is final there: never turn tier 0 off for it.
+  A new soundness bug gets a case there on both CPU backends, with the required sound
+  result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC
+  soundness bug, the sound result plus a check that rejects TLC's wrong answer.
 - During a PR, run only the `soundness_audit` modules the change touches, with a filter
   (`cargo test --test soundness_audit <module>`). Never run the unfiltered suite per PR: it
   takes 40+ minutes and belongs to the release gate. The harness refuses an unfiltered run
   unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
-- Assert exit codes, counts and traces, not just "no error".
+- Assert the required verdict, exit code, counts and witness validity, not just "no error".
+  Require an exact witness where the supported execution order determines it; accept any
+  valid witness for a documented arbitrary tie.
 - Assert typed metadata (such as `CoreProgram.sites` and `GenMeta.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
 - Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
@@ -87,15 +130,21 @@ place left open somewhere else.
   produced it.
 - Before implementing a TLC-semantics fix or changing a test expectation, run a minimal repro
   through `cargo xtask tlc probe` against `tools/tla2tools.jar` so exit code, counts and
-  formatted output are confirmed first.
+  formatted output are confirmed first. A TLC probe establishes what the tested TLC version
+  did; it does not establish mathematical correctness. Investigate conflicts with TLA+
+  semantics before adopting the result. Missing output, timeouts and JVM failures provide no
+  verdict evidence.
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
   formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`
-  on `SpecProcessor`, `Liveness`, `LiveCheck`, etc.) and implement either TLC's whole rule
-  or a complete, narrow refusal rule for that bug class rather than special-casing a
-  single AST shape.
+  on `SpecProcessor`, `Liveness`, `LiveCheck`, etc.). For supported semantics (category 1),
+  implement TLC's whole rule or a complete, narrow refusal rule for that bug class rather
+  than special-casing a single AST shape. For a documented TLC soundness bug (category 3),
+  compute the sound result or refuse narrowly—never copy TLC's bug.
 - Keep `xtask/src/fuzz/templates.rs` (`Template::ADVERSARIAL`, including `temporal`)
-  covering every soundness bug class so differential fuzzing exercises each class against TLC.
+  covering every soundness bug class so differential fuzzing exercises each class against
+  TLC (or its recorded sound result in `docs/tlc-compatibility.md` for documented TLC
+  soundness bugs).
 
 ## Before a release
 
@@ -105,15 +154,19 @@ place left open somewhere else.
 - Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/18` for
   each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
 - Compare against the previous release on the corpus under both the default backend and
-  `--cpu-backend jit`. No verdict, count or trace may get worse.
+  `--cpu-backend jit`. No verdict, count or trace may get worse (replacing a documented TLC
+  soundness-bug verdict with the sound result is an improvement, not a regression).
 - Run the representation × storage × feature cross-product: packed, interned and sparse
   values, under exact, `--compact` and `--spill`, with `SYMMETRY`, `VIEW`, `CONSTRAINT`,
   liveness and `--tlc-ints` (`cargo test --test cross_product`, whose TLC answers
-  `CROSS_PRODUCT_BLESS=1` rewrites from a TLC jar).
+  `CROSS_PRODUCT_BLESS=1` rewrites from a TLC jar; never re-bless a documented TLC
+  soundness-bug case with TLC's wrong answer).
 - Run differential fuzzing (`cargo xtask fuzz diff` on both the random generator and every
   `Template::ADVERSARIAL` family including `temporal`, the sharded stock FuzzTLA matrix in
-  `.github/workflows/fuzztla-matrix.yml`, and `crates/lir/tests/diff_fuzz`). Check that a GPU
-  run filling its fingerprint table stops with `ERR_TABLE_FULL` in under 15 s.
+  `.github/workflows/fuzztla-matrix.yml`, and `crates/lir/tests/diff_fuzz`). Documented TLC
+  soundness-bug cases must verify against their recorded sound result rather than TLC's
+  wrong answer. Check that a GPU run filling its fingerprint table stops with
+  `ERR_TABLE_FULL` in under 15 s.
 - Check performance and peak RSS on fixed hardware against the previous release. Send
   GPU work through the homebased queue.
 - Smoke-test the single release binary on a machine without `cargo`.
