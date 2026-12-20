@@ -23,7 +23,6 @@ use color_eyre::eyre::{Context, Result, eyre};
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use warpspec_abi::{GENERATION_STOP_HINT, UNSETTLED_DFID_ORDER, UNSETTLED_REPLAY};
 
 use super::corpus::Verdict;
 use crate::util::{self, Waited};
@@ -213,34 +212,36 @@ impl Outcome {
                     message: message(),
                 },
             },
-            "stopped" => match error.stopped(i32::from(report.exit_code)) {
-                Stopped::Encoding | Stopped::InitEncoding => {
-                    Self::EncodingStop { message: message() }
-                }
-                Stopped::Rejected => Self::Rejected {
-                    exit: report.exit_code,
-                    message: message(),
-                },
-                Stopped::Unsupported | Stopped::Unsettled => Self::Refused {
-                    reason: Refusal::Unsupported,
-                    message: message(),
-                },
-                Stopped::Capacity => Self::Refused {
-                    reason: Refusal::Capacity,
-                    message: message(),
-                },
-                Stopped::Fault => Self::Fault {
-                    kind: if error.kind == "generation" {
-                        "generator".into()
-                    } else {
-                        error.kind.clone()
-                    },
-                    message: message(),
-                },
-            },
+            "stopped" => Self::from_stop(&error, report.exit_code),
             other => Self::Fault {
                 kind: "output".into(),
                 message: format!("unknown result {other:?}"),
+            },
+        }
+    }
+
+    /// The outcome of a stop warpspec reported as `error`, exiting `exit`: one rule for its
+    /// JSON report and the stop line `warpspec tlc` prints
+    fn from_stop(error: &ReportError, exit: u8) -> Self {
+        let message = one_line(error.message.as_deref().unwrap_or(""));
+        match error.stopped(i32::from(exit)) {
+            Stopped::Encoding | Stopped::InitEncoding => Self::EncodingStop { message },
+            Stopped::Rejected => Self::Rejected { exit, message },
+            Stopped::Unsupported | Stopped::Unsettled => Self::Refused {
+                reason: Refusal::Unsupported,
+                message,
+            },
+            Stopped::Capacity => Self::Refused {
+                reason: Refusal::Capacity,
+                message,
+            },
+            Stopped::Fault => Self::Fault {
+                kind: if error.kind == "generation" {
+                    "generator".into()
+                } else {
+                    error.kind.clone()
+                },
+                message,
             },
         }
     }
@@ -290,6 +291,13 @@ impl Outcome {
                 })
         };
 
+        // only stderr is warpspec's own; the model's prints go to stdout
+        if panicked(stderr) {
+            return Self::Fault {
+                kind: "process".into(),
+                message: first_error(),
+            };
+        }
         match status {
             Some(0) => match TLC_STATS.captures_iter(stdout).last() {
                 Some(caps) => match (caps[1].parse::<u64>(), caps[2].parse::<u64>()) {
@@ -340,15 +348,10 @@ impl Outcome {
                 message: first_error(),
             },
             Some(255) => {
-                // never mask an inconclusive encoding stop as an evaluation failure
+                // warpspec stops on its encoding with exit 1, so a 255 is always an evaluation
+                // error, whatever the model printed
                 let message = first_error();
-                let lower = combined.to_ascii_lowercase();
-                if init_outside_encoding(&combined)
-                    || lower.contains("encoding overflow")
-                    || lower.contains("encoding limit")
-                {
-                    Self::EncodingStop { message }
-                } else if combined.contains(INTEGER_TOO_BIG) {
+                if combined.contains(INTEGER_TOO_BIG) {
                     Self::EvalError {
                         exit: 255,
                         message: INTEGER_TOO_BIG.into(),
@@ -361,53 +364,20 @@ impl Outcome {
                 exit: code as u8,
                 message: first_error(),
             },
-            Some(1) => {
-                let msg = first_error();
-                let lower = combined.to_ascii_lowercase();
-                if init_outside_encoding(&combined) || lower.contains("encoding overflow") {
-                    Self::EncodingStop { message: msg }
-                } else if combined.trim().is_empty()
-                    || generator_crashed(&msg)
-                    || combined.contains("panicked at")
-                    || lower.contains("cargo build failed")
-                    || lower.contains("compiling the runner failed")
-                    || lower.contains("runner_stop")
-                    || lower.contains("runner printed no summary")
-                    || lower.contains("model library failed")
-                    || lower.contains("disagreed")
-                    || lower.contains("internal error")
-                {
+            Some(1) => match ReportError::from_text(stderr) {
+                Some(error) => Self::from_stop(&error, 1),
+                None => {
+                    let msg = first_error();
                     Self::Fault {
                         kind: "process".into(),
                         message: if msg.is_empty() {
                             "warpspec tlc exited 1 with no diagnostic".into()
                         } else {
-                            msg
+                            format!("warpspec tlc exited 1 without a stop line: {msg}")
                         },
                     }
-                } else if lower.contains("table full")
-                    || lower.contains("frontier full")
-                    || lower.contains("compact set full")
-                {
-                    Self::Refused {
-                        reason: Refusal::Capacity,
-                        message: msg,
-                    }
-                } else if is_explicit_tlc_refusal(&msg.to_ascii_lowercase())
-                    || generation_stop(&combined)
-                    || sound_runner_refusal(&msg)
-                {
-                    Self::Refused {
-                        reason: Refusal::Unsupported,
-                        message: msg,
-                    }
-                } else {
-                    Self::Fault {
-                        kind: "process".into(),
-                        message: format!("unrecognized warpspec tlc exit 1: {msg}"),
-                    }
                 }
-            }
+            },
             Some(code) => Self::Fault {
                 kind: "process".into(),
                 message: format!(
@@ -540,6 +510,9 @@ pub(super) struct ReportError {
     pub(super) message: Option<String>,
 }
 
+/// The first line of the trace warpspec prints when an invariant left its encoding
+const OVERFLOW_TRACE_PREFIX: &str = "Error: Encoding overflow ";
+
 pub(super) enum Stopped {
     Rejected,
     Encoding,
@@ -551,59 +524,71 @@ pub(super) enum Stopped {
 }
 
 impl ReportError {
+    /// The stop `warpspec check` and `warpspec tlc` print on stderr without `--json`: a
+    /// `<tag>: <message>` line, where the tag is a runner stop's reason or else the stop's
+    /// kind, with the message running to any `hint:` line, or the trace of an invariant that
+    /// left the encoding. Only blank lines and fallback notes may come before it; None where
+    /// the first other line is neither, as for a crash, a panic or an untagged diagnostic
+    pub(super) fn from_text(stderr: &str) -> Option<Self> {
+        use warpspec_abi::{StopKind, wire::StopTag};
+        let mut lines = stderr
+            .lines()
+            .skip_while(|l| l.trim().is_empty() || l.starts_with("note: "));
+        let first = lines.next()?;
+        // a run whose invariant left the encoding prints its trace instead, under this line
+        // (`crates/trace/src/render.rs`), with no stop line
+        if first.starts_with(OVERFLOW_TRACE_PREFIX) {
+            return Some(Self {
+                reason: None,
+                kind: StopKind::EncodingOverflow.as_wire().into(),
+                message: first.strip_prefix("Error: ").map(str::to_owned),
+            });
+        }
+        let (tag, first) = first.split_once(": ")?;
+        let tag = StopTag::from_text(tag)?;
+        let rest = lines.take_while(|l| !l.starts_with("hint: "));
+        let message = std::iter::once(first)
+            .chain(rest)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(Self {
+            message: Some(message),
+            kind: tag.kind().as_wire().into(),
+            reason: tag.reason(),
+        })
+    }
+
+    /// What the stop is, given the process's exit status. A stop exits with its kind's code
+    /// so a stop line or report beside any other exit is a crash
     pub(super) fn stopped(&self, exit: i32) -> Stopped {
         use warpspec_abi::{StopKind, wire::StopDisposition};
-        if self.kind == "encoding_overflow" {
-            return Stopped::Encoding;
+        let Some(kind) = StopKind::from_wire(&self.kind) else {
+            return Stopped::Fault;
+        };
+        if exit != i32::from(kind.exit_code()) {
+            return Stopped::Fault;
         }
-        match (StopKind::from_wire(&self.kind), self.reason) {
-            (Some(k @ (StopKind::Spec | StopKind::Config)), None)
-                if exit == i32::from(k.exit_code()) =>
-            {
-                Stopped::Rejected
-            }
-            (Some(StopKind::Generation), Some(StopDisposition::InitEncoding)) => {
-                Stopped::InitEncoding
-            }
+        match (kind, self.reason) {
+            (StopKind::EncodingOverflow, None) => Stopped::Encoding,
+            (_, Some(StopDisposition::Fault)) => Stopped::Fault,
+            (StopKind::Spec | StopKind::Config, None) => Stopped::Rejected,
+            (StopKind::Generation, Some(StopDisposition::InitEncoding)) => Stopped::InitEncoding,
             (
-                Some(StopKind::Generation | StopKind::Runner | StopKind::Usage),
+                StopKind::Generation | StopKind::Runner | StopKind::Usage,
                 Some(StopDisposition::Unsupported),
             ) => Stopped::Unsupported,
-            (Some(StopKind::Generation | StopKind::Runner), Some(StopDisposition::Unsettled)) => {
+            (StopKind::Generation | StopKind::Runner, Some(StopDisposition::Unsettled)) => {
                 Stopped::Unsettled
             }
-            (Some(StopKind::Capacity | StopKind::RecountLimit), None) => Stopped::Capacity,
+            (StopKind::Capacity | StopKind::RecountLimit, None) => Stopped::Capacity,
             _ => Stopped::Fault,
         }
     }
 }
 
-/// Whether a lowercased `warpspec tlc` exit-1 `Error:` line names an intentional refusal rather
-/// than an unexpected internal failure. Checked only on the primary error line (never `hint:`
-/// lines or rustc stderr) so internal engine disagreements and build failures always fault.
-fn is_explicit_tlc_refusal(lower_error_line: &str) -> bool {
-    [
-        "unsupported",
-        "not supported",
-        "does not support",
-        "is implemented by tlc in java",
-        "cannot lower",
-        "does not track",
-        "refused",
-        "too many states",
-        "exceeds limit",
-    ]
-    .iter()
-    .any(|needle| lower_error_line.contains(needle))
-}
-
-/// Whether `warpspec tlc`'s output marks its stop as the generator's: it prints
-/// [`GENERATION_STOP_HINT`] under every generation stop, whatever the generator's wording
-fn generation_stop(output: &str) -> bool {
-    output
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("hint:"))
-        .any(|h| h.trim() == GENERATION_STOP_HINT)
+/// Whether warpspec's own stderr shows a Rust panic: a crash, whatever stop it printed
+pub(super) fn panicked(stderr: &str) -> bool {
+    stderr.contains("panicked at")
 }
 
 /// A generation stop's message that is a Rust panic, signal termination, or silent exit:
@@ -621,26 +606,6 @@ pub(crate) fn generator_crashed(message: &str) -> bool {
         || message.contains(" __gen exited without a valid contract ")
         || message.contains(" __gen wrote a --meta-out record that does not parse")
         || message.contains(" __gen wrote ABI schema hash ")
-}
-
-/// A runner stop where warpspec declines to answer because it cannot tell what TLC would
-/// answer: whether TLC recovers or rebuilds the counterexample's earlier states (under VIEW or
-/// SYMMETRY with a CONSTRAINT), TLC's totals where the search stopped, a simulation whose
-/// constraint raised an error TLC checks in another order, a storage mode the cfg's VIEW
-/// rules out, what TLC's replay of a step whose invariant raised meets, or which failure TLC's
-/// depth-first search meets first. Every other runner stop, such as
-/// the compiled pipeline and the interpreter disagreeing or a runner that died, is a fault
-pub(crate) fn sound_runner_refusal(message: &str) -> bool {
-    (message.contains("whether TLC ") && message.contains(" is not known"))
-        || message.contains("warpspec cannot give TLC's totals where its search stopped")
-        || message.contains("so warpspec cannot answer as TLC does")
-        || message.contains("under the cfg's VIEW is not supported")
-        || message.contains("the model writes TLC's registers with TLCSet or draws with RandomElement as it searches, so each successor's CONSTRAINT and invariants must be checked as Next generates it")
-        || message == "TLCSet(\"exit\") is unsupported during search. The search stopped without a verdict."
-        || (message.starts_with("Invariant ")
-            && message.ends_with(" reached an unsupported runtime effect. The search stopped without a verdict."))
-        || message.contains(UNSETTLED_REPLAY)
-        || message.contains(UNSETTLED_DFID_ORDER)
 }
 
 /// A generation stop on an initial value outside the range or shape warpspec inferred for its
@@ -808,6 +773,7 @@ pub fn warpspec_tlc_command(
     cmd.arg("-config")
         .arg(cfg)
         .arg(module)
+        .env(warpspec_abi::stop::TLC_STOP_TAG_ENV, "1")
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_CACHE_DIR", &opts.cache_dir);
     cmd
@@ -1118,26 +1084,16 @@ mod tests {
     }
 
     #[test]
-    fn register_order_and_unsupported_effects_are_refusals() {
-        assert!(sound_runner_refusal(
-            "TLCSet(\"exit\") is unsupported during search. The search stopped without a verdict."
-        ));
-        assert!(sound_runner_refusal(
-            "Invariant Quit reached an unsupported runtime effect. The search stopped without a verdict."
-        ));
-        assert!(sound_runner_refusal(
-            "the model writes TLC's registers with TLCSet or draws with RandomElement as it searches, so each successor's CONSTRAINT and invariants must be checked as Next generates it"
-        ));
-        assert!(!sound_runner_refusal(
-            "the model writes TLC's registers with TLCSet and the runner crashed"
-        ));
-    }
-
-    #[test]
     fn runner_fault_is_not_a_refusal() {
         let error: super::ReportError =
             serde_json::from_str(r#"{"kind":"runner","reason":"fault"}"#).unwrap();
         assert!(matches!(error.stopped(1), super::Stopped::Fault));
+        for tag in ["fault", "runner:fault"] {
+            assert!(matches!(
+                Outcome::from_tlc_output("", &format!("{tag}: unsupported"), Some(1)),
+                Outcome::Fault { kind, .. } if kind == "runner"
+            ));
+        }
     }
 
     #[test]
@@ -1330,19 +1286,14 @@ mod tests {
                 message: "TLC can't handle a number this big.".into()
             }
         );
+        // warpspec stops on its encoding with exit 1, so text at 255 cannot hide an error
         assert!(matches!(
             Outcome::from_tlc_output(
                 "Error: liveness evaluation failed or hit encoding overflow\n",
                 "",
                 Some(255)
             ),
-            Outcome::EncodingStop { .. }
-        ));
-        assert!(generator_crashed(
-            "the generator was killed by a signal: SIGSEGV"
-        ));
-        assert!(generator_crashed(
-            "the generator stopped with exit code 101: no error message"
+            Outcome::EvalError { exit: 255, .. }
         ));
         assert_eq!(
             Outcome::from_tlc_output("Error: Parse error.\n", "", Some(150)),
@@ -1352,54 +1303,82 @@ mod tests {
             }
         );
         assert_eq!(
-            Outcome::from_tlc_output("Error: unsupported: RandomElement\n", "", Some(1)),
+            Outcome::from_tlc_output("", "unsupported: RandomElement\n", Some(1)),
             Outcome::Refused {
                 reason: Refusal::Unsupported,
-                message: "unsupported: RandomElement".into()
+                message: "RandomElement".into()
             }
         );
         assert_eq!(
-            Outcome::from_tlc_output("Error: table full at depth 3\n", "", Some(1)),
+            Outcome::from_tlc_output("", "capacity: table full at depth 3\n", Some(1)),
             Outcome::Refused {
                 reason: Refusal::Capacity,
                 message: "table full at depth 3".into()
             }
         );
-        // Internal engine disagreements (`hint: check this spec with TLC`) and runner build
-        // failures (`compiling the runner failed:`) must always fault, never refuse.
+        // the engines disagreeing and a failed runner build are faults by their tags
         assert!(matches!(
             Outcome::from_tlc_output(
-                "Error: tier-0 interpreter and compiled engine disagreed\nhint: check this spec with TLC\n",
                 "",
+                "runner: tier-0 interpreter and compiled engine disagreed\nhint: check this spec with TLC\n",
                 Some(1)
             ),
-            Outcome::Fault { kind, .. } if kind == "process"
+            Outcome::Fault { kind, .. } if kind == "runner"
         ));
         assert!(matches!(
             Outcome::from_tlc_output(
-                "Error: compiling the runner failed:\nerror[E0277]: trait bound not implemented\n",
                 "",
+                "build: compiling the runner failed:\nerror[E0277]: trait bound not implemented\n",
                 Some(1)
             ),
+            Outcome::Fault { kind, message } if kind == "build" && message.contains("E0277")
+        ));
+        // an exit 1 without a stop line is a fault, whatever it says
+        for out in [
+            "Error: the runner printed no summary\n",
+            "Error: unsupported: RandomElement\n",
+            "Error: table full at depth 3\n",
+        ] {
+            assert!(
+                matches!(
+                    Outcome::from_tlc_output(out, "", Some(1)),
+                    Outcome::Fault { kind, .. } if kind == "process"
+                ),
+                "{out}"
+            );
+        }
+        // a model's print on stdout cannot pose as a stop
+        assert!(matches!(
+            Outcome::from_tlc_output("unsupported: printed by the spec\n", "", Some(1)),
             Outcome::Fault { kind, .. } if kind == "process"
         ));
-        // Unrecognized exit-1 diagnostics (e.g. runner crashes) must fault, never refuse.
-        assert!(matches!(
-            Outcome::from_tlc_output("Error: the runner printed no summary\n", "", Some(1)),
-            Outcome::Fault { kind, .. } if kind == "process"
-        ));
-        assert!(matches!(
-            Outcome::from_tlc_output("Error: unexpected exit from helper\n", "", Some(1)),
-            Outcome::Fault { kind, .. } if kind == "process"
-        ));
-        assert!(matches!(
-            Outcome::from_tlc_output("Error: Encoding overflow\n", "", Some(1)),
-            Outcome::EncodingStop { .. }
-        ));
-        assert!(matches!(
-            Outcome::from_tlc_output("Error: initial value 7 does not fit Int\n", "", Some(1)),
-            Outcome::EncodingStop { .. }
-        ));
+        // an encoding stop's own line, or the trace of an invariant that left the encoding
+        for stderr in [
+            "encoding_overflow: Encoding overflow: x 0..=7\n",
+            "Error: Encoding overflow evaluating invariant Inv\nError: The behavior up to this point is:\n",
+        ] {
+            assert!(
+                matches!(
+                    Outcome::from_tlc_output("", stderr, Some(1)),
+                    Outcome::EncodingStop { .. }
+                ),
+                "{stderr}"
+            );
+        }
+        // the model's prints cannot pose as one, nor can a runner fault be one
+        for (stdout, stderr) in [
+            ("Error: Encoding overflow evaluating invariant Inv\n", ""),
+            ("encoding overflow\n", "runner: the runner died\n"),
+            ("Error: initial value 7 does not fit Int\n", ""),
+        ] {
+            assert!(
+                matches!(
+                    Outcome::from_tlc_output(stdout, stderr, Some(1)),
+                    Outcome::Fault { .. }
+                ),
+                "{stdout}"
+            );
+        }
         assert!(matches!(
             Outcome::from_tlc_output("", "thread 'main' panicked at x.rs:1", Some(1)),
             Outcome::Fault { kind, .. } if kind == "process"
@@ -1415,74 +1394,134 @@ mod tests {
     }
 
     #[test]
-    fn a_tlc_generation_stop_or_unsettled_replay_is_a_refusal() {
-        let refused = |out: &str| match Outcome::from_tlc_output(out, "", Some(1)) {
-            Outcome::Refused {
-                reason: Refusal::Unsupported,
-                message,
-            } => message,
-            other => panic!("{out:?} gave {other:?}"),
-        };
-        // the generator's own wording varies; the hint `warpspec tlc` prints under it does not
-        for why in [
-            "x: no TypeOK type, and Init does not enumerate before a layout: unbounded",
-            "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x",
-            "a value of type Seq may hold a set TLC cannot fingerprint, which the generator does not check where a state stores it",
-            "SubSeq of a sequence whose element has no packed type: x",
-            "CASE with no arm that can hold, and its last arm does not stage: x",
+    fn a_tlc_stop_is_classified_by_its_tag_as_the_json_report_is() {
+        // every tag `warpspec tlc` can print, against the same stop through `--json`
+        for (stderr, json) in [
+            (
+                "unsupported: the cfg's _POSSIBLE\n",
+                r#"{"kind":"runner","reason":"unsupported","message":"the cfg's _POSSIBLE"}"#,
+            ),
+            (
+                "unsettled: Invariant Inv is violated: whether TLC fails rebuilding the counterexample's last step is not known\nhint: check this spec with TLC\n",
+                r#"{"kind":"runner","reason":"unsettled","message":"Invariant Inv is violated: whether TLC fails rebuilding the counterexample's last step is not known"}"#,
+            ),
+            (
+                "capacity: the fingerprint table is full\n",
+                r#"{"kind":"capacity","message":"the fingerprint table is full"}"#,
+            ),
+            (
+                "runner: the compiled pipeline met `deadlock`, where the interpreter found `ok`\n",
+                r#"{"kind":"runner","message":"the compiled pipeline met `deadlock`, where the interpreter found `ok`"}"#,
+            ),
+            (
+                "generation: no error\n",
+                r#"{"kind":"generation","message":"no error"}"#,
+            ),
+            (
+                "fault: a protocol failure\n",
+                r#"{"kind":"runner","reason":"fault","message":"a protocol failure"}"#,
+            ),
+            (
+                "encoding_overflow: Encoding overflow: x 0..=7\n",
+                r#"{"kind":"encoding_overflow","message":"Encoding overflow: x 0..=7"}"#,
+            ),
+            (
+                "init_encoding: initial value 9 does not fit x\n",
+                r#"{"kind":"generation","reason":"init_encoding","message":"initial value 9 does not fit x"}"#,
+            ),
         ] {
-            let out = format!(
-                "warpspec 0.3.1\nStarting...\nError: {why}\nhint: {GENERATION_STOP_HINT}\nFinished in 53ms\n"
+            let report = format!(r#"{{"result":"stopped","exit_code":1,"error":{json}}}"#);
+            assert_eq!(
+                Outcome::from_tlc_output("", stderr, Some(1)),
+                Outcome::from_report(&report, Some(1)),
+                "{stderr}"
             );
-            assert_eq!(refused(&out), why);
-            // without the hint the same text is no known refusal
-            assert!(matches!(
-                Outcome::from_tlc_output(&format!("Error: {why}\n"), "", Some(1)),
-                Outcome::Fault { kind, message } if kind == "process" && message.starts_with("unrecognized")
-            ));
         }
-        // a generator that crashed, or left no record of its run, is a fault even under the hint
-        for crash in [
-            "no error message",
-            "/w/warpspec __gen exited without a valid contract 9 --meta-out record",
-            "/w/warpspec __gen wrote a --meta-out record that does not parse",
-            "/w/warpspec __gen wrote ABI schema hash 0x1, expected 0x2",
-        ] {
-            assert!(matches!(
-                Outcome::from_tlc_output(
-                    &format!("Error: {crash}\nhint: {GENERATION_STOP_HINT}\n"),
-                    "",
-                    Some(1)
-                ),
-                Outcome::Fault { kind, .. } if kind == "process"
-            ));
-        }
-        let replay = format!(
-            "evaluating invariant Inv failed on a successor, and {UNSETTLED_REPLAY}, which gives TLC's exit: two slots of action A"
-        );
+        // a message runs over lines until its hint
+        let error =
+            ReportError::from_text("note: fell back\nunsettled: one\ntwo\nhint: three\n").unwrap();
         assert_eq!(
-            refused(&format!(
-                "Error: {replay}\nhint: check this spec with TLC\n"
-            )),
-            replay
+            (error.kind.as_str(), error.message.as_deref()),
+            ("runner", Some("one\ntwo"))
         );
-        let dfid = format!("{UNSETTLED_DFID_ORDER}: two slots of one action raise");
-        assert_eq!(refused(&format!("Error: {dfid}\n")), dfid);
-        // the same stops through `warpspec check --json`
-        for message in [replay, dfid] {
-            let report = serde_json::json!({
-                "result": "stopped",
-                "exit_code": 1,
-                "error": {"kind": "runner", "reason":"unsettled", "message": message, "hint": "check this spec with TLC"},
-            });
-            assert!(matches!(
-                Outcome::from_report(&report.to_string(), Some(1)),
-                Outcome::Refused {
-                    reason: Refusal::Unsupported,
-                    ..
-                }
-            ));
+        // nor is an untagged line or a TLC argument refusal a stop
+        assert!(ReportError::from_text("unsupported TLC argument: -simulate\n").is_none());
+        assert!(ReportError::from_text("Error: unsupported: x\n").is_none());
+        // a panic is a crash even after a stop line
+        assert!(matches!(
+            Outcome::from_tlc_output("", "unsupported: x\nthread 'main' panicked at x.rs:1\n", Some(1)),
+            Outcome::Fault { kind, .. } if kind == "process"
+        ));
+    }
+
+    #[test]
+    fn a_crash_is_never_a_refusal_whatever_stop_it_printed() {
+        let fault = |o: Outcome| matches!(o, Outcome::Fault { .. });
+        // a panic is a crash at any exit, before or after a stop line
+        for (stderr, exit) in [
+            ("thread 'main' panicked at x.rs:1\nunsupported: x\n", 1),
+            ("unsupported: x\nthread 'main' panicked at x.rs:1\n", 1),
+            ("unsupported: x\nthread 'main' panicked at x.rs:1\n", 101),
+            ("thread 'main' panicked at x.rs:1\n", 12),
+        ] {
+            assert!(
+                fault(Outcome::from_tlc_output("", stderr, Some(exit))),
+                "{exit} {stderr}"
+            );
         }
+        // every stop but a spec or cfg rejection exits 1, so another exit is a crash
+        for (stderr, exit) in [
+            ("unsupported: x\n", 101),
+            ("unsupported: x\n", 2),
+            ("unsettled: x\n", 139),
+            ("init_encoding: initial value 9 does not fit x\n", 101),
+            ("capacity: the fingerprint table is full\n", 101),
+            ("encoding_overflow: Encoding overflow: x 0..=7\n", 101),
+        ] {
+            let error = ReportError::from_text(stderr).unwrap();
+            assert!(
+                matches!(error.stopped(exit), Stopped::Fault),
+                "{exit} {stderr}"
+            );
+            assert!(
+                fault(Outcome::from_tlc_output("", stderr, Some(exit))),
+                "{exit} {stderr}"
+            );
+        }
+        // the JSON report is held to the same rule
+        let report = r#"{"result":"stopped","exit_code":101,"error":{"kind":"runner","reason":"unsupported","message":"x"}}"#;
+        assert!(fault(Outcome::from_report(report, Some(101))));
+        let report = r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"unsupported","message":"x"}}"#;
+        assert!(matches!(
+            Outcome::from_report(report, Some(1)),
+            Outcome::Refused { .. }
+        ));
+        // only blank lines and notes may come before the stop: an untagged diagnostic or an
+        // explicit runner stop first is a crash, whatever line follows
+        for stderr in [
+            "runner: internal crash\nError: Encoding overflow evaluating invariant Inv\n",
+            "fatal crash message\nunsupported: x\n",
+            "build: rustc failed\nunsupported: x\n",
+            "internal: x\nunsupported: x\n",
+        ] {
+            assert!(
+                fault(Outcome::from_tlc_output("", stderr, Some(1))),
+                "{stderr}"
+            );
+        }
+        assert!(matches!(
+            Outcome::from_tlc_output(
+                "",
+                "\nnote: fell back\nError: Encoding overflow evaluating invariant Inv\n",
+                Some(1)
+            ),
+            Outcome::EncodingStop { .. }
+        ));
+        // an initial value outside the encoding is an encoding stop at exit 1, as in JSON
+        let error =
+            ReportError::from_text("init_encoding: initial value 9 does not fit x\n").unwrap();
+        assert_eq!(error.kind, "generation");
+        assert!(matches!(error.stopped(1), Stopped::InitEncoding));
     }
 
     #[test]

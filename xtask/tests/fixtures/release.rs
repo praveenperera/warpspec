@@ -6,7 +6,7 @@ use xtask::fuzz::{
     matrix::{self, AggregateSummary, ShardSummary},
     templates::Template,
 };
-use xtask::verify::tlc_suite;
+use xtask::verify::tlc_suite::{self, Class, ModelResult, Recorded, SuiteAnswer};
 
 pub const PREVIOUS: &str = "67b6b00dcc2d50fd059a29d8ca277471787706e9";
 fn inventory() -> Value {
@@ -39,18 +39,9 @@ pub fn evidence(sha: &str, shards: Vec<Value>, archive: &[u8]) -> Value {
     let models = baseline
         .models
         .iter()
-        .map(|(k, b)| (k, b.class.label()))
+        .map(|(k, b)| (k, tlc_suite_result(&b.class)))
         .collect::<BTreeMap<_, _>>();
-    let answer = json!({"answer":{"verdict":"ok","exit_code":0,"totals":{"counts":{"distinct":3,"generated":5,"depth":2}},"trace_sha256":"a".repeat(64)}});
-    let corpus = include_str!("../../../results/examples-models.tsv")
-        .lines()
-        .filter_map(|l| {
-            let mut fields = l.split('\t');
-            let cfg = fields.nth(1)?;
-            (fields.next()? == "exhaustive search")
-                .then(|| (cfg, json!({"candidate":answer,"baseline":answer})))
-        })
-        .collect::<BTreeMap<_, _>>();
+    let corpus = corpus_runs();
     let threshold = Threshold {
         min_compared: 25,
         min_coverage_pct: 50,
@@ -133,6 +124,86 @@ pub fn evidence(sha: &str, shards: Vec<Value>, archive: &[u8]) -> Value {
     let cells = json!({"commit_sha":sha,"tests":inventory()["cross_product"]});
     json!({"tlc_version":"2.20","workflows":workflows,"soundness_audit":{"total_shards":18,"shards":shards},
         "summaries":{"candidate":sha,"matrix_run_id":13,"matrix_attempt":1,"tlc_suite":{"commit_sha":sha,"revision":baseline.tlaplus,"models":models},"fuzz_diff":campaigns,"fuzztla":matrix,"cross_product":cells,
-        "corpus":{"examples":"286420be198d38e1b61c5d55b6d7a912b6386642","previous":PREVIOUS,"default":corpus,"jit":corpus}},
+        "corpus":{"examples":"286420be198d38e1b61c5d55b6d7a912b6386642","previous":PREVIOUS,
+            "default":corpus["default"],"jit":corpus["jit"],"cpu":corpus["cpu"],"cpu_jit":corpus["cpu_jit"]}},
         "hardware_checks":{"direct_ptx":gpu("direct_ptx"),"nvrtc":gpu("nvrtc"),"metal_macos":gpu("metal_macos"),"cargo_less_smoke":{"run":run("cargo_less_smoke"),"archive_sha256":format!("{:x}", Sha256::digest(archive))},"perf_rss":{"run":run("perf_rss"),"previous":PREVIOUS}}})
+}
+
+/// A run of a TLC-suite model that its baseline record passes: TLC's answer where it records
+/// a match, the recorded answer of a mismatch, and the sound answer of a documented TLC bug
+/// beside TLC's known-wrong one
+pub fn tlc_suite_result(record: &Recorded) -> Value {
+    let tlc = SuiteAnswer::parse("exit=0 distinct=3 generated=5 depth=2").unwrap();
+    let (class, tlc, warpspec) = match record {
+        Recorded::Match => (Class::Match, Some(tlc.clone()), Some(tlc)),
+        Recorded::ExpectedUnsupported => (
+            Class::ExpectedUnsupported,
+            Some(tlc),
+            Some(SuiteAnswer::parse("exit=1 stop=generation").unwrap()),
+        ),
+        Recorded::Timeout => (Class::Timeout, None, None),
+        Recorded::Mismatch(a) => (Class::Mismatch, Some(tlc), Some(a.clone())),
+        Recorded::TlcBug(c) => (
+            Class::Mismatch,
+            Some(c.known_wrong_tlc().clone()),
+            Some(c.expected_sound().clone()),
+        ),
+    };
+    let result = ModelResult::new(class, tlc, warpspec).unwrap();
+    serde_json::to_value(result).unwrap()
+}
+
+/// Every corpus configuration's runs: both releases give TLC's totals where the Examples
+/// oracle records a success, and the same answer elsewhere
+pub fn corpus_runs() -> Value {
+    let oracle: BTreeMap<&str, (u64, u64, u64)> =
+        include_str!("../../../results/examples-oracle.tsv")
+            .lines()
+            .skip(1)
+            .map(|l| {
+                let f: Vec<_> = l.split('\t').collect();
+                (
+                    f[0],
+                    (
+                        f[1].parse().unwrap(),
+                        f[2].parse().unwrap(),
+                        f[3].parse().unwrap(),
+                    ),
+                )
+            })
+            .collect();
+    let models: Vec<&str> = include_str!("../../../results/examples-models.tsv")
+        .lines()
+        .filter_map(|l| {
+            let mut fields = l.split('\t');
+            let cfg = fields.nth(1)?;
+            (fields.next()? == "exhaustive search").then_some(cfg)
+        })
+        .collect();
+    let configs = [
+        ("default", false, "auto", "interp"),
+        ("jit", false, "jit", "jit"),
+        ("cpu", true, "auto", "interp"),
+        ("cpu_jit", true, "jit", "jit"),
+    ];
+    let mut out = serde_json::Map::new();
+    for (label, cpu, requested, backend) in configs {
+        let rows: BTreeMap<_, _> = models
+            .iter()
+            .map(|cfg| {
+                let (distinct, generated, depth) = oracle.get(cfg).copied().unwrap_or((3, 5, 2));
+                let answer = json!({"answer":{
+                    "verdict":"ok","exit_code":0,"backend":backend,"origin":"check",
+                    "totals":{"counts":{"distinct":distinct,"generated":generated,"depth":depth}},
+                    "failure_sha256":"a".repeat(64),"witness":"none","prints_sha256":"b".repeat(64),
+                }});
+                (*cfg, json!({"candidate":answer,"baseline":answer}))
+            })
+            .collect();
+        out.insert(
+            label.into(),
+            json!({"requested":{"cpu":cpu,"cpu_backend":requested},"rows":rows}),
+        );
+    }
+    Value::Object(out)
 }

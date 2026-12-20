@@ -622,8 +622,8 @@ fn temporal_template_specs_parse_and_run_in_tlc() {
     let mut saw_temporal = false;
     let mut saw_eval_75_or_76 = false;
     let mut saw_eval_255 = false;
-    // seed 39 is a finite temporal violation and seed 60 passes
-    for seed in (0..30).chain([39, 60]) {
+    // seed 39 has a finite violation, 60 passes and 161 has a lasso
+    for seed in (0..30).chain([39, 60, 161]) {
         let (case, _features) = Case::generate(Template::Temporal, seed);
         let dir = scratch.path().join(format!("temporal-{seed}"));
         case.write(&dir).unwrap();
@@ -633,6 +633,10 @@ fn temporal_template_specs_parse_and_run_in_tlc() {
             tlc.outcome.answered(),
             "temporal seed {seed} was not answered by TLC: {tlc:?}"
         );
+        if seed == 161 {
+            assert_eq!(tlc.outcome, Outcome::Temporal("Prop".into()));
+            assert!(!tlc.finite_trace);
+        }
         if seed == 39 {
             assert_eq!(s.check(Check::Interp).unwrap(), CheckResult::Agree);
             assert_eq!(

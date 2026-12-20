@@ -9,19 +9,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use warpspec_abi::effect_gate::{
-    AfterSearch, EffectEvent, EffectGate, Finalizers, FirstOwner, Observation, ProcessPermit,
-    RunEnding, RunHandle, StartupHandle, StartupOutcome, WorldWritePermit,
+    AfterSearch, EffectEvent, EffectGate, EffectGateError, Finalizers, FirstOwner, Observation,
+    ProcessPermit, RunEnding, RunHandle, StartupHandle, StartupOutcome, WorldWritePermit,
 };
-use warpspec_interp::{
-    EffectObserver, LiveEffects, PendingWrites, ProcessGrant, StartupWrite, Stop,
-};
+use warpspec_interp::{EffectObserver, LiveEffects, PendingWrites, ProcessGrant, StartupWrite};
 
 warpspec_abi::effect_io!();
-
-/// Why the owner refused a transition of the check's effects
-fn refused(e: impl std::fmt::Display) -> Stop {
-    Stop::Unsupported(format!("the check's effects: {e}"))
-}
 
 #[derive(Debug)]
 struct Owner {
@@ -62,12 +55,12 @@ pub(crate) struct CheckEffects(Mutex<Owner>);
 
 impl CheckEffects {
     /// An owner whose machine runs startup first, performing its effects
-    pub(crate) fn new() -> Result<Arc<Self>, Stop> {
+    pub(crate) fn new() -> Result<Arc<Self>, EffectGateError> {
         // the machine keeps startup's values for every evaluation after the search, so
         // nothing evaluates startup again
-        let mut gate = EffectGate::new(AfterSearch::Nothing).map_err(refused)?;
-        let grant = gate.grant_live(FirstOwner::Tier0).map_err(refused)?;
-        let run = RunHandle::begin(&mut gate, grant).map_err(refused)?;
+        let mut gate = EffectGate::new(AfterSearch::Nothing)?;
+        let grant = gate.grant_live(FirstOwner::Tier0)?;
+        let run = RunHandle::begin(&mut gate, grant)?;
         Ok(Arc::new(Self(Mutex::new(Owner {
             gate,
             run: Some(run),

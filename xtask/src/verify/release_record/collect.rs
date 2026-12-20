@@ -14,6 +14,7 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+use summaries::{Backend, CorpusConfig, LegacyReport, Origin, Side, Witness, WitnessCheck};
 
 #[path = "corpus.rs"]
 mod corpus;
@@ -339,14 +340,10 @@ fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()>
             )?;
             let mut models = BTreeMap::new();
             for row in util::read_tsv(&tsv)? {
-                let class = row
-                    .get(11)
-                    .ok_or_else(|| eyre!("missing class in TLC row"))?;
-                let class = serde_json::from_value(json!(class))?;
+                let (model, result) = ModelResult::from_tsv_row(&row)?;
                 ensure!(
-                    models.insert(row[0].clone(), class).is_none(),
-                    "duplicate TLC model {}",
-                    row[0]
+                    models.insert(model.clone(), result).is_none(),
+                    "duplicate TLC model {model}"
                 );
             }
             json!(TlcSuite {
@@ -376,16 +373,26 @@ fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()>
 #[derive(Deserialize)]
 struct ReportData {
     tool: String,
+    version: Version,
     exit_code: i32,
     result: WarpspecResult,
+    backend: Option<String>,
     cpu_backend: Option<Engine>,
     stats: Option<Stats>,
     stopped_bfs: Option<Stats>,
     compiled_bfs: Option<Stats>,
+    #[serde(default)]
     violation: Value,
+    #[serde(default)]
     trace: Value,
+    #[serde(default)]
     lasso_trace: Value,
+    #[serde(default)]
     error: Value,
+    #[serde(default)]
+    prints: Vec<String>,
+    #[serde(default)]
+    postcondition: Value,
 }
 
 #[derive(Deserialize)]
@@ -395,18 +402,164 @@ struct Stats {
     depth: u64,
 }
 
-fn answer(mut report: ReportData, exit: Option<i32>) -> Result<corpus::Run> {
+/// The release a report comes from, by where it puts what the POSTCONDITIONs printed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportVersion {
+    /// Before 0.5: only in `postcondition.printed`, after the search's `prints`
+    PostPrintsApart,
+    /// 0.5 on: at the end of `prints` too, which `postcondition.printed` repeats
+    PostPrintsAppended,
+}
+
+impl ReportVersion {
+    /// Everything the run printed, in order: the search's prints, then the POSTCONDITIONs'
+    fn prints(self, prints: Vec<String>, postcondition: &Value) -> Result<Vec<String>> {
+        let post: Vec<String> = match postcondition.get("printed") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(printed) => serde_json::from_value(printed.clone())?,
+        };
+        Ok(match self {
+            Self::PostPrintsApart => prints.into_iter().chain(post).collect(),
+            Self::PostPrintsAppended => {
+                ensure!(
+                    prints.ends_with(&post),
+                    "the POSTCONDITIONs' prints are not the end of the report's prints"
+                );
+                prints
+            }
+        })
+    }
+}
+
+/// The backend a report says answered: a CPU engine, or a GPU device with none
+fn backend(
+    device: Option<&str>,
+    cpu: Option<Engine>,
+    version: ReportVersion,
+    before_search: bool,
+) -> Result<Option<Backend>> {
+    Ok(match (device, cpu) {
+        // releases before 0.5 name the CPU before it picks an engine and keep the name when
+        // the check stops or startup settles it with an error, so no engine answered
+        (Some("cpu"), None) if version == ReportVersion::PostPrintsApart && before_search => None,
+        (None | Some("cpu"), Some(Engine::Interp)) => Some(Backend::Interp),
+        (None | Some("cpu"), Some(Engine::Jit)) => Some(Backend::Jit),
+        (None | Some("cpu"), Some(Engine::Rustc)) => Some(Backend::Rustc),
+        (Some("metal"), None) => Some(Backend::Metal),
+        (Some("gpu"), Some(_)) if version == ReportVersion::PostPrintsApart => Some(Backend::Cuda),
+        (Some("gpu"), None) => Some(Backend::Cuda),
+        (None, None) => None,
+        (device, cpu) => bail!("invalid backend identity {device:?} with CPU engine {cpu:?}"),
+    })
+}
+
+/// Replays counterexamples with TLC, as `verify validate-traces` does; without TLC every
+/// replay is unavailable, so only an identical counterexample can stand
+pub(super) struct Witnesses {
+    oracle: Option<crate::verify::trace_validate::oracle::Oracle>,
+    work: PathBuf,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl Witnesses {
+    pub(super) fn new(root: &Path, work: PathBuf) -> Result<Self> {
+        use crate::verify::trace_validate::{oracle::Oracle, tools_dir};
+        // without TLC a different counterexample cannot pass, so say why replays are off
+        let oracle = Oracle::in_tools(&tools_dir(root, None)?, corpus::TIMEOUT)
+            .inspect_err(|e| eprintln!("note: no TLC to replay counterexamples with: {e:#}"))
+            .ok();
+        Ok(Self {
+            oracle,
+            work,
+            next: Default::default(),
+        })
+    }
+
+    fn check(&self, spec: &Path, cfg: &Path, report: &Value) -> WitnessCheck {
+        use crate::verify::trace_validate::{Expect, RowVerdict, validate_report};
+        let Some(oracle) = &self.oracle else {
+            return WitnessCheck::Unavailable;
+        };
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let work = self.work.join(n.to_string());
+        match validate_report(oracle, spec, cfg, report, Expect::Any, &work).verdict {
+            RowVerdict::Pass => WitnessCheck::Confirmed,
+            RowVerdict::Fail => WitnessCheck::Refuted,
+            RowVerdict::Unavailable | RowVerdict::Skip => WitnessCheck::Unavailable,
+        }
+    }
+}
+
+fn digest(value: &impl Serialize) -> Result<Sha256Digest> {
+    Ok(Sha256Digest::of(Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+/// The run a report describes, with its counterexample replayed by `witness`
+fn answer(
+    side: Side,
+    raw: Value,
+    exit: Option<i32>,
+    witness: impl FnOnce(&Value) -> WitnessCheck,
+) -> Result<corpus::Run> {
+    let mut report: ReportData = serde_json::from_value(raw.clone())?;
     ensure!(
         report.tool == "warpspec" && exit == Some(report.exit_code),
         "invalid warpspec report"
     );
-    if report.result == WarpspecResult::Stopped {
+    let stats = report.stats.or(report.stopped_bfs).or(report.compiled_bfs);
+    let startup = report.result == WarpspecResult::Error
+        && stats.is_none()
+        && matches!(
+            report.error["kind"].as_str(),
+            Some(
+                "assumption"
+                    | "spec_evaluation"
+                    | "spec"
+                    | "config"
+                    | "invariant_level"
+                    | "tautology"
+                    | "no_next_action"
+                    | "number_too_big"
+            )
+        );
+    let stopped = report.result == WarpspecResult::Stopped;
+    let version = if report.version.before_05() {
+        ReportVersion::PostPrintsApart
+    } else {
+        ReportVersion::PostPrintsAppended
+    };
+    let backend = backend(
+        report.backend.as_deref(),
+        report.cpu_backend,
+        version,
+        stopped || startup,
+    )?;
+    let legacy = (version == ReportVersion::PostPrintsApart).then(|| LegacyReport {
+        version: report.version,
+        cpu_backend: report
+            .cpu_backend
+            .filter(|_| backend == Some(Backend::Cuda)),
+    });
+    let policy = side.policy(legacy.as_ref(), backend).map_err(Report::msg)?;
+    if stopped {
+        #[derive(Deserialize)]
+        struct StopError {
+            kind: String,
+            reason: Option<String>,
+        }
+        let error: StopError = serde_json::from_value(report.error)?;
+        let stop = SuiteStop::from_error(&error.kind, error.reason.as_deref())
+            .ok_or_else(|| eyre!("invalid stop kind or reason"))?;
+        stop.corpus_refusal(report.exit_code, policy)?;
         return Ok(corpus::Run::Stopped {
+            legacy,
+            stop,
             exit_code: report.exit_code,
-            engine: report.cpu_backend,
+            backend,
         });
     }
-    let totals = match report.stats.or(report.stopped_bfs).or(report.compiled_bfs) {
+    ensure!(backend.is_some() || startup, "missing search backend");
+    let totals = match stats {
         None => Totals::Unreported,
         Some(Stats {
             distinct,
@@ -418,59 +571,80 @@ fn answer(mut report: ReportData, exit: Option<i32>) -> Result<corpus::Run> {
             depth,
         }),
     };
+    let origin = if backend.is_none() {
+        Origin::Startup
+    } else if backend == Some(Backend::Interp) && report.error["kind"] == "init_evaluation" {
+        Origin::InitFault
+    } else {
+        Origin::Check
+    };
     if let Some(error) = report.error.as_object_mut() {
         error.retain(|key, _| matches!(key.as_str(), "kind" | "invariant" | "exception"));
     } else {
         ensure!(report.error.is_null(), "invalid error identity");
     }
-    let trace = [
-        report.violation,
-        report.trace,
-        report.lasso_trace,
-        report.error,
-    ];
-    let trace_sha256 = Sha256Digest::of(Sha256::digest(serde_json::to_vec(&trace)?));
+    // a lasso's stem and cycle lengths are the counterexample's shape, not what failed
+    let lasso = report
+        .violation
+        .as_object_mut()
+        .and_then(|v| v.remove("lasso"))
+        .unwrap_or(Value::Null);
+    let witness = if report.trace.is_null() && report.lasso_trace.is_null() && lasso.is_null() {
+        Witness::None
+    } else {
+        Witness::Trace {
+            sha256: digest(&[&report.trace, &report.lasso_trace, &lasso])?,
+            check: witness(&raw),
+        }
+    };
     Ok(corpus::Run::Answer {
-        engine: report.cpu_backend,
         answer: Answer {
+            legacy,
             verdict: report.result,
             exit_code: report.exit_code,
+            backend,
+            origin,
             totals,
-            trace_sha256,
+            failure_sha256: digest(&[&report.violation, &report.error])?,
+            witness,
+            prints_sha256: digest(&version.prints(report.prints, &report.postcondition)?)?,
         },
     })
 }
 
-fn check(bin: &Path, examples: &Path, spec: &str, cfg: &str, jit: bool) -> Result<corpus::Run> {
+fn check(
+    side: Side,
+    bin: &Path,
+    examples: &Path,
+    spec: &str,
+    cfg: &str,
+    config: CorpusConfig,
+    witnesses: &Witnesses,
+) -> Result<corpus::Run> {
+    let (spec, cfg_path) = (examples.join(spec), examples.join(cfg));
     let mut cmd = Command::new(bin);
     cmd.arg("check")
-        .arg(examples.join(spec))
-        .arg(examples.join(cfg))
-        .args([
-            "--json",
-            "--threads",
-            &corpus::THREADS.to_string(),
-            "--cpu",
-            "--cpu-backend",
-        ]);
-    if jit {
-        cmd.arg("jit");
-    } else {
-        cmd.args(["auto", "--no-cache"]);
-    }
+        .arg(&spec)
+        .arg(&cfg_path)
+        .args(["--json", "--threads", &corpus::THREADS.to_string()])
+        .args(config.args());
     let Waited::Done(out) = util::capture(&mut cmd, Some(corpus::TIMEOUT))? else {
         return Ok(corpus::Run::Timeout);
     };
+    crate::verify::check_diagnostic(&out.stderr)?;
     let line = out
         .stdout
         .lines()
         .next_back()
         .ok_or_else(|| eyre!("no report for {cfg} ({})", out.status))?;
-    let run = answer(serde_json::from_str(line)?, out.status.code())
-        .wrap_err_with(|| format!("checking {cfg}"))?;
-    run.check_backend(jit)
-        .wrap_err_with(|| format!("checking {cfg}"))?;
-    Ok(run)
+    // a run its configuration rules out is kept, so the capture reports every such run at once
+    answer(
+        side,
+        serde_json::from_str(line)?,
+        out.status.code(),
+        |raw| witnesses.check(&spec, &cfg_path, raw),
+    )
+    .wrap_err_with(|| format!("checking {cfg} ({})", config.label()))
 }
 
 fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
@@ -487,6 +661,9 @@ fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
     build(dir)
 }
 
+/// The Examples checkout's revision, failing on any change a run could load: a modified or
+/// untracked file (such as a module beside a spec) or a submodule off its recorded commit.
+/// Every capture, reuse and fresh comparison reads it before and after the runs
 fn corpus_revision(root: &Path) -> Result<CommitSha> {
     let examples = root.join("corpus/examples");
     ensure!(
@@ -494,6 +671,19 @@ fn corpus_revision(root: &Path) -> Result<CommitSha> {
             .lines()
             .all(|l| l.starts_with(' ')),
         "Examples submodules differ from checkout"
+    );
+    ensure!(
+        git(
+            &examples,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=none"
+            ]
+        )?
+        .is_empty(),
+        "modified Examples checkout"
     );
     revision(&examples)
 }
@@ -641,6 +831,295 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_inits_own_fault_on_the_interpreter_is_an_init_fault() {
+        let report = |cpu: &str, kind: &str| {
+            json!({
+                "tool": "warpspec", "version": "0.5.0", "exit_code": 75, "result": "error", "backend": "cpu",
+                "cpu_backend": cpu, "stats": null, "violation": null, "trace": null,
+                "lasso_trace": null, "error": {"kind": kind, "message": "m"}, "prints": [],
+            })
+        };
+        let origin =
+            |raw: Value| match answer(Side::Baseline, raw, Some(75), |_| WitnessCheck::Unavailable)
+                .unwrap()
+            {
+                corpus::Run::Answer { answer } => answer.origin,
+                _ => panic!("an answer"),
+            };
+        assert_eq!(
+            origin(report("interp", "init_evaluation")),
+            Origin::InitFault
+        );
+        assert_eq!(origin(report("interp", "next_evaluation")), Origin::Check);
+        assert_eq!(origin(report("jit", "init_evaluation")), Origin::Check);
+    }
+
+    #[test]
+    fn a_lassos_shape_is_its_witness_and_postcondition_prints_are_prints() {
+        let report = |stem: u64, printed: &str| {
+            json!({
+                "tool": "warpspec", "version": "0.5.0", "exit_code": 13, "result": "violation", "backend": "cpu",
+                "cpu_backend": "jit", "stats": {"distinct": 2, "generated": 3, "depth": 1},
+                "violation": {"kind": "temporal", "property": "P", "lasso": {"stem": stem, "cycle": 1}},
+                "trace": null, "lasso_trace": [{"tla": {"x": "1"}}], "error": null,
+                "prints": ["\"a\"", printed], "postcondition": {"printed": [printed]},
+            })
+        };
+        let run =
+            |raw: Value| match answer(Side::Baseline, raw, Some(13), |_| WitnessCheck::Confirmed)
+                .unwrap()
+            {
+                corpus::Run::Answer { answer } => answer,
+                _ => panic!("an answer"),
+            };
+        let (a, b, c) = (
+            run(report(1, "x")),
+            run(report(2, "x")),
+            run(report(1, "y")),
+        );
+        // two lassos of different shape fail the same property, as two witnesses of it
+        assert_eq!(a.failure_sha256, b.failure_sha256);
+        assert_ne!(a.witness, b.witness);
+        assert!(matches!(
+            a.witness,
+            Witness::Trace {
+                check: WitnessCheck::Confirmed,
+                ..
+            }
+        ));
+        assert_eq!(a.prints_sha256, b.prints_sha256);
+        assert_ne!(a.prints_sha256, c.prints_sha256);
+        assert_eq!(a.backend, Some(Backend::Jit));
+    }
+
+    #[test]
+    fn an_old_releases_cpu_without_an_engine_is_only_a_stop_or_startup_error() {
+        use summaries::Outcome;
+        let report = |result: &str, exit: i32| {
+            json!({
+                "tool": "warpspec", "version": "0.4.0", "exit_code": exit, "result": result,
+                "backend": "cpu", "cpu_backend": null, "threads": 1,
+                "stats": {"distinct": 1, "generated": 1, "depth": 1}, "prints": [],
+            })
+        };
+        let outcome = |raw: Value, exit: i32| {
+            answer(Side::Baseline, raw, Some(exit), |_| {
+                WitnessCheck::Unavailable
+            })
+            .map(|run| run.outcome())
+        };
+        let mut raw = report("stopped", 1);
+        raw["error"] = json!({"kind":"generation"});
+        let stop = outcome(raw.clone(), 1).unwrap();
+        assert!(matches!(stop, Outcome::Stopped { backend: None, .. }));
+        raw["version"] = json!("0.5.0");
+        assert!(outcome(raw, 1).is_err());
+        let mut startup = report("error", 151);
+        startup["stats"] = Value::Null;
+        startup["error"] = json!({"kind": "config", "message": "m"});
+        let old = startup.clone();
+        startup["version"] = json!("0.5.0");
+        assert!(outcome(startup, 151).is_err());
+        let startup = outcome(old, 151).unwrap();
+        assert!(matches!(&startup, Outcome::Answer(a) if a.backend.is_none()));
+        for config in CorpusConfig::ALL {
+            assert_eq!(
+                stop.inconsistency(config, Side::Baseline),
+                None,
+                "{config:?}"
+            );
+            assert_eq!(
+                startup.inconsistency(config, Side::Baseline),
+                None,
+                "{config:?}"
+            );
+        }
+        // an answer the search gave must name the engine that gave it
+        for (result, exit) in [("ok", 0), ("violation", 12), ("deadlock", 11)] {
+            let why = outcome(report(result, exit), exit).unwrap_err();
+            assert!(
+                why.to_string().contains("invalid backend identity"),
+                "{why:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_shapes_require_an_old_baseline() {
+        use summaries::Outcome;
+        for (kind, gpu, exit) in [
+            ("violation", true, 12),
+            ("encoding_overflow", true, 1),
+            ("usage", false, 1),
+            ("runner", false, 1),
+        ] {
+            let mut raw = json!({"tool":"warpspec","version":"0.4.0","exit_code":exit,"result":"stopped","error":{"kind":kind}});
+            if gpu {
+                raw["backend"] = json!("gpu");
+                raw["cpu_backend"] = json!("jit");
+            }
+            if kind == "violation" {
+                raw["result"] = json!("violation");
+                raw["error"] = Value::Null;
+                raw["violation"] = json!({"kind":"invariant","invariant":"Inv"});
+            }
+            let run = |side, raw| {
+                answer(side, raw, Some(exit), |_| unreachable!()).map(|run| {
+                    let capture = serde_json::to_value(&run).unwrap();
+                    let restored: corpus::Run = serde_json::from_value(capture).unwrap();
+                    assert_eq!(run.outcome(), restored.outcome());
+                    restored.outcome()
+                })
+            };
+            let baseline = run(Side::Baseline, raw.clone()).unwrap();
+            assert_eq!(
+                baseline.inconsistency(CorpusConfig::Jit, Side::Baseline),
+                None
+            );
+            assert!(
+                baseline
+                    .inconsistency(CorpusConfig::Jit, Side::Candidate)
+                    .is_some()
+            );
+            match baseline {
+                Outcome::Answer(a) => {
+                    assert_eq!(a.verdict, WarpspecResult::Violation);
+                    assert_eq!(a.backend, Some(Backend::Cuda));
+                }
+                Outcome::Stopped { stop, backend, .. } => {
+                    assert_eq!(stop.to_string(), kind);
+                    assert_eq!(backend, gpu.then_some(Backend::Cuda));
+                }
+                Outcome::Timeout => panic!("expected {kind}"),
+            }
+            assert!(run(Side::Candidate, raw.clone()).is_err());
+            raw["version"] = json!("0.5.0");
+            for side in [Side::Baseline, Side::Candidate] {
+                assert!(run(side, raw.clone()).is_err(), "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn stops_require_an_explicit_refusal_and_its_exit() {
+        for version in ["0.4.0", "0.5.0"] {
+            for side in [Side::Baseline, Side::Candidate] {
+                let raw = json!({"tool":"warpspec","version":version,"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"fault"}});
+                assert!(answer(side, raw, Some(1), |_| unreachable!()).is_err());
+            }
+        }
+        for error in [Value::Null, json!({}), json!({"reason":"unsupported"})] {
+            let raw = json!({"tool":"warpspec","version":"0.5.0","result":"stopped","exit_code":1,"error":error});
+            assert!(answer(Side::Baseline, raw, Some(1), |_| unreachable!()).is_err());
+        }
+        for (kind, reason, exit, valid) in [
+            ("generation", None, 1, true),
+            ("capacity", None, 1, true),
+            ("encoding_overflow", None, 1, true),
+            ("recount_limit", None, 1, true),
+            ("init_encoding", None, 1, false),
+            ("generation", Some("init_encoding"), 1, true),
+            ("runner", Some("unsupported"), 1, true),
+            ("runner", Some("unsettled"), 1, true),
+            ("runner", None, 1, false),
+            ("runner", Some("fault"), 1, false),
+            ("runner", Some("unknown"), 1, false),
+            ("build", None, 1, false),
+            ("usage", None, 1, false),
+            ("spec", None, 150, false),
+            ("config", None, 151, false),
+            ("generation", None, 150, false),
+            ("unknown", None, 1, false),
+            ("runner:unsupported", None, 1, false),
+        ] {
+            let raw = json!({"tool":"warpspec","version":"0.5.0","result":"stopped","exit_code":exit,"error":{"kind":kind,"reason":reason}});
+            let run = answer(Side::Baseline, raw, Some(exit), |_| unreachable!());
+            assert_eq!(run.is_ok(), valid, "{kind} {reason:?}");
+            if let Ok(run) = run {
+                assert!(matches!(run, corpus::Run::Stopped { exit_code: 1, .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn search_errors_need_a_backend_even_without_counts() {
+        for version in ["0.4.0", "0.5.0"] {
+            for kind in [
+                "next_evaluation",
+                "evaluation",
+                "assert",
+                "int_overflow",
+                "init_evaluation",
+                "unknown",
+                "assumption",
+                "spec_evaluation",
+            ] {
+                let mut raw = json!({"tool":"warpspec","version":version,"exit_code":75,"result":"error","error":{"kind":kind}});
+                let run = |raw| answer(Side::Baseline, raw, Some(75), |_| unreachable!());
+                assert_eq!(
+                    run(raw.clone()).is_ok(),
+                    matches!(kind, "assumption" | "spec_evaluation"),
+                    "{kind}"
+                );
+                raw["stats"] = json!({"distinct":1,"generated":1,"depth":1});
+                assert!(run(raw.clone()).is_err());
+                raw["backend"] = json!("cpu");
+                assert!(run(raw).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn both_print_layouts_hash_one_ordered_sequence() {
+        let report = |version: &str, prints: Value, postcondition: Option<Value>| {
+            let mut raw = json!({
+                "tool": "warpspec", "version": version, "exit_code": 0, "result": "ok",
+                "backend": "cpu", "cpu_backend": "jit",
+                "stats": {"distinct": 1, "generated": 1, "depth": 1}, "prints": prints,
+            });
+            if let Some(p) = postcondition {
+                raw["postcondition"] = json!({"checked": 1, "printed": p});
+            }
+            raw
+        };
+        let prints = |raw: Value| match answer(Side::Baseline, raw, Some(0), |_| {
+            WitnessCheck::Unavailable
+        }) {
+            Ok(corpus::Run::Answer { answer }) => Ok(answer.prints_sha256),
+            Ok(_) => panic!("an answer"),
+            Err(e) => Err(e),
+        };
+        let old = prints(report("0.4.0", json!(["a"]), Some(json!(["p"])))).unwrap();
+        let new = prints(report("0.5.0", json!(["a", "p"]), Some(json!(["p"])))).unwrap();
+        assert_eq!(old, new);
+        // a search print that repeats the POSTCONDITION's is still printed twice
+        let twice = prints(report("0.4.1", json!(["p"]), Some(json!(["p"])))).unwrap();
+        assert_eq!(
+            twice,
+            prints(report("0.5.0", json!(["p", "p"]), Some(json!(["p"])))).unwrap()
+        );
+        assert_ne!(
+            twice,
+            prints(report("0.5.0", json!(["p"]), Some(json!(["p"])))).unwrap()
+        );
+        // no POSTCONDITION prints nothing after the search, whichever release
+        let none = prints(report("0.4.0", json!(["a"]), None)).unwrap();
+        assert_eq!(
+            none,
+            prints(report("0.5.0", json!(["a"]), Some(json!([])))).unwrap()
+        );
+        assert_eq!(
+            none,
+            prints(report("0.4.0", json!(["a"]), Some(json!([])))).unwrap()
+        );
+        assert_ne!(none, old);
+        // a current report whose prints lack the POSTCONDITION's is malformed
+        assert!(prints(report("0.5.0", json!(["a"]), Some(json!(["p"])))).is_err());
+        assert!(prints(report("next", json!(["a"]), None)).is_err());
+    }
+
     #[test]
     fn only_fuzz_runs_accept_and_forward_a_seed() {
         use crate::cli::{Cli, Cmd};

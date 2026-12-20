@@ -11,9 +11,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, eyre};
-use serde_json::Value;
 
+use super::expected::{
+    Agrees, Basis, BugSource, Expected, Failure, Judgment, Observed, SoundCorrection,
+    documented_bug,
+};
 use super::{Agreement, Got, Oracle, Outcome, counts_of, parse_run};
+use crate::util::Counts;
 use crate::util::{self, Catalog, ManifestModel, Waited, capture, py_splitlines, py_strip, say};
 
 /// The sweep's settings, each with the environment variable the Python script read
@@ -138,60 +142,66 @@ impl CheckRow {
     }
 }
 
-/// The verdict for a run of `name` that `oracle` expects, as the expected column and the
-/// verdict column; `safety_only` is whether the generator dropped the cfg's PROPERTY
-/// entries or a forced spill skipped them, so the run doesn't reproduce their liveness
-/// verdict
-pub fn judge(oracle: &Oracle, got: &Got, safety_only: bool) -> (String, String) {
-    let o = &oracle.outcome;
-    let mut exp = match o {
-        Outcome::Success(Some(c)) => format!("success {c}"),
-        Outcome::Success(None) => "success ?/?/?".to_string(),
-        other => other.result_text(),
-    };
-    let mut verdict = match o.compare(got) {
-        Agreement::Exact => match o {
-            Outcome::Success(_)
-            | Outcome::SafetyFailure(Some(_))
-            | Outcome::EvaluationError(Some(_))
-            | Outcome::LivenessFailure(Some(_))
-            | Outcome::ActionPropertyFailure(Some(_)) => "PASS",
-            _ => "PASS (outcome only)",
-        },
-        Agreement::OutcomeOnly => "PASS (outcome only)",
-        Agreement::Disagrees => "FAIL",
-    }
-    .to_string();
-    if safety_only {
-        if o.is_property_failure() {
-            let res = o.result_text();
-            exp = res.clone();
-            verdict = if matches!(got, Got::Success(_)) {
-                format!("SAFETY ONLY (TLC: {res})")
-            } else {
-                "FAIL".into()
-            };
-        } else if verdict.starts_with("PASS") {
-            verdict.push_str(" (safety only)");
-        }
-    }
-
-    exp.push_str(&oracle.source_suffix());
-    (exp, verdict)
+/// A sweep answer: a verdict and, where a sound correction records them, the counts the run's
+/// summary must also report
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SweepAnswer {
+    /// The verdict
+    pub outcome: Outcome,
+    /// The counts the summary must report, when this answer pins them
+    pub counts: Option<Counts>,
 }
 
-/// `verdict`, or `SOUND (TLC: ...)` when the run disagrees with TLC but reports the model's
-/// `soundResult`, a verdict TLC gets wrong, and its `summary` has the recorded counts, which
-/// are TLC's whatever the verdict and must all be recorded. Such a row does not count as agreeing with TLC
-pub fn sound(
-    m: &ManifestModel,
-    got: &Got,
-    summary: Option<&Value>,
-    expected: &str,
-    verdict: String,
-) -> Result<String> {
+/// What one sweep run gave: the checker's result and its summary's counts
+#[derive(Clone, Copy, Debug)]
+pub struct SweepGot<'a> {
+    /// The checker's result
+    pub got: &'a Got,
+    /// Its summary's counts, when it printed a summary
+    pub counts: Option<Counts>,
+}
+
+impl Agrees<SweepGot<'_>> for SweepAnswer {
+    fn agrees(&self, g: &SweepGot<'_>) -> bool {
+        self.outcome.compare(g.got) != Agreement::Disagrees
+            && self.counts.is_none_or(|c| g.counts == Some(c))
+    }
+}
+
+impl Agrees<SweepAnswer> for SweepAnswer {
+    fn agrees(&self, other: &SweepAnswer) -> bool {
+        self.outcome.agrees(&other.outcome)
+            && (self.counts.is_none() || other.counts.is_none() || self.counts == other.counts)
+    }
+}
+
+/// The expected result of a manifest model whose TLC verdict is `oracle`. A model with a
+/// `soundResult` must be a documented TLC soundness bug, whose sound verdict passes and whose
+/// TLC verdict always fails; every other model with a TLC verdict must match it
+pub fn expected(oracle: &Oracle, m: &ManifestModel) -> Result<Expected<SweepAnswer>> {
+    let tlc = SweepAnswer {
+        outcome: oracle.outcome.clone(),
+        counts: None,
+    };
+    let documented = documented_bug(BugSource::RegressManifest, &m.cfg_path);
     let Some(s) = &m.sound else {
-        return Ok(verdict);
+        if let Some(bug) = documented {
+            bail!(
+                "{}: a documented TLC soundness bug ({bug}) needs the manifest's soundResult",
+                m.cfg_path
+            );
+        }
+        return Ok(if oracle.outcome.comparable() {
+            Expected::MatchTlc(tlc)
+        } else {
+            Expected::Unjudged
+        });
+    };
+    let Some(bug) = documented else {
+        bail!(
+            "{}: the manifest's soundResult {s:?} is no TLC soundness bug docs/tlc-compatibility.md documents",
+            m.cfg_path
+        );
     };
     let want = Outcome::from_result(s, m.counts);
     if let Outcome::Other(_) = want {
@@ -200,20 +210,100 @@ pub fn sound(
             m.cfg_path
         );
     }
-    // TLC's counts are what a SOUND row still agrees on, so it needs all of them
+    // the counts are TLC's whatever the verdict, so the sound answer must report them all
     let Some(c) = m.counts else {
         bail!(
             "{}: a soundResult needs the manifest's distinctStates, totalStates and stateDepth",
             m.cfg_path
         );
     };
-    let counted = summary.and_then(|v| counts_of(v).ok()) == Some(c);
-    Ok(match want.compare(got) {
-        Agreement::Exact | Agreement::OutcomeOnly if verdict == "FAIL" && counted => {
-            format!("SOUND (TLC: {expected})")
+    if !oracle.outcome.comparable() {
+        bail!(
+            "{}: a soundResult needs TLC's known-wrong verdict to reject",
+            m.cfg_path
+        );
+    }
+    let sound = SweepAnswer {
+        outcome: want,
+        counts: Some(c),
+    };
+    let correction =
+        SoundCorrection::new(bug, sound, tlc).map_err(|e| eyre!("{}: {e}", m.cfg_path))?;
+    Ok(Expected::SoundCorrection(correction))
+}
+
+/// The expected and verdict columns for a run judged against `expected`, whose TLC verdict is
+/// `oracle`; `safety_only` is whether the generator dropped the cfg's PROPERTY entries or a
+/// forced spill skipped them, so the run doesn't reproduce a liveness verdict
+pub fn judge(
+    expected: &Expected<SweepAnswer>,
+    oracle: &Oracle,
+    got: &Got,
+    counts: Option<Counts>,
+    safety_only: bool,
+) -> (String, String) {
+    let o = &oracle.outcome;
+    let mut exp = match o {
+        Outcome::Success(Some(c)) => format!("success {c}"),
+        Outcome::Success(None) => "success ?/?/?".to_string(),
+        other => other.result_text(),
+    };
+    let temporal = match expected {
+        Expected::SoundCorrection(c) => {
+            c.expected_sound().outcome.is_property_failure()
+                || c.known_wrong_tlc().outcome.is_property_failure()
         }
-        _ => verdict,
-    })
+        _ => o.is_property_failure(),
+    };
+    let verdict = if safety_only && temporal {
+        if o.is_property_failure() {
+            exp = o.result_text();
+        }
+        // a safety-only run cannot reproduce the liveness verdict either answer turns on
+        if matches!(got, Got::Success(_)) {
+            match expected {
+                Expected::SoundCorrection(c) => format!(
+                    "SAFETY ONLY (sound: {}, TLC: {})",
+                    c.expected_sound().outcome.result_text(),
+                    o.result_text()
+                ),
+                _ => format!("SAFETY ONLY (TLC: {})", o.result_text()),
+            }
+        } else {
+            "FAIL".into()
+        }
+    } else {
+        let judged = expected.judge(&Observed::Answer(SweepGot { got, counts }));
+        let mut verdict = match judged {
+            Judgment::Verified(Basis::TlcParity) => match (o.compare(got), o) {
+                (
+                    Agreement::Exact,
+                    Outcome::Success(_)
+                    | Outcome::SafetyFailure(Some(_))
+                    | Outcome::EvaluationError(Some(_))
+                    | Outcome::LivenessFailure(Some(_))
+                    | Outcome::ActionPropertyFailure(Some(_)),
+                ) => "PASS".to_string(),
+                _ => "PASS (outcome only)".to_string(),
+            },
+            // agrees with the sound verdict, not with TLC, so never counted as agreeing with TLC
+            Judgment::Verified(Basis::SoundCorrection(_)) => format!("SOUND (TLC: {exp})"),
+            Judgment::Failed(Failure::KnownWrongTlc(bug)) => {
+                format!("FAIL (TLC's known-wrong answer, {bug})")
+            }
+            Judgment::Failed(_)
+            | Judgment::Deviation
+            | Judgment::Refused
+            | Judgment::Unanswered => "FAIL".to_string(),
+            Judgment::Unjudged => "NO ORACLE".to_string(),
+        };
+        if safety_only && verdict.starts_with("PASS") {
+            verdict.push_str(" (safety only)");
+        }
+        verdict
+    };
+    exp.push_str(&oracle.source_suffix());
+    (exp, verdict)
 }
 
 /// The expected column for a model that never ran
@@ -287,7 +377,17 @@ impl Sweep<'_> {
                 cmd.arg("--int-bits").arg(bits.to_string());
             }
             cmd.args(extra).current_dir(dir);
-            util::capture_now(&mut cmd)
+            let output = util::capture_now(&mut cmd)?;
+            super::check_diagnostic(&output.stderr)?;
+            if !output.status.success()
+                && let Some(line) = output.stdout.lines().next_back()
+                && let Ok(report) = serde_json::from_str::<serde_json::Value>(line)
+                && report["result"] == "stopped"
+                && report["error"]["reason"] == warpspec_abi::wire::StopDisposition::Fault.as_wire()
+            {
+                bail!("generator fault: {}", report["error"]);
+            }
+            Ok(output)
         };
         let mut c = run(&[])?;
         // a temporal check can be declined without a command-line hint
@@ -380,7 +480,7 @@ impl Sweep<'_> {
             verdict: verdict.into(),
         };
         // a manifest result of "unknown" means TLC never finished, so there is nothing to compare
-        if !oracle.outcome.comparable() {
+        if let Expected::Unjudged = expected(&oracle, self.catalog.get(&g.cfg)?)? {
             let res = oracle.outcome.result_text();
             return Ok(row(
                 if res.is_empty() { "?".into() } else { res },
@@ -462,14 +562,9 @@ impl Sweep<'_> {
         };
         let (got, summary) = parse_run(c.status.success(), &c.stdout, &c.both(), 120)?;
         let safety_only = self.opts.spill.is_some() || g.manifest.skip_liveness;
-        let (expected, verdict) = judge(&oracle, &got, safety_only);
-        let verdict = sound(
-            self.catalog.get(&g.cfg)?,
-            &got,
-            summary.as_ref(),
-            &expected,
-            verdict,
-        )?;
+        let want = expected(&oracle, self.catalog.get(&g.cfg)?)?;
+        let counts = summary.as_ref().and_then(|v| counts_of(v).ok());
+        let (expected, verdict) = judge(&want, &oracle, &got, counts, safety_only);
         Ok(row(expected, got.to_string(), &verdict))
     }
 
@@ -661,8 +756,24 @@ pub fn sweep_check(root: &Path, opts: &SweepOpts) -> Result<Vec<CheckRow>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Generation, Got, Oracle, Outcome, judge};
-    use crate::{util::Counts, verify::Source};
+    use std::path::Path;
+
+    use super::{Generation, Got, Oracle, Outcome, expected, judge};
+    use crate::util::{Counts, ManifestModel, load_manifest};
+    use crate::verify::Source;
+    use crate::verify::expected::{BugSource, DOCUMENTED_TLC_BUGS, Expected};
+
+    fn regress(root: &Path) -> Vec<ManifestModel> {
+        load_manifest(root, &root.join("specs/regress/manifest.json")).unwrap()
+    }
+
+    fn counts(distinct: u64, generated: u64, depth: u64) -> Counts {
+        Counts {
+            distinct,
+            generated,
+            depth,
+        }
+    }
 
     #[test]
     fn manifest_distinguishes_a_safety_run_from_a_missed_liveness_failure() {
@@ -670,12 +781,12 @@ mod tests {
             source: Source::Manifest,
             outcome: Outcome::LivenessFailure(None),
         };
-        let got = Got::Success(Counts {
-            distinct: 2,
-            generated: 3,
-            depth: 2,
+        let got = Got::Success(counts(2, 3, 2));
+        let want = Expected::MatchTlc(super::SweepAnswer {
+            outcome: oracle.outcome.clone(),
+            counts: None,
         });
-        for (json, expected) in [
+        for (json, verdict) in [
             (
                 r#"{"skip_liveness":true}"#,
                 "SAFETY ONLY (TLC: liveness failure)",
@@ -683,8 +794,101 @@ mod tests {
             (r#"{"skip_liveness":false}"#, "FAIL"),
         ] {
             let manifest: Generation = serde_json::from_str(json).unwrap();
-            assert_eq!(judge(&oracle, &got, manifest.skip_liveness).1, expected);
+            let summary = Some(counts(2, 3, 2));
+            assert_eq!(
+                judge(&want, &oracle, &got, summary, manifest.skip_liveness).1,
+                verdict
+            );
         }
         assert!(serde_json::from_str::<Generation>("{}").is_err());
+    }
+
+    /// Each regression fixture whose TLC verdict is a documented soundness bug: TLC's verdict
+    /// fails, the sound verdict with TLC's counts passes, and another wrong verdict fails
+    #[test]
+    fn tlcs_known_wrong_verdicts_fail_the_sweep() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let fixtures = regress(root);
+        let mut corrected = Vec::new();
+        for m in &fixtures {
+            let cfg = &m.cfg_path;
+            // a fixture whose result is no TLC verdict (a cfg error) is never swept
+            let Ok(oracle) = Oracle::find(root, cfg, m.result.as_deref(), m.counts) else {
+                assert!(m.sound.is_none(), "{cfg}");
+                continue;
+            };
+            let want = expected(&oracle, m).unwrap();
+            if let Expected::SoundCorrection(_) = want {
+                corrected.push(cfg.clone());
+            }
+        }
+        let documented: Vec<String> = DOCUMENTED_TLC_BUGS
+            .iter()
+            .filter(|(_, s, _)| *s == BugSource::RegressManifest)
+            .map(|(m, _, _)| m.to_string())
+            .collect();
+        corrected.sort();
+        assert_eq!(corrected, documented);
+
+        // (cfg, TLC's wrong answer, the sound answer, another wrong answer)
+        let cases = [
+            (
+                "specs/regress/SymEdges.cfg",
+                Got::Success(counts(2, 5, 2)),
+                Got::Error("liveness violated: Prop".into()),
+                Got::Error("invariant violated: Inv".into()),
+            ),
+            (
+                "specs/regress/SymFairExit.cfg",
+                Got::Error("liveness violated: Prop".into()),
+                Got::Success(counts(4, 8, 3)),
+                Got::Success(counts(5, 8, 3)),
+            ),
+            (
+                "specs/regress/SymMutexSFStarve.cfg",
+                Got::Error("liveness violated: Starve".into()),
+                Got::Success(counts(21, 55, 11)),
+                Got::Error("deadlock".into()),
+            ),
+        ];
+        for (cfg, tlc, sound, other) in cases {
+            let m = fixtures.iter().find(|m| m.cfg_path == cfg).unwrap();
+            let oracle = Oracle::find(root, cfg, m.result.as_deref(), m.counts).unwrap();
+            let want = expected(&oracle, m).unwrap();
+            let c = m.counts;
+            let verdict = |got: &Got| judge(&want, &oracle, got, c, false).1;
+            assert!(
+                verdict(&tlc).starts_with("FAIL (TLC's known-wrong answer"),
+                "{cfg}: {}",
+                verdict(&tlc)
+            );
+            assert!(verdict(&sound).starts_with("SOUND (TLC: "), "{cfg}");
+            assert_eq!(verdict(&other), "FAIL", "{cfg}");
+            // the sound verdict must come with TLC's counts
+            let drifted = c.map(|c| counts(c.distinct + 1, c.generated, c.depth));
+            assert_eq!(
+                judge(&want, &oracle, &sound, drifted, false).1,
+                "FAIL",
+                "{cfg}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_undocumented_sound_result_is_rejected() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let edges = regress(root)
+            .into_iter()
+            .find(|m| m.cfg_path == "specs/regress/SymEdges.cfg")
+            .unwrap();
+        let mut m = edges.clone();
+        let oracle = Oracle::find(root, &m.cfg_path, m.result.as_deref(), m.counts).unwrap();
+        m.cfg_path = "specs/regress/Elsewhere.cfg".into();
+        let err = expected(&oracle, &m).unwrap_err().to_string();
+        assert!(err.contains("no TLC soundness bug"), "{err}");
+        let mut m = edges;
+        m.sound = None;
+        let err = expected(&oracle, &m).unwrap_err().to_string();
+        assert!(err.contains("needs the manifest's soundResult"), "{err}");
     }
 }

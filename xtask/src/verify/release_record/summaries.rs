@@ -9,7 +9,10 @@ use crate::fuzz::diff::{
 use crate::fuzz::matrix::{self, AggregateSummary};
 use crate::fuzz::setup::FUZZTLA_REV as STOCK;
 use crate::fuzz::templates::Template;
-use crate::verify::tlc_suite::{self, Class, WarpspecResult};
+use crate::verify::expected::{self as oracle, Agrees, Judgment, Observed};
+use crate::verify::tlc_suite::{
+    self, CorpusPolicy, Judged, ModelResult, SuiteStop, WarpspecResult,
+};
 
 #[path = "collect.rs"]
 pub(crate) mod collect;
@@ -25,6 +28,7 @@ json_objects!(
     Campaign,
     CheckResult,
     Corpus,
+    CorpusRuns,
     Pair,
     Answer,
     Counts
@@ -56,7 +60,7 @@ struct TlcSuite {
     commit_sha: CommitSha,
     revision: CommitSha,
     #[serde(deserialize_with = "unique_map")]
-    models: BTreeMap<String, Class>,
+    models: BTreeMap<String, ModelResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,68 +95,399 @@ struct CheckResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
-struct Corpus {
+pub(super) struct Corpus {
     examples: CommitSha,
     previous: CommitSha,
+    default: CorpusRuns,
+    jit: CorpusRuns,
+    cpu: CorpusRuns,
+    cpu_jit: CorpusRuns,
+}
+
+/// One release corpus configuration's requested backend and every model's pair of runs
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub(super) struct CorpusRuns {
+    pub(super) requested: Requested,
     #[serde(deserialize_with = "unique_map")]
-    default: BTreeMap<String, Pair>,
-    #[serde(deserialize_with = "unique_map")]
-    jit: BTreeMap<String, Pair>,
+    pub(super) rows: BTreeMap<String, Pair>,
+}
+
+/// The four configurations a release compares on the corpus
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CorpusConfig {
+    /// `warpspec check` with no backend flags
+    Default,
+    /// `--cpu-backend jit`
+    Jit,
+    /// `--cpu`
+    Cpu,
+    /// `--cpu --cpu-backend jit`
+    CpuJit,
+}
+
+impl CorpusConfig {
+    pub(super) const ALL: [Self; 4] = [Self::Default, Self::Jit, Self::Cpu, Self::CpuJit];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Jit => "jit",
+            Self::Cpu => "cpu",
+            Self::CpuJit => "cpu_jit",
+        }
+    }
+
+    /// The mode and CPU backend this configuration requests
+    pub(super) fn requested(self) -> Requested {
+        let (cpu, cpu_backend) = match self {
+            Self::Default => (false, RequestedCpu::Auto),
+            Self::Jit => (false, RequestedCpu::Jit),
+            Self::Cpu => (true, RequestedCpu::Auto),
+            Self::CpuJit => (true, RequestedCpu::Jit),
+        };
+        Requested { cpu, cpu_backend }
+    }
+
+    /// `warpspec check`'s backend arguments; an automatic CPU backend runs cold
+    pub(super) fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Default => &["--no-cache"],
+            Self::Jit => &["--cpu-backend", "jit"],
+            Self::Cpu => &["--cpu", "--cpu-backend", "auto", "--no-cache"],
+            Self::CpuJit => &["--cpu", "--cpu-backend", "jit"],
+        }
+    }
+
+    /// Whether a run of this configuration may have answered on `actual`
+    pub(super) fn allows(self, actual: Backend) -> bool {
+        let Requested { cpu, cpu_backend } = self.requested();
+        let device = matches!(actual, Backend::Metal | Backend::Cuda);
+        match (cpu, cpu_backend) {
+            (true, _) if device => false,
+            (_, RequestedCpu::Jit) => device || actual == Backend::Jit,
+            (_, RequestedCpu::Auto) => true,
+        }
+    }
+}
+
+/// A requested mode and CPU backend
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Requested {
+    /// `--cpu`: never a GPU
+    pub(super) cpu: bool,
+    /// `--cpu-backend`
+    pub(super) cpu_backend: RequestedCpu,
+}
+
+/// A requested `--cpu-backend`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RequestedCpu {
+    Auto,
+    Jit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    Baseline,
+    Candidate,
+}
+
+/// The old report fields needed to check compatibility again after capture
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LegacyReport {
+    pub(super) version: Version,
+    pub(super) cpu_backend: Option<crate::verify::conformance::Engine>,
+}
+
+impl Version {
+    fn before_05(&self) -> bool {
+        let mut parts = self.as_str().split('.');
+        parts.next() == Some("0") && matches!(parts.next(), Some("0" | "1" | "2" | "3" | "4"))
+    }
+}
+
+impl Side {
+    fn policy(
+        self,
+        legacy: Option<&LegacyReport>,
+        backend: Option<Backend>,
+    ) -> Result<CorpusPolicy, String> {
+        let Some(old) = legacy else {
+            return Ok(CorpusPolicy::Strict);
+        };
+        if self != Side::Baseline || !old.version.before_05() {
+            return Err("legacy report requires a baseline before 0.5".into());
+        }
+        if old.cpu_backend.is_some() && backend != Some(Backend::Cuda) {
+            return Err("only a GPU report can echo a CPU engine".into());
+        }
+        Ok(CorpusPolicy::LegacyBaseline)
+    }
+}
+
+/// The backend a run actually answered on, from its report's `backend` and `cpu_backend`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Backend {
+    Interp,
+    Jit,
+    Rustc,
+    Metal,
+    Cuda,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
-struct Pair {
-    baseline: Outcome,
-    candidate: Outcome,
+pub(super) struct Pair {
+    pub(super) baseline: Outcome,
+    pub(super) candidate: Outcome,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Outcome {
     Timeout,
-    Stopped,
+    Stopped {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy: Option<LegacyReport>,
+        backend: Option<Backend>,
+        stop: SuiteStop,
+        exit_code: i32,
+    },
     Answer(Answer),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
-struct Answer {
-    verdict: WarpspecResult,
-    exit_code: i32,
-    totals: Totals,
-    trace_sha256: Sha256Digest,
+pub(super) struct Answer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) legacy: Option<LegacyReport>,
+    pub(super) verdict: WarpspecResult,
+    pub(super) exit_code: i32,
+    /// The backend it answered on; none only for an error before any backend ran
+    pub(super) backend: Option<Backend>,
+    /// What decided the answer, where a configuration's backend rule turns on it
+    pub(super) origin: Origin,
+    pub(super) totals: Totals,
+    /// What failed: the violation's and error's identity, without any trace
+    pub(super) failure_sha256: Sha256Digest,
+    /// The counterexample, if the report has one, and TLC's replay of it
+    pub(super) witness: Witness,
+    /// The model's prints, in order
+    pub(super) prints_sha256: Sha256Digest,
+}
+
+/// What decided an answer, as far as which backend may give it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Origin {
+    /// An error settled before a backend ran
+    Startup,
+    /// The check itself, on its backend
+    Check,
+    /// Init's own evaluation fault (`init_evaluation`) on the interpreter. The compiler
+    /// declines a model whose Init fails before the first state, so the interpreter reports
+    /// the fault whatever backend was requested (`src/dispatch.rs`)
+    InitFault,
+}
+
+/// A report's counterexample
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Witness {
+    None,
+    Trace {
+        sha256: Sha256Digest,
+        check: WitnessCheck,
+    },
+}
+
+/// TLC's replay of a counterexample, as `verify validate-traces` checks it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WitnessCheck {
+    /// TLC confirms it is a behavior of the spec that shows the reported failure
+    Confirmed,
+    /// The counterexample is malformed, or TLC refutes it
+    Refuted,
+    /// The replay could not run
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Totals {
+pub(super) enum Totals {
     Unreported,
     Counts(Counts),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
-struct Counts {
-    distinct: u64,
-    generated: u64,
-    depth: u64,
+pub(super) struct Counts {
+    pub(super) distinct: u64,
+    pub(super) generated: u64,
+    pub(super) depth: u64,
+}
+
+/// A corpus model's TLC success agrees with a successful answer with the same totals
+impl Agrees<Answer> for Totals {
+    fn agrees(&self, got: &Answer) -> bool {
+        got.verdict == WarpspecResult::Ok && got.totals == *self
+    }
 }
 
 impl Outcome {
-    fn matches_success(&self, totals: &Totals) -> bool {
-        matches!(self, Self::Answer(a) if a.verdict == WarpspecResult::Ok && &a.totals == totals)
+    fn answer(&self) -> Option<&Answer> {
+        match self {
+            Self::Answer(a) => Some(a),
+            Self::Timeout | Self::Stopped { .. } => None,
+        }
     }
 
-    fn consistent(&self) -> bool {
+    fn observed(&self) -> Observed<Answer> {
         match self {
-            Self::Timeout | Self::Stopped => true,
-            Self::Answer(a) => {
-                a.verdict != WarpspecResult::Stopped
-                    && a.verdict.exits().contains(&a.exit_code)
-                    && (a.verdict != WarpspecResult::Ok || matches!(a.totals, Totals::Counts(_)))
-            }
+            Self::Answer(a) => Observed::Answer(a.clone()),
+            Self::Stopped { .. } => Observed::Refused,
+            Self::Timeout => Observed::Timeout,
         }
+    }
+
+    /// Why this cannot be a run of `config`, if it cannot
+    pub(super) fn inconsistency(&self, config: CorpusConfig, side: Side) -> Option<String> {
+        let backend = match self {
+            Self::Timeout => return None,
+            Self::Stopped {
+                legacy,
+                backend,
+                stop,
+                exit_code,
+            } => {
+                let policy = match side.policy(legacy.as_ref(), *backend) {
+                    Ok(policy) => policy,
+                    Err(e) => return Some(e),
+                };
+                if let Err(e) = stop.corpus_refusal(*exit_code, policy) {
+                    return Some(e.to_string());
+                }
+                // the interpreter may stop during Init after a compiler decline
+                if *backend == Some(Backend::Interp) {
+                    return None;
+                }
+                *backend
+            }
+            Self::Answer(a) => {
+                if let Err(e) = side.policy(a.legacy.as_ref(), a.backend) {
+                    return Some(e);
+                }
+                if a.verdict == WarpspecResult::Stopped || !a.verdict.exits().contains(&a.exit_code)
+                {
+                    return Some(format!(
+                        "verdict {:?} with exit code {}",
+                        a.verdict, a.exit_code
+                    ));
+                }
+                if a.verdict == WarpspecResult::Ok && a.totals == Totals::Unreported {
+                    return Some("a pass without totals".into());
+                }
+                match a.origin {
+                    Origin::Startup
+                        if a.verdict == WarpspecResult::Error
+                            && a.totals == Totals::Unreported
+                            && a.backend.is_none() =>
+                    {
+                        return None;
+                    }
+                    Origin::Startup => return Some("invalid startup error".into()),
+                    Origin::Check if a.backend.is_none() => {
+                        return Some(format!("a {:?} answer without its backend", a.verdict));
+                    }
+                    Origin::Check => a.backend,
+                    Origin::InitFault
+                        if a.verdict == WarpspecResult::Error
+                            && a.backend == Some(Backend::Interp) =>
+                    {
+                        return None;
+                    }
+                    Origin::InitFault => {
+                        return Some(format!(
+                            "Init's fault as a {:?} answer on {:?}, not an error on the interpreter",
+                            a.verdict, a.backend
+                        ));
+                    }
+                }
+            }
+        };
+        backend.filter(|b| !config.allows(*b)).map(|b| {
+            format!(
+                "it answered on {b:?}, which the {} configuration does not request",
+                config.label()
+            )
+        })
+    }
+}
+
+impl Answer {
+    fn refuted(&self) -> bool {
+        matches!(
+            self.witness,
+            Witness::Trace {
+                check: WitnessCheck::Refuted,
+                ..
+            }
+        )
+    }
+
+    /// Whether two answers are the same: the verdict, exit code, totals, failure and prints
+    /// exactly, and the same counterexample or two that TLC confirms, which are equally valid
+    /// witnesses of the same failure
+    fn equivalent(&self, other: &Self) -> bool {
+        let witness = match (&self.witness, &other.witness) {
+            (Witness::None, Witness::None) => true,
+            (
+                Witness::Trace {
+                    sha256: a,
+                    check: x,
+                },
+                Witness::Trace {
+                    sha256: b,
+                    check: y,
+                },
+            ) => a == b || (*x == WitnessCheck::Confirmed && *y == WitnessCheck::Confirmed),
+            _ => false,
+        };
+        witness && self.same_result(other)
+    }
+
+    /// Whether this answer is `before` with a counterexample TLC refutes replaced by one it
+    /// confirms, every other part unchanged
+    fn fixes_witness_of(&self, before: &Self) -> bool {
+        matches!(
+            (&before.witness, &self.witness),
+            (
+                Witness::Trace {
+                    check: WitnessCheck::Refuted,
+                    ..
+                },
+                Witness::Trace {
+                    check: WitnessCheck::Confirmed,
+                    ..
+                },
+            )
+        ) && self.same_result(before)
+    }
+
+    /// Whether two answers agree on everything but their counterexample
+    fn same_result(&self, other: &Self) -> bool {
+        self.verdict == other.verdict
+            && self.exit_code == other.exit_code
+            && self.totals == other.totals
+            && self.failure_sha256 == other.failure_sha256
+            && self.prints_sha256 == other.prints_sha256
     }
 }
 
@@ -177,17 +512,16 @@ impl Summaries {
         {
             invalid("TLC model inventory or revision differs from the baseline".into());
         }
-        for (model, &class) in &tlc.models {
-            if baseline
-                .models
-                .get(model)
-                .is_some_and(|b| tlc_suite::regression(b.class, class))
-            {
-                invalid(format!(
-                    "TLC regression or failure on {model}: {}",
-                    class.label()
-                ));
+        // the gate's own judgment of each model against its baseline record; only verified
+        // answers (TLC parity or a documented bug's sound answer) count as compared
+        let mut verified = 0u64;
+        for (model, result) in &tlc.models {
+            let was = baseline.models.get(model).map(|b| &b.class);
+            let (judged, ok) = tlc_suite::judge(was, result, "");
+            if let Judged::Failed(why) = judged {
+                invalid(format!("TLC regression or failure on {model}: {why}"));
             }
+            verified += u64::from(ok);
         }
         let mut required: BTreeSet<_> = std::iter::once(Template::Random)
             .chain(Template::ADVERSARIAL)
@@ -238,10 +572,7 @@ impl Summaries {
         self.corpus
             .check(&expected.previous, &expected.commit, &mut invalid)?;
         for (suite, compared) in [
-            (
-                ComparisonSuite::TlcSuite,
-                tlc.models.values().filter(|&&c| c == Class::Match).count() as u64,
-            ),
+            (ComparisonSuite::TlcSuite, verified),
             (ComparisonSuite::FuzzDiff, fuzz),
             (
                 ComparisonSuite::Fuzztla,
@@ -412,7 +743,34 @@ fn models(tsv: &str) -> Result<BTreeMap<String, String>> {
 }
 
 impl Corpus {
-    fn check(
+    /// Every configuration's runs
+    pub(super) fn configs(&self) -> [(CorpusConfig, &CorpusRuns); 4] {
+        [
+            (CorpusConfig::Default, &self.default),
+            (CorpusConfig::Jit, &self.jit),
+            (CorpusConfig::Cpu, &self.cpu),
+            (CorpusConfig::CpuJit, &self.cpu_jit),
+        ]
+    }
+
+    /// The comparison of every configuration
+    pub(super) fn from_configs(
+        examples: CommitSha,
+        previous: CommitSha,
+        mut runs: impl FnMut(CorpusConfig) -> CorpusRuns,
+    ) -> Self {
+        Self {
+            examples,
+            previous,
+            default: runs(CorpusConfig::Default),
+            jit: runs(CorpusConfig::Jit),
+            cpu: runs(CorpusConfig::Cpu),
+            cpu_jit: runs(CorpusConfig::CpuJit),
+        }
+    }
+
+    /// Reports every invalid or regressed comparison, never stopping at the first
+    pub(super) fn check(
         &self,
         previous: &CommitSha,
         candidate: &CommitSha,
@@ -424,55 +782,110 @@ impl Corpus {
         {
             invalid("unexpected Examples or previous release revision".into());
         }
-        let mut oracles = BTreeMap::new();
-        for line in ORACLE.lines().skip(1) {
-            let fields: Vec<_> = line.split('\t').collect();
-            let [cfg, distinct, generated, depth, _, "success", _] = fields.as_slice() else {
-                bail!("malformed Examples oracle row: {line}");
-            };
-            oracles.insert(
-                *cfg,
-                Totals::Counts(Counts {
-                    distinct: distinct.parse()?,
-                    generated: generated.parse()?,
-                    depth: depth.parse()?,
-                }),
-            );
-        }
+        let oracles = oracles()?;
         let models = models(MODELS)?;
-        for (backend, rows) in [("default", &self.default), ("jit", &self.jit)] {
-            if !rows.keys().eq(models.keys()) {
-                invalid(format!("incomplete {backend} corpus inventory"));
+        for (config, runs) in self.configs() {
+            let label = config.label();
+            if runs.requested != config.requested() {
+                invalid(format!(
+                    "{label} corpus runs record another requested backend"
+                ));
             }
-            let mut matched = 0;
-            for (name, pair) in rows {
-                if !pair.candidate.consistent() || !pair.baseline.consistent() {
-                    invalid(format!("invalid {backend} corpus answer for {name}"));
-                } else if let Outcome::Answer(_) = pair.baseline {
-                    // only a complete TLC success can override a previously wrong answer
-                    let corrected = oracles.get(name.as_str()).is_some_and(|totals| {
-                        !pair.baseline.matches_success(totals)
-                            && pair.candidate.matches_success(totals)
-                    });
-                    if pair.candidate != pair.baseline && !corrected {
-                        invalid(format!("{backend} lost or changed the answer for {name}"));
-                    } else {
-                        matched += 1;
-                    }
-                } else if matches!(pair.candidate, Outcome::Answer(_))
-                    && oracles
-                        .get(name.as_str())
-                        .is_some_and(|totals| !pair.candidate.matches_success(totals))
-                {
-                    invalid(format!(
-                        "{backend} gave a new answer inconsistent with TLC for {name}"
-                    ));
+            if !runs.rows.keys().eq(models.keys()) {
+                invalid(format!("incomplete {label} corpus inventory"));
+            }
+            let mut verified = 0;
+            for (name, pair) in &runs.rows {
+                match judge_pair(config, pair, oracles.get(name.as_str())) {
+                    Ok(ok) => verified += u64::from(ok),
+                    Err(why) => invalid(format!("{label} corpus answer for {name}: {why}")),
                 }
             }
-            if matched < 25 {
-                invalid(format!("{backend} compared only {matched} corpus answers"));
+            if verified < 25 {
+                invalid(format!(
+                    "{label} verified only {verified} corpus answers against TLC"
+                ));
             }
         }
         Ok(())
+    }
+}
+
+/// The Examples oracle's TLC totals by cfg
+fn oracles() -> Result<BTreeMap<&'static str, Totals>> {
+    let mut oracles = BTreeMap::new();
+    for line in ORACLE.lines().skip(1) {
+        let fields: Vec<_> = line.split('\t').collect();
+        let [cfg, distinct, generated, depth, _, "success", _] = fields.as_slice() else {
+            bail!("malformed Examples oracle row: {line}");
+        };
+        oracles.insert(
+            *cfg,
+            Totals::Counts(Counts {
+                distinct: distinct.parse()?,
+                generated: generated.parse()?,
+                depth: depth.parse()?,
+            }),
+        );
+    }
+    Ok(oracles)
+}
+
+/// One model's pair of runs in `config`, against TLC's success where the oracle records one:
+/// whether the candidate is verified evidence, or why the pair fails. A candidate that
+/// disagrees with TLC fails even when the baseline gave the same wrong answer, though a narrow
+/// stop may replace a wrong answer. Without an oracle a candidate may only repeat the
+/// baseline's answer or replace a refuted counterexample with a confirmed one or a narrow
+/// refusal. None of these changes count as evidence
+pub(super) fn judge_pair(
+    config: CorpusConfig,
+    pair: &Pair,
+    oracle: Option<&Totals>,
+) -> Result<bool, String> {
+    for (side, run) in [
+        (Side::Baseline, &pair.baseline),
+        (Side::Candidate, &pair.candidate),
+    ] {
+        if let Some(why) = run.inconsistency(config, side) {
+            let label = match side {
+                Side::Baseline => "baseline",
+                Side::Candidate => "candidate",
+            };
+            return Err(format!("invalid {label} run: {why}"));
+        }
+    }
+    if pair.candidate.answer().is_some_and(Answer::refuted) {
+        return Err("TLC refutes the candidate's counterexample".into());
+    }
+    let expected = match (oracle, pair.baseline.answer()) {
+        // TLC's answer, once given, must stay
+        (Some(tlc), Some(b)) if tlc.agrees(b) => oracle::Expected::MatchTlc(tlc.clone()),
+        // where the baseline stopped or answered wrong, a narrow stop is sound too
+        (Some(tlc), _) => oracle::Expected::NarrowRefusal(Some(tlc.clone())),
+        (None, _) => oracle::Expected::Unjudged,
+    };
+    let same = |b: &Answer| pair.candidate.answer().is_some_and(|c| b.equivalent(c));
+    match expected.judge(&pair.candidate.observed()) {
+        Judgment::Failed(f) => Err(f.to_string()),
+        // where both releases gave TLC's answer, the prints, failure and witness must hold too
+        Judgment::Verified(_) => match pair.baseline.answer() {
+            Some(b) if oracle.is_some_and(|t| t.agrees(b)) && !same(b) => {
+                Err("the prints, failure or counterexample changed".into())
+            }
+            _ => Ok(true),
+        },
+        Judgment::Unjudged => match (pair.baseline.answer(), pair.candidate.answer()) {
+            (Some(b), None) if b.refuted() && matches!(pair.candidate, Outcome::Stopped { .. }) => {
+                Ok(false)
+            }
+            (Some(b), Some(c)) if c.fixes_witness_of(b) => Ok(false),
+            (Some(b), _) if !same(b) => Err("changed an answer no oracle can judge".into()),
+            _ => Ok(false),
+        },
+        // a timeout loses even a wrong answer, which only TLC's answer or a stop may replace
+        Judgment::Unanswered if pair.baseline.answer().is_some() => {
+            Err("the baseline's answer was lost to a timeout".into())
+        }
+        Judgment::Refused | Judgment::Unanswered | Judgment::Deviation => Ok(false),
     }
 }

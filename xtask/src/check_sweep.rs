@@ -1,10 +1,68 @@
+//! `cargo xtask check-sweep`: checks every regression fixture with `warpspec check --json` and
+//! holds each report to the fixture's expected result: TLC's verdict, or for a documented TLC
+//! soundness bug the sound verdict, where TLC's known-wrong verdict always fails
+
 use crate::{
-    util::{self, Evaluation, Waited},
-    verify::Outcome,
+    util::{self, Counts, Evaluation, ManifestModel, Waited},
+    verify::{
+        Oracle, Outcome, Source,
+        expected::{Agrees, Basis, Expected, Failure, Judgment, Observed},
+        sweep::{self, SweepAnswer},
+    },
 };
 use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
+
+/// One `warpspec check --json` run: its exit code and report, with TLC's recorded evaluation
+/// error, which pins the exit an evaluation error must have
+#[derive(Clone, Copy, Debug)]
+struct Reported<'a> {
+    evaluation: Option<Evaluation>,
+    code: i32,
+    report: &'a Value,
+}
+
+impl Agrees<Reported<'_>> for SweepAnswer {
+    fn agrees(&self, r: &Reported<'_>) -> bool {
+        agrees(&self.outcome, r.evaluation, r.code, r.report)
+            && self
+                .counts
+                .is_none_or(|c| report_counts(r.report) == Some(c))
+    }
+}
+
+/// The totals a report closes with, as TLC's: tier 0's at the failure that stopped the
+/// search, else the search's own
+fn report_counts(v: &Value) -> Option<Counts> {
+    let s = if v["stopped_bfs"].is_object() {
+        &v["stopped_bfs"]
+    } else {
+        &v["stats"]
+    };
+    Some(Counts {
+        distinct: s["distinct"].as_u64()?,
+        generated: s["generated"].as_u64()?,
+        depth: s["depth"].as_u64()?,
+    })
+}
+
+/// What a fixture's check must report: the sweep's expected result for its manifest entry,
+/// where TLC rejecting the cfg is an answer too, since `warpspec check` reports that rejection
+/// as TLC does while the generated sweep checker never sees it
+fn expected(model: &ManifestModel, result: &str) -> Result<Expected<SweepAnswer>> {
+    let tlc = Oracle {
+        outcome: Outcome::from_result(result, model.counts),
+        source: Source::Manifest,
+    };
+    Ok(match sweep::expected(&tlc, model)? {
+        Expected::Unjudged => Expected::MatchTlc(SweepAnswer {
+            outcome: tlc.outcome,
+            counts: None,
+        }),
+        e => e,
+    })
+}
 
 fn agrees(expected: &Outcome, evaluation: Option<Evaluation>, code: i32, v: &Value) -> bool {
     if let Some(recorded) = evaluation {
@@ -77,7 +135,7 @@ pub(crate) fn run(root: &Path, bin: &Path, flags: &[String]) -> Result<()> {
             .result
             .as_deref()
             .ok_or_else(|| eyre!("missing verdict for {}", model.cfg_path))?;
-        let expected = Outcome::from_result(result, model.counts);
+        let expected = expected(model, result)?;
         let child = util::capture(
             Command::new(bin)
                 .arg("check")
@@ -123,22 +181,39 @@ pub(crate) fn run(root: &Path, bin: &Path, flags: &[String]) -> Result<()> {
                 .entry(("cpu".into(), "no gpu_ineligible".into()))
                 .or_insert(0) += 1;
         }
-        let ok = out
-            .status
-            .code()
-            .is_some_and(|code| agrees(&expected, model.evaluation, code, &report));
+        let judged = out.status.code().map(|code| {
+            expected.judge(&Observed::Answer(Reported {
+                evaluation: model.evaluation,
+                code,
+                report: &report,
+            }))
+        });
+        let ok = judged.is_some_and(Judgment::is_verified);
         if matches!(backend, Some("gpu" | "metal")) {
             gpu += 1;
             gpu_passed += usize::from(ok);
         }
         passed += usize::from(ok);
-        if !ok {
-            eprintln!(
-                "MISMATCH {} expected {result}, got {} {}",
-                model.cfg_path,
-                out.status,
-                util::first_chars(&report.to_string(), 300)
-            );
+        match judged {
+            Some(Judgment::Verified(Basis::TlcParity)) => {}
+            Some(Judgment::Verified(Basis::SoundCorrection(bug))) => {
+                println!("SOUND {} (TLC's verdict is wrong: {bug})", model.cfg_path);
+            }
+            other => {
+                let why = match other {
+                    Some(Judgment::Failed(Failure::KnownWrongTlc(bug))) => {
+                        format!(" (TLC's known-wrong answer, {bug})")
+                    }
+                    _ => String::new(),
+                };
+                eprintln!(
+                    "MISMATCH {} expected {}{why}, got {} {}",
+                    model.cfg_path,
+                    model.sound.as_deref().unwrap_or(result),
+                    out.status,
+                    util::first_chars(&report.to_string(), 300)
+                );
+            }
         }
     }
     println!(
@@ -205,5 +280,86 @@ mod tests {
             &json!({"result":"stopped","error":{"kind":"config"}})
         ));
         assert!(!agrees(&config, None, 1, &Value::Null));
+    }
+
+    fn fixture(cfg: &str, sound: Option<&str>) -> ManifestModel {
+        ManifestModel {
+            cfg_path: cfg.into(),
+            spec: cfg.replace(".cfg", ".tla").into(),
+            cfg: cfg.into(),
+            exhaustive: true,
+            result: None,
+            evaluation: None,
+            untraced: None,
+            counts: Some(Counts {
+                distinct: 2,
+                generated: 5,
+                depth: 2,
+            }),
+            distinct_text: None,
+            sound: sound.map(str::to_owned),
+        }
+    }
+
+    fn judged(e: &Expected<SweepAnswer>, code: i32, report: &Value) -> Judgment {
+        e.judge(&Observed::Answer(Reported {
+            evaluation: None,
+            code,
+            report,
+        }))
+    }
+
+    #[test]
+    fn a_documented_tlc_bug_passes_only_its_sound_verdict() {
+        // TLC passes SymEdges under SYMMETRY, where the spec violates Prop
+        let m = fixture("specs/regress/SymEdges.cfg", Some("liveness failure: Prop"));
+        let e = expected(&m, "success").unwrap();
+        let stats = json!({"distinct": 2, "generated": 5, "depth": 2});
+        let copied = json!({"result": "ok", "stats": stats});
+        assert!(matches!(
+            judged(&e, 0, &copied),
+            Judgment::Failed(Failure::KnownWrongTlc(_))
+        ));
+        let sound = json!({"result": "violation", "violation": {"kind": "temporal", "property": "Prop"}, "stats": stats});
+        assert!(matches!(
+            judged(&e, 13, &sound),
+            Judgment::Verified(Basis::SoundCorrection(_))
+        ));
+        // the sound verdict holds TLC's counts too
+        let mut miscounted = sound.clone();
+        miscounted["stats"]["generated"] = json!(6);
+        assert!(!judged(&e, 13, &miscounted).is_verified());
+        // a model with no documented bug cannot claim a sound verdict
+        let undocumented = fixture("specs/regress/Other.cfg", Some("success"));
+        assert!(expected(&undocumented, "liveness failure").is_err());
+        // TLC rejecting the cfg is an answer `warpspec check` must give too
+        let rejected = expected(&fixture("specs/regress/Bad.cfg", None), "config error").unwrap();
+        let stop = json!({"result": "stopped", "error": {"kind": "config"}});
+        assert!(judged(&rejected, 151, &stop).is_verified());
+        assert!(!judged(&rejected, 1, &stop).is_verified());
+    }
+
+    #[test]
+    fn the_manifests_documented_tlc_bugs_are_sound_corrections() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let models = util::load_manifest(root, &util::regress_manifest(root)).unwrap();
+        let mut corrected = Vec::new();
+        for m in &models {
+            let Some(result) = m.result.as_deref() else {
+                continue;
+            };
+            if let Expected::SoundCorrection(_) = expected(m, result).unwrap() {
+                corrected.push(m.cfg_path.as_str());
+            }
+        }
+        corrected.sort_unstable();
+        assert_eq!(
+            corrected,
+            [
+                "specs/regress/SymEdges.cfg",
+                "specs/regress/SymFairExit.cfg",
+                "specs/regress/SymMutexSFStarve.cfg",
+            ]
+        );
     }
 }

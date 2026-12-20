@@ -14,7 +14,7 @@ use color_eyre::eyre::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::adapter::{ReportError, Stopped, WarpspecBin, one_line, sound_runner_refusal};
+use super::adapter::{ReportError, Stopped, WarpspecBin, one_line, panicked};
 use crate::util::{self, Waited};
 use crate::verify::conformance::Evidence;
 use crate::verify::trace_validate::{
@@ -776,6 +776,7 @@ impl Warpspec {
             .env_remove("WARPSPEC_CPU_BACKEND");
         if let Some(compat) = mode.compatibility() {
             cmd.arg("tlc")
+                .env(warpspec_abi::stop::TLC_STOP_TAG_ENV, "1")
                 .args(["-workers", "1", "-config"])
                 .arg(format!("{module}.cfg"))
                 .env("WARPSPEC_CACHE_DIR", dir.join("compat-cache"));
@@ -877,23 +878,6 @@ impl Warpspec {
     }
 }
 
-fn unsupported(message: &str) -> bool {
-    [
-        "RandomElement needs a new value",
-        "unsupported:",
-        "--cpu-backend ",
-        "--continue checks safety only;",
-        "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own",
-    ]
-    .iter()
-    .any(|prefix| {
-        message.starts_with(prefix)
-            || message
-                .match_indices(": ")
-                .any(|(index, _)| message[index + 2..].starts_with(prefix))
-    })
-}
-
 fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcMode) -> Run {
     // the compatibility CLI rejects unknown options before it prints any TLC output
     let flag = match mode {
@@ -910,23 +894,32 @@ fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcM
     {
         return Run::new(Outcome::Unanswered(Unanswered::Backend), stderr.trim());
     }
+    // only stderr is warpspec's own, and a panic there is a crash whatever else it printed
+    if panicked(stderr) {
+        return Run::new(Outcome::Fault, one_line(&util::tail_lines(stderr, 5)));
+    }
     let mut run = parse_tlc_streams(stdout, stderr, code, mode);
     if matches!(run.outcome, Outcome::Unanswered(_)) {
-        let message = run.detail.strip_prefix("Error: ").unwrap_or(&run.detail);
-        run.outcome = match code {
-            Some(1)
-                if sound_runner_refusal(message)
-                    || message.starts_with(
-                        "warpspec does not reproduce the draws of TLC's simulator for -seed:",
-                    ) =>
-            {
-                Outcome::Unanswered(Unanswered::Refused)
-            }
-            Some(1 | 2) if unsupported(message) => Outcome::Unanswered(Unanswered::Backend),
+        // a stop warpspec printed with its typed tag; anything else is no known stop
+        run.outcome = match (code, ReportError::from_text(stderr)) {
+            (Some(exit), Some(error)) => stop_outcome(&error, exit),
             _ => Outcome::Fault,
         };
     }
     run
+}
+
+/// The outcome of a stop warpspec reported as `error`, exiting `exit`: one rule for its JSON
+/// report and the stop line `warpspec tlc` prints
+fn stop_outcome(error: &ReportError, exit: i32) -> Outcome {
+    match error.stopped(exit) {
+        Stopped::Encoding => Outcome::Unanswered(Unanswered::Encoding),
+        Stopped::InitEncoding => Outcome::Unanswered(Unanswered::InitEncoding),
+        Stopped::Rejected => u8::try_from(exit).map_or(Outcome::Fault, Outcome::Rejected),
+        Stopped::Unsupported => Outcome::Unanswered(Unanswered::Backend),
+        Stopped::Capacity | Stopped::Unsettled => Outcome::Unanswered(Unanswered::Refused),
+        Stopped::Fault => Outcome::Fault,
+    }
 }
 
 /// The model directories in a cache's `v1/models/`, by name
@@ -1029,14 +1022,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             "assumption" => Outcome::Assumption,
             _ => Outcome::EvalError(u8::try_from(report.exit_code).ok()),
         },
-        "stopped" => match error.stopped(report.exit_code) {
-            Stopped::Encoding => Outcome::Unanswered(Unanswered::Encoding),
-            Stopped::InitEncoding => Outcome::Unanswered(Unanswered::InitEncoding),
-            Stopped::Rejected => Outcome::Rejected(report.exit_code as u8),
-            Stopped::Unsupported => Outcome::Unanswered(Unanswered::Backend),
-            Stopped::Capacity | Stopped::Unsettled => Outcome::Unanswered(Unanswered::Refused),
-            Stopped::Fault => Outcome::Fault,
-        },
+        "stopped" => stop_outcome(&error, report.exit_code),
         _ => Outcome::Fault,
     };
     // a search reports its backend; any other than the one asked for compares a backend with
@@ -1327,22 +1313,81 @@ mod tests {
                 Outcome::Rejected(code as u8)
             );
         }
-        for (message, expected) in [
+        // warpspec's stop line on stderr decides, never the wording of what it says
+        for (stderr, expected) in [
             (
-                "Error: warpspec does not reproduce the draws of TLC's simulator for -seed: ambiguous",
+                "unsettled: warpspec does not reproduce the draws of TLC's simulator for -seed: ambiguous\n",
                 Outcome::Unanswered(Unanswered::Refused),
             ),
             (
-                "Error: invariant Inv: RandomElement needs a new value each time",
+                "unsupported: invariant Inv: RandomElement needs a new value each time\n",
                 Outcome::Unanswered(Unanswered::Backend),
             ),
-            ("Error: runner crashed", Outcome::Fault),
+            (
+                "capacity: table full\n",
+                Outcome::Unanswered(Unanswered::Refused),
+            ),
+            (
+                "encoding_overflow: Encoding overflow: x 0..=7\n",
+                Outcome::Unanswered(Unanswered::Encoding),
+            ),
+            (
+                "Error: Encoding overflow evaluating invariant Inv\nError: The behavior up to this point is:\n",
+                Outcome::Unanswered(Unanswered::Encoding),
+            ),
+            ("runner: runner crashed\n", Outcome::Fault),
+            ("Error: unsupported: RandomElement\n", Outcome::Fault),
+            ("runner crashed\n", Outcome::Fault),
         ] {
             assert_eq!(
-                parse_compatibility(message, "", Some(1), mode).outcome,
-                expected
+                parse_compatibility("", stderr, Some(1), mode).outcome,
+                expected,
+                "{stderr}"
             );
         }
+        // a model's print on stdout is no stop line
+        assert_eq!(
+            parse_compatibility("unsupported: printed\n", "", Some(1), mode).outcome,
+            Outcome::Fault
+        );
+        // a crash is no refusal, whatever stop line it printed: a panic at any exit, a stop
+        // beside an exit other than its kind's, or a stop line after an untagged diagnostic
+        for (stderr, exit) in [
+            ("unsupported: x\nthread 'main' panicked at x.rs:1\n", 1),
+            ("thread 'main' panicked at x.rs:1\nunsupported: x\n", 101),
+            ("unsupported: x\n", 12),
+            ("unsupported: x\n", 101),
+            ("init_encoding: initial value 9 does not fit x\n", 101),
+            (
+                "runner: internal crash\nError: Encoding overflow evaluating invariant Inv\n",
+                1,
+            ),
+            ("fatal crash message\nunsupported: x\n", 1),
+        ] {
+            assert_eq!(
+                parse_compatibility("", stderr, Some(exit), mode).outcome,
+                Outcome::Fault,
+                "{exit} {stderr}"
+            );
+        }
+        assert_eq!(
+            parse_compatibility(
+                "",
+                "init_encoding: initial value 9 does not fit x\n",
+                Some(1),
+                mode
+            )
+            .outcome,
+            Outcome::Unanswered(Unanswered::InitEncoding)
+        );
+        let report = serde_json::json!({
+            "result": "stopped", "exit_code": 101,
+            "error": {"kind": "runner", "reason": "unsupported", "message": "x"}
+        });
+        assert_eq!(
+            parse_report_value(&report, Some(101), CpuBackend::Rustc).outcome,
+            Outcome::Fault
+        );
     }
 
     #[test]
@@ -1788,10 +1833,16 @@ mod tests {
                 "{fault}"
             );
         }
-        let lowering = r#"{"result":"stopped","exit_code":2,"error":{"kind":"usage","reason":"unsupported","message":"--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: SUBSET"}}"#;
+        // every stop exits with its kind's code, 1 for a usage stop (`src/report/stop.rs`)
+        let lowering = r#"{"result":"stopped","exit_code":1,"error":{"kind":"usage","reason":"unsupported","message":"--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: SUBSET"}}"#;
         assert_eq!(
-            parse_warpspec(lowering, Some(2), CpuBackend::Jit).outcome,
+            parse_warpspec(lowering, Some(1), CpuBackend::Jit).outcome,
             Outcome::Unanswered(Unanswered::Backend)
+        );
+        let crashed = lowering.replace(r#""exit_code":1"#, r#""exit_code":2"#);
+        assert_eq!(
+            parse_warpspec(&crashed, Some(2), CpuBackend::Jit).outcome,
+            Outcome::Fault
         );
     }
 }

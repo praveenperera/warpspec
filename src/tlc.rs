@@ -767,8 +767,12 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm: &JvmProperties) -> ExitCo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn printer() -> tool::Printer {
+        tool::Printer::new(true, None, &request(&["-tool", "M"]), vec![])
+    }
 
     fn request(args: &[&str]) -> Request {
         let args = args.iter().map(OsString::from).collect::<Vec<_>>();

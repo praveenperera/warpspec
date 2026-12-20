@@ -1,6 +1,9 @@
 //! Typed stop reasons, runner capacity kinds, generator hint kinds, and wire tag mappings
 //! shared across `host`, `gen`, `trace`, and `cli`.
 
+/// Set to `1` to request the stop tag on stderr alongside the TLC transcript
+pub const TLC_STOP_TAG_ENV: &str = "WARPSPEC_TLC_STOP_TAG";
+
 /// High-level reason a check stopped without a TLC verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StopKind {
@@ -20,6 +23,8 @@ pub enum StopKind {
     Capacity,
     /// Level failed past the CPU replay limit so TLC totals cannot be recounted.
     RecountLimit,
+    /// A value exceeded the compiled state encoding
+    EncodingOverflow,
     /// Unclassified runner failure.
     Runner,
 }
@@ -37,6 +42,7 @@ impl StopKind {
             | Self::GpuUnavailable
             | Self::Capacity
             | Self::RecountLimit
+            | Self::EncodingOverflow
             | Self::Runner => 1,
         }
     }
@@ -52,6 +58,7 @@ impl StopKind {
             Self::GpuUnavailable => "gpu_unavailable",
             Self::Capacity => "capacity",
             Self::RecountLimit => "recount_limit",
+            Self::EncodingOverflow => "encoding_overflow",
             Self::Runner => "runner",
         }
     }
@@ -66,6 +73,7 @@ impl StopKind {
             "gpu_unavailable" => Some(Self::GpuUnavailable),
             "capacity" => Some(Self::Capacity),
             "recount_limit" => Some(Self::RecountLimit),
+            "encoding_overflow" => Some(Self::EncodingOverflow),
             "runner" => Some(Self::Runner),
             _ => None,
         }

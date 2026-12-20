@@ -229,6 +229,8 @@ warpspec tlc -tool -userFile prints.txt MySpec
 warpspec tlc -help
 ```
 
+Set `WARPSPEC_TLC_STOP_TAG=1` to also write the stop reason or kind and message to standard error when a check stops with exit 1. This leaves the TLC transcript unchanged. The prefix is the JSON error reason when present, otherwise the error kind. An internal failure prints `fault:` (JSON kind `runner`, reason `fault`). A value outside the compiled encoding prints `encoding_overflow:` (JSON kind `encoding_overflow`).
+
 Use `--cpu-backend auto|interp|jit|rustc` to select the CPU backend. In plain text and `-tool` output, the interpreter counts the new states found from each expanded state. The outdegree summary (2268) includes zero counts and groups counts of 31 or more at 31. Compiled searches omit this summary.
 
 The state-level warning (2255) names each configured property once. A temporal property can include a state predicate without this warning. A stuttering counterexample can carry a warning (2257) after its last state. Use `-nowarning` to suppress both warnings.
