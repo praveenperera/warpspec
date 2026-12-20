@@ -14,6 +14,7 @@
 use std::cmp::Ordering;
 
 use super::checked::CheckError;
+pub use super::checked::FunctionParts;
 use super::order::{Fcn, Key, Probe, cmp_key, cmp_proven};
 use super::{
     Build, CheckedFields, CheckedSeq, CheckedSet, Decline, Function, Node, OpFault, Read, SortId,
@@ -346,6 +347,42 @@ pub fn select_seq<'s, S: Build + ?Sized, E: OpErr>(
 }
 
 // sets
+
+/// Cartesian rows in TLC context order, with the first bound varying fastest
+///
+/// A product with an empty factor has no rows, even if earlier factors alone
+/// would exceed the limit. With no factors the single row is empty
+pub fn product_rows<'a, V: Clone>(
+    factors: Vec<&'a [V]>,
+    limit: usize,
+    what: &'static str,
+) -> Result<impl ExactSizeIterator<Item = Vec<V>> + 'a, ResourceStop> {
+    let total = if factors.iter().any(|xs| xs.is_empty()) {
+        Some(0)
+    } else {
+        factors
+            .iter()
+            .try_fold(1usize, |n, xs| n.checked_mul(xs.len()))
+    };
+    let Some(total) = total.filter(|&n| n <= limit) else {
+        return Err(ResourceStop::TooLarge {
+            what,
+            size: total
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(u64::MAX),
+        });
+    };
+    Ok((0..total).map(move |mut row| {
+        factors
+            .iter()
+            .map(|xs| {
+                let i = row % xs.len();
+                row /= xs.len();
+                xs[i].clone()
+            })
+            .collect()
+    }))
+}
 
 /// The set of `xs`, sorted in TLC's order and deduplicated; declined when two members are not
 /// comparable
@@ -721,14 +758,12 @@ pub fn range<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, f: S::Ref<'s>) -> Result
     set(s, (0..g.len()).map(|i| g.val_child(i).clone()).collect())
 }
 
-/// `[f EXCEPT ![x] = v]`; with `x` outside `DOMAIN f` the result is `f`, as TLA+ defines it
-pub fn except<'s, S: Build + ?Sized, E: OpErr>(
+fn except_index<'s, S: Store + ?Sized, E: OpErr>(
     s: &'s S,
     f: S::Ref<'s>,
+    g: Fcn<'s, S>,
     x: S::Ref<'s>,
-    v: S::Ref<'s>,
-) -> Result<S::Child, E> {
-    let g = fcn(s, f, "EXCEPT")?;
+) -> Result<Option<usize>, E> {
     // TLC's EXCEPT on a tuple or record fails on a key of another kind, while on a function
     // with the same graph it compares the key with its own and leaves the function as it
     // is: the answers part for a model value, which every key compares with, and for any
@@ -746,7 +781,28 @@ pub fn except<'s, S: Build + ?Sized, E: OpErr>(
         ))
         .into());
     }
-    let Some(i) = find::<S, E>(s, f, g, x, "EXCEPT")? else {
+    find(s, f, g, x, "EXCEPT")
+}
+
+/// The old value bound to `@` by EXCEPT, or none when TLC skips the update
+pub fn except_value<'s, S: Store + ?Sized, E: OpErr>(
+    s: &'s S,
+    f: S::Ref<'s>,
+    x: S::Ref<'s>,
+) -> Result<Option<S::Child>, E> {
+    let g = fcn(s, f, "EXCEPT")?;
+    Ok(except_index::<_, E>(s, f, g, x)?.map(|i| g.val_child(i).clone()))
+}
+
+/// `[f EXCEPT ![x] = v]`; with `x` outside `DOMAIN f` the result is `f`, as TLA+ defines it
+pub fn except<'s, S: Build + ?Sized, E: OpErr>(
+    s: &'s S,
+    f: S::Ref<'s>,
+    x: S::Ref<'s>,
+    v: S::Ref<'s>,
+) -> Result<S::Child, E> {
+    let g = fcn(s, f, "EXCEPT")?;
+    let Some(i) = except_index::<S, E>(s, f, g, x)? else {
         return Ok(s.own(f));
     };
     if s.identical(g.val(s, i), v) {
@@ -856,4 +912,74 @@ pub fn function<S: Build + ?Sized, E: OpErr>(
     kv: Vec<(S::Child, S::Child)>,
 ) -> Result<S::Child, E> {
     Ok(Function::new(s, kv).map_err(checked::<E>)?.build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canon::{NameTable, OpError, Tree};
+
+    #[test]
+    fn product_order_and_limits_follow_the_evaluated_factors() {
+        let rows = product_rows(vec![&[1, 2][..], &[3, 4]], 4, "rows").unwrap();
+        assert_eq!(rows.collect::<Vec<_>>(), [[1, 3], [2, 3], [1, 4], [2, 4]]);
+        assert_eq!(
+            product_rows::<i32>(vec![], 1, "rows")
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [Vec::<i32>::new()]
+        );
+        assert_eq!(
+            product_rows(vec![&[1, 2][..], &[]], 0, "rows")
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(matches!(
+            product_rows(vec![&[1, 2][..], &[3, 4]], 3, "rows"),
+            Err(ResourceStop::TooLarge {
+                what: "rows",
+                size: 4
+            })
+        ));
+    }
+
+    #[test]
+    fn except_lookup_distinguishes_absence_fault_and_refusal() {
+        let t = Tree::new(NameTable::new(["field"]));
+        let seq = t.seq(vec![t.int(7)]).unwrap();
+        let field = t.str(t.names().name("field")).unwrap();
+        let old = |f: &_, k: &_| except_value::<_, OpError>(&t, f, k);
+        assert_eq!(old(&seq, &t.int(1)), Ok(Some(t.int(7))));
+        assert_eq!(old(&seq, &t.int(2)), Ok(None));
+        assert!(matches!(
+            old(&seq, &field),
+            Err(OpError::Tlc(OpFault::TypeMismatch { .. }))
+        ));
+        assert!(matches!(
+            old(&t.seq(vec![]).unwrap(), &field),
+            Err(OpError::Decline(Decline::Identity(_)))
+        ));
+    }
+
+    #[test]
+    fn deferred_results_follow_the_same_keys_as_built_functions() {
+        let t = Tree::new(NameTable::new(["z", "a"]));
+        let a = t.names().name("a");
+        let z = t.names().name("z");
+        let parts = FunctionParts::new(&t, vec![(t.int(2), "two"), (t.int(1), "one")]);
+        assert_eq!(parts, Ok(FunctionParts::Sequence(vec!["one", "two"])));
+        let fields = FunctionParts::new(
+            &t,
+            vec![
+                (t.str(a.clone()).unwrap(), 1),
+                (t.str(z.clone()).unwrap(), 2),
+            ],
+        );
+        assert_eq!(fields, Ok(FunctionParts::Record(vec![(z, 2), (a, 1)])));
+        assert!(matches!(
+            FunctionParts::new(&t, vec![(t.int(1), 1), (t.int(1), 2)]),
+            Err(Decline::Layout(_))
+        ));
+    }
 }

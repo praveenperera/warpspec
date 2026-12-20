@@ -364,9 +364,9 @@ enum Shape {
 }
 
 impl Shape {
-    fn of<S: Read + ?Sized>(s: &S, graph: &[(S::Child, S::Child)]) -> Shape {
+    fn of<S: Read + ?Sized, V>(s: &S, graph: &[(S::Child, V)]) -> Shape {
         let on_1_to_n = graph.iter().enumerate().all(|(i, (k, _))| {
-            matches!(s.node(s.child(k)), Node::Int(n) if i64::from(n) == i as i64 + 1)
+            matches!(s.node(s.child(k)), Node::Int(n) if i32::try_from(i + 1) == Ok(n))
         });
         if on_1_to_n {
             return Shape::Seq;
@@ -377,6 +377,61 @@ impl Shape {
         {
             true => Shape::Rec,
             false => Shape::Fun,
+        }
+    }
+}
+
+/// Orders payloads by their keys only after proving all keys comparable
+fn sort_keys<S: Store + ?Sized, V>(
+    store: &S,
+    graph: &mut [(S::Child, V)],
+) -> Result<SortId, Decline> {
+    let key = join_parts(
+        store,
+        graph.iter().map(|(k, _)| store.child(k)),
+        "the domain",
+    )?;
+    graph.sort_by(|a, b| cmp_proven(store, store.child(&a.0), store.child(&b.0)));
+    Ok(key)
+}
+
+/// A function with known keys whose results need not be canonical values yet
+#[derive(Debug, PartialEq, Eq)]
+pub enum FunctionParts<K, N, V> {
+    /// Values at consecutive indices starting at one
+    Sequence(Vec<V>),
+    /// Fields in TLC name order
+    Record(Vec<(N, V)>),
+    /// Other entries in TLC key order
+    Graph(Vec<(K, V)>),
+}
+
+impl<K, N: Clone, V> FunctionParts<K, N, V> {
+    /// Classifies distinct keys without inspecting their payloads
+    ///
+    /// A repeated key needs a comparison of results, so this path must decline it
+    pub fn new<S: Store<Child = K, Str = N> + ?Sized>(
+        store: &S,
+        mut graph: Vec<(K, V)>,
+    ) -> Result<Self, Decline> {
+        sort_keys(store, &mut graph)?;
+        strictly_ordered(store, graph.iter().map(|(k, _)| store.child(k)), "key")?;
+        Ok(Self::ordered(store, graph))
+    }
+
+    fn ordered<S: Read<Child = K, Str = N> + ?Sized>(store: &S, graph: Vec<(K, V)>) -> Self {
+        match Shape::of(store, &graph) {
+            Shape::Seq => Self::Sequence(graph.into_iter().map(|(_, v)| v).collect()),
+            Shape::Rec => Self::Record(
+                graph
+                    .into_iter()
+                    .map(|(k, v)| match store.node(store.child(&k)) {
+                        Node::Str(n) => (n.clone(), v),
+                        _ => unreachable!("every key is a string"),
+                    })
+                    .collect(),
+            ),
+            Shape::Fun => Self::Graph(graph),
         }
     }
 }
@@ -394,13 +449,7 @@ impl<'s, S: Store + ?Sized> Function<'s, S> {
     /// given twice with one value counts once; with two it is TLC's error. Declined when two
     /// keys are not comparable
     pub fn new(store: &'s S, mut graph: Vec<(S::Child, S::Child)>) -> Result<Self, CheckError> {
-        let key = join_parts(
-            store,
-            graph.iter().map(|(k, _)| store.child(k)),
-            "the domain",
-        )
-        .map_err(CheckError::Decline)?;
-        graph.sort_by(|a, b| cmp_proven(store, store.child(&a.0), store.child(&b.0)));
+        let key = sort_keys(store, &mut graph)?;
         let mut out: Vec<(S::Child, S::Child)> = Vec::with_capacity(graph.len());
         for (k, v) in graph {
             match out.last() {
@@ -427,22 +476,10 @@ impl<'s, S: Store + ?Sized> Function<'s, S> {
         debug_assert!(
             strictly_ordered(store, graph.iter().map(|(k, _)| store.child(k)), "key").is_ok()
         );
-        Ok(match Shape::of(store, &graph) {
-            Shape::Seq => Function::Seq(CheckedSeq::new(
-                store,
-                graph.into_iter().map(|(_, v)| v).collect(),
-            )?),
-            Shape::Rec => Function::Rec(CheckedFields::ordered(
-                store,
-                graph
-                    .into_iter()
-                    .map(|(k, v)| match store.node(store.child(&k)) {
-                        Node::Str(n) => (n.clone(), v),
-                        _ => unreachable!("every key is a string"),
-                    })
-                    .collect(),
-            )?),
-            Shape::Fun => Function::Fun(CheckedGraph::with_key(store, graph, key)?),
+        Ok(match FunctionParts::ordered(store, graph) {
+            FunctionParts::Sequence(xs) => Function::Seq(CheckedSeq::new(store, xs)?),
+            FunctionParts::Record(fs) => Function::Rec(CheckedFields::ordered(store, fs)?),
+            FunctionParts::Graph(kv) => Function::Fun(CheckedGraph::with_key(store, kv, key)?),
         })
     }
 
