@@ -263,7 +263,7 @@ fn walk<'a>(
                 .judge(parent, t.st(), level, known, Checks::All)
                 .map_err(|(_, f)| f)?
             {
-                InModel::NotBoolean(_, why) => Err(Fault::eval(why)),
+                InModel::NotBoolean(_, why) => Err(Fault::eval(why.to_string())),
                 InModel::Pruned => {
                     // a pruned state cannot witness a violation, but TLC still runs its checks
                     if opts.invariants {

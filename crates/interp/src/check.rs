@@ -38,13 +38,14 @@ use crate::finalize::{
 use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
 use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
-use crate::load::{OnFull, Program};
+use crate::load::{OnFull, Program, ReplayOp};
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendFault, SuccEntry};
 use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
-use warpspec_sema::hir::Expr;
+use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_value::TlcException;
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
@@ -133,6 +134,8 @@ struct Diagnostic<'a> {
 pub enum CheckError {
     /// Evaluation raised this exception
     Raised(TlcError),
+    /// Head or Tail applied to an empty sequence
+    EmptySequence(String),
     /// A predicate returned a value other than TRUE or FALSE
     NonBoolean(String),
     /// A state was missing one or more assignments
@@ -142,6 +145,106 @@ pub enum CheckError {
 }
 
 impl CheckError {
+    /// The exception TLC catches on replay, absent for an incomplete assignment
+    pub fn exception(&self) -> Option<TlcException> {
+        match self {
+            Self::Raised(error) => error.class().tlc_exception(),
+            Self::EmptySequence(_) => Some(TlcException::Eval),
+            Self::NonBoolean(_) => Some(TlcException::Runtime),
+            Self::Incomplete(_) => None,
+            Self::Unprintable(_) => Some(TlcException::Fingerprint),
+        }
+    }
+
+    /// Restore the source TLC attaches to a value constructed by CallStackTool.
+    /// The value library reports the same domain error for a stored tuple and a
+    /// tuple built here, but only the latter wraps it in FingerprintException
+    fn replayed(self, m: &Machine<'_>, name: Option<&str>) -> Self {
+        let source = |op| m.prog.replay_sources.get(name?)?.get(&op);
+        let (op, error) = match self {
+            Self::Raised(TlcError::Module(message)) => {
+                let op = match message.as_str() {
+                    "Attempted to apply Head to the empty sequence." => ReplayOp::Head,
+                    "Attempted to apply Tail to the empty sequence." => ReplayOp::Tail,
+                    _ => return Self::Raised(TlcError::Module(message)),
+                };
+                (op, Self::EmptySequence(message))
+            }
+            Self::Raised(TlcError::Eval(message)) => {
+                if let Some((tuple, key)) = message
+                    .strip_prefix("Attempted to apply function:\n")
+                    .and_then(|s| s.strip_suffix(", which is not in the domain of the function."))
+                    .and_then(|s| s.rsplit_once("\nto argument "))
+                    && tuple.starts_with("<<")
+                    && tuple.ends_with(">>")
+                    && let Ok(index) = key.parse::<i64>()
+                {
+                    let reason = format!(
+                        "Attempted to access index {index} of tuple\n{tuple}\nwhich is out of bounds."
+                    );
+                    let error = if source(ReplayOp::Apply).is_some_and(|s| s.tuple.is_some()) {
+                        TlcError::Sourced(reason)
+                    } else {
+                        TlcError::Eval(reason)
+                    };
+                    (ReplayOp::Apply, Self::Raised(error))
+                } else if message
+                    .starts_with("Attempted to compute the value of an expression of form CHOOSE ")
+                    && let Some(site) = source(ReplayOp::Choose)
+                {
+                    (
+                        ReplayOp::Choose,
+                        Self::Raised(TlcError::Eval(format!(
+                            "Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.\n{}",
+                            site.location
+                        ))),
+                    )
+                } else {
+                    return Self::Raised(TlcError::Eval(message));
+                }
+            }
+            other => return other,
+        };
+        if let Some(site) = source(op) {
+            let mut messages = m.messages.borrow_mut();
+            messages.stack.clone_from(&site.stack);
+            messages.stack.extend(site.tuple.iter().cloned());
+        }
+        error
+    }
+
+    pub(crate) fn non_boolean(at: &str) -> Self {
+        Self::NonBoolean(format!(
+            "TLC expected a boolean value, but did not find one. {at}"
+        ))
+    }
+
+    /// A postcondition has no current state, so a variable read fails at its use site
+    pub(crate) fn postcondition(prog: &Program, name: &str, fault: Fault) -> R<Self> {
+        let mut error = Self::raised(fault)?;
+        if let Self::Raised(TlcError::Undefined(message)) = &mut error
+            && let Some(var) = message
+                .strip_prefix("In evaluation, the identifier ")
+                .and_then(|s| s.strip_suffix(" is either undefined or not an operator"))
+            && let Some(sites) = prog.replay_sources.get(name)
+            && let Some((_, site)) = sites.iter().find(
+                |(op, _)| matches!(op, ReplayOp::Variable(id) if prog.hir.vars[id.index()] == var),
+            )
+        {
+            message.push_str(".\n");
+            message.push_str(&site.location);
+        }
+        Ok(error)
+    }
+
+    fn predicate(prog: &Program, expr: &Expr, fallback: &str) -> Self {
+        let location = match &expr.kind {
+            ExprKind::Call(id, _) => prog.check_locations.get(id),
+            _ => None,
+        };
+        Self::non_boolean(location.map_or(fallback, String::as_str))
+    }
+
     pub(crate) fn raised(f: Fault) -> R<Self> {
         f.into_deferred()
             .map(Self::Raised)
@@ -188,9 +291,10 @@ impl std::ops::Deref for CheckError {
     fn deref(&self) -> &str {
         match self {
             Self::Raised(error) => error.message(),
-            Self::NonBoolean(message) | Self::Incomplete(message) | Self::Unprintable(message) => {
-                message
-            }
+            Self::EmptySequence(message)
+            | Self::NonBoolean(message)
+            | Self::Incomplete(message)
+            | Self::Unprintable(message) => message,
         }
     }
 }
@@ -254,7 +358,7 @@ pub enum Verdict {
     /// An ASSUME is false or fails to evaluate, in TLC's words
     Assumption {
         message: String,
-        error: Option<TlcError>,
+        error: Option<(String, CheckError)>,
     },
     /// A temporal PROPERTY fails on the behavior the lasso shows
     LivenessViolated {
@@ -436,7 +540,7 @@ pub(crate) enum Raised {
 impl Raised {
     /// The kind of error `f` is, none for a fault TLC does not raise
     pub(crate) fn of(f: &Fault) -> Option<Raised> {
-        use warpspec_value::{FaultClass, TlcException};
+        use warpspec_value::FaultClass;
         let class = f.class();
         if matches!(f, Fault::Method(_)) {
             return Some(Self::Method);
@@ -650,6 +754,10 @@ pub struct CheckMessages {
     pub state_properties: Vec<String>,
     /// Number of temporal solutions, absent without temporal checking
     pub temporal: Option<usize>,
+    /// The unsplit action and its source range for a diagnostic trace
+    pub diagnostic_action: Option<Box<(String, String)>>,
+    /// Source positions in the failed diagnostic replay
+    pub stack: Vec<String>,
 }
 
 /// A finished check
@@ -1067,12 +1175,8 @@ pub(crate) fn first_invariant<'p>(
         let breach = match m.eval(inv.expr, &inv.env, &cx) {
             Ok(Value::Bool(true)) => continue,
             Ok(Value::Bool(false)) => Breach::False,
-            Ok(v) => Breach::Error {
-                message: CheckError::NonBoolean(format!(
-                    "The invariant {} is not a Boolean: it is a {}",
-                    inv.name,
-                    v.describe()
-                )),
+            Ok(_) => Breach::Error {
+                message: CheckError::predicate(m.prog, inv.expr, &inv.name),
                 raised: Raised::NotBoolean,
             },
             Err(f) => Breach::raised(f)?,
@@ -2352,6 +2456,20 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         return Err(Stop::Limit(why));
     }
     let (mut verdict, trace) = r.map_err(stop)?;
+    if matches!(
+        trace.as_ref().and_then(Trace::failure),
+        Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
+    ) && let Some([action]) = prog.spec_info.actions.as_deref()
+    {
+        let loc = &action.loc;
+        m.messages.borrow_mut().diagnostic_action = Some(Box::new((
+            action.name.clone(),
+            format!(
+                "line {}, col {} to line {}, col {} of module {}",
+                loc.begin_line, loc.begin_col, loc.end_line, loc.end_col, loc.module
+            ),
+        )));
+    }
     if m.queue.get() == crate::eval::Queue::Finished && (s.live.is_some() || unreduced.is_some()) {
         return Err(Stop::Unsupported(
             "liveness on a graph stopped by TLCSet before the next dequeue".into(),
@@ -3096,7 +3214,7 @@ pub(crate) enum InModel {
     Kept,
     Pruned,
     /// One is not a Boolean, with TLC's words for it
-    NotBoolean(Pruner, String),
+    NotBoolean(Pruner, CheckError),
 }
 
 impl<'m, 'p> Search<'m, 'p> {
@@ -3275,12 +3393,9 @@ impl<'p> Machine<'p> {
                 Ok(match self.eval(c, &None, cx).map_err(|f| (by, f))? {
                     Value::Bool(true) => None,
                     Value::Bool(false) => Some(InModel::Pruned),
-                    v => Some(InModel::NotBoolean(
+                    _ => Some(InModel::NotBoolean(
                         by,
-                        format!(
-                            "A non-boolean expression ({}) was used as a formula",
-                            v.describe()
-                        ),
+                        CheckError::predicate(self.prog, c, "ACTION_CONSTRAINT"),
                     )),
                 })
             };
@@ -3288,8 +3403,12 @@ impl<'p> Machine<'p> {
         // as TLC's would, which the enumeration kept for this successor
         match &known.decided {
             Some(Decided::False) => return Ok(InModel::Pruned),
-            Some(Decided::NotBoolean(why)) => {
-                return Ok(InModel::NotBoolean(Pruner::Constraint, why.clone()));
+            Some(Decided::NotBoolean(_)) => {
+                let expr = self.prog.conjuncts[known.held].at.expr(self.prog);
+                return Ok(InModel::NotBoolean(
+                    Pruner::Constraint,
+                    CheckError::predicate(self.prog, expr, "CONSTRAINT"),
+                ));
             }
             Some(Decided::Failed(f)) => return Err((Pruner::Constraint, f.clone())),
             None => {}
@@ -3307,7 +3426,12 @@ impl<'p> Machine<'p> {
             match early::holds(self, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
                 Ok(true) => {}
                 Ok(false) => return Ok(InModel::Pruned),
-                Err(why) => return Ok(InModel::NotBoolean(Pruner::Constraint, why)),
+                Err(_) => {
+                    return Ok(InModel::NotBoolean(
+                        Pruner::Constraint,
+                        CheckError::predicate(self.prog, c.at.expr(self.prog), "CONSTRAINT"),
+                    ));
+                }
             }
         }
         if let Some(s) = s {
@@ -4307,10 +4431,15 @@ impl<'m, 'p> Search<'m, 'p> {
                     };
                     steps.push((self.nodes[sid as usize].state.clone(), lbl, false, None));
                 }
-                let trace = self.render(
+                // the tableau path can revisit a state, so the BFS parent chain cannot
+                // recover this counterexample
+                let recovered =
+                    self.recovered(&steps, TraceFailure::Liveness, CheckEnd::Answered)?;
+                let mut trace = self.render(
                     &steps,
                     Head::Property(PropertyKind::SafetyTemporal, &property),
                 )?;
+                trace.recovery = Some(recovered);
                 return Ok(Some((
                     Verdict::PropertyViolated {
                         kind: PropertyKind::SafetyTemporal,
@@ -5524,10 +5653,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             InModel::Pruned => None,
             InModel::NotBoolean(_, why) => {
-                return Ok(Initial::Raised(
-                    CheckError::NonBoolean(why),
-                    Raised::NotBoolean,
-                ));
+                return Ok(Initial::Raised(why, Raised::NotBoolean));
             }
         };
         if kept.is_none()
@@ -5717,10 +5843,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         Ok(InModel::Kept) => true,
                         Ok(InModel::Pruned) => false,
                         Ok(InModel::NotBoolean(_, why)) => {
-                            *pass2_stop = Some(Pass2::InitError(
-                                CheckError::NonBoolean(why),
-                                Raised::NotBoolean,
-                            ));
+                            *pass2_stop = Some(Pass2::InitError(why, Raised::NotBoolean));
                             return Ok(false);
                         }
                         Err(f) => match Raised::of(&f) {
@@ -6086,10 +6209,7 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(by, why)) => {
-                return broken(
-                    CheckError::NonBoolean(why),
-                    NextCause::ConstraintNotBoolean(by),
-                );
+                return broken(why, NextCause::ConstraintNotBoolean(by));
             }
             Err((by, fault)) => {
                 let (message, cause) = CheckError::constraint(fault, by)?;
@@ -6669,6 +6789,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 raised,
             } => {
                 let property = self.props.action_props[k].name.clone();
+                let message = message.replayed(self.m, Some(&property));
                 let t = self.render(&self.path(&at), Head::ActionPropertyError(&property))?;
                 let cause = match raised {
                     Raised::Assert => NextCause::Assert,
@@ -6699,10 +6820,13 @@ impl<'m, 'p> Search<'m, 'p> {
                     .successor
                     .map(|(vars, label)| (vars, Some(label), constraint));
                 let t = self.render_with(&path, last.as_ref(), head)?;
+                let message = b
+                    .message
+                    .replayed(self.m, action.as_deref().filter(|_| !constraint));
                 (
                     Verdict::NextError {
                         action,
-                        message: b.message,
+                        message,
                         cause: b.cause,
                         // TLC's replay of the state raises the error again, so the only
                         // replay that changes its exit is the one its liveness step skipped
@@ -6923,7 +7047,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 None
             }
-            (Some(_), None) if initial || initial_eval_error => None,
+            (Some(_), None)
+                if initial || initial_eval_error || failure == TraceFailure::Liveness =>
+            {
+                None
+            }
             (Some(_), None) => {
                 let ends = match &failure {
                     TraceFailure::Deadlock(_)
@@ -7063,6 +7191,13 @@ impl<'m, 'p> Search<'m, 'p> {
                         fin.after_witness(m, rows, end, (&states, steps), counts)?
                     }
                 };
+                *finalizing.done.borrow_mut() = Some(finalized);
+                decided
+            }
+            (Some(finalizing), None) if failure == TraceFailure::Liveness => {
+                let finalized = finalizing
+                    .finalizers
+                    .safety_temporal(m, &states, steps, counts, follow)?;
                 *finalizing.done.borrow_mut() = Some(finalized);
                 decided
             }
@@ -7361,7 +7496,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             let step = if held {
                 &mut evidence.final_step
-            } else if j + 2 == expanded {
+            } else if j + 2 == expanded && plan.performs(RecoveryPhase::LastStateRecovery) {
                 &mut evidence.last_state
             } else {
                 &mut evidence.prefix

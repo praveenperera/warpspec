@@ -474,20 +474,24 @@ impl Finalizers {
         states: &[List<Value>],
         counts: SearchCounts,
     ) -> R<DisplayRow> {
-        let shown = match self.alias_row(m, request, states, counts)? {
+        let value = self.alias_row(m, request, states, counts)?;
+        Self::shown_alias(m, &states[request.state()], &value)
+    }
+
+    fn shown_alias(m: &Machine<'_>, state: &List<Value>, value: &WitnessValue) -> R<DisplayRow> {
+        let shown = match value {
             WitnessValue::Row(AliasRow::Shown(Value::Rec(fields, _))) => show_record(
                 m.prog,
-                &fields_in_tlc_order(&fields).cloned().collect::<Vec<_>>(),
+                &fields_in_tlc_order(fields).cloned().collect::<Vec<_>>(),
             )?,
             // TLC shows any other value as the state itself (`IValue.toState` gives none),
             // which is refused rather than guessed
             WitnessValue::Row(AliasRow::Shown(_)) => {
                 return Err(Fault::unsupported("an ALIAS whose value is not a record"));
             }
-            WitnessValue::Row(AliasRow::EvalError(message)) => show_record(
-                m.prog,
-                &eval_error_fields(m, &states[request.state()], &message),
-            )?,
+            WitnessValue::Row(AliasRow::EvalError(message)) => {
+                show_record(m.prog, &eval_error_fields(m, state, message))?
+            }
             WitnessValue::LookupRaised => {
                 return Err(Fault::unsupported(
                     "an ALIAS whose Trace TLC's own lookup fails on a shown state, with a \
@@ -584,9 +588,7 @@ impl Finalizers {
                 Ok(_) => match check.kind() {
                     CheckKind::Postcondition => {
                         out.push(outcome(PostconditionHeld::Failed {
-                            message: CheckError::NonBoolean(format!(
-                                "TLC expected a boolean value, but did not find one. {at}"
-                            )),
+                            message: CheckError::non_boolean(&at),
                         }));
                         Held::Raised
                     }
@@ -604,7 +606,7 @@ impl Finalizers {
                 }
                 Err(f) => {
                     out.push(outcome(PostconditionHeld::Failed {
-                        message: CheckError::raised(f)?,
+                        message: CheckError::postcondition(m.prog, name, f)?,
                     }));
                     Held::Raised
                 }
@@ -854,6 +856,71 @@ impl Finalizers {
         self.emit(m, OutputEvent::Row);
         let trace = (states, TraceSteps::INITIAL);
         self.after_witness(m, Some(Rows(vec![row])), witness, trace, counts)
+    }
+
+    /// TableauLiveChecker pairs the last row with itself and gives the finite sequence
+    /// of displayed states to the POSTCONDITIONs without another worker walk
+    pub(crate) fn safety_temporal(
+        &self,
+        m: &Machine<'_>,
+        states: &[List<Value>],
+        steps: TraceSteps<'_>,
+        counts: SearchCounts,
+        follow: bool,
+    ) -> R<Finalized> {
+        let schedule = Lasso::new(states.len(), states.len(), LassoClose::Stutter, follow)
+            .ok_or_else(|| Fault::unsupported("an empty tableau counterexample"))?;
+        let mut display = schedule.display(Rows::default());
+        let mut aliases = Values::default();
+        self.begin(m);
+        let (rows, witness) = loop {
+            match display.next() {
+                LassoNext::Show(pending) => {
+                    let request = pending.request();
+                    let state = &states[request.state()];
+                    let row = if self.has_alias() {
+                        let value = self.alias_row(m, request, states, counts)?;
+                        let row = Self::shown_alias(m, state, &value)?;
+                        aliases.push(value);
+                        row
+                    } else {
+                        raw_row(m, state)?
+                    };
+                    display = pending.shown(row);
+                }
+                LassoNext::Done(rows, witness) => break (rows, witness),
+            }
+        };
+        self.emit(m, OutputEvent::Header);
+        self.emit(m, OutputEvent::Behavior);
+        for _ in &rows.0 {
+            self.emit(m, OutputEvent::Row);
+        }
+        let WitnessEnd::Ready(ce) = witness else {
+            unreachable!("the complete tableau path is the witness")
+        };
+        let postconditions = match ce.postconditions(tlc_workers(m), StopCounts::AtStop(counts)) {
+            Some(post) => {
+                let values = if self.has_alias() {
+                    aliases
+                        .values(m, states)?
+                        .ok_or_else(|| Fault::unsupported("an unreadable tableau ALIAS"))?
+                } else {
+                    records(m, states)?
+                };
+                self.postconditions(m, post, Counterexample::States(steps.behavior(values)?))?
+            }
+            None => self.not_run(),
+        };
+        Ok(Finalized {
+            alias: self.alias.as_ref().map(|op| AliasedTrace {
+                name: op.name.clone(),
+                rows: rows.0,
+            }),
+            witness: WitnessOutcome::Ready,
+            postconditions,
+            transcript: self.transcript(m),
+        })
     }
 
     /// TLC's liveness printer over `lasso`, then the POSTCONDITIONs on its raw states

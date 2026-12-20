@@ -22,8 +22,8 @@ use warpspec_tableau::tlc_schedule;
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use crate::action::LabelArgs;
-use crate::check::{Stop, UnderSymmetry, Verdict, permutations, stop};
-use crate::error::{Fault, TlcError};
+use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
+use crate::error::Fault;
 use crate::eval::{Binding, Ctx, Env, Machine};
 use crate::live::{Plan, PlanError, ResolvedProps, resolve_props};
 use crate::load::{CheckKind, ConstantTarget, FrozenProgram, Program, PropPart, SpecConstant};
@@ -164,8 +164,11 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         ))
         .into());
     }
-    constant_checks(m, prog, CheckKind::Property)?;
+    let constant_properties = constant_checks(m, prog, CheckKind::Property)?;
     let mut props = resolve_props(m)?;
+    props
+        .init_props
+        .retain(|p| !constant_properties.contains(&p.property));
     if !constant_invariants.is_empty() {
         // TLC replaces a constant-level TRUE invariant with its value and drops it before
         // deciding whether missing Next rejects the spec
@@ -198,28 +201,30 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     Ok(Prepared { init, props })
 }
 
+type AssumptionFailure = (String, Option<(String, CheckError)>);
+
 /// Evaluates ASSUMEs once the checker has finished temporal setup
-pub(crate) fn check_assumptions(
-    m: &Machine<'_>,
-) -> Result<Option<(String, Option<TlcError>)>, Stop> {
+pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<AssumptionFailure>, Stop> {
     for (at, e) in &m.prog.plan.assumes {
-        let message = match m.eval(e, &None, &Ctx::CONSTANT) {
+        let (expression, error) = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
-            Ok(Value::Bool(false)) => format!("Assumption {at} is false"),
+            Ok(Value::Bool(false)) => return Ok(Some((format!("Assumption {at} is false"), None))),
             Ok(v) => {
-                let mut s = String::new();
-                v.write_tla(&mut s);
-                format!("ASSUME at {at}: its value {s} is not a Boolean")
+                // SANY prints a bare literal directly and other expressions by location
+                let expression = if e.is_bare_literal() {
+                    v.to_string()
+                } else {
+                    at.clone()
+                };
+                let error = CheckError::non_boolean(&expression);
+                (expression, error)
             }
-            Err(f) if f.is_tlc_error() => {
-                return Ok(Some((
-                    format!("ASSUME at {at}: {}", f.message()),
-                    TlcError::of(&f),
-                )));
-            }
-            Err(u) => return Err(stop(u)),
+            Err(f) => (at.clone(), CheckError::raised(f).map_err(stop)?),
         };
-        return Ok(Some((message, None)));
+        return Ok(Some((
+            format!("ASSUME at {at}: {error}"),
+            Some((expression, error)),
+        )));
     }
     Ok(None)
 }
@@ -232,6 +237,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<V
     let mut true_defs = Vec::new();
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
         match &c.target {
+            ConstantTarget::True => true_defs.push(c.name.clone()),
             ConstantTarget::Valued(shown) => {
                 return Err(Stop::ConstantCheck(format!(
                     "The {} of {} is equal to {shown}",

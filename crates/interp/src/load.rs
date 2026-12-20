@@ -72,6 +72,23 @@ pub(crate) struct InitSource {
     pub literal: bool,
 }
 
+/// Operations whose exceptions identify the failing expression on replay
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReplayOp {
+    Apply,
+    Choose,
+    Head,
+    Tail,
+    Variable(VarId),
+}
+
+pub(crate) struct ReplaySource {
+    pub location: String,
+    pub stack: Vec<String>,
+    /// Only a tuple constructed during replay has a source for FingerprintException
+    pub tuple: Option<String>,
+}
+
 /// Origin of a set that TLC fingerprints only when Init emits its state
 #[derive(Clone, Debug, PartialEq)]
 pub enum FingerprintSource {
@@ -298,6 +315,7 @@ pub struct FrozenProgram {
     /// Which values a machine keeps of each operator, by its id's index
     pub(crate) cache_plan: Vec<CachePlan>,
     pub(crate) init_sources: Vec<InitSource>,
+    pub(crate) replay_sources: HashMap<String, HashMap<ReplayOp, ReplaySource>>,
     pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
@@ -314,6 +332,8 @@ pub struct FrozenProgram {
     /// Source locations of heap-allocated `And` conjuncts and `\A` bodies reachable from
     /// `PropPart::Opaque`, keyed by the node's [`ExprId`]
     pub(crate) prop_locs: HashMap<ExprId, String>,
+    /// Bodies of named predicates, as SANY identifies a non-Boolean result
+    pub(crate) check_locations: HashMap<OpId, String>,
     /// Where each POSTCONDITION's definition is written, in the cfg's order, as TLC names it in
     /// its errors; none where the cfg names no definition
     pub(crate) postcondition_locations: Vec<Option<String>>,
@@ -551,6 +571,7 @@ pub(crate) struct ConstantCheck {
 /// or a name the spec does not define
 pub(crate) enum ConstantTarget {
     Op(OpId),
+    True,
     Valued(String),
     Undefined,
 }
@@ -3630,21 +3651,24 @@ impl<'a> Loader<'a> {
             }
             Ok(Expr::new(ExprKind::Call(id, Vec::new())))
         };
-        // a declared constant or a definition the cfg gives a value may name an INVARIANT or
-        // PROPERTY: the value outranks the definition, and TLC checks nothing for TRUE and
-        // stops on any other value as it reads the cfg
-        let valued = |what: &str, n: &cfg::Name| -> L<bool> {
+        // a cfg value outranks a definition, but even TRUE participates in startup
+        // ordering because TLC warns about constant invariants
+        let valued_check = |kind: CheckKind, n: &cfg::Name| {
+            let value = self.consts.get(&n.name)?;
             let named = self.modules.iter().any(|m| m.constants.contains(&n.name))
                 || (self.index.contains_key(&n.name) && !self.hidden.contains(&n.name));
-            match self.consts.get(&n.name) {
-                Some(Value::Bool(true)) if named => Ok(true),
-                Some(v) if named => {
-                    let mut shown = String::new();
-                    v.write_tla(&mut shown);
-                    Err(config(format!("The {what} of {n} is equal to {shown}")))
-                }
-                _ => Ok(false),
-            }
+            named.then(|| ConstantCheck {
+                kind,
+                name: n.name.clone(),
+                target: match value {
+                    Value::Bool(true) => ConstantTarget::True,
+                    v => {
+                        let mut shown = String::new();
+                        v.write_tla(&mut shown);
+                        ConstantTarget::Valued(shown)
+                    }
+                },
+            })
         };
         // TLC computes a constant definition at startup and checks the value it got as it
         // reads the cfg; one whose computation fails or whose body is a bare numeral/string
@@ -3660,7 +3684,8 @@ impl<'a> Loader<'a> {
         };
         let mut constant_checks = Vec::new();
         for n in &cfg.invariants {
-            if valued("invariant", n)? {
+            if let Some(check) = valued_check(CheckKind::Invariant, n) {
+                constant_checks.push(check);
                 continue;
             }
             let e = state_level("INVARIANT", n, &sany_levels)?;
@@ -3669,34 +3694,13 @@ impl<'a> Loader<'a> {
             }
             invariants.push((n.name.clone(), e));
         }
-        // a declared constant or a definition the cfg gives a value may name a PROPERTY,
-        // CONSTRAINT or ACTION_CONSTRAINT too; its refusal is deferred to `processConfig`
-        // order: a PROPERTY's after the SPECIFICATION's constant conjuncts, a CONSTRAINT's
-        // after the initial-predicate check, all before the ASSUMEs
-        let valued_check = |kind: CheckKind, n: &cfg::Name| -> Option<Option<ConstantCheck>> {
-            let is_named = self.modules.iter().any(|m| m.constants.contains(&n.name))
-                || (self.index.contains_key(&n.name) && !self.hidden.contains(&n.name));
-            match self.consts.get(&n.name) {
-                Some(Value::Bool(true)) if is_named => Some(None),
-                Some(v) if is_named => {
-                    let mut shown = String::new();
-                    v.write_tla(&mut shown);
-                    Some(Some(ConstantCheck {
-                        kind,
-                        name: n.name.clone(),
-                        target: ConstantTarget::Valued(shown),
-                    }))
-                }
-                _ => None,
-            }
-        };
         let mut notes = Vec::new();
         let mut unchecked = Vec::new();
         let mut prop_parts = Vec::new();
         let mut opaque_asts: Vec<(&Ast, usize)> = Vec::new();
         for n in &cfg.properties {
             if let Some(check) = valued_check(CheckKind::Property, n) {
-                constant_checks.extend(check);
+                constant_checks.push(check);
                 continue;
             }
             // TLC finds a PROPERTY undefined only once it has read the SPECIFICATION
@@ -3813,7 +3817,7 @@ impl<'a> Loader<'a> {
         let mut constraints = Vec::new();
         for n in &cfg.constraints {
             if let Some(check) = valued_check(CheckKind::Constraint, n) {
-                constant_checks.extend(check);
+                constant_checks.push(check);
                 continue;
             }
             let e = state_level("CONSTRAINT", n, &levels)?;
@@ -3825,7 +3829,7 @@ impl<'a> Loader<'a> {
         let mut action_constraints = Vec::new();
         for n in &cfg.action_constraints {
             if let Some(check) = valued_check(CheckKind::ActionConstraint, n) {
-                constant_checks.extend(check);
+                constant_checks.push(check);
                 continue;
             }
             let id = named("ACTION_CONSTRAINT", n)?;
@@ -3887,12 +3891,23 @@ impl<'a> Loader<'a> {
         };
         let alias = cfg.alias.as_ref().map(cfg_op);
         let postconditions: Vec<CfgOp> = cfg.postconditions.iter().map(cfg_op).collect();
+        let body_location = |id: OpId| {
+            let (m, n) = self.origins.get(id.index())?;
+            lower::body_location(self.parsed.get(m)?, n)
+        };
+        let check_locations = invariants
+            .iter()
+            .map(|(_, e)| e)
+            .chain(&constraints)
+            .chain(&action_constraints)
+            .filter_map(|e| match e.kind {
+                ExprKind::Call(id, _) => Some((id, body_location(id)?)),
+                _ => None,
+            })
+            .collect();
         let postcondition_locations = postconditions
             .iter()
-            .map(|c| {
-                let (m, n) = self.origins.get(c.op()?.index())?;
-                lower::body_location(self.parsed.get(m)?, n)
-            })
+            .map(|c| body_location(c.op()?))
             .collect();
         // the definitions TLC's finalizers evaluate, which reach whatever they call
         let finalizer_roots: Vec<OpId> = alias
@@ -4007,6 +4022,15 @@ impl<'a> Loader<'a> {
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
         // each appended `_Track` call is a single unsplit conjunct
         let user_conjuncts = conjuncts.len() - (constraints.len() - user_constraints);
+        let replay_sources = spec_next_name
+            .iter()
+            .chain(cfg.properties.iter().map(|n| &n.name))
+            .chain(cfg.postconditions.iter().map(|n| &n.name))
+            .filter_map(|name| {
+                let post = cfg.postconditions.iter().any(|p| p.name == *name);
+                Some((name.clone(), self.replay_sources(name, post)?))
+            })
+            .collect();
         let spec_info = SpecInfo {
             inits: spec_init_names.and_then(|ns| {
                 ns.iter()
@@ -4281,11 +4305,13 @@ impl<'a> Loader<'a> {
                 postconditions,
             },
             init_sources,
+            replay_sources,
             fingerprint_source,
             spec_checks,
             constant_checks,
             prop_parts,
             prop_locs,
+            check_locations,
             postcondition_locations,
             possible_checks,
             prop_call_names,
@@ -4322,6 +4348,66 @@ impl<'a> Loader<'a> {
             caches,
             consts: const_table,
         })
+    }
+
+    /// Source ranges for replay errors that identify one operation in a named check
+    fn replay_sources(&self, name: &str, post: bool) -> Option<HashMap<ReplayOp, ReplaySource>> {
+        let (id, def) = self.cfg_def(name)?;
+        let (module, original) = &self.origins[id.index()];
+        let parsed = self.parsed.get(module)?;
+        let mut sites = HashMap::new();
+        let mut pending = vec![&def.body];
+        while let Some(expr) = pending.pop() {
+            pending.extend(lower::children(expr));
+            let op = match expr {
+                Ast::App(..) => ReplayOp::Apply,
+                Ast::Choose(..) => ReplayOp::Choose,
+                Ast::Apply(n, _) if n == "Head" => ReplayOp::Head,
+                Ast::Apply(n, _) if n == "Tail" => ReplayOp::Tail,
+                Ast::Ident(n) if post && self.vars.contains_key(n) => {
+                    ReplayOp::Variable(VarId::from_index(self.vars[n] as usize))
+                }
+                _ => continue,
+            };
+            // an exception cannot identify which of two equal operations ran
+            sites
+                .entry(op)
+                .and_modify(|s| *s = None)
+                .or_insert(Some(expr));
+        }
+        let sources = sites
+            .into_iter()
+            .filter_map(|(op, expr)| {
+                let expr = expr?;
+                let path = lower::ast_path(&def.body, expr)?;
+                let position = |path: &[lower::AstStep]| {
+                    let r = lower::expr_range(parsed, original, path)?;
+                    Some(format!(
+                        "Line {}, column {} to line {}, column {} in {module}",
+                        r.begin_line, r.begin_col, r.end_line, r.end_col
+                    ))
+                };
+                let start = usize::from(matches!(def.body, Ast::Temporal("[]", _)));
+                let stack = (start..=path.len())
+                    .map(|i| position(&path[..i]))
+                    .collect::<Option<_>>()?;
+                let tuple = match expr {
+                    Ast::App(target, _) if matches!(**target, Ast::Tuple(_)) => {
+                        position(&lower::ast_path(&def.body, &**target)?)
+                    }
+                    _ => None,
+                };
+                Some((
+                    op,
+                    ReplaySource {
+                        location: lower::locate(parsed, original, &def.body, expr)?,
+                        stack,
+                        tuple,
+                    },
+                ))
+            })
+            .collect();
+        Some(sources)
     }
 
     fn init_source(&self, a: &Ast) -> Option<InitSource> {

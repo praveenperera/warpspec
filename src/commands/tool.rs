@@ -22,7 +22,7 @@ use warpspec_interp::{
     UnderSymmetry,
 };
 use warpspec_syntax::cfg::ErrorKind;
-use warpspec_value::{ArithmeticFault, TlcError};
+use warpspec_value::{ArithmeticFault, TlcError, TlcException};
 
 #[derive(Clone, Copy)]
 struct Stream(bool);
@@ -164,7 +164,12 @@ impl Printer {
     pub(crate) fn config_error(&self, kind: ErrorKind, message: &str) -> ExitCode {
         self.opening();
         self.stream.emit(kind.tlc_code(), 1, message);
-        ExitCode::from(StopKind::Config.exit_code())
+        let code = StopKind::Config.exit_code();
+        if kind == ErrorKind::Unreadable {
+            ExitCode::from(code)
+        } else {
+            self.finish(code)
+        }
     }
 
     pub(crate) fn stop(&self, kind: StopKind, message: &str, prints: &[Vec<String>]) -> ExitCode {
@@ -252,7 +257,10 @@ impl Printer {
         for event in a.events() {
             match event {
                 OutputEvent::Header => s.header(resolved, &states, trace),
-                OutputEvent::Behavior => s.emit(2121, 1, "The behavior up to this point is:"),
+                OutputEvent::Behavior => match trace.and_then(Trace::failure) {
+                    Some(TraceFailure::Liveness) => s.counterexample(),
+                    _ => s.emit(2121, 1, "The behavior up to this point is:"),
+                },
                 OutputEvent::Print(values) => self.prints(std::slice::from_ref(values)),
                 OutputEvent::Row => {
                     let row = rows.next().expect("recorded display row");
@@ -263,7 +271,7 @@ impl Printer {
                                 | TraceFailure::InitialProperty
                         )
                     ) {
-                        s.state(row);
+                        s.state(row, messages.diagnostic_action.as_deref());
                     }
                     if rows.peek().is_none()
                         && let Verdict::LivenessViolated { lasso, .. } = verdict
@@ -299,7 +307,7 @@ impl Printer {
             );
         }
         self.prints(diagnostic);
-        s.stack(verdict);
+        s.stack(verdict, &messages.stack);
         if let Some(stats) = &resolved.stats {
             if s.0 {
                 s.progress(stats);
@@ -358,11 +366,12 @@ impl Stream {
         let message = &resolved.message;
         match resolved.answer.verdict() {
             Verdict::Assumption {
-                error: Some(error), ..
+                error: Some((expression, error)),
+                ..
             } => self.nested(
                 2105,
-                "Evaluating assumption failed.\n",
-                fault_code(error),
+                &format!("Evaluating assumption {expression} failed.\n"),
+                check_code(error),
                 error,
             ),
             Verdict::Assumption { error: None, .. } => self.emit(2104, 1, message),
@@ -384,21 +393,11 @@ impl Stream {
                     1,
                     format_args!("Action property {property} is violated."),
                 ),
-                PropertyKind::SafetyTemporal => {
-                    self.emit(2110, 1, format_args!("Invariant {property} is violated."))
-                }
+                PropertyKind::SafetyTemporal => self.temporal_property(property),
             },
             Verdict::LivenessViolated { property, .. } => {
-                self.emit(
-                    2116,
-                    1,
-                    format_args!("Temporal property {property} was violated.\n"),
-                );
-                self.emit(
-                    2264,
-                    1,
-                    "The following behavior constitutes a counter-example:\n",
-                );
+                self.temporal_property(property);
+                self.counterexample();
             }
             Verdict::InvariantError {
                 invariant,
@@ -418,7 +417,16 @@ impl Stream {
                 check_code(message),
                 message,
             ),
-            Verdict::NextError { message, .. } => self.emit(check_code(message), 1, message),
+            Verdict::NextError { message, .. } => match message {
+                CheckError::NonBoolean(_)
+                | CheckError::Raised(TlcError::Eval(_) | TlcError::Sourced(_)) => self
+                    .unexpected_exception(
+                        "java.lang.RuntimeException",
+                        check_code(message),
+                        message,
+                    ),
+                _ => self.emit(check_code(message), 1, message),
+            },
             Verdict::InitError {
                 at: InitStep::Incomplete,
                 ..
@@ -464,8 +472,31 @@ impl Stream {
         }
     }
 
-    fn stack(self, verdict: &Verdict) {
-        let code = match verdict {
+    fn temporal_property(self, property: &str) {
+        self.emit(
+            2116,
+            1,
+            format_args!("Temporal property {property} was violated.\n"),
+        );
+    }
+
+    fn counterexample(self) {
+        self.emit(
+            2264,
+            1,
+            "The following behavior constitutes a counter-example:\n",
+        );
+    }
+
+    fn stack(self, verdict: &Verdict, positions: &[String]) {
+        let stack = || {
+            positions
+                .iter()
+                .enumerate()
+                .map(|(i, at)| format!("{i}. {at}\n"))
+                .collect::<String>()
+        };
+        match verdict {
             Verdict::NextError {
                 message,
                 keep_call_stack: KeepCallStack::Kept,
@@ -475,10 +506,14 @@ impl Stream {
                 message,
                 keep_call_stack: KeepCallStack::Kept,
                 ..
-            } => match check_code(message) {
-                2109 => return,
-                1000 => 2147,
-                _ => 2103,
+            } => match message.exception() {
+                None => return,
+                Some(TlcException::Fingerprint) => {
+                    return self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n{}\n\nReason:\n{message}", stack()));
+                }
+                Some(TlcException::Runtime) if matches!(message, CheckError::NonBoolean(_)) =>
+                    return self.emit(2103, 1, "The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n    The error call stack is empty.\n"),
+                Some(TlcException::Runtime | TlcException::Eval) => {}
             },
             Verdict::InitError {
                 at: InitStep::Predicate | InitStep::State(_),
@@ -488,7 +523,7 @@ impl Stream {
                 at: InvariantErrorAt::Initial(_),
                 ..
             }
-            | Verdict::InitPropertyError { .. } => 2103,
+            | Verdict::InitPropertyError { .. } => {}
             Verdict::Passed
             | Verdict::NoNextAction
             | Verdict::Deadlock
@@ -505,16 +540,16 @@ impl Stream {
             | Verdict::ActionPropertyError { .. }
             | Verdict::LivenessError { .. }
             | Verdict::InitTemporalError { .. } => return,
-        };
-        self.emit(
-            code,
-            1,
-            if code == 2147 {
-                "TLC was unable to fingerprint."
-            } else {
-                "The error occurred when TLC was evaluating the nested expressions."
-            },
-        );
+        }
+        if positions.is_empty() {
+            self.emit(
+                2103,
+                1,
+                "The error occurred when TLC was evaluating the nested expressions.",
+            );
+        } else {
+            self.emit(2103, 1, format_args!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{}\n", stack()));
+        }
     }
 
     fn checked(self, p: &PostconditionOutcome) {
@@ -554,8 +589,10 @@ impl Stream {
 fn check_code(message: &CheckError) -> u16 {
     match message {
         CheckError::Raised(error) => fault_code(error),
+        CheckError::EmptySequence(_) => 2184,
         CheckError::Incomplete(_) => 2109,
-        CheckError::NonBoolean(_) | CheckError::Unprintable(_) => 1000,
+        CheckError::NonBoolean(_) => 2215,
+        CheckError::Unprintable(_) => 1000,
     }
 }
 fn fault_code(f: &TlcError) -> u16 {
@@ -587,7 +624,10 @@ impl Stream {
         }
     }
     fn unexpected(self, code: u16, error: impl Display) {
-        self.nested(1000,"TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: ",code,error);
+        self.unexpected_exception("tlc2.tool.EvalException", code, error);
+    }
+    fn unexpected_exception(self, class: &str, code: u16, error: impl Display) {
+        self.nested(1000,&format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {class}\n: "),code,error);
     }
     fn tableau(self, failure: &TableauError) {
         let code = match failure {
@@ -655,8 +695,19 @@ impl Stream {
             action,
             variables,
         }: &State,
+        source: Option<&(String, String)>,
     ) {
-        self.emit(2217, 4, format_args!("{number}: <{action}>\n{variables}\n"));
+        if let Some((name, at)) = source
+            && action == name
+        {
+            self.emit(
+                2217,
+                4,
+                format_args!("{number}: <{action} {at}>\n{variables}\n"),
+            );
+        } else {
+            self.emit(2217, 4, format_args!("{number}: <{action}>\n{variables}\n"));
+        }
     }
 }
 

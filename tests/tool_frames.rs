@@ -652,22 +652,28 @@ fn diagnostics_do_not_depend_on_reopening_the_input() {
     );
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("Bad.cfg");
-    let args = [
-        "tlc",
-        "-tool",
-        "-config",
-        cfg.to_str().unwrap(),
-        "tests/specs/tlc/Counter",
-    ];
+    let args = ["-config", cfg.to_str().unwrap(), "tests/specs/tlc/Counter"];
     for (contents, code) in [
-        (None, 5001),
-        (Some("INIT"), 5003),
-        (Some("INIT Init\nINIT Init"), 5004),
+        (None, "5001:1"),
+        (Some("INIT"), "5003:1"),
+        (Some("INIT Init\nINIT Init"), "5004:1"),
     ] {
         if let Some(contents) = contents {
             fs::write(&cfg, contents).unwrap();
         }
-        assert_eq!(frames(&run(&args), 151), [(2262, 0), (2187, 0), (code, 1)]);
+        let mut expected = vec!["2262:0", "2187:0", code];
+        if contents.is_some() {
+            expected.push("2186:0");
+        }
+        assert_eq!(events(&compare(&args, 151)), expected);
+        let plain = run(&[&["tlc"][..], &args].concat());
+        assert_eq!(plain.status.code(), Some(151));
+        let text = String::from_utf8(plain.stdout).unwrap();
+        assert_eq!(
+            text.matches("Finished in ").count(),
+            usize::from(contents.is_some()),
+            "{text}"
+        );
     }
 }
 
@@ -1050,4 +1056,243 @@ Inv == x = 0"#,
     );
     assert!(text.contains("1: <Initial predicate>\nx = 0"));
     assert!(text.contains("\"late\""));
+}
+
+// compare the whole diagnostic, including nested payloads, state labels and spacing.
+// TLC's default random fingerprint can change which tableau successor it visits first
+fn diagnostic(spec: &str, exit: i32, first: &str) -> (String, String) {
+    let args = ["-workers", "1", "-fp", "0", spec];
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let run_mode = |tool: bool| {
+        let flags = if tool { &["-tool"][..] } else { &[] };
+        let actual = run(&[&["tlc"][..], flags, &args].concat());
+        let text = String::from_utf8(actual.stdout).unwrap();
+        assert_eq!(actual.status.code(), Some(exit), "{text}");
+        assert!(actual.stderr.is_empty(), "{:?}", actual.stderr);
+        if jar.is_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let oracle = Command::new("java")
+                .args(["-XX:+UseParallelGC", "-cp"])
+                .arg(&jar)
+                .args(["tlc2.TLC", "-metadir"])
+                .arg(dir.path())
+                .arg("-teSpecOutDir")
+                .arg(dir.path())
+                .args(flags)
+                .args(args)
+                .output()
+                .unwrap();
+            let expected = String::from_utf8(oracle.stdout).unwrap();
+            assert_eq!(oracle.status.code(), Some(exit), "{expected}");
+            if tool {
+                assert_eq!(events(&text), events(&expected), "{text}\n{expected}");
+            }
+            let start = if tool {
+                format!("@!@!@STARTMSG {first} ")
+            } else {
+                "Error: ".into()
+            };
+            let section = |s: &str| {
+                let at = s.find(&start).unwrap_or_else(|| panic!("{s}"));
+                s[at..]
+                    .lines()
+                    .take_while(|l| {
+                        !l.starts_with("@!@!@STARTMSG 2200:")
+                            && !l.starts_with("@!@!@STARTMSG 2186:")
+                            && !l.starts_with("Finished in ")
+                            && !l.ends_with("states left on queue.")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(section(&text), section(&expected));
+            if let Some(totals) = expected
+                .lines()
+                .find(|l| l.ends_with("states left on queue.") && !l.starts_with("Progress"))
+            {
+                assert!(text.lines().any(|l| l == totals), "{totals}\n{text}");
+            }
+        }
+        text
+    };
+    (run_mode(true), run_mode(false))
+}
+
+#[test]
+fn tableau_counterexample_keeps_the_return_to_the_initial_state_before_postconditions() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Counter");
+    let source = include_str!("specs/tlc/Counter.tla");
+    let base = "CONSTANT Limit = 3\nSPECIFICATION Spec\nPROPERTY BoxedName\n";
+    fs::write(spec.with_extension("tla"), source).unwrap();
+    fs::write(
+        spec.with_extension("cfg"),
+        format!("{base}POSTCONDITION Small\n"),
+    )
+    .unwrap();
+    let (tool, plain) = diagnostic(spec.to_str().unwrap(), 12, "2116:1");
+    assert_eq!(&events(&tool)[14..16], ["2405:1", "2280:0"]);
+    assert!(plain.contains("x = 0\n\nError: Evaluating postcondition Small"));
+    for post in [None, Some(""), Some(" /\\ FALSE")] {
+        let mut cfg = base.to_owned();
+        let body = if let Some(suffix) = post {
+            cfg.push_str("POSTCONDITION Show\n");
+            source
+                .replace("EXTENDS Naturals", "EXTENDS Naturals, TLC")
+                .replace(
+                    "====",
+                    &format!("Show == PrintT(TLCGet(\"distinct\")){suffix}\n===="),
+                )
+        } else {
+            source.to_owned()
+        };
+        fs::write(spec.with_extension("tla"), body).unwrap();
+        fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        let spec = spec.to_str().unwrap();
+        let (tool, plain) = diagnostic(spec, 12, "2116:1");
+        let mut tail = vec!["2116:1", "2264:1", "2217:4", "2217:4", "2217:4", "2217:4"];
+        if post.is_some() {
+            tail.push("3");
+        }
+        if post.is_some_and(|s| !s.is_empty()) {
+            tail.push("2404:1");
+        }
+        tail.extend(["2200:0", "2199:0", "2194:0", "2186:0"]);
+        assert_eq!(&events(&tool)[8..], tail);
+        assert!(plain.contains("Error: Temporal property BoxedName was violated.\n\nError: The following behavior constitutes a counter-example:\n\nState 1: <Initial predicate>\nx = 0\n"));
+        assert_eq!(
+            plain
+                .lines()
+                .filter(|l| l.starts_with("x = "))
+                .collect::<Vec<_>>(),
+            ["x = 0", "x = 1", "x = 2", "x = 0"]
+        );
+        assert!(
+            plain.contains("4 states generated, 3 distinct states found, 0 states left on queue.")
+        );
+        assert_eq!(plain.contains("x = 0\n\n3\n"), post.is_some());
+        let report = json_check(spec, 12);
+        assert_eq!(report["trace"][3]["vars"]["x"], 0);
+        assert_eq!(report["violation"]["property"], "BoxedName");
+        if let Some(suffix) = post {
+            assert_eq!(
+                report["postcondition"]["checked"][0]["outcome"],
+                if suffix.is_empty() { "true" } else { "false" }
+            );
+        }
+    }
+}
+
+#[test]
+fn replay_distinguishes_nested_expression_errors_from_fingerprinting() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"LOCAL INSTANCE Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1-x
+Pick == x' = CHOOSE y \in {} : TRUE
+First == x' = Head(<<>>)
+Act == [][x' = Head(<<>>)]_x
+Stored == <<1>>
+Read == x' = Stored[2]
+Build == x' = <<1>>[2]"#;
+    for (cfg, exit, first, stack) in [
+        ("Pick", 75, "1000:1", "2103:1"),
+        ("First", 255, "2184:1", "2103:1"),
+        ("Next PROPERTY Act", 255, "2113:1", "2103:1"),
+        ("Read", 75, "1000:1", "2103:1"),
+        ("Build", 75, "1000:1", "2147:1"),
+    ] {
+        let spec = fixture(dir.path(), body, &format!("INIT Init NEXT {cfg}"));
+        let (tool, plain) = diagnostic(&spec, exit, first);
+        let ids = events(&tool);
+        assert_eq!(ids[7], first);
+        assert_eq!(ids[ids.len() - 5], stack);
+        assert_eq!(
+            ids.iter().filter(|&&id| id == "2217:4").count(),
+            if first == "2113:1" { 2 } else { 1 }
+        );
+        assert_eq!(
+            plain.contains("Error: TLC was unable to fingerprint."),
+            stack == "2147:1"
+        );
+        assert_eq!(plain.contains("Error: The error occurred when TLC was evaluating the nested\nexpressions at the following positions:"), stack == "2103:1");
+    }
+}
+
+#[test]
+fn non_boolean_checks_keep_their_enclosing_error_and_source() {
+    let dir = tempfile::tempdir().unwrap();
+    for (check, exit, first) in [
+        ("ASSUME 42", 10, "2105:1"),
+        ("POSTCONDITION Post", 10, "2405:1"),
+        ("INVARIANT Inv", 76, "2111:1"),
+        ("CONSTRAINT Inv", 75, "1000:1"),
+    ] {
+        let (assume, cfg) = if first == "2105:1" {
+            (check, "")
+        } else {
+            ("", check)
+        };
+        let spec = fixture(
+            dir.path(),
+            &format!(
+                "VARIABLE x\n{assume}\nInit == x = 0\nNext == x' = 1-x\nInv == IF x = 0 THEN TRUE ELSE 42\nPost == TLCGet(\"distinct\")"
+            ),
+            &format!("INIT Init NEXT Next {cfg}"),
+        );
+        let (tool, plain) = diagnostic(&spec, exit, first);
+        assert!(
+            events(&tool).windows(2).any(|p| p == [first, "2215:0"]),
+            "{tool}"
+        );
+        let reason = "TLC expected a boolean value, but did not find one.";
+        assert!(tool.contains(&format!("@!@!@STARTMSG 2215:0 @!@!@\n{reason} ")));
+        assert!(plain.contains(reason));
+        if first == "2105:1" {
+            assert!(plain.contains(&format!(
+                "Error: Evaluating assumption 42 failed.\n{reason} 42\n"
+            )));
+        }
+        if first == "1000:1" {
+            assert!(events(&tool).contains(&"2103:1"));
+            assert!(!events(&tool).contains(&"2147:1"));
+        }
+    }
+}
+
+#[test]
+fn only_constant_invariants_warn_before_missing_next() {
+    let dir = tempfile::tempdir().unwrap();
+    for (decl, value, check, warn) in [
+        ("T == TRUE", "", "PROPERTY T", false),
+        ("T == 2 > 1", "", "PROPERTY T", false),
+        ("CONSTANT T", "CONSTANT T = TRUE", "PROPERTY T", false),
+        ("CONSTANT T", "CONSTANT T = TRUE", "INVARIANT T", true),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == x = 0\n{decl}"),
+            &format!("{value}\nSPECIFICATION Init\n{check}"),
+        );
+        let (tool, plain) = diagnostic(&spec, 75, "2115:1");
+        let mut tail = Vec::new();
+        if warn {
+            tail.push("2149:3");
+        }
+        tail.extend(["2189:0", "2190:0", "2115:1", "2186:0"]);
+        assert_eq!(&events(&tool)[5..], tail);
+        assert_eq!(
+            plain.contains("Warning: The invariant T is a constant-level formula"),
+            warn
+        );
+        assert!(!plain.contains("is a state-level formula"));
+        assert!(
+            plain.contains(
+                "Error: No next state actions defined to generate successor states from."
+            )
+        );
+    }
 }
