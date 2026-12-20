@@ -8,6 +8,7 @@
 //! stay as they are. A key past the bitmap sets the full-table error, which stops the search
 //! with that error since a dense table never grows.
 
+use warpspec_lir::gpu::Reducer;
 use warpspec_lir::meta::ModelMeta;
 pub use warpspec_store::dense::DenseKey;
 
@@ -19,7 +20,7 @@ pub use warpspec_store::dense::DenseKey;
 pub fn plain_key(meta: &ModelMeta, allowed: bool, table_bytes: u64) -> Option<DenseKey> {
     let key = DenseKey::new(meta.dense_key_bits)?;
     let fits = key.bytes() <= table_bytes;
-    let plain = meta.words == 1 && !meta.symmetry && !meta.view && !meta.live();
+    let plain = meta.words == 1 && Reducer::of(meta) == Reducer::State && !meta.live();
     // every initial state is a word of the key's width, as every state the model reaches is
     let init = meta.init.iter().all(|&w| key.holds(w));
     (allowed && fits && plain && init).then_some(key)

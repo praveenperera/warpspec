@@ -15,10 +15,10 @@ use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
 use warpspec_store::cset;
 use warpspec_store::spill::{Counts, Expanded, Faults, Misses, batch_len, par_sort};
 
-use crate::abi::{ERR_FRONTIER_FULL, ERR_SET_FULL, ERR_TABLE_FULL, inv_code};
-use crate::error::{Full, Limit, SearchError};
+use crate::abi::{ERR_SET_FULL, inv_code, span_full};
+use crate::error::{Limit, SearchError};
 use crate::spill::{SpillAdapter, SpillDevice};
-use crate::{Progress, Totals, resolve_init_stop};
+use crate::{Progress, Totals, level_stop};
 
 /// Configuration for [`run_device_compact`].
 #[derive(Clone, Copy, Debug)]
@@ -117,7 +117,9 @@ pub fn run_device_compact<D: CompactDevice>(
     cfg: &DeviceCompactConfig,
     t_setup: Instant,
 ) -> Result<DeviceCompactOutcome, D::Error> {
-    crate::checks_pruned(meta).map_err(|e| D::stopped_error(e.to_string()))?;
+    crate::search_checks(meta).map_err(|e| D::stopped_error(e.to_string()))?;
+    meta.refuse_under_view(ViewMode::Compact)
+        .map_err(|why| D::stopped_error(why.into()))?;
     let g = cset::Geo::new(cfg.buckets);
     let n_init = meta.init_states() as u64;
     if n_init > cfg.frontier.min(cfg.cands) {
@@ -154,17 +156,16 @@ pub fn run_device_compact<D: CompactDevice>(
     loop {
         let t_level = Instant::now();
         let (n_cand, expand_err) = dev.read_expand_header()?;
-        let full = expand_err & (ERR_TABLE_FULL | ERR_FRONTIER_FULL) != 0;
-
-        // Filter the candidates the buffer kept, then check the invariants of the new ones,
-        // whatever else stopped the level: a failed one in the kept candidates outranks a
-        // full table or buffer, as in the plain search. Under a SYMMETRY a successor the
-        // table or buffer dropped may share its orbit with a kept one, which would then pass
-        // the set as new and could break an invariant TLC, having seen the dropped one first,
-        // never checks, so a level that dropped any checks none; the expansion's own faults,
-        // a deadlock say, still come first.
+        let capacity = if meta.symmetry {
+            cfg.cands.min(u64::from(u32::MAX))
+        } else {
+            cfg.cands
+        };
+        let full = span_full(expand_err, n_cand, capacity);
+        // a missing candidate might have won its orbit, so checking another copy could
+        // report a failure that the ordered search never sees
         dev.zero_next_len()?;
-        let sym_overflowed = meta.symmetry && (full || n_cand > cfg.cands);
+        let sym_overflowed = meta.symmetry && full != 0;
         let n_next = if sym_overflowed {
             0
         } else if meta.symmetry && tot.depth == 0 {
@@ -174,7 +175,8 @@ pub fn run_device_compact<D: CompactDevice>(
             n_cand
         } else if meta.symmetry {
             let (fps, keys) = dev.sym_read_candidates(n_cand)?;
-            let winners = crate::symmetry::select_winners(&fps, &keys);
+            let winners =
+                crate::symmetry::read_winners(n_cand, &fps, &keys).map_err(D::stopped_error)?;
             let n_win = winners.len() as u64;
             if n_win > 0 {
                 dev.sym_gather_and_check(&winners)?;
@@ -187,29 +189,19 @@ pub fn run_device_compact<D: CompactDevice>(
         };
 
         let (st, f) = dev.read_stats_pair()?;
-        // When a SYMMETRY level overflowed before deduplication and skipped candidate invariant
-        // checks, never report a spec error (e.g. a later parent's deadlock) from the incomplete
-        // expansion over the capacity stop; report the capacity overflow alone.
-        let mut err = if sym_overflowed {
-            let cap_bits = (st[3] | f[3]) & (ERR_TABLE_FULL | ERR_FRONTIER_FULL);
-            if cap_bits != 0 {
-                cap_bits
-            } else {
-                ERR_FRONTIER_FULL
-            }
+        let reported = expand_err | st[3] | f[3];
+        let lost = full | span_full(reported, n_next, cfg.frontier);
+        let err = if sym_overflowed {
+            lost
         } else {
-            st[3] | f[3]
+            reported | lost
         };
         if err != 0 {
-            if n_cand > cfg.cands || n_next > cfg.frontier {
-                err |= ERR_FRONTIER_FULL;
-            }
             let inv = if sym_overflowed { 0 } else { inv_code(st[4]) };
-            let mut stop = Stop::new(err, inv);
-            if tot.depth == 0 {
-                stop = resolve_init_stop(meta, stop, |init| dev.eval_init(init))?;
-            }
-            tot.gen_all = st[0] + meta.init_generated;
+            let stop = level_stop(meta, tot.depth, Stop::new(err, inv), |init| {
+                dev.eval_init(init)
+            })?;
+            tot.gen_all = st[0].saturating_add(meta.init_generated);
             tot.gen_in = st[1];
             tot.distinct = distinct;
             let extra = report(&tot);
@@ -223,19 +215,6 @@ pub fn run_device_compact<D: CompactDevice>(
                 extra,
             });
         }
-        if n_cand > cfg.cands {
-            return Err(D::capacity_limit_error(
-                warpspec_abi::CapacityKind::CandidateOverflow,
-                format!("candidate overflow: {n_cand} > {}", cfg.cands),
-            ));
-        }
-        if n_next > cfg.frontier {
-            return Err(D::capacity_limit_error(
-                warpspec_abi::CapacityKind::FrontierOverflow,
-                format!("frontier overflow: {n_next} > {}", cfg.frontier),
-            ));
-        }
-
         let f = dev.vinsert(n_next)?;
         if f[3] & ERR_SET_FULL != 0 {
             // In non-symmetry mode f[2] tracks cumulative distinct states across filter calls;
@@ -283,7 +262,7 @@ pub fn run_device_compact<D: CompactDevice>(
         }
         if n_next == 0 {
             let (st, _) = dev.read_stats_pair()?;
-            tot.gen_all = st[0] + meta.init_generated;
+            tot.gen_all = st[0].saturating_add(meta.init_generated);
             tot.gen_in = st[1];
             tot.distinct = distinct;
             break;
@@ -291,7 +270,12 @@ pub fn run_device_compact<D: CompactDevice>(
         tot.depth += 1;
         tot.widest = tot.widest.max(n_next);
         if let Some(p) = cfg.progress {
-            p(tot.depth, st[0] + meta.init_generated, distinct, n_next);
+            p(
+                tot.depth,
+                st[0].saturating_add(meta.init_generated),
+                distinct,
+                n_next,
+            );
         }
         dev.swap_frontiers()?;
         if meta.symmetry {
@@ -402,7 +386,7 @@ struct HostCompact<'a, D: SpillDevice> {
     threads: usize,
     depth: u64,
     held: u64,
-    full: Option<Limit>,
+    set_full: Option<Limit>,
     levels: Option<Vec<Value>>,
     init_faults: Faults,
     orbits: bool,
@@ -419,7 +403,7 @@ pub fn run_host_compact<D: SpillDevice>(
     threads: usize,
     levels: bool,
 ) -> Result<HostCompactOutcome> {
-    crate::checks_pruned(meta).map_err(|e| eyre::eyre!("{e}"))?;
+    crate::search_checks(meta).map_err(|e| eyre::eyre!("{e}"))?;
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
     adapter.claim_run(meta.symmetry, false)?;
@@ -437,7 +421,7 @@ pub fn run_host_compact<D: SpillDevice>(
         threads: threads.max(1),
         depth: 0,
         held: 0,
-        full: None,
+        set_full: None,
         levels: levels.then(Vec::new),
         init_faults: Faults {
             err: init_pruned.err,
@@ -454,13 +438,9 @@ pub fn run_host_compact<D: SpillDevice>(
             levels: s.levels.unwrap_or_default(),
         }),
         Err(Halt::Stop(stop)) => {
-            let stop = if s.depth == 0 {
-                resolve_init_stop(meta, stop, |init| {
-                    s.adapter.dev().eval_init(init).map_err(Into::into)
-                })?
-            } else {
-                stop
-            };
+            let stop = level_stop(meta, s.depth, stop, |init| {
+                s.adapter.dev().eval_init(init).map_err(Into::into)
+            })?;
             Ok(HostCompactOutcome::Stopped { stop })
         }
         Err(Halt::Fail(e)) => Err(e),
@@ -473,8 +453,8 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         cur.push(&meta.init)?;
         cur.seal();
         let (c, mut cur) = self.level(cur, true)?;
-        tot.gen_all += meta.init_generated;
-        tot.gen_in += c.gen_in;
+        tot.gen_all = meta.init_generated;
+        tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
         tot.init = cur.states;
         tot.distinct += cur.states;
         while cur.states > 0 {
@@ -485,8 +465,8 @@ impl<D: SpillDevice> HostCompact<'_, D> {
                 .dev()
                 .progress(tot.depth, tot.gen_all, tot.distinct, cur.states);
             let (c, next) = self.level(cur, false)?;
-            tot.gen_all += c.gen_all;
-            tot.gen_in += c.gen_in;
+            tot.gen_all = tot.gen_all.saturating_add(c.gen_all);
+            tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
             tot.distinct += next.states;
             cur = next;
         }
@@ -504,7 +484,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             acc.expand.add(self.init_faults);
         }
         while let Some(words) = cur.pop() {
-            if self.orbits && self.full.is_some() {
+            if self.orbits && self.limit().is_some() {
                 break;
             }
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
@@ -521,7 +501,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         // this level, never return a spec verdict (such as a deadlock on a parent after an
         // unchecked invariant-violating successor); return the capacity stop alone.
         if self.orbits
-            && let Some(l) = self.full.take()
+            && let Some(l) = self.limit()
         {
             return Err(Halt::Fail(l.into()));
         }
@@ -531,15 +511,12 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             // Preserve any capacity overflow that dropped candidates or compact-set entries in
             // this level so the caller knows deferred invariant checks were skipped.
             f.err |= self.adapter.overflow_bits();
-            if let Some(limit) = self.full.take() {
-                f.err |= limit_err_bit(&limit);
-            }
-            if had_blind {
+            if self.set_full.is_some() || had_blind {
                 f.err |= ERR_SET_FULL;
             }
             return Err(Halt::Stop(Stop::new(f.err, f.inv)));
         }
-        if let Some(l) = self.full.take() {
+        if let Some(l) = self.limit() {
             return Err(Halt::Fail(l.into()));
         }
         next.seal();
@@ -568,31 +545,32 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         let n = words.len() / w;
         let mut a = 0;
         while a < n {
-            if self.orbits && self.full.is_some() {
+            if self.orbits && self.limit().is_some() {
                 break;
             }
             let b = (a + self.span).min(n);
             let kept = out.fps.len();
             match self.adapter.expand(&words[a * w..b * w], seed, out)? {
                 Expanded::Done(c) => {
-                    acc.gen_all += c.gen_all;
-                    acc.gen_in += c.gen_in;
+                    acc.gen_all = acc.gen_all.saturating_add(c.gen_all);
+                    acc.gen_in = acc.gen_in.saturating_add(c.gen_in);
                     acc.expand.add(c.expand);
                     acc.reached.add(c.reached);
                     a = b;
                     self.spanned(out, next, acc)?;
-                    self.streak += 1;
+                    self.streak = self.streak.saturating_add(1);
                     if self.streak >= GROW_AFTER && self.span < self.chunk {
                         self.span = (self.span * 2).min(self.chunk);
                         self.streak = 0;
                     }
                 }
                 Expanded::Overflow(o) if b - a == 1 => {
-                    let which = self.adapter.last_overflow().unwrap_or(Full::LevelTable);
+                    self.adapter.last_overflow().ok_or_else(|| {
+                        eyre::eyre!("a single-parent overflow has no device limit")
+                    })?;
                     if !self.orbits {
                         acc.expand.add(o.before);
                     }
-                    self.full.get_or_insert(Limit::Span(which));
                     a = b;
                     self.spanned(out, next, acc)?;
                     if self.orbits {
@@ -671,7 +649,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
 
         acc.reached.add(self.adapter.check_new(&fresh.words)?);
         let has_err = (acc.expand.err | acc.reached.err) != 0;
-        if has_err || self.full.is_some() {
+        if has_err || self.limit().is_some() {
             if kind == DrainKind::Last {
                 return Ok(());
             }
@@ -684,8 +662,15 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         self.insert(&fresh.words, &fresh.fps)
     }
 
+    fn limit(&self) -> Option<Limit> {
+        self.adapter
+            .last_overflow()
+            .map(Limit::Span)
+            .or(self.set_full)
+    }
+
     fn blinded(&self) -> bool {
-        self.blind.is_some() || (self.orbits && self.full.is_some())
+        self.blind.is_some() || (self.orbits && self.limit().is_some())
     }
 
     fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<()> {
@@ -696,9 +681,9 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         let lost = self.adapter.insert_all(words, fps)?;
         if lost > 0 {
             self.held -= lost;
-            if !matches!(self.full, Some(Limit::SetFull { .. })) {
+            if self.set_full.is_none() {
                 let g = self.adapter.dev().geo();
-                self.full = Some(Limit::SetFull {
+                self.set_full = Some(Limit::SetFull {
                     depth: self.depth,
                     lost,
                     held: self.held,
@@ -709,14 +694,6 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             }
         }
         Ok(())
-    }
-}
-
-fn limit_err_bit(limit: &Limit) -> u64 {
-    match limit {
-        Limit::Span(Full::LevelTable) => ERR_TABLE_FULL,
-        Limit::Span(Full::Candidates) => ERR_FRONTIER_FULL,
-        Limit::SetFull { .. } => ERR_SET_FULL,
     }
 }
 

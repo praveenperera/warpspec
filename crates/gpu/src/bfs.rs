@@ -10,15 +10,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use warpspec_abi::search_counts::WorkerStop;
-use warpspec_lir::meta::{
-    ChecksRefusal, ERR_INIT_VIEW, InitCutoff, InitEmission, ModelMeta, Stop, check_model_checks,
-};
+use warpspec_lir::meta::{ChecksRefusal, InitCutoff, InitEmission, ModelMeta, Stop, first_failure};
 
-use crate::abi::{
-    ERR_FRONTIER_FULL, ERR_SET_FULL, ERR_TABLE_FULL, SPEC_ERRS, STOP_DONE, STOP_PAUSE,
-};
+use crate::abi::{ERR_FRONTIER_FULL, ERR_TABLE_FULL, STOP_DONE, STOP_PAUSE, span_full};
 use crate::error::{CapacityKind, Inconsistency, SearchError};
-use crate::{Progress, Totals, resolve_init_stop};
+use crate::{LevelStop, Progress, Totals, level_stop};
 
 /// Levels queued per batch by default.
 pub const BATCH: u32 = 16;
@@ -151,13 +147,6 @@ pub struct SymCommitResult {
     pub gpu_s_nanos: u64,
 }
 
-fn min_nonzero(a: u32, b: u32) -> u32 {
-    match (a, b) {
-        (0, x) | (x, 0) => x,
-        (x, y) => x.min(y),
-    }
-}
-
 /// What the plain search does once its control words say it stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -188,13 +177,13 @@ pub fn next(
             frontier: ctl.n >= front_at(frontier, max_frontier),
         };
     }
-    let fills = ERR_TABLE_FULL | ERR_FRONTIER_FULL;
-    // A full table short-circuits emit before invariant checks, so any spec error recorded
-    // in the same level is incomplete: restart when the frontier also overflowed and can
-    // grow, or refill when only the table filled and can grow.
+    retry(err, (slots, max_slots), (frontier, max_frontier))
+}
+
+fn retry(err: u64, (slots, max_slots): (u64, u64), (frontier, max_frontier): (u64, u64)) -> Next {
+    // a lost frontier state makes every failure in this level provisional
     let table_full = err & ERR_TABLE_FULL != 0;
-    if err & ERR_FRONTIER_FULL != 0 && (err & !fills == 0 || table_full) && frontier < max_frontier
-    {
+    if err & ERR_FRONTIER_FULL != 0 && frontier < max_frontier {
         Next::Restart
     } else if table_full && err & ERR_FRONTIER_FULL == 0 && slots < max_slots {
         Next::Refill
@@ -263,13 +252,6 @@ pub enum PlainEnd {
     Failed { stop: Stop, partial: Totals },
 }
 
-/// The capacity bit a plain search sets, in the order a stop that set several reports them
-const CAPACITY_BITS: [(u64, CapacityKind); 3] = [
-    (ERR_TABLE_FULL, CapacityKind::TableFull),
-    (ERR_FRONTIER_FULL, CapacityKind::FrontierFull),
-    (ERR_SET_FULL, CapacityKind::CompactSetFull),
-];
-
 impl PlainOutcome {
     /// How the search ended, against the Init evidence of `meta`, the model it ran. A buffer
     /// that filled settles the search before any check failure the same level recorded,
@@ -305,20 +287,12 @@ impl PlainOutcome {
                 }),
             };
         };
-        let capacity = CAPACITY_BITS.iter().fold(0, |bits, &(bit, _)| bits | bit);
-        let unknown = stop.err & !(capacity | SPEC_ERRS | ERR_INIT_VIEW);
-        if unknown != 0 {
-            return Err(SearchError::Inconsistent(Inconsistency::UnknownBits(
-                unknown,
-            )));
-        }
-        if let Some(&(_, kind)) = CAPACITY_BITS.iter().find(|(bit, _)| stop.err & bit != 0) {
-            return Ok(PlainEnd::Capacity { kind, partial: t });
-        }
-        if stop.err == 0 {
-            return Err(SearchError::Inconsistent(Inconsistency::EmptyStop));
-        }
-        Ok(PlainEnd::Failed { stop, partial: t })
+        Ok(
+            match LevelStop::try_from(stop).map_err(SearchError::Inconsistent)? {
+                LevelStop::Capacity(kind) => PlainEnd::Capacity { kind, partial: t },
+                LevelStop::Replay(stop) => PlainEnd::Failed { stop, partial: t },
+            },
+        )
     }
 }
 
@@ -465,7 +439,10 @@ pub fn run_plain<D: BfsDevice>(
     cfg: &PlainConfig,
     t_setup: Instant,
 ) -> Result<PlainOutcome, D::Error> {
-    check_model_checks(meta).map_err(D::Error::from)?;
+    crate::search_checks(meta).map_err(|error| match error {
+        SearchError::Checks(refusal) => D::Error::from(refusal),
+        other => D::stopped_error(other.to_string()),
+    })?;
     if meta.symmetry {
         return run_plain_symmetry(dev, meta, cfg, t_setup);
     }
@@ -501,7 +478,7 @@ pub fn run_plain<D: BfsDevice>(
     let mut frontier_restarts = Vec::new();
 
     let mut first_level = 0u64;
-    let mut init_distinct = n_init;
+    let init_distinct = n_init;
     let mut input: Option<(u64, u64)> = None;
 
     let build_outcome = |dev: &D,
@@ -520,7 +497,7 @@ pub fn run_plain<D: BfsDevice>(
         let tot = Totals {
             init: init_distinct,
             // the seed kernel counts no generated states; Init's count comes from the model
-            gen_all: st.gen_all + meta.init_generated,
+            gen_all: st.gen_all.saturating_add(meta.init_generated),
             gen_in: st.gen_in,
             distinct: st.added,
             depth: c.depth,
@@ -529,12 +506,12 @@ pub fn run_plain<D: BfsDevice>(
         let stop = match override_stop {
             Some(s) => Some(s),
             None if st.err == 0 => None,
-            None if c.depth == 0 => Some(resolve_init_stop(
+            None => Some(level_stop(
                 meta,
+                c.depth,
                 Stop::new(st.err, st.inv),
                 |init| dev.eval_init(init),
             )?),
-            None => Some(Stop::new(st.err, st.inv)),
         };
         Ok(PlainOutcome {
             totals: tot,
@@ -556,24 +533,18 @@ pub fn run_plain<D: BfsDevice>(
         let cur_grow_at = grow_at_load(slots, max_slots, cfg.grow_load);
         let cur_front_at = front_at(frontier, max_frontier);
 
-        let first_count = if first_level == 0 && meta.symmetry {
-            1
-        } else {
-            per_batch
-        };
         let t_first = Instant::now();
         let cb = dev.submit_batch(
             &state,
             first_level,
-            first_count,
+            per_batch,
             n_init,
-            meta.symmetry,
+            false,
             cur_grow_at,
             cur_front_at,
         )?;
         let mut queued: VecDeque<(D::InFlight, Instant)> = VecDeque::from([(cb, t_first)]);
-        let mut next_level = first_level + first_count;
-        let mut init_pending = first_level == 0 && meta.symmetry;
+        let mut next_level = first_level + per_batch;
         let mut progress_due = Instant::now();
         let mut last_ctl: Option<BfsControl> = None;
 
@@ -583,10 +554,6 @@ pub fn run_plain<D: BfsDevice>(
 
             if max_in_flight == 1 {
                 let c = dev.read_control(&state)?;
-                if init_pending {
-                    init_distinct = c.n;
-                    init_pending = false;
-                }
                 if cfg.levels {
                     let ms = t_batch.elapsed().as_secs_f64() * 1e3;
                     if cfg.log_post_level {
@@ -602,7 +569,12 @@ pub fn run_plain<D: BfsDevice>(
                     && c.stopped != STOP_DONE
                 {
                     let (gen_all, distinct) = dev.read_progress_counts(&state, &c)?;
-                    hook(c.depth, gen_all + meta.init_generated, distinct, c.n);
+                    hook(
+                        c.depth,
+                        gen_all.saturating_add(meta.init_generated),
+                        distinct,
+                        c.n,
+                    );
                 }
                 if init_only || c.stopped != 0 {
                     last_ctl = Some(c);
@@ -614,17 +586,13 @@ pub fn run_plain<D: BfsDevice>(
                     next_level,
                     per_batch,
                     n_init,
-                    meta.symmetry,
+                    false,
                     cur_grow_at,
                     cur_front_at,
                 )?;
                 next_level += per_batch;
                 queued.push_back((cb, t_next));
             } else {
-                if init_pending {
-                    init_distinct = dev.read_control(&state)?.n;
-                    init_pending = false;
-                }
                 if cfg.levels {
                     let c = dev.read_control(&state)?;
                     let ms = t_wait.elapsed().as_secs_f64() * 1e3;
@@ -636,7 +604,12 @@ pub fn run_plain<D: BfsDevice>(
                 {
                     let c = dev.read_control(&state)?;
                     let (gen_all, distinct) = dev.read_progress_counts(&state, &c)?;
-                    hook(c.depth, gen_all + meta.init_generated, distinct, c.n);
+                    hook(
+                        c.depth,
+                        gen_all.saturating_add(meta.init_generated),
+                        distinct,
+                        c.n,
+                    );
                     progress_due = Instant::now() + cfg.progress_every;
                 }
                 if dev.poll_stopped(&state)? || init_only {
@@ -654,7 +627,7 @@ pub fn run_plain<D: BfsDevice>(
                         next_level,
                         per_batch,
                         n_init,
-                        meta.symmetry,
+                        false,
                         cur_grow_at,
                         cur_front_at,
                     )?;
@@ -752,8 +725,6 @@ pub fn run_plain<D: BfsDevice>(
             Next::Refill => {
                 let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
                 let Some((to, g_s)) = dev.grow_table(&mut state, target, st.added)? else {
-                    max_slots = slots;
-                    let _ = max_slots;
                     return build_outcome(
                         dev,
                         &c,
@@ -900,12 +871,12 @@ fn run_plain_symmetry<D: BfsDevice>(
         let stop = match override_stop {
             Some(s) => Some(s),
             None if err == 0 => None,
-            None if totals.depth == 0 => {
-                Some(resolve_init_stop(meta, Stop::new(err, inv), |init| {
-                    dev.eval_init(init)
-                })?)
-            }
-            None => Some(Stop::new(err, inv)),
+            None => Some(level_stop(
+                meta,
+                totals.depth,
+                Stop::new(err, inv),
+                |init| dev.eval_init(init),
+            )?),
         };
         Ok(PlainOutcome {
             totals,
@@ -949,7 +920,7 @@ fn run_plain_symmetry<D: BfsDevice>(
             if init_only && st.err == 0 {
                 let tot = Totals {
                     init: c.n,
-                    gen_all: st.gen_all + meta.init_generated,
+                    gen_all: st.gen_all.saturating_add(meta.init_generated),
                     gen_in: st.gen_in,
                     distinct: st.added,
                     depth: c.depth,
@@ -974,8 +945,8 @@ fn run_plain_symmetry<D: BfsDevice>(
                     frontier_restarts,
                 );
             }
-            let fills = ERR_TABLE_FULL | ERR_FRONTIER_FULL;
-            if st.err & ERR_FRONTIER_FULL != 0 && st.err & !fills == 0 && frontier < max_frontier {
+            let action = retry(st.err, (slots, max_slots), (frontier, max_frontier));
+            if action == Next::Restart {
                 let from = frontier;
                 let to = grown_frontier(from, max_frontier);
                 let t_grow = Instant::now();
@@ -990,7 +961,7 @@ fn run_plain_symmetry<D: BfsDevice>(
                 let Some((f, fresh)) = fit else {
                     let tot = Totals {
                         init: c.n,
-                        gen_all: st.gen_all + meta.init_generated,
+                        gen_all: st.gen_all.saturating_add(meta.init_generated),
                         gen_in: st.gen_in,
                         distinct: st.added,
                         depth: c.depth,
@@ -1016,8 +987,7 @@ fn run_plain_symmetry<D: BfsDevice>(
                 frontier_restarts.push(json!([from, f, t_grow.elapsed().as_secs_f64() * 1e3]));
                 continue 'restart;
             }
-            if st.err & ERR_TABLE_FULL != 0 && st.err & ERR_FRONTIER_FULL == 0 && slots < max_slots
-            {
+            if action == Next::Refill {
                 let t_grow = Instant::now();
                 let was = slots;
                 let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
@@ -1040,7 +1010,7 @@ fn run_plain_symmetry<D: BfsDevice>(
             if st.err != 0 || c.n == 0 {
                 let tot = Totals {
                     init: c.n,
-                    gen_all: st.gen_all + meta.init_generated,
+                    gen_all: st.gen_all.saturating_add(meta.init_generated),
                     gen_in: st.gen_in,
                     distinct: st.added,
                     depth: c.depth,
@@ -1098,7 +1068,12 @@ fn run_plain_symmetry<D: BfsDevice>(
         // ---- Levels 1, 2, ...: ordered span expand + winner selection + commit ----
         loop {
             if let Some(hook) = cfg.progress {
-                hook(depth, gen_all + meta.init_generated, distinct, cur_n);
+                hook(
+                    depth,
+                    gen_all.saturating_add(meta.init_generated),
+                    distinct,
+                    cur_n,
+                );
             }
             let t_level = Instant::now();
             let next_idx = 1 - cur_idx;
@@ -1114,7 +1089,8 @@ fn run_plain_symmetry<D: BfsDevice>(
                 let exp = dev.sym_expand_span(&mut state, cur_idx, a, count)?;
                 gpu_s += exp.gpu_s_nanos as f64 * 1e-9;
                 let cand_cap = dev.sym_cand_cap(&state);
-                if exp.n_cand > cand_cap || exp.err & ERR_FRONTIER_FULL != 0 {
+                let full = span_full(exp.err, exp.n_cand, cand_cap.min(u64::from(u32::MAX)));
+                if full != 0 {
                     if count > 1 {
                         // Candidate staging overflowed; retry a smaller span cleanly since
                         // `sym_expand_span` did not mutate `table` or `next`.
@@ -1125,19 +1101,19 @@ fn run_plain_symmetry<D: BfsDevice>(
                     // Under SYMMETRY, never check invariants on dropped copies and never let a
                     // spec error from this incomplete expansion mask the capacity overflow
                     // (earlier completed spans' errors in `level_err` still precede it).
-                    gen_all += exp.gen_all;
-                    gen_in += exp.gen_in;
-                    level_err |= ERR_FRONTIER_FULL;
+                    gen_all = gen_all.saturating_add(exp.gen_all);
+                    gen_in = gen_in.saturating_add(exp.gen_in);
+                    level_err |= full;
                     break;
                 }
 
-                gen_all += exp.gen_all;
-                gen_in += exp.gen_in;
+                gen_all = gen_all.saturating_add(exp.gen_all);
+                gen_in = gen_in.saturating_add(exp.gen_in);
 
-                let mut terminal_table_full = false;
                 if exp.n_cand > 0 {
                     let (fps, keys) = dev.sym_read_candidates(&state, exp.n_cand)?;
-                    let winners = crate::symmetry::select_winners(&fps, &keys);
+                    let winners = crate::symmetry::read_winners(exp.n_cand, &fps, &keys)
+                        .map_err(D::stopped_error)?;
                     let n_win = winners.len() as u64;
                     if n_win > 0 {
                         // Proactively grow the table before committing if this batch would push
@@ -1181,7 +1157,7 @@ fn run_plain_symmetry<D: BfsDevice>(
                             )?;
                             gpu_s += cm.gpu_s_nanos as f64 * 1e-9;
                             distinct += cm.added;
-                            commit_inv = min_nonzero(commit_inv, cm.inv);
+                            commit_inv = first_failure(commit_inv, cm.inv);
                             if cm.err & ERR_TABLE_FULL != 0 && slots < max_slots {
                                 // Preserve any non-table-full faults (e.g. invariant or frontier
                                 // overflow) observed on the partial commit before retrying.
@@ -1207,7 +1183,6 @@ fn run_plain_symmetry<D: BfsDevice>(
                                 max_slots = slots;
                             }
                             commit_err |= cm.err;
-                            terminal_table_full = cm.err & ERR_TABLE_FULL != 0;
                             break;
                         }
 
@@ -1216,32 +1191,34 @@ fn run_plain_symmetry<D: BfsDevice>(
                         // later span that might contain a copy of a dropped orbit. If this span
                         // also had expansion-phase faults (e.g. a deadlock), we cannot order
                         // them against the partial commit's invariants, so report capacity alone.
-                        if terminal_table_full {
+                        if commit_err & ERR_TABLE_FULL != 0 {
                             if exp.err == 0 {
                                 level_err |= commit_err;
-                                level_inv = min_nonzero(level_inv, commit_inv);
+                                level_inv = first_failure(level_inv, commit_inv);
                             } else {
                                 level_err |= ERR_TABLE_FULL;
                             }
                             break;
                         }
                         level_err |= commit_err;
-                        level_inv = min_nonzero(level_inv, commit_inv);
+                        level_inv = first_failure(level_inv, commit_inv);
                         if next_offset > frontier {
                             level_err |= ERR_FRONTIER_FULL;
-                            if frontier < max_frontier
-                                && level_err & !(ERR_FRONTIER_FULL | ERR_TABLE_FULL) == 0
-                            {
-                                level_err |= exp.err;
-                                level_inv = min_nonzero(level_inv, exp.inv);
-                                break;
-                            }
+                            level_err |= exp.err;
+                            level_inv = first_failure(level_inv, exp.inv);
+                            break;
                         }
                     }
                 }
-                if !terminal_table_full {
-                    level_err |= exp.err;
-                    level_inv = min_nonzero(level_inv, exp.inv);
+                level_err |= exp.err;
+                level_inv = first_failure(level_inv, exp.inv);
+                // spans are in parent order, so later capacity loss cannot invalidate a
+                // failure already found in a complete prefix
+                if matches!(
+                    LevelStop::try_from(Stop::new(level_err, level_inv)),
+                    Ok(LevelStop::Replay(_))
+                ) {
+                    break;
                 }
                 a = b;
             }
@@ -1258,11 +1235,7 @@ fn run_plain_symmetry<D: BfsDevice>(
             }
 
             if level_err != 0 {
-                let fills = ERR_TABLE_FULL | ERR_FRONTIER_FULL;
-                if level_err & ERR_FRONTIER_FULL != 0
-                    && level_err & !fills == 0
-                    && frontier < max_frontier
-                {
+                if retry(level_err, (slots, max_slots), (frontier, max_frontier)) == Next::Restart {
                     let from = frontier;
                     let to = grown_frontier(from, max_frontier);
                     let t_grow = Instant::now();
@@ -1277,7 +1250,7 @@ fn run_plain_symmetry<D: BfsDevice>(
                     let Some((f, fresh)) = fit else {
                         let tot = Totals {
                             init: init_distinct,
-                            gen_all: gen_all + meta.init_generated,
+                            gen_all: gen_all.saturating_add(meta.init_generated),
                             gen_in,
                             distinct,
                             depth,
@@ -1305,7 +1278,7 @@ fn run_plain_symmetry<D: BfsDevice>(
                 }
                 let tot = Totals {
                     init: init_distinct,
-                    gen_all: gen_all + meta.init_generated,
+                    gen_all: gen_all.saturating_add(meta.init_generated),
                     gen_in,
                     distinct,
                     depth,
@@ -1330,7 +1303,7 @@ fn run_plain_symmetry<D: BfsDevice>(
             if next_offset == 0 {
                 let tot = Totals {
                     init: init_distinct,
-                    gen_all: gen_all + meta.init_generated,
+                    gen_all: gen_all.saturating_add(meta.init_generated),
                     gen_in,
                     distinct,
                     depth,

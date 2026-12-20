@@ -20,6 +20,18 @@ pub fn pack_key(parent_idx: u32, succ_ord: u32) -> u64 {
     (u64::from(parent_idx) << 32) | u64::from(succ_ord)
 }
 
+/// Reject partial device reads before choosing a representative for any orbit
+pub(crate) fn read_winners(n: u64, fps: &[u64], keys: &[u64]) -> Result<Vec<u32>, String> {
+    if fps.len() as u64 != n || keys.len() as u64 != n || u32::try_from(n).is_err() {
+        return Err(format!(
+            "expected {n} symmetry candidates, got {} fingerprints and {} keys",
+            fps.len(),
+            keys.len()
+        ));
+    }
+    Ok(select_winners(fps, keys))
+}
+
 /// Selects the unique winning candidate for each distinct orbit fingerprint in `fps` by
 /// minimum `key`, returning winning indices in ascending `key` order (exact 1-worker BFS
 /// order).

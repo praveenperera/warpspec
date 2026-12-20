@@ -12,6 +12,41 @@ pub const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
 /// Spec-level error bits that represent model violations or faults rather than buffer limits.
 pub const SPEC_ERRS: u64 = warpspec_abi::SPEC_ERRORS;
 
+/// A table or frontier overflow makes the current expansion incomplete
+pub(crate) const SPAN_FULL: u64 = ERR_TABLE_FULL | ERR_FRONTIER_FULL;
+
+/// Capacity bits in diagnostic priority order
+const CAPACITY: [(u64, crate::CapacityKind); 3] = [
+    (ERR_TABLE_FULL, crate::CapacityKind::TableFull),
+    (ERR_FRONTIER_FULL, crate::CapacityKind::FrontierFull),
+    (ERR_SET_FULL, crate::CapacityKind::CompactSetFull),
+];
+
+/// A level with missing candidates cannot establish the first failure
+pub fn capacity(err: u64) -> Option<crate::CapacityKind> {
+    CAPACITY
+        .iter()
+        .find_map(|&(bit, kind)| (err & bit != 0).then_some(kind))
+}
+
+/// Include a lost candidate even when the device reports only the required buffer size
+pub(crate) fn span_full(err: u64, needed: u64, available: u64) -> u64 {
+    (err & SPAN_FULL)
+        | if needed > available {
+            ERR_FRONTIER_FULL
+        } else {
+            0
+        }
+}
+
+pub(crate) fn unknown_bits(err: u64) -> u64 {
+    let known = CAPACITY.iter().fold(
+        SPEC_ERRS | warpspec_lir::meta::ERR_INIT_VIEW,
+        |bits, &(bit, _)| bits | bit,
+    );
+    err & !known
+}
+
 /// Liveness recording error bits.
 pub const ERR_STATES_FULL: u64 = warpspec_abi::ERR_STATES_FULL;
 pub const ERR_EDGES_FULL: u64 = warpspec_abi::ERR_EDGES_FULL;
