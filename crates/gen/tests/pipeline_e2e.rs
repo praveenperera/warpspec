@@ -461,11 +461,11 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
     std::fs::write(
         &spec,
         "---- MODULE InvOverflow ----\n\
-         EXTENDS Sequences\n\
+         EXTENDS Sequences, Integers\n\
          VARIABLE q\n\
          Init == q = <<1, 2>>\n\
          Next == q' = q\n\
-         Inv == Len(Append(q, 3)) = 3\n\
+         Inv == {q[1] + 2} # {1}\n\
          ====\n",
     )
     .unwrap();
