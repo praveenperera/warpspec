@@ -14,6 +14,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fixtures::{gpu, gpu_probe};
+use warpspec_lir::gpu::{EntryPoint, PrunedCoverage};
+use warpspec_lir::meta::Pruned;
 use warpspec_lir::{Dialect, ModelMeta};
 
 fn root() -> PathBuf {
@@ -171,16 +173,9 @@ fn build_run(tag: &str, tu: &str, flags: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The `d` lowering of model/gen/`name` the CUDA and MSL host builds compare: with the checks
-/// on pruned states where both dialects keep them, else (Metal's liveness pass refuses them)
-/// without, so both search the same way
-fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered<warpspec_lir::Probe>, String> {
-    let low = if gpu(name, Dialect::Msl).is_ok() {
-        gpu(name, d).map(Into::into)
-    } else {
-        gpu_probe(name, d)
-    };
-    low.map_err(|b| format!("{name}: {b}"))
+/// Require the verdict configuration in each dialect
+fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered, String> {
+    gpu(name, d).map_err(|b| format!("{name}: {b}"))
 }
 
 /// The CUDA host build's search of model/gen/`name`
@@ -303,7 +298,8 @@ fn pruned_states_fail_their_checks_on_the_host() {
         );
         // the same models with those checks left out pass
         let low = gpu_probe("trace_pruned", dialect).expect("lowers");
-        assert!(!low.code().contains("sink.pruned"), "{dialect:?}");
+        assert_eq!(low.meta().pruned, Pruned::Skipped);
+        assert_eq!(low.capabilities().pruned, PrunedCoverage::Skipped);
     }
 }
 
@@ -461,7 +457,7 @@ fn cuda_and_msl_host_builds_agree() {
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
     let compared = AtomicUsize::new(0);
-    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
     std::thread::scope(|s| {
         for _ in 0..jobs {
             s.spawn(|| {
@@ -488,4 +484,70 @@ fn cuda_and_msl_host_builds_agree() {
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(compared.into_inner() >= 20);
+}
+
+#[test]
+fn host_compilers_instantiate_both_verified_trace_walks() {
+    let driver = r#"
+#undef thread
+#undef device
+#undef constant
+#include <cstdio>
+struct Sink {
+    unsigned kept = 0, ordered = 0;
+    bool trace_kept(unsigned, unsigned copies, const State&) {
+        kept += copies;
+        return false;
+    }
+    template<class C> bool trace_overflow(unsigned, unsigned long long, bool, const C&) {
+        return true;
+    }
+    template<class C> bool trace_pruned(unsigned, unsigned, const C&) {
+        return true;
+    }
+    template<class C> bool trace_build(unsigned, unsigned copies, unsigned outcome, unsigned,
+                                      unsigned long long, const C&, const State& t) {
+        if (outcome == TRACED_KEPT && invariants_hold(t) == 0) ordered += copies;
+        return false;
+    }
+};
+int main() {
+    Sink sink;
+    State s{};
+    for (unsigned i = 0; i < WS_W; ++i) s[i] = initial[i];
+    auto counted = traced_successors(s, sink);
+    auto emitted = traced_ordered(s, sink);
+    printf("%u %u %u %u", counted, sink.kept, emitted, sink.ordered);
+}
+"#;
+    for d in [Dialect::Cuda, Dialect::Msl] {
+        let run = gpu("trace_pruned", d).unwrap().into_runnable();
+        assert_eq!(run.capabilities().pruned, PrunedCoverage::Checked);
+        for entry in [EntryPoint::Trace, EntryPoint::Ordered] {
+            assert!(run.capabilities().entries.contains(&entry));
+        }
+        let meta = run.meta();
+        assert_eq!(meta.init_states(), 1);
+        let initial = meta
+            .init
+            .iter()
+            .map(|word| format!("{word}ull"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let head = match d {
+            Dialect::Cuda => format!(
+                "#define WS_HOST\n#define WS_W {}\n#include \"{}\"\n{}\n",
+                meta.words,
+                root().join("crates/cuda/cu/prelude.cuh").display(),
+                run.code()
+            ),
+            Dialect::Msl => msl_head(run.code(), meta),
+        };
+        let source =
+            format!("{head}\nstatic const unsigned long long initial[] = {{{initial}}};\n{driver}");
+        assert_eq!(
+            build_run("walks", &source, &["-fsigned-char"]).unwrap(),
+            "2 2 2 2"
+        );
+    }
 }

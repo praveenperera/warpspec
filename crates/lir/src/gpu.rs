@@ -8,11 +8,12 @@
 //! device, a flag the backend lacks). The JSON form, `{"kind": "liveness", "subject": ...}`, is what
 //! `warpspec-gen --gpu-eligibility` writes and `warpspec check --json` reports
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, emit, meta, traced::TraceWalk};
+use crate::{Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, c, meta, traced::TraceWalk};
 
 /// The hint of a [`Kind::PrunedChecks`] blocker for a backend that skips the checks on pruned
 /// states
@@ -192,16 +193,138 @@ impl fmt::Display for Blocker {
     }
 }
 
+/// Model functions called by the C-family device kernels
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum EntryPoint {
+    /// Enumerate successors for a search or simulation
+    Successors,
+    /// Check invariants on a state
+    Invariants,
+    /// Compute the visited key
+    Fingerprint,
+    /// Count and emit the successors and failed checks of a trace
+    Trace,
+    /// Emit every build in generation order
+    Ordered,
+    /// Evaluate lowered state atoms
+    LiveState,
+    /// Evaluate lowered transition atoms
+    LiveStep,
+}
+
+impl EntryPoint {
+    /// The verified function and its exported wrapper share this name
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Successors => "successors",
+            Self::Invariants => "invariants_hold",
+            Self::Fingerprint => "fingerprint",
+            Self::Trace => TraceWalk::Full.name(),
+            Self::Ordered => TraceWalk::Ordered.name(),
+            Self::LiveState => "live_state",
+            Self::LiveStep => "live_step",
+        }
+    }
+}
+
+/// The equivalence relation used by the model's fingerprint
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reducer {
+    /// Packed state
+    State,
+    /// The configured VIEW
+    View,
+    /// First representative of a symmetry orbit
+    Symmetry,
+    /// Orbit reduction with a VIEW
+    SymmetryView,
+}
+
+impl Reducer {
+    /// The reduction encoded by the model's host tables
+    pub fn of(meta: &ModelMeta) -> Self {
+        match (meta.symmetry, meta.view) {
+            (false, false) => Self::State,
+            (false, true) => Self::View,
+            (true, false) => Self::Symmetry,
+            (true, true) => Self::SymmetryView,
+        }
+    }
+}
+
+/// The compiler's integer support, independent of the width of the visited key
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum IntegerLimit {
+    /// A compiler without 128-bit integers
+    Bits64,
+    /// Native or emulated 128-bit integers
+    Bits128,
+}
+
+impl IntegerLimit {
+    /// Refuse an integer the target compiler cannot represent
+    pub fn check(self, bits: u32) -> Result<(), Blocker> {
+        let limit = match self {
+            Self::Bits64 => 64,
+            Self::Bits128 => 128,
+        };
+        if bits > limit {
+            return Err(Blocker::new(
+                Kind::WideInteger { bits, limit },
+                format!(
+                    "the model needs {bits}-bit integers, but the compiler supports at most {limit} bits"
+                ),
+                "use a compiler with wider integers or check on the CPU",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What the kernel does with the checks on states dropped by constraints
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrunedCoverage {
+    /// The model needs no checks on pruned states
+    NotRequired,
+    /// A probe deliberately omits the checks
+    Skipped,
+    /// The search and both trace walks keep the checks
+    Checked,
+}
+
+/// The kernel interface admitted for one verified module and compiler
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Capabilities {
+    /// Wrappers emitted from verified functions
+    pub entries: BTreeSet<EntryPoint>,
+    /// Widest integer the compiler can represent
+    pub limit: IntegerLimit,
+    /// Widest integer the model uses
+    pub integer_bits: u32,
+    /// Width of the fingerprint returned by the exported function
+    pub key_bits: u32,
+    /// How the search chooses a representative for each key
+    pub reducer: Reducer,
+    /// Coverage of states excluded by constraints
+    pub pruned: PrunedCoverage,
+}
+
 /// GPU source and host tables for export, sealed with the purpose of their verified input
 #[derive(Clone, Debug)]
 pub struct Lowered<P: Purpose = VerdictReady> {
     code: String,
+    capabilities: Capabilities,
     meta: ModelMeta,
     module: GpuModule<P>,
     dialect: Dialect,
 }
 
 impl<P: Purpose> Lowered<P> {
+    /// The interface of this source, including the entry points emitted for a probe
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
     /// Source emitted for the selected dialect
     pub fn code(&self) -> &str {
         &self.code
@@ -248,15 +371,17 @@ impl std::error::Error for DialectMismatch {}
 pub struct RunnableGpu(Lowered<VerdictReady>);
 
 impl RunnableGpu {
+    /// The admitted kernel interface
+    pub fn capabilities(&self) -> &Capabilities {
+        self.0.capabilities()
+    }
+
     /// Source for the device compiler
     pub fn code(&self) -> &str {
         &self.0.code
     }
 
-    /// Host tables bound to the kernel: `dropped_checks` is false, `pruned` is never
-    /// `Pruned::Skipped`, `liveness` is never `Some(Liveness::Unsupported(_))`, a lowered
-    /// liveness pass never accompanies `symmetry`, and a lowered liveness pass never accompanies
-    /// checked pruned states
+    /// Host tables with complete safety checks and no pending temporal obligation
     pub fn meta(&self) -> &ModelMeta {
         &self.0.meta
     }
@@ -288,6 +413,7 @@ impl From<Lowered<VerdictReady>> for Lowered<crate::Probe> {
         Self {
             module: output.module.into(),
             code: output.code,
+            capabilities: output.capabilities,
             meta: output.meta,
             dialect: output.dialect,
         }
@@ -301,7 +427,32 @@ impl Lowered<VerdictReady> {
     }
 }
 
-fn metadata<P: Purpose>(
+impl<P: Purpose> GpuModule<P> {
+    /// Emit this exact package for a compiler with a known integer limit
+    pub fn lower_for(
+        self,
+        name: &str,
+        dialect: Dialect,
+        limit: IntegerLimit,
+    ) -> Result<Lowered<P>, Blocker> {
+        if self.shape().is_none() {
+            return Err(Blocker::construct(
+                dialect.backend(),
+                "the model has no slot functions to walk",
+            ));
+        }
+        let (code, meta, capabilities) = c::emit_model(&self, name, dialect, limit)?;
+        Ok(Lowered {
+            code,
+            capabilities,
+            meta,
+            module: self,
+            dialect,
+        })
+    }
+}
+
+pub(crate) fn metadata<P: Purpose>(
     module: &GpuModule<P>,
     name: &str,
     dialect: Dialect,
@@ -311,25 +462,43 @@ fn metadata<P: Purpose>(
     Ok(meta)
 }
 
+/// Check runtime, temporal and width limits after admitting the model's checks
+pub fn check_safety_limits(meta: &ModelMeta, limit: IntegerLimit) -> Result<(), Blocker> {
+    if meta.runtime.is_some() {
+        return Err(Blocker::new(
+            Kind::CpuOnlyBuiltin,
+            "the model needs the CPU runtime",
+            "check it on the CPU",
+        ));
+    }
+    if meta.live() {
+        return Err(Blocker::new(
+            Kind::Liveness,
+            "the device search cannot report a temporal verdict",
+            "check liveness on the CPU",
+        ));
+    }
+    check_widths(meta, limit)
+}
+
+pub(crate) fn check_widths(meta: &ModelMeta, limit: IntegerLimit) -> Result<(), Blocker> {
+    limit.check(meta.int_bits)?;
+    if meta.words > warpspec_abi::MAX_WORDS || u32::try_from(meta.cursor_words).is_err() {
+        return Err(Blocker::new(
+            Kind::Capacity,
+            "state or cursor exceeds device indexing",
+            "reduce the model's bounds",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn lower<P: Purpose>(
     module: GpuModule<P>,
     name: &str,
     dialect: Dialect,
 ) -> Result<Lowered<P>, Blocker> {
-    if module.func(TraceWalk::Full.name()).is_none() {
-        return Err(Blocker::construct(
-            dialect.backend(),
-            "the model has no slot functions to walk",
-        ));
-    }
-    let meta = metadata(&module, name, dialect)?;
-    let code = emit(&module, dialect)?;
-    Ok(Lowered {
-        code,
-        meta,
-        module,
-        dialect,
-    })
+    module.lower_for(name, dialect, dialect.integer_limit())
 }
 
 #[cfg(test)]

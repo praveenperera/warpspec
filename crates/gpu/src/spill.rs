@@ -16,9 +16,9 @@ use warpspec_store::spill::{
     self as tier, Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, SeedChecks, Shape,
 };
 
-use crate::abi::{ERR_FRONTIER_FULL, ERR_TABLE_FULL, SPEC_ERRS};
+use crate::abi::{ERR_TABLE_FULL, SPEC_ERRS, capacity, span_full};
 use crate::error::{Full, Limit};
-use crate::{Totals, init_pruned_stop, resolve_init_stop};
+use crate::{CapacityKind, Totals, init_pruned_stop, level_stop};
 
 /// Result of expanding one span of states through the GPU level table.
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,25 +94,29 @@ pub trait SpillDevice {
     fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>), Self::Error>;
 }
 
+// once a single parent overflows there is no smaller span to retry. After a later
+// fault the store stops sifting misses, so the adapter has to check those itself
+#[derive(Default)]
+enum SpanState {
+    #[default]
+    Complete,
+    Full {
+        bits: u64,
+        late_fault: bool,
+    },
+}
+
 /// Shared [`warpspec_store::spill::Engine`] adapter over any [`SpillDevice`].
 pub struct SpillAdapter<D> {
     dev: D,
     fill: u64,
     depth: u64,
-    last_overflow: Option<Full>,
+    spans: SpanState,
     /// Spec faults observed across all committed spans and `check_new` batches of the current
     /// level. Because GPU frontier order is not TLC's order, every span's faults (including
     /// deadlocks/overflows/invariants found after a single-state capacity overflow) must be
     /// merged into the level's final stop so ambiguous levels still route to the CPU.
     level_faults: Faults,
-    /// True once a single-state capacity overflow happened in the current level.
-    single_overflow_seen: bool,
-    /// Exact capacity bits (`ERR_TABLE_FULL` / `ERR_FRONTIER_FULL`) recorded on single-state
-    /// overflows in the current level.
-    overflow_bits: u64,
-    /// True once a spec fault was observed *after* `single_overflow_seen` (which causes
-    /// `warpspec_store::spill::past_overflow` to skip sifting subsequent spans).
-    late_fault_seen: bool,
     /// Whether `meta.symmetry` is enabled (set when a search claims this adapter).
     orbits: bool,
     /// True when driven by `warpspec_store::spill::search`, whose `past_overflow` skips
@@ -127,11 +131,8 @@ impl<D: SpillDevice> SpillAdapter<D> {
             dev,
             fill: 0,
             depth: 0,
-            last_overflow: None,
+            spans: SpanState::Complete,
             level_faults: Faults::default(),
-            single_overflow_seen: false,
-            overflow_bits: 0,
-            late_fault_seen: false,
             orbits: false,
             check_late_misses: false,
             used: false,
@@ -157,20 +158,49 @@ impl<D: SpillDevice> SpillAdapter<D> {
         self.depth
     }
 
+    /// The capacity limit of the current level in search diagnostic order
     pub fn last_overflow(&self) -> Option<Full> {
-        self.last_overflow
+        match capacity(self.overflow_bits()) {
+            Some(CapacityKind::TableFull) => Some(Full::LevelTable),
+            Some(CapacityKind::FrontierFull) => Some(Full::Candidates),
+            _ => None,
+        }
     }
 
     pub(crate) fn overflow_bits(&self) -> u64 {
-        self.overflow_bits
+        match self.spans {
+            SpanState::Complete => 0,
+            SpanState::Full { bits, .. } => bits,
+        }
+    }
+
+    fn skip_sift(&self) -> bool {
+        self.check_late_misses
+            && !self.orbits
+            && matches!(
+                self.spans,
+                SpanState::Full {
+                    late_fault: true,
+                    ..
+                }
+            )
+    }
+
+    fn record(&mut self, faults: Faults) {
+        let err = faults.err & SPEC_ERRS;
+        self.level_faults.add(Faults {
+            err,
+            inv: faults.inv,
+        });
+        if let SpanState::Full { late_fault, .. } = &mut self.spans {
+            *late_fault |= err != 0;
+        }
     }
 
     pub(crate) fn begin_level(&mut self, depth: u64) {
         self.depth = depth;
         self.level_faults = Faults::default();
-        self.single_overflow_seen = false;
-        self.overflow_bits = 0;
-        self.late_fault_seen = false;
+        self.spans = SpanState::Complete;
     }
 
     pub(crate) fn end_level(&mut self) -> Result<()> {
@@ -194,17 +224,21 @@ impl<D: SpillDevice> SpillAdapter<D> {
                 self.dev.chunk()
             );
         }
-        if self.orbits && self.single_overflow_seen {
+        if self.orbits && self.last_overflow().is_some() {
             // Under SYMMETRY, an earlier single-state overflow already dropped candidates
             // unchecked and settled the level; do not expand later parents whose faults
             // (such as a deadlock) could mask an invariant violation among the dropped states.
             return Ok(Expanded::Done(Counts::default()));
         }
         let cands = self.dev.cands();
+        let kept = out.fps.len();
         let before_words = out.words.len();
         let res = self.dev.expand_span(words, seed, out).map_err(Into::into)?;
 
-        if res.n_cand > cands || res.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0 {
+        let full = span_full(res.err, res.n_cand, cands);
+        if full != 0 {
+            // a retry must not keep any misses from the abandoned launch
+            out.truncate(kept, w);
             // The kernels may have added keys to the level table for candidates they could
             // not keep.
             let stale = self.fill > 0;
@@ -214,41 +248,30 @@ impl<D: SpillDevice> SpillAdapter<D> {
                 return self.expand(words, seed, out);
             }
             if n == 1 {
-                // A single state that cannot run in parts ends the run. Without SYMMETRY,
-                // keep the successors the buffer fit so a failed invariant still outranks
-                // the overflow; under SYMMETRY, dropped orbits forbid checking partial misses.
+                // preserve diagnostics on kept candidates only where a lost orbit
+                // representative cannot change which state should have been checked
                 let keep = res.n_cand.min(cands);
                 if keep > 0 && !self.orbits {
                     self.dev.filter_misses(keep, out).map_err(Into::into)?;
                 }
-                let cand_over = res.n_cand > cands || res.err & ERR_FRONTIER_FULL != 0;
-                let table_over = res.err & ERR_TABLE_FULL != 0;
-                if cand_over {
-                    self.overflow_bits |= ERR_FRONTIER_FULL;
-                }
-                if table_over {
-                    self.overflow_bits |= ERR_TABLE_FULL;
-                }
-                let which = if cand_over {
-                    Full::Candidates
+                let skip_sift = self.skip_sift();
+                let before = if self.orbits {
+                    Faults::default()
                 } else {
-                    Full::LevelTable
+                    Faults {
+                        err: res.err & SPEC_ERRS,
+                        inv: res.inv,
+                    }
                 };
-                self.last_overflow.get_or_insert(which);
-                let skip_sift = self.check_late_misses
-                    && self.single_overflow_seen
-                    && !self.orbits
-                    && self.late_fault_seen;
-                let was_overflowed = self.single_overflow_seen;
-                self.single_overflow_seen = true;
-                let span_err = if self.orbits { 0 } else { res.err & SPEC_ERRS };
-                let span_inv = if self.orbits { 0 } else { res.inv };
-                self.level_faults.add(Faults {
-                    err: span_err,
-                    inv: span_inv,
-                });
-                if was_overflowed && span_err != 0 {
-                    self.late_fault_seen = true;
+                self.record(before);
+                match &mut self.spans {
+                    SpanState::Complete => {
+                        self.spans = SpanState::Full {
+                            bits: full,
+                            late_fault: false,
+                        }
+                    }
+                    SpanState::Full { bits, .. } => *bits |= full,
                 }
                 // When a prior overflow and a late spec fault have already been recorded without
                 // SYMMETRY, `tier::search::past_overflow` skips sifting; check this span's
@@ -259,10 +282,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
                     self.check_new(&span_words)?;
                 }
                 return Ok(Expanded::Overflow(Overflowed {
-                    before: Faults {
-                        err: span_err,
-                        inv: span_inv,
-                    },
+                    before,
                     after: Faults::default(),
                 }));
             }
@@ -280,18 +300,8 @@ impl<D: SpillDevice> SpillAdapter<D> {
             err: res.err,
             inv: res.inv,
         };
-        let skip_sift = self.check_late_misses
-            && self.single_overflow_seen
-            && !self.orbits
-            && self.late_fault_seen;
-        let span_err = res.err & SPEC_ERRS;
-        self.level_faults.add(Faults {
-            err: span_err,
-            inv: res.inv,
-        });
-        if self.single_overflow_seen && span_err != 0 {
-            self.late_fault_seen = true;
-        }
+        let skip_sift = self.skip_sift();
+        self.record(expand_faults);
         let c = Counts {
             gen_all: res.gen_all,
             gen_in: res.gen_in,
@@ -324,14 +334,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
             }
             faults.add(self.dev.check_chunk(piece).map_err(Into::into)?);
         }
-        let err = faults.err & SPEC_ERRS;
-        self.level_faults.add(Faults {
-            err,
-            inv: faults.inv,
-        });
-        if self.single_overflow_seen && err != 0 {
-            self.late_fault_seen = true;
-        }
+        self.record(faults);
         Ok(faults)
     }
 
@@ -458,7 +461,7 @@ pub fn run_spill<D: SpillDevice>(
     threads: usize,
     levels: bool,
 ) -> Result<SpillOutcome> {
-    crate::checks_pruned(meta).map_err(|e| eyre::eyre!("{e}"))?;
+    crate::search_checks(meta).map_err(|e| eyre::eyre!("{e}"))?;
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
     adapter.claim_run(meta.symmetry, true)?;
@@ -499,14 +502,12 @@ pub fn run_spill<D: SpillDevice>(
             Ok(SpillOutcome::Done { totals, spill })
         }
         Err(e) => match e.downcast_ref::<SpillStop>() {
-            Some(SpillStop { stop: s, .. })
-                if (s.err == ERR_TABLE_FULL && adapter.level_faults.err == 0)
-                    || (adapter.orbits && adapter.single_overflow_seen) =>
-            {
-                let which = adapter.last_overflow().unwrap_or(Full::LevelTable);
-                Ok(SpillOutcome::SpanLimit(Limit::Span(which)))
-            }
             Some(SpillStop { stop: s, .. }) => {
+                if let Some(which) = adapter.last_overflow()
+                    && (adapter.orbits || (s.err & SPEC_ERRS == 0 && adapter.level_faults.err == 0))
+                {
+                    return Ok(SpillOutcome::SpanLimit(Limit::Span(which)));
+                }
                 // Merge every spec fault observed across all spans of the unordered GPU level
                 // (including deadlocks/overflows found after a single-state capacity overflow)
                 // so ambiguous multi-failure levels route to the CPU for TLC ordering.
@@ -518,17 +519,13 @@ pub fn run_spill<D: SpillDevice>(
                 // `tier::search` sets `shape.table_full` (`ERR_TABLE_FULL`) as a generic marker
                 // for any single-state overflow; replace that placeholder with the exact
                 // capacity bit(s) recorded by the adapter.
-                if adapter.overflow_bits != 0 {
-                    merged.err = (merged.err & !ERR_TABLE_FULL) | adapter.overflow_bits;
+                if adapter.overflow_bits() != 0 {
+                    merged.err = (merged.err & !ERR_TABLE_FULL) | adapter.overflow_bits();
                 }
                 let stop = Stop::new(merged.err, merged.inv);
-                let stop = if adapter.depth() == 0 {
-                    resolve_init_stop(meta, stop, |init| {
-                        adapter.dev().eval_init(init).map_err(Into::into)
-                    })?
-                } else {
-                    stop
-                };
+                let stop = level_stop(meta, adapter.depth(), stop, |init| {
+                    adapter.dev().eval_init(init).map_err(Into::into)
+                })?;
                 Ok(SpillOutcome::Stopped(stop))
             }
             None => Err(e),

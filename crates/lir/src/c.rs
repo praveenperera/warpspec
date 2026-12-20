@@ -5,8 +5,8 @@
 //! declared, literal suffixes. The output defines `successors`, `invariants_hold`,
 //! `fingerprint` and `CHECK_DEADLOCK` over `State` for the backend's BFS kernels, which also
 //! supply the prelude of `ws_*` helpers: metal/msl/prelude.metal for MSL, the CUDA backend's
-//! prelude for CUDA. A module whose liveness atoms lowered also defines `live_state` and
-//! `live_step`, which set atom bits in arrays of `LIVE_SW` and `LIVE_EW` words
+//! prelude for CUDA. Executable models also supply both trace walks. Only probes may
+//! export lowered liveness atoms while temporal verdicts require the CPU
 //!
 //! C++ leaves undefined or spells differently what Rust defines, so: signed `+ - *` and
 //! negation wrap through helpers, a shift by an amount not known to be in range goes through
@@ -17,15 +17,17 @@
 //! loop or switch) with no lambdas, GNU statement expressions, or `goto`, so both CUDA/NVRTC
 //! and Apple Metal MSL compile them identically
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::gpu::Blocker;
+use crate::ModelMeta;
+use crate::gpu::{self, Blocker, Capabilities, EntryPoint, IntegerLimit, PrunedCoverage, Reducer};
 use crate::ir::{
     Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Label, Liveness,
     Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
 };
-use crate::traced::TraceWalk;
-use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose};
+use crate::meta::Pruned;
+use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose, visit_block};
 
 type R<T> = Result<T, String>;
 
@@ -41,6 +43,14 @@ pub enum Dialect {
 }
 
 impl Dialect {
+    /// Widest integer the platform compiler accepts
+    pub fn integer_limit(self) -> IntegerLimit {
+        match self {
+            Self::Cuda if cfg!(windows) => IntegerLimit::Bits64,
+            Self::Cuda | Self::Msl => IntegerLimit::Bits128,
+        }
+    }
+
     /// The GPU backend that compiles this dialect
     pub fn backend(self) -> &'static str {
         match self {
@@ -185,107 +195,59 @@ impl Cxx {
     }
 }
 
-/// Emits `m` in dialect `d`, or gives the blocker for the construct it cannot write. Both
-/// dialects hold the IR's 128-bit integers: CUDA C++ as `__int128` (NVRTC on Windows, which
-/// cannot compile it, refuses such a model itself in warpspec_cuda), MSL as its prelude's
-/// two-word structs
+/// Emit a C-family model or library after admitting its checks and compiler limits
 pub fn emit<P: Purpose>(m: &GpuModule<P>, d: Dialect) -> Result<String, Blocker> {
+    emit_model(m, "model", d, d.integer_limit()).map(|(code, _, _)| code)
+}
+
+pub(crate) fn emit_model<P: Purpose>(
+    m: &GpuModule<P>,
+    name: &str,
+    d: Dialect,
+    requested: IntegerLimit,
+) -> Result<(String, ModelMeta, Capabilities), Blocker> {
+    let meta = gpu::metadata(m, name, d)?;
     let cxx = match d {
         Dialect::Msl => Cxx::Msl,
         Dialect::Cuda => Cxx::Cuda,
     };
-    emit_text(m.module(), cxx).map_err(|why| Blocker::construct(d.backend(), why))
+    let limit = d.integer_limit().min(requested);
+    if P::VERDICT {
+        gpu::check_safety_limits(&meta, limit)?;
+    } else {
+        gpu::check_widths(&meta, limit)?;
+    }
+    let entries = entry_points(m).map_err(|why| Blocker::construct(d.backend(), why))?;
+    let (code, emits_pruned) =
+        emit_text(m, cxx, &entries).map_err(|why| Blocker::construct(d.backend(), why))?;
+    let pruned = match (
+        &meta.pruned,
+        m.shape().is_some_and(|s| s.pruned),
+        emits_pruned,
+    ) {
+        (Pruned::None, false, false) => PrunedCoverage::NotRequired,
+        (Pruned::Skipped, false, false) => PrunedCoverage::Skipped,
+        (Pruned::Checked(_), true, true) => PrunedCoverage::Checked,
+        _ => return Err(Blocker::pruned_checks(d.backend())),
+    };
+    let capabilities = Capabilities {
+        entries,
+        limit,
+        integer_bits: meta.int_bits,
+        key_bits: FINGERPRINT.bits(),
+        reducer: Reducer::of(&meta),
+        pruned,
+    };
+    Ok((code, meta, capabilities))
 }
 
-fn collect_calls_block<'a>(b: &'a Block, out: &mut Vec<&'a str>) {
-    fn in_expr<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
-        match &e.kind {
-            ExprKind::Call { func, args, .. } => {
-                out.push(func.as_str());
-                for a in args {
-                    match a {
-                        Arg::Value(x) => in_expr(x, out),
-                        Arg::Place(p) => in_place(p, out),
-                    }
-                }
-            }
-            ExprKind::Block { body, .. } => collect_calls_block(body, out),
-            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| in_expr(x, out)),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => in_expr(x, out),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                in_expr(a, out);
-                in_expr(b, out);
-            }
-            ExprKind::Select(c, a, b) => {
-                in_expr(c, out);
-                in_expr(a, out);
-                in_expr(b, out);
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => {
-                for x in xs {
-                    in_expr(x, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    fn in_place<'a>(p: &'a Place, out: &mut Vec<&'a str>) {
-        match p {
-            Place::Local(_) => {}
-            Place::Index(b, i) => {
-                in_place(b, out);
-                in_expr(i, out);
-            }
-            Place::Field(b, _) => in_place(b, out),
-        }
-    }
-    for s in &b.stmts {
-        match s {
-            Stmt::Let { init: e, .. }
-            | Stmt::Expr(e)
-            | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => in_expr(e, out),
-            Stmt::Assign { place, value } => {
-                in_place(place, out);
-                in_expr(value, out);
-            }
-            Stmt::LetRef { place, .. } => in_place(place, out),
-            Stmt::If { cond, then, els } => {
-                in_expr(cond, out);
-                collect_calls_block(then, out);
-                if let Some(els) = els {
-                    collect_calls_block(els, out);
-                }
-            }
-            Stmt::While { cond, body } => {
-                in_expr(cond, out);
-                collect_calls_block(body, out);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                collect_calls_block(body, out);
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                in_expr(scrutinee, out);
-                for a in arms {
-                    collect_calls_block(&a.body, out);
-                }
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
-        }
-    }
-}
+const FINGERPRINT: Int = Int::U64;
 
-fn emit_text(m: &Module, d: Cxx) -> R<String> {
+fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, bool)> {
     let mut e = Emitter {
         d,
         tuples: Vec::new(),
+        emits_pruned: false,
     };
     let mut consts = String::new();
     for c in &m.consts {
@@ -294,33 +256,34 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
     }
     let mut protos = String::new();
     let mut fns = String::new();
-    // Skip CPU-only trace/fault helpers unless an emitted GPU function actually calls them
-    // (e.g. `live_state` delegating to `live_init`).
-    let mut by_name: std::collections::HashMap<&str, &Func> = std::collections::HashMap::new();
-    for f in m.all_funcs() {
-        by_name.insert(f.name.as_str(), f);
-    }
-    let mut reachable: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut stack: Vec<&Func> = m
-        .all_funcs()
-        .filter(|f| !CPU_ONLY_FNS.contains(&f.name.as_str()))
-        .collect();
-    for f in &stack {
-        reachable.insert(f.name.as_str());
-    }
-    while let Some(cur) = stack.pop() {
-        let mut called = Vec::new();
-        collect_calls_block(&cur.body, &mut called);
-        for callee in called {
-            if let Some(&target) = by_name.get(callee)
-                && reachable.insert(target.name.as_str())
-            {
-                stack.push(target);
+    // a pruned call in a helper the search never invokes cannot cover a missing check
+    let by_name: HashMap<_, _> = m.all_funcs().map(|f| (f.name.as_str(), f)).collect();
+    let mut reachable = HashSet::new();
+    let mut search = HashSet::new();
+    for root in std::iter::once(by_name[EntryPoint::Successors.name()]).chain(
+        m.all_funcs()
+            .filter(|f| !CPU_ONLY_FNS.contains(&f.name.as_str())),
+    ) {
+        if !reachable.insert(root.name.as_str()) {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if root.name == EntryPoint::Successors.name() {
+                search.insert(cur.name.as_str());
             }
+            visit_block(&cur.body, &mut |expr| {
+                if let ExprKind::Call { func, .. } = &expr.kind
+                    && let Some(&target) = by_name.get(func.as_str())
+                    && reachable.insert(target.name.as_str())
+                {
+                    stack.push(target);
+                }
+            });
         }
     }
-    let const_names: std::collections::HashSet<&str> =
-        m.consts.iter().map(|c| c.name.as_str()).collect();
+    let const_names: HashSet<&str> = m.consts.iter().map(|c| c.name.as_str()).collect();
+    let mut checks_pruned = false;
     for f in m
         .all_funcs()
         .filter(|f| reachable.contains(f.name.as_str()))
@@ -333,12 +296,13 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
         }
         let head = e.head(f).map_err(|err| format!("{}: {err}", f.name))?;
         writeln!(protos, "{head};").unwrap();
+        e.emits_pruned = false;
         let body = FnEmitter::new(&mut e, m, f)
             .run()
             .map_err(|err| format!("{}: {err}", f.name))?;
+        checks_pruned |= e.emits_pruned && search.contains(f.name.as_str());
         write!(fns, "{head} {{\n{body}}}\n\n").unwrap();
     }
-    entry_points(m)?;
 
     let mut out = String::from("// emitted from typed model IR by warpspec-lir\n\n");
     for i in 0..e.tuples.len() {
@@ -372,60 +336,55 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
         warpspec_abi::TracedBuild::Kept.as_wire()
     )
     .unwrap();
-    writeln!(
-        out,
-        "template <typename S> {f} {u32_} successors({t}const State& s, {t}S& sink) {{ return m_successors(s, sink); }}"
-    )
-    .unwrap();
-    // the counterexample kernels' walks, which their functors' trace_* methods take events of
-    for walk in [TraceWalk::Full, TraceWalk::Ordered] {
-        if m.func(walk.name()).is_some() {
-            let name = walk.name();
-            writeln!(
-                out,
-                "template <typename S> {f} {u32_} {name}({t}const State& s, {t}S& sink) {{ return m_{name}(s, sink); }}"
-            )
-            .unwrap();
+    for &entry in entries {
+        let name = entry.name();
+        match entry {
+            EntryPoint::Successors | EntryPoint::Trace | EntryPoint::Ordered => {
+                writeln!(out, "template <typename S> {f} {u32_} {name}({t}const State& s, {t}S& sink) {{ return m_{name}(s, sink); }}").unwrap();
+            }
+            EntryPoint::Invariants | EntryPoint::Fingerprint => {
+                let ret = if entry == EntryPoint::Fingerprint {
+                    d.int(FINGERPRINT)?
+                } else {
+                    u32_
+                };
+                writeln!(
+                    out,
+                    "{f} {ret} {name}({t}const State& s) {{ return m_{name}(s); }}"
+                )
+                .unwrap();
+            }
+            EntryPoint::LiveState | EntryPoint::LiveStep => {
+                let Liveness::Lowered(l) = &m.live else {
+                    unreachable!()
+                };
+                if entry == EntryPoint::LiveState {
+                    let sw = l.state_words();
+                    let sa = d.array(u64_, sw);
+                    writeln!(out, "{k} {u32_} LIVE_SW = {sw};").unwrap();
+                    writeln!(out, "{f} {u32_} {name}({t}const State& s, bool init, {t}{sa}& out) {{ return m_{name}(s, init, out); }}").unwrap();
+                } else {
+                    let ew = l.step_words();
+                    let ea = d.array(u64_, ew);
+                    writeln!(out, "{k} {u32_} LIVE_EW = {ew};").unwrap();
+                    writeln!(out, "{f} {u32_} {name}({t}const State& s, {t}const State& t, bool real, {t}{ea}& out) {{ return m_{name}(s, t, real, out); }}").unwrap();
+                }
+            }
         }
     }
-    writeln!(
-        out,
-        "{f} {u32_} invariants_hold({t}const State& s) {{ return m_invariants_hold(s); }}"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "{f} {u64_} fingerprint({t}const State& s) {{ return m_fingerprint(s); }}"
-    )
-    .unwrap();
-    if let Liveness::Lowered(l) = &m.live {
-        let (sw, ew) = (l.state_words(), l.step_words());
-        let u64_ = d.int(Int::U64)?;
-        let (sa, ea) = (d.array(u64_, sw), d.array(u64_, ew));
-        writeln!(out, "{k} {u32_} LIVE_SW = {sw};").unwrap();
-        writeln!(out, "{k} {u32_} LIVE_EW = {ew};").unwrap();
-        writeln!(
-            out,
-            "{f} {u32_} live_state({t}const State& s, bool init, {t}{sa}& out) {{ return m_live_state(s, init, out); }}"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "{f} {u32_} live_step({t}const State& s, {t}const State& t, bool real, {t}{ea}& out) {{ return m_live_step(s, t, real, out); }}"
-        )
-        .unwrap();
-    }
-    Ok(out)
+    Ok((out, checks_pruned))
 }
 
 /// Checks that the functions the kernels call have the signatures the wrappers assume
-pub(crate) fn entry_points(m: &Module) -> R<()> {
+fn entry_points<P: Purpose>(m: &GpuModule<P>) -> R<BTreeSet<EntryPoint>> {
+    let mut entries = BTreeSet::new();
     let state = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
-    for (name, sink, ret) in [
-        ("successors", true, Int::U32),
-        ("invariants_hold", false, Int::U32),
-        ("fingerprint", false, Int::U64),
+    for (entry, sink, ret) in [
+        (EntryPoint::Successors, true, Int::U32),
+        (EntryPoint::Invariants, false, Int::U32),
+        (EntryPoint::Fingerprint, false, FINGERPRINT),
     ] {
+        let name = entry.name();
         let f = m
             .funcs
             .iter()
@@ -438,12 +397,17 @@ pub(crate) fn entry_points(m: &Module) -> R<()> {
         if !ok {
             return Err(format!("{name}: not the signature the kernels call"));
         }
+        entries.insert(entry);
+    }
+    // the verifier synthesizes both walks from exactly this slot shape
+    if m.shape().is_some() {
+        entries.extend([EntryPoint::Trace, EntryPoint::Ordered]);
     }
     if let Liveness::Lowered(l) = &m.live {
         let words = |n: u64| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
-        for (name, args) in [
+        for (entry, args) in [
             (
-                "live_state",
+                EntryPoint::LiveState,
                 vec![
                     (Pass::Ref, state.clone()),
                     (Pass::Value, Ty::Bool),
@@ -451,7 +415,7 @@ pub(crate) fn entry_points(m: &Module) -> R<()> {
                 ],
             ),
             (
-                "live_step",
+                EntryPoint::LiveStep,
                 vec![
                     (Pass::Ref, state.clone()),
                     (Pass::Ref, state.clone()),
@@ -460,6 +424,8 @@ pub(crate) fn entry_points(m: &Module) -> R<()> {
                 ],
             ),
         ] {
+            let name = entry.name();
+            entries.insert(entry);
             let f = l
                 .funcs
                 .iter()
@@ -482,11 +448,12 @@ pub(crate) fn entry_points(m: &Module) -> R<()> {
     {
         return Err("CHECK_DEADLOCK constant disagrees with meta.check_deadlock".into());
     }
-    Ok(())
+    Ok(entries)
 }
 
 struct Emitter {
     d: Cxx,
+    emits_pruned: bool,
     /// The tuple types met so far, each one's own fields before it
     tuples: Vec<Vec<Ty>>,
 }
@@ -1307,7 +1274,10 @@ impl<'a> FnEmitter<'a> {
                     SinkCall::Generated => format!("{SINK}.generated()"),
                     SinkCall::Overflow => format!("{SINK}.overflow()"),
                     SinkCall::Emit(x) => format!("{SINK}.emit({})", self.expr(x)?),
-                    SinkCall::Pruned(x) => format!("{SINK}.pruned({})", self.expr(x)?),
+                    SinkCall::Pruned(x) => {
+                        self.e.emits_pruned = true;
+                        format!("{SINK}.pruned({})", self.expr(x)?)
+                    }
                     // these kernels always check pruned successors
                     SinkCall::ChecksPruned => "true".to_string(),
                     SinkCall::Trace(ev) => {

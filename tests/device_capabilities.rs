@@ -1,0 +1,224 @@
+//! Device admission and the C-family interface come from one verified package
+
+#[path = "support/pipeline.rs"]
+mod pipeline;
+
+use std::collections::BTreeSet;
+
+use pipeline::{CompileError, Fixture};
+use warpspec_gen::pipeline::lower::LowerError;
+use warpspec_gen::pipeline::{
+    CheckKind, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, ProbePlatform,
+};
+use warpspec_lir::gpu::{EntryPoint, IntegerLimit, Kind, PrunedCoverage, Reducer};
+use warpspec_lir::ir::{Const, ConstVal, Expr, ExprKind, Int, Intern, Liveness, Stmt, Ty};
+use warpspec_lir::meta::Pruned;
+use warpspec_lir::{Dialect, GpuModule, emit, lower_module, verify};
+
+const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
+const SPEC: &str = r"---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Safe == x < 2
+Keep == x < 2
+Live == <>(x = 2)
+Key == x % 2
+====";
+const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Safe\n";
+
+fn package(extra: &str) -> CompiledPackage {
+    Fixture::load("Ring", SPEC, &format!("{CFG}{extra}"))
+        .unwrap()
+        .compile(GPU, Default::default())
+        .unwrap()
+}
+
+#[test]
+fn both_compilers_bind_the_same_search_and_trace_functions() {
+    let expected = BTreeSet::from([
+        EntryPoint::Successors,
+        EntryPoint::Invariants,
+        EntryPoint::Fingerprint,
+        EntryPoint::Trace,
+        EntryPoint::Ordered,
+    ]);
+    for (extra, reducer, pruned) in [
+        ("", Reducer::State, false),
+        ("VIEW Key\n", Reducer::View, false),
+        ("CONSTRAINT Keep\n", Reducer::State, true),
+    ] {
+        let pkg = package(extra);
+        let module = pkg.gpu_module().unwrap();
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            let runnable = pkg.runnable_gpu("Ring", dialect).unwrap();
+            assert_eq!(runnable.module(), &module);
+            let cap = runnable.capabilities();
+            assert_eq!(cap.entries, expected);
+            assert_eq!(cap.key_bits, 64);
+            assert_eq!(cap.integer_bits, module.widest_int());
+            assert_eq!(cap.limit, dialect.integer_limit());
+            assert_eq!(cap.reducer, reducer);
+            assert_eq!(
+                cap.pruned,
+                if pruned {
+                    PrunedCoverage::Checked
+                } else {
+                    PrunedCoverage::NotRequired
+                }
+            );
+            assert_eq!(runnable.meta().pruned.codes().is_some(), pruned);
+            assert_eq!(runnable.code(), emit(&module, dialect).unwrap());
+        }
+    }
+}
+
+#[test]
+fn host_effects_and_temporal_obligations_never_produce_a_device_verdict() {
+    let printed = SPEC
+        .replace("EXTENDS Naturals", "EXTENDS Naturals, TLC")
+        .replace("% 3", "% 3 /\\ PrintT(x)");
+    for (source, cfg, temporal) in [
+        (printed.as_str(), CFG.to_owned(), false),
+        (SPEC, format!("{CFG}PROPERTY Live\n"), true),
+    ] {
+        let result = Fixture::load("Ring", source, &cfg)
+            .unwrap()
+            .compile(GPU, Default::default());
+        let Err(CompileError::Compile(LowerError::Declined(reason))) = result else {
+            panic!("expected a typed refusal");
+        };
+        match reason {
+            DeclineReason::UncompiledCheck {
+                kind: CheckKind::Temporal,
+                name,
+            } => {
+                assert!(temporal);
+                assert_eq!(name, "Live");
+            }
+            DeclineReason::UnsupportedEffect { .. } => assert!(!temporal),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn no_source_or_runnable_artifact_for_an_unavailable_pass_or_an_arena() {
+    let original = package("")
+        .gpu_module()
+        .unwrap()
+        .into_verified()
+        .into_module();
+    let mut arena = original.clone();
+    arena.intern = Some(Intern::default());
+    assert_eq!(
+        GpuModule::try_from(verify(arena).unwrap())
+            .unwrap_err()
+            .kind,
+        Kind::InternedHandle
+    );
+    let mut live = original;
+    live.live = Liveness::Unsupported("uncompiled temporal property".into());
+    let live = verify(live).unwrap();
+    let gpu = GpuModule::try_from(live.clone()).unwrap();
+    for dialect in [Dialect::Cuda, Dialect::Msl] {
+        assert_eq!(emit(&gpu, dialect).unwrap_err().kind, Kind::Liveness);
+        assert_eq!(
+            lower_module(live.clone(), "Ring", dialect)
+                .unwrap_err()
+                .kind,
+            Kind::Liveness
+        );
+    }
+}
+
+#[test]
+fn a_wide_integer_requires_a_wide_compiler_but_keeps_the_same_key() {
+    let mut raw = package("")
+        .gpu_module()
+        .unwrap()
+        .into_verified()
+        .into_module();
+    raw.consts.push(Const {
+        name: "WIDE_VALUE".into(),
+        ty: Ty::Int(Int::U128),
+        value: ConstVal::Int(1 << 90),
+    });
+    let gpu = GpuModule::try_from(verify(raw).unwrap()).unwrap();
+    for dialect in [Dialect::Cuda, Dialect::Msl] {
+        let error = gpu
+            .clone()
+            .lower_for("Ring", dialect, IntegerLimit::Bits64)
+            .unwrap_err();
+        assert_eq!(
+            error.kind,
+            Kind::WideInteger {
+                bits: 128,
+                limit: 64
+            }
+        );
+        if dialect.integer_limit() == IntegerLimit::Bits128 {
+            let run = gpu
+                .clone()
+                .lower_for("Ring", dialect, IntegerLimit::Bits128)
+                .unwrap()
+                .into_runnable();
+            assert_eq!(
+                (run.capabilities().integer_bits, run.capabilities().key_bits),
+                (128, 64)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_probe_that_omits_pruned_checks_stays_a_probe() {
+    let pkg = Fixture::load("Ring", SPEC, &format!("{CFG}CONSTRAINT Keep\n"))
+        .unwrap()
+        .compile(
+            CompileRequest::probe(ProbePlatform::Gpu),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(pkg.gpu_module().is_none());
+    let warpspec_gen::pipeline::CompiledArtifact::Probe(module) = pkg.artifact() else {
+        panic!("expected a probe")
+    };
+    for dialect in [Dialect::Cuda, Dialect::Msl] {
+        let probe =
+            warpspec_lir::lower_module_skipping_pruned_checks(module.clone(), "Ring", dialect)
+                .unwrap();
+        assert_eq!(probe.meta().pruned, Pruned::Skipped);
+        assert_eq!(probe.capabilities().pruned, PrunedCoverage::Skipped);
+        assert_eq!(
+            pkg.runnable_gpu("Ring", dialect).unwrap_err().kind,
+            Kind::UnsupportedConstruct
+        );
+    }
+}
+
+#[test]
+fn an_unused_pruned_helper_cannot_supply_the_search_check() {
+    let mut raw = package("CONSTRAINT Keep\n")
+        .lir()
+        .unwrap()
+        .clone()
+        .into_module();
+    let search = raw
+        .funcs
+        .iter_mut()
+        .find(|f| f.name == EntryPoint::Successors.name())
+        .unwrap();
+    let mut unused = search.clone();
+    unused.name = "unused".into();
+    search.body.stmts = vec![Stmt::Return(Some(Expr {
+        kind: ExprKind::Int(0),
+        ty: Ty::Int(Int::U32),
+    }))];
+    raw.funcs.push(unused);
+    let gpu = GpuModule::try_from(verify(raw).unwrap()).unwrap();
+    for dialect in [Dialect::Cuda, Dialect::Msl] {
+        assert_eq!(emit(&gpu, dialect).unwrap_err().kind, Kind::PrunedChecks);
+    }
+}

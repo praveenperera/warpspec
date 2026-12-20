@@ -24,6 +24,7 @@ mod mock;
 
 use std::collections::HashMap;
 
+use warpspec_lir::gpu::{IntegerLimit, check_safety_limits};
 pub use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
 use warpspec_lir::meta::{InitError, ModelMeta, Stop};
 
@@ -139,6 +140,13 @@ pub fn checks_pruned(meta: &ModelMeta) -> Result<(), SearchError> {
     Ok(())
 }
 
+// the liveness recorder has its own admission. A safety search cannot discharge
+// a temporal obligation, even when its atom functions happen to be present
+fn search_checks(meta: &ModelMeta) -> Result<(), SearchError> {
+    checks_pruned(meta)?;
+    check_safety_limits(meta, IntegerLimit::Bits128).map_err(|b| SearchError::Load(b.to_string()))
+}
+
 /// What Init's pruned states fail, which no kernel sees: TLC checks them with Init's kept
 /// states, so a failure stops the search after level 0 as a kept initial state's would.
 pub fn init_pruned_stop(meta: &ModelMeta) -> Result<Stop, InitError> {
@@ -153,6 +161,47 @@ pub fn init_pruned_stats(meta: &ModelMeta) -> Result<[u64; 2], InitError> {
     } else {
         [0, 0]
     })
+}
+
+/// A capacity stop is final. Only a complete level can request ordered replay
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelStop {
+    /// Incomplete level, with no model verdict
+    Capacity(CapacityKind),
+    /// The first failure still needs ordering by the trace walk
+    Replay(Stop),
+}
+
+impl TryFrom<Stop> for LevelStop {
+    type Error = Inconsistency;
+
+    fn try_from(stop: Stop) -> Result<Self, Inconsistency> {
+        let unknown = abi::unknown_bits(stop.err);
+        if unknown != 0 {
+            return Err(Inconsistency::UnknownBits(unknown));
+        }
+        if stop.err == 0 {
+            return Err(Inconsistency::EmptyStop);
+        }
+        Ok(match abi::capacity(stop.err) {
+            Some(kind) => Self::Capacity(kind),
+            None => Self::Replay(stop),
+        })
+    }
+}
+
+// retain all diagnostic bits for an unordered level, but never adjudicate a partial seed
+fn level_stop<E: From<InitError>>(
+    meta: &ModelMeta,
+    depth: u64,
+    stop: Stop,
+    eval_init: impl FnOnce(&[u64]) -> Result<(Vec<u64>, Vec<u32>), E>,
+) -> Result<Stop, E> {
+    if depth == 0 && matches!(LevelStop::try_from(stop), Ok(LevelStop::Replay(_))) {
+        resolve_init_stop(meta, stop, eval_init)
+    } else {
+        Ok(stop)
+    }
 }
 
 /// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),

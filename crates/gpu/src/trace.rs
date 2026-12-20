@@ -13,7 +13,9 @@ use warpspec_abi::{FaultKind, PrunedCodes, SiteRef, TRUNCATED_SITE, classify_sit
 use warpspec_lir::meta::{InitEvidence, InitItem, ModelMeta, PrunedFail};
 use warpspec_lir::traced::Outcome;
 use warpspec_trace::search::RecoveryCounts;
-use warpspec_trace::twopass::{Counted, Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets};
+use warpspec_trace::twopass::{
+    Counted, Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets, SATURATED,
+};
 use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
 
 /// Maximum states one trace expansion takes.
@@ -357,6 +359,24 @@ impl<D: TraceDevice> Tracer<D> {
         {
             return Err(D::stopped_error("incomplete count pass".into()));
         }
+        // both emit passes must reject a sentinel before sizing any record buffer
+        for (i, &generated) in c.generated.iter().enumerate() {
+            let kept = c.kids[i];
+            let failed_pruned = c.npruned[i];
+            if [generated, kept, failed_pruned].contains(&SATURATED) {
+                return Err(D::stopped_error(format!(
+                    "saturated trace count for parent {i}"
+                )));
+            }
+            if kept > generated
+                || failed_pruned > generated
+                || (generated == 0 && c.over[i] != NO_SLOT)
+            {
+                return Err(D::stopped_error(format!(
+                    "inconsistent trace count for parent {i}"
+                )));
+            }
+        }
         for ((&generated, &kept), &slot) in c.generated.iter().zip(&c.kids).zip(&c.over) {
             self.recovery.maximum = self.recovery.maximum.max(generated);
             self.recovery.pruned |= generated > kept;
@@ -366,7 +386,7 @@ impl<D: TraceDevice> Tracer<D> {
     }
     /// Build a tracer only after checking model eligibility and parsing the initial state tables
     pub fn new(dev: D, meta: &ModelMeta, max_run: usize) -> Result<Self, D::Error> {
-        crate::checks_pruned(meta).map_err(|e| D::stopped_error(e.to_string()))?;
+        crate::search_checks(meta).map_err(|e| D::stopped_error(e.to_string()))?;
         let init = meta
             .init_evidence()
             .map_err(|e| D::stopped_error(e.to_string()))?;
@@ -572,6 +592,20 @@ impl<D: TraceDevice> Expand for Tracer<D> {
         let mut e = Emitted::default();
         if o.total_kids + o.total_pruned > 0 {
             e = self.dev.emit(&uploaded, &o, w, cw)?;
+        }
+        // Counted::expansion indexes every column using the count pass's offsets
+        if [e.kids.len(), e.kids.codes.len(), e.slots.len()] != [o.total_kids; 3]
+            || o.total_kids.checked_mul(w) != Some(e.kids.words.len())
+            || [
+                e.pruned_codes.len(),
+                e.pruned_slots.len(),
+                e.pruned_after.len(),
+            ] != [o.total_pruned; 3]
+            || o.total_pruned.checked_mul(cw) != Some(e.pruned_its.len())
+        {
+            return Err(D::stopped_error(
+                "trace emit length differs from count".into(),
+            ));
         }
         Ok(counted.expansion(&o, self.check_deadlock, cw, e))
     }
