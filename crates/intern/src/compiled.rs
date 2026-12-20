@@ -19,7 +19,7 @@ use crate::error::Unanswered;
 use crate::gm::{self, FAILED, Lazy};
 use crate::symmetry::Perm;
 use crate::value::{ArenaVal, Handle};
-use crate::{RestoreError, Rt};
+use crate::{Decline, RestoreError, Rt};
 
 /// What a compiled model's arena starts from, as the generator seeded its own: every handle
 /// the code names as a constant is one this seed gives
@@ -47,7 +47,7 @@ pub struct CompiledArena {
 }
 
 /// Receives an interned value a handle names, depth first, as a counterexample trace decodes
-/// it ([`CompiledArena::visit`])
+/// it ([`CompiledArena::try_visit`])
 pub trait Visit<'a> {
     fn int(&mut self, v: i64);
     fn boolean(&mut self, v: bool);
@@ -244,24 +244,31 @@ impl CompiledArena {
         gm::single(self.get(), x, v)
     }
 
+    fn entry<'a, T>(&self, table: &'a [T], name: &str, k: u32) -> Option<&'a T> {
+        let item = table.get(k as usize);
+        if item.is_none() {
+            self.get()
+                .note(&Decline::Layout(format!("unknown {name} index {k}")).into());
+        }
+        item
+    }
+
     /// `x \in L` for the lazily tested set `k`
     pub fn mem_lazy(&self, x: u32, k: u32) -> (bool, bool) {
-        self.lazies
-            .get(k as usize)
+        self.entry(&self.lazies, "lazy set", k)
             .map_or((false, false), |l| gm::mem_lazy(self.get(), x, l))
     }
 
     /// `s \subseteq L` for the lazily tested set `k`
     pub fn subseteq_lazy(&self, s: u32, k: u32) -> (bool, bool) {
-        self.lazies
-            .get(k as usize)
+        self.entry(&self.lazies, "lazy set", k)
             .map_or((false, false), |l| gm::subseteq_lazy(self.get(), s, l))
     }
 
     /// `x` under permutation `k` of the SYMMETRY group
     pub fn permute(&self, x: u32, k: u32) -> u32 {
         self.perms()
-            .and_then(|ps| ps.get(k as usize))
+            .and_then(|ps| self.entry(ps, "permutation", k))
             .map_or(FAILED, |p| gm::permute(self.get(), x, p))
     }
 
@@ -332,11 +339,6 @@ impl CompiledArena {
     /// The function of buffer `v`'s (key, value) pairs, consuming it
     pub fn fun_of_vec(&self, v: u64) -> (u32, bool) {
         Bufs::consume(v, |b| gm::fun_of(self.get(), &b.two))
-    }
-
-    /// Visits the value a handle a state holds names, as a counterexample prints it
-    pub fn visit<'a>(&'a self, x: u32, v: &mut impl Visit<'a>) {
-        let _ = self.try_visit(x, v).inspect_err(|e| self.get().note(e));
     }
 
     /// Reject an invalid state handle before sending any part of it to the visitor
@@ -525,7 +527,7 @@ mod tests {
         assert!(a.unanswered().is_none());
 
         let mut t = Text::default();
-        a.visit(s, &mut t);
+        a.try_visit(s, &mut t).unwrap();
         assert_eq!(t.0, "Set( 1 2 ) ");
     }
 
@@ -589,6 +591,8 @@ mod tests {
         assert_eq!(a.append(a.get().empty_seq().raw(), FAILED), (FAILED, false));
         assert_eq!(a.int(1), (one, true));
         assert_eq!(a.get().len(), 5);
+        assert_eq!(a.orbit_ok(FAILED), (false, false));
+        assert_eq!(a.permute(FAILED, 0), FAILED);
         assert_eq!(a.unanswered(), Some(&Unanswered::Stopped(full.clone())));
 
         let seed = Seed {
@@ -600,6 +604,76 @@ mod tests {
         assert_eq!(stopped.boolean(false), FAILED);
         assert_eq!(stopped.interval(1, 0), (FAILED, false));
         assert_eq!(stopped.unanswered(), Some(&Unanswered::Stopped(full)));
+    }
+
+    #[test]
+    fn failed_seed_cannot_construct_booleans() {
+        use crate::{DynVal, ResourceStop, RtError};
+        use warpspec_value::canon::Build;
+
+        let model = CompiledArena::with_config(
+            Seed::default(),
+            ArenaConfig {
+                shard_bits: 0,
+                shard_capacity: 3,
+            },
+        );
+        let arena = model.get();
+        let full = ResourceStop::Capacity {
+            table: "intern arena's value",
+        };
+        for b in [false, true] {
+            assert_eq!(arena.make_bool(b), Err(full.clone()));
+            assert_eq!(
+                gm::seed_op(arena, &gm::SeedOp::Bool(b)),
+                Err(RtError::Stop(full.clone()))
+            );
+            assert_eq!(
+                arena.intern(&DynVal::Bool(b)),
+                Err(RtError::Stop(full.clone()))
+            );
+        }
+        assert_eq!(model.unanswered(), Some(&Unanswered::Stopped(full)));
+    }
+
+    #[test]
+    fn missing_compiled_entries_decline_the_layout() {
+        let arena = || CompiledArena::new(Seed::default());
+        let declined = |a: &CompiledArena| {
+            assert!(matches!(
+                a.unanswered(),
+                Some(Unanswered::Declined(Decline::Layout(_)))
+            ));
+        };
+        let a = arena();
+        assert_eq!(a.mem_lazy(a.boolean(true), 0), (false, false));
+        declined(&a);
+        let a = arena();
+        assert_eq!(
+            a.subseteq_lazy(a.get().empty_set().raw(), 0),
+            (false, false)
+        );
+        declined(&a);
+        let a = arena();
+        assert_eq!(a.permute(a.boolean(false), 0), FAILED);
+        declined(&a);
+    }
+
+    #[test]
+    fn symmetry_rejects_a_failed_state_handle() {
+        let arena = || {
+            CompiledArena::new(Seed {
+                perms: vec![vec![]],
+                ..Seed::default()
+            })
+        };
+        let bad = Unanswered::InvalidHandle(Handle::FAILED);
+        let a = arena();
+        assert_eq!(a.orbit_ok(FAILED), (false, false));
+        assert_eq!(a.unanswered(), Some(&bad));
+        let a = arena();
+        assert_eq!(a.permute(FAILED, 0), FAILED);
+        assert_eq!(a.unanswered(), Some(&bad));
     }
 
     #[test]
@@ -616,6 +690,7 @@ mod tests {
             let mut t = Text::default();
             assert_eq!(a.try_visit(raw, &mut t), Err(bad.clone()));
             assert_eq!(t.0, "");
+            assert_eq!(a.unanswered(), Some(&Unanswered::InvalidHandle(h)));
             assert_eq!(a.eq(raw, raw), (false, false));
             assert_eq!(a.mem_lazy(raw, 0), (false, false));
             assert_eq!(a.orbit_ok(raw), (false, false));

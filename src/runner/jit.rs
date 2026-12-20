@@ -14,7 +14,7 @@
 //! installs it for and is freed after it, so no run sees another's code, names or initial states
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -1167,18 +1167,9 @@ unsafe extern "C" fn decode_var(
     // SAFETY: the ABI passes one state and a valid visitor
     let (st, v) = unsafe { (state(m, s), &*v) };
     let decoded = match m.arena() {
-        Some(a) => {
-            // the layout callback cannot return an error, so discard the entire decode
-            // before the first visitor call if any handle failed
-            let failed = Cell::new(false);
-            let decoded = m.layout.decode_var_with(st, var, &|x| {
-                arena_val(a.get(), x).unwrap_or_else(|_| {
-                    failed.set(true);
-                    Val::Seq(Vec::new())
-                })
-            });
-            decoded.filter(|_| !failed.get())
-        }
+        Some(a) => m
+            .layout
+            .decode_var_with(st, var, &|x| arena_val(a.get(), x).ok()),
         None => m.layout.decode_var(st, var),
     };
     match decoded {
@@ -1208,3 +1199,7 @@ unsafe fn visit(val: &Val, v: &ValueVisitor, user: *mut c_void) {
     // SAFETY: the caller's contract
     unsafe { visit_ops(&ops, v, user) }
 }
+
+#[cfg(test)]
+#[path = "jit/tests.rs"]
+mod tests;

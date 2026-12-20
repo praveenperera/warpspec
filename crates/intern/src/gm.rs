@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::arena::InternArena;
-use warpspec_value::canon::{OpFault, ResourceStop};
+use warpspec_value::canon::{Build, OpFault, ResourceStop};
 
 use crate::error::{Rt, RtError, Unanswered};
 use crate::snapshot::{RestoreError, SeedIdentity, Snapshot};
@@ -47,7 +47,7 @@ pub fn seed_op(a: &InternArena, op: &SeedOp) -> Rt<u32> {
     let hs = |xs: &[u32]| xs.iter().map(|&x| h(x)).collect::<Vec<_>>();
     let pairs = |kv: &[(u32, u32)]| kv.iter().map(|&(k, v)| (h(k), h(v))).collect::<Vec<_>>();
     Ok(match op {
-        SeedOp::Bool(b) => a.intern_bool(*b).raw(),
+        SeedOp::Bool(b) => a.make_bool(*b)?.raw(),
         SeedOp::Int(i) => a.intern_int(i64::from(*i))?.raw(),
         SeedOp::Str(s) => a.intern_str(s)?.raw(),
         SeedOp::Model(m) => a.intern_model_named(m)?.raw(),
@@ -222,6 +222,9 @@ impl Model {
 
     /// Restore only an extension of the freshly seeded tables, before the first use
     pub fn install(&self, bytes: &[u8]) -> Result<(), RestoreError> {
+        if self.cell.get().is_some() {
+            return Err(RestoreError::InUse);
+        }
         let snap = Snapshot::from_bytes(bytes).map_err(RestoreError::Invalid)?;
         let fresh = self.fresh().map_err(RestoreError::Seed)?;
         snap.check_seed(&fresh.export_arena())?;
@@ -859,9 +862,9 @@ pub fn subseteq_lazy(a: &InternArena, s: u32, l: &Lazy) -> (bool, bool) {
     })
 }
 
-/// Resolve a handle read from a state without treating a failed result as a value
+/// Resolve a state handle and record even a failed result as an invalid state
 pub fn get(a: &InternArena, x: u32) -> Rt<&ArenaVal> {
-    a.resolve(h(x))
+    a.resolve(h(x)).inspect_err(|e| a.note(e))
 }
 
 /// A speculative operation propagates a failed operand without replacing its error
@@ -869,7 +872,7 @@ pub(crate) fn lookup(a: &InternArena, x: u32) -> Option<&ArenaVal> {
     if x == FAILED {
         return None;
     }
-    get(a, x).inspect_err(|e| a.note(e)).ok()
+    get(a, x).ok()
 }
 
 /// The text of a string id or a string value
@@ -920,7 +923,7 @@ fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> bool {
 /// value core declines, or two images it does not prove comparable, give neither: TLC may
 /// reject or accept them by which pairs it happens to compare, so the search must settle it
 pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
-    if lookup(a, x).is_none() {
+    if get(a, x).is_err() {
         return (false, false);
     }
     let x = h(x);
@@ -971,7 +974,7 @@ pub fn sym_less(a: &InternArena, x: u32, y: u32) -> bool {
 
 /// The image of handle `x` under `p` in an orbit admitted by [`orbit_ok`]
 pub fn permute(a: &InternArena, x: u32, p: &Perm) -> u32 {
-    hon(a, [x], |[x]| a.rt_permute_handle(x, p)).0
+    ok(a, a.rt_permute_handle(h(x), p), Handle::FAILED).0.raw()
 }
 
 #[cfg(test)]
@@ -994,6 +997,7 @@ mod tests {
         restored.install(&bytes).unwrap();
         assert_eq!(restored.get().rt_fmt_tlc(h(s)), "{3, 7}");
         assert_eq!(restored.install(&bytes), Err(RestoreError::InUse));
+        assert_eq!(restored.install(&[]), Err(RestoreError::InUse));
     }
 
     #[test]

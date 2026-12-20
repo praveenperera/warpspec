@@ -29,8 +29,9 @@ impl Handle {
         self.0 == Handle::FAILED.0
     }
 
-    /// The handle with id `raw`, as read back from a state word. Using an id that no
-    /// handle of the arena had panics when it is resolved
+    /// The unchecked id read from a state word. For an unknown id,
+    /// [`crate::InternArena::resolve`] returns [`crate::RtError::InvalidHandle`]
+    /// and [`crate::InternArena::get`] panics
     pub fn from_raw(raw: u32) -> Handle {
         Handle(raw)
     }

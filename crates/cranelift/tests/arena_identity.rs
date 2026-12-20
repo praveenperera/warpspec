@@ -129,8 +129,16 @@ fn checkpoints_cross_engines_but_not_seeds() {
     let a = direct(&intern);
     let (runtime, ok) = a.single(one, set);
     assert!(ok);
-    let bytes = a.export();
+    let checkpoint = tempfile::tempdir().unwrap();
+    let path = checkpoint.path().join("arena.bin");
+    std::fs::write(&path, a.export()).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[..12], b"WSARENA\0\x03\0\0\0");
     let jit = Arena::new(&intern);
+    assert!(matches!(
+        jit.install(&bytes[..bytes.len() - 1]),
+        Err(RestoreError::Invalid(_))
+    ));
     let wrong = Arena::new(&Intern::default());
     assert_eq!(wrong.install(&bytes), Err(RestoreError::IdentityMismatch));
     assert_eq!(
@@ -145,7 +153,10 @@ fn checkpoints_cross_engines_but_not_seeds() {
     );
     let nine = jit.get().intern_int(9).unwrap();
     let restored = direct(&intern);
-    restored.try_install(&jit.export()).unwrap();
+    std::fs::write(&path, jit.export()).unwrap();
+    restored
+        .try_install(&std::fs::read(&path).unwrap())
+        .unwrap();
     assert_eq!(restored.int(9), (nine.raw(), true));
     assert_eq!(restored.apply(runtime, one), (set, true));
     assert_eq!(restored.export(), jit.export());

@@ -175,9 +175,12 @@ pub enum DecodeError {
     Width,
     /// The model did not supply a handle resolver
     MissingArena,
+    /// The model's arena has no value for this state handle
+    InvalidHandle(u32),
 }
 
 type Decoded<T> = Result<T, DecodeError>;
+type Resolver<'a> = Option<&'a dyn Fn(u32) -> Option<Val>>;
 
 fn count(raw: u128, capacity: usize) -> Decoded<usize> {
     usize::try_from(raw)
@@ -298,7 +301,7 @@ impl Layout {
         self.read_var(state, i, None)
     }
 
-    fn read_var(&self, state: &[u64], i: usize, h: Option<&dyn Fn(u32) -> Val>) -> Decoded<Val> {
+    fn read_var(&self, state: &[u64], i: usize, h: Resolver<'_>) -> Decoded<Val> {
         self.check_state(state)?;
         let var = self.vars.get(i).ok_or(DecodeError::Variable(i))?;
         self.lay(state, &var.lay, h)
@@ -336,7 +339,7 @@ impl Layout {
         ty: &Ty,
         get: impl Fn(u32, u32) -> u128,
         words: usize,
-        h: Option<&dyn Fn(u32) -> Val>,
+        h: Resolver<'_>,
     ) -> Decoded<Val> {
         let Ty::Seq {
             elem,
@@ -363,11 +366,12 @@ impl Layout {
         Ok(Val::Seq(values))
     }
 
-    fn ty(&self, ty: &Ty, mut raw: u128, h: Option<&dyn Fn(u32) -> Val>) -> Decoded<Val> {
+    fn ty(&self, ty: &Ty, mut raw: u128, h: Resolver<'_>) -> Decoded<Val> {
         Ok(match ty {
-            Ty::Handle => h.ok_or(DecodeError::MissingArena)?(
-                u32::try_from(raw).map_err(|_| DecodeError::Scalar(raw))?,
-            ),
+            Ty::Handle => {
+                let id = u32::try_from(raw).map_err(|_| DecodeError::Scalar(raw))?;
+                h.ok_or(DecodeError::MissingArena)?(id).ok_or(DecodeError::InvalidHandle(id))?
+            }
             Ty::Int { lo } | Ty::Range { lo, .. } => {
                 let i = i128::try_from(raw)
                     .ok()
@@ -448,7 +452,7 @@ impl Layout {
         mut has: impl FnMut(usize) -> bool,
         mut raw: impl FnMut(usize) -> u128,
         ty: &Ty,
-        h: Option<&dyn Fn(u32) -> Val>,
+        h: Resolver<'_>,
     ) -> Decoded<Val> {
         let keys = &self.univs[d.univ];
         let mut present = Vec::new();
@@ -553,7 +557,7 @@ impl Layout {
         Some(Ordering::Equal)
     }
 
-    fn lay(&self, s: &[u64], lay: &Lay, h: Option<&dyn Fn(u32) -> Val>) -> Decoded<Val> {
+    fn lay(&self, s: &[u64], lay: &Lay, h: Resolver<'_>) -> Decoded<Val> {
         match lay {
             Lay::Leaf { at, ty } => self.ty(ty, Self::leaf(s, at), h),
             Lay::Wide { parts, ty } if parts.len() > 2 => {

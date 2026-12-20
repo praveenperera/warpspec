@@ -528,7 +528,7 @@ impl InternArena {
         (hash, model)
     }
 
-    /// `TRUE` or `FALSE`
+    /// `TRUE` or `FALSE`, or [`Handle::FAILED`] if the model could not seed the arena
     pub fn intern_bool(&self, b: bool) -> Handle {
         if b { self.consts.tru } else { self.consts.fls }
     }
@@ -626,7 +626,7 @@ impl InternArena {
     /// Interns an owned value and everything inside it
     pub fn intern(&self, v: &DynVal) -> Rt<Handle> {
         match v {
-            DynVal::Bool(b) => Ok(self.intern_bool(*b)),
+            DynVal::Bool(b) => Ok(self.make_bool(*b)?),
             DynVal::Int(i) => Ok(self.make_int(*i)?),
             DynVal::Str(s) => self.intern_str(s),
             DynVal::Model(m) => self.intern_model_named(m),

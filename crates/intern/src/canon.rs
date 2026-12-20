@@ -102,7 +102,13 @@ impl Build for InternArena {
     }
 
     fn make_bool(&self, b: bool) -> Result<Handle, ResourceStop> {
-        Ok(self.intern_bool(b))
+        let value = self.intern_bool(b);
+        if value.is_failed() {
+            return Err(ResourceStop::Capacity {
+                table: "intern arena's value",
+            });
+        }
+        Ok(value)
     }
 
     fn make_int(&self, i: i32) -> Result<Handle, ResourceStop> {
