@@ -1,9 +1,90 @@
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     process::Command,
     time::{Duration, SystemTime},
 };
+use warpspec_cuda::compile::{CUBIN_CACHE_MAGIC, PTX_CACHE_HEADER};
+
+#[test]
+fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let key = "a".repeat(64);
+    let other = "b".repeat(64);
+    let body = format!("// warpspec {key}\n.version 8.0\n");
+    let tag = Sha256::new()
+        .chain_update(&key)
+        .chain_update(&body)
+        .finalize();
+    let ptx = format!("{PTX_CACHE_HEADER}{body}\n// warpspec-sha256 {tag:x}\n");
+    let image = b"\x7fELFbinary";
+    let tag = Sha256::new()
+        .chain_update(&key)
+        .chain_update(image)
+        .finalize();
+    let cubin = [CUBIN_CACHE_MAGIC, image, &tag[..]].concat();
+    let mut owned = Vec::new();
+    let mut foreign = Vec::new();
+    for area in ["v1/ptx", "v1/cuda"] {
+        let path = root.join(area);
+        fs::create_dir_all(&path).unwrap();
+        for (ext, bytes, plain) in [
+            ("ptx", ptx.as_bytes(), body.as_bytes()),
+            ("cubin", cubin.as_slice(), image.as_slice()),
+        ] {
+            let file = path.join(format!("{key}.{ext}"));
+            fs::write(&file, bytes).unwrap();
+            owned.push(file);
+            for (name, content) in [
+                (format!("{other}.{ext}"), plain),
+                (format!("notes.{ext}"), bytes),
+                (format!("{key}.{ext}.partial"), bytes),
+            ] {
+                let file = path.join(name);
+                fs::write(&file, content).unwrap();
+                foreign.push(file);
+            }
+        }
+    }
+    let run = |args: &[&str], cap: u64| {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["cache", "--json", "--cache-dir"])
+            .arg(root)
+            .args(args)
+            .env("WARPSPEC_CACHE_MAX", cap.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let bytes = (ptx.len() + cubin.len()) as u64;
+    let status = run(&["status"], bytes);
+    assert_eq!(status["total_bytes"], bytes * 2);
+    let entries = status["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4);
+    for file in &owned {
+        assert!(entries.iter().any(|e| e["path"] == file.to_str().unwrap()
+            && e["area"] == "code"
+            && e["old"] == false));
+    }
+    for file in &owned[..2] {
+        fs::File::open(file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+    }
+    assert_eq!(run(&["clean", "--nvrtc"], bytes)["removed_entries"], 0);
+    assert_eq!(run(&["clean", "--dry-run"], bytes)["removed_entries"], 4);
+    assert_eq!(run(&["prune"], bytes)["removed_bytes"], bytes);
+    assert!(owned[..2].iter().all(|p| !p.exists()));
+    assert!(owned[2..].iter().all(|p| p.exists()));
+    assert_eq!(run(&["clean", "--code"], bytes)["removed_entries"], 2);
+    assert_eq!(run(&["status"], bytes)["total_bytes"], 0);
+    assert!(owned.iter().all(|p| !p.exists()));
+    assert!(foreign.iter().all(|p| p.exists()));
+}
 
 #[test]
 fn age_size_and_scope_preserve_unmanaged_files() {
@@ -160,9 +241,11 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
     fs::create_dir_all(&outside).unwrap();
     let entry = outside.join(format!("{}.wscode", "c".repeat(64)));
     fs::write(&entry, "foreign").unwrap();
-    for area in ["v1/code", "code"] {
+    for area in ["v1/code", "code", "v1/cuda", "v1/ptx"] {
         std::os::unix::fs::symlink(&outside, root.join(area)).unwrap();
     }
+    let kernel = outside.join(format!("{}.cubin", "d".repeat(64)));
+    fs::write(&kernel, b"WSCUBIN1\x7fELF").unwrap();
     for args in [
         &["status"][..],
         &["clean", "--all"],
@@ -185,5 +268,6 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
             0
         );
         assert_eq!(fs::read(&entry).unwrap(), b"foreign");
+        assert_eq!(fs::read(&kernel).unwrap(), b"WSCUBIN1\x7fELF");
     }
 }

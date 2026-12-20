@@ -382,11 +382,11 @@ fn attempt<'a>(
         Err(e) => return Attempt::Declined(unsupported(e.message())),
     };
     let started = Instant::now();
-    let kernels = match target {
-        Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_cache(compiler)),
+    let session = match target {
+        Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
         Backend::Metal => None,
     };
-    let exit = match run_package(target, &package, request, constraints, kernels.as_ref()) {
+    let exit = match run_package(target, &package, request, constraints, session) {
         Ok(exit) => exit,
         Err(error) => return classify_device_stop(error),
     };

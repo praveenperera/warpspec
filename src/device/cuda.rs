@@ -26,6 +26,23 @@ use warpspec_cuda::{
 use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_lir::Dialect;
 
+/// Cache access for one CUDA build, held until the compiler has finished writing
+pub trait KernelCache {
+    /// Directory for the selected compiler
+    fn directory(&self) -> &CacheDir;
+
+    /// Release the build's hold and apply the cache policy after a write
+    fn written(self);
+}
+
+impl KernelCache for &CacheDir {
+    fn directory(&self) -> &CacheDir {
+        self
+    }
+
+    fn written(self) {}
+}
+
 /// The model of a package compiled for a GPU verdict, sealed from its verified module with
 /// its own checks, named `name` in reports
 pub fn model(package: &CompiledPackage, name: &str) -> Result<Model, DeviceStop> {
@@ -55,9 +72,19 @@ pub fn run(
     request: &DeviceRequest<'_>,
     model: &Model,
     opts: &Options,
-    cache: Option<&CacheDir>,
+    cache: Option<impl KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
-    let kernels = build(request, model, opts, cache)?;
+    let kernels = build(
+        request,
+        model,
+        opts,
+        cache.as_ref().map(KernelCache::directory),
+    )?;
+    if let Some(cache) = cache
+        && kernels.cache_written()
+    {
+        cache.written();
+    }
     settle_with(request, search::verdict(&kernels, opts), || {
         Tracer::open(&kernels, opts.device).map(Box::new)
     })

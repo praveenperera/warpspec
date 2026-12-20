@@ -4387,6 +4387,80 @@ fn pruned_state_checks_run_on_the_gpu() {
 #[path = "cuda_matrix/initial.rs"]
 pub mod cuda_fixture;
 
+/// A forced GPU check must refuse cleanly or return TLC's pruned initial violation
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn cuda_pruned_initial_cli_never_reports_success() {
+    let spec = "specs/regress/SpillAllPruned.tla";
+    let cache = tempfile::tempdir().unwrap();
+    let out = warpspec(&["check", spec, "--gpu", "--json", "--cache-dir"])
+        .arg(cache.path())
+        .output()
+        .unwrap();
+    let gpu = json(&out);
+    assert_eq!(gpu["exit_code"], out.status.code().unwrap(), "{gpu}");
+    assert!(gpu["stats"].is_null(), "{gpu}");
+    match out.status.code() {
+        Some(1) => {
+            assert_eq!(gpu["result"], "stopped", "{gpu}");
+            assert_eq!(gpu["gpu_ineligible"]["outcome"], "refused", "{gpu}");
+            for field in ["backend", "violation", "trace", "lasso_trace", "simulation"] {
+                assert!(gpu[field].is_null(), "{field}: {gpu}");
+            }
+        }
+        Some(12) => {
+            let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
+            let cpu = json(&reference);
+            assert_eq!(reference.status.code(), Some(12), "{cpu}");
+            assert_eq!(gpu["result"], "violation", "{gpu}");
+            assert_eq!(gpu["backend"], "gpu", "{gpu}");
+            assert_eq!(gpu["violation"]["property"], "Inv", "{gpu}");
+            assert_eq!(gpu["trace"], cpu["trace"], "{gpu}");
+        }
+        _ => panic!("unexpected GPU result: {gpu}"),
+    }
+}
+
+/// A cold kernel write trims the cache even when the search ends at a pruned successor
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn cuda_pruned_successor_cli_trims_new_kernels() {
+    let dir = tempfile::tempdir().unwrap();
+    for (compiler, area) in [("ptx", "v1/ptx"), ("nvrtc", "v1/cuda")] {
+        if compiler == "nvrtc" {
+            let dev = cuda_fixture::device();
+            if let Err(error) = warpspec_cuda::nvrtc::Nvrtc::for_device(&dev) {
+                eprintln!("skipped NVRTC comparison: {error}");
+                continue;
+            }
+        }
+        let out = warpspec(&[
+            "check",
+            "specs/regress/SpillFullPruned.tla",
+            "--gpu",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(dir.path())
+        .env("WARPSPEC_CUDA_BACKEND", compiler)
+        .env("WARPSPEC_CACHE_MAX", "1")
+        .output()
+        .unwrap();
+        let v = json(&out);
+        if v["error"]["kind"] == "gpu_unavailable" {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            return;
+        }
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["backend"], "gpu", "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(counts(&v), (64, 66, 2));
+        assert_eq!(v["trace"][1]["pruned"], true, "{v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 64, "{v}");
+        assert_eq!(std::fs::read_dir(dir.path().join(area)).unwrap().count(), 0);
+    }
+}
+
 /// TLC fails on Init's only state even though the constraint leaves no state to expand.
 /// The CUDA matrix also checks this endpoint in compact, spill and simulation kernels
 #[test]
