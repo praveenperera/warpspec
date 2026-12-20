@@ -178,9 +178,8 @@ Next == UNCHANGED y
 
 #[test]
 fn java_checks_operator_arguments_before_iterating() {
-    for (module, expr) in [
+    let unsupported = [
         ("SequencesExt", "SortSeq(<<>>, Bin)"),
-        ("SequencesExt", "SelectSeq(<<1>>, Op)"),
         ("SequencesExt", "SelectInSeq(<<>>, Op)"),
         ("SequencesExt", "SelectLastInSeq(<<>>, Op)"),
         ("SequencesExt", "SelectInSubSeq(<<>>, 1, 0, Op)"),
@@ -203,7 +202,17 @@ fn java_checks_operator_arguments_before_iterating() {
         ("VectorClocks", "CausalOrder(<<>>, Good, Good, Op)"),
         ("GraphViz", "DotDiGraph([node |-> {}, edge |-> {}], Op, Op)"),
         ("VectorClocks", "CausalOrder(<<>>, Op, Op, Op)"),
-    ] {
+    ];
+    let selected = (
+        "SequencesExt",
+        "SelectSeq(<<1>>, Op)",
+        Compilation::Required,
+    );
+    for (module, expr, compilation) in unsupported
+        .into_iter()
+        .map(|(module, expr)| (module, expr, Compilation::Refused))
+        .chain([selected])
+    {
         for (op, bin, outcome) in [
             ("1", "1", Outcome::InitError),
             ("TRUE", "a < b", Outcome::Pass(2, 1)),
@@ -211,43 +220,32 @@ fn java_checks_operator_arguments_before_iterating() {
             let source = format!(
                 "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, {module}\nVARIABLE x\nOp(a) == {op}\nBin(a,b) == {bin}\nGood(a) == a\nInit == x = {expr}\nNext == UNCHANGED x\n===="
             );
-            check(&source, outcome, &[], Compilation::MayDecline);
+            check(&source, outcome, &[], compilation);
         }
     }
 }
 
 #[test]
 fn only_select_seq_skips_the_literal_check_on_empty_input() {
-    for (method, body, outcome, compilation) in [
-        (
-            "RemoveFirstMatch",
-            "1",
-            Outcome::InitError,
-            Compilation::MayDecline,
-        ),
-        (
-            "RemoveFirstMatch",
-            r#""bad""#,
-            Outcome::InitError,
-            Compilation::MayDecline,
-        ),
-        (
-            "RemoveFirstMatch",
-            "TRUE",
-            Outcome::Pass(2, 1),
-            Compilation::MayDecline,
-        ),
-        (
-            "RemoveFirstMatch",
-            "a + 1",
-            Outcome::Pass(2, 1),
-            Compilation::MayDecline,
-        ),
-        ("SelectSeq", "1", Outcome::Pass(2, 1), Compilation::Required),
+    for (body, outcome) in [
+        ("1", Outcome::InitError),
+        (r#""bad""#, Outcome::InitError),
+        ("TRUE", Outcome::Pass(2, 1)),
+        ("a + 1", Outcome::Pass(2, 1)),
     ] {
         let source = format!(
-            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, SequencesExt\nVARIABLE x\nOp(a) == {body}\nInit == x = {method}(<<>>, Op)\nNext == UNCHANGED x\n===="
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, SequencesExt\nVARIABLE x\nOp(a) == {body}\nInit == x = RemoveFirstMatch(<<>>, Op)\nNext == UNCHANGED x\n===="
         );
-        check(&source, outcome, &[], compilation);
+        check(&source, outcome, &[], Compilation::Refused);
+    }
+    // storing the empty sequence needs an element sort; taking its length does not
+    for (expr, compilation) in [
+        ("SelectSeq(<<>>, Op)", Compilation::Refused),
+        ("Len(SelectSeq(<<>>, Op))", Compilation::Required),
+    ] {
+        let source = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, SequencesExt\nVARIABLE x\nOp(a) == 1\nInit == x = {expr}\nNext == UNCHANGED x\n===="
+        );
+        check(&source, Outcome::Pass(2, 1), &[], compilation);
     }
 }
