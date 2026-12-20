@@ -1083,6 +1083,7 @@ mod tests {
 
     #[test]
     fn distinct_counts_are_the_bfs_levels() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // these two run out of states within the bounds, so the last runs know they are complete
         matches_bfs::<voting::Params>(u32::MAX);
         matches_bfs::<german_control::Params>(u32::MAX);
@@ -1095,6 +1096,7 @@ mod tests {
 
     #[test]
     fn generated_counts_reexpand_each_iteration() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // every Hanoi move can be undone, so no state is ever done: iteration k expands each
         // state above depth k once
         type P = trace_hanoi::Params;
@@ -1128,6 +1130,7 @@ mod tests {
 
     #[test]
     fn overflow_ends_its_trace_at_the_state_and_names_the_action() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Div divides by zero from x = 2, two steps from Init
         let stop = stopped::<trace_overflow::Params>(10);
         assert_eq!(stop.cause, Cause::Overflow);
@@ -1139,6 +1142,7 @@ mod tests {
 
     #[test]
     fn violation_shows_up_at_its_depth_with_a_shortest_trace() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = trace_diehard::Params;
         // DieHard's first solution takes six steps
         for n in 1..=6 {
@@ -1165,6 +1169,7 @@ mod tests {
 
     #[test]
     fn mcdieharder_trace_steps_are_successors() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = trace_mcdieharder::Params;
         let stop = stopped::<P>(64);
         let path = stop.rendered().expect("a trace").json["trace"].as_array().expect("steps").len();
@@ -1174,6 +1179,7 @@ mod tests {
 
     #[test]
     fn deadlock_needs_the_state_expanded() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = trace_deadlock::Params;
         // the deadlocked state is two steps from Init: found by iteration 2, expanded by 3
         assert_eq!(run_to::<P>(3)["dfid"]["complete"], false);
@@ -1208,6 +1214,7 @@ mod tests {
 
     #[test]
     fn reports_the_first_failing_invariant_of_the_state() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = trace_twoinv::Params;
         let stop = stopped::<P>(2);
         let Cause::Invariant { failure: inv, .. } = stop.cause else { panic!("an invariant, not {:?}", stop.cause) };
@@ -1218,6 +1225,7 @@ mod tests {
 
     #[test]
     fn pruned_successors_fail_invariants_like_tlc() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC -dfid 10 on TracePruned stops on Inv at x = 4, a CONSTRAINT-pruned successor of
         // 0 -> 2
         type P = trace_pruned::Params;
@@ -1237,6 +1245,7 @@ mod tests {
 
     #[test]
     fn no_trace_leaves_the_counterexample_out() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let e = run::<trace_diehard::Params>(false, 7, false, true).expect_err("the run stops");
         assert!(e.downcast::<Stopped>().expect("a stop").trace.is_none());
     }

@@ -6,6 +6,7 @@ mod dispatch;
 mod download;
 #[path = "gen.rs"]
 mod generate;
+mod install;
 mod java;
 mod jvm;
 mod pcal;

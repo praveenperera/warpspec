@@ -1840,6 +1840,7 @@ mod tests {
     /// 2 generated and 1 distinct when the CONSTRAINT prunes it
     #[test]
     fn an_initial_predicate_error_keeps_init_cutoff() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         fn stop<P: Spec<Fp = u64>>() -> (&'static str, Cutoff) {
             let e = cpu::<P>(false, 1, 1 << 16, &CAPS, false, P::meta().check_deadlock).unwrap_err();
             let p = e.downcast_ref::<PropertyError>().unwrap_or_else(|| panic!("an initial predicate's error: {e}"));
@@ -1877,6 +1878,7 @@ mod tests {
 
     #[test]
     fn passes_agree_on_fixtures() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         assert_eq!(agree::<live_counter::Params>(1), ok(4, 5));
         assert_eq!(
             agree::<live_unfair::Params>(1),
@@ -1964,6 +1966,7 @@ mod tests {
 
     #[test]
     fn passes_stop_at_the_first_safety_failure_they_meet() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // x = 0's successor x = 1 fails Second before x = 2 fails First, which the cfg lists
         // first, and in the Dead cfg x = 0's successor x = 2 fails Check before the initial
         // x = 1 deadlocks; TLC stops on Second and on Check
@@ -2015,6 +2018,7 @@ mod tests {
 
     #[test]
     fn pruned_steps_fail_as_in_the_tarjan_pass() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC checks [A]_v on the step CONSTRAINT prunes, where Append passes the sequence
         // cap, so both passes must stop there as an overflow a wider cap may hold rather than
         // pass
@@ -2034,6 +2038,7 @@ mod tests {
 
     #[test]
     fn pruned_steps_replay_as_the_recording_checked_them() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Prop errs on the step Bound prunes; a replay of a recording that skipped pruned
         // steps must not name it, or it would report a failure the recording never saw
         type P = pruned_seq_prop::Params;
@@ -2046,6 +2051,7 @@ mod tests {
 
     #[test]
     fn gpu_coloring_refuses_pruned_checks_the_kernels_skip() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         use crate::generated::{GenArgs, GpuLiveness, TraceArgs, WithModel};
         let args = GenArgs {
             model: None,
@@ -2077,6 +2083,7 @@ mod tests {
 
     #[test]
     fn strong_fairness_keeps_the_pruned_states() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // without Toggle's fairness x may stay 0, where Hit is never enabled: pruning the
         // states that enable Hit must leave x = 0's stuttering loop to be found
         type P = live_strong_only::Params;
@@ -2092,12 +2099,14 @@ mod tests {
 
     #[test]
     fn passes_agree_on_threads() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // 4097 states, so the steps run on several workers
         assert_eq!(agree::<live_ewd998_atd::Params>(4), ok(4097, 53271));
     }
 
     #[test]
     fn sizes_that_overrun_are_refused() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = live_counter::Params;
         let e = CpuDev::<P>::new(1, false, 0, &CAPS)
             .err()
@@ -2150,6 +2159,7 @@ mod tests {
 
     #[test]
     fn lasso_is_checked() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = live_weak::Params;
         let (mut dev, t, l) = lasso_of::<P>();
         let g = dev.graph().unwrap();

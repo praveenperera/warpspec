@@ -2686,6 +2686,7 @@ mod tests {
 
     #[test]
     fn a_failed_step_comes_before_a_later_successors_error() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC meets First's step, which violates Prop, before Bad divides by zero; spilled,
         // the pass agrees (`spilled_pass_matches_the_pass_in_memory`)
         let out = quiet::<live_pure_order::Params>(&in_memory()).unwrap();
@@ -2694,6 +2695,7 @@ mod tests {
 
     #[test]
     fn spilled_pass_matches_the_pass_in_memory() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // weak and strong fairness, properties that hold and ones that fail on a cycle, on a
         // step or at an initial state
         let runs = [
@@ -2725,6 +2727,7 @@ mod tests {
 
     #[test]
     fn cycle_back_to_initial_state() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let out =
             check_lasso::<live_stayslow::Params>("StaysLow", "regress/live_stayslow-w1.log", true);
         assert_eq!(out["lasso"], json!({"stem": 0, "cycle": 4}));
@@ -2737,6 +2740,7 @@ mod tests {
 
     #[test]
     fn cycle_back_to_a_later_state() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let out = check_lasso::<live_loop::Params>("BackHome", "regress/live_loop-w1.log", true);
         assert_eq!(out["lasso"], json!({"stem": 1, "cycle": 2}));
         assert_eq!(
@@ -2747,6 +2751,7 @@ mod tests {
 
     #[test]
     fn unchanged_action_closes_as_stuttering() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Next is a no-op action, yet TLC names the repeated state stuttering
         let out = check_lasso::<live_anglestutter::Params>(
             "RepeatedAngle",
@@ -2761,6 +2766,7 @@ mod tests {
 
     #[test]
     fn cycle_of_two_variables() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let out =
             check_lasso::<live_weak::Params>("EventuallyHit", "regress/live_weak-w1.log", true);
         assert_eq!(
@@ -2775,6 +2781,7 @@ mod tests {
 
     #[test]
     fn stuttering_cycle_takes_the_shortest_stem() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // without fairness the counter may stutter at x = 0 forever, which never reaches
         // x = 3: a lasso of one state. TLC's search prints one that climbs to x = 2 first
         let mut text = None;
@@ -2791,6 +2798,7 @@ mod tests {
 
     #[test]
     fn weak_fairness_holds_where_the_action_is_disabled() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // the component holds a Down step, but stuttering at x = 0, where Down is disabled,
         // is fair without it
         let out = check_lasso::<live_idle::Params>("ReachesTwo", "regress/live_idle-w1.log", true);
@@ -2803,6 +2811,7 @@ mod tests {
 
     #[test]
     fn stuttering_after_a_function_valued_stem() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC lets p3 then p2 step; which two of the three is a free choice
         let out =
             check_lasso::<live_eachdone::Params>("EachDone", "regress/live_eachdone-w1.log", false);
@@ -2821,6 +2830,7 @@ mod tests {
 
     #[test]
     fn lasso_drops_stuttering_steps() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let s = |x: u64| [x];
         let l = Lasso::new(vec![s(0), s(0), s(1)], vec![s(1), s(2), s(2), s(1)]).unwrap();
         assert_eq!((l.stem, l.cycle), (vec![s(0)], vec![s(1), s(2)]));
@@ -2830,6 +2840,7 @@ mod tests {
 
     #[test]
     fn an_initial_predicate_error_keeps_init_cutoff() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC (2026.12.01, -workers 1) stops inside Init on P's division by zero at x = 1 with
         // exit 75: 2 generated, 2 distinct and 2 left on the queue when x = 1 is kept, 2
         // generated, 1 distinct and 1 left when the CONSTRAINT prunes it
@@ -2848,6 +2859,7 @@ mod tests {
 
     #[test]
     fn truncated_append_on_a_pruned_step_stops_the_run() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC finds Prop violated on the step CONSTRAINT prunes, where Append(s, 1) passes the
         // sequence cap; the checker cannot hold that value, so it stops rather than passing
         let e = search::<pruned_seq_prop::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory()))
@@ -2858,6 +2870,7 @@ mod tests {
 
     #[test]
     fn guard_over_a_cut_short_append_stops_the_run() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC finds each Prop violated on the step Bound prunes, where an ENABLED guard reads
         // Append(s, 1) past the sequence cap: Len is 13 and element 13 is 1. The checker cannot
         // hold that value, so a guard the cap folds to false, one inside a disjunction and one

@@ -1236,6 +1236,7 @@ mod tests {
 
     #[test]
     fn rng_is_a_function_of_seed_and_trace() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let draw = |seed, id| {
             let mut r = Rng::for_trace(seed, id);
             [r.next(), r.next(), r.below(7)]
@@ -1279,6 +1280,7 @@ mod tests {
 
     #[test]
     fn a_walk_that_draws_is_refused_under_refuse_draws() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // the jugs' first state has six successors, among which TLC's simulator draws its own
         let e = refused("trace_diehard", SimArgs { num_traces: 50, depth: 30, seed: Some(7), replay: None, refuse_draws: true });
         assert!(e.contains("does not reproduce the draws of TLC's simulator") && e.contains("the state at level 1 has"), "{e}");
@@ -1296,6 +1298,7 @@ mod tests {
 
     #[test]
     fn violation_is_the_same_on_any_thread_count() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let sim = SimArgs { num_traces: 2000, depth: 30, seed: Some(7), replay: None, refuse_draws: false };
         let one = simulate("trace_diehard", 1, sim).expect_err("the jugs reach 4 gallons");
         let many = simulate("trace_diehard", 6, sim).expect_err("the jugs reach 4 gallons");
@@ -1327,6 +1330,7 @@ mod tests {
     /// (metal/tests/sim.rs, lir/tests/cuda_host.rs), so CPU and GPU walk the same behaviors
     #[test]
     fn seeded_counts_are_fixed() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let sim = SimArgs { num_traces: 2000, depth: 30, seed: Some(7), replay: None, refuse_draws: false };
         let (_, trace, summary) = simulate("trace_diehard", 3, sim).expect_err("the jugs reach 4 gallons");
         let s = &summary["simulation"];
@@ -1340,6 +1344,7 @@ mod tests {
 
     #[test]
     fn deadlock_stops_with_its_path() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let (err, trace, summary) = simulate("trace_deadlock", 3, SimArgs { num_traces: 50, depth: 100, seed: Some(1), replay: None, refuse_draws: false }).expect_err("a deadlock");
         assert_eq!(err, Cause::Deadlock);
         let trace = trace.expect("a trace");
@@ -1353,6 +1358,7 @@ mod tests {
 
     #[test]
     fn overflow_stops_with_its_path_and_action() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let (cause, trace, _) = simulate("trace_overflow", 2, SimArgs { num_traces: 50, depth: 100, seed: Some(3), replay: None, refuse_draws: false }).expect_err("Div divides by zero at x = 2");
         assert_eq!(cause, Cause::Overflow);
         let trace = trace.expect("a trace");
@@ -1366,6 +1372,7 @@ mod tests {
 
     #[test]
     fn pruned_states_fail_as_under_tlc() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC -simulate on TracePruned stops on Inv at a successor x > 3 the CONSTRAINT prunes,
         // the only states where r.b is "hi"
         let (err, trace, _) = simulate("trace_pruned", 2, SimArgs { num_traces: 50, depth: 10, seed: Some(7), replay: None, refuse_draws: false }).expect_err("a pruned state fails Inv");
@@ -1388,6 +1395,7 @@ mod tests {
 
     #[test]
     fn safe_model_walks_every_trace() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let sim = SimArgs { num_traces: 300, depth: 40, seed: Some(11), replay: None, refuse_draws: false };
         let v = simulate("voting", 4, sim).expect("Voting's invariant holds");
         let s = &v["simulation"];
@@ -1412,6 +1420,7 @@ mod generate_unit_tests {
 
     #[test]
     fn build_candidates_coalesces_wide_overflows_tracks_pruned_ord_and_counts_pruned_ok() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let ex = expansion(
             9,
             vec![

@@ -2912,6 +2912,7 @@ pub(crate) mod tests {
 
     #[test]
     fn diehard() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let p = check::<trace_diehard::Params>(Want::Invariant("NotSolved"), "examples/diehard_diehard-w1.log", true);
         assert_eq!(p.states.len(), 7);
         let r = render::<trace_diehard::Params>(&p, Some(InvFailure::Violated("NotSolved")), PrunedChecks::Checked).unwrap().display().unwrap();
@@ -2925,11 +2926,13 @@ pub(crate) mod tests {
 
     #[test]
     fn mcdieharder() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         check::<trace_mcdieharder::Params>(Want::Invariant("NotSolved"), "examples/diehard_mcdieharder-w1.log", true);
     }
 
     #[test]
     fn missionaries() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC walks SUBSET of the bank in another order, so it finds another crossing of the
         // same length
         let p = check::<trace_missionaries::Params>(Want::Invariant("Solution"), "examples/missionariesandcannibals_missionariesandcannibals-w1.log", false);
@@ -2938,6 +2941,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hanoi() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let p = check::<trace_hanoi::Params>(Want::Invariant("NotSolved"), "examples/tower_of_hanoi_hanoi_toolbox_model_1_mc-w1.log", true);
         // 31 moves for 5 disks
         assert_eq!(p.states.len(), 32);
@@ -2945,6 +2949,7 @@ pub(crate) mod tests {
 
     #[test]
     fn deadlock() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let p = check::<trace_deadlock::Params>(Want::Deadlock, "regress/trace_deadlock-w1.log", true);
         let r = render::<trace_deadlock::Params>(&p, None, PrunedChecks::Checked).unwrap().display().unwrap();
         assert!(r.text.starts_with("Error: Deadlock reached.\nError: The behavior up to this point is:\n"));
@@ -2956,6 +2961,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rich_multiword() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = trace_rich::Params;
         const { assert!(trace_rich::W > 1) };
         let p = check::<P>(Want::Invariant("Safe"), "regress/trace_rich-w1.log", true);
@@ -2976,6 +2982,7 @@ pub(crate) mod tests {
 
     #[test]
     fn sequences_past_two_words_print_as_tlc() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = trace_wideseq::Params;
         const { assert!(trace_wideseq::W >= 4) };
         let p = check::<P>(Want::Invariant("Bad"), "regress/trace_wideseq-w1.log", true);
@@ -2991,6 +2998,7 @@ pub(crate) mod tests {
 
     #[test]
     fn canon_sorts() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         assert_eq!(canon("{m1, c1}"), canon("{c1,  m1}"));
         assert_eq!(canon("[E |-> {m1, c2}, W |-> {}]"), canon("[W |-> {}, E |-> {c2, m1}]"));
         assert_ne!(canon("<<1, 2>>"), canon("<<2, 1>>"));
@@ -2999,6 +3007,7 @@ pub(crate) mod tests {
 
     #[test]
     fn values_print_as_tlc() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = trace_values::Params;
         const { assert!(trace_values::W > 1) };
         let p = check::<P>(Want::Invariant("Inv"), "regress/trace_values-w1.log", true);
@@ -3048,6 +3057,7 @@ pub(crate) mod tests {
 
     #[test]
     fn val_text_matches_generated_text() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         text_matches_model::<trace_values::Params>();
         text_matches_model::<trace_rich::Params>();
         text_matches_model::<trace_hanoi::Params>();
@@ -3056,6 +3066,7 @@ pub(crate) mod tests {
 
     #[test]
     fn json_keys_stay_apart() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let f = Val::Fun(vec![(Val::Model("p"), Val::Int(1)), (Val::Str("p"), Val::Int(2))]);
         assert_eq!(f.to_json(), json!([["p", 1], ["p", 2]]));
         let g = Val::Fun(vec![(Val::Model("p"), Val::Int(1)), (Val::Model("q"), Val::Int(2))]);
@@ -3064,6 +3075,7 @@ pub(crate) mod tests {
 
     #[test]
     fn trace_ends_in_pruned_successor() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC checks Inv on x = 4, which CONSTRAINT prunes, so its trace ends in a state the
         // search never keeps, printed from the slot's own values
         type P = trace_pruned::Params;
@@ -3114,6 +3126,7 @@ pub(crate) mod tests {
 
     #[test]
     fn trace_of_pruned_initial_state() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC checks Low on x = 3, an initial state CONSTRAINT prunes
         type P = trace_pruned_init::Params;
         let path =
@@ -3136,6 +3149,7 @@ pub(crate) mod tests {
 
     #[test]
     fn trace_ends_where_its_run_stopped() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Inv fails first on the pruned x = 3, which TLC reports, then on the kept x = 2, where
         // a GPU run that skips pruned states stops instead
         type P = pruned_kept_trace::Params;
@@ -3167,6 +3181,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unprintable_pruned_value_costs_only_the_trace() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Inv fails on the pruned y = 2, whose vals is a set literal over x's 0..10000, which
         // the trace cannot print; the path is still found and the render says why it fails
         type P = pruned_unshown::Params;
@@ -3185,6 +3200,7 @@ pub(crate) mod tests {
 
     #[test]
     fn trace_to_reported_invariant() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC stops at x = 1 and reports B, though A (the lower code) fails at the same depth
         type P = trace_twoinv::Params;
         let p = check::<P>(Want::Invariant("B"), "regress/trace_twoinv-w1.log", true);
@@ -3197,6 +3213,7 @@ pub(crate) mod tests {
 
     #[test]
     fn one_search_traces_every_target() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = trace_twoinv::Params;
         let both = reconstruct_all::<P>(&[Target::Invariant(2), Target::Invariant(1), Target::Deadlock], PrunedChecks::Checked, 2, 16);
         let x = |p: &Path<<P as Spec>::St>| P::decode_var(p.states.last().unwrap(), 0).unwrap();
@@ -3209,6 +3226,7 @@ pub(crate) mod tests {
 
     #[test]
     fn overflow_in_next_traces_to_the_state_and_names_the_action() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC stops on a division by zero computing a successor of x = 2, after Inc twice
         type P = trace_overflow::Params;
         let p = check::<P>(Want::Overflow, "regress/trace_overflow-w1.log", true);
@@ -3222,6 +3240,7 @@ pub(crate) mod tests {
 
     #[test]
     fn deadlock_outranks_a_deeper_invariant() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // x = 1 deadlocks at depth 1 and x = 3 fails Inv at depth 2, both found expanding
         // depth 1; TLC expands x = 1 first, and the deadlock's trace is the shorter
         let p = check::<trace_deadinv::Params>(Want::Deadlock, "regress/dead_before_inv-w1.log", true);
@@ -3230,6 +3249,7 @@ pub(crate) mod tests {
 
     #[test]
     fn shallower_invariant_failure_ends_the_trace() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Inv1 (code 1) fails at depth 3 and Inv2 (code 2) at depth 1: the run stops at depth
         // 1 on Inv2, and the trace for its code ends there
         type P = trace_invdepths::Params;
@@ -3241,6 +3261,7 @@ pub(crate) mod tests {
 
     #[test]
     fn same_level_failure_across_workers() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // level 60 spans two of the search's chunks; the invariant's trace goes through
         // a = 60 whatever the thread count
         let p = check::<trace_samelevel::Params>(Want::Invariant("Inv"), "regress/same_level-w1.log", true);
@@ -3249,6 +3270,7 @@ pub(crate) mod tests {
 
     #[test]
     fn trace_limit() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // hiding the trace must not lower the default search capacity
         assert_eq!(recovery_limit::<trace_deadlock::Params>(1 << 26), 1 << 26);
         type P = trace_deadlock::Params;
@@ -3274,6 +3296,7 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_reached_fork_proves_the_action_exceeds_the_cap() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let cap = u64::from(warpspec_abi::MULT_MAX);
         let fork = Some(warpspec_abi::FORK_SITE);
         assert!(Reach::Built.exceeds_cap(fork, cap));
@@ -3287,6 +3310,7 @@ pub(crate) mod tests {
     /// they differ; `NO_SLOT`, which names no action, may be in the same one
     #[test]
     fn reach_skips_only_a_later_slot_of_another_name() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let names = ["A", "A", "B"];
         assert_eq!(Reach::of(&names, 0, 1), Reach::Built);
         assert_eq!(Reach::of(&names, 1, 1), Reach::Built);
@@ -3298,6 +3322,7 @@ pub(crate) mod tests {
 
     #[test]
     fn first_inv_event_stops_checking_after_first_failure() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         use std::sync::atomic::AtomicU64;
         use crate::generated::{LiveMeta, ModelCode, SpecMeta};
 
@@ -3449,6 +3474,7 @@ pub(crate) mod tests {
 
     #[test]
     fn settle_past_limit_drops_host_register_snapshots() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         use crate::generated::{LiveMeta, ModelCode, SpecMeta};
         use crate::rt::RuntimeMeta;
 
@@ -3603,6 +3629,7 @@ pub(crate) mod tests {
 
     #[test]
     fn multi_chunk_view_does_not_miss_later_invariant_failure() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         use crate::generated::{LiveMeta, ModelCode, SpecMeta};
 
         // level 1 has 1,025 states (0..=1024), spanning two chunks when threads >= 2;

@@ -1560,6 +1560,7 @@ mod tests {
 
     #[test]
     fn automatic_storage_stays_in_memory_and_respects_the_model_key() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let storage = Storage::default();
         let dense = ClaimIndex::new::<crate::generated::trace_hanoi::Params>(&storage).unwrap();
         assert!(matches!(dense.index, Index::Bitmap(_)));
@@ -1572,6 +1573,7 @@ mod tests {
 
     #[test]
     fn generated_child_round_trips_every_storage_option() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         use std::process::Command;
         for table in [Table::Automatic, Table::Exact, Table::Wide, Table::Compact(16.try_into().unwrap())] {
             for spill in [None, Some((PathBuf::from("spill files"), 0))] {
@@ -1592,6 +1594,7 @@ mod tests {
 
     #[test]
     fn copies_pruned_across_actions_can_hide_a_cap_failure() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = crate::generated::trace_diehard::Params;
         let successor = Succ { slot: 0, at: 0, mult: 2, before_failure: 2, t: (), fp: (), inv: 0 };
         let state = Expanded {
@@ -1669,6 +1672,7 @@ mod tests {
 
     #[test]
     fn coverage_of_ewd998_matches_tlc_and_the_plain_search() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let plain = run_model("ewd998_n3", 4, &DiagArgs::default());
         assert!(plain.get("coverage").is_none());
         let cov = DiagArgs {
@@ -1749,6 +1753,7 @@ mod tests {
 
     #[test]
     fn dump_holds_every_state_and_transition() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let dir = std::env::temp_dir().join(format!("warpspec-dump-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for model in ["german_control", "voting", "ewd998big_n2"] {
@@ -1830,6 +1835,7 @@ mod tests {
 
     #[test]
     fn small_batches_write_the_same_dump_and_coverage() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type P = crate::generated::ewd998big_n2::Params;
         let dir = std::env::temp_dir().join(format!("warpspec-batch-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1866,6 +1872,7 @@ mod tests {
 
     #[test]
     fn liveness_model_reports_coverage_with_its_verdict() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let v = run_model(
             "live_stayslow",
             2,
@@ -1886,6 +1893,7 @@ mod tests {
 
     #[test]
     fn repeated_successors_pair_with_their_slots() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let mut got = Vec::new();
         // slot 0 builds [1] twice; slot 1 builds [2] once and slot 2 three times, as
         // MultiLabel's A and B do; slot 3 builds [3]

@@ -16,6 +16,9 @@ use warpspec_interp::{Options, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{Dialect, wire};
 
 pub(crate) fn run(mut args: Gen) -> Result<()> {
+    // held until the generation ends, so an upgrade never replaces this warpspec while it
+    // writes the code cache
+    let pinned = crate::install::Pinned::acquire()?;
     let root = cache::root(args.cache_dir)?;
     let options = Options {
         libs: args.libs,
@@ -181,7 +184,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                 }
                 Target::Wscode => (
                     "wscode",
-                    cache::image(&root, &key, m, cache::Limits::environment()?)?
+                    cache::image(&pinned, &root, &key, m, cache::Limits::environment()?)?
                         .encode(key.bytes())
                         .map_err(|e| eyre!(e))?,
                 ),

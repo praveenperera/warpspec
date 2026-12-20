@@ -71,6 +71,7 @@ fn rows(r: &FinalReport) -> Vec<&str> {
         .alias
         .as_ref()
         .expect("an ALIAS on a printed trace")
+        .rows
         .iter()
         .map(|row| row.shown.text.as_str())
         .collect()

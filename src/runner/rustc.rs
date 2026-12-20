@@ -7,9 +7,11 @@
 //! built, and only the [`Runner`] a build returns can run, always for the request it was
 //! prepared for
 //!
-//! The runner names its one model by the request's model, the run's own identity, which the
-//! host finds it by: the child's claim is admitted against exactly the request the runner was
-//! prepared for and is never issued again under another name
+//! The runner names its one model by a label of the code it was built from
+//! ([`Source::label`]), so a runner kept in the cache answers every later run of the same code.
+//! Each run passes its own request, whose model is the run's own identity, beside the label
+//! (`EXIT_MODEL_ENV`): the child refuses a label its model does not carry, and its claim is
+//! admitted against exactly the request of the run that started it
 
 use std::fmt;
 use std::fs;
@@ -20,7 +22,7 @@ use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use sha2::{Digest, Sha256};
 use warpspec_abi::wire::claim::Request;
 use warpspec_gen::pipeline::{CompileTarget, CompiledPackage, ModelPurpose};
-use warpspec_host::HostExit;
+use warpspec_host::{EXIT_MODEL_ENV, HOST_VERSION, HostExit};
 use warpspec_lir::rust_emit::rust_str_lit;
 use warpspec_lir::{Blocker, RunnerSource, emit_runner};
 
@@ -28,7 +30,7 @@ use super::native::{Checks, Refusal};
 use super::runtime::Tree;
 
 /// The module the runner's one model is generated in; the host finds the model by the label
-/// `models!` gives it, the request's model
+/// `models!` gives it, the label of the code it was built from ([`Source::label`])
 const MODULE: &str = "user_spec";
 
 /// Why a package cannot become a standalone runner, found before any build starts
@@ -63,6 +65,7 @@ pub struct Source {
     request: Request,
     code: String,
     runtime: bool,
+    label: String,
 }
 
 /// The model file of `package`, emitted for `request`, or why it cannot run standalone
@@ -101,18 +104,81 @@ pub fn prepare(package: &CompiledPackage, request: &Request) -> Result<Source, R
         },
     )
     .map_err(Refused::Emit)?;
+    let runtime = module.meta.runtime;
     Ok(Source {
         request: request.clone(),
+        label: label(&emitted.code, runtime),
         code: emitted.code,
-        runtime: module.meta.runtime,
+        runtime,
     })
 }
 
+/// Names a runner's one model by everything that decides the runner built from it: the
+/// embedded runtime, whether the model calls it, the model's code and the host protocol
+fn label(code: &str, runtime: bool) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        Tree::hash().as_bytes(),
+        &[u8::from(runtime)],
+        code.as_bytes(),
+        &HOST_VERSION.to_le_bytes(),
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    format!("{:x}", hash.finalize())
+}
+
 impl Source {
-    /// Builds the runner under `work`, which holds the extracted runtime, the model's
-    /// directory and cargo's target directory; cargo's diagnostics are kept off stdout and
-    /// returned in the error of a failed build
+    /// The label the runner's one model carries, which names the code it was built from
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The runner already built from this source at `exe`, for this source's request
+    pub fn runner_at(&self, exe: PathBuf) -> Runner {
+        Runner {
+            request: self.request.clone(),
+            model: self.label.clone(),
+            exe,
+        }
+    }
+
+    /// Builds the runner under `work` and keeps it beside the model's files there
     pub fn build(&self, work: &Path) -> Result<Runner> {
+        self.build_into(work, |built, model_dir| {
+            let exe = model_dir.join(format!("runner{}", std::env::consts::EXE_SUFFIX));
+            let staged = model_dir.join(format!(".runner{}", std::env::consts::EXE_SUFFIX));
+            fs::copy(built, &staged).wrap_err("copy the runner")?;
+            fs::rename(&staged, &exe).wrap_err("store the runner")?;
+            Ok(exe)
+        })
+    }
+
+    /// Builds the runner under `work`, which holds the extracted runtime, the model's
+    /// directory and cargo's target directory, and hands the binary cargo built to `keep`,
+    /// beside the model's directory, while no other build can replace it; `keep` copies it
+    /// where the runner runs from and returns that path. Cargo's diagnostics are kept off
+    /// stdout and returned in the error of a failed build
+    pub fn build_into(
+        &self,
+        work: &Path,
+        keep: impl FnOnce(&Path, &Path) -> Result<PathBuf>,
+    ) -> Result<Runner> {
+        match self.build_or_reuse(work, || Ok(None), keep)? {
+            Built::Reused(runner) | Built::Compiled(runner) => Ok(runner),
+        }
+    }
+
+    /// [`Self::build_into`], but first asks `reuse`, under the build lock, for a runner
+    /// another build already kept, and builds nothing when there is one; the lock spans
+    /// `reuse`, the build and `keep`, so no other build under `work` runs between them
+    pub fn build_or_reuse(
+        &self,
+        work: &Path,
+        reuse: impl FnOnce() -> Result<Option<PathBuf>>,
+        keep: impl FnOnce(&Path, &Path) -> Result<PathBuf>,
+    ) -> Result<Built> {
         let work = std::path::absolute(work).wrap_err("resolve the work directory")?;
         let tree = Tree::extract(&work)?;
         let target = work.join("target");
@@ -128,7 +194,10 @@ impl Source {
             .open(target.join(".warpspec-runner.lock"))
             .wrap_err("open the build lock")?;
         lock.lock().wrap_err("take the build lock")?;
-        let model_dir = work.join("models").join(self.key());
+        if let Some(exe) = reuse()? {
+            return Ok(Built::Reused(self.runner_at(exe)));
+        }
+        let model_dir = work.join("models").join(&self.label);
         fs::create_dir_all(&model_dir)
             .wrap_err_with(|| format!("create {}", model_dir.display()))?;
         let model = model_dir.join("model.rs");
@@ -143,8 +212,8 @@ impl Source {
         fs::write(
             &list,
             format!(
-                "// written by warpspec for its standalone rustc runner\nmodels! {{\n    {MODULE} as {:?} => {}{runtime},\n}}\n",
-                self.request.model.as_str(),
+                "// written by warpspec for its standalone rustc runner\nmodels! {{\n    {MODULE} as {} => {}{runtime},\n}}\n",
+                rust_str_lit(&self.label),
                 rust_str_lit(model_lit)
             ),
         )
@@ -183,40 +252,27 @@ impl Source {
         }
         let built = built_executable(&String::from_utf8_lossy(&out.stdout), "warpspec-host")
             .ok_or_else(|| eyre!("cargo reported no warpspec-host executable"))?;
-        let exe = model_dir.join(format!("runner{}", std::env::consts::EXE_SUFFIX));
-        let staged = model_dir.join(format!(".runner{}", std::env::consts::EXE_SUFFIX));
-        fs::copy(&built, &staged).wrap_err("copy the runner")?;
-        fs::rename(&staged, &exe).wrap_err("store the runner")?;
+        let exe = keep(&built, &model_dir)?;
         drop(lock);
-        Ok(Runner {
-            request: self.request.clone(),
-            exe,
-        })
+        Ok(Built::Compiled(self.runner_at(exe)))
     }
+}
 
-    /// Names the model's directory by everything that decides the runner built in it
-    fn key(&self) -> String {
-        let mut hash = Sha256::new();
-        for part in [
-            Tree::hash().as_bytes(),
-            &[u8::from(self.runtime)],
-            self.code.as_bytes(),
-            self.request.model.as_str().as_bytes(),
-        ] {
-            hash.update((part.len() as u64).to_le_bytes());
-            hash.update(part);
-        }
-        hash.finalize()[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
+/// How [`Source::build_or_reuse`] came by its runner
+#[derive(Debug)]
+pub enum Built {
+    /// Another build had already kept it, so cargo never ran
+    Reused(Runner),
+    /// Cargo built it and `keep` kept it
+    Compiled(Runner),
 }
 
 /// A built runner, which answers only the request it was prepared for
 #[derive(Debug)]
 pub struct Runner {
     request: Request,
+    /// The label of the runner's one model ([`Source::label`])
+    model: String,
     exe: PathBuf,
 }
 
@@ -231,6 +287,11 @@ impl Runner {
         &self.request
     }
 
+    /// The label of the runner's one model, which each run names it by
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// Runs the request in `cwd` and admits the child's evidence: a child that fails is
     /// refused whatever it printed, and neither of its streams reaches this process's
     pub fn run(&self, cwd: &Path) -> Result<HostExit> {
@@ -241,7 +302,9 @@ impl Runner {
     pub fn run_with(&self, cwd: &Path, storage: &super::storage::Storage) -> Result<HostExit> {
         let mut cmd = Command::new(&self.exe);
         storage.configure(&mut cmd);
-        cmd.current_dir(cwd).stdin(Stdio::null());
+        cmd.current_dir(cwd)
+            .stdin(Stdio::null())
+            .env(EXIT_MODEL_ENV, &self.model);
         super::child(&self.request, &mut cmd)
     }
 }

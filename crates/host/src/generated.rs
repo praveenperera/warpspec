@@ -6768,6 +6768,10 @@ pub(crate) fn claim_refusal(
 
 /// Original generated search, without the standalone driver's diagnostic passes
 pub struct ClaimSearch<'a> {
+    /// The installed model the search runs, by name: the request's own model for a runner
+    /// built for one run, or the label a cached runner's one model carries
+    /// ([`crate::EXIT_MODEL_ENV`]); the claim still answers the request
+    pub model: &'a str,
     /// The model and search to run
     pub request: &'a warpspec_abi::wire::claim::Request,
     /// Limits and key representation for this run
@@ -6781,7 +6785,7 @@ impl WithModel for ClaimSearch<'_> {
         use warpspec_abi::wire::claim::{ExitClaim, Progress, SearchExit};
         let request = self.request;
         let meta = P::meta();
-        if request.words.get() != P::words() as u64 || request.model.as_str() != meta.name {
+        if request.words.get() != P::words() as u64 || self.model != meta.name {
             bail!("request does not identify the installed model");
         }
         let mut seen = Discoveries::<P>::new();
@@ -6827,6 +6831,7 @@ mod tests {
 
     #[test]
     fn decoder_failure_takes_precedence_over_visitor_output() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         use warpspec_trace::layout::DecodeError;
 
         let result = Visitor::decode(|visitor| {
@@ -6847,6 +6852,7 @@ mod tests {
 
     #[test]
     fn a_completed_recount_has_no_competing_property_failure() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         use warpspec_abi::wire::{Property, PropertyStatus};
         assert!(!PropertyStatus::placed_failure(&PropertyStatus::Ok.record()));
         let failure = PropertyStatus::PropertyViolated { kind: Property::Action, property: "Step".into() };
@@ -6855,6 +6861,7 @@ mod tests {
 
     #[test]
     fn an_empty_registry_names_no_model_and_refuses_every_name() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         struct Never;
         impl WithModel for Never {
             type Out = ();
@@ -6870,6 +6877,7 @@ mod tests {
 
     #[test]
     fn a_failure_past_the_replay_limit_stops_without_totals() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // the level's counts as it started are not TLC's at the failure, so the run stops with
         // a typed error the runner prints no totals for
         let e = check_level_stop::<pc_r2::Params>(ERR_DEADLOCK, 0, false, || StopReplay::TooLarge).unwrap_err();
@@ -6889,6 +6897,7 @@ mod tests {
 
     #[test]
     fn enabled_over_a_cut_short_append_stops_the_run() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // TLC finds Inv violated in the initial state, where ENABLED tests Len(Append(s, 1))
         // of a sequence at its cap; the checker cannot hold that value, so it stops rather
         // than evaluate ENABLED on the cut-short one and pass
@@ -6901,6 +6910,7 @@ mod tests {
 
     #[test]
     fn a_resumed_table_takes_the_load_the_search_would_fill_it_to() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // a 16-slot table beside 72 bytes of frontier cannot double within 230 bytes, so the
         // search fills it to 13 states before it spills: a checkpoint of 9 resumes in it
         let a = Auto { start: 16, max_slots: MAX_AUTO_SLOTS, ram: 230, dir: std::env::temp_dir() };
@@ -6926,6 +6936,7 @@ mod tests {
 
     #[test]
     fn chunks_cap_wide_entries_by_byte_budget_and_grow_first_chunk_on_demand() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type WideCand = ([u64; 512], u64, usize);
         const {
             assert!(Chunks::<u64>::LEN == 1 << 20);
@@ -7130,6 +7141,7 @@ mod tests {
 
     #[test]
     fn contains_within_probes_past_collisions_and_stops_at_empty_or_cap() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type M = FullTableMock<false, false, false, false>;
         let table = FpTable::new(4).unwrap();
         let fps = [10u64, 20, 30, 40];
@@ -7148,6 +7160,7 @@ mod tests {
 
     #[test]
     fn fixed_table_full_stops_breaks_outer_loop_for_symmetry_and_view() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let ck = CheckpointArgs::default();
         // SYMMETRY and VIEW stop on table full rather than expanding later states into deadlock
         for threads in [1, 4] {
@@ -7177,6 +7190,7 @@ mod tests {
 
     #[test]
     fn single_worker_full_table_replay_checks_dropped_states() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let ck = CheckpointArgs::default();
         // Plain model (not full_stops): (2, 0) is dropped after the 16-slot table fills and fails
         // Inv before (1, 1) deadlocks; single-worker replay must treat dropped states as new so
@@ -7210,6 +7224,7 @@ mod tests {
 
     #[test]
     fn single_worker_pending_grow_violation_outranks_later_deadlock() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         // Reproduces one-worker Room::Grow discovering an invariant violation in `part.pending`
         // after block 0's unpacked `whole` bytes temporarily blocked `TableRef::Unique::try_grow`:
         // parent 0 emits enough states to hit the 16-slot table's 1024-probe limit (deferring its
@@ -7239,6 +7254,7 @@ mod tests {
 
     #[test]
     fn sym_chunk_sink_budget_cap_stops_without_table_full_and_packed_iter_streams() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let mut seen = trace::FpSet::default();
         let mut sink = SymChunkSink::<FullTableMock<true, false, false, false>, _>::budgeted(|_| false, &mut seen, usize::MAX, 5);
         for y in 0..20u64 {
@@ -7433,6 +7449,7 @@ mod tests {
 
     #[test]
     fn wide_keys_keep_apart_states_whose_64_bit_fingerprints_collide() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let ck = CheckpointArgs::default();
         let auto = |start| Sizing::Auto(Auto { start, max_slots: MAX_AUTO_SLOTS, ram: 1 << 30, dir: std::env::temp_dir() });
         // a 64-bit run keeps one state of each colliding pair: the root and one child a level,
@@ -7452,6 +7469,7 @@ mod tests {
 
     #[test]
     fn wide_keys_reach_and_trace_a_violation_behind_a_collision() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let ck = CheckpointArgs::default();
         for threads in [1, 4] {
             // the 64-bit run keeps the even child of each pair, so it never meets the violation
@@ -7480,6 +7498,7 @@ mod tests {
     /// state it keeps apart, each pair of siblings two nodes rather than one
     #[test]
     fn a_wide_dump_names_each_state_it_keeps_apart() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let dot = std::env::temp_dir().join(format!("warpspec-wide-dump-{}.dot", std::process::id()));
         let args = GenArgs { model: None, lib: None, installed: false, inline: false, skip_liveness: true, no_deadlock: false, fp128: true, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: TraceArgs { trace: false, no_trace: true, trace_limit: 1 << 20, counterexample: false, max_set_size: TLC_MAX_SET_SIZE } };
         let diag = crate::explore::DiagArgs { dump_dot: Some(dot.clone()), ..Default::default() };
@@ -7497,6 +7516,7 @@ mod tests {
 
     #[test]
     fn a_wide_table_adds_each_key_once_across_racing_inserts() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         type M = Collide<false>;
         // 4096 keys in 2048 pairs sharing a low word, inserted twice over by 8 threads in
         // different orders into a table with room for 8192

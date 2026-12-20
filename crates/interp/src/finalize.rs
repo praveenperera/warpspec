@@ -47,6 +47,15 @@ pub struct DisplayRow {
     pub shown: ShownState,
 }
 
+/// The cfg's ALIAS and the row it gave each state of the printed trace
+#[derive(Clone, Debug, PartialEq)]
+pub struct AliasedTrace {
+    /// The operator the cfg's ALIAS names
+    pub name: String,
+    /// One row per printed state, in the trace's order
+    pub rows: Vec<DisplayRow>,
+}
+
 /// The rows of a printed trace, which only the printer's schedule pushes
 #[derive(Default)]
 pub(crate) struct Rows(pub(crate) Vec<DisplayRow>);
@@ -163,7 +172,7 @@ pub enum WitnessOutcome {
 pub struct Finalized {
     /// The ALIAS on each state of the printed trace TLC printed; none without an ALIAS or a
     /// trace
-    pub alias: Option<Vec<DisplayRow>>,
+    pub alias: Option<AliasedTrace>,
     pub witness: WitnessOutcome,
     pub postconditions: Postconditions,
     /// What they printed, among the trace's states and the checks, in TLC's order; the run's
@@ -780,7 +789,10 @@ impl Finalizers {
         (states, steps): (&[List<Value>], TraceSteps<'_>),
         counts: SearchCounts,
     ) -> R<Finalized> {
-        let alias = rows.filter(|_| self.has_alias()).map(|r| r.0);
+        let alias = rows.zip(self.alias.as_ref()).map(|(r, op)| AliasedTrace {
+            name: op.name.clone(),
+            rows: r.0,
+        });
         let none = || self.not_run();
         let (witness, postconditions) = match witness {
             WitnessEnd::Ready(ce) => {

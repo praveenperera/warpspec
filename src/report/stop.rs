@@ -21,6 +21,19 @@ pub(crate) fn usage(message: &str) {
     );
 }
 
+/// A check stopped before it began because its warpspec could not be pinned
+pub(super) fn pin(output: &Output, e: &crate::install::PinError) -> ExitCode {
+    publish(
+        output,
+        StopKind::Usage,
+        None,
+        &e.message(),
+        e.hint(),
+        &[],
+        Evidence::None,
+    )
+}
+
 pub(super) fn show(
     output: &Output,
     stop: Stop,

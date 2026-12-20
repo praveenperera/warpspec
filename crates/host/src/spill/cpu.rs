@@ -752,6 +752,7 @@ mod tests {
 
     #[test]
     fn a_level_table_one_states_successors_overflow_grows_and_keeps_the_counts() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let want = tiny::<lm_c6::Params>(1 << 16, false, "grow-lm-fixed").expect("lm_c6 holds");
         assert_eq!(want, (724_274, 2_729_079, 61));
         assert_eq!(tiny::<lm_c6::Params>(2, true, "grow-lm-tiny").expect("lm_c6 holds"), want);
@@ -762,6 +763,7 @@ mod tests {
 
     #[test]
     fn a_violation_among_one_states_overflowing_successors_is_found() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let want = stopped(tiny::<trace_diehard::Params>(1 << 16, false, "grow-dh-fixed"));
         assert!(matches!(want.cause, Cause::Invariant { .. }), "{:?}", want.cause);
         let got = stopped(tiny::<trace_diehard::Params>(2, true, "grow-dh-tiny"));
@@ -777,6 +779,7 @@ mod tests {
 
     #[test]
     fn grow_hot_never_exceeds_simultaneous_old_plus_new_room() {
+        let _runtime = crate::rt::test_support::runtime_alone();
         let bucket = cset::WORDS as u64 * 8;
         // room for 128 buckets total: starting at 32 buckets, doubling to 64 fits (32 + 64 <= 128),
         // then doubling from 64 to 128 would need 64 + 128 = 192 > 128, so grow_hot refuses

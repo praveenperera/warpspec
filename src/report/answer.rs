@@ -17,6 +17,8 @@ pub struct Answer {
     notes: Vec<String>,
     post: Postconditions,
     post_prints: Vec<Vec<String>>,
+    /// The cfg's ALIAS when the printed trace went through it
+    alias: Option<String>,
 }
 impl Answer {
     pub fn settled(r: StartupReport) -> Self {
@@ -28,6 +30,7 @@ impl Answer {
             notes: r.notes,
             post: Postconditions::NotRun,
             post_prints: vec![],
+            alias: None,
         }
     }
     pub fn finished(result: FinalReport) -> Self {
@@ -45,9 +48,10 @@ impl Answer {
                 r.prints.push(line.clone())
             }
         }
-        if let Some(rows) = result.finalized.alias {
-            apply_alias(&mut r.verdict, r.trace.as_mut(), rows);
-        }
+        let alias = result.finalized.alias.map(|aliased| {
+            apply_alias(&mut r.verdict, r.trace.as_mut(), aliased.rows);
+            aliased.name
+        });
         Self {
             stats: closing_stats(&r.verdict, r.stats),
             verdict: r.verdict,
@@ -56,6 +60,7 @@ impl Answer {
             notes: r.notes,
             post: result.finalized.postconditions,
             post_prints,
+            alias,
         }
     }
 }
@@ -377,12 +382,19 @@ impl Answer {
         let no_trace = output.no_trace;
         if output.json {
             let mut out = output.envelope(result, code, &a.prints);
+            out["cache"] = output.cache_entry();
             out["notes"]
                 .as_array_mut()
                 .unwrap()
                 .extend(a.notes.into_iter().map(Value::String));
             if let Some(post) = post {
                 out["postcondition"] = post;
+            }
+            if let Some(name) = &a.alias {
+                // the interpreter shows every printed state through the ALIAS, with TLC's
+                // `_ALIASEvalError` where its evaluation failed, or refuses the check, so no
+                // state prints unaliased and there is nothing to warn of
+                out["alias"] = json!({"name":name,"error":null,"warnings":[]});
             }
             if let Some(s) = &a.stats {
                 out["stats"] = stats(s);

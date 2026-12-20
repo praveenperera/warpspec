@@ -15,7 +15,6 @@ mod settled;
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::process::Command;
 
 use runner::runtime::Tree;
 use runner::rustc::{self, Refused};
@@ -277,7 +276,9 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
 }
 
 /// A runner built for a four-state ring, a model of its own, inside its own work directory,
-/// under `model` when given or else the run's own identity, which each startup numbers anew
+/// for a request under `model` when given or else the run's own identity, which each startup
+/// numbers anew
+#[cfg(unix)]
 fn ring_runner(work: &Path, dir: &Path, model: Option<&Request>) -> rustc::Runner {
     let fixture = dir.join("Ring.tla");
     let config = dir.join("Ring.cfg");
@@ -319,16 +320,21 @@ fn ring_runner(work: &Path, dir: &Path, model: Option<&Request>) -> rustc::Runne
 #[test]
 fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
     let work = work_dir();
     let dir = tempfile::tempdir().unwrap();
     let runner = ring_runner(work.path(), dir.path(), None);
     let request = serde_json::to_string(runner.request()).unwrap();
     // the runner's own answer, as a passing run prints it
     let good = runner.run(dir.path()).unwrap();
-    let answered = Command::new(runner.path())
-        .env(warpspec_host::EXIT_REQUEST_ENV, &request)
-        .output()
-        .unwrap();
+    let answer = |model: &str, request: &str| {
+        Command::new(runner.path())
+            .env(warpspec_host::EXIT_REQUEST_ENV, request)
+            .env(warpspec_host::EXIT_MODEL_ENV, model)
+            .output()
+            .unwrap()
+    };
+    let answered = answer(runner.model(), &request);
     assert!(answered.status.success());
     assert_eq!(answered.stdout, good.encode().unwrap());
     assert_eq!(good.claim().request(), runner.request());
@@ -336,25 +342,41 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     // an exit request takes no arguments: the runner refuses them and prints no claim
     let refused = Command::new(runner.path())
         .env(warpspec_host::EXIT_REQUEST_ENV, &request)
+        .env(warpspec_host::EXIT_MODEL_ENV, runner.model())
         .arg("check")
         .output()
         .unwrap();
     assert!(!refused.status.success());
     assert!(refused.stdout.is_empty());
-    // the child answers only for the model it was built with
+    // the child answers only for the model it was built with, named by its label: neither the
+    // request's identity nor another label names it
+    for model in [runner.request().model.as_str(), "Ring"] {
+        let identity = answer(model, &request);
+        assert!(!identity.status.success(), "{model}");
+        assert!(identity.stdout.is_empty(), "{model}");
+    }
+    let unnamed = Command::new(runner.path())
+        .env(warpspec_host::EXIT_REQUEST_ENV, &request)
+        .output()
+        .unwrap();
+    assert!(!unnamed.status.success());
+    assert!(unnamed.stdout.is_empty());
+    // a run of another identity gets a claim bound to its own request from the same runner
     let other = Request {
         model: "Ring".to_owned().try_into().unwrap(),
         ..runner.request().clone()
     };
-    let identity = Command::new(runner.path())
-        .env(
-            warpspec_host::EXIT_REQUEST_ENV,
-            serde_json::to_string(&other).unwrap(),
+    let theirs = answer(runner.model(), &serde_json::to_string(&other).unwrap());
+    assert!(theirs.status.success());
+    let theirs = runner::receive(&other, &theirs.stdout).unwrap();
+    assert_eq!(theirs.claim().request(), &other);
+    assert!(
+        runner::receive(
+            runner.request(),
+            &answer(runner.model(), &serde_json::to_string(&other).unwrap()).stdout
         )
-        .output()
-        .unwrap();
-    assert!(!identity.status.success());
-    assert!(identity.stdout.is_empty());
+        .is_err()
+    );
 
     // the runner damaged into one that prints the same complete claim and then fails
     let original = dir.path().join("original-runner");
@@ -365,10 +387,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     )
     .unwrap();
     fs::set_permissions(runner.path(), fs::Permissions::from_mode(0o755)).unwrap();
-    let damaged = Command::new(runner.path())
-        .env(warpspec_host::EXIT_REQUEST_ENV, &request)
-        .output()
-        .unwrap();
+    let damaged = answer(runner.model(), &request);
     assert_eq!(damaged.status.code(), Some(1));
     assert_eq!(damaged.stdout, answered.stdout);
     assert!(runner.run(dir.path()).is_err());
