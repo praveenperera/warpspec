@@ -2,23 +2,29 @@
 //! of real system states (JSON Lines or JSON array, flat or envelope, full or partial) is a
 //! behavior of a spec, emitting the exact JSON schema that `src/conform.rs` deserializes.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
-use serde_json::{Map, Value as Json, json};
+use serde_json::{Value as Json, json};
+use warpspec_abi::wire::observe::{
+    Actual, FalsePredicate, LogError, Observation as Obs, RawLog, first_action_note,
+    mixed_violation_note, undecidable_note,
+};
+use warpspec_sema::hir::{Expr, ExprKind};
 
 use crate::action::{Sink, Succ, enumerate_init, enumerate_named};
-use crate::check::{Limits, Stop};
-use crate::diag::next_action_names;
+use crate::check::{Breach, Checks, InModel, Limits, Stop, Verdict, first_invariant};
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine, St, Stage};
+use crate::eval::{Machine, St, Stage};
+use crate::fingerprint::{self, State};
 use crate::load::Program;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
+use crate::par::{expr_reaches_pred, ops_reaching_pred};
 use crate::render::show_state;
-use crate::startup::{Prepared, StartupFail, check_assumptions, prepare};
+use crate::startup::{Begun, Started, run_startup};
 use crate::value::{Budget, Value};
 
 fn hash_state(vals: &[Value]) -> u64 {
@@ -36,8 +42,8 @@ fn hash_state_level(vals: &[Value], level: u64) -> u64 {
 
 /// Options for tier-0 trace conformance.
 #[derive(Clone, Debug)]
-pub struct ConformOptions {
-    pub log_text: String,
+pub struct ConformOptions<L = String> {
+    pub log_text: L,
     pub hidden: u32,
     pub stutter: bool,
     pub invariants: bool,
@@ -55,12 +61,32 @@ pub enum ConformStop {
     Stop(Stop),
 }
 
-struct Obs {
-    line: u64,
-    /// `(var_index, expected_json)`
-    vars: Vec<(usize, Json)>,
-    raw_vars: Map<String, Json>,
-    action: Option<String>,
+impl ConformStop {
+    /// Explain a verdict reached before there was a model to match
+    pub fn settled(verdict: Verdict) -> Self {
+        let message = match verdict {
+            Verdict::Assumption { message } | Verdict::SpecError { message } => message,
+            Verdict::TemporalError { property, failure } => format!("{property}: {failure}"),
+            Verdict::Passed
+            | Verdict::Violated { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::Continued(_) => {
+                return Self::Stop(Stop::Unsupported(
+                    "startup returned a search verdict before matching the log".into(),
+                ));
+            }
+        };
+        Self::Stop(Stop::Spec(message))
+    }
 }
 
 #[derive(Clone)]
@@ -69,23 +95,24 @@ struct Node {
     parent: Option<usize>,
     action: String,
     call: Option<String>,
-    line: Option<u64>,
+    line: Option<usize>,
 }
 
 #[derive(Clone)]
 struct Failed {
     node: usize,
-    obs_line: u64,
-    kind: &'static str,
+    obs_line: usize,
+    kind: FalsePredicate,
     name: String,
 }
 
+#[derive(Clone)]
 struct FrontierEntry {
     state: Vec<Value>,
     level: u64,
     clean: Option<usize>,
     violated: Option<(usize, Failed)>,
-    failures: Vec<(&'static str, String)>,
+    failures: Vec<(FalsePredicate, String)>,
 }
 
 impl FrontierEntry {
@@ -104,18 +131,56 @@ pub(crate) fn run<'p>(
     limits: Limits,
     stack: usize,
 ) -> Result<Json, ConformStop> {
-    if prog.possible {
-        return Err(ConformStop::Stop(Stop::Unsupported(
-            "the cfg's _POSSIBLE".into(),
-        )));
-    }
     let start = Instant::now();
     let cutoff = crate::value::Cutoff {
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
         cancel: limits.cancel.clone(),
     };
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
-    let r = run_inner(&m, prog, opts, start);
+    let started = match run_startup(&m, &mut Vec::new()).map_err(ConformStop::Stop)? {
+        Begun::Searching(started) => started,
+        Begun::Settled { verdict, .. } => return Err(ConformStop::settled(verdict)),
+    };
+    let options = ConformOptions {
+        log_text: RawLog::parse(&opts.log_text)?,
+        hidden: opts.hidden,
+        stutter: opts.stutter,
+        invariants: opts.invariants,
+        max_frontier: opts.max_frontier,
+        nearest: opts.nearest,
+        behavior: opts.behavior,
+    };
+    run_started(&m, *started, &options, &limits)
+}
+
+/// Why matching cannot answer for this program, decided from the program alone so every
+/// backend refuses it before matching, whether or not the walk would reach the construct
+pub(crate) fn refusal(prog: &Program) -> Result<(), ConformStop> {
+    let unsupported = |what: &str| Err(ConformStop::Stop(Stop::Unsupported(what.into())));
+    // the walk checks no `_POSSIBLE` witness, which TLC reports on after its search
+    if prog.possible {
+        return unsupported("the cfg's _POSSIBLE");
+    }
+    // the walk keeps no behavior prefix per state, so `Trace` would show only the current one
+    if prog.uses_trace {
+        return unsupported("conform does not support TLCExt!Trace");
+    }
+    // the walk keeps no seen-state set, which `PickSuccessor` reads
+    if prog.uses_pick_successor {
+        return unsupported("conform does not support TLCExt!PickSuccessor");
+    }
+    Ok(())
+}
+
+pub(crate) fn run_started<'a>(
+    m: &Machine<'a>,
+    started: Started<'a>,
+    opts: &ConformOptions<RawLog>,
+    limits: &Limits,
+) -> Result<Json, ConformStop> {
+    // every entry to matching comes through here, so what it cannot answer is refused here
+    refusal(m.prog)?;
+    let r = walk(m, started, opts, Instant::now());
     if let Some(why) = m.memory.stopped() {
         return Err(ConformStop::Stop(Stop::Memory(why)));
     }
@@ -127,50 +192,37 @@ pub(crate) fn run<'p>(
     })
 }
 
-fn run_inner<'a>(
+/// Match observations on the machine that evaluated the configuration and assumptions
+fn walk<'a>(
     m: &Machine<'a>,
-    prog: &'a Program,
-    opts: &ConformOptions,
+    started: Started<'a>,
+    opts: &ConformOptions<RawLog>,
     start: Instant,
 ) -> Result<Json, ConformStop> {
+    let prog = m.prog;
     let gate = Some(&m.memory);
-    let Prepared {
+    let Started {
         init: init_expr,
         props,
-    } = prepare(m).map_err(|e| {
-        ConformStop::Stop(match e {
-            StartupFail::Stop(s) => s,
-            StartupFail::ActionSplit(m) => Stop::Unsupported(m),
-            StartupFail::SubscriptCycle => {
-                Stop::Unsupported(crate::TableauError::STACK_OVERFLOW.into())
-            }
-            StartupFail::Temporal { error, .. } => Stop::Unsupported(error.to_string()),
+        plan: temporal_plan,
+        perms,
+        ..
+    } = started;
+    let actions = m
+        .actions
+        .get()
+        .expect("actions split at startup")
+        .iter()
+        .map(|a| {
+            a.act
+                .label()
+                .call()
+                .unwrap_or_else(|| a.act.name.to_string())
         })
-    })?;
-    let temporal_plan = if opts.invariants && !props.temporal.is_empty() {
-        crate::live::Plan::new(m, &props.temporal).map_err(|e| {
-            ConformStop::Stop(match e {
-                crate::live::PlanError::Fault(Fault::MaybeEval(w)) => Stop::MaybeEval(w),
-                crate::live::PlanError::Fault(Fault::Unsupported(w)) => Stop::Unsupported(w),
-                crate::live::PlanError::Fault(other) => {
-                    Stop::Unsupported(other.message().to_string())
-                }
-                crate::live::PlanError::Temporal { error, .. } => {
-                    Stop::Unsupported(error.to_string())
-                }
-            })
-        })?
-    } else {
-        None
-    };
-
-    if let Some(message) = check_assumptions(m).map_err(ConformStop::Stop)? {
-        return Err(ConformStop::Stop(Stop::Unsupported(format!(
-            "assumption failed: {message}"
-        ))));
-    }
-    let known_actions = next_action_names(m);
-    let steps = parse_and_resolve(&opts.log_text, &prog.hir.vars, &known_actions)?;
+        .collect::<Vec<_>>();
+    let vars = prog.hir.vars.iter().map(String::as_str).collect::<Vec<_>>();
+    let actions = actions.iter().map(String::as_str).collect::<Vec<_>>();
+    let steps = opts.log_text.resolve(&vars, &actions)?.steps;
     let observations = steps.len() as u64;
 
     let checked_invs: Vec<String> = if opts.invariants {
@@ -199,13 +251,35 @@ fn run_inner<'a>(
         names
     };
 
-    let mut notes: Vec<String> = Vec::new();
-    if steps[0].action.is_some() {
-        notes.push(format!(
-            "log line {} names an action, which is not checked against Init",
-            steps[0].line
-        ));
-    }
+    let mut notes: Vec<String> = first_action_note(&steps[0]).into_iter().collect();
+
+    // only the full prepared state can answer observations, even under VIEW or SYMMETRY
+    let prepare = |t: Succ<'_>, known: &Known, source: Option<(&[Value], u64)>, level| {
+        m.with_levels(level, None, || -> R<Option<Vec<Value>>> {
+            m.budget().tick()?;
+            let parent = source.map(|(s, _)| s);
+            match m
+                .judge(parent, t.st(), level, known, Checks::All)
+                .map_err(|(_, f)| f)?
+            {
+                InModel::NotBoolean(_, why) => Err(Fault::eval(why)),
+                InModel::Pruned => {
+                    // a pruned state cannot witness a violation, but TLC still runs its checks
+                    if opts.invariants {
+                        check_predicates(m, &props, source, t.st(), level)?;
+                    }
+                    Ok(None)
+                }
+                InModel::Kept => {
+                    let key = fingerprint::state_key(m, prog, &perms, State::Held(t), level)?;
+                    Ok(Some(match key.state {
+                        Some(state) => state.to_vec(),
+                        None => t.iter().cloned().collect(),
+                    }))
+                }
+            }
+        })
+    };
 
     // Stream Init states kept by CONSTRAINT, deduplicated through budgeted containers,
     // matching observation 0 and enforcing --max-frontier while enumerating.
@@ -221,12 +295,10 @@ fn run_inner<'a>(
     m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
-        let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
-            m.budget().tick()?;
-            let vals: Vec<Value> = t.iter().cloned().collect();
-            if !state_kept(m, prog, None, &vals, 1)? {
+        let mut emit = |t: Succ<'_>, _act: &crate::action::Act, known: &Known| {
+            let Some(vals) = prepare(t, known, None, 1)? else {
                 return Ok(true);
-            }
+            };
             let h = hash_state(&vals);
             if init_seen_table
                 .find(h, |&idx| init_seen_states[idx] == vals)
@@ -245,7 +317,7 @@ fn run_inner<'a>(
             init_seen_table.insert_unique(h, idx, |&i| hash_state(&init_seen_states[i]));
             init_count += 1;
 
-            if matches_obs(&vals, first, m.budget()) {
+            if matches_obs(&vals, first, m.budget())? {
                 if !init_missed.is_empty() {
                     init_missed.clear();
                 }
@@ -269,7 +341,7 @@ fn run_inner<'a>(
                     || "conformance trace nodes".into(),
                 )?;
                 let fail = if opts.invariants {
-                    check_init_state(m, &props, temporal_plan.as_ref(), &vals, 1)?
+                    check_init_state(m, &props, temporal_plan.as_ref(), &vals)?
                 } else {
                     None
                 };
@@ -303,7 +375,7 @@ fn run_inner<'a>(
             }
             Ok(true)
         };
-        let mut sink = Sink::new(&mut emit);
+        let mut sink = Sink::Succ(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
     m.enter_stage(Stage::Search);
@@ -347,10 +419,7 @@ fn run_inner<'a>(
                 "verdict": "init_mismatch",
                 "mismatch": {
                     "line": first.line,
-                    "expected": {
-                        "vars": first.raw_vars,
-                        "action": first.action,
-                    },
+                    "expected": first.expected(&prog.hir.vars),
                     "nearest": nearest,
                     "init_states": init_count,
                 }
@@ -361,6 +430,12 @@ fn run_inner<'a>(
 
     let mut frontier_max = frontier.len() as u64;
     if frontier.iter().all(|e| e.clean.is_none()) {
+        if let Some(note) = mixed_failures(
+            &frontier,
+            nodes[frontier[0].rep_node()].line.expect("matched state"),
+        ) {
+            notes.push(note);
+        }
         let (_, f) = frontier[0].violated.as_ref().expect("violated entry");
         let trace = build_trace(prog, nodes.as_slice(), f.node)
             .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
@@ -391,7 +466,16 @@ fn run_inner<'a>(
     }
 
     let mut matched: u64 = 1;
-    let mut prev_line: u64 = first.line;
+    let mut prev_line: usize = first.line;
+    // like the compiled matcher, distinguish levels only when a runtime
+    // operator can observe how a state was reached
+    let runtime = |e: &Expr| matches!(&e.kind, ExprKind::Builtin(op, _) if op.impure());
+    let ops = ops_reaching_pred(prog.hir.ops.defs(), &runtime);
+    let track_level = prog
+        .plan
+        .checked_exprs()
+        .chain(prog.prop_parts.iter().map(|p| p.expr()))
+        .any(|e| expr_reaches_pred(e, &ops, &runtime));
 
     for obs in steps.iter().skip(1) {
         let mut next_map: BudgetedTable<usize> = BudgetedTable::new();
@@ -403,7 +487,10 @@ fn run_inner<'a>(
         if opts.stutter {
             for fe in frontier.iter() {
                 let action_ok = obs.action.is_none();
-                if action_ok && matches_obs(&fe.state, obs, m.budget()) {
+                if action_ok
+                    && matches_obs(&fe.state, obs, m.budget())
+                        .map_err(|e| ConformStop::Stop(crate::check::stop(e)))?
+                {
                     if !candidates.is_empty() {
                         candidates.clear();
                     }
@@ -422,11 +509,12 @@ fn run_inner<'a>(
                             obs.line, opts.max_frontier
                         ))));
                     }
-                } else if next_frontier.is_empty() {
+                } else if next_frontier.is_empty() && opts.nearest > 0 {
                     candidates
                         .push(
                             RawCandidate {
                                 state: fe.state.clone(),
+                                level: fe.level,
                                 action: "Stuttering".to_string(),
                                 call: None,
                                 action_matches: action_ok,
@@ -445,111 +533,96 @@ fn run_inner<'a>(
             }
         }
 
-        // 2. Hidden steps (0..=opts.hidden) followed by 1 logged step of Next.
-        #[derive(Clone)]
-        struct HiddenEntry {
-            state: Vec<Value>,
-            level: u64,
-            clean: Option<usize>,
-            violated: Option<(usize, Failed)>,
-            failures: Vec<(&'static str, String)>,
+        // collect steps in depth order before checking them. A dead end must not
+        // change a register read by the checks on a matching path
+        struct Source {
+            entry: FrontierEntry,
+            useful: bool,
             steps: Vec<String>,
             from_node: usize,
         }
 
-        let mut layer: BudgetedVec<HiddenEntry> = BudgetedVec::new();
-        for fe in frontier.iter() {
-            layer
-                .push(
-                    HiddenEntry {
-                        state: fe.state.clone(),
-                        level: fe.level,
-                        clean: fe.clean,
-                        violated: fe.violated.clone(),
-                        failures: fe.failures.clone(),
-                        steps: Vec::new(),
-                        from_node: fe.rep_node(),
-                    },
-                    gate,
-                    || "conformance hidden layer".into(),
-                )
-                .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+        struct Edge {
+            from: usize,
+            hidden: Option<usize>,
+            matched: Option<usize>,
+            action: String,
+            call: Option<String>,
         }
 
-        for h in 0..=opts.hidden {
-            let mut next_hidden_map: BudgetedTable<usize> = BudgetedTable::new();
-            let mut next_hidden: BudgetedVec<HiddenEntry> = BudgetedVec::new();
+        let mut sources = BudgetedVec::new();
+        let mut edges = BudgetedVec::new();
+        for entry in frontier.iter() {
+            sources.push(
+                Source {
+                    entry: entry.clone(),
+                    useful: false,
+                    steps: Vec::new(),
+                    from_node: entry.rep_node(),
+                },
+                gate,
+                || "conformance sources".into(),
+            )?;
+        }
 
-            for src in layer.iter() {
-                buf.iter_mut().for_each(|x| *x = None);
-                m.level.set(src.level);
-                let mut step_limit_stop: Option<String> = None;
-                let res = {
-                    let mut emit = |t: Succ<'_>, act: &crate::action::Act, _known: &Known| {
-                        m.budget().tick()?;
-                        explored += 1;
-                        let st: Vec<Value> = t.iter().cloned().collect();
-                        if !state_kept(m, prog, Some(&src.state), &st, src.level + 1)? {
-                            return Ok(true);
+        let mut layer = 0..sources.len();
+        for depth in 0..=opts.hidden {
+            if layer.is_empty() {
+                break;
+            }
+            let mut hidden_map: BudgetedTable<usize> = BudgetedTable::new();
+            let start = sources.len();
+            for from in layer {
+                let src = sources[from].entry.state.clone();
+                let level = sources[from].entry.level;
+                buf.fill(None);
+                m.level.set(level);
+                let mut limit = None;
+                let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| {
+                    explored = explored
+                        .checked_add(1)
+                        .ok_or_else(|| Fault::unsupported("successor count overflow"))?;
+                    let next = if track_level {
+                        level
+                            .checked_add(1)
+                            .ok_or_else(|| Fault::unsupported("level overflow"))?
+                    } else {
+                        level
+                    };
+                    let Some(st) = prepare(t, known, Some((&src, level)), next)? else {
+                        return Ok(true);
+                    };
+                    let label = act.label();
+                    let action = label.name.to_string();
+                    let call = label.call();
+                    let action_matches = obs
+                        .action
+                        .as_ref()
+                        .is_none_or(|a| a.slots.iter().any(|&k| u64::from(k) == act.split()));
+                    let matched = if action_matches && matches_obs(&st, obs, m.budget())? {
+                        candidates.clear();
+                        let i = destination(&st, next, &mut next_map, &mut next_frontier, gate)?;
+                        if next_frontier.len() as u64 > opts.max_frontier {
+                            limit = Some(format!(
+                                "log line {} matched more than --max-frontier ({}) states",
+                                obs.line, opts.max_frontier
+                            ));
+                            return Ok(false);
                         }
-                        let label = act.label();
-                        let act_name = label.name.to_string();
-                        let call = label.call();
-                        let step_fail = if opts.invariants {
-                            check_step_and_state(
-                                m,
-                                &props,
-                                &src.state,
-                                &st,
-                                src.level,
-                                src.level + 1,
-                            )?
-                        } else {
-                            None
-                        };
-
-                        // A) Try matching this step directly against `obs`.
-                        let action_ok = obs
-                            .action
-                            .as_deref()
-                            .is_none_or(|want| action_matches(want, &act_name, call.as_deref()));
-                        if action_ok && matches_obs(&st, obs, m.budget()) {
-                            if !candidates.is_empty() {
-                                candidates.clear();
-                            }
-                            admit_match(
-                                src.clean,
-                                src.violated.as_ref(),
-                                &src.failures,
-                                &st,
-                                src.level + 1,
-                                &act_name,
-                                call.clone(),
-                                obs.line,
-                                step_fail.clone(),
-                                &mut nodes,
-                                &mut next_map,
-                                &mut next_frontier,
-                                gate,
-                            )?;
-                            if (next_frontier.len() as u64) > opts.max_frontier {
-                                step_limit_stop = Some(format!(
-                                    "log line {} matched more than --max-frontier ({}) states",
-                                    obs.line, opts.max_frontier
-                                ));
-                                return Ok(false);
-                            }
-                        } else if next_frontier.is_empty() {
-                            let mut cand_steps = src.steps.clone();
-                            cand_steps.push(call.clone().unwrap_or_else(|| act_name.clone()));
+                        Some(i)
+                    } else {
+                        if next_frontier.is_empty() && opts.nearest > 0 {
+                            let mut steps = sources[from].steps.clone();
+                            steps.push(call.clone().unwrap_or_else(|| action.clone()));
                             candidates.push(
                                 RawCandidate {
                                     state: st.clone(),
-                                    action: act_name.clone(),
+                                    level: next,
+                                    action: action.clone(),
                                     call: call.clone(),
-                                    action_matches: action_ok,
-                                    steps: cand_steps,
-                                    from_node: src.from_node,
+                                    action_matches,
+                                    steps,
+                                    from_node: sources[from].from_node,
                                     from_line: prev_line,
                                     is_stutter: false,
                                 },
@@ -557,91 +630,65 @@ fn run_inner<'a>(
                                 || "conformance mismatch candidates".into(),
                             )?;
                         }
-
-                        // B) If more hidden steps are allowed, carry into next hidden layer.
-                        if h < opts.hidden {
-                            let mut hsteps = src.steps.clone();
-                            hsteps.push(call.clone().unwrap_or_else(|| act_name.clone()));
-                            let next_lvl = src.level + 1;
-                            let AdvancedPaths {
-                                clean: new_clean,
-                                violated: new_viol,
-                                failures: new_fails,
-                            } = advance_paths(
-                                src.clean,
-                                src.violated.as_ref(),
-                                &src.failures,
-                                &st,
-                                &act_name,
-                                call,
-                                None,
-                                obs.line,
-                                step_fail,
-                                &mut nodes,
-                                gate,
-                            )?;
-                            let hh = hash_state_level(&st, next_lvl);
-                            if let Some(&idx) = next_hidden_map.find(hh, |&i| {
-                                next_hidden[i].level == next_lvl && next_hidden[i].state == st
-                            }) {
-                                let existing = &mut next_hidden[idx];
-                                if existing.clean.is_none() {
-                                    existing.clean = new_clean;
-                                }
-                                if existing.violated.is_none() {
-                                    existing.violated = new_viol;
-                                }
-                                for nf in new_fails {
-                                    if !existing.failures.contains(&nf) {
-                                        existing.failures.push(nf);
-                                    }
-                                }
-                            } else {
-                                if (next_hidden.len() as u64) >= opts.max_frontier {
-                                    step_limit_stop = Some(format!(
-                                        "hidden step {} before log line {} exceeded --max-frontier ({}) states",
-                                        h + 1,
-                                        obs.line,
-                                        opts.max_frontier
-                                    ));
-                                    return Ok(false);
-                                }
-                                let idx = next_hidden.len();
-                                next_hidden.push(
-                                    HiddenEntry {
-                                        state: st,
-                                        level: next_lvl,
-                                        clean: new_clean,
-                                        violated: new_viol,
-                                        failures: new_fails,
-                                        steps: hsteps,
-                                        from_node: src.from_node,
-                                    },
-                                    gate,
-                                    || "conformance hidden layer".into(),
-                                )?;
-                                next_hidden_map.reserve(
-                                    1,
-                                    |&i| {
-                                        hash_state_level(
-                                            &next_hidden[i].state,
-                                            next_hidden[i].level,
-                                        )
-                                    },
-                                    gate,
-                                    || "conformance hidden index".into(),
-                                )?;
-                                next_hidden_map.insert_unique(hh, idx, |&i| {
-                                    hash_state_level(&next_hidden[i].state, next_hidden[i].level)
-                                });
-                            }
-                        }
-                        Ok(true)
+                        None
                     };
-                    let mut sink = Sink::new(&mut emit);
-                    enumerate_named(m, &src.state, &mut buf, &mut sink)
+                    let hidden = if depth < opts.hidden {
+                        let hash = hash_state_level(&st, next);
+                        if let Some(&i) = hidden_map.find(hash, |&i| {
+                            sources[i].entry.level == next && sources[i].entry.state == st
+                        }) {
+                            Some(i)
+                        } else {
+                            if (sources.len() - start) as u64 >= opts.max_frontier {
+                                limit = Some(format!(
+                                    "hidden step {} before log line {} exceeded --max-frontier ({}) states",
+                                    depth + 1,
+                                    obs.line,
+                                    opts.max_frontier
+                                ));
+                                return Ok(false);
+                            }
+                            let i = sources.len();
+                            let mut steps = sources[from].steps.clone();
+                            steps.push(call.clone().unwrap_or_else(|| action.clone()));
+                            sources.push(
+                                Source {
+                                    entry: FrontierEntry::pending(st, next),
+                                    useful: false,
+                                    steps,
+                                    from_node: sources[from].from_node,
+                                },
+                                gate,
+                                || "conformance hidden states".into(),
+                            )?;
+                            let key = |&i: &usize| {
+                                hash_state_level(&sources[i].entry.state, sources[i].entry.level)
+                            };
+                            hidden_map
+                                .reserve(1, key, gate, || "conformance hidden index".into())?;
+                            hidden_map.insert_unique(hash, i, key);
+                            Some(i)
+                        }
+                    } else {
+                        None
+                    };
+                    if matched.is_some() || hidden.is_some() {
+                        edges.push(
+                            Edge {
+                                from,
+                                hidden,
+                                matched,
+                                action,
+                                call,
+                            },
+                            gate,
+                            || "conformance edges".into(),
+                        )?;
+                    }
+                    Ok(true)
                 };
-                if let Err(e) = res {
+                let mut sink = Sink::Succ(&mut emit);
+                if let Err(e) = enumerate_named(m, &src, &mut buf, &mut sink) {
                     return Err(match e.fault {
                         f if f.is_refusal() => ConformStop::Stop(crate::check::stop(f)),
                         f => ConformStop::Stop(Stop::Unsupported(format!(
@@ -651,11 +698,65 @@ fn run_inner<'a>(
                         ))),
                     });
                 }
-                if let Some(why) = step_limit_stop {
+                if let Some(why) = limit {
                     return Err(ConformStop::Stop(Stop::Limit(why)));
                 }
             }
-            layer = next_hidden;
+            layer = start..sources.len();
+        }
+
+        // mark the ancestors of all matches, then evaluate each useful edge once,
+        // even when it is both a hidden and an observed step
+        for edge in edges.iter().rev() {
+            if edge.matched.is_some() || edge.hidden.is_some_and(|i| sources[i].useful) {
+                sources[edge.from].useful = true;
+            }
+        }
+        for edge in edges.iter() {
+            let hidden = edge.hidden.filter(|&i| sources[i].useful);
+            let src = &sources[edge.from].entry;
+            let dst = match (edge.matched, hidden) {
+                (Some(i), _) => &next_frontier[i],
+                (_, Some(i)) => &sources[i].entry,
+                (None, None) => continue,
+            };
+            let failure = if opts.invariants && src.clean.is_some() {
+                check_predicates(
+                    m,
+                    &props,
+                    Some((&src.state, src.level)),
+                    St::Full(&dst.state),
+                    dst.level,
+                )?
+            } else {
+                None
+            };
+            let mut paths = |line| {
+                advance_paths(
+                    src.clean,
+                    src.violated.as_ref(),
+                    &src.failures,
+                    &dst.state,
+                    &edge.action,
+                    edge.call.clone(),
+                    line,
+                    obs.line,
+                    failure.clone(),
+                    &mut nodes,
+                    gate,
+                )
+            };
+            let logged = edge
+                .matched
+                .map(|i| paths(Some(obs.line)).map(|p| (i, p)))
+                .transpose()?;
+            if let Some(i) = hidden {
+                let paths = paths(None)?;
+                sources[i].entry.merge(paths);
+            }
+            if let Some((i, paths)) = logged {
+                next_frontier[i].merge(paths);
+            }
         }
 
         if next_frontier.is_empty() {
@@ -665,13 +766,19 @@ fn run_inner<'a>(
                 .map(|fe| state_vals_json(prog, &fe.state))
                 .collect::<R<Vec<_>>>()
                 .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
-            let (nearest, trace) = rank_step_candidates(
+            let (nearest, from_node) = rank_step_candidates(
                 prog,
-                nodes.as_slice(),
                 candidates.drain(..).collect(),
                 obs,
                 opts.nearest,
                 m.budget(),
+            )
+            .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+            // with no candidate, as when a matched state deadlocks, show how the first was reached
+            let trace = build_trace(
+                prog,
+                nodes.as_slice(),
+                from_node.unwrap_or_else(|| frontier[0].rep_node()),
             )
             .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
             return Ok(build_run_json(
@@ -691,10 +798,7 @@ fn run_inner<'a>(
                     "verdict": "transition_mismatch",
                     "mismatch": {
                         "line": obs.line,
-                        "expected": {
-                            "vars": obs.raw_vars,
-                            "action": obs.action,
-                        },
+                    "expected": obs.expected(&prog.hir.vars),
                         "nearest": nearest,
                         "last_matched": {
                             "line": prev_line,
@@ -714,6 +818,12 @@ fn run_inner<'a>(
         prev_line = obs.line;
 
         if frontier.iter().all(|e| e.clean.is_none()) {
+            if let Some(note) = mixed_failures(
+                &frontier,
+                nodes[frontier[0].rep_node()].line.expect("matched state"),
+            ) {
+                notes.push(note);
+            }
             let (_, f) = frontier[0].violated.as_ref().expect("violated entry");
             let trace = build_trace(prog, nodes.as_slice(), f.node)
                 .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
@@ -746,7 +856,7 @@ fn run_inner<'a>(
     }
 
     // All observations conformed; note any undecidable checks under partial observations.
-    let mut undecidable: Vec<(&'static str, String)> = Vec::new();
+    let mut undecidable: Vec<(FalsePredicate, String)> = Vec::new();
     for fe in frontier.iter() {
         for f in &fe.failures {
             if !undecidable.contains(f) {
@@ -754,14 +864,11 @@ fn run_inner<'a>(
             }
         }
     }
-    if !undecidable.is_empty() {
-        let names: Vec<String> = undecidable
-            .iter()
-            .map(|(k, n)| format!("{k} {n}"))
-            .collect();
-        notes.push(format!(
-            "partial observations leave whether {} failed undecidable: at least one consistent behavior satisfies all checks while another violates it",
-            names.join(", ")
+    for (kind, name) in undecidable {
+        notes.push(undecidable_note(
+            kind,
+            &name,
+            checked_invs.len() + checked_props.len() > 1,
         ));
     }
 
@@ -797,7 +904,7 @@ fn run_inner<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn build_run_json(
-    opts: &ConformOptions,
+    opts: &ConformOptions<RawLog>,
     observations: u64,
     matched: u64,
     explored: u64,
@@ -840,7 +947,7 @@ fn build_run_json(
 
 fn admit_stutter(
     fe: &FrontierEntry,
-    obs_line: u64,
+    obs_line: usize,
     nodes: &mut BudgetedVec<Node>,
     next_map: &mut BudgetedTable<usize>,
     next_frontier: &mut BudgetedVec<FrontierEntry>,
@@ -882,65 +989,85 @@ fn admit_stutter(
         }
         None => None,
     };
-    let h = hash_state_level(&fe.state, fe.level);
-    if let Some(&idx) = next_map.find(h, |&i| {
-        next_frontier[i].level == fe.level && next_frontier[i].state == fe.state
+    let idx = destination(&fe.state, fe.level, next_map, next_frontier, gate)?;
+    next_frontier[idx].merge(AdvancedPaths {
+        clean,
+        violated,
+        failures: fe.failures.clone(),
+    });
+    Ok(())
+}
+
+fn destination(
+    state: &[Value],
+    level: u64,
+    map: &mut BudgetedTable<usize>,
+    entries: &mut BudgetedVec<FrontierEntry>,
+    gate: Option<&Gate>,
+) -> R<usize> {
+    let hash = hash_state_level(state, level);
+    if let Some(&idx) = map.find(hash, |&i| {
+        entries[i].level == level && entries[i].state == state
     }) {
-        let existing = &mut next_frontier[idx];
-        if existing.clean.is_none() {
-            existing.clean = clean;
+        return Ok(idx);
+    }
+    let idx = entries.len();
+    entries.push(FrontierEntry::pending(state.to_vec(), level), gate, || {
+        "conformance frontier".into()
+    })?;
+    let key = |&i: &usize| hash_state_level(&entries[i].state, entries[i].level);
+    map.reserve(1, key, gate, || "conformance frontier index".into())?;
+    map.insert_unique(hash, idx, key);
+    Ok(idx)
+}
+
+impl FrontierEntry {
+    fn pending(state: Vec<Value>, level: u64) -> Self {
+        Self {
+            state,
+            level,
+            clean: None,
+            violated: None,
+            failures: Vec::new(),
         }
-        if existing.violated.is_none() {
-            existing.violated = violated;
+    }
+
+    fn merge(&mut self, paths: AdvancedPaths) {
+        self.clean = self.clean.or(paths.clean);
+        if self.violated.is_none() {
+            self.violated = paths.violated;
         }
-        for f in &fe.failures {
-            if !existing.failures.contains(f) {
-                existing.failures.push(f.clone());
+        for failure in paths.failures {
+            if !self.failures.contains(&failure) {
+                self.failures.push(failure);
             }
         }
-    } else {
-        let idx = next_frontier.len();
-        next_frontier.push(
-            FrontierEntry {
-                state: fe.state.clone(),
-                level: fe.level,
-                clean,
-                violated,
-                failures: fe.failures.clone(),
-            },
-            gate,
-            || "conformance frontier".into(),
-        )?;
-        next_map.reserve(
-            1,
-            |&i| hash_state_level(&next_frontier[i].state, next_frontier[i].level),
-            gate,
-            || "conformance frontier index".into(),
-        )?;
-        next_map.insert_unique(h, idx, |&i| {
-            hash_state_level(&next_frontier[i].state, next_frontier[i].level)
-        });
     }
-    Ok(())
+}
+
+impl From<Fault> for ConformStop {
+    fn from(fault: Fault) -> Self {
+        Self::Stop(crate::check::stop(fault))
+    }
 }
 
 struct AdvancedPaths {
     clean: Option<usize>,
     violated: Option<(usize, Failed)>,
-    failures: Vec<(&'static str, String)>,
+    failures: Vec<(FalsePredicate, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn advance_paths(
     src_clean: Option<usize>,
     src_violated: Option<&(usize, Failed)>,
-    src_failures: &[(&'static str, String)],
+    src_failures: &[(FalsePredicate, String)],
     state: &[Value],
     action: &str,
     call: Option<String>,
-    node_line: Option<u64>,
-    obs_line: u64,
-    step_fail: Option<(&'static str, String)>,
+    node_line: Option<usize>,
+    obs_line: usize,
+    step_fail: Option<(FalsePredicate, String)>,
     nodes: &mut BudgetedVec<Node>,
     gate: Option<&Gate>,
 ) -> Result<AdvancedPaths, Fault> {
@@ -969,7 +1096,7 @@ fn advance_paths(
                     Failed {
                         node: id,
                         obs_line,
-                        kind,
+                        kind: *kind,
                         name: name.clone(),
                     },
                 ));
@@ -1004,121 +1131,35 @@ fn advance_paths(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn admit_match(
-    src_clean: Option<usize>,
-    src_violated: Option<&(usize, Failed)>,
-    src_failures: &[(&'static str, String)],
-    state: &[Value],
+fn check_predicates<'p>(
+    m: &Machine<'p>,
+    props: &crate::live::ResolvedProps<'p>,
+    source: Option<(&[Value], u64)>,
+    state: St<'_>,
     level: u64,
-    action: &str,
-    call: Option<String>,
-    obs_line: u64,
-    step_fail: Option<(&'static str, String)>,
-    nodes: &mut BudgetedVec<Node>,
-    next_map: &mut BudgetedTable<usize>,
-    next_frontier: &mut BudgetedVec<FrontierEntry>,
-    gate: Option<&Gate>,
-) -> Result<(), Fault> {
-    let AdvancedPaths {
-        clean: new_clean,
-        violated: new_viol,
-        failures: new_fails,
-    } = advance_paths(
-        src_clean,
-        src_violated,
-        src_failures,
-        state,
-        action,
-        call,
-        Some(obs_line),
-        obs_line,
-        step_fail,
-        nodes,
-        gate,
-    )?;
-    let h = hash_state_level(state, level);
-    if let Some(&idx) = next_map.find(h, |&i| {
-        next_frontier[i].level == level && next_frontier[i].state == state
-    }) {
-        let existing = &mut next_frontier[idx];
-        if existing.clean.is_none() {
-            existing.clean = new_clean;
+) -> R<Option<(FalsePredicate, String)>> {
+    m.with_levels(level, None, || {
+        let failed = |kind, name: &str, breach| match breach {
+            Breach::False => Ok(Some((kind, name.to_owned()))),
+            Breach::Error { message, .. } => Err(Fault::eval(message)),
+        };
+        if let Some((i, breach)) = first_invariant(m, props, state)? {
+            return failed(FalsePredicate::Invariant, &props.invariants[i].name, breach);
         }
-        if existing.violated.is_none() {
-            existing.violated = new_viol;
-        }
-        for nf in new_fails {
-            if !existing.failures.contains(&nf) {
-                existing.failures.push(nf);
+        match source {
+            None => {
+                if let Some((i, breach)) = m.init_properties(props, state)? {
+                    return failed(FalsePredicate::Initial, &props.init_props[i].name, breach);
+                }
             }
-        }
-    } else {
-        let idx = next_frontier.len();
-        next_frontier.push(
-            FrontierEntry {
-                state: state.to_vec(),
-                level,
-                clean: new_clean,
-                violated: new_viol,
-                failures: new_fails,
-            },
-            gate,
-            || "conformance frontier".into(),
-        )?;
-        next_map.reserve(
-            1,
-            |&i| hash_state_level(&next_frontier[i].state, next_frontier[i].level),
-            gate,
-            || "conformance frontier index".into(),
-        )?;
-        next_map.insert_unique(h, idx, |&i| {
-            hash_state_level(&next_frontier[i].state, next_frontier[i].level)
-        });
-    }
-    Ok(())
-}
-
-fn state_kept<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    cur: Option<&[Value]>,
-    next: &[Value],
-    level: u64,
-) -> Result<bool, Fault> {
-    let prev = m.level.get();
-    let out = (|| -> Result<bool, Fault> {
-        m.level.set(level);
-        for c in &prog.plan.constraints {
-            match m.eval(c, &None, &Ctx::succ(None, St::Full(next)))? {
-                Value::Bool(true) => {}
-                Value::Bool(false) => return Ok(false),
-                v => {
-                    return Err(Fault::eval(format!(
-                        "CONSTRAINT evaluated to non-Boolean {v}"
-                    )));
+            Some((parent, level)) => {
+                if let Some((i, breach)) = m.action_properties(props, parent, state, level)? {
+                    return failed(FalsePredicate::Action, &props.action_props[i].name, breach);
                 }
             }
         }
-        if let Some(cur) = cur {
-            m.level.set(level.saturating_sub(1));
-            let cx = Ctx::succ(Some(cur), St::Full(next));
-            for c in &prog.plan.action_constraints {
-                match m.eval(c, &None, &cx)? {
-                    Value::Bool(true) => {}
-                    Value::Bool(false) => return Ok(false),
-                    v => {
-                        return Err(Fault::eval(format!(
-                            "ACTION_CONSTRAINT evaluated to non-Boolean {v}"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(true)
-    })();
-    m.level.set(prev);
-    out
+        Ok(None)
+    })
 }
 
 fn check_init_state<'p>(
@@ -1126,153 +1167,24 @@ fn check_init_state<'p>(
     props: &crate::live::ResolvedProps<'p>,
     temporal_plan: Option<&crate::live::Plan<'p>>,
     state: &[Value],
-    level: u64,
-) -> Result<Option<(&'static str, String)>, Fault> {
-    let prev = m.level.get();
-    let out = (|| -> Result<Option<(&'static str, String)>, Fault> {
-        m.level.set(level);
-        // TLC checks an initial state in order:
-        // 1. Initial tableau temporal atoms (`LiveCheck.addInitState`),
-        // 2. Invariants,
-        // 3. Initial-state PROPERTY conjuncts in cfg order,
-        // 4. Remaining temporal state atoms (`OrderOfSolution.checkState`).
+) -> R<Option<(FalsePredicate, String)>> {
+    m.with_levels(1, None, || {
+        // TLC adds the initial state to the tableau before the safety checks
         if let Some(plan) = temporal_plan {
-            for &atom_idx in &plan.tableau_atoms {
-                let atom = &plan.state[atom_idx];
-                match crate::live::eval_state_raw(m, atom, state) {
-                    Ok(_) => {}
-                    Err(f) if f.is_refusal() => return Err(f),
-                    Err(_) => {
-                        let prop_name = atom.label.split(':').next().unwrap_or(&atom.label).trim();
-                        return Ok(Some((
-                            "property evaluation error",
-                            format!("temporal property {prop_name}"),
-                        )));
-                    }
-                }
+            for &i in &plan.tableau_atoms {
+                crate::live::eval_state_raw(m, &plan.state[i], state)?;
             }
         }
-        for inv in &props.invariants {
-            match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("invariant", inv.name.clone()))),
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Ok(Some(("invariant evaluation error", inv.name.clone())));
-                }
-                Err(u) => return Err(u),
+        let failure = check_predicates(m, props, None, St::Full(state), 1)?;
+        if failure.is_none()
+            && let Some(plan) = temporal_plan
+        {
+            for &i in &plan.source_atoms {
+                crate::live::eval_state_raw(m, &plan.state[i], state)?;
             }
         }
-        for prop in &props.init_props {
-            match m.eval(prop.expr, &prop.env, &Ctx::succ(None, St::Full(state))) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => {
-                    return Ok(Some(("initial-state property", prop.name.clone())));
-                }
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Ok(Some(("property evaluation error", prop.name.clone())));
-                }
-                Err(u) => return Err(u),
-            }
-        }
-        if let Some(plan) = temporal_plan {
-            for &atom_idx in &plan.source_atoms {
-                let atom = &plan.state[atom_idx];
-                match crate::live::eval_state_raw(m, atom, state) {
-                    Ok(_) => {}
-                    Err(f) if f.is_refusal() => return Err(f),
-                    Err(_) => {
-                        let prop_name = atom.label.split(':').next().unwrap_or(&atom.label).trim();
-                        return Ok(Some((
-                            "property evaluation error",
-                            format!("temporal property {prop_name}"),
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(None)
-    })();
-    m.level.set(prev);
-    out
-}
-
-fn check_step_and_state<'a>(
-    m: &Machine<'a>,
-    props: &crate::live::ResolvedProps<'a>,
-    cur: &[Value],
-    next: &[Value],
-    cur_level: u64,
-    next_level: u64,
-) -> Result<Option<(&'static str, String)>, Fault> {
-    let prev = m.level.get();
-    let out = (|| -> Result<Option<(&'static str, String)>, Fault> {
-        m.level.set(next_level);
-        for inv in &props.invariants {
-            match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(next))) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("invariant", inv.name.clone()))),
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Ok(Some(("invariant evaluation error", inv.name.clone())));
-                }
-                Err(u) => return Err(u),
-            }
-        }
-        m.level.set(cur_level);
-        let cx = Ctx::succ(Some(cur), St::Full(next));
-        for prop in &props.action_props {
-            match m.eval(prop.expr, &prop.env, &cx) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("action property", prop.name.clone()))),
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Ok(Some(("property evaluation error", prop.name.clone())));
-                }
-                Err(u) => return Err(u),
-            }
-        }
-        Ok(None)
-    })();
-    m.level.set(prev);
-    out
+        Ok(failure)
+    })
 }
 
 fn state_vals_json(prog: &Program, state: &[Value]) -> R<Json> {
@@ -1311,12 +1223,14 @@ fn build_trace(prog: &Program, nodes: &[Node], end: usize) -> R<Vec<Json>> {
 
 struct RawCandidate {
     state: Vec<Value>,
+    /// The level it was reached at, which tells states apart as the frontier does
+    level: u64,
     action: String,
     call: Option<String>,
     action_matches: bool,
     steps: Vec<String>,
     from_node: usize,
-    from_line: u64,
+    from_line: usize,
     is_stutter: bool,
 }
 
@@ -1353,14 +1267,15 @@ fn rank_init_candidates(
         .collect())
 }
 
+/// The `limit` candidates nearest to `obs`, each state once at its best rank, and the node the
+/// nearest one steps from
 fn rank_step_candidates(
     prog: &Program,
-    nodes: &[Node],
     cands: Vec<RawCandidate>,
     obs: &Obs,
     limit: usize,
     budget: Budget<'_>,
-) -> R<(Vec<Json>, Option<Vec<Json>>)> {
+) -> R<(Vec<Json>, Option<usize>)> {
     let mut ranked: Vec<(u64, bool, bool, usize, RawCandidate, Vec<Json>)> = cands
         .into_iter()
         .enumerate()
@@ -1373,13 +1288,25 @@ fn rank_step_candidates(
         })
         .collect::<R<Vec<_>>>()?;
     ranked.sort_by_key(|(d, am, st, idx, _, _)| (*d, *am, *st, *idx));
-    let trace = ranked
-        .first()
-        .map(|(_, _, _, _, c, _)| build_trace(prog, nodes, c.from_node))
-        .transpose()?;
+    // sorted, the first offer of each state is its best one, and the earliest at that rank
+    let mut kept: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut first = vec![false; ranked.len()];
+    for (i, (_, _, _, _, c, _)) in ranked.iter().enumerate() {
+        let same = kept.entry(hash_state_level(&c.state, c.level)).or_default();
+        if !same.iter().any(|&j| {
+            let k = &ranked[j].4;
+            k.level == c.level && k.state == c.state
+        }) {
+            same.push(i);
+            first[i] = true;
+        }
+    }
+    let mut first = first.into_iter();
+    ranked.retain(|_| first.next().unwrap_or(false));
+    ranked.truncate(limit);
+    let from_node = ranked.first().map(|(_, _, _, _, c, _)| c.from_node);
     let out = ranked
         .into_iter()
-        .take(limit)
         .map(|(dist, _, _, _, c, diff)| {
             let mut obj = json!({
                 "distance": dist,
@@ -1396,456 +1323,71 @@ fn rank_step_candidates(
             Ok(obj)
         })
         .collect::<R<Vec<_>>>()?;
-    Ok((out, trace))
+    Ok((out, from_node))
 }
 
 fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<Vec<Json>> {
     let (_, vars, tla) = show_state(prog, st.iter().map(Some))?;
     let mut diffs = Vec::new();
-    for (idx, expected) in &obs.vars {
-        if !value_matches_json(&st[*idx], expected, budget) {
-            let name = &prog.hir.vars[*idx];
+    for v in &obs.vars {
+        if !v.value.matches(&actual(&st[v.var], budget)?) {
+            let name = &prog.hir.vars[v.var];
             diffs.push(json!({
-                "var": name,
-                "expected": expected,
-                "actual": vars.get(name).cloned().unwrap_or(Json::Null),
-                "actual_tla": tla.get(name).and_then(Json::as_str).unwrap_or(""),
+                "var": name, "expected": v.raw,
+                "actual": vars[name], "actual_tla": tla[name],
             }));
         }
     }
     Ok(diffs)
 }
 
-fn matches_obs(st: &[Value], obs: &Obs, budget: Budget<'_>) -> bool {
-    obs.vars
-        .iter()
-        .all(|(idx, expected)| value_matches_json(&st[*idx], expected, budget))
-}
-
-fn action_matches(want: &str, act_name: &str, call: Option<&str>) -> bool {
-    let base = act_name.split_once('(').map_or(act_name, |(b, _)| b);
-    want == act_name || want == base || call.is_some_and(|c| want == c)
-}
-
-/// Matches a `Value` against a JSON observation value (including ITF `#set`, `#tup`, `#map`,
-/// `#bigint` forms), following `docs/conform.md`.
-fn value_matches_json(val: &Value, expected: &Json, budget: Budget<'_>) -> bool {
-    if let Value::LazyFun(id) = val {
-        return budget
-            .lazy_eval()
-            .and_then(|ev| ev.fun_materialize(*id))
-            .is_ok_and(|mat| value_matches_json(&mat, expected, budget));
+fn matches_obs(st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<bool> {
+    for v in &obs.vars {
+        if !v.value.matches(&actual(&st[v.var], budget)?) {
+            return Ok(false);
+        }
     }
-    match expected {
-        Json::Bool(b) => matches!(val, Value::Bool(x) if x == b),
-        Json::Number(n) => {
-            let Some(i) = n.as_i64() else {
-                return false;
-            };
-            matches!(val, Value::Int(x) if *x == i)
+    Ok(true)
+}
+
+fn actual(v: &Value, budget: Budget<'_>) -> R<Actual> {
+    let decode = |v: &Value| actual(v, budget);
+    Ok(match v {
+        Value::Int(i) => Actual::Int(*i),
+        Value::Bool(b) => Actual::Bool(*b),
+        Value::Str(s) | Value::Model(s) => Actual::Text(s.as_str().to_owned()),
+        Value::Seq(xs, _) => Actual::Seq(xs.iter().map(decode).collect::<R<_>>()?),
+        Value::Set(xs) => Actual::Set(xs.iter().map(decode).collect::<R<_>>()?),
+        Value::Rec(xs, _) => Actual::Rec(
+            xs.iter()
+                .map(|(k, v)| Ok((k.as_str().to_owned(), decode(v)?)))
+                .collect::<R<_>>()?,
+        ),
+        Value::Fun(xs, _) => Actual::Fun(
+            xs.iter()
+                .map(|(k, v)| Ok((decode(k)?, decode(v)?)))
+                .collect::<R<_>>()?,
+        ),
+        Value::LazyFun(id) => return decode(&budget.lazy_eval()?.fun_materialize(*id)?),
+        Value::Lazy(_) => Actual::Set(v.members(budget)?.iter().map(decode).collect::<R<_>>()?),
+    })
+}
+
+impl From<LogError> for ConformStop {
+    fn from(e: LogError) -> Self {
+        Self::Log {
+            line: e.line.map(|n| n as u64),
+            message: e.message,
         }
-        Json::String(s) => match val {
-            Value::Str(a) => a.as_str() == s.as_str(),
-            Value::Model(a) => a.as_str() == s.as_str(),
-            _ => false,
-        },
-        Json::Array(arr) => match val {
-            Value::Seq(xs, _) => {
-                xs.len() == arr.len()
-                    && xs
-                        .iter()
-                        .zip(arr)
-                        .all(|(v, e)| value_matches_json(v, e, budget))
-            }
-            Value::Set(xs) => {
-                xs.iter()
-                    .all(|v| arr.iter().any(|e| value_matches_json(v, e, budget)))
-                    && arr
-                        .iter()
-                        .all(|e| xs.iter().any(|v| value_matches_json(v, e, budget)))
-            }
-            Value::Fun(kv, _) => {
-                // Either a function on 1..n matching arr in order, or an array of [k, v] pairs.
-                let as_seq = kv.len() == arr.len()
-                    && kv.iter().enumerate().all(|(i, (k, v))| {
-                        matches!(k, Value::Int(n) if *n == (i as i64 + 1))
-                            && value_matches_json(v, &arr[i], budget)
-                    });
-                if as_seq {
-                    return true;
-                }
-                let pairs: Option<Vec<(&Json, &Json)>> = arr
-                    .iter()
-                    .map(|e| match e {
-                        Json::Array(p) if p.len() == 2 => Some((&p[0], &p[1])),
-                        _ => None,
-                    })
-                    .collect();
-                if let Some(pairs) = pairs
-                    && pairs.len() == kv.len()
-                {
-                    return pairs_match_bijective(kv, &pairs, budget);
-                }
-                false
-            }
-            Value::Lazy(_) if val.is_set() => {
-                let Ok(xs) = val.members(budget) else {
-                    return false;
-                };
-                xs.iter()
-                    .all(|v| arr.iter().any(|e| value_matches_json(v, e, budget)))
-                    && arr
-                        .iter()
-                        .all(|e| xs.iter().any(|v| value_matches_json(v, e, budget)))
-            }
-            _ => false,
-        },
-        Json::Object(obj) => {
-            if obj.len() == 1 {
-                if let Some(Json::Array(arr)) = obj.get("#set") {
-                    let Ok(xs) = val.members(budget) else {
-                        return false;
-                    };
-                    return xs
-                        .iter()
-                        .all(|v| arr.iter().any(|e| value_matches_json(v, e, budget)))
-                        && arr
-                            .iter()
-                            .all(|e| xs.iter().any(|v| value_matches_json(v, e, budget)));
-                }
-                if let Some(Json::Array(arr)) = obj.get("#tup") {
-                    return match val {
-                        Value::Seq(xs, _) => {
-                            xs.len() == arr.len()
-                                && xs
-                                    .iter()
-                                    .zip(arr)
-                                    .all(|(v, e)| value_matches_json(v, e, budget))
-                        }
-                        Value::Fun(kv, _) => {
-                            kv.len() == arr.len()
-                                && kv.iter().enumerate().all(|(i, (k, v))| {
-                                    matches!(k, Value::Int(n) if *n == (i as i64 + 1))
-                                        && value_matches_json(v, &arr[i], budget)
-                                })
-                        }
-                        _ => false,
-                    };
-                }
-                if let Some(Json::Array(arr)) = obj.get("#map") {
-                    let Ok(Some(graph)) = val.graph(budget) else {
-                        return false;
-                    };
-                    let pairs: Option<Vec<(&Json, &Json)>> = arr
-                        .iter()
-                        .map(|e| match e {
-                            Json::Array(p) if p.len() == 2 => Some((&p[0], &p[1])),
-                            _ => None,
-                        })
-                        .collect();
-                    let Some(pairs) = pairs else {
-                        return false;
-                    };
-                    return pairs_match_bijective(&graph, &pairs, budget);
-                }
-                if let Some(Json::String(s)) = obj.get("#bigint") {
-                    let Ok(i) = s.trim().parse::<i64>() else {
-                        return false;
-                    };
-                    return matches!(val, Value::Int(x) if *x == i);
-                }
-            }
-            match val {
-                Value::Rec(fs, _) => {
-                    fs.len() == obj.len()
-                        && fs.iter().all(|(k, v)| {
-                            obj.get(k.as_str())
-                                .is_some_and(|e| value_matches_json(v, e, budget))
-                        })
-                }
-                Value::Fun(kv, _) => {
-                    if kv.len() != obj.len() {
-                        return false;
-                    }
-                    // Require a strict bijection between function keys and JSON object keys so
-                    // distinct keys with identical string forms (e.g. `1` and `"1"`) cannot both
-                    // match the same JSON field and leave another observed field unchecked.
-                    let mut used = HashSet::with_capacity(obj.len());
-                    kv.iter().all(|(k, v)| {
-                        key_string(k).is_some_and(|s| {
-                            obj.get(&s)
-                                .is_some_and(|e| used.insert(s) && value_matches_json(v, e, budget))
-                        })
-                    }) && used.len() == obj.len()
-                }
-                Value::Seq(xs, _) => {
-                    xs.len() == obj.len()
-                        && xs.iter().enumerate().all(|(i, v)| {
-                            obj.get(&(i + 1).to_string())
-                                .is_some_and(|e| value_matches_json(v, e, budget))
-                        })
-                }
-                _ => false,
-            }
-        }
-        Json::Null => false,
     }
 }
 
-fn key_string(k: &Value) -> Option<String> {
-    match k {
-        Value::Int(i) => Some(i.to_string()),
-        Value::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
-        Value::Str(a) | Value::Model(a) => Some(a.as_str().to_string()),
-        _ => None,
-    }
-}
-
-/// Checks whether `entries` and observed `[key, val]` `pairs` admit a one-to-one bijection
-/// where each `(k, v)` matches its paired `(ek, ev)`, preventing two distinct TLA+ keys with
-/// colliding JSON representations (e.g. model value `m` and string `"m"`) from both matching
-/// one observed pair and leaving another observed pair unchecked.
-fn pairs_match_bijective(
-    entries: &[(Value, Value)],
-    pairs: &[(&Json, &Json)],
-    budget: Budget<'_>,
-) -> bool {
-    let n = entries.len();
-    if n != pairs.len() {
-        return false;
-    }
-    let adj: Vec<Vec<usize>> = entries
-        .iter()
-        .map(|(k, v)| {
-            pairs
-                .iter()
-                .enumerate()
-                .filter_map(|(j, (ek, ev))| {
-                    (value_matches_json(k, ek, budget) && value_matches_json(v, ev, budget))
-                        .then_some(j)
-                })
-                .collect()
-        })
-        .collect();
-    if adj.iter().any(Vec::is_empty) {
-        return false;
-    }
-    fn augment(
-        u: usize,
-        adj: &[Vec<usize>],
-        seen: &mut [bool],
-        matched: &mut [Option<usize>],
-    ) -> bool {
-        for &v in &adj[u] {
-            if seen[v] {
-                continue;
-            }
-            seen[v] = true;
-            if matched[v].is_none_or(|prev| augment(prev, adj, seen, matched)) {
-                matched[v] = Some(u);
-                return true;
-            }
-        }
-        false
-    }
-    let mut matched: Vec<Option<usize>> = vec![None; n];
-    for u in 0..n {
-        let mut seen = vec![false; n];
-        if !augment(u, &adj, &mut seen, &mut matched) {
-            return false;
+fn mixed_failures(frontier: &[FrontierEntry], line: usize) -> Option<String> {
+    let mut failures = Vec::new();
+    for failure in frontier.iter().flat_map(|entry| &entry.failures) {
+        if !failures.contains(failure) {
+            failures.push(failure.clone());
         }
     }
-    true
-}
-
-/// Parses JSONL or JSON array log text and resolves variables and actions against `vars` / `actions`.
-fn parse_and_resolve(
-    text: &str,
-    vars: &[String],
-    known_actions: &[String],
-) -> Result<Vec<Obs>, ConformStop> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(ConformStop::Log {
-            line: None,
-            message: "the log holds no observations".to_string(),
-        });
-    }
-    let raw_lines: Vec<(u64, Map<String, Json>)> = if trimmed.starts_with('[') {
-        let items = match serde_json::from_str::<Json>(text) {
-            Ok(Json::Array(items)) => items,
-            Ok(_) => {
-                return Err(ConformStop::Log {
-                    line: Some(1),
-                    message: "expected a JSON array".to_string(),
-                });
-            }
-            Err(e) => {
-                return Err(ConformStop::Log {
-                    line: Some(e.line().max(1) as u64),
-                    message: format!("malformed JSON: {e}"),
-                });
-            }
-        };
-        if items.is_empty() {
-            return Err(ConformStop::Log {
-                line: None,
-                message: "the log holds no observations".to_string(),
-            });
-        }
-        let mut out = Vec::with_capacity(items.len());
-        for (i, item) in items.into_iter().enumerate() {
-            match item {
-                Json::Object(fields) => out.push(((i + 1) as u64, fields)),
-                _ => {
-                    return Err(ConformStop::Log {
-                        line: Some((i + 1) as u64),
-                        message: "expected a JSON object".to_string(),
-                    });
-                }
-            }
-        }
-        out
-    } else {
-        let mut out = Vec::new();
-        for (i, l) in text.lines().enumerate() {
-            if l.trim().is_empty() {
-                continue;
-            }
-            let line = (i + 1) as u64;
-            match serde_json::from_str::<Json>(l) {
-                Ok(Json::Object(fields)) => out.push((line, fields)),
-                Ok(_) => {
-                    return Err(ConformStop::Log {
-                        line: Some(line),
-                        message: "expected a JSON object".to_string(),
-                    });
-                }
-                Err(e) => {
-                    return Err(ConformStop::Log {
-                        line: Some(line),
-                        message: format!("malformed JSON: {e}"),
-                    });
-                }
-            }
-        }
-        if out.is_empty() {
-            return Err(ConformStop::Log {
-                line: None,
-                message: "the log holds no observations".to_string(),
-            });
-        }
-        out
-    };
-
-    let has_state_var = vars.iter().any(|v| v == "state");
-    let has_action_var = vars.iter().any(|v| v == "action");
-    let mut out = Vec::with_capacity(raw_lines.len());
-
-    for (line, mut fields) in raw_lines {
-        let is_envelope = !has_state_var && matches!(fields.get("state"), Some(Json::Object(_)));
-        let (action, var_map) = if is_envelope {
-            for k in fields.keys() {
-                if k == "state" || k == "action" {
-                    continue;
-                }
-                if vars.iter().any(|v| v == k) {
-                    return Err(ConformStop::Log {
-                        line: Some(line),
-                        message: format!("spec variable {k} appears outside \"state\" in envelope"),
-                    });
-                }
-                if k.eq_ignore_ascii_case("action") {
-                    return Err(ConformStop::Log {
-                        line: Some(line),
-                        message: format!("unrecognized key {k:?}; use \"action\""),
-                    });
-                }
-            }
-            let action = parse_action(line, fields.remove("action"))?;
-            let Some(Json::Object(vm)) = fields.remove("state") else {
-                unreachable!()
-            };
-            (action, vm)
-        } else {
-            let action = if !has_action_var {
-                parse_action(line, fields.remove("action"))?
-            } else {
-                None
-            };
-            (action, fields)
-        };
-
-        if let Some(a) = &action
-            && !known_actions.is_empty()
-            && !known_actions.iter().any(|k| {
-                let base = a.split_once('(').map_or(a.as_str(), |(b, _)| b);
-                k == a || k == base
-            })
-        {
-            return Err(ConformStop::Log {
-                line: Some(line),
-                message: format!(
-                    "unknown action {a}; the spec has: {}",
-                    known_actions.join(", ")
-                ),
-            });
-        }
-
-        let mut resolved_vars = Vec::with_capacity(var_map.len());
-        for (k, v) in &var_map {
-            validate_json_value(line, v)?;
-            let Some(idx) = vars.iter().position(|name| name == k) else {
-                return Err(ConformStop::Log {
-                    line: Some(line),
-                    message: format!("unknown variable {k}; the spec has: {}", vars.join(", ")),
-                });
-            };
-            resolved_vars.push((idx, v.clone()));
-        }
-        out.push(Obs {
-            line,
-            vars: resolved_vars,
-            raw_vars: var_map,
-            action,
-        });
-    }
-    Ok(out)
-}
-
-fn parse_action(line: u64, v: Option<Json>) -> Result<Option<String>, ConformStop> {
-    match v {
-        None | Some(Json::Null) => Ok(None),
-        Some(Json::String(s)) => Ok(Some(s)),
-        Some(_) => Err(ConformStop::Log {
-            line: Some(line),
-            message: "\"action\" must be a string or null".to_string(),
-        }),
-    }
-}
-
-fn validate_json_value(line: u64, v: &Json) -> Result<(), ConformStop> {
-    match v {
-        Json::Null => Err(ConformStop::Log {
-            line: Some(line),
-            message: "null is not a TLA+ value".to_string(),
-        }),
-        Json::Number(n) if n.as_i64().is_none() => Err(ConformStop::Log {
-            line: Some(line),
-            message: format!("number {n} is not a 64-bit integer"),
-        }),
-        Json::Array(xs) => {
-            for x in xs {
-                validate_json_value(line, x)?;
-            }
-            Ok(())
-        }
-        Json::Object(map) => {
-            for x in map.values() {
-                validate_json_value(line, x)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    (failures.len() > 1).then(|| mixed_violation_note(line, &failures))
 }

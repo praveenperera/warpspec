@@ -13,6 +13,9 @@ mod harness;
 #[path = "soundness_audit/support.rs"]
 mod support;
 
+#[path = "soundness_audit/conformance.rs"]
+mod conformance;
+
 #[path = "soundness_audit/evaluation_order.rs"]
 mod evaluation_order;
 

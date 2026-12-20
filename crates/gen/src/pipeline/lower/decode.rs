@@ -16,6 +16,7 @@ use warpspec_lir::build::{
     BlockBuilder, INVALID_VISIT, ModuleBuilder, StagedArg, StagedVal, TypedVal,
 };
 use warpspec_lir::ir::{HostFn, Int, Pass, PrunedTrace, Ty, VisitOp};
+use warpspec_sema::startup::ActionArgs;
 use warpspec_trace::{
     Layout, Val,
     layout::{Lay, Map, Pos, Ty as Packed, Var},
@@ -28,7 +29,7 @@ use super::state::Field;
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, Role, u64v};
 use super::{ExecutableSlot, U32, slot_fn, words_ty};
-use crate::pipeline::StateSchema;
+use crate::pipeline::{DeclineReason, StateSchema};
 
 /// Build the decoder from the exact leaves checked by [Field::of]
 pub(super) fn layout(
@@ -55,7 +56,29 @@ pub(super) fn layout(
             })
         })
         .collect::<LR<_>>()?;
-    let slots = slots.iter().map(|slot| slot.source.name.clone()).collect();
+    let slots = slots
+        .iter()
+        .map(|slot| {
+            let name = &slot.source.name;
+            let args = match &slot.source.args {
+                ActionArgs::None => return Ok(name.clone()),
+                ActionArgs::Operator(s) => s.clone(),
+                ActionArgs::Values(xs) => xs
+                    .iter()
+                    .map(|x| {
+                        x.as_ref()
+                            .map(|v| to_tlc_string(&Reader, v))
+                            .map_err(|err| DeclineReason::StartupAdmission {
+                                slot: name.clone(),
+                                err: err.clone(),
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(", "),
+            };
+            Ok(format!("{name}({args})"))
+        })
+        .collect::<LR<_>>()?;
     let words =
         usize::try_from(schema.state_words).or_else(|_| bug("state too wide for decoder"))?;
     Layout::new(words, vars, slots, decoder.univs).or_else(bug)

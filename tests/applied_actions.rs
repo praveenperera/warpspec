@@ -136,3 +136,44 @@ Next == f \in [{{1}} -> {range}] /\ n < 65 /\ n' = n + 1 /\ UNCHANGED f
         );
     }
 }
+
+#[test]
+fn issue_200_let_tuple_in_guard_and_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("TupleLet.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE TupleLet ----
+VARIABLE y
+Init == y = 0
+Next == LET a == <<0>> IN IF y = 0 /\ a[1] = 0 THEN y' = 1 ELSE y' = a[1]
+TypeOK == y \in {0, 1}
+===="#,
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        let out = run(&[
+            "check",
+            spec.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["exit_code"], 0);
+        assert_eq!(v["result"], "ok");
+        assert_eq!(counts(&v), (2, 3, 2));
+        assert_eq!(v["stats"]["init"], 1);
+        assert!(v["trace"].is_null() && v["error"].is_null());
+        if backend != AUTO_COLD {
+            assert_eq!(v["cpu_backend"], backend);
+        }
+    }
+}

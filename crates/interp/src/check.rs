@@ -706,7 +706,7 @@ struct Node {
 }
 
 /// How a state fails an invariant
-enum Breach {
+pub(crate) enum Breach {
     /// The invariant is FALSE there
     False,
     /// Evaluating it raised an error TLC raises too
@@ -901,7 +901,7 @@ pub(crate) enum SeenInput {
     Unused,
 }
 
-fn first_invariant<'p>(
+pub(crate) fn first_invariant<'p>(
     m: &Machine<'p>,
     props: &ResolvedProps<'p>,
     t: St<'_>,
@@ -1778,7 +1778,7 @@ pub(crate) enum Ending {
 
 /// What a search checks
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Checks {
+pub(crate) enum Checks {
     /// What the cfg asks: the invariants, deadlock and every PROPERTY, the temporal ones over
     /// the graph `live` records
     All,
@@ -2953,7 +2953,7 @@ enum Initial {
 }
 
 /// How a successor fares with the CONSTRAINTs and ACTION_CONSTRAINTs
-enum InModel {
+pub(crate) enum InModel {
     Kept,
     Pruned,
     /// One is not a Boolean, with TLC's words for it
@@ -3047,15 +3047,37 @@ impl<'m, 'p> Search<'m, 'p> {
         first_invariant(self.m, self.props, t)
     }
 
+    fn init_properties(&self, t: St<'_>) -> R<Option<(usize, Breach)>> {
+        self.m.init_properties(self.props, t)
+    }
+
+    fn action_properties(&self, s: &[Value], t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {
+        self.m.action_properties(self.props, s, t, level)
+    }
+
+    /// Whether `t`, a state at TLC level `level`, passes the CONSTRAINTs and, from `s`, the
+    /// ACTION_CONSTRAINTs; `known` is what the enumeration asked of its CONSTRAINT already
+    fn in_model(&self, s: Option<&[Value]>, t: St<'_>, level: u64, known: &Known) -> R<InModel> {
+        self.m
+            .judge(s, t, level, known, self.checks)
+            .map_err(|(_, f)| f)
+    }
+}
+
+impl<'p> Machine<'p> {
     /// The first state predicate of a PROPERTY that initial state `t` fails, as a code, with
     /// why when it fails to evaluate. TLC checks them right after the invariants, in the same
     /// step of `DoInitFunctor.addElement`, so an error evaluating one stops Init as an
     /// invariant's does and closes with the totals of the same second pass over Init
-    fn init_properties(&self, t: St<'_>) -> R<Option<(usize, Breach)>> {
-        self.m.level.set(1);
+    pub(crate) fn init_properties(
+        &self,
+        props: &ResolvedProps<'p>,
+        t: St<'_>,
+    ) -> R<Option<(usize, Breach)>> {
+        self.level.set(1);
         let cx = Ctx::succ(None, t);
-        for (k, p) in self.props.init_props.iter().enumerate() {
-            let breach = match self.m.eval(p.expr, &p.env, &cx) {
+        for (k, p) in props.init_props.iter().enumerate() {
+            let breach = match self.eval(p.expr, &p.env, &cx) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => Breach::False,
                 Ok(_) => {
@@ -3080,11 +3102,17 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// The first `[][A]_v` of a PROPERTY that fails on the step from `s` to `t`, at TLC level
     /// `level`, `s`'s, with why when it fails to evaluate
-    fn action_properties(&self, s: &[Value], t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {
-        let (parts, cx) = (&self.props.action_props, Ctx::succ(Some(s), t));
-        self.m.level.set(level);
+    pub(crate) fn action_properties(
+        &self,
+        props: &ResolvedProps<'p>,
+        s: &[Value],
+        t: St<'_>,
+        level: u64,
+    ) -> R<Option<(usize, Breach)>> {
+        let (parts, cx) = (&props.action_props, Ctx::succ(Some(s), t));
+        self.level.set(level);
         for (k, prop) in parts.iter().enumerate() {
-            let breach = match self.m.eval(prop.expr, &prop.env, &cx) {
+            let breach = match self.eval(prop.expr, &prop.env, &cx) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => Breach::False,
                 Ok(_) => {
@@ -3106,23 +3134,18 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok(None)
     }
 
-    /// Whether `t`, a state at TLC level `level`, passes the CONSTRAINTs and, from `s`, the
-    /// ACTION_CONSTRAINTs; `known` is what the enumeration asked of its CONSTRAINT already
-    fn in_model(&self, s: Option<&[Value]>, t: St<'_>, level: u64, known: &Known) -> R<InModel> {
-        self.judge(s, t, level, known).map_err(|(_, f)| f)
-    }
-
-    /// [`Self::in_model`], with the check that raised an error
-    fn judge(
+    /// Evaluate the remaining constraints and identify the check that raised an error
+    pub(crate) fn judge(
         &self,
         s: Option<&[Value]>,
         t: St<'_>,
         level: u64,
         known: &Known,
+        checks: Checks,
     ) -> Result<InModel, (Pruner, Fault)> {
         let holds =
             |c: &'p Expr, cx: &Ctx, by: Pruner| -> Result<Option<InModel>, (Pruner, Fault)> {
-                Ok(match self.m.eval(c, &None, cx).map_err(|f| (by, f))? {
+                Ok(match self.eval(c, &None, cx).map_err(|f| (by, f))? {
                     Value::Bool(true) => None,
                     Value::Bool(false) => Some(InModel::Pruned),
                     v => Some(InModel::NotBoolean(
@@ -3145,16 +3168,16 @@ impl<'m, 'p> Search<'m, 'p> {
             None => {}
         }
         // the unreduced symmetry liveness pass checks only real pruners, never `_Possible!_Track`
-        let temporal = self.checks == Checks::Temporal;
+        let temporal = checks == Checks::Temporal;
         let conjuncts_end = if temporal {
             self.prog.user_conjuncts
         } else {
             self.prog.conjuncts.len()
         };
-        self.m.level.set(level);
+        self.level.set(level);
         let cx = Ctx::succ(None, t);
         for c in &self.prog.conjuncts[known.held.min(conjuncts_end)..conjuncts_end] {
-            match early::holds(self.m, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
+            match early::holds(self, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
                 Ok(true) => {}
                 Ok(false) => return Ok(InModel::Pruned),
                 Err(why) => return Ok(InModel::NotBoolean(Pruner::Constraint, why)),
@@ -3164,11 +3187,11 @@ impl<'m, 'p> Search<'m, 'p> {
             // TLC evaluates a step's ACTION_CONSTRAINT at the level of the state it leaves,
             // as it evaluates Next, and with `Trace` ending at the source state `s`
             let popped = if self.prog.uses_trace {
-                self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
+                self.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
             } else {
                 None
             };
-            self.m.level.set(level.saturating_sub(1));
+            self.level.set(level.saturating_sub(1));
             let cx = Ctx::succ(Some(s), t);
             let mut out = None;
             let act_end = if temporal {
@@ -3190,7 +3213,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
             }
             if let Some(rec) = popped
-                && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
+                && let Some(p) = self.trace_prefix.borrow_mut().as_mut()
             {
                 p.push(rec);
             }
@@ -3200,7 +3223,9 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         Ok(InModel::Kept)
     }
+}
 
+impl<'m, 'p> Search<'m, 'p> {
     /// Keeps `node`, a distinct state. Where `--slots` has no slot left for it, the compiled
     /// checker's fixed table is full: the search stops at once ([`OnFull::Stop`]), or keeps
     /// the state, which the level's end never expands, to check the level in TLC's order
@@ -5943,7 +5968,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 then_deadlocked: false,
             })))
         };
-        let kept = match self.judge(Some(s), t.st(), depth, known) {
+        let kept = match self.m.judge(Some(s), t.st(), depth, known, self.checks) {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(by, why)) => {

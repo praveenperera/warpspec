@@ -186,6 +186,25 @@ impl JitRun {
         Ok(admitted.search_with(storage)?)
     }
 
+    /// Match a log on this admitted model while the host owns its table
+    pub fn conform(
+        &self,
+        log: warpspec_host::conform::Match<'_>,
+    ) -> color_eyre::Result<serde_json::Value> {
+        use warpspec_host::model_abi::{Width, conform_alone};
+        let width = Width::of(self.model.words).map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        // SAFETY: self owns the table and all callbacks for the scoped installation
+        unsafe {
+            conform_alone(
+                &self.tables.vt,
+                width,
+                ModelCode::Library(0),
+                self.extras(),
+                log,
+            )
+        }
+    }
+
     /// What the host knows of the model beside its table
     fn extras(&self) -> Extras {
         let live = self.model.live.as_ref();

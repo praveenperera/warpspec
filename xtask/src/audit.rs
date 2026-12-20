@@ -108,6 +108,11 @@ const VALUES: &[&str] = &[
 
 const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
 const RULES: &[(&str, &[&str])] = &[
+    ("crates/abi/src/wire/observe", &["conformance"]),
+    ("crates/host/src/conform", &["conformance"]),
+    ("crates/interp/src/conform", &["conformance"]),
+    ("src/conform", &["conformance"]),
+    ("tests/conform", &["conformance"]),
     ("Cargo.", &["startup"]),
     ("build.rs", &["startup"]),
     (
