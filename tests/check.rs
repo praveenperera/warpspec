@@ -4458,7 +4458,7 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
         {
             assert_eq!(out.status.code(), Some(1), "{v}");
             eprintln!("skipped CUDA CLI check on pre-Volta GPU {}", dev.arch());
-            return;
+            continue;
         }
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["backend"], "gpu", "{v}");

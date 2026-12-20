@@ -286,28 +286,34 @@ macro_rules! matrix {
         mod $name {
             use super::*;
             #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn build_only_and_rebuild() {
                 build_only($backend);
             }
             #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn dense_compact_and_spill() {
                 storage($backend);
             }
             #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn fixed_table_fills() {
                 full_table($backend);
             }
             #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn initial_endpoint() {
                 let result = fixture::initial(&device(), $backend).unwrap();
                 assert_eq!(result["violation"]["name"], "Inv");
                 assert_eq!(result["trace"], json!([{"action":"Initial predicate","pruned":true,"state":1,"tla":{"x":"1"},"vars":{"x":1}}]));
             }
             #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn successor_endpoint() {
                 pruned_successor(stringify!($name));
             }
             #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn wide_trace() {
                 wide(stringify!($name));
             }
@@ -318,6 +324,7 @@ matrix!(ptx, CudaCompiler::DirectPtx);
 matrix!(nvrtc, CudaCompiler::Nvrtc);
 
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn installed_nvrtc_supports_the_device() {
     let dev = device();
     let (major, minor) = dev.compute_capability();
@@ -329,6 +336,7 @@ fn installed_nvrtc_supports_the_device() {
 }
 
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn unset_selects_direct_ptx_and_missing_nvrtc_never_changes_a_forced_backend() {
     for backend in [None, Some("ptx"), Some("nvrtc")] {
         let dir = tempfile::tempdir().unwrap();
@@ -353,6 +361,7 @@ fn unset_selects_direct_ptx_and_missing_nvrtc_never_changes_a_forced_backend() {
 }
 
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn invalid_compilers_are_usage_errors() {
     let dir = tempfile::tempdir().unwrap();
     for bad in ["unknown", "pt x", "nvr\ttc"] {

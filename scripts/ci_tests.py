@@ -21,7 +21,7 @@ that libtest ran exactly the tests it was given, so a filter that matched more o
 fails the job, and refuses libtest arguments that could change which tests run (filters,
 `--skip`, `--exact`, `--ignored`). A new suite under tests/ runs in `cli` unless it is added
 to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue runs the
-prebuilt GPU suites separately.
+prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored --test-threads=1`).
 
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
@@ -88,6 +88,7 @@ CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade"), "widen": ("widen", 
 SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 
 # these integration binaries require a GPU and run separately in the GPU queue
+# (`cargo test --locked --test cuda_matrix -- --ignored --test-threads=1`)
 GPU_ONLY_SUITES = {"cuda_matrix"}
 
 # Windows PRs check process exits, stream framing, paths and both compiled CPU backends
