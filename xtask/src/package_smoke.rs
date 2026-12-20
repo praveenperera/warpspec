@@ -218,8 +218,7 @@ fn json(cmd: &mut Command) -> Result<(Option<i32>, Value)> {
     Ok((output.status.code(), value))
 }
 
-/// The doctor finds the runtime sources embedded and, with no kernel crate on crates.io, no
-/// cuda-oxide kernels
+/// The doctor finds the runtime sources embedded and ready for standalone runner builds
 fn doctor(bin: &Path, cache: &Path) -> Result<()> {
     let (_, v) = json(
         Command::new(bin)
@@ -227,13 +226,16 @@ fn doctor(bin: &Path, cache: &Path) -> Result<()> {
             .arg(cache),
     )?;
     println!("doctor: runtime {}", v["runtime"]);
+    ensure!(v["ok"] == true, "doctor reported not ok: {v}");
     ensure!(
-        v["runtime"]["embedded"] == true,
+        v["runtime"]["available"] == true,
         "runtime not embedded: {v}"
     );
     ensure!(
-        v["runtime"]["cuda_oxide_kernels"] == false,
-        "a packaged build claims the cuda-oxide kernels: {v}"
+        v["runtime"]["hash"]
+            .as_str()
+            .is_some_and(|hash| !hash.is_empty()),
+        "runtime hash missing: {v}"
     );
     Ok(())
 }
