@@ -81,11 +81,15 @@ An unscoped configuration override such as `Nat <- Small` applies to the root de
 
 Use `I!Foo = 2` or `I!Foo <- Two` to select a named instance's definition. Use `G(1) = [M] 2` to set a table entry for the body that module `M` selects. A private definition in another module does not take the value of a root constant with the same name.
 
+If a constant replacement reads an unassigned state variable during startup, the configuration fails with exit code 151. A failed constant-level expression is evaluated again when the model uses it.
+
+The interpreter uses the definitions in a local `TransitiveClosure` module when no Java method replaces them. It can search a model whose `ALIAS` alone uses `SVG!NodesOfDirectedMultiGraph`. If a trace needs the layout coordinates, the interpreter stops without a verdict.
+
 Module-scoped config values apply when the Java operator has a different parameter count and TLC keeps the source definition. For example, `CONSTANT factorial = [Combinatorics] 7` assigns the function value itself. The `SequencesExt` replacement operators use Java string rules for strings and the module definitions for other sequences.
 
 `AllSubSeqs` requires a sequence. For example, `AllSubSeqs([a |-> 1])` fails with a TLC argument error.
 
-`JsonDeserialize` and `ndJsonDeserialize` accept bare field names and single-quoted strings, such as `{a: 'x', b: 1}`. If the checker cannot determine how TLC reads the input, it stops without a verdict.
+`JsonDeserialize` and `ndJsonDeserialize` keep numeric field names such as `"0"` as strings. They accept bare field names and single-quoted strings, such as `{a: 'x', b: 1}`. If the checker cannot determine how TLC reads the input, it stops without a verdict.
 
 `Print` and `PrintT` write a line only after TLC can format every argument. This includes constant bag differences at startup. A comparison error during formatting fails the assumption or search step that called the operator. A line longer than 80 columns wraps as TLC wraps it, on every CPU backend.
 

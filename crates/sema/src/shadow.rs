@@ -278,6 +278,24 @@ pub fn modified_java_bundled_in<'a>(
         if is_standard_module(owner_name) || !is_java_bundled(owner_name) {
             continue;
         }
+        // a Java class can exist without any bundled TLA+ module. It has nothing
+        // to override when the local module declares none of its methods and
+        // imports only standard definitions
+        if bundled_source(owner_name).is_none()
+            && warpspec_syntax::standard_source(owner_name).is_none()
+            && owner.module.instantiated.is_empty()
+            && owner
+                .module
+                .extends
+                .iter()
+                .all(|m| is_java_standard(&m.name))
+            && !owner.module.units.iter().any(|unit| {
+                matches!(unit, Unit::Def(def)
+                    if crate::overrides::JavaOverride::lookup(owner_name, &def.name.name).is_some())
+            })
+        {
+            continue;
+        }
         if owner.module.extends.is_empty()
             && owner.module.instantiated.is_empty()
             && owner

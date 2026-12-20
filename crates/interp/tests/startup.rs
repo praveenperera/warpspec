@@ -4,8 +4,8 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use warpspec_interp::{
-    CompileRequest, CompileTarget, EffectGrant, Limits, Options, PossibleRegisters, Recorded,
-    Report, RunConfig, StartupOutcome, Stop, Verdict, check, startup,
+    CompileRequest, CompileTarget, EffectGrant, InitStep, Limits, Options, PossibleRegisters,
+    Recorded, Report, RunConfig, StartupOutcome, Stop, Verdict, check, startup,
 };
 
 fn model(body: &str, z: &str, binding: &str) -> Result<Report, Stop> {
@@ -410,4 +410,213 @@ Inv == C => x = 0
     let r = on_workers(spec, base, 1).unwrap();
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.generated, r.stats.distinct), (3, 2));
+}
+
+/// TLC evaluates an initial predicate startup left in place even where the spec has no
+/// variables: over the one empty state, which Next then expands. It finds no state only where
+/// every conjunct of the SPECIFICATION was a constant startup computed. Every answer is TLC
+/// 2026.11.28's
+#[test]
+fn an_initial_predicate_over_no_variables_is_evaluated() {
+    let answer = |body: &str, cfg: &str| {
+        let spec = format!("---- MODULE M ----\nEXTENDS Naturals, TLC\n{body}\n====\n");
+        let r = on_workers(&spec, cfg, 1).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        let counts = (r.stats.generated, r.stats.distinct, r.stats.depth);
+        (r, counts)
+    };
+    let spec = "SPECIFICATION Spec\n";
+
+    // exit 75 with no state counted, whether the failing conjunct is written in place, beside a
+    // Next or named by INIT
+    let bad = "Assert(FALSE, \"bad\")";
+    for (body, cfg) in [
+        (format!("Spec == {bad}"), spec),
+        (format!("Spec == {bad} /\\ [][FALSE]_<<>>"), spec),
+        (format!("Init == {bad}"), "INIT Init\n"),
+        (
+            format!("Spec == {bad}\nInv == TRUE"),
+            "SPECIFICATION Spec\nINVARIANT Inv\n",
+        ),
+        (
+            format!("Spec == {bad}\nP == TRUE"),
+            "SPECIFICATION Spec\nPROPERTY P\n",
+        ),
+        ("Spec == 1 \\div 0".to_owned(), spec),
+        ("Spec == (1 + 1) /\\ [][TRUE]_<<>>".to_owned(), spec),
+    ] {
+        let (r, counts) = answer(&body, cfg);
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::InitError {
+                    at: InitStep::Predicate,
+                    ..
+                }
+            ),
+            "{body}: {:?}",
+            r.verdict
+        );
+        assert_eq!(counts, (0, 0, 0), "{body}");
+        assert!(r.trace.is_none(), "{body}");
+    }
+
+    // TLC exits 75 here too, but which conjuncts are initial predicates then depends on what
+    // startup failed to compute, so a named one stays refused
+    let r = on_workers(
+        &format!("---- MODULE M ----\nEXTENDS TLC\nA == {bad}\nSpec == A\n====\n"),
+        spec,
+        1,
+    );
+    assert!(
+        matches!(&r, Err(Stop::Unsupported(why)) if why.starts_with("the SPECIFICATION's conjunct A")),
+        "{r:?}"
+    );
+
+    // a predicate that holds gives the empty state
+    for (body, want) in [
+        ("Spec == 1 = 1 /\\ [][TRUE]_<<>>", (2, 1, 1)),
+        ("Next == 1 = 1\nSpec == 1 = 1 /\\ [][Next]_<<>>", (2, 1, 1)),
+        ("Spec == 1 = 2 /\\ [][TRUE]_<<>>", (0, 0, 0)),
+        ("Init == 1 = 1\nSpec == Init /\\ [][FALSE]_<<>>", (0, 0, 0)),
+        ("Spec == [][FALSE]_<<>>", (0, 0, 0)),
+        ("Spec == (1 = 1 \\/ 2 = 2) /\\ [][TRUE]_<<>>", (3, 1, 1)),
+        (
+            "Spec == 1 = 1 /\\ [][\\E i \\in 1..2 : TRUE]_<<>>",
+            (3, 1, 1),
+        ),
+        // Next is never evaluated without an initial state
+        ("Spec == [][Assert(FALSE, \"n\")]_<<>>", (0, 0, 0)),
+        ("Spec == [][1 + 1]_<<>>", (0, 0, 0)),
+        (
+            "Spec == [][\\E i \\in 1..(1 \\div 0) : TRUE]_<<>>",
+            (0, 0, 0),
+        ),
+    ] {
+        let (r, counts) = answer(body, spec);
+        assert_eq!(r.verdict, Verdict::Passed, "{body}");
+        assert_eq!(counts, want, "{body}");
+    }
+    let (r, counts) = answer("Spec == 1 = 1 /\\ [][FALSE]_<<>>", spec);
+    assert_eq!(r.verdict, Verdict::Deadlock);
+    assert_eq!(counts, (1, 1, 1));
+    let (r, counts) = answer("Spec == 1 = 1 /\\ [][Assert(FALSE, \"n\")]_<<>>", spec);
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(counts, (1, 1, 1));
+    let (r, _) = answer("ASSUME TLCSet(1, 0)\nSpec == TLCSet(1, 5)", spec);
+    assert_eq!(r.verdict, Verdict::NoNextAction);
+
+    let (r, counts) = answer(
+        "Spec == 1 = 1 /\\ [][TRUE]_<<>>\nC == TLCGet(\"level\") > 5",
+        "SPECIFICATION Spec\nCONSTRAINT C\n",
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(counts, (1, 0, 1));
+
+    // the level tells the empty state from its successors
+    let levels = "Init == TLCGet(\"level\") = 0\nNext == TLCGet(\"level\") < 3\n\
+                  Inv == TLCGet(\"level\") < 1";
+    let (r, counts) = answer(levels, "INIT Init\nNEXT Next\n");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(counts, (2, 1, 1));
+    let (r, _) = answer(levels, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+
+    // Init prints once, and startup once before it where it computes the SPECIFICATION as a
+    // constant definition. The pass in which TLC places an error is not shown
+    let (r, counts) = answer("Spec == PrintT(\"s\") /\\ [][TRUE]_<<>>", spec);
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(counts, (2, 1, 1));
+    assert_eq!(r.prints, [["\"s\""]]);
+    let (r, counts) = answer("Spec == PrintT(\"s\") /\\ 1 \\div 0 = 1", spec);
+    assert!(
+        matches!(r.verdict, Verdict::InitError { .. }),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(counts, (0, 0, 0));
+    assert_eq!(r.prints, [["\"s\""]; 2]);
+}
+
+/// A definition that reads the LOCAL one of an instantiated module computes it once at startup,
+/// and Init reads the value it kept (TLC 2026.11.28 prints each line once)
+#[test]
+fn an_instantiated_local_definition_prints_once() {
+    for (body, z, prints) in [
+        (
+            "INSTANCE Z\nCONSTANT K\nVARIABLE x\nInit == x = 1 /\\ Bar\nInv == x = 1",
+            "EXTENDS TLC\nLOCAL Foo == PrintT(\"foo\")\nBar == Foo",
+            vec!["\"foo\""],
+        ),
+        (
+            "EXTENDS TLC\nINSTANCE Z\nCONSTANT K\nVARIABLE x\nFoo == PrintT(\"rootfoo\")\n\
+             Init == x = 1 /\\ Bar /\\ Foo\nInv == x = 1",
+            "EXTENDS TLC\nLOCAL Foo == PrintT(\"zfoo\")\nBar == Foo",
+            vec!["\"zfoo\"", "\"rootfoo\""],
+        ),
+    ] {
+        let r = passed(body, z, "K = 0");
+        assert_eq!(r.prints.concat(), prints, "{body}");
+    }
+}
+
+/// With no variables and no initial predicate, TLC requires one for an INVARIANT or PROPERTY
+/// startup did not drop as TRUE, and finds no state where it dropped them all. Every answer is
+/// TLC 2026.11.28's
+#[test]
+fn checks_over_no_variables_need_an_initial_predicate() {
+    let spec = |conjunct: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nA == TRUE\nSpec == {conjunct}[][FALSE]_<<>>\n\
+             Yes == TRUE\nNo == FALSE\nT == <>(1 = 1)\nS == TLCGet(\"level\") < 9\n\
+             Post == PrintT(\"post\")\n====\n"
+        )
+    };
+    let run = |conjunct: &str, fields: &str| {
+        on_workers(&spec(conjunct), &format!("SPECIFICATION Spec\n{fields}"), 1)
+    };
+    for (conjunct, fields) in [
+        ("", "INVARIANT Yes\n"),
+        ("A /\\ ", "INVARIANT Yes\n"),
+        ("", "PROPERTY Yes\nCONSTRAINT S\n"),
+    ] {
+        let r = run(conjunct, fields).unwrap();
+        assert_eq!(r.verdict, Verdict::Passed, "{fields}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (0, 0, 0),
+            "{fields}"
+        );
+        assert_eq!(r.prints, [["\"post\""]], "{fields}");
+    }
+    // the stop itself, apart from what startup printed before it
+    let stopped = |conjunct: &str, fields: &str| match run(conjunct, fields).unwrap_err() {
+        Stop::Startup { stop, .. } => *stop,
+        stop => stop,
+    };
+    let missing = "The configuration file did not specify the initial state predicate.";
+    for (conjunct, fields) in [
+        ("A /\\ ", "INVARIANT S\n"),
+        ("", "PROPERTY T\n"),
+        ("", "PROPERTIES Yes T\n"),
+    ] {
+        assert_eq!(
+            stopped(conjunct, fields),
+            Stop::Config(missing.into()),
+            "{fields}"
+        );
+    }
+    let r = stopped("", "INVARIANT No\n");
+    assert!(matches!(r, Stop::ConstantCheck { .. }), "{r:?}");
+    // TLC throws an unexpected exception running a POSTCONDITION here
+    let r = stopped("", "PROPERTY Yes\nPOSTCONDITION Post\n");
+    assert!(matches!(r, Stop::Unsupported(_)), "{r:?}");
 }

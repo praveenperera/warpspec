@@ -76,9 +76,7 @@ fn a_use_tlc_computes_anew_is_tested_unlisted() {
 
 /// TLC 2026.11.28 refuses the cfg (exit 151, "The configuration file substitutes constant A
 /// with non-constant D") where the definition it substitutes reads a variable, a prime or
-/// `TLCGet("diameter")`, whether the spec uses `A` or not; tier 0 leaves these, and a
-/// substitution whose computation fails, to the compiled pipeline, and `--cpu-backend interp`
-/// stops (exit 1)
+/// `TLCGet("diameter")`, whether the spec uses `A` or not. Every backend reports it
 #[test]
 fn a_substitution_tlc_cannot_compute_at_startup_refuses_the_cfg() {
     let head = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nCONSTANT A\n";
@@ -94,13 +92,25 @@ fn a_substitution_tlc_cannot_compute_at_startup_refuses_the_cfg() {
             "D == TLCGet(\"diameter\")\nInit == x = 0\nNext == x' = x",
         ),
         (
+            "SubstDistinctUnused",
+            "D == TLCGet(\"distinct\")\nInit == x = 0\nNext == x' = x",
+        ),
+        (
+            "SubstGeneratedUnused",
+            "D == TLCGet(\"generated\")\nInit == x = 0\nNext == x' = x",
+        ),
+        (
+            "SubstQueueUnused",
+            "D == TLCGet(\"queue\")\nInit == x = 0\nNext == x' = x",
+        ),
+        (
             "SubstPrimeUnused",
             "D == x' = x\nInit == x = 0\nNext == x' = x",
         ),
     ] {
         let tla = format!("{head}{body}\n====\n");
         assert_verdict(what, &tla, cfg, &[], Verdict::Error(151));
-        assert_eq!(interp(&tla, cfg, &[]), Some(1), "{what} on interp");
+        assert_eq!(interp(&tla, cfg, &[]), Some(151), "{what} on interp");
     }
     // a constant whose computation fails stands where the spec never uses it (exit 0, 1
     // distinct, 2 generated); the interpreter now matches TLC directly as well

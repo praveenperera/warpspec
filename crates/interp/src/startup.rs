@@ -12,8 +12,8 @@ use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup};
 use warpspec_sema::level::Level;
 use warpspec_sema::plan::{
-    BehaviorSelection, ConfigReference, Destination, GeneratedModule, StartupError, StartupStep,
-    SubstituteFailure,
+    BehaviorSelection, ConfigReference, DefinitionRefusal, Destination, GeneratedModule,
+    StartupError, StartupStep, SubstituteFailure,
 };
 use warpspec_sema::startup::{
     ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
@@ -25,6 +25,7 @@ use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{self, AtomKind, TableauError};
 use warpspec_tableau::tlc_schedule;
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
+use warpspec_value::error::TlcException;
 
 use crate::action::LabelArgs;
 use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
@@ -149,23 +150,26 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                     (Err(f), _) if f.is_refusal() => return Err(stop(f).into()),
                     (Ok(()), _) | (Err(_), SubstituteFailure::Dropped) => {}
                     (Err(f), SubstituteFailure::StopsCfg) => {
-                        let message = format!(
-                            "The configuration file substitutes constant {} with non-constant {} \
-                             - specifically: {}",
-                            c.constant,
-                            c.by,
-                            f.message()
+                        // SpecProcessor omits the detail for an EvalException
+                        let mut message = format!(
+                            "The configuration file substitutes constant {} with non-constant {}",
+                            c.constant, c.by
                         );
+                        if f.class().tlc_exception() != Some(TlcException::Eval) {
+                            message.push_str(" - specifically: ");
+                            message.push_str(f.message());
+                        }
                         return Err(Stop::Config(message).into());
                     }
                 }
             }
-            StartupStep::Define(d) => {
+            StartupStep::Define(d, on_refusal) => {
                 m.startup_at.set(Some(d.at));
                 let result = m.compute_startup(d.op, d.slot, d.destination);
                 m.startup_at.set(None);
                 if let Err(f) = result
                     && f.is_refusal()
+                    && *on_refusal == DefinitionRefusal::Stops
                 {
                     return Err(stop(f).into());
                 }

@@ -391,3 +391,38 @@ fn ewd998_chan_trace_matches_tlc_under_the_polynomial_given() {
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert!(v.to_string().contains("-fp N fixes it"), "{v}");
 }
+
+/// TLC exits 151 before Init if evaluating the replacement reads unassigned state
+#[test]
+fn trace_n_reading_state_fails_during_configuration() {
+    let dir = tempdir().unwrap();
+    write_spec(
+        dir.path(),
+        "TraceFail",
+        "---- MODULE TraceFail ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLE x
+TraceN == x
+Init == x = N
+Next == UNCHANGED x
+====
+",
+        "CONSTANT N <- TraceN\nINIT Init\nNEXT Next\n",
+    );
+    for backend in backends() {
+        let (code, report) = check_in(dir.path(), "TraceFail", "TraceFail", backend);
+        assert_eq!(code, Some(151), "{backend}: {report}");
+        assert_eq!(report["error"]["kind"], "config");
+        assert_eq!(
+            report["error"]["message"],
+            concat!(
+                "The configuration file substitutes constant N with non-constant TraceN - specifically: ",
+                "In evaluation, the identifier x is either undefined or not an operator.\n",
+                "line 5, col 11 to line 5, col 11 of module TraceFail"
+            )
+        );
+        assert!(report["stats"].is_null());
+        assert!(report["trace"].is_null());
+    }
+}

@@ -3293,27 +3293,24 @@ impl<'a> Loader<'a> {
                 )));
         }
         let cfg_has_init = cfg.specification.is_some() || cfg.init.is_some();
-        let init = if self.var_names.is_empty() && cfg_has_init {
-            if init.as_ref().is_some_and(|e| {
-                let fx = op_effects(&ops);
-                expr_reaches(e, &fx, is_effect_bi)
-            }) {
-                fields
-                    .behavior
-                    .push(StartupStep::Fail(StartupError::Unsupported(
-                        "an Init with effects on a spec with no variables".into(),
-                    )));
+        // with no variables, TLC finds no state only where startup left no initial predicate.
+        // it evaluates any other over the one empty state, which may fail or deadlock
+        let init = if self.var_names.is_empty() && cfg_has_init && init.is_none() {
+            if cfg.invariants.is_empty() && cfg.properties.is_empty() {
+                Some(Expr::bool(false))
+            } else {
+                // startup requires the predicate for the checks it does not drop as TRUE
+                if !(cfg.postconditions.is_empty() && cfg.possible.is_empty()) {
+                    fields
+                        .behavior
+                        .push(StartupStep::Fail(StartupError::Unsupported(
+                            "a POSTCONDITION or _POSSIBLE beside an INVARIANT or PROPERTY of a \
+                             SPECIFICATION with no initial predicate and no variables"
+                                .into(),
+                        )));
+                }
+                None
             }
-            if init.is_none() && !(cfg.invariants.is_empty() && cfg.properties.is_empty()) {
-                fields
-                    .behavior
-                    .push(StartupStep::Fail(StartupError::Unsupported(
-                    "an INVARIANT or PROPERTY of a SPECIFICATION with no initial predicate and \
-                         no variables"
-                        .into(),
-                )));
-            }
-            Some(Expr::bool(false))
         } else {
             init
         };
@@ -3660,7 +3657,7 @@ impl<'a> Loader<'a> {
         if let Some(root) = self.modules.last() {
             for step in &startup.steps {
                 let id = match step {
-                    StartupStep::Define(d) => d.op,
+                    StartupStep::Define(d, _) => d.op,
                     StartupStep::Substitute(c) => c.op,
                     _ => continue,
                 };
@@ -5364,15 +5361,12 @@ fn op_makes_strings(ops: &[OpDef]) -> Vec<bool> {
 
 /// Whether `bi` may make a string ([`op_makes_strings`])
 fn makes_strings_bi(bi: &BuiltinId) -> bool {
-    // a Java operator may build a string or a model value from what it reads or computes
+    // a pure Java operation that creates no names can fold at first use.
+    // its arguments are still walked for effects and new names
     matches!(
         bi,
-        BuiltinId::Concat
-            | BuiltinId::Tail
-            | BuiltinId::SubSeq
-            | BuiltinId::ToString
-            | BuiltinId::Java(_)
-    )
+        BuiltinId::Concat | BuiltinId::Tail | BuiltinId::SubSeq | BuiltinId::ToString
+    ) || matches!(bi, BuiltinId::Java(op) if !op.same_everywhere())
 }
 
 /// Whether `bi` draws at random
@@ -5638,7 +5632,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|s| match s {
-                StartupStep::Define(d) => Some(prog.hir.ops[d.op].name.as_str()),
+                StartupStep::Define(d, _) => Some(prog.hir.ops[d.op].name.as_str()),
                 _ => None,
             })
             .collect();

@@ -296,9 +296,6 @@ pub(crate) enum SplitFailure {
 
 impl<'p> Machine<'p> {
     pub(crate) fn next_actions(&self) -> std::result::Result<&[Planned<'p>], SplitFailure> {
-        if self.prog.hir.vars.is_empty() {
-            return Ok(self.actions.get_or_init(Vec::new));
-        }
         if let Some(actions) = self.actions.get() {
             return Ok(actions);
         }

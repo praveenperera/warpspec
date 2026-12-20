@@ -1176,6 +1176,20 @@ impl<'p> Machine<'p> {
                         }
                     }
                 }
+                // no checker exists while SpecProcessor computes the constants, so the counters it
+                // keeps raise EvalException(2145)
+                Value::Str(s)
+                    if self.startup_at.get().is_some()
+                        && matches!(
+                            s.as_str(),
+                            "distinct" | "generated" | "queue" | "diameter"
+                        ) =>
+                {
+                    Err(Fault::Method(format!(
+                        "TLCGet({}) was undefined.",
+                        s.as_str()
+                    )))
+                }
                 // DFIDModelChecker inherits AbstractChecker's counter sentinels, even in ASSUME
                 Value::Str(s)
                     if self.prog.dfid.is_some()

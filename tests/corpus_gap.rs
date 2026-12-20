@@ -1,0 +1,144 @@
+//! Interpreter checks for the corpus models that use module-scoped overrides,
+//! local definitions, graph layout or a trace read during startup
+
+use std::path::Path;
+
+use warpspec_interp::{Limits, Options, Recorded, RunConfig, Stop, Verdict, check_with};
+
+#[path = "../crates/interp/tests/support/effects.rs"]
+mod effects;
+
+fn model(directory: &str, name: &str, suffix: &str, counts: Option<(u64, u64, u64)>) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpus/examples/specifications")
+        .join(directory);
+    let result = check_with(
+        &dir.join(format!("{name}.tla")),
+        &dir.join(format!("{name}{suffix}.cfg")),
+        RunConfig {
+            grant: Recorded::default(),
+            options: Options::default(),
+            limits: Limits {
+                max_distinct: counts.is_none().then_some(100),
+                ..Limits::default()
+            },
+        },
+    );
+    match counts {
+        Some(want) => {
+            let r = result.unwrap();
+            assert_eq!(r.verdict, Verdict::Passed);
+            assert_eq!((r.stats.generated, r.stats.distinct, r.stats.depth), want);
+            assert!(r.trace.is_none());
+        }
+        // the large models must reach the state limit, even on a slow machine
+        None => assert_eq!(
+            result,
+            Err(Stop::Limit("more than 100 distinct states".into()))
+        ),
+    }
+}
+
+#[test]
+fn least_circular_substring_small() {
+    model(
+        "LeastCircularSubstring",
+        "MCLeastCircularSubstring",
+        "Small",
+        Some((8681, 8554, 95)),
+    );
+}
+
+#[test]
+fn least_circular_substring_medium() {
+    model(
+        "LeastCircularSubstring",
+        "MCLeastCircularSubstring",
+        "Medium",
+        None,
+    );
+}
+
+#[test]
+fn paxos() {
+    model("Paxos", "MCPaxos", "", Some((82, 25, 9)));
+}
+
+#[test]
+fn paxos_small() {
+    model("PaxosHowToWinATuringAward", "MCPaxos", "Small", None);
+}
+
+#[test]
+fn paxos_tiny() {
+    model(
+        "PaxosHowToWinATuringAward",
+        "MCPaxos",
+        "Tiny",
+        Some((23563, 3921, 17)),
+    );
+}
+
+#[test]
+fn transitive_closure() {
+    model(
+        "TransitiveClosure",
+        "TransitiveClosure",
+        "",
+        Some((0, 0, 0)),
+    );
+}
+
+#[test]
+fn animation_starts_search() {
+    model("ewd687a", "EWD687a_anim", "", None);
+}
+
+#[test]
+fn missing_trace_fails_the_first_assumption_that_reads_n() {
+    if std::env::var_os("JSON").is_some() {
+        // the log path belongs to this process, so leave other tests' inputs alone
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env_remove("JSON")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpus/examples/specifications/ewd998/EWD998ChanTrace.tla");
+    let r = check_with(
+        &p,
+        &p.with_extension("cfg"),
+        RunConfig {
+            grant: effects::read_only(),
+            options: Options::default(),
+            limits: Limits::default(),
+        },
+    )
+    .unwrap();
+    let Verdict::Assumption {
+        error: Some((at, error)),
+        ..
+    } = &r.verdict
+    else {
+        panic!("{:?}", r.verdict)
+    };
+    assert_eq!(
+        at,
+        "line 11, col 23 to line 11, col 37 of module EWD998Chan"
+    );
+    assert_eq!(
+        error.to_string(),
+        concat!(
+            "Attempted to apply the operator overridden by the Java method\n",
+            "public static tlc2.value.IValue tlc2.overrides.Json.ndDeserialize(tlc2.value.impl.StringValue) throws java.io.IOException,\n",
+            "but it produced the following error:\n",
+            "specifications/ewd998/EWD998ChanTrace.ndjson (No such file or directory)"
+        )
+    );
+    assert!(r.stats.init.is_none());
+    assert!(r.trace.is_none());
+}

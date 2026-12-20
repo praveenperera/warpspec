@@ -428,6 +428,7 @@ implemented! {
     CborDeserialize,
     SvgElemToString,
     NodeOfRingNetwork,
+    NodesOfDirectedMultiGraph,
     PointOnLine,
     ChiSquare,
     TlcModelValue,
@@ -541,6 +542,7 @@ impl JavaNative {
                     | Suffixes
                     | IsPrefix
                     | NodeOfRingNetwork
+                    | NodesOfDirectedMultiGraph
                     | PointOnLine
                     | DyadicReduce
                     | ConnectedComponents
