@@ -19,6 +19,7 @@ Keep == x < 2
 ====
 ";
 const CFG: &str = "INIT Init\nNEXT Next\n";
+#[cfg(all(target_os = "macos", feature = "metal"))]
 const PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Safe\n";
 
 fn cli(spec: &Path, cache: &Path) -> Command {

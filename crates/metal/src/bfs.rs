@@ -532,10 +532,9 @@ impl BfsDevice for MetalBfs<'_> {
                 Err(e) if Self::is_capacity_error(&e) => Ok(None),
                 Err(e) => Err(e),
             };
-            Ok(match (fit()?, fit()?) {
-                (Some(a), Some(b)) => Some([a, b]),
-                _ => None,
-            })
+            let Some(a) = fit()? else { return Ok(None) };
+            let Some(b) = fit()? else { return Ok(None) };
+            Ok(Some([a, b]))
         };
         let Some((to, front)) = first_fit(growth_sizes(state.frontier, to), pair)? else {
             state.front[1 - cur] = frontier(state.frontier)?;
@@ -778,18 +777,18 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
             opts.slots_log2, opts.max_slots_log2
         ))));
     }
+    if opts.max_frontier > MAX_FRONTIER || opts.frontier > opts.max_frontier {
+        return Err(eyre::Report::new(SearchError::Capacity(format!(
+            "the Metal frontier holds at most 2^32 - 1 states and grows from {} to at most {}",
+            opts.frontier, opts.max_frontier
+        ))));
+    }
     let n_init = model.init_states() as u64;
     if n_init > opts.max_frontier {
         return Err(eyre::Report::new(warpspec_gpu::CapacityLimit::new(
             warpspec_gpu::CapacityKind::FrontierOverflow,
             "frontier smaller than Init",
         )));
-    }
-    if opts.max_frontier > MAX_FRONTIER || opts.frontier > opts.max_frontier {
-        return Err(eyre::Report::new(SearchError::Capacity(format!(
-            "the Metal frontier holds at most 2^32 - 1 states and grows from {} to at most {}",
-            opts.frontier, opts.max_frontier
-        ))));
     }
 
     let gpu = Gpu::new().map_err(|e| eyre::Report::new(SearchError::Device(e.to_string())))?;
@@ -1054,6 +1053,16 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
         assert!(matches!(
             search_error(eyre::Report::new(record)),
             SearchError::OrderedRecord(r) if r == record
+        ));
+    }
+
+    #[test]
+    fn invalid_frontier_bounds_take_precedence_over_init_overflow() {
+        let mut opts = Options::fixed(MIN_SLOTS_LOG2, 1);
+        opts.max_frontier = 0;
+        assert!(matches!(
+            search(&stepper(), &opts),
+            Err(SearchError::Capacity(_))
         ));
     }
 

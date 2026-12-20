@@ -110,9 +110,11 @@ pub fn settle(
 ) -> Result<DeviceExit, DeviceStop> {
     let request = request(gpu, state);
     let exit = device::metal::run(&request, &model(gpu), opts)?;
-    if let Some(name) = &exit.device {
-        assert_eq!(*name, self::gpu().name(), "a claim from another device");
-    }
+    assert_eq!(
+        exit.device.as_deref(),
+        Some(self::gpu().name().as_str()),
+        "a claim without or from another device"
+    );
     Ok(exit)
 }
 
