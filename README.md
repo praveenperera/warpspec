@@ -8,7 +8,7 @@
 
 An explicit-state model checker for TLA+ that runs on every CPU core, Apple silicon GPUs, and NVIDIA GPUs. Small specs run on a built-in interpreter for fast startup; larger ones run on a Cranelift JIT or the GPU.
 
-`warpspec` matches TLC's distinct states, generated states, depth, traces, and exit codes. On `PaxosCommit`, with ~1.36 billion distinct states, search drops from 4 h 40 min in TLC to 74.9 s on a 24-core CPU and 3.65 s on an RTX 5090. See [docs/benchmarks.md](docs/benchmarks.md) for benchmarks and TLC parity results.
+`warpspec` matches TLC's distinct states, generated states, depth, traces, and exit codes except where documented in [docs/tlc-compatibility.md](docs/tlc-compatibility.md) and [docs/architecture.md](docs/architecture.md#exit-codes-and-tlcs-command-line). On `PaxosCommit`, with ~1.36 billion distinct states, search drops from 4 h 40 min in TLC to 74.9 s on a 24-core CPU and 3.65 s on an RTX 5090. See [docs/benchmarks.md](docs/benchmarks.md) for benchmarks and TLC parity results.
 
 A check prints only the output of the run that supplied its verdict. If the state encoding must grow, the new run reuses startup observations and does not repeat startup writes or processes. If an invariant fails at the same search depth as an encoding overflow, the checker retries before it reports a counterexample. An encoding limit can show the path to the limit without repeating the effects of a TLC counterexample. A stopped check discards buffered search prints, state dumps, and the raw runner report. Partial compiled search counts can appear in `compiled_bfs`. Files already written by an authoritative startup and processes already started cannot be undone.
 
@@ -130,7 +130,7 @@ Every variable needs a finite type, either from a `TypeOK`-style invariant or in
 
 ## Docs
 
-[CLI reference](docs/cli.md) · [Benchmarks and TLC parity](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [TLA+ syntax](docs/syntax.md) · [PlusCal](docs/pcal.md) · [Trace conformance](docs/conform.md) · [GitHub Action](docs/github-action.md) · [Releasing](docs/releasing.md)
+[CLI reference](docs/cli.md) · [Benchmarks and TLC parity](docs/benchmarks.md) · [TLC compatibility](docs/tlc-compatibility.md) · [Architecture](docs/architecture.md) · [TLA+ syntax](docs/syntax.md) · [PlusCal](docs/pcal.md) · [Trace conformance](docs/conform.md) · [GitHub Action](docs/github-action.md) · [Releasing](docs/releasing.md)
 
 ## License
 
