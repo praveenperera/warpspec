@@ -336,7 +336,7 @@ pub enum Observed {
     /// An object: a record, or a function whose keys print as the object's keys (integers in
     /// decimal, Booleans as `TRUE` and `FALSE`, strings and model values as themselves)
     Object(Vec<(String, Observed)>),
-    /// `{"#map": [[k, v], ...]}`: a function, record or sequence of these pairs, no key twice
+    /// `{"#map": [[k, v], ...]}`: each pair names a distinct function entry
     Map(Vec<(Observed, Observed)>),
 }
 
@@ -389,7 +389,7 @@ impl Observed {
                         return Err(malformed());
                     };
                     let k = Self::parse(k)?;
-                    if out.iter().any(|(o, _)| o.same(&k)) {
+                    if k.unambiguous() && out.iter().any(|(o, _)| o.same(&k)) {
                         return Err(format!(
                             "#map gives the key {} twice",
                             serde_json::to_string(&kv[0]).unwrap_or_default()
@@ -408,6 +408,17 @@ impl Observed {
             },
             _ => unreachable!("only tags reach here"),
         })
+    }
+
+    // only reject duplicate keys before matching when they denote a single TLA+ value.
+    // for instance, a string and a model value can have the same JSON spelling
+    fn unambiguous(&self) -> bool {
+        match self {
+            Self::Int(_) | Self::Bool(_) => true,
+            Self::Text(_) | Self::List(_) | Self::Object(_) => false,
+            Self::Tuple(xs) | Self::Set(xs) => xs.iter().all(Self::unambiguous),
+            Self::Map(ps) => ps.iter().all(|(k, v)| k.unambiguous() && v.unambiguous()),
+        }
     }
 
     /// Whether two observed values say the same thing: sets, objects and maps compare in any
@@ -496,9 +507,7 @@ fn distinct(xs: Vec<Observed>) -> Vec<Observed> {
     out
 }
 
-/// Whether the observed entries `obs`, no two the same, and the spec's `spec` pair up: as
-/// many of each, every spec entry matching an observed one and every observed one a spec
-/// entry, so one observed entry never stands for two
+/// Whether the observed and actual entries admit a one-to-one matching
 fn paired<A, B>(obs: &[A], spec: &[B], m: impl Fn(&A, &B) -> bool) -> bool {
     if obs.len() != spec.len() {
         return false;
@@ -561,15 +570,12 @@ fn on_one_to_n(xs: &[Observed], kv: &[(Actual, Actual)]) -> bool {
         })
 }
 
-/// An array as `[key, value]` pairs, when every element is one and no key repeats
+/// An array as `[key, value]` pairs, leaving ambiguous keys for one-to-one matching
 fn as_pairs(xs: &[Observed]) -> Option<Vec<(Observed, Observed)>> {
     let mut out: Vec<(Observed, Observed)> = Vec::with_capacity(xs.len());
     for x in xs {
         let Observed::List(kv) = x else { return None };
         let [k, v] = kv.as_slice() else { return None };
-        if out.iter().any(|(o, _)| o.same(k)) {
-            return None;
-        }
         out.push((k.clone(), v.clone()));
     }
     Some(out)

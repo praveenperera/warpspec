@@ -88,6 +88,8 @@ mod tests {
         let twins = Val::Fun(vec![(Val::Model("a"), Val::Int(0)), (Val::Str("a"), Val::Int(0))]);
         assert!(!obs(json!({"a": 0, "b": 0})).matches_decoded(&twins));
         assert!(!obs(json!({"#map": [["a", 0], ["b", 0]]})).matches_decoded(&twins));
+        assert!(obs(json!({"#map": [["a", 0], ["a", 0]]})).matches_decoded(&twins));
+        assert!(obs(json!([["a", 0], ["a", 0]])).matches_decoded(&twins));
 
         // equal nested sets, objects and maps are one element whatever their order
         let nested = Val::Set(vec![Val::Set(vec![Val::Int(1), Val::Int(2)])]);

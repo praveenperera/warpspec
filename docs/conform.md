@@ -56,7 +56,7 @@ A value matches the TLA+ values whose JSON forms it has, as `warpspec check --js
 | an object | a record with exactly these fields, a function whose domain prints as these keys (integers in decimal, Booleans as `TRUE` and `FALSE`, strings and model values as themselves), or a sequence whose indices print as these keys |
 | `{"#tup": [...]}` | a sequence or a function on `1..n` only |
 | `{"#set": [...]}` | a set only |
-| `{"#map": [[k, v], ...]}` | a function (or a record or sequence) with exactly these pairs, for keys an object cannot hold |
+| `{"#map": [[k, v], ...]}` | a function (or a record or sequence) with exactly these pairs, for keys an object cannot hold. Each pair must match a distinct entry, even when a string and a model value have the same JSON spelling |
 | `{"#bigint": "123"}` | that integer |
 
 The `#` forms are the [Informal Trace Format](https://apalache-mc.org/docs/adr/015adr-trace.html)'s. Only an object whose one key is `#set`, `#tup` or `#map` holding an array, or `#bigint` holding a string, is read as one. Any other key starting with `#` is a plain field or key, as is a tag holding anything else: `check --json` writes the function `"#set" :> 1` as `{"#set": 1}`. Sets and records compare in any order, nested ones included. Numbers with a fraction or beyond 64 bits, and `null`, are refused.
