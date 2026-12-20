@@ -32,6 +32,7 @@ pub use self::stop::LowerError;
 
 use std::borrow::Cow;
 
+use warpspec_abi::InitEffect;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
@@ -40,7 +41,7 @@ use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{HostFn, Int, Pass, RecoveryEffects, Ty};
 use warpspec_lir::{verify, verify_probe};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
-use warpspec_value::canon::{CanonValue, Node, Tree};
+use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
 
 use self::rep::{Rep, Universes};
 use self::state::Field;
@@ -48,7 +49,8 @@ use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
-    Action, CoreProgram, Effect, Slot, Stmt, VerifiedCore, each_action_stmt, needs_runtime, prunes,
+    Action, CoreProgram, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
+    needs_runtime, prunes,
 };
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
@@ -214,12 +216,10 @@ fn prepare(core: &VerifiedCore<'_, '_>) -> Result<Prepared, LowerError> {
 /// and whether it ran to its end or stopped with an error after some of them
 pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, LowerError> {
     let p = prepare(core)?;
-    let program = core.program();
     Ok(init::states(
-        &program.init,
+        core.verified(),
         &p.fields,
         &p.u,
-        &program.sites,
         p.words as usize,
     )?)
 }
@@ -239,7 +239,7 @@ pub fn lower_raw(
         words,
     } = prepare(core)?;
     let view = view_key(program, input, layout, &u)?;
-    let init = init::states(&program.init, &fields, &u, &program.sites, words as usize)?;
+    let init = init::states(core.verified(), &fields, &u, words as usize)?;
     if let init::InitEnd::Fault(f) = &init.end {
         // no runner replays an Init that stops partway, so the interpreter checks it
         return Err(unsupported(format!(
@@ -248,7 +248,7 @@ pub fn lower_raw(
         ))
         .into());
     }
-    if init.writes_registers
+    if init.writes_registers()
         && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
     {
         return Err(DeclineReason::UnsupportedEffect {
@@ -938,7 +938,7 @@ fn mix(
 /// What the program does with the checker's runtime: Init's effects `rt_start` does again,
 /// each at its place in Init's order, and how the search must run
 struct RuntimePlan {
-    start: Vec<(u64, StartEffect)>,
+    start: Vec<(InitEffect, StartEffect)>,
     one_worker: bool,
     prints: bool,
     recovery: RecoveryEffects,
@@ -977,13 +977,13 @@ fn runtime_plan(
     };
     // the search starts from the registers startup left; one holding no integer is never
     // read as the search runs (the specializer declines that read), so it is left out
-    let mut start: Vec<(u64, StartEffect)> = input
+    let mut start: Vec<(InitEffect, StartEffect)> = input
         .startup
         .registers
         .iter()
         .filter_map(|(k, v)| {
             let v = v.as_ref().ok().and_then(int)?;
-            Some((0, StartEffect::Set(index(k)?, v)))
+            Some((InitEffect::Own(0), StartEffect::Set(index(k)?, v)))
         })
         .collect();
     let seeds = start.len();
@@ -991,7 +991,7 @@ fn runtime_plan(
         start.push((
             *at,
             match e {
-                init::Start::Set(k, v) => match (index(k), int(v)) {
+                InitAction::WriteRegister { key: k, value: v } => match (index(k), int(v)) {
                     (Some(i), Some(v)) => StartEffect::Set(i, v),
                     (Some(_) | None, Some(_) | None) => {
                         return Err(DeclineReason::UnsupportedEffect {
@@ -1002,24 +1002,29 @@ fn runtime_plan(
                         });
                     }
                 },
-                init::Start::Print(parts) => StartEffect::Print(parts.clone()),
+                InitAction::Print { label, value } => StartEffect::Print(vec![
+                    to_tlc_string(&Reader, label),
+                    to_tlc_string(&Reader, value),
+                ]),
+                InitAction::PrintT { value } => {
+                    StartEffect::Print(vec![to_tlc_string(&Reader, value)])
+                }
             },
         ));
     }
-    let mut writes = init.writes_registers;
+    // Init finishes before workers start, so only search writes serialize them
+    let mut search_writes = false;
     let mut prints = start
         .iter()
         .any(|(_, e)| matches!(e, StartEffect::Print(_)));
-    for slot in &program.next {
-        each_action_stmt(&slot.body, &mut |s| {
-            if let Stmt::Effect { effect, .. } = s {
-                match effect {
-                    Effect::WriteRegister { .. } => writes = true,
-                    Effect::Print { .. } | Effect::PrintT { .. } => prints = true,
-                }
+    each_search_stmt(program, &mut |s| {
+        if let Stmt::Effect { effect, .. } = s {
+            match effect {
+                Effect::WriteRegister { .. } => search_writes = true,
+                Effect::Print { .. } | Effect::PrintT { .. } => prints = true,
             }
-        });
-    }
+        }
+    });
     let last = through.last().copied().unwrap_or(0);
     let through = if last == 0 {
         Vec::new()
@@ -1038,7 +1043,7 @@ fn runtime_plan(
     };
     Ok(Some(RuntimePlan {
         start,
-        one_worker: writes,
+        one_worker: search_writes,
         prints,
         recovery: RecoveryEffects {
             seeds,
@@ -1060,7 +1065,7 @@ fn rt_start(out: &mut ModuleBuilder, plan: &RuntimePlan) -> BuildResult<()> {
                     HostFn::RegSet,
                     vec![
                         on(),
-                        StagedVal::u64(*at),
+                        StagedVal::u64(at.number()),
                         StagedVal::i64(*i),
                         StagedVal::i64(*v),
                     ],
@@ -1068,7 +1073,7 @@ fn rt_start(out: &mut ModuleBuilder, plan: &RuntimePlan) -> BuildResult<()> {
                 StartEffect::Print(parts) => {
                     let tok = b.let_val(
                         "tok",
-                        StagedVal::host(HostFn::PrBegin, vec![on(), StagedVal::u64(*at)])?,
+                        StagedVal::host(HostFn::PrBegin, vec![on(), StagedVal::u64(at.number())])?,
                     )?;
                     for (k, part) in parts.iter().enumerate() {
                         if k > 0 {

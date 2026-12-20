@@ -1202,39 +1202,58 @@ fn a_let_bound_tuple_specializes() {
     );
 }
 
-const TLCGET_KEY: &str = r#"---- MODULE TlcGetKey ----
+#[test]
+fn init_disjunction_of_register_writes_forks_only_before_assignment() {
+    for (init, alternatives, generated, last) in [
+        (r"(TLCSet(1, 3) \/ TLCSet(1, 4)) /\ x = 0", 2, 3, 4),
+        (r"x = 0 /\ (TLCSet(1, 3) \/ TLCSet(1, 4))", 1, 2, 3),
+    ] {
+        for (next, one_worker, expected_prints) in [
+            ("UNCHANGED x", false, vec![]),
+            (r"TLCSet(2, 7) /\ UNCHANGED x", true, vec![]),
+            (
+                r"PrintT(TLCGet(1)) /\ UNCHANGED x",
+                false,
+                vec![vec![last.to_string()]],
+            ),
+        ] {
+            let spec = format!(
+                r"---- MODULE TlcGetKey ----
 EXTENDS Naturals, TLC
 VARIABLE x
-Write == TLCSet(1, 3) \/ TLCSet(1, 4)
-Init == Write /\ x = 0
-Next == UNCHANGED x
+Init == {init}
+Next == {next}
 ====
-"#;
-
-#[test]
-fn init_disjunction_of_register_writes_forks_in_tlc_order() {
-    let ran = run(
-        "tlcget_key",
-        TLCGET_KEY,
-        "INIT Init\nNEXT Next\n",
-        |_| vec![(Sort::Int, int(0, 1))],
-        ModelPurpose::VerdictReady,
-    );
-    // TLC generates both initial states, one distinct, and the one successor of it
-    assert_eq!(passed(&ran), (1, 3));
-    assert_eq!(
-        ran.core.as_ref().map(|c| c.init_alternatives),
-        Ok(2),
-        "Init forks once, as TLC splits the disjunction"
-    );
-    assert_eq!(
-        both(&ran),
-        Found {
-            distinct: 1,
-            generated: 3,
-            stop: None
+"
+            );
+            let ran = run(
+                "tlcget_key",
+                &spec,
+                "INIT Init\nNEXT Next\n",
+                |_| vec![(Sort::Int, int(0, 1))],
+                ModelPurpose::VerdictReady,
+            );
+            let m = verdict(&ran);
+            assert!(m.meta.runtime);
+            assert_eq!(m.meta.one_worker, one_worker, "{next}");
+            assert_eq!(passed(&ran), (1, generated));
+            assert_eq!(
+                ran.core.as_ref().map(|c| c.init_alternatives),
+                Ok(alternatives)
+            );
+            let (found, prints) = both_printing(&ran);
+            assert_eq!(
+                found,
+                Found {
+                    distinct: 1,
+                    generated,
+                    stop: None
+                }
+            );
+            assert_eq!(RT.with_borrow(|rt| rt.regs.get(&1).copied()), Some(last));
+            assert_eq!(prints, expected_prints);
         }
-    );
+    }
 }
 
 #[test]

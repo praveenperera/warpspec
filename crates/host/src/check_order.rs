@@ -26,6 +26,7 @@ use crate::generated::{
     counted_build, exploring_again, first_failure, mask_deadlock, node_reaches, overflow_build,
     parse_inv_failure, recount_stop,
 };
+use crate::init_order::replay as replay_init;
 use crate::spill::{Faults, SeedChecks};
 use crate::trace::PrunedChecks;
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, check_err};
@@ -688,11 +689,6 @@ pub fn distinct_init<P: Spec>() -> u64 {
     seen.len() as u64
 }
 
-/// Runs Init's effects a search does before checking the state at place `at`.
-pub fn start_through<P: Spec>(at: u32) {
-    crate::rt::start_through(P::meta().init_replay.effects_through(at));
-}
-
 /// The first failure a search that stops at it meets in Init, `F` saying how it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stop<F> {
@@ -924,14 +920,7 @@ fn walk_init<P: Spec, F>(
 ) -> Option<Stop<F>> {
     let init = P::init();
     let mut seen = HashSet::with_capacity(init.len());
-    // the effects numbered with a state's place are its CONSTRAINT's, which run where the
-    // mode's order puts the CONSTRAINT: before the state's invariants in a search, after them
-    // in a simulation, so a state that fails there makes none
-    let constraint_first = mode.constraint_before_invariants();
-    for (at, item) in init_items::<P>() {
-        if constraint_first {
-            start_through::<P>(at);
-        }
+    for (at, item) in replay_init::<P>(mode) {
         let fail = match item {
             Item::Kept(i)
                 if candidates == Candidates::Distinct && !seen.insert(P::fp(&init[i])) =>
@@ -944,9 +933,6 @@ fn walk_init<P: Spec, F>(
         };
         if let Some(fail) = fail {
             return Some(Stop { at, item, fail });
-        }
-        if !constraint_first {
-            start_through::<P>(at);
         }
     }
     None
@@ -993,8 +979,7 @@ pub fn post_init_continue_error<P: Spec>() -> Option<&'static str> {
 pub fn check_and_admit_init<P: Spec>(mut admit: impl FnMut(&P::St) -> Admit) -> Checked {
     let init = P::init();
     let mut outcome = Checked::Passed;
-    for (at, item) in init_items::<P>() {
-        start_through::<P>(at);
+    for (at, item) in replay_init::<P>(CheckMode::Bfs) {
         match item {
             Item::Kept(i) => {
                 let s = &init[i];
@@ -1251,8 +1236,7 @@ impl<P: Spec> LiveEval<P> {
 /// First invariant code failing in Init's order, with pruned codes filtered by `checked`.
 pub(crate) fn first_init_invariant_code<P: Spec>(checked: impl Fn(u32) -> bool) -> Option<u32> {
     let mut seen = HashSet::with_capacity(P::init().len());
-    for (at, item) in init_items::<P>() {
-        start_through::<P>(at);
+    for (_, item) in replay_init::<P>(CheckMode::Bfs) {
         let code = match item {
             Item::Kept(i) => {
                 let s = &P::init()[i];
@@ -1279,8 +1263,7 @@ pub(crate) fn init_fails_code<P: Spec>(threads: usize, code: u32) -> bool {
         crate::rt::set_thread_level(None);
         crate::rt::set_level(0);
         let mut seen = HashSet::with_capacity(P::init().len());
-        for (at, item) in init_items::<P>() {
-            start_through::<P>(at);
+        for (_, item) in replay_init::<P>(CheckMode::Continue) {
             match item {
                 Item::Kept(i) => {
                     let s = &P::init()[i];
@@ -1337,8 +1320,7 @@ pub(crate) fn walk_init_continue<P: Spec>(
     let mut end = ContinueInitEnd::Done;
     let mut kept = Vec::new();
     let mut gen_in = 0u64;
-    for (at, item) in init_items::<P>() {
-        start_through::<P>(at);
+    for (at, item) in replay_init::<P>(CheckMode::Continue) {
         let stops = match item {
             Item::Kept(i) => {
                 let s = &P::init()[i];
@@ -1411,8 +1393,7 @@ pub(crate) fn walk_init_dfid<P: Spec>(
     mut on_kept: impl FnMut(),
 ) -> DfidInit<P::St> {
     let mut roots = Vec::new();
-    for (at, item) in init_items::<P>() {
-        start_through::<P>(at);
+    for (_, item) in replay_init::<P>(CheckMode::Dfid) {
         match item {
             Item::Kept(i) => {
                 let s = &P::init()[i];
@@ -2851,22 +2832,21 @@ pub(crate) fn original_search<P: Spec>(
     };
     let mut events = Vec::new();
     let walk = matches!(request.search, Search::Generate(_) | Search::Simulate(_));
-    for (position, (at, item)) in init_items::<P>().into_iter().enumerate() {
-        let ordinal = position as u64;
+    for (position, (at, item)) in replay_init::<P>(mode).enumerate() {
+        let ordinal = u64::from(at);
         let Item::Kept(index) = item else {
             return Ok(refusal(
                 "missing pruned Init state",
-                crate::init_order::claim_progress::<P>(mode, ordinal, seen.states.len()),
+                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
             ));
         };
-        if ordinal != u64::from(at) {
+        // histories require every root, but a walk names the failing state by its
+        // original place in the batch, including any passing pruned states before it
+        if !walk && ordinal != position as u64 {
             return Ok(refusal(
                 "missing Init occurrence",
-                crate::init_order::claim_progress::<P>(mode, ordinal, seen.states.len()),
+                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
             ));
-        }
-        if meta.runtime.is_some() {
-            start_through::<P>(at);
         }
         let state = P::init()[index];
         if !walk {

@@ -1,8 +1,8 @@
-//! Init's states in the order TLC generates them.
-//!
-//! The authoritative implementation of TLC's check-order and stop-precedence state machine
-//! lives in [`crate::check_order`]; this module re-exports the Init-order surface for callers
-//! that refer to `crate::init_order`.
+//! Replay each Init occurrence in TLC order, before the search decides which
+//! states are distinct. The search owns admission and stop precedence
+
+use crate::generated::Spec;
+use warpspec_abi::check_order::CheckMode;
 
 pub use crate::check_order::{
     Admit, Candidates, Checked, Cutoff, Gate, InitPropCheck, Item, Live, LiveFail, LiveInit,
@@ -10,13 +10,59 @@ pub use crate::check_order::{
     check_init_props, check_init_safety as check, distinct_init,
     eval_init_props as init_props, first_init_property_failure as first_property_failure,
     first_init_safety_failure as first_failure, init_items as items, live_init,
-    simulator_init_safety as simulator_safety, start_through, stop_init_first as stop_first,
+    simulator_init_safety as simulator_safety, stop_init_first as stop_first,
     temporal_init_error as temporal_error,
 };
 
+/// A replay cut belongs to an occurrence, not to its fingerprint
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    EffectsThrough(u32),
+    Candidate(u32, Item),
+}
+
+fn ordered(
+    mode: CheckMode,
+    items: impl IntoIterator<Item = (u32, Item)>,
+    mut advance: impl FnMut(u32),
+) -> impl Iterator<Item = (u32, Item)> {
+    let constraint_first = mode.constraint_before_invariants();
+    let mut through = None;
+    items.into_iter().flat_map(move |(at, item)| {
+        // passing pruned states have no candidate, but their constraints still ran
+        let before = if constraint_first { Some(at) } else { at.checked_sub(1) };
+        before.map(Event::EffectsThrough).into_iter()
+            .chain([Event::Candidate(at, item)])
+            .chain((!constraint_first).then_some(Event::EffectsThrough(at)))
+    }).filter_map(move |event| match event {
+        Event::EffectsThrough(at) => {
+            if through.is_none_or(|last| at > last) {
+                advance(at);
+                through = Some(at);
+            }
+            None
+        }
+        Event::Candidate(at, item) => Some((at, item)),
+    })
+}
+
+fn start_through<P: Spec>(at: u32) {
+    crate::rt::start_through(P::meta().init_replay.effects_through(at));
+}
+
+/// Advance effects only as the search consumes the stream. A failed simulation
+/// check stops before its constraint; a duplicate in BFS still runs its effects
+pub(crate) fn replay<P: Spec>(mode: CheckMode) -> impl Iterator<Item = (u32, Item)> {
+    ordered(mode, items::<P>(), |at| {
+        if P::meta().runtime.is_some() {
+            start_through::<P>(at);
+        }
+    })
+}
+
 /// Report the prefix actually checked, or the size of a fully generated batch
-pub(crate) fn claim_progress<P: crate::generated::Spec>(
-    mode: warpspec_abi::check_order::CheckMode,
+pub(crate) fn claim_progress<P: Spec>(
+    mode: CheckMode,
     emitted: u64,
     inserted: usize,
 ) -> warpspec_abi::search_counts::Progress {
@@ -26,5 +72,58 @@ pub(crate) fn claim_progress<P: crate::generated::Spec>(
     match mode.init_batch() {
         Timing::Streamed => Progress::InitPrefix(InitPrefix { emitted, inserted }),
         Timing::Whole => Progress::InitBatch(InitBatch { size: P::meta().init_generated, inserted }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_admission_cannot_skip_a_register_write() {
+        use std::cell::Cell;
+        use std::collections::HashSet;
+
+        let occurrences = [(0, Item::Kept(0)), (1, Item::Kept(1))];
+        let states = [0, 0];
+        let register = Cell::new(2);
+        let mut seen = HashSet::new();
+        let mut checked = Vec::new();
+        for (_, item) in ordered(CheckMode::Bfs, occurrences, |at| register.set(3 + at)) {
+            let Item::Kept(i) = item else { panic!("unexpected pruning") };
+            if seen.insert(states[i]) {
+                checked.push(register.get());
+            }
+        }
+        assert_eq!(checked, [3]);
+        assert_eq!(register.get(), 4);
+    }
+
+    #[test]
+    fn a_failed_simulation_check_stops_before_its_constraint() {
+        let occurrences = [(0, Item::Kept(0)), (2, Item::Kept(1)), (3, Item::Pruned(0))];
+        let mut effects = Vec::new();
+        let failed = ordered(CheckMode::Simulate, occurrences, |at| effects.push(at))
+            .find(|(_, item)| *item == Item::Kept(1));
+        assert_eq!(failed, Some((2, Item::Kept(1))));
+        assert_eq!(effects, [0, 1]);
+    }
+
+    #[test]
+    fn a_pruned_first_state_runs_its_constraint_before_the_first_candidate() {
+        let mut effects = Vec::new();
+        let first = ordered(CheckMode::Simulate, [(1, Item::Kept(0))], |at| effects.push(at))
+            .next();
+        assert_eq!(first, Some((1, Item::Kept(0))));
+        assert_eq!(effects, [0]);
+    }
+
+    #[test]
+    fn consecutive_candidates_advance_each_constraint_only_once() {
+        let mut effects = Vec::new();
+        let items = [(0, Item::Kept(0)), (1, Item::Kept(1)), (2, Item::Kept(2))];
+        let checked = ordered(CheckMode::Generate, items, |at| effects.push(at)).collect::<Vec<_>>();
+        assert_eq!(checked, items);
+        assert_eq!(effects, [0, 1, 2]);
     }
 }
