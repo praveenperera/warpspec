@@ -230,7 +230,7 @@ impl Reachable<'_> {
         if let Some(kept) = memo.0.borrow().as_ref() {
             self.values(kept.seen.iter().flatten())?;
             match &kept.value {
-                Cached::Val(v) => self.value(v)?,
+                Cached::Val(v, _) => self.value(v)?,
                 Cached::Lambda { sets, env, .. } => {
                     self.values(sets)?;
                     if let CachedEnv::Env(e) = env {

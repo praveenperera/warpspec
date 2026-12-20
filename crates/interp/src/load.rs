@@ -51,11 +51,12 @@ use warpspec_sema::plan::{
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod locals;
+mod locations;
 
 /// Source location reported by `TLCGet("spec")` entries (`[beginLine, beginColumn, endLine,
 /// endColumn, module]`).
-#[derive(Clone, Debug)]
-pub(crate) struct SpecLoc {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecLoc {
     pub(crate) module: String,
     pub(crate) begin_line: u32,
     pub(crate) begin_col: u32,
@@ -67,26 +68,8 @@ pub(crate) struct SpecLoc {
 #[derive(Clone, Debug)]
 pub(crate) struct InitSource {
     pub text: String,
-    pub position: String,
     pub parts: Vec<Option<InitSource>>,
     pub literal: bool,
-}
-
-/// Operations whose exceptions identify the failing expression on replay
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ReplayOp {
-    Apply,
-    Choose,
-    Head,
-    Tail,
-    Variable(VarId),
-}
-
-pub(crate) struct ReplaySource {
-    pub location: String,
-    pub stack: Vec<String>,
-    /// Only a tuple constructed during replay has a source for FingerprintException
-    pub tuple: Option<String>,
 }
 
 /// Origin of a set that TLC fingerprints only when Init emits its state
@@ -315,7 +298,9 @@ pub struct FrozenProgram {
     /// Which values a machine keeps of each operator, by its id's index
     pub(crate) cache_plan: Vec<CachePlan>,
     pub(crate) init_sources: Vec<InitSource>,
-    pub(crate) replay_sources: HashMap<String, HashMap<ReplayOp, ReplaySource>>,
+    pub(crate) locations: HashMap<ExprId, SpecLoc>,
+    pub(crate) state_properties: Vec<String>,
+    pub(crate) has_specification: bool,
     pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
@@ -3285,6 +3270,7 @@ impl<'a> Loader<'a> {
         let compiled = (0..self.defs.len())
             .map(|id| (id, None))
             .chain(specials.iter().map(|(id, f)| (id.index(), Some(f.clone()))));
+        let mut locations = HashMap::new();
         let mut ops: Vec<OpDef> = compiled
             .map(|(id, apart): (usize, Option<Scope>)| {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
@@ -3328,6 +3314,9 @@ impl<'a> Loader<'a> {
                         }
                     },
                 };
+                if let Some(parsed) = self.parsed.get(om) {
+                    locations::record(parsed, on, &d.body, &body, &mut Vec::new(), &mut locations);
+                }
                 let read_once = warpspec_sema::resolve::read_once(&body, params);
                 let recursive = d.in_recursive;
                 let library = self.library_def(OpId::from_index(id));
@@ -3443,9 +3432,26 @@ impl<'a> Loader<'a> {
         for op in &mut ops {
             refuse_effectful_let_inst_subs(&mut op.body, &effectful);
         }
+        let locations = std::cell::RefCell::new(locations);
         let top = |a: &Ast| {
             let mut e = Resolver::new(&g).top(a);
             refuse_effectful_let_inst_subs(&mut e, &effectful);
+            if let Some(((module, original), mut path)) = self
+                .defs
+                .iter()
+                .zip(&self.origins)
+                .find_map(|(d, origin)| Some((origin, lower::ast_path(&d.body, a)?)))
+                && let Some(parsed) = self.parsed.get(module)
+            {
+                locations::record(
+                    parsed,
+                    original,
+                    a,
+                    &e,
+                    &mut path,
+                    &mut locations.borrow_mut(),
+                );
+            }
             e
         };
         let level = |e: &Expr| crate::level::bound(&ops, e, &None);
@@ -3697,6 +3703,7 @@ impl<'a> Loader<'a> {
         let mut notes = Vec::new();
         let mut unchecked = Vec::new();
         let mut prop_parts = Vec::new();
+        let mut state_properties = Vec::new();
         let mut opaque_asts: Vec<(&Ast, usize)> = Vec::new();
         for n in &cfg.properties {
             if let Some(check) = valued_check(CheckKind::Property, n) {
@@ -3721,6 +3728,9 @@ impl<'a> Loader<'a> {
                 continue;
             };
             constant_checks.extend(startup_check(CheckKind::Property, n, id));
+            if sany_levels[id.index()] == Level::State && !state_properties.contains(&n.name) {
+                state_properties.push(n.name.clone());
+            }
             let liveness = || {
                 unsupported(format!(
                     "the PROPERTY {n}, which conjoins more than []P, [][A]_v and state predicates"
@@ -4022,15 +4032,6 @@ impl<'a> Loader<'a> {
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
         // each appended `_Track` call is a single unsplit conjunct
         let user_conjuncts = conjuncts.len() - (constraints.len() - user_constraints);
-        let replay_sources = spec_next_name
-            .iter()
-            .chain(cfg.properties.iter().map(|n| &n.name))
-            .chain(cfg.postconditions.iter().map(|n| &n.name))
-            .filter_map(|name| {
-                let post = cfg.postconditions.iter().any(|p| p.name == *name);
-                Some((name.clone(), self.replay_sources(name, post)?))
-            })
-            .collect();
         let spec_info = SpecInfo {
             inits: spec_init_names.and_then(|ns| {
                 ns.iter()
@@ -4305,7 +4306,9 @@ impl<'a> Loader<'a> {
                 postconditions,
             },
             init_sources,
-            replay_sources,
+            locations: locations.into_inner(),
+            state_properties,
+            has_specification: cfg.specification.is_some(),
             fingerprint_source,
             spec_checks,
             constant_checks,
@@ -4350,66 +4353,6 @@ impl<'a> Loader<'a> {
         })
     }
 
-    /// Source ranges for replay errors that identify one operation in a named check
-    fn replay_sources(&self, name: &str, post: bool) -> Option<HashMap<ReplayOp, ReplaySource>> {
-        let (id, def) = self.cfg_def(name)?;
-        let (module, original) = &self.origins[id.index()];
-        let parsed = self.parsed.get(module)?;
-        let mut sites = HashMap::new();
-        let mut pending = vec![&def.body];
-        while let Some(expr) = pending.pop() {
-            pending.extend(lower::children(expr));
-            let op = match expr {
-                Ast::App(..) => ReplayOp::Apply,
-                Ast::Choose(..) => ReplayOp::Choose,
-                Ast::Apply(n, _) if n == "Head" => ReplayOp::Head,
-                Ast::Apply(n, _) if n == "Tail" => ReplayOp::Tail,
-                Ast::Ident(n) if post && self.vars.contains_key(n) => {
-                    ReplayOp::Variable(VarId::from_index(self.vars[n] as usize))
-                }
-                _ => continue,
-            };
-            // an exception cannot identify which of two equal operations ran
-            sites
-                .entry(op)
-                .and_modify(|s| *s = None)
-                .or_insert(Some(expr));
-        }
-        let sources = sites
-            .into_iter()
-            .filter_map(|(op, expr)| {
-                let expr = expr?;
-                let path = lower::ast_path(&def.body, expr)?;
-                let position = |path: &[lower::AstStep]| {
-                    let r = lower::expr_range(parsed, original, path)?;
-                    Some(format!(
-                        "Line {}, column {} to line {}, column {} in {module}",
-                        r.begin_line, r.begin_col, r.end_line, r.end_col
-                    ))
-                };
-                let start = usize::from(matches!(def.body, Ast::Temporal("[]", _)));
-                let stack = (start..=path.len())
-                    .map(|i| position(&path[..i]))
-                    .collect::<Option<_>>()?;
-                let tuple = match expr {
-                    Ast::App(target, _) if matches!(**target, Ast::Tuple(_)) => {
-                        position(&lower::ast_path(&def.body, &**target)?)
-                    }
-                    _ => None,
-                };
-                Some((
-                    op,
-                    ReplaySource {
-                        location: lower::locate(parsed, original, &def.body, expr)?,
-                        stack,
-                        tuple,
-                    },
-                ))
-            })
-            .collect();
-        Some(sources)
-    }
-
     fn init_source(&self, a: &Ast) -> Option<InitSource> {
         self.init_node(a, true)
     }
@@ -4423,21 +4366,6 @@ impl<'a> Loader<'a> {
             Ast::Ident(n) if resolve => &self.def_named(n)?.1.body,
             _ => a,
         };
-        let position = |target: &Ast| {
-            let (module, r) = self
-                .defs
-                .iter()
-                .zip(&self.origins)
-                .find_map(|(d, (m, n))| {
-                    let path = lower::ast_path(&d.body, target)?;
-                    Some((m, lower::expr_range(self.parsed.get(m)?, n, &path)?))
-                })?;
-            let stack = format!(
-                "Line {}, column {} to line {}, column {} in {module}",
-                r.begin_line, r.begin_col, r.end_line, r.end_col
-            );
-            Some(stack)
-        };
         let parts = match target {
             Ast::And(xs) | Ast::Or(xs) => xs.iter().map(|x| self.init_node(x, false)).collect(),
             Ast::Quant(_, _, body) => vec![self.init_node(body, false)],
@@ -4445,7 +4373,6 @@ impl<'a> Loader<'a> {
         };
         Some(InitSource {
             text,
-            position: position(target)?,
             parts,
             literal: matches!(a, Ast::Num(_) | Ast::Str(_)),
         })

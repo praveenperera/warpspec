@@ -1023,26 +1023,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         {
             return Ok(false);
         }
-        // only initial predicates entered before allAssigned are on CallStackTool’s stack
-        let building = !self.next.is_empty()
-            && !self.m.prog.init_sources.is_empty()
-            && self.walk.entry(self.next, Option::is_some) == Entry::Init;
-        let r = self.step(e, env, k, act);
-        if self.walk == Walk::Init
-            && r.is_err()
-            && let Some(source) = self.init_source(e)
-        {
-            use crate::check::InitDiagnostic;
-            match self.m.init_diagnostic.borrow_mut().as_mut() {
-                Some(InitDiagnostic::Evaluation { stack, .. }) if building || stack.is_empty() => {
-                    stack.insert(0, source.position.clone())
-                }
-                Some(InitDiagnostic::Predicate { stack, .. }) if building => {
-                    stack.insert(0, source.position.clone())
-                }
-                _ => {}
-            }
-        }
+        // TLC enters no new action frame once Init has assigned all variables
+        let r = if self.walk.entry(self.next, Option::is_some) == Entry::BoundInit {
+            self.step(e, env, k, act)
+        } else {
+            self.m.frame(e, || self.step(e, env, k, act))
+        };
         if r.is_err() && self.failed_in.is_none() {
             self.failed_in = Some(act.name.clone());
             self.failed_split = Some(act.split);

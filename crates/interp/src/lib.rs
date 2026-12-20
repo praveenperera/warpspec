@@ -39,6 +39,7 @@ mod check;
 mod config;
 mod conform;
 mod diag;
+mod diagnostic;
 mod early;
 mod error;
 mod eval;
@@ -74,9 +75,9 @@ pub use capability::{
 };
 pub use check::{
     Cancel, CheckError, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep,
-    InitTotals, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER,
-    PossibleRegisters, PrintGroups, Printed, Progress, PropertyKind, Pruner, RecoveredTrace,
-    Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    InitTotals, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause, Outdegree,
+    POSSIBLE_REGISTER, PossibleRegisters, PrintGroups, Printed, Progress, PropertyKind, Pruner,
+    RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -84,12 +85,14 @@ pub use diag::{
     ActionCoverage, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport, DumpFormat,
     DumpOption, DumpReport,
 };
+pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
 pub use eval::Draws;
 pub use finalize::{
     AliasedTrace, DisplayRow, Finalized, FinalizerDef, FoldEvidence, PostconditionHeld,
     PostconditionOutcome, Postconditions, Transcript, WitnessOutcome,
 };
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
+pub use load::SpecLoc;
 pub use load::{
     AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, FingerprintSource, Options,
     SymmetryLiveness,

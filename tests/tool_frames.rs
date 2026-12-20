@@ -289,6 +289,21 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
     }
 }
 
+fn oracle_command(jar: &Path, dir: &Path, args: &[&str]) -> Command {
+    let (spec, flags) = args.split_last().unwrap();
+    let mut cmd = Command::new("java");
+    cmd.current_dir(dir)
+        .args(["-XX:+UseParallelGC", "-cp"])
+        .arg(jar.canonicalize().unwrap())
+        .args(["tlc2.TLC", "-metadir"])
+        .arg(dir)
+        .arg("-teSpecOutDir")
+        .arg(dir)
+        .args(flags)
+        .arg(std::path::absolute(spec).unwrap());
+    cmd
+}
+
 #[test]
 fn compare_with_local_tlc_when_available() {
     let jar = std::env::var_os("TLA2TOOLS_JAR")
@@ -326,16 +341,13 @@ fn compare_with_local_tlc_when_available() {
         };
         let args = ["-tool", "-workers", "1", "-config", name, spec];
         let log = dir.path().join("user.txt");
-        let oracle = Command::new("java")
-            .args(["-XX:+UseParallelGC", "-cp"])
-            .arg(&jar)
-            .args(["tlc2.TLC", "-metadir"])
-            .arg(dir.path())
-            .arg("-userFile")
-            .arg(&log)
-            .args(args)
-            .output()
-            .unwrap();
+        let oracle = oracle_command(
+            &jar,
+            dir.path(),
+            &[&["-userFile", log.to_str().unwrap()][..], &args].concat(),
+        )
+        .output()
+        .unwrap();
         assert_eq!(oracle.status.code(), Some(exit), "{name}: {oracle:?}");
         let codes = parse(std::str::from_utf8(&oracle.stdout).unwrap())
             .into_iter()
@@ -388,14 +400,7 @@ fn compare(args: &[&str], exit: i32) -> String {
         .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
     if jar.is_file() {
         let dir = tempfile::tempdir().unwrap();
-        let oracle = Command::new("java")
-            .args(["-XX:+UseParallelGC", "-cp"])
-            .arg(jar)
-            .args(["tlc2.TLC", "-metadir"])
-            .arg(dir.path())
-            .args(&args)
-            .output()
-            .unwrap();
+        let oracle = oracle_command(&jar, dir.path(), &args).output().unwrap();
         let expected = String::from_utf8(oracle.stdout).unwrap();
         assert_eq!(oracle.status.code(), Some(exit), "{args:?}\n{expected}");
         assert_eq!(
@@ -403,6 +408,7 @@ fn compare(args: &[&str], exit: i32) -> String {
             events(&expected),
             "{args:?}\n{text}\n{expected}"
         );
+        assert_eq!(outdegree(&text), outdegree(&expected));
         if let Some(totals) = expected
             .lines()
             .find(|l| l.ends_with("states left on queue.") && !l.starts_with("Progress"))
@@ -1073,15 +1079,7 @@ fn diagnostic(spec: &str, exit: i32, first: &str) -> (String, String) {
         assert!(actual.stderr.is_empty(), "{:?}", actual.stderr);
         if jar.is_file() {
             let dir = tempfile::tempdir().unwrap();
-            let oracle = Command::new("java")
-                .args(["-XX:+UseParallelGC", "-cp"])
-                .arg(&jar)
-                .args(["tlc2.TLC", "-metadir"])
-                .arg(dir.path())
-                .arg("-teSpecOutDir")
-                .arg(dir.path())
-                .args(flags)
-                .args(args)
+            let oracle = oracle_command(&jar, dir.path(), &[flags, &args].concat())
                 .output()
                 .unwrap();
             let expected = String::from_utf8(oracle.stdout).unwrap();
@@ -1294,5 +1292,266 @@ fn only_constant_invariants_warn_before_missing_next() {
                 "Error: No next state actions defined to generate successor states from."
             )
         );
+    }
+}
+
+fn assert_totals(text: &str, generated: u64, distinct: u64, queued: u64, depth: u64) {
+    assert!(text.lines().any(|l| l == format!("{generated} states generated, {distinct} distinct states found, {queued} states left on queue.")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "The depth of the complete state graph search is {depth}."
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn stored_tuple_failure_uses_the_call_that_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture(
+        dir.path(),
+        r#"VARIABLES x,t
+Init == x = 1 /\ t = <<1>>
+Helper == t[x+1]
+Next == /\ x' = <<1,2>>[x] /\ t' = <<Helper>>"#,
+        "INIT Init NEXT Next",
+    );
+    let (tool, plain) = diagnostic(&spec, 75, "1000:1");
+    assert_eq!(
+        &events(&tool)[5..],
+        [
+            "2189:0", "2190:0", "1000:1", "2121:1", "2217:4", "2103:1", "2200:0", "2199:0",
+            "2194:0", "2186:0"
+        ]
+    );
+    for text in [tool, plain] {
+        assert!(text.contains("1: <Initial predicate>\n/\\ t = <<1>>\n/\\ x = 1\n"));
+        assert!(text.contains("6. Line 5, column 11 to line 5, column 16 in Order\n\n"));
+        assert_totals(&text, 1, 1, 0, 1);
+    }
+}
+
+#[test]
+fn initial_check_errors_keep_their_state_and_exception_class() {
+    let dir = tempfile::tempdir().unwrap();
+    for (check, kept) in [("INVARIANT", 1), ("CONSTRAINT", 0)] {
+        for (expr, first, inner) in [
+            ("IF x = 0 THEN 7 ELSE TRUE", "2102:1", "2215:0"),
+            (r"1 \div x = 2", "1000:1", "2179:0"),
+        ] {
+            let spec = fixture(
+                dir.path(),
+                &format!("VARIABLE x\nInit == x = 0\nNext == x' = 1-x\nInv == {expr}"),
+                &format!("INIT Init NEXT Next {check} Inv"),
+            );
+            let (tool, plain) = diagnostic(&spec, 75, first);
+            assert_eq!(
+                &events(&tool)[5..],
+                [
+                    "2189:0", first, inner, "2103:1", "2200:0", "2199:0", "2194:0", "2186:0"
+                ]
+            );
+            for text in [tool, plain] {
+                assert_eq!(
+                    text.contains("While working on the initial state:\nx = 0"),
+                    first == "2102:1"
+                );
+                assert!(text.contains("0. Line 4, column 9 to line 4, column 13 in Order"));
+                assert_totals(&text, 1, kept, kept, 1);
+            }
+            if check == "INVARIANT" {
+                let report = json_check(&spec, 75);
+                assert_eq!(report["error"]["kind"], "evaluation");
+                assert_eq!(report["error"]["invariant"], "Inv");
+            }
+        }
+    }
+}
+
+#[test]
+fn property_warnings_use_the_whole_configured_property() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = "VARIABLE x\nInit == x = 0\nNext == x' = 1-x";
+    let spec = fixture(
+        dir.path(),
+        &format!("{base}\nP == x = 0 /\\ <>[](x = 1)"),
+        "INIT Init NEXT Next PROPERTY P",
+    );
+    let text = compare(&[&spec], 13);
+    assert_eq!(
+        &events(&text)[5..],
+        [
+            "2212:0", "2189:0", "2190:0", "2200:0", "2192:0", "2116:1", "2264:1", "2217:4",
+            "2218:4", "2257:3", "2267:0", "2200:0", "2199:0", "2194:0", "2186:0"
+        ]
+    );
+    assert_totals(&text, 3, 2, 0, 2);
+    assert!(!events(&compare(&["-nowarning", &spec], 13)).contains(&"2257:3"));
+    let spec = fixture(
+        dir.path(),
+        &format!("{base}\nP == <>(x = 3)"),
+        "INIT Init NEXT Next PROPERTY P",
+    );
+    let no_warning = compare(&[&spec], 13);
+    assert!(events(&no_warning).contains(&"2218:4"));
+    assert!(!events(&no_warning).contains(&"2257:3"));
+    for names in ["P", "P P"] {
+        let spec = fixture(
+            dir.path(),
+            &format!("{base}\nA == x = 0\nP == A /\\ x < 5"),
+            &format!("INIT Init NEXT Next PROPERTY {names}"),
+        );
+        let text = compare(&[&spec], 0);
+        assert_eq!(&events(&text)[5..7], ["2255:3", "2189:0"]);
+        assert_eq!(
+            events(&text).iter().filter(|&&id| id == "2255:3").count(),
+            1
+        );
+        assert!(text.contains("The formula P is a state-level formula"));
+        assert_totals(&text, 3, 2, 0, 2);
+        let quiet = compare(&["-nowarning", &spec], 0);
+        assert!(!events(&quiet).contains(&"2255:3"));
+        assert_totals(&quiet, 3, 2, 0, 2);
+    }
+}
+
+fn outdegree(text: &str) -> Option<&str> {
+    text.lines()
+        .find(|line| line.starts_with("The average outdegree"))
+}
+
+#[test]
+fn outdegree_counts_new_successors_once_per_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    for (next, extra, exit, degree) in [
+        ("= x", "", 0, Some((0, 0, 0, 0))),
+        ("= 1", "", 0, Some((1, 0, 1, 1))),
+        (r"\in 1..40", "", 0, Some((1, 0, 31, 0))),
+        ("= 1-x", "INVARIANT Bad", 76, Some((1, 1, 1, 1))),
+        ("= 1-x", "INVARIANT Good", 12, None),
+        ("= 1-x", "CONSTRAINT Drop", 0, None),
+        ("= 1-x", "INVARIANT Initial", 75, None),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!(
+                "VARIABLE x\nInit == x = 0\nNext == x' {next}\nBad == IF x = 0 THEN TRUE ELSE 7\nGood == x = 0\nDrop == x # 0\nInitial == IF x = 0 THEN 7 ELSE TRUE"
+            ),
+            &format!("INIT Init NEXT Next {extra}"),
+        );
+        let tool = compare(&[&spec], exit);
+        let plain = run(&["tlc", &spec]);
+        assert_eq!(plain.status.code(), Some(exit));
+        let expected = degree.map(|(avg,min,max,p95)| format!("The average outdegree of the complete state graph is {avg} (minimum is {min}, the maximum {max} and the 95th percentile is {p95})."));
+        assert_eq!(events(&tool).contains(&"2268:0"), expected.is_some());
+        let plain = String::from_utf8(plain.stdout).unwrap();
+        let jar = std::env::var_os("TLA2TOOLS_JAR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+        if jar.is_file() {
+            let temp = tempfile::tempdir().unwrap();
+            let oracle = oracle_command(&jar, temp.path(), &["-workers", "1", &spec])
+                .output()
+                .unwrap();
+            assert_eq!(oracle.status.code(), Some(exit));
+            assert_eq!(
+                outdegree(&plain),
+                outdegree(std::str::from_utf8(&oracle.stdout).unwrap())
+            );
+        }
+        for text in [tool, plain] {
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.contains("outdegree"))
+                    .collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>(),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compiled_search_omits_unmeasured_outdegree() {
+    for cpu in ["jit", "rustc"] {
+        let out = run(&[
+            "tlc",
+            "-tool",
+            "--cpu-backend",
+            cpu,
+            "tests/specs/tlc/Counter",
+        ]);
+        let ids = frames(&out, 0);
+        assert!(ids.contains(&(2193, 0)));
+        assert!(!ids.contains(&(2268, 0)));
+        assert_totals(std::str::from_utf8(&out.stdout).unwrap(), 4, 3, 0, 3);
+    }
+}
+
+#[test]
+fn initial_check_repeats_only_search_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture(
+        dir.path(),
+        r#"VARIABLE x
+Init == PrintT(1) /\ x = 0
+Next == x' = 1-x
+Inv == IF PrintT(2) /\ x = 0 THEN 7 ELSE TRUE
+Post == PrintT(3)"#,
+        "INIT Init NEXT Next INVARIANT Inv POSTCONDITION Post",
+    );
+    let (text, _) = diagnostic(&spec, 75, "2102:1");
+    assert_eq!(
+        &events(&text)[5..],
+        [
+            "3", "2189:0", "1", "2", "2102:1", "2215:0", "1", "2", "2103:1", "2200:0", "2199:0",
+            "2194:0", "2186:0"
+        ]
+    );
+    assert_totals(&text, 1, 1, 1, 1);
+}
+
+#[test]
+fn lazy_target_and_stateless_read_use_the_selected_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1-x";
+    let spec = fixture(
+        dir.path(),
+        &format!("{body}\nBad == x' = (IF x = 0 THEN <<1>> ELSE <<2>>)[2]"),
+        "INIT Init NEXT Bad",
+    );
+    let (text, _) = diagnostic(&spec, 75, "1000:1");
+    assert!(events(&text).contains(&"2147:1"));
+    assert!(text.contains("2. Line 6, column 28 to line 6, column 32 in Order"));
+    let spec = fixture(
+        dir.path(),
+        &format!("{body}\nHelper == x = 0\nPost == IF TRUE THEN Helper ELSE x = 1"),
+        "INIT Init NEXT Next POSTCONDITION Post",
+    );
+    let (text, _) = diagnostic(&spec, 10, "2405:1");
+    assert!(text.contains("line 6, col 11 to line 6, col 11 of module Order"));
+}
+
+#[test]
+fn parallel_levels_measure_each_committed_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture(
+        dir.path(),
+        r#"VARIABLE x
+Init == x \in 1..40
+Next == x' = IF x <= 40 THEN x+40 ELSE x"#,
+        "INIT Init NEXT Next",
+    );
+    for workers in ["1", "2"] {
+        let out = run(&["tlc", "-tool", "-workers", workers, &spec]);
+        assert!(frames(&out, 0).contains(&(2268, 0)));
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        assert_eq!(
+            outdegree(text),
+            Some(
+                "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1)."
+            )
+        );
+        assert_totals(text, 120, 80, 0, 2);
     }
 }

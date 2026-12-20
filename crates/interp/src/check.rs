@@ -38,12 +38,13 @@ use crate::finalize::{
 use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
 use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
-use crate::load::{OnFull, Program, ReplayOp};
+use crate::load::{OnFull, Program};
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendFault, SuccEntry};
 use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
+use crate::{DiagnosticStack, EvaluationDiagnostic, ShownState, SpecLoc};
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_value::TlcException;
 
@@ -136,6 +137,8 @@ pub enum CheckError {
     Raised(TlcError),
     /// Head or Tail applied to an empty sequence
     EmptySequence(String),
+    /// No member of the domain satisfied the CHOOSE predicate
+    NoChoice(String),
     /// A predicate returned a value other than TRUE or FALSE
     NonBoolean(String),
     /// A state was missing one or more assignments
@@ -150,91 +153,16 @@ impl CheckError {
         match self {
             Self::Raised(error) => error.class().tlc_exception(),
             Self::EmptySequence(_) => Some(TlcException::Eval),
-            Self::NonBoolean(_) => Some(TlcException::Runtime),
+            Self::NonBoolean(_) | Self::NoChoice(_) => Some(TlcException::Runtime),
             Self::Incomplete(_) => None,
             Self::Unprintable(_) => Some(TlcException::Fingerprint),
         }
-    }
-
-    /// Restore the source TLC attaches to a value constructed by CallStackTool.
-    /// The value library reports the same domain error for a stored tuple and a
-    /// tuple built here, but only the latter wraps it in FingerprintException
-    fn replayed(self, m: &Machine<'_>, name: Option<&str>) -> Self {
-        let source = |op| m.prog.replay_sources.get(name?)?.get(&op);
-        let (op, error) = match self {
-            Self::Raised(TlcError::Module(message)) => {
-                let op = match message.as_str() {
-                    "Attempted to apply Head to the empty sequence." => ReplayOp::Head,
-                    "Attempted to apply Tail to the empty sequence." => ReplayOp::Tail,
-                    _ => return Self::Raised(TlcError::Module(message)),
-                };
-                (op, Self::EmptySequence(message))
-            }
-            Self::Raised(TlcError::Eval(message)) => {
-                if let Some((tuple, key)) = message
-                    .strip_prefix("Attempted to apply function:\n")
-                    .and_then(|s| s.strip_suffix(", which is not in the domain of the function."))
-                    .and_then(|s| s.rsplit_once("\nto argument "))
-                    && tuple.starts_with("<<")
-                    && tuple.ends_with(">>")
-                    && let Ok(index) = key.parse::<i64>()
-                {
-                    let reason = format!(
-                        "Attempted to access index {index} of tuple\n{tuple}\nwhich is out of bounds."
-                    );
-                    let error = if source(ReplayOp::Apply).is_some_and(|s| s.tuple.is_some()) {
-                        TlcError::Sourced(reason)
-                    } else {
-                        TlcError::Eval(reason)
-                    };
-                    (ReplayOp::Apply, Self::Raised(error))
-                } else if message
-                    .starts_with("Attempted to compute the value of an expression of form CHOOSE ")
-                    && let Some(site) = source(ReplayOp::Choose)
-                {
-                    (
-                        ReplayOp::Choose,
-                        Self::Raised(TlcError::Eval(format!(
-                            "Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.\n{}",
-                            site.location
-                        ))),
-                    )
-                } else {
-                    return Self::Raised(TlcError::Eval(message));
-                }
-            }
-            other => return other,
-        };
-        if let Some(site) = source(op) {
-            let mut messages = m.messages.borrow_mut();
-            messages.stack.clone_from(&site.stack);
-            messages.stack.extend(site.tuple.iter().cloned());
-        }
-        error
     }
 
     pub(crate) fn non_boolean(at: &str) -> Self {
         Self::NonBoolean(format!(
             "TLC expected a boolean value, but did not find one. {at}"
         ))
-    }
-
-    /// A postcondition has no current state, so a variable read fails at its use site
-    pub(crate) fn postcondition(prog: &Program, name: &str, fault: Fault) -> R<Self> {
-        let mut error = Self::raised(fault)?;
-        if let Self::Raised(TlcError::Undefined(message)) = &mut error
-            && let Some(var) = message
-                .strip_prefix("In evaluation, the identifier ")
-                .and_then(|s| s.strip_suffix(" is either undefined or not an operator"))
-            && let Some(sites) = prog.replay_sources.get(name)
-            && let Some((_, site)) = sites.iter().find(
-                |(op, _)| matches!(op, ReplayOp::Variable(id) if prog.hir.vars[id.index()] == var),
-            )
-        {
-            message.push_str(".\n");
-            message.push_str(&site.location);
-        }
-        Ok(error)
     }
 
     fn predicate(prog: &Program, expr: &Expr, fallback: &str) -> Self {
@@ -292,6 +220,7 @@ impl std::ops::Deref for CheckError {
         match self {
             Self::Raised(error) => error.message(),
             Self::EmptySequence(message)
+            | Self::NoChoice(message)
             | Self::NonBoolean(message)
             | Self::Incomplete(message)
             | Self::Unprintable(message) => message,
@@ -435,9 +364,24 @@ pub enum InvariantErrorAt {
 /// queueing it, and every step's `[][A]_v`, and the first error it raises gives the exit
 pub use warpspec_abi::check_order::ReplayOutcome as Replay;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitialSite {
+    Admission,
+    Invariant(usize),
+    Property(usize),
+}
+
 enum InitReplay {
     Evaluation(TlcError),
-    Live { atom: String, error: TlcError },
+    Check {
+        site: InitialSite,
+        fault: CheckError,
+        context: Box<InitialContext>,
+    },
+    Live {
+        atom: String,
+        error: TlcError,
+    },
 }
 
 /// A false check TLC reports during its second pass over Init after a temporal state
@@ -468,19 +412,29 @@ pub enum InitStep {
     State(InitTotals),
 }
 
+/// Where TLC reports a failure during initial state generation
+#[derive(Clone, Debug, PartialEq)]
+pub enum InitialContext {
+    /// The initial predicate or a module exception without a state attachment
+    Predicate,
+    /// A check rejected the type of the result on this initial state
+    AtState(ShownState),
+}
+
 /// TLC's second pass over a failed initial predicate
 #[derive(Clone, Debug, PartialEq)]
 pub enum InitDiagnostic {
     /// A non-boolean conjunct, before or after all variables were assigned
     Predicate {
         message: String,
-        stack: Vec<String>,
+        stack: Vec<SpecLoc>,
         nested: bool,
         prints: Vec<Vec<String>>,
     },
     /// Output repeated by CallStackTool when evaluating Init raises an exception
     Evaluation {
-        stack: Vec<String>,
+        context: Box<InitialContext>,
+        diagnostic: EvaluationDiagnostic,
         prints: Vec<Vec<String>>,
     },
     /// An initial value failed to fingerprint after Init produced the state
@@ -743,6 +697,36 @@ impl Trace {
     }
 }
 
+/// TLC's histogram of new successors per expanded parent
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outdegree([u64; 32]);
+
+impl Outdegree {
+    fn record(&mut self, new: usize) {
+        let bucket = &mut self.0[new.min(31)];
+        *bucket = bucket.saturating_add(1);
+    }
+
+    /// Rounded mean, minimum, maximum and the bucket at zero-based rank floor(0.95 n)
+    pub fn summary(&self) -> Option<(u128, usize, usize, usize)> {
+        let min = self.0.iter().position(|&n| n != 0)?;
+        let max = self.0.iter().rposition(|&n| n != 0)?;
+        let count: u128 = self.0.iter().copied().map(u128::from).sum();
+        let sum: u128 = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| i as u128 * u128::from(n))
+            .sum();
+        let mut cumulative = 0;
+        let p95 = self.0.iter().position(|&n| {
+            cumulative += u128::from(n);
+            cumulative > count * 95 / 100
+        })?;
+        Some(((sum + count / 2) / count, min, max, p95))
+    }
+}
+
 /// Facts recorded by the checker for the message stream, including on a passing run
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CheckMessages {
@@ -756,8 +740,12 @@ pub struct CheckMessages {
     pub temporal: Option<usize>,
     /// The unsplit action and its source range for a diagnostic trace
     pub diagnostic_action: Option<Box<(String, String)>>,
-    /// Source positions in the failed diagnostic replay
-    pub stack: Vec<String>,
+    /// The exception caught while replaying the failing action or successor check
+    pub evaluation: Option<Box<EvaluationDiagnostic>>,
+    /// The selected liveness solution requires a warning on a stuttering loop
+    pub warn_stuttering: bool,
+    /// TLC's samples from expanded parents, absent for runners without this measurement
+    pub outdegree: Option<Box<Outdegree>>,
 }
 
 /// A finished check
@@ -843,13 +831,13 @@ pub struct PrintGroups<'a> {
 }
 
 impl Report {
-    /// The run's output grouped where the interpreter changed stages
-    pub fn print_groups(&self) -> PrintGroups<'_> {
+    /// Output by stage, absent if the recorded boundaries disagree with the print log
+    pub fn print_groups(&self) -> Option<PrintGroups<'_>> {
         let end = self.init_end.unwrap_or(self.prints.len());
-        PrintGroups {
-            startup: &self.prints[..self.startup_prints],
-            initial: &self.prints[self.startup_prints..end],
-            search: &self.prints[end..],
+        Some(PrintGroups {
+            startup: self.prints.get(..self.startup_prints)?,
+            initial: self.prints.get(self.startup_prints..end)?,
+            search: self.prints.get(end..)?,
             diagnostic: match &self.init_diagnostic {
                 Some(
                     InitDiagnostic::Predicate { prints, .. }
@@ -857,7 +845,7 @@ impl Report {
                 ) => prints,
                 Some(InitDiagnostic::Fingerprint { .. }) | None => &self.stack_prints,
             },
-        }
+        })
     }
 }
 
@@ -3209,6 +3197,21 @@ enum Initial {
     LiveError { atom: String, error: TlcError },
 }
 
+impl Initial {
+    fn failure(&self) -> Option<(InitialSite, &CheckError, Raised)> {
+        match self {
+            Self::Raised(fault, raised) => Some((InitialSite::Admission, fault, *raised)),
+            Self::Checked(Some(Failure::Invariant(k, _, Breach::Error { message, raised }))) => {
+                Some((InitialSite::Invariant(*k), message, *raised))
+            }
+            Self::Checked(Some(Failure::InitPropertyError {
+                k, message, raised, ..
+            })) => Some((InitialSite::Property(*k), message, *raised)),
+            _ => None,
+        }
+    }
+}
+
 /// How a successor fares with the CONSTRAINTs and ACTION_CONSTRAINTs
 pub(crate) enum InModel {
     Kept,
@@ -3682,7 +3685,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.hir.vars.len()];
-        let before = m.prints.borrow().len();
+        let mut replay_check = None;
         m.level.set(0);
         // Init's first choice may be walked on the workers, its states taken here in order;
         // the pool it starts searches Next too unless a worker gave a member up
@@ -3741,15 +3744,33 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     return Ok(!late);
                 }
-                let t = t.to_list();
                 this.stats.generated += 1;
-                let checked = match this.initial(t, level, hold) {
+                let checked = match this.initial(t.to_list(), level, hold) {
                     Ok(c) => c,
                     Err(f) => match Raised::of(&f) {
                         Some(raised) => Initial::Raised(CheckError::raised(f)?, raised),
                         None => return Err(f),
                     },
                 };
+                if let Some((site, fault, raised)) = checked.failure()
+                    && !raised.counts_past()
+                    && this.replay.is_none()
+                    && this.cont.as_ref().is_none_or(|c| c.is_empty())
+                {
+                    let context = if matches!(fault, CheckError::NonBoolean(_)) {
+                        let (text, vars, tla) = show_state(prog, t.iter().map(Some))?;
+                        InitialContext::AtState(ShownState { text, vars, tla })
+                    } else {
+                        InitialContext::Predicate
+                    };
+                    this.m.level.set(0);
+                    replay_check = Some(InitReplay::Check {
+                        site,
+                        fault: fault.clone(),
+                        context: Box::new(context),
+                    });
+                    return Ok(false);
+                }
                 *found = match checked {
                     Initial::Checked(f) => f,
                     Initial::Unprintable(message) => {
@@ -3886,7 +3907,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         );
                         return Ok((Verdict::Continued(cont.finish()), None));
                     }
-                    if m.prints.borrow().len() > before {
+                    if self.replay.is_none() {
                         return self.replay_init(InitReplay::Evaluation(fault), &mut level);
                     }
                     let at = InitStep::Predicate;
@@ -3900,6 +3921,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 u => return Err(u),
             },
+        }
+        if let Some(cause) = replay_check {
+            return self.replay_init(cause, &mut level);
         }
         if let Some(message) = unprintable {
             if self.cont.is_some() {
@@ -4110,6 +4134,7 @@ impl<'m, 'p> Search<'m, 'p> {
         next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<(Verdict, Option<Trace>)>> {
         let mut found: Option<Failure> = None;
+        let parent_start = self.nodes.len();
         let next_level_start = next_level.len();
         let s = self.nodes[i as usize].state.clone();
         if self.prog.uses_trace {
@@ -4178,6 +4203,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
             }
         }
+        self.record_outdegree(parent_start);
         self.stats.generated += count;
         // TLC's queue holds the rest of this level and the successors kept so far,
         // never a successor that failed, which it queues only once it passes
@@ -4293,6 +4319,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 // general code, a value that is no Boolean too
                 let own = raised.kind().unwrap_or(RaisedKind::Core);
                 let name = self.props.invariants[*k].name.clone();
+                let outcome = replay.0;
                 let (_, trace) = self.failed_after(f, replay, decision)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
@@ -4307,7 +4334,10 @@ impl<'m, 'p> Search<'m, 'p> {
                     Some(snap),
                     || trace,
                 );
-                cont.stopped_raising(crate::diag::ContinueRaise { own, replay });
+                cont.stopped_raising(crate::diag::ContinueRaise {
+                    own,
+                    replay: outcome,
+                });
                 return Ok(Some((Verdict::Continued(cont.finish()), None)));
             }
             // `-continue` reports the failures it met before an invariant's error on a pruned
@@ -4921,12 +4951,17 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut parent_live_new_start = 0usize;
         let mut parent_pending: Vec<LiveEdge> = Vec::new();
 
+        // close the previous parent at the next boundary, including an early stop
+        let mut parent_start = None;
         'commit: for (off, slot) in results.iter_mut().enumerate().take(win_end - win_start) {
             let at = win_start + off;
             let i = level[at];
             let Some(pr) = slot.take() else {
                 break;
             };
+            if let Some(start) = parent_start.replace(self.nodes.len()) {
+                self.record_outdegree(start);
+            }
             let pbuf = &pr.buf;
             let parent_state = self.nodes[i as usize].state.clone();
             let mut committed_count = 0u64;
@@ -5424,6 +5459,10 @@ impl<'m, 'p> Search<'m, 'p> {
             self.within_limits()?;
         }
 
+        if let Some(start) = parent_start {
+            self.record_outdegree(start);
+        }
+
         // Discard any new-state liveness work staged for a parent that stopped early, then
         // flush completed parents in ascending parent order matching TLC (`LiveCheck.addNextState`):
         // 1. Outgoing step atoms (`oos.checkAction`), including deferred Seen recomputation.
@@ -5549,6 +5588,17 @@ impl<'m, 'p> Search<'m, 'p> {
         }
 
         Ok(ParStep::Continue)
+    }
+
+    fn record_outdegree(&self, start: usize) {
+        if self.checks == Checks::All && self.replay.is_none() {
+            self.m
+                .messages
+                .borrow_mut()
+                .outdegree
+                .get_or_insert_with(Default::default)
+                .record(self.nodes.len() - start);
+        }
     }
 
     fn apply_send_fault(&mut self, sf: SendFault) -> Fault {
@@ -5733,12 +5783,9 @@ impl<'m, 'p> Search<'m, 'p> {
                             break;
                         }
                     }
-                    Ok(v) => {
+                    Ok(_) => {
                         let breach = Breach::Error {
-                            message: CheckError::NonBoolean(format!(
-                                "The invariant {name} is not a Boolean: it is a {}",
-                                v.describe()
-                            )),
+                            message: CheckError::predicate(self.prog, inv.expr, name),
                             raised: Raised::NotBoolean,
                         };
                         return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
@@ -5803,16 +5850,12 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         let (m, prog, init) = (self.m, self.prog, self.init);
         let effects = (m.prints.borrow().len(), m.regs.borrow().clone());
-        if matches!(cause, InitReplay::Evaluation(_)) && m.init_diagnostic.borrow().is_none() {
-            m.init_diagnostic.replace(Some(InitDiagnostic::Evaluation {
-                stack: Vec::new(),
-                prints: Vec::new(),
-            }));
-        }
+        m.start_diagnostic();
         let mut next = vec![None; prog.hir.vars.len()];
         let mut pass2_gen = 0u64;
         let mut pass2_past: Option<u64> = None;
         let mut pass2_stop: Option<Pass2> = None;
+        let mut placed = None;
         let mut reported: Option<InitReported> = None;
         m.level.set(0);
         let res = {
@@ -5963,6 +6006,23 @@ impl<'m, 'p> Search<'m, 'p> {
                     this.within_limits()?;
                     Ok(true)
                 })();
+                // a callback stops enumeration with Ok(false), while Init's frames are still active
+                if let InitReplay::Check { site, fault, .. } = &cause
+                    && let Some(stop) = pass2_stop.as_ref()
+                {
+                    let repeated = match stop {
+                        Pass2::InitError(message, _) => (InitialSite::Admission, message),
+                        Pass2::InvError { k, message, .. } => (InitialSite::Invariant(*k), message),
+                        Pass2::InitPropError { k, message, .. } => {
+                            (InitialSite::Property(*k), message)
+                        }
+                        _ => return Err(recovery("a different error checking an initial state")),
+                    };
+                    if repeated != (*site, fault) {
+                        return Err(recovery("a different failure replaying initial checks"));
+                    }
+                    placed = Some(m.diagnostic_at(fault));
+                }
                 if this.prog.uses_trace {
                     *this.m.trace_prefix.borrow_mut() = None;
                 }
@@ -5975,7 +6035,23 @@ impl<'m, 'p> Search<'m, 'p> {
             m.enter_stage(crate::eval::Stage::Search);
             out
         };
-        let (atom, error) = match cause {
+        let caught = m.finish_diagnostic();
+        let live = match cause {
+            InitReplay::Check { context, .. } => {
+                if let Err(f) = res {
+                    return Err(f.fault);
+                }
+                if pass2_gen != self.stats.generated || level.len() as u64 != self.stats.queue {
+                    return Err(recovery("different counts replaying initial checks"));
+                }
+                m.init_diagnostic.replace(Some(InitDiagnostic::Evaluation {
+                    context,
+                    diagnostic: placed
+                        .ok_or_else(|| recovery("an initial check that did not fail again"))?,
+                    prints: m.prints.borrow_mut().split_off(effects.0),
+                }));
+                None
+            }
             InitReplay::Evaluation(fault) => {
                 // a different failure on replay can change TLC's diagnostic and exit
                 match res {
@@ -5992,6 +6068,23 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 let prints = m.prints.borrow_mut().split_off(effects.0);
                 let mut diagnostic = m.init_diagnostic.borrow_mut();
+                if let Some(caught) = caught {
+                    match diagnostic.as_mut() {
+                        Some(InitDiagnostic::Predicate { stack, .. }) => {
+                            if let DiagnosticStack::Nested(frames) = caught.stack {
+                                *stack = frames;
+                            }
+                        }
+                        None => {
+                            *diagnostic = Some(InitDiagnostic::Evaluation {
+                                context: Box::new(InitialContext::Predicate),
+                                diagnostic: caught,
+                                prints: Vec::new(),
+                            })
+                        }
+                        _ => {}
+                    }
+                }
                 match diagnostic.as_mut() {
                     Some(
                         InitDiagnostic::Predicate { prints: lines, .. }
@@ -6012,9 +6105,9 @@ impl<'m, 'p> Search<'m, 'p> {
                     None,
                 ));
             }
-            InitReplay::Live { atom, error } => (atom, error),
+            InitReplay::Live { atom, error } => Some((atom, error)),
         };
-        if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
+        if live.is_some() && (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
             return Err(Fault::unsupported(
                 "a print or register write in TLC's second pass over Init after a liveness atom \
                  error, which TLC makes again",
@@ -6117,6 +6210,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLC resets numberOfInitialStates before Pass 2 and increments it on every emitted
         // initial state, including duplicates and CONSTRAINT-pruned states
         self.stats.generated = pass2_gen;
+        let (atom, error) = live.ok_or_else(|| recovery("initial check did not repeat"))?;
         Ok((
             Verdict::InitTemporalError {
                 atom,
@@ -6374,12 +6468,9 @@ impl<'m, 'p> Search<'m, 'p> {
                                     break;
                                 }
                             }
-                            Ok(v) => {
+                            Ok(_) => {
                                 let breach = Breach::Error {
-                                    message: CheckError::NonBoolean(format!(
-                                        "The invariant {name} is not a Boolean: it is a {}",
-                                        v.describe()
-                                    )),
+                                    message: CheckError::predicate(self.prog, inv.expr, name),
                                     raised: Raised::NotBoolean,
                                 };
                                 return Ok(Some(Failure::Invariant(k, at(&went), breach)));
@@ -6448,14 +6539,14 @@ impl<'m, 'p> Search<'m, 'p> {
         depth: u64,
         buf: &mut Vec<Option<Value>>,
         diagnostic: Diagnostic<'_>,
-    ) -> R<Replay> {
+    ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let Diagnostic {
             failure,
             decision,
             stack,
         } = diagnostic;
         let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(stack)) else {
-            return Ok(stack);
+            return Ok((stack, None));
         };
         let m = self.m;
         let before = m.prints.borrow().len();
@@ -6469,6 +6560,7 @@ impl<'m, 'p> Search<'m, 'p> {
             .map_err(|_| recovery("the diagnostic actions"))?;
         let mut queued = 0;
         let mut step = 0u64;
+        m.start_diagnostic();
         let met = 'actions: {
             for index in 0..actions.len() {
                 let mut states = Vec::new();
@@ -6534,6 +6626,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Replay::Quiet
         };
+        let caught = m.finish_diagnostic();
         m.set_rng_state(rng);
         self.stats.queue += queued;
         // only invariant errors carry a separate diagnostic exit in the report
@@ -6558,7 +6651,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         m.stack_prints
             .replace(m.prints.borrow_mut().split_off(before));
-        Ok(met)
+        Ok((met, caught))
     }
 
     /// Checks successor `t` in TLC's replay of the step from kept state `i` at depth
@@ -6602,7 +6695,8 @@ impl<'m, 'p> Search<'m, 'p> {
         let kept = match self.in_model(Some(s), St::Full(&t), depth + 1, known) {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
-            Ok(InModel::NotBoolean(..)) => {
+            Ok(InModel::NotBoolean(_, fault)) => {
+                self.m.freeze(fault, None);
                 return stop(Replay::Raised {
                     check: ReplayCheck::Next,
                     kind: Some(RaisedKind::Core),
@@ -6716,16 +6810,25 @@ impl<'m, 'p> Search<'m, 'p> {
     /// The verdict and trace for the failure that stopped the search
     fn failed(&self, f: Failure) -> R<(Verdict, Option<Trace>)> {
         let decision = self.recover_failure(&f, false)?;
-        self.failed_after(f, Replay::Quiet, decision)
+        self.failed_after(f, (Replay::Quiet, None), decision)
     }
 
     /// [`Self::failed`], where TLC's replay of the failing step met `replay`
     fn failed_after(
         &self,
         f: Failure,
-        replay: Replay,
+        (replay, caught): (Replay, Option<EvaluationDiagnostic>),
         decision: RecoveredTrace,
     ) -> R<(Verdict, Option<Trace>)> {
+        let placed = |message| {
+            if let Some(diagnostic) = caught {
+                let fault = diagnostic.fault.clone();
+                self.m.messages.borrow_mut().evaluation = Some(Box::new(diagnostic));
+                fault
+            } else {
+                message
+            }
+        };
         let (verdict, mut trace) = match f {
             Failure::Deadlock(i) => {
                 let path = self.path(&At::Kept(i));
@@ -6789,7 +6892,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 raised,
             } => {
                 let property = self.props.action_props[k].name.clone();
-                let message = message.replayed(self.m, Some(&property));
+                let message = placed(message);
                 let t = self.render(&self.path(&at), Head::ActionPropertyError(&property))?;
                 let cause = match raised {
                     Raised::Assert => NextCause::Assert,
@@ -6820,9 +6923,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     .successor
                     .map(|(vars, label)| (vars, Some(label), constraint));
                 let t = self.render_with(&path, last.as_ref(), head)?;
-                let message = b
-                    .message
-                    .replayed(self.m, action.as_deref().filter(|_| !constraint));
+                let message = placed(b.message);
                 (
                     Verdict::NextError {
                         action,

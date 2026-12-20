@@ -25,7 +25,7 @@ use warpspec_tlc_value::RecordForm;
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
 };
-use crate::check::{Breach, CheckError, Limits, NextCause, Pruner, Raised, permutations_of};
+use crate::check::{Breach, CheckError, Limits, NextCause, Pruner, permutations_of};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
@@ -2130,24 +2130,7 @@ fn eval_invariants<'a>(
     level: u64,
 ) -> R<Option<(usize, Breach)>> {
     m.level.set(level);
-    let cx = Ctx::succ(None, t);
-    for (k, inv) in props.invariants.iter().enumerate() {
-        let breach = match m.eval(inv.expr, &inv.env, &cx) {
-            Ok(Value::Bool(true)) => continue,
-            Ok(Value::Bool(false)) => Breach::False,
-            Ok(v) => Breach::Error {
-                message: CheckError::NonBoolean(format!(
-                    "The invariant {} is not a Boolean: it is a {}",
-                    inv.name,
-                    v.describe()
-                )),
-                raised: Raised::NotBoolean,
-            },
-            Err(f) => Breach::raised(f)?,
-        };
-        return Ok(Some((k, breach)));
-    }
-    Ok(None)
+    crate::check::first_invariant(m, props, t)
 }
 
 fn eval_action_props<'a>(

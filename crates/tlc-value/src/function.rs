@@ -19,7 +19,9 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use crate::order::{Order, OrderLog, Slots};
-use crate::{Budget, Dom, Items, LazySet, RecordForm, Value, cmp, eq, model_type, try_sort_by};
+use crate::{
+    Budget, Dom, Items, LazySet, RecordForm, RuntimeClass, Value, cmp, eq, model_type, try_sort_by,
+};
 use warpspec_value::{Fault, R};
 
 /// What is known about the order of a function graph's domain, independent of its layout
@@ -594,8 +596,20 @@ impl Value {
 
     /// `f[k]` as TLC evaluates it, its error outside the domain included
     pub fn select(&self, k: &Value, b: Budget<'_>) -> R<Value> {
+        self.select_with_tuple_error(k, b, Fault::eval)
+    }
+
+    /// Select a value, letting a diagnostic evaluator attach the tuple receiver's source
+    pub fn select_with_tuple_error(
+        &self,
+        k: &Value,
+        b: Budget<'_>,
+        bounds: impl FnOnce(String) -> Fault,
+    ) -> R<Value> {
         match self.apply(k, b).map_err(|e| self.select_fault(k, e))? {
             Some(v) => Ok(v),
+            None if self.runtime_class() == RuntimeClass::Tuple && matches!(k, Value::Int(_)) =>
+                Err(bounds(format!("Attempted to access index {k} of tuple\n{self}\nwhich is out of bounds."))),
             None => Err(self.select_fault(
                 k,
                 Fault::eval(format!(

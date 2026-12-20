@@ -108,6 +108,8 @@ warpspec cache status                                # inspect managed cache ent
 warpspec upgrade                                     # update to the latest release
 ```
 
+`warpspec tlc` shows source locations for evaluation errors and warns once for each state-level property. The interpreter reports how many new states each expansion found. See the [TLC command options](docs/cli.md#warpspec-tlc) for output formats and CPU backends.
+
 WarpSpec prints a function with a nonempty domain as a record when every key is a string that TLC accepts as a field name. For example, `"a" :> 1` prints as `[a |-> 1]`. An empty key keeps the function form `("" :> 1)`.
 
 `PrintT(CounterExample)` orders action fields by when TLC first encountered their names. For example, `name` usually precedes `location`. If the spec introduces `location` first, that field prints first. When a check ended in an evaluation error, the record also has `console |-> FALSE`, as in TLC. The interpreter stops on the `CounterExample` of a temporal property's loop. If `Init` fails before it assigns every variable, a check with a `POSTCONDITION` or `_POSSIBLE` stops without a verdict, because TLC evaluates them over the partial state.

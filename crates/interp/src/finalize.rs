@@ -606,7 +606,7 @@ impl Finalizers {
                 }
                 Err(f) => {
                     out.push(outcome(PostconditionHeld::Failed {
-                        message: CheckError::postcondition(m.prog, name, f)?,
+                        message: CheckError::raised(f)?,
                     }));
                     Held::Raised
                 }

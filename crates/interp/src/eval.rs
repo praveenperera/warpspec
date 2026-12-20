@@ -72,7 +72,7 @@ pub(crate) enum Binding<'p> {
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
 #[derive(Clone)]
 enum Callable<'p> {
-    Val(Value),
+    Val(Value, Option<ExprId>),
     Lambda {
         binds: &'p [Bind],
         sets: Vec<Value>,
@@ -93,7 +93,7 @@ enum CachedEnv<'p> {
 /// whose direct back-reference to its owning `LET` frame is replaced by [`CachedEnv::SelfFrame`]
 #[derive(Clone)]
 enum Cached<'p> {
-    Val(Value),
+    Val(Value, Option<ExprId>),
     Lambda {
         binds: &'p [Bind],
         sets: Vec<Value>,
@@ -105,7 +105,7 @@ enum Cached<'p> {
 impl<'p> Cached<'p> {
     fn from_callable(c: &Callable<'p>, owner: Option<&Rc<Frame<'p>>>) -> Self {
         match c {
-            Callable::Val(v) => Cached::Val(v.clone()),
+            Callable::Val(v, at) => Cached::Val(v.clone(), *at),
             Callable::Lambda {
                 binds,
                 sets,
@@ -128,7 +128,7 @@ impl<'p> Cached<'p> {
 
     fn into_callable(self, owner: Option<&Rc<Frame<'p>>>) -> Callable<'p> {
         match self {
-            Cached::Val(v) => Callable::Val(v),
+            Cached::Val(v, at) => Callable::Val(v, at),
             Cached::Lambda {
                 binds,
                 sets,
@@ -327,7 +327,7 @@ impl<'p> Memo<'p> {
     /// evaluates a primed expression with no next state, where it never caches
     fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
         match self.get_callable(cx, budget, None)? {
-            Callable::Val(v) => Some(v),
+            Callable::Val(v, _) => Some(v),
             Callable::Lambda { .. } => None,
         }
     }
@@ -354,7 +354,7 @@ impl<'p> Memo<'p> {
         if cx.primed {
             return;
         }
-        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::Val(v.clone())));
+        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::Val(v.clone(), None)));
     }
 
     /// Keeps `c` (either a materialized value or a lazy function closure), computed in `cx`,
@@ -993,6 +993,7 @@ pub(crate) struct Machine<'p> {
     /// Choices a second evaluation may make differently
     pub(crate) draws: Cell<Draws>,
     pub(crate) enumerable: Cell<warpspec_sema::jvm::EnumerableRandom>,
+    pub(crate) calls: crate::diagnostic::CallStack,
     pub(crate) init_diagnostic: RefCell<Option<crate::check::InitDiagnostic>>,
     pub(crate) init_end: Cell<Option<usize>>,
     pub(crate) messages: RefCell<crate::check::CheckMessages>,
@@ -1233,6 +1234,7 @@ impl<'p> Machine<'p> {
             rng: Cell::new(run_seed),
             draws: Cell::new(Draws::None),
             enumerable: Cell::new(warpspec_sema::jvm::EnumerableRandom::new(run_seed)),
+            calls: Default::default(),
             init_diagnostic: RefCell::default(),
             init_end: Cell::default(),
             messages: RefCell::default(),
@@ -1562,12 +1564,14 @@ impl<'p> Machine<'p> {
     pub fn eval(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         // Tool.eval passes the target's control to every operand, including Java
         // arguments. Only the target of an application adds KeepLazy
-        let result = if self.keep_lazy.get() {
-            self.eval_component(e, env, cx)
-        } else {
-            let _g = self.enter()?;
-            self.eval_node(e, env, cx)
-        };
+        let result = self.frame(e, || {
+            if self.keep_lazy.get() {
+                self.eval_component(e, env, cx)
+            } else {
+                let _g = self.enter()?;
+                self.eval_node(e, env, cx)
+            }
+        });
         self.prog
             .interner
             .check_order()
@@ -1585,8 +1589,19 @@ impl<'p> Machine<'p> {
             ExprKind::EvalError(m) => Err(Fault::eval(m.to_string())),
             ExprKind::Unsupported(m) => Err(Fault::unsupported(m.to_string())),
             ExprKind::Local(s) => self.local(*s, env, cx),
-            ExprKind::Var(i) => self.var(cx.cur, *i, cx.primed),
-            ExprKind::Primed(i) => self.var(cx.next, *i, true),
+            ExprKind::Var(i) | ExprKind::Primed(i) => {
+                let primed = matches!(e.kind, ExprKind::Primed(_));
+                let state = if primed { cx.next } else { cx.cur };
+                self.var(state, *i, primed || cx.primed).map_err(|mut fault| {
+                    if let Fault::Undefined(reason) = &mut fault
+                        && let Some(at) = self.prog.locations.get(&e.id())
+                    {
+                        reason.push_str(".\n");
+                        reason.push_str(&at.location());
+                    }
+                    fault
+                })
+            }
             ExprKind::Fresh(v) => match cx.cur {
                 // an ENABLED's witness, which holds the variables it primes apart after the
                 // state's own
@@ -1733,9 +1748,7 @@ impl<'p> Machine<'p> {
                         return Ok(x);
                     }
                 }
-                Err(Fault::eval(format!(
-                    "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, but no element of S satisfied P (S = {set})"
-                )))
+                Err(self.failed_choose(e))
             }
             ExprKind::SetEnum(xs) => {
                 let budget = self.budget();
@@ -1802,7 +1815,7 @@ impl<'p> Machine<'p> {
                 let _lazy = self.enter_lazy();
                 let target = self.eval_target(f, env, cx)?;
                 match self.apply_callable(target, args, env, cx, None)? {
-                    Callable::Val(v) => Ok(v),
+                    Callable::Val(v, _) => Ok(v),
                     Callable::Lambda { .. } => unreachable!("result mode is None"),
                 }
             }
@@ -2585,7 +2598,7 @@ impl<'p> Machine<'p> {
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
                 match memo.get_callable(cx, self.budget(), None) {
-                    Some(Callable::Val(v)) => return Ok(v),
+                    Some(Callable::Val(v, _)) => return Ok(v),
                     Some(Callable::Lambda {
                         binds,
                         sets,
@@ -2611,7 +2624,7 @@ impl<'p> Machine<'p> {
                 let keep = d.memo || *from == LetFrom::Expression;
                 if keep {
                     match memo.get_callable(cx, self.budget(), Some(frame)) {
-                        Some(Callable::Val(v)) => return Ok(v),
+                        Some(Callable::Val(v, _)) => return Ok(v),
                         Some(Callable::Lambda {
                             binds,
                             sets,
@@ -2828,12 +2841,22 @@ impl<'p> Machine<'p> {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
                 }
             }
-            Callable::Val(v) => v.domain(self.budget()),
+            Callable::Val(v, _) => v.domain(self.budget()),
         }
     }
 
     /// Reduce before returning to an argument or LET memo so later reads share the entries
     fn eval_lazy_mode(
+        &self,
+        e: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+        mode: FunctionTarget,
+    ) -> R<Callable<'p>> {
+        self.frame(e, || self.lazy_node(e, env, cx, mode))
+    }
+
+    fn lazy_node(
         &self,
         e: &'p Expr,
         env: &Env<'p>,
@@ -2861,7 +2884,7 @@ impl<'p> Machine<'p> {
                             cx,
                             FunctionBuild::Construct(self.effects.get()),
                         )
-                        .map(Callable::Val);
+                        .map(|v| Callable::Val(v, None));
                 }
                 Ok(Callable::Lambda {
                     binds,
@@ -2911,7 +2934,7 @@ impl<'p> Machine<'p> {
                         let c = Closure::Let(d, frame.clone());
                         self.call_closure_lazy(&c, args, env, cx, mode)
                     }
-                    Binding::Val(v) if args.is_empty() => Ok(Callable::Val(v.clone())),
+                    Binding::Val(v) if args.is_empty() => Ok(Callable::Val(v.clone(), None)),
                     _ => Err(Fault::unsupported("applying a value as an operator")),
                 }
             }
@@ -2944,10 +2967,13 @@ impl<'p> Machine<'p> {
                     {
                         self.call_global_lazy(*id, &[], env, cx, mode)
                     }
-                    _ => self.local(*s, env, cx).map(Callable::Val),
+                    _ => self.local(*s, env, cx).map(|v| Callable::Val(v, None)),
                 }
             }
-            _ => self.eval_node(e, env, cx).map(Callable::Val),
+            ExprKind::Tuple(_) => self
+                .eval_node(e, env, cx)
+                .map(|v| Callable::Val(v, Some(e.id()))),
+            _ => self.eval_node(e, env, cx).map(|v| Callable::Val(v, None)),
         }
     }
 
@@ -3160,7 +3186,7 @@ impl<'p> Machine<'p> {
                         if mode == FunctionTarget::KeepLazy
                             && f.is_tlc_error()
                             && !self.prog.plan.startup.eager[id.index()] => {}
-                    result => return result.map(Callable::Val),
+                    result => return result.map(|v| Callable::Val(v, None)),
                 }
             }
             if op.rec_fn
@@ -3183,21 +3209,21 @@ impl<'p> Machine<'p> {
             // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
-                    return Ok(Callable::Val(v));
+                    return Ok(Callable::Val(v, None));
                 }
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
-                if let Callable::Val(v) = &res {
+                if let Callable::Val(v, _) = &res {
                     memo.put(cx, v);
                 }
                 return Ok(res);
             }
             if let Some(memo) = &cache.state_memo {
                 let key = match memo.get(self, op, cx)? {
-                    Memoized::Hit(v) => return Ok(Callable::Val(v)),
+                    Memoized::Hit(v) => return Ok(Callable::Val(v, None)),
                     Memoized::Miss(key) => key,
                 };
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
-                if let (Some(key), Callable::Val(v)) = (key, &res) {
+                if let (Some(key), Callable::Val(v, _)) = (key, &res) {
                     memo.put(key, v);
                 }
                 return Ok(res);
@@ -3280,7 +3306,7 @@ impl<'p> Machine<'p> {
         result_mode: Option<FunctionTarget>,
     ) -> R<Callable<'p>> {
         let (binds, sets, body, fenv) = match target {
-            Callable::Val(fv) => {
+            Callable::Val(fv, source) => {
                 // TLC checks it applies a function before it evaluates the argument
                 if !fv.is_fcn() {
                     return Err(Fault::eval(format!(
@@ -3290,9 +3316,19 @@ impl<'p> Machine<'p> {
                 }
                 let k = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
-                    return self.lazy_fun_apply(id, &k).map(Callable::Val);
+                    return self.lazy_fun_apply(id, &k).map(|v| Callable::Val(v, None));
                 }
-                return apply(&fv, &k, self.budget()).map(Callable::Val);
+                return fv
+                    .select_with_tuple_error(&k, self.budget(), |reason| {
+                        if source.is_some() {
+                            self.freeze(
+                                crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
+                                source,
+                            );
+                        }
+                        Fault::eval(reason)
+                    })
+                    .map(|v| Callable::Val(v, None));
             }
             Callable::Lambda {
                 binds,
@@ -3327,7 +3363,7 @@ impl<'p> Machine<'p> {
         if let Some(mode) = result_mode {
             self.eval_lazy_mode(body, &inner, cx, mode)
         } else {
-            self.eval(body, &inner, cx).map(Callable::Val)
+            self.eval(body, &inner, cx).map(|v| Callable::Val(v, None))
         }
     }
 
@@ -3855,7 +3891,7 @@ impl<'p> Machine<'p> {
     /// A nested operand needs a value slot even for an unapplied lambda
     fn eval_component(&self, x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         match self.eval_lazy_mode(x, env, cx, FunctionTarget::KeepLazy)? {
-            Callable::Val(v) => Ok(v),
+            Callable::Val(v, _) => Ok(v),
             Callable::Lambda {
                 binds,
                 sets,
@@ -4643,13 +4679,13 @@ impl<'p> Machine<'p> {
         else {
             if matches!(
                 target,
-                Callable::Val(ref v) if v.runtime_class() == RuntimeClass::FcnLambda
+                Callable::Val(ref v, _) if v.runtime_class() == RuntimeClass::FcnLambda
             ) {
                 return Err(Fault::unsupported(
                     "an action through a stored unbuilt function",
                 ));
             }
-            let Callable::Val(v) = self.apply_callable(target, args, env, cx, None)? else {
+            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
                 unreachable!("a built function returns a value")
             };
             return Ok(ActionApplication::Value(v));

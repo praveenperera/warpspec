@@ -225,6 +225,10 @@ warpspec tlc -tool -userFile prints.txt MySpec
 warpspec tlc -help
 ```
 
+Use `--cpu-backend auto|interp|jit|rustc` to select the CPU backend. In plain text and `-tool` output, the interpreter counts the new states found from each expanded state. The outdegree summary (2268) includes zero counts and groups counts of 31 or more at 31. Compiled searches omit this summary.
+
+The state-level warning (2255) names each configured property once. A temporal property can include a state predicate without this warning. A stuttering counterexample can carry a warning (2257) after its last state. Use `-nowarning` to suppress both warnings.
+
 `-tool` frames messages with TLC's message codes. Both formats show progress before temporal checking. Only `-tool` adds a closing progress message before the totals. `Print` and `PrintT` write outside the frames unless you give `-userFile FILE`. Each `-userFile` creates or truncates its file. Only the last file receives output. The checker flushes it before it reports the verdict.
 
 Trace recovery and `ALIAS` can print values between states. A failed postcondition follows its own prints and the trace. It changes a passing exit to 10. An earlier violation keeps its exit code.

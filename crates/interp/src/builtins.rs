@@ -974,24 +974,20 @@ impl<'p> Machine<'p> {
                 let xs = seq_of(&ev(0)?, "Head")?;
                 xs.first()
                     .cloned()
-                    .ok_or_else(|| Fault::module("Attempted to apply Head to the empty sequence."))
+                    .ok_or_else(|| self.empty_sequence("Head"))
             }
             BuiltinId::Tail => {
                 let v = ev(0)?;
                 if let Value::Str(a) = &v {
                     let units = self.budget().collect(a.as_str().encode_utf16())?;
                     if units.is_empty() {
-                        return Err(Fault::module(
-                            "Attempted to apply Tail to the empty sequence.",
-                        ));
+                        return Err(self.empty_sequence("Tail"));
                     }
                     return self.string(&units[1..]);
                 }
                 let xs = seq_of(&v, "Tail")?;
                 if xs.is_empty() {
-                    return Err(Fault::module(
-                        "Attempted to apply Tail to the empty sequence.",
-                    ));
+                    return Err(self.empty_sequence("Tail"));
                 }
                 Ok(Value::tuple(self.budget().items_of(&xs[1..])?))
             }

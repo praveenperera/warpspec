@@ -165,6 +165,12 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         .into());
     }
     let constant_properties = constant_checks(m, prog, CheckKind::Property)?;
+    m.messages.borrow_mut().state_properties = prog
+        .state_properties
+        .iter()
+        .filter(|name| !constant_properties.contains(name))
+        .cloned()
+        .collect();
     let mut props = resolve_props(m)?;
     props
         .init_props
@@ -320,8 +326,6 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
         }
     };
     notes.extend(props.notes.iter().cloned());
-    m.messages.borrow_mut().state_properties =
-        props.init_props.iter().map(|p| p.name.clone()).collect();
     // TLC's -continue reports a false [][A]_v on a successor and searches on
     // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a false
     // initial PROPERTY predicate, where this search would stop at the property and drop
