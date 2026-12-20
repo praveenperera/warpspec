@@ -517,6 +517,10 @@ pub(crate) fn has_jvm_or_resource_failure(stdout: &str, stderr: &str) -> bool {
     false
 }
 
+fn initial_violation(line: &str) -> bool {
+    line.contains("violated by the initial state")
+}
+
 /// Parses TLC's combined output, given its exit status
 pub fn parse_tlc(out: &str, code: Option<i32>, mode: TlcMode) -> Run {
     parse_tlc_streams(out, "", code, mode)
@@ -552,10 +556,10 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         let before = errors.len();
         if let Some(c) = VIOLATED.captures(line) {
             // an initial state's violation prints the state with no `State 1:` line
-            let initial = u64::from(line.contains("violated by the initial state"));
+            let initial = u64::from(initial_violation(line));
             errors.push((c[1].to_string(), initial, true));
         } else if let Some(c) = PROP_VIOLATED.captures(line) {
-            let initial = u64::from(line.contains("violated by the initial state"));
+            let initial = u64::from(initial_violation(line));
             // Action properties and initial-state properties produce finite prefix traces;
             // Temporal property violations at exit 13 produce lassos whose cycle lengths vary
             let finite = &c[1] != "Temporal property";
@@ -657,7 +661,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         });
         let mut state = None;
         for line in stdout.lines() {
-            if STATE.is_match(line) {
+            if STATE.is_match(line) || (VIOLATED.is_match(line) && initial_violation(line)) {
                 state = Some(String::new());
             } else if let Some(value) = &mut state {
                 if line.is_empty() {
@@ -1044,10 +1048,8 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
         && report.exit_code == 75
         && error.kind == "init_evaluation"
         && report.cpu_backend.as_deref() == Some("interp")
-        && raw["tier0"]["outcome"] == "checked"
         && raw["runner"].is_null()
-        && raw["compiled_bfs"].is_null()
-        && raw["stats"].is_null();
+        && raw["compiled_bfs"].is_null();
     if report.result != "stopped"
         && !unbuilt_error
         && !init_probe
@@ -1201,14 +1203,22 @@ mod tests {
         let fallback = parse_report_value(&report, Some(0), CpuBackend::Auto);
         assert_eq!(fallback.outcome, Outcome::Pass);
         assert!(fallback.fallback);
+    }
 
-        let init = serde_json::json!({
-            "result":"error", "exit_code":75, "cpu_backend":"interp",
-            "error":{"kind":"init_evaluation"}, "tier0":{"outcome":"checked"}
-        });
-        let run = parse_report_value(&init, Some(75), CpuBackend::Jit);
-        assert_eq!(run.outcome, Outcome::EvalError(Some(75)));
-        assert!(run.fallback);
+    #[test]
+    fn walk_initial_violation_has_one_unnumbered_state() {
+        let output =
+            "Error: Invariant Inv is violated by the initial state:\nx = 0\n\nFinished in 00s\n";
+        for mode in [TlcMode::Walk(Walk::Generate), TlcMode::Walk(Walk::Simulate)] {
+            for run in [
+                parse_tlc(output, Some(12), mode),
+                parse_compatibility(output, "", Some(12), mode),
+            ] {
+                assert_eq!(run.outcome, Outcome::Invariant("Inv".into()));
+                assert_eq!(run.trace, Some(1));
+                assert_eq!(run.states, ["x = 0\n"]);
+            }
+        }
     }
 
     #[test]
@@ -1501,18 +1511,39 @@ mod tests {
 
     #[test]
     fn init_probe_keeps_the_interpreter_as_the_actual_backend() {
-        let mut report = serde_json::json!({
-            "result":"error", "exit_code":75, "cpu_backend":"interp",
-            "tier0":{"outcome":"checked"}, "error":{"kind":"init_evaluation"}
+        for stats in [
+            Value::Null,
+            serde_json::json!({"generated":0,"distinct":0,"depth":0,"queue":0,"init":0,"init_generated":0}),
+        ] {
+            let mut report = serde_json::json!({
+                "result":"error", "exit_code":75, "backend":"cpu", "cpu_backend":"interp",
+                "runner":null, "stats":stats, "trace":null, "violation":null,
+                "error":{"kind":"init_evaluation","message":"The second argument of \\div is 0."}
+            });
+            for backend in [CpuBackend::Jit, CpuBackend::Rustc] {
+                let run = parse_report_value(&report, Some(75), backend);
+                assert_eq!(run.outcome, Outcome::EvalError(Some(75)));
+                assert_eq!(run.backend.as_deref(), Some("interp"));
+                assert_eq!(run.stats.is_some(), !stats.is_null());
+                assert!(run.fallback);
+            }
+            report["tier0"] = serde_json::json!({"outcome":"checked"});
+            assert!(parse_report_value(&report, Some(75), CpuBackend::Jit).fallback);
+        }
+    }
+
+    #[test]
+    fn interpreter_search_cannot_answer_for_a_compiled_backend() {
+        let report = serde_json::json!({
+            "result":"ok", "exit_code":0, "backend":"cpu", "cpu_backend":"interp",
+            "runner":null, "error":null, "stats":{"generated":2,"distinct":1,"depth":1}
         });
-        let run = parse_report_value(&report, Some(75), CpuBackend::Rustc);
-        assert_eq!(run.outcome, Outcome::EvalError(Some(75)));
-        assert_eq!(run.backend.as_deref(), Some("interp"));
-        report["stats"] = serde_json::json!({"generated":1,"distinct":1});
-        assert_eq!(
-            parse_report_value(&report, Some(75), CpuBackend::Rustc).outcome,
-            Outcome::Fault
-        );
+        for backend in [CpuBackend::Jit, CpuBackend::Rustc] {
+            assert_eq!(
+                parse_report_value(&report, Some(0), backend).outcome,
+                Outcome::Fault
+            );
+        }
     }
 
     #[test]

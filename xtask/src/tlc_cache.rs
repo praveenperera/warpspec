@@ -515,60 +515,77 @@ struct Jar {
     dependencies: Vec<PathBuf>,
 }
 
-/// Resolve local Class-Path entries relative to the supplied jar path
-pub(crate) fn manifest_dependencies(jar: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let Some(name) = archive
-        .file_names()
-        .find(|name| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))
-        .map(str::to_owned)
-    else {
-        return Ok(Vec::new());
-    };
-    let mut manifest = Vec::new();
-    archive.by_name(&name)?.read_to_end(&mut manifest)?;
-    // a continuation can split even a multi-byte UTF-8 character
-    let mut headers: Vec<Vec<u8>> = Vec::new();
-    let mut remaining = manifest.as_slice();
-    while !remaining.is_empty() {
-        let end = remaining
-            .iter()
-            .position(|b| matches!(b, b'\r' | b'\n'))
-            .unwrap_or(remaining.len());
-        let (line, rest) = remaining.split_at(end);
-        remaining = rest
-            .strip_prefix(b"\r\n")
-            .unwrap_or_else(|| rest.get(1..).unwrap_or_default());
-        if line.is_empty() {
-            break;
-        }
-        if let Some(rest) = line.strip_prefix(b" ") {
-            headers
-                .last_mut()
-                .ok_or_else(|| eyre!("orphan manifest continuation"))?
-                .extend(rest);
-        } else {
-            headers.push(line.to_vec());
-        }
+/// Main-section attributes that identify the TLC build and its local class path
+#[derive(Default)]
+pub(crate) struct JarManifest {
+    pub(crate) revision: Option<String>,
+    pub(crate) dependencies: Vec<PathBuf>,
+}
+
+impl JarManifest {
+    pub(crate) fn read(jar: &Path) -> Result<Self> {
+        let bytes = fs::read(jar).wrap_err_with(|| format!("read {}", jar.display()))?;
+        Self::parse(jar, &bytes)
     }
-    let mut paths = Vec::new();
-    let base =
-        Url::from_file_path(std::path::absolute(jar)?).map_err(|_| eyre!("invalid jar path"))?;
-    for header in headers {
-        let header = std::str::from_utf8(&header)?;
-        if let Some((name, value)) = header.split_once(": ")
-            && name.eq_ignore_ascii_case("Class-Path")
-        {
-            for reference in value.split_ascii_whitespace() {
-                let url = base.join(reference)?;
-                paths.push(
-                    url.to_file_path()
-                        .map_err(|_| eyre!("non-local jar dependency {url}"))?,
-                );
+
+    fn parse(jar: &Path, bytes: &[u8]) -> Result<Self> {
+        let mut archive = ZipArchive::new(Cursor::new(bytes))
+            .wrap_err_with(|| format!("{} is not a valid ZIP archive", jar.display()))?;
+        let Some(name) = archive
+            .file_names()
+            .find(|name| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))
+            .map(str::to_owned)
+        else {
+            return Ok(Self::default());
+        };
+        let mut manifest = Vec::new();
+        archive.by_name(&name)?.read_to_end(&mut manifest)?;
+        // a continuation can split even a multi-byte UTF-8 character
+        let mut headers: Vec<Vec<u8>> = Vec::new();
+        let mut remaining = manifest.as_slice();
+        while !remaining.is_empty() {
+            let end = remaining
+                .iter()
+                .position(|b| matches!(b, b'\r' | b'\n'))
+                .unwrap_or(remaining.len());
+            let (line, rest) = remaining.split_at(end);
+            remaining = rest
+                .strip_prefix(b"\r\n")
+                .unwrap_or_else(|| rest.get(1..).unwrap_or_default());
+            if line.is_empty() {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(b" ") {
+                headers
+                    .last_mut()
+                    .ok_or_else(|| eyre!("orphan manifest continuation"))?
+                    .extend(rest);
+            } else {
+                headers.push(line.to_vec());
             }
         }
+        let mut result = Self::default();
+        let base = Url::from_file_path(std::path::absolute(jar)?)
+            .map_err(|_| eyre!("invalid jar path"))?;
+        for header in headers {
+            let header = std::str::from_utf8(&header)?;
+            let Some((name, value)) = header.split_once(": ") else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("X-Git-Revision") {
+                result.revision = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("Class-Path") {
+                for reference in value.split_ascii_whitespace() {
+                    let url = base.join(reference)?;
+                    result.dependencies.push(
+                        url.to_file_path()
+                            .map_err(|_| eyre!("non-local jar dependency {url}"))?,
+                    );
+                }
+            }
+        }
+        Ok(result)
     }
-    Ok(paths)
 }
 
 /// What a classpath directory adds to a key
@@ -998,8 +1015,9 @@ impl TlcCache {
         let bytes = fs::read(jar)?;
         let contents = Jar {
             digest: Sha256::digest(&bytes).into(),
-            dependencies: manifest_dependencies(jar, &bytes)
-                .wrap_err_with(|| format!("reading the manifest of {}", jar.display()))?,
+            dependencies: JarManifest::parse(jar, &bytes)
+                .wrap_err_with(|| format!("reading the manifest of {}", jar.display()))?
+                .dependencies,
         };
         self.memo()
             .jars
@@ -1330,6 +1348,31 @@ mod tests {
             .unwrap();
         jar.write_all(manifest.as_bytes()).unwrap();
         jar.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn one_manifest_supplies_revision_and_class_path() {
+        use zip::{ZipWriter, write::SimpleFileOptions};
+        for newline in ["\r\n", "\n", "\r"] {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file("meta-inf/Manifest.Mf", SimpleFileOptions::default())
+                .unwrap();
+            write!(
+                zip,
+                "x-GIT-revision: abc{newline} def{newline}cLaSs-PaTh: caf"
+            )
+            .unwrap();
+            zip.write_all(&[0xc3]).unwrap();
+            zip.write_all(newline.as_bytes()).unwrap();
+            zip.write_all(
+                b" \xa9.jar\n\nName: other\nX-Git-Revision: wrong\nClass-Path: wrong.jar\n",
+            )
+            .unwrap();
+            let bytes = zip.finish().unwrap().into_inner();
+            let manifest = JarManifest::parse(Path::new("/tools/tlc.jar"), &bytes).unwrap();
+            assert_eq!(manifest.revision.as_deref(), Some("abcdef"));
+            assert_eq!(manifest.dependencies, [PathBuf::from("/tools/café.jar")]);
+        }
     }
 
     /// A model in a directory of its own, with a jar and a library directory

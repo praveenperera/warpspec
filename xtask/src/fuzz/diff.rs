@@ -1020,7 +1020,8 @@ pub fn oracles(
             bin.path().display()
         );
     }
-    let (jar, community) = super::setup::differential_jars(root, tla2tools)?;
+    let root = util::absolute(root)?;
+    let (jar, community) = super::setup::differential_jars(&root, tla2tools)?;
     fs::create_dir_all(&cache_dir)?;
     let timeout = Duration::from_secs(timeout);
     Ok(Oracles {
@@ -1033,7 +1034,7 @@ pub fn oracles(
             cache: crate::tlc_cache::TlcCache::from_env()?,
             jar,
             community,
-            modules: suites::checkout(root, &suites::COMMUNITY_MODULES)?.join("modules"),
+            modules: suites::checkout(&root, &suites::COMMUNITY_MODULES)?.join("modules"),
             timeout,
         },
         warpspec: Warpspec {

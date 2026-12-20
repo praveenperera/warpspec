@@ -289,7 +289,8 @@ requires 25% because the compatibility command can refuse searches with
 competing failures. An explicit
 `--min-coverage` applies to all checks. A refused check does not count as a match.
 
-The harness compares module and configuration rejections by exit code. For a
+The harness compares module and configuration rejections by exit code.
+Matching rejections count as `no_reference`. For a
 continued search that stops on an error after invariant violations, it compares
 the prior invariant names and the path to the error. Trace replay permits earlier
 false invariants in the same state only for continued searches.

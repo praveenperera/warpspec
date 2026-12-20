@@ -9,10 +9,7 @@ use std::process::Command;
 use color_eyre::eyre::{Result, WrapErr, bail, ensure};
 
 use super::Tools;
-use crate::verify::{
-    suites,
-    tlc_suite::{TLAPLUS_REV, jar_rev},
-};
+use crate::verify::{suites, tlc_suite::TLAPLUS_REV};
 use crate::{tlc_cache, util};
 
 /// Resolve the same TLC revision and Java overrides for search and trace replay
@@ -26,7 +23,8 @@ pub(super) fn differential_jars(
     };
     let jar = fs::canonicalize(&jar)
         .wrap_err_with(|| format!("open {} (use --tla2tools or TLA2TOOLS_JAR)", jar.display()))?;
-    let rev = jar_rev(&jar)?;
+    let manifest = tlc_cache::JarManifest::read(&jar)?;
+    let rev = manifest.revision;
     ensure!(
         rev.as_deref() == Some(TLAPLUS_REV),
         "{} has TLC revision {}, expected {TLAPLUS_REV} (use --tla2tools or TLA2TOOLS_JAR)",
@@ -35,8 +33,10 @@ pub(super) fn differential_jars(
     );
     let community = suites::community_jar(root)?;
     // the JVM searches the manifest's siblings before the next explicit classpath entry
-    for sibling in tlc_cache::manifest_dependencies(&jar, &fs::read(&jar)?)? {
-        if sibling.try_exists()? && fs::read(&sibling)? != fs::read(&community)? {
+    for sibling in manifest.dependencies {
+        if sibling.try_exists()?
+            && (!sibling.is_file() || fs::read(&sibling)? != fs::read(&community)?)
+        {
             bail!(
                 "{} shadows the pinned {}",
                 sibling.display(),
