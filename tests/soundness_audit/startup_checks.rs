@@ -179,3 +179,63 @@ fn a_failing_state_level_substitution_stops_the_check() {
         };
     }
 }
+
+/// Without Next, TLC drops a constant-level TRUE invariant before checking whether Next is
+/// required (TLC 2026.11.28): `SPECIFICATION Init` + `INVARIANT T` exits 75 with
+/// `no_next_action`, `INIT Init` + `INVARIANT T` + `PROPERTY F` exits 13 on `F`, and a
+/// state-level `INVARIANT Good` still stops at startup with exit 151
+#[test]
+fn missing_next_drops_constant_true_invariants_as_tlc_does() {
+    let tla = "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nT == TRUE\nGood == x = 0\nF == x = 1\n====\n";
+
+    for (run, code, v) in check_every_run(tla, "SPECIFICATION Init\nINVARIANT Good\n", &[], &[]) {
+        let at = format!("Good {run:?}: {v}");
+        match run {
+            Run::JitCompact | Run::JitSpill if code == Some(1) => {
+                assert_eq!(v["result"], "stopped", "{at}");
+            }
+            _ => {
+                assert_eq!(code, Some(151), "{at}");
+                assert_eq!(v["error"]["kind"], "config", "{at}");
+            }
+        }
+    }
+
+    for (run, code, v) in check_every_run(tla, "SPECIFICATION Init\nINVARIANT T\n", &[], &[]) {
+        let at = format!("T {run:?}: {v}");
+        match run {
+            Run::Interp | Run::AutoCold | Run::AutoWarm => {
+                assert_eq!(code, Some(75), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], "no_next_action", "{at}");
+            }
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                if code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{at}");
+                } else {
+                    assert_eq!(code, Some(75), "{at}");
+                    assert_eq!(v["error"]["kind"], "no_next_action", "{at}");
+                }
+            }
+        }
+    }
+
+    for (run, code, v) in check_every_run(tla, "INIT Init\nINVARIANT T\nPROPERTY F\n", &[], &[]) {
+        let at = format!("F {run:?}: {v}");
+        match run {
+            Run::Interp | Run::AutoCold | Run::AutoWarm => {
+                assert_eq!(code, Some(13), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "F", "{at}");
+            }
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                if code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{at}");
+                } else {
+                    assert_eq!(code, Some(13), "{at}");
+                    assert_eq!(v["violation"]["property"], "F", "{at}");
+                }
+            }
+        }
+    }
+}

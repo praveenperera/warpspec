@@ -582,7 +582,11 @@ fn missing_action_depends_on_checks_and_the_initial_queue() {
     assert!(text.contains("No next state actions defined to generate successor states from."));
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Bare");
-    fs::write(spec.with_extension("tla"), "---- MODULE Bare ----\nVARIABLE x\nInit == x = 0 \\/ x = 0\nGood == x = 0\nDrop == x = 1\n====").unwrap();
+    fs::write(
+        spec.with_extension("tla"),
+        "---- MODULE Bare ----\nVARIABLE x\nInit == x = 0 \\/ x = 0\nGood == x = 0\nDrop == x = 1\nT == TRUE\nF == x = 1\n====",
+    )
+    .unwrap();
     for (config, exit, tail) in [
         (
             "INIT Init",
@@ -593,6 +597,16 @@ fn missing_action_depends_on_checks_and_the_initial_queue() {
             "SPECIFICATION Init\nINVARIANT Good",
             151,
             &["2232:1", "2186:0"],
+        ),
+        (
+            "SPECIFICATION Init\nINVARIANT T",
+            75,
+            &["2149:3", "2189:0", "2191:0", "2115:1", "2186:0"],
+        ),
+        (
+            "INIT Init\nINVARIANT T\nPROPERTY F",
+            13,
+            &["2149:3", "2255:3", "2189:0", "2108:1", "2186:0"],
         ),
         (
             "SPECIFICATION Init\nCONSTRAINT Drop",
@@ -606,6 +620,25 @@ fn missing_action_depends_on_checks_and_the_initial_queue() {
         let text = compare(&[spec.to_str().unwrap()], exit);
         assert_eq!(&events(&text)[5..], tail, "{config}: {text}");
     }
+    let bad_tool = run(&["tlc", "-tool", "-bogus"]);
+    assert_eq!(frames(&bad_tool, 1), [(2262, 0), (1102, 1)]);
+    let bad_tool_text = String::from_utf8(bad_tool.stdout).unwrap();
+    assert!(
+        bad_tool_text.contains("@!@!@STARTMSG 1102:1 @!@!@\nError: unrecognized option: -bogus\n"),
+        "{bad_tool_text}"
+    );
+    let bad_plain = run(&["tlc", "-bogus"]);
+    assert_eq!(bad_plain.status.code(), Some(1));
+    let bad_plain_text = String::from_utf8(bad_plain.stdout).unwrap();
+    assert!(
+        bad_plain_text.contains("Error: unrecognized option: -bogus\n"),
+        "{bad_plain_text}"
+    );
+    assert_eq!(
+        bad_plain_text.matches("Error: ").count(),
+        1,
+        "{bad_plain_text}"
+    );
 }
 
 #[test]

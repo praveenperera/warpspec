@@ -112,7 +112,8 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     });
     m.startup_at.set(None);
     startup?;
-    constant_checks(m, prog, CheckKind::Invariant)?;
+    let constant_invariants = constant_checks(m, prog, CheckKind::Invariant)?;
+    m.messages.borrow_mut().constant_invariants = constant_invariants.clone();
     for c in &prog.spec_checks {
         let name = match c {
             SpecConstant::False(n) => n,
@@ -164,7 +165,18 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         .into());
     }
     constant_checks(m, prog, CheckKind::Property)?;
-    let props = resolve_props(m)?;
+    let mut props = resolve_props(m)?;
+    if !constant_invariants.is_empty() {
+        // TLC replaces a constant-level TRUE invariant with its value and drops it before
+        // deciding whether missing Next rejects the spec
+        let cfg_invariants = prog.plan.invariants.len();
+        let mut idx = 0usize;
+        props.invariants.retain(|inv| {
+            let at = idx;
+            idx += 1;
+            !(at < cfg_invariants && constant_invariants.contains(&inv.name))
+        });
+    }
     let init = prog.plan.init.as_ref().ok_or_else(|| {
         Stop::Config("The configuration file did not specify the initial state predicate.".into())
     })?;
@@ -214,8 +226,10 @@ pub(crate) fn check_assumptions(
 
 /// Stops as TLC does on a constant INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT of
 /// `kind` whose cfg value is not TRUE or whose constant definition computed to anything but
-/// TRUE; a definition that failed to compute is checked on each state instead
-fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(), Stop> {
+/// TRUE; returns names of constant definitions that computed to TRUE, while a definition that
+/// failed to compute is checked on each state instead
+fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<Vec<String>, Stop> {
+    let mut true_defs = Vec::new();
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
         match &c.target {
             ConstantTarget::Valued(shown) => {
@@ -233,7 +247,8 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                 )));
             }
             ConstantTarget::Op(op) => match m.constant_value(*op) {
-                Ok(None | Some(Value::Bool(true))) => {}
+                Ok(None) => {}
+                Ok(Some(Value::Bool(true))) => true_defs.push(c.name.clone()),
                 // TLC holds the value it computed in place of the definition and refuses any
                 // that is not TRUE, one that is no Boolean too
                 Ok(Some(v)) => {
@@ -261,7 +276,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
             },
         }
     }
-    Ok(())
+    Ok(true_defs)
 }
 
 /// What TLC's startup leaves the search: Init, the PROPERTIES resolved, the liveness plan,

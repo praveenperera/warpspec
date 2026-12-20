@@ -52,10 +52,11 @@ impl Stream {
 pub(super) fn bad_command(tool: bool, error: &super::ArgError) -> ExitCode {
     let stream = Stream(tool);
     stream.version();
+    let prefix = if tool { "Error: " } else { "" };
     stream.emit(
         1102,
         1,
-        format_args!("{error}\nUsage: warpspec tlc [-help] [-option] inputfile"),
+        format_args!("{prefix}{error}\nUsage: warpspec tlc [-help] [-option] inputfile"),
     );
     ExitCode::FAILURE
 }
@@ -334,6 +335,9 @@ impl Printer {
         if self.warn {
             if self.orbits && symmetry.is_some_and(|s| s.tableau.is_empty()) {
                 s.emit(2279, 3, "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.");
+            }
+            for inv in &messages.constant_invariants {
+                s.emit(2149, 3, format_args!("The invariant {inv} is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to TRUE. To assert constant-level formulas in your spec, use ASSUME ConstInv. If you optionally want to give the assumption a name, write ASSUME YourAssumption == ConstInv instead. See https://explain.tlapl.us/assumptions-and-invariants for additional details."));
             }
             for property in &messages.state_properties {
                 s.emit(2255,3,format_args!("The formula {property} is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula {property} holds in all states of every behavior, use INVARIANT {property} instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula {property} changes it into a temporal formula, asserting that {property} holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details."));

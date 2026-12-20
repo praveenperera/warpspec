@@ -644,6 +644,8 @@ impl Trace {
 pub struct CheckMessages {
     /// On-disk modules checked by SANY
     pub modules: Vec<std::path::PathBuf>,
+    /// Constant-level invariants that evaluated to TRUE and were dropped
+    pub constant_invariants: Vec<String>,
     /// State predicates supplied as properties
     pub state_properties: Vec<String>,
     /// Number of temporal solutions, absent without temporal checking
