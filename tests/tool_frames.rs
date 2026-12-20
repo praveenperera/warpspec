@@ -1723,3 +1723,232 @@ fn repeated_constant_invariants_warn_once_per_name() {
         assert_totals(&text, 3, 2, 0, 2);
     }
 }
+
+/// `text` without the lines that change from one run to the next
+fn untimed(text: &str) -> String {
+    text.lines()
+        .filter(|l| {
+            !l.starts_with("Starting... (")
+                && !l.starts_with("Finished in ")
+                && !l.starts_with("Progress(")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
+    let dir = tempfile::tempdir().unwrap();
+    for (init, inv, first, stack, generated) in [
+        ("x = 0", r"1 \div x = 1", "1000:1", "2103:1", 1),
+        ("x = 0", "<<1>>[2] = 1", "2102:1", "2147:1", 1),
+        // TLC's second pass goes past the error, counting both initial states, and its frozen
+        // stack keeps the second disjunct's expressions
+        (r"x = <<1>> \/ x = <<2>>", "x[2] = 1", "2102:1", "2147:1", 2),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == {init}\nNext == x' = x\nInv == {inv}"),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let (tool, plain) = diagnostic(&spec, 75, first);
+        let ids = events(&tool);
+        assert_eq!(
+            ids[ids.iter().position(|&id| id == first).unwrap() + 1..]
+                .iter()
+                .find(|id| id.ends_with(":1")),
+            Some(&stack),
+            "{tool}"
+        );
+        for text in [&tool, &plain] {
+            assert_totals(text, generated, 1, 1, 1);
+        }
+        for backend in ["auto", "jit", "rustc"] {
+            for (flags, interpreted) in [(&["-tool"][..], &tool), (&[][..], &plain)] {
+                let out = command()
+                    .env("WARPSPEC_CPU_BACKEND", backend)
+                    .args(["tlc"])
+                    .args(flags)
+                    .args(["-workers", "1", "-fp", "0", &spec])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8(out.stdout).unwrap();
+                match out.status.code() {
+                    // the same answer, stack and totals as the interpreter's
+                    Some(75) => assert_eq!(untimed(&text), untimed(interpreted), "{backend}"),
+                    // or no answer at all
+                    Some(1) => {
+                        assert_ne!(backend, "auto", "{text}");
+                        assert!(!text.contains("states generated"), "{backend}: {text}");
+                        assert!(!text.contains("initial state:"), "{backend}: {text}");
+                        assert!(!text.contains("Fingerprint Stack"), "{backend}: {text}");
+                    }
+                    code => panic!("{backend}: exit {code:?}\n{text}"),
+                }
+            }
+        }
+    }
+    // a failure on a value whose source the interpreter cannot place stops every backend
+    let spec = fixture(
+        dir.path(),
+        "VARIABLE x\nInit == x \\in {<<1>>, <<2>>}\nNext == x' = x\nInv == x[2] = 1",
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    for backend in ["interp", "auto", "jit", "rustc"] {
+        let out = command()
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert_eq!(
+            events(&text)
+                .into_iter()
+                .filter(|id| id.ends_with(":1"))
+                .collect::<Vec<_>>(),
+            ["1000:1"],
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("states generated"), "{backend}: {text}");
+    }
+}
+
+#[test]
+fn tuple_and_record_keys_of_the_wrong_kind_raise_through_the_literal() {
+    let dir = tempfile::tempdir().unwrap();
+    let tuple = "Attempted to access tuple at a non integral index: \"a\"";
+    let field = "Attempted to access nonexistent field 'b' of record\n[a |-> 1]";
+    let record = "Attempted to access record by a non-string argument: 1";
+    // TupleValue and RecordValue raise these themselves, through the literal that built them
+    for (expr, reason) in [
+        (r#"[a |-> 1]["b"]"#, field),
+        ("[a |-> 1][1]", record),
+        (r#"<<1>>["a"]"#, tuple),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = {expr}"),
+            "INIT Init NEXT Next",
+        );
+        let (tool, plain) = diagnostic(&spec, 75, "1000:1");
+        assert_eq!(
+            &events(&tool)[5..],
+            [
+                "2189:0", "2190:0", "1000:1", "2121:1", "2217:4", "2147:1", "2200:0", "2199:0",
+                "2194:0", "2186:0"
+            ],
+            "{tool}"
+        );
+        for text in [&tool, &plain] {
+            assert!(text.contains(&format!("Reason:\n{reason}")), "{text}");
+            assert_totals(text, 1, 1, 0, 1);
+        }
+    }
+    for (init, inv, reason) in [
+        ("x = [a |-> 1]", r#"x["b"] = 1"#, field),
+        ("x = [a |-> 1]", "x[1] = 1", record),
+        ("x = <<1>>", r#"x["a"] = 1"#, tuple),
+        ("x = 0", r#"[a |-> 1]["b"] = 1"#, field),
+        ("x = 0", "[a |-> 1][1] = 1", record),
+        ("x = 0", r#"<<1>>["a"] = 1"#, tuple),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == {init}\nNext == x' = x\nInv == {inv}"),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let (tool, plain) = diagnostic(&spec, 75, "2102:1");
+        assert_eq!(
+            &events(&tool)[5..],
+            [
+                "2189:0", "2102:1", "2147:1", "2200:0", "2199:0", "2194:0", "2186:0"
+            ],
+            "{tool}"
+        );
+        for text in [&tool, &plain] {
+            assert!(
+                text.contains(&format!("{reason}\nWhile working on the initial state:\n")),
+                "{text}"
+            );
+            assert!(text.contains(&format!("Reason:\n{reason}")), "{text}");
+            assert_totals(text, 1, 1, 1, 1);
+        }
+    }
+}
+
+#[test]
+fn constant_invariant_warnings_precede_configuration_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "VARIABLE x\nInit == x = 0\nNext == x' = x\nT == TRUE\nU == 1 < 2\nF == FALSE\nInv == x = 0";
+    let warning = |name: &str| {
+        format!(
+            "Warning: The invariant {name} is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to TRUE."
+        )
+    };
+    let suffix = "(Use the -nowarning option to disable this warning.)";
+    for (cfg, warned, stop, error) in [
+        (
+            "INIT Init\nINVARIANT T Inv",
+            &["T"][..],
+            "2232:1",
+            "The configuration file did not specify the next state predicate.",
+        ),
+        (
+            "INIT Init NEXT Next INVARIANT T CONSTRAINT F",
+            &["T"],
+            "2230:1",
+            "The constraint of F is equal to FALSE",
+        ),
+        (
+            "INIT Init NEXT Next INVARIANT T PROPERTY F",
+            &["T"],
+            "2230:1",
+            "The property of F is equal to FALSE",
+        ),
+        (
+            "INIT Init NEXT Next INVARIANT T U F",
+            &["T", "U"],
+            "2230:1",
+            "The invariant of F is equal to FALSE",
+        ),
+        // TLC warns only about the invariants before the one it refuses
+        (
+            "INIT Init NEXT Next INVARIANT F T",
+            &[],
+            "2230:1",
+            "The invariant of F is equal to FALSE",
+        ),
+    ] {
+        let spec = fixture(dir.path(), body, cfg);
+        let tool = compare(&[&spec], 151);
+        let mut tail = vec!["2149:3"; warned.len()];
+        tail.extend([stop, "2186:0"]);
+        assert_eq!(&events(&tool)[5..], tail, "{tool}");
+        // the first warning of a plain run says how to turn warnings off, and only the first
+        let out = run(&["tlc", "-workers", "1", &spec]);
+        assert_eq!(out.status.code(), Some(151));
+        let plain = String::from_utf8(out.stdout).unwrap();
+        let mut expected = Vec::new();
+        for (i, name) in warned.iter().enumerate() {
+            expected.push(warning(name));
+            if i == 0 {
+                expected.push(suffix.to_owned());
+            }
+        }
+        expected.push(format!("Error: {error}"));
+        assert_eq!(
+            plain
+                .lines()
+                .filter(|l| l.starts_with("Warning: ") || l.starts_with("Error: ") || *l == suffix)
+                .map(|l| l.split(" To assert").next().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "{plain}"
+        );
+        let quiet = compare(&["-nowarning", &spec], 151);
+        assert_eq!(&events(&quiet)[5..], [stop, "2186:0"], "{quiet}");
+        let quiet = run(&["tlc", "-nowarning", "-workers", "1", &spec]);
+        assert!(!String::from_utf8(quiet.stdout).unwrap().contains("Warning"));
+    }
+}

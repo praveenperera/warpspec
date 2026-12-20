@@ -531,6 +531,9 @@ impl Value {
     /// through this: `TupleValue` and `RecordValue` test the argument's kind, and a function
     /// TLC holds with an explicit key array visits its keys as [`LookupStrategy`] says
     pub fn select_slot(&self, arg: &Value, b: Budget<'_>) -> R<Option<usize>> {
+        if let Some(message) = self.receiver_kind_error(arg) {
+            return Err(Fault::eval(message));
+        }
         let listed = match self.fcn_spec() {
             Some(FcnSpec {
                 kind: FcnKind::DomainFcn,
@@ -571,11 +574,6 @@ impl Value {
                     b,
                 ),
                 (Value::Model(m), _) if model_type(m).is_none() => Ok(None),
-                // RecordValue.select and apply test the argument's kind first
-                _ if self.runtime_class() == RuntimeClass::Record => Err(Fault::eval(format!(
-                    "Attempted to access record by a non-string argument: {}",
-                    crate::formats::ppr(&arg.to_string())
-                ))),
                 _ => Err(Fault::eval(format!(
                     "Attempted to apply record {self} to {} {arg}, which is not a string",
                     arg.describe()
@@ -586,6 +584,24 @@ impl Value {
                 v.describe()
             ))),
         }
+    }
+
+    /// The error `TupleValue` or `RecordValue` raises itself in `apply` and `select`, testing
+    /// the argument's kind before any lookup: an integer for a tuple, a string for a record,
+    /// whatever the tuple holds and whatever else the argument is
+    fn receiver_kind_error(&self, arg: &Value) -> Option<String> {
+        let what = match (self.runtime_class(), arg) {
+            (RuntimeClass::Tuple, Value::Int(_)) | (RuntimeClass::Record, Value::Str(_)) => {
+                return None;
+            }
+            (RuntimeClass::Tuple, _) => "tuple at a non integral index",
+            (RuntimeClass::Record, _) => "record by a non-string argument",
+            _ => return None,
+        };
+        Some(format!(
+            "Attempted to access {what}: {}",
+            crate::formats::ppr(&arg.to_string())
+        ))
     }
 
     /// The storage positions of a function-like value's entries in the order TLC's linear
@@ -604,15 +620,19 @@ impl Value {
         self.select_placing_miss(k, b, Fault::eval)
     }
 
-    /// `f[k]` as [`Value::select`] gives it, with `miss` turning the message for a key outside
-    /// a tuple's or a record's domain into its fault, so a diagnostic evaluator can attach the
-    /// receiver's source: `TupleValue` and `RecordValue` raise these themselves
+    /// `f[k]` as [`Value::select`] gives it, with `miss` turning the message for a key of the
+    /// wrong kind for, or outside the domain of, a tuple or a record into its fault, so a
+    /// diagnostic evaluator can attach the receiver's source: `TupleValue` and `RecordValue`
+    /// raise these themselves
     pub fn select_placing_miss(
         &self,
         k: &Value,
         b: Budget<'_>,
         miss: impl FnOnce(String) -> Fault,
     ) -> R<Value> {
+        if let Some(message) = self.receiver_kind_error(k) {
+            return Err(miss(message));
+        }
         match self.apply(k, b).map_err(|e| self.select_fault(k, e))? {
             Some(v) => Ok(v),
             None => match (self.runtime_class(), k) {

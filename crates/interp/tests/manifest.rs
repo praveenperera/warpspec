@@ -114,7 +114,7 @@ fn the_interpreter_agrees_with_tlc_on_the_regression_models() {
             Err(Stop::Unsupported(_)) => declined += 1,
             Err(Stop::MaybeEval(_)) if w.result.starts_with("evaluation error") => declined += 1,
             // TLC's cfg errors stop it before any state, as they stop the interpreter
-            Err(Stop::Config(_) | Stop::ConstantCheck(_)) if w.result == "config error" => {
+            Err(Stop::Config(_) | Stop::ConstantCheck { .. }) if w.result == "config error" => {
                 checked += 1
             }
             Err(e) => wrong.push(format!("{}: {e:?}, TLC: {}", w.cfg, w.result)),

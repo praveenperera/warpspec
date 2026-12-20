@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{CheckKind, Disposition, OutputEvent, ResolutionFailure};
 use warpspec_interp::{
-    CheckError, FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome,
-    Postconditions, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
+    CheckError, FinalReport, InitTotals, InvariantErrorAt, Limits, Options, PostconditionHeld,
+    PostconditionOutcome, Postconditions, Recorded, RunConfig, StartupOutcome, Stop, Verdict,
+    startup,
 };
 use warpspec_value::{ArithmeticFault, TlcError};
 
@@ -1880,10 +1881,104 @@ Show == [n |-> x]"#,
                     matches!(report.verdict,Verdict::InvariantError{ref invariant,..} if invariant=="Inv")
                 );
                 assert_eq!((report.stats.generated, report.stats.distinct), (1, 1));
+                assert!(report.init_diagnostic.is_some());
             } else {
                 assert!(matches!(result, Err(Stop::Unsupported(_))));
             }
         }
+    }
+
+    /// A compiled claim of an error checking an initial state ends where the interpreter's
+    /// first pass does, and TLC's second pass over Init gives the same stack and totals: TLC
+    /// prints a fingerprint stack and goes past the error, counting both initial states
+    #[test]
+    fn a_raised_initial_invariant_replays_init_as_the_interpreter_does() {
+        use warpspec_abi::{check_order::Fate, wire::claim::Fault};
+        let body = "Init == x \\in {0, 1}\nNext == x' = x\nInv == <<x>>[2] = 1";
+        let cfg = "INIT Init NEXT Next INVARIANT Inv";
+        let claim = |checked: Vec<Candidate>| {
+            SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+                checked,
+                tail: InitTail::Immediate,
+                failure: InitFault::Check(InitialCheck::Invariant {
+                    which: Check {
+                        index: 0,
+                        name: "Inv".to_owned().try_into().unwrap(),
+                    },
+                    fate: Fate::Kept,
+                    predicate: Predicate::Raised {
+                        fault: Fault {
+                            site: 0,
+                            raised: RaisedKind::Core,
+                        },
+                    },
+                }),
+            }))
+        };
+        let interpreted = check("RaisedReplay", body, cfg).unwrap().report;
+        let compiled = run("RaisedReplay", body, cfg, false, |_| claim(vec![root(0)]))
+            .unwrap()
+            .report;
+        // the second pass stops at the error, then counts the initial state past it
+        assert!(matches!(
+            &compiled.verdict,
+            Verdict::InvariantError {
+                invariant,
+                at: InvariantErrorAt::Initial(InitTotals::Replayed(2)),
+                ..
+            } if invariant == "Inv"
+        ));
+        assert_eq!(compiled.verdict, interpreted.verdict);
+        assert_eq!((compiled.stats.generated, compiled.stats.distinct), (1, 1));
+        assert_eq!(
+            (interpreted.stats.generated, interpreted.stats.distinct),
+            (1, 1)
+        );
+        assert!(matches!(
+            &compiled.init_diagnostic,
+            Some(warpspec_interp::InitDiagnostic::Evaluation { diagnostic, .. })
+                if matches!(diagnostic.stack, warpspec_interp::DiagnosticStack::Fingerprint { .. })
+        ));
+        assert_eq!(compiled.init_diagnostic, interpreted.init_diagnostic);
+        // an error evaluating Init itself is placed by the same second pass
+        let body = "Init == x = 1 \\/ x = 1 \\div 0\nNext == x' = x";
+        let interpreted = check("GenerationReplay", body, "INIT Init NEXT Next")
+            .unwrap()
+            .report;
+        let compiled = run(
+            "GenerationReplay",
+            body,
+            "INIT Init NEXT Next",
+            false,
+            |_| {
+                SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+                    checked: vec![root(1)],
+                    tail: InitTail::Immediate,
+                    failure: InitFault::Generation(Fault {
+                        site: 0,
+                        raised: RaisedKind::Module,
+                    }),
+                }))
+            },
+        )
+        .unwrap()
+        .report;
+        assert!(matches!(compiled.verdict, Verdict::InitError { .. }));
+        assert_eq!(compiled.verdict, interpreted.verdict);
+        assert_eq!(compiled.stats.generated, 1);
+        assert_eq!(compiled.stats.generated, interpreted.stats.generated);
+        assert!(matches!(
+            &compiled.init_diagnostic,
+            Some(warpspec_interp::InitDiagnostic::Evaluation { diagnostic, .. })
+                if matches!(&diagnostic.stack, warpspec_interp::DiagnosticStack::Nested(f) if !f.is_empty())
+        ));
+        assert_eq!(compiled.init_diagnostic, interpreted.init_diagnostic);
+        // a claim that counts past the failing state is not the interpreter's first pass
+        let body = "Init == x \\in {0, 1}\nNext == x' = x\nInv == <<x>>[2] = 1";
+        let r = run("RaisedReplay", body, cfg, false, |_| {
+            claim(vec![root(0), root(1)])
+        });
+        assert!(matches!(r, Err(Stop::Unsupported(_))));
     }
 
     #[test]

@@ -254,9 +254,10 @@ impl From<Stop> for Failure {
             // what startup printed is no part of a conformance failure
             Stop::Startup { stop, .. } => return Self::from(*stop),
             Stop::Spec(_) => StopKind::Spec,
-            Stop::Config(_) | Stop::ConfigFile(..) | Stop::MissingNext | Stop::ConstantCheck(_) => {
-                StopKind::Config
-            }
+            Stop::Config(_)
+            | Stop::ConfigFile(..)
+            | Stop::MissingNext { .. }
+            | Stop::ConstantCheck { .. } => StopKind::Config,
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
             Stop::Unsupported(_) | Stop::UnsupportedAfterStartup { .. } | Stop::MaybeEval(_) => {
                 StopKind::Generation

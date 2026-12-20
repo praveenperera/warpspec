@@ -945,10 +945,20 @@ pub enum Stop {
     Config(String),
     /// Reading or parsing the configuration failed before SANY
     ConfigFile(warpspec_syntax::cfg::ErrorKind, String),
-    /// The checks require a next-state predicate the configuration omitted
-    MissingNext,
-    /// A configured constant check evaluated to a value other than TRUE
-    ConstantCheck(String),
+    /// The checks require a next-state predicate the configuration omitted, once TLC warned
+    /// about each constant-level INVARIANT equal to TRUE
+    MissingNext {
+        /// The constant-level invariants TLC warned about, each once, in the cfg's order
+        warned: Vec<String>,
+    },
+    /// A configured constant check evaluated to a value other than TRUE, once TLC warned
+    /// about each constant-level INVARIANT equal to TRUE before it
+    ConstantCheck {
+        /// TLC's message
+        message: String,
+        /// The constant-level invariants TLC warned about, each once, in the cfg's order
+        warned: Vec<String>,
+    },
     /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
     /// table of that many slots fills, with what it printed before then
     TableFull(Printed),
@@ -977,12 +987,14 @@ impl Stop {
             | Stop::Unsupported(m)
             | Stop::Spec(m)
             | Stop::Config(m)
-            | Stop::ConstantCheck(m)
+            | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
             | Stop::Memory(m) => m,
             Stop::UnsupportedAfterStartup { why, .. } => why,
             Stop::TableFull(_) => "table full",
-            Stop::MissingNext => "The configuration file did not specify the next state predicate.",
+            Stop::MissingNext { .. } => {
+                "The configuration file did not specify the next state predicate."
+            }
         }
     }
 }
@@ -3831,9 +3843,9 @@ impl<'m, 'p> Search<'m, 'p> {
                     },
                 };
                 // TLC prints the error and places it with a second pass over Init, whose
-                // totals it closes with, counting from 0 again
+                // totals it closes with, counting from 0 again. A compiled claim ends where
+                // this pass does, and the same second pass places its error
                 if let Some((site, fault, raised)) = checked.failure()
-                    && this.replay.is_none()
                     && this.cont.as_ref().is_none_or(|c| c.is_empty())
                 {
                     let context = if raised.at_state() {
@@ -3842,12 +3854,20 @@ impl<'m, 'p> Search<'m, 'p> {
                     } else {
                         InitialContext::Predicate
                     };
+                    let fault = fault.clone();
                     this.m.level.set(0);
-                    replay_check = Some(InitReplay::Check {
-                        site,
-                        fault: fault.clone(),
-                        context: Box::new(context),
-                    });
+                    let claimed = match checked {
+                        Initial::Checked(f) => f,
+                        _ => None,
+                    };
+                    replay_check = Some((
+                        InitReplay::Check {
+                            site,
+                            fault,
+                            context: Box::new(context),
+                        },
+                        claimed,
+                    ));
                     return Ok(false);
                 }
                 *found = match checked {
@@ -3969,6 +3989,8 @@ impl<'m, 'p> Search<'m, 'p> {
                             if site.site==0 && Raised::of(&fault).and_then(Raised::kind)==Some(site.raised)))?;
                         a.evidence(self)?;
                         a.verified.set(true);
+                        // the claim stands, so TLC's second pass may make its effects
+                        self.m.effects.set(Effects::Run);
                     }
                     let fault = fault.into_deferred().map_err(|r| r.into_fault())?;
                     if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
@@ -3986,22 +4008,18 @@ impl<'m, 'p> Search<'m, 'p> {
                         );
                         return Ok((Verdict::Continued(cont.finish()), None));
                     }
-                    if self.replay.is_none() {
-                        return self.replay_init(InitReplay::Evaluation(fault), &mut level);
-                    }
-                    let at = InitStep::Predicate;
-                    return Ok((
-                        Verdict::InitError {
-                            message: CheckError::Raised(fault),
-                            at,
-                        },
-                        None,
-                    ));
+                    return self.replay_init(InitReplay::Evaluation(fault), &mut level);
                 }
                 u => return Err(u),
             },
         }
-        if let Some(cause) = replay_check {
+        if let Some((cause, claimed)) = replay_check {
+            if let Some(a) = self.replay.as_deref() {
+                // a claim names an invariant or initial property that raised; no claim names
+                // which CONSTRAINT or VIEW an admission error came from
+                a.failure(self, &claimed.ok_or_else(mismatch)?)?;
+                self.m.effects.set(Effects::Run);
+            }
             return self.replay_init(cause, &mut level);
         }
         if let Some(message) = unprintable {
@@ -6104,7 +6122,11 @@ impl<'m, 'p> Search<'m, 'p> {
                     if repeated != (*site, fault) {
                         return Err(recovery("a different failure replaying initial checks"));
                     }
-                    placed = Some(m.diagnostic_at(fault));
+                    // a pass that goes past the error keeps pushing onto TLC's frozen stack
+                    placed = Some(match pass2_past {
+                        Some(_) => m.diagnostic_going_on(fault),
+                        None => m.diagnostic_at(fault),
+                    });
                 }
                 if this.prog.uses_trace {
                     *this.m.trace_prefix.borrow_mut() = None;
@@ -6118,6 +6140,9 @@ impl<'m, 'p> Search<'m, 'p> {
             m.enter_stage(crate::eval::Stage::Search);
             out
         };
+        if let Some(d) = placed.as_mut() {
+            m.keep_frozen_pushes(d);
+        }
         let caught = m.finish_diagnostic();
         let live = match cause {
             InitReplay::Check { context, .. } => {

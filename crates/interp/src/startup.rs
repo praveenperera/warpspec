@@ -112,7 +112,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     });
     m.startup_at.set(None);
     startup?;
-    let constant_invariants = constant_checks(m, prog, CheckKind::Invariant)?;
+    let constant_invariants = constant_checks(m, prog, CheckKind::Invariant, &[])?;
     m.messages.borrow_mut().constant_invariants = constant_invariants.clone();
     for c in &prog.spec_checks {
         let name = match c {
@@ -164,7 +164,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         ))
         .into());
     }
-    let constant_properties = constant_checks(m, prog, CheckKind::Property)?;
+    let constant_properties = constant_checks(m, prog, CheckKind::Property, &constant_invariants)?;
     m.messages.borrow_mut().state_properties = prog
         .state_properties
         .iter()
@@ -195,10 +195,13 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
             && props.invariants.is_empty()
             && props.temporal.is_empty())
     {
-        return Err(Stop::MissingNext.into());
+        return Err(Stop::MissingNext {
+            warned: constant_invariants,
+        }
+        .into());
     }
-    constant_checks(m, prog, CheckKind::Constraint)?;
-    constant_checks(m, prog, CheckKind::ActionConstraint)?;
+    constant_checks(m, prog, CheckKind::Constraint, &constant_invariants)?;
+    constant_checks(m, prog, CheckKind::ActionConstraint, &constant_invariants)?;
     use crate::action::split::SplitFailure;
     m.next_actions().map_err(|e| match e {
         SplitFailure::Startup(message) => StartupFail::ActionSplit(message),
@@ -237,26 +240,22 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<AssumptionFail
 
 /// Stops as TLC does on a constant INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT of
 /// `kind` whose cfg value is not TRUE or whose constant definition computed to anything but
-/// TRUE; returns names of constant definitions that computed to TRUE, each once, as TLC's
-/// `MP.printWarning` prints a warning it has printed before no more, while a definition that
-/// failed to compute is checked on each state instead
-fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<Vec<String>, Stop> {
+/// TRUE, after the warnings TLC printed: `warned` for the checks before this kind, and for
+/// the invariants each one equal to TRUE before the one refused. Returns names of constant
+/// definitions that computed to TRUE, each once, as TLC's `MP.printWarning` prints a warning
+/// it has printed before no more, while a definition that failed to compute is checked on
+/// each state instead
+fn constant_checks(
+    m: &Machine<'_>,
+    prog: &Program,
+    kind: CheckKind,
+    warned: &[String],
+) -> Result<Vec<String>, Stop> {
     let mut true_defs: Vec<String> = Vec::new();
-    let mut held = |name: &String| {
-        if !true_defs.contains(name) {
-            true_defs.push(name.clone());
-        }
-    };
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
-        match &c.target {
-            ConstantTarget::True => held(&c.name),
-            ConstantTarget::Valued(shown) => {
-                return Err(Stop::ConstantCheck(format!(
-                    "The {} of {} is equal to {shown}",
-                    kind.word(),
-                    c.name
-                )));
-            }
+        let shown = match &c.target {
+            ConstantTarget::True => None,
+            ConstantTarget::Valued(shown) => Some(shown.clone()),
             ConstantTarget::Undefined => {
                 return Err(Stop::Config(format!(
                     "the {} {} named in the cfg is not defined in the spec",
@@ -265,18 +264,14 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<V
                 )));
             }
             ConstantTarget::Op(op) => match m.constant_value(*op) {
-                Ok(None) => {}
-                Ok(Some(Value::Bool(true))) => held(&c.name),
+                Ok(None) => continue,
+                Ok(Some(Value::Bool(true))) => None,
                 // TLC holds the value it computed in place of the definition and refuses any
                 // that is not TRUE, one that is no Boolean too
                 Ok(Some(v)) => {
                     let mut shown = String::new();
                     v.write_tla(&mut shown);
-                    return Err(Stop::ConstantCheck(format!(
-                        "The {} of {} is equal to {shown}",
-                        kind.word(),
-                        c.name
-                    )));
+                    Some(shown)
                 }
                 Err(
                     Fault::Eval(_)
@@ -287,12 +282,26 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<V
                     | Fault::Arithmetic(_, _)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
-                ) => {
-                    continue;
-                }
+                ) => continue,
                 Err(u) => return Err(stop(u)),
             },
-        }
+        };
+        let Some(shown) = shown else {
+            if !true_defs.contains(&c.name) {
+                true_defs.push(c.name.clone());
+            }
+            continue;
+        };
+        let warned = match kind {
+            CheckKind::Invariant => true_defs,
+            CheckKind::Property | CheckKind::Constraint | CheckKind::ActionConstraint => {
+                warned.to_vec()
+            }
+        };
+        return Err(Stop::ConstantCheck {
+            message: format!("The {} of {} is equal to {shown}", kind.word(), c.name),
+            warned,
+        });
     }
     Ok(true_defs)
 }

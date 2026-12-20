@@ -49,15 +49,15 @@ pub(super) fn show(
         Stop::Unsupported(_) => (StopKind::Runner, Some("unsupported"), startup),
         Stop::MaybeEval(_) => (StopKind::Runner, Some("unsettled"), startup),
         Stop::Spec(_) => (StopKind::Spec, None, startup),
-        Stop::ConstantCheck(_) => {
+        Stop::ConstantCheck { warned, .. } => {
             if let Some(tlc) = &output.tlc {
-                return tlc.configuration(2230, &message, &startup);
+                return tlc.configuration(2230, &message, &startup, &warned);
             }
             (StopKind::Config, None, startup)
         }
-        Stop::MissingNext => {
+        Stop::MissingNext { warned } => {
             if let Some(tlc) = &output.tlc {
-                return tlc.configuration(2232, &message, &startup);
+                return tlc.configuration(2232, &message, &startup, &warned);
             }
             (StopKind::Config, None, startup)
         }

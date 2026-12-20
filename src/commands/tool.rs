@@ -1,6 +1,7 @@
 //! TLC's message stream, emitted only after report finalization
 use crate::report::{Answer, Resolved};
 use std::{
+    cell::Cell,
     fmt::Display,
     fs::File,
     io::Write,
@@ -70,6 +71,9 @@ pub(crate) struct Printer {
     warn: bool,
     warnings: Vec<(String, &'static str)>,
     started: Instant,
+    /// Whether a warning of TLC's own has been printed, after the first of which TLC's plain
+    /// output no longer says how to turn warnings off
+    warned: Cell<bool>,
 }
 
 impl Printer {
@@ -90,6 +94,7 @@ impl Printer {
             warn,
             warnings,
             started: Instant::now(),
+            warned: Cell::new(false),
         }
     }
     fn preamble(&self) {
@@ -156,13 +161,26 @@ impl Printer {
         }
     }
 
-    pub(crate) fn configuration(&self, id: u16, message: &str, prints: &[Vec<String>]) -> ExitCode {
+    /// TLC's stop on the configuration, `id`, after the warnings TLC printed for the constant
+    /// invariants it met first, `warned`
+    pub(crate) fn configuration(
+        &self,
+        id: u16,
+        message: &str,
+        prints: &[Vec<String>],
+        warned: &[String],
+    ) -> ExitCode {
         self.preamble();
         if let Err(e) = self.write_user(prints) {
             self.stream.emit(1000, 1, e);
             return self.finish(1);
         }
         self.start(&[]);
+        if self.warn {
+            for inv in warned {
+                self.constant_invariant(inv);
+            }
+        }
         self.prints(prints);
         self.stream.emit(id, 1, message);
         self.finish(StopKind::Config.exit_code())
@@ -182,7 +200,7 @@ impl Printer {
 
     pub(crate) fn stop(&self, kind: StopKind, message: &str, prints: &[Vec<String>]) -> ExitCode {
         if kind == StopKind::Config {
-            return self.configuration(5002, message, prints);
+            return self.configuration(5002, message, prints, &[]);
         }
         self.preamble();
         if let Err(e) = self.write_user(prints) {
@@ -258,7 +276,7 @@ impl Printer {
                 Event::Stutter(n, warn) => {
                     s.emit(2218, 4, format_args!("{n}: Stuttering"));
                     if self.warn && warn {
-                        s.emit(2257, 3, "The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
+                        self.warning(2257, "The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
                     }
                 }
                 Event::CloseLoop { target, action } if s.0 => s.emit(
@@ -288,17 +306,36 @@ impl Printer {
         self.finish(resolved.code)
     }
 
+    /// A warning TLC prints through `MP.printWarning`, the first of which in a run TLC's plain
+    /// output follows with how to turn warnings off
+    fn warning(&self, id: u16, text: impl Display) {
+        if self.stream.0 || self.warned.replace(true) {
+            self.stream.emit(id, 3, text);
+        } else {
+            self.stream.emit(
+                id,
+                3,
+                format_args!("{text}\n(Use the -nowarning option to disable this warning.)"),
+            );
+        }
+    }
+
+    /// TLC's warning that the INVARIANT `inv` is a constant equal to TRUE, which it drops
+    fn constant_invariant(&self, inv: &str) {
+        self.warning(2149, format_args!("The invariant {inv} is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to TRUE. To assert constant-level formulas in your spec, use ASSUME ConstInv. If you optionally want to give the assumption a name, write ASSUME YourAssumption == ConstInv instead. See https://explain.tlapl.us/assumptions-and-invariants for additional details."));
+    }
+
     fn warnings(&self, messages: &CheckMessages, symmetry: Option<&UnderSymmetry>) {
         let s = self.stream;
         if self.warn {
             if self.orbits && symmetry.is_some_and(|s| s.tableau.is_empty()) {
-                s.emit(2279, 3, "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.");
+                self.warning(2279, "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.");
             }
             for inv in &messages.constant_invariants {
-                s.emit(2149, 3, format_args!("The invariant {inv} is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to TRUE. To assert constant-level formulas in your spec, use ASSUME ConstInv. If you optionally want to give the assumption a name, write ASSUME YourAssumption == ConstInv instead. See https://explain.tlapl.us/assumptions-and-invariants for additional details."));
+                self.constant_invariant(inv);
             }
             for property in &messages.state_properties {
-                s.emit(2255,3,format_args!("The formula {property} is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula {property} holds in all states of every behavior, use INVARIANT {property} instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula {property} changes it into a temporal formula, asserting that {property} holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details."));
+                self.warning(2255, format_args!("The formula {property} is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula {property} holds in all states of every behavior, use INVARIANT {property} instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula {property} changes it into a temporal formula, asserting that {property} holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details."));
             }
         }
         if let Some(n) = messages.temporal {
@@ -790,10 +827,15 @@ impl<'a> PreparedTranscript<'a> {
         };
         match diagnostic {
             Some(EvaluationDiagnostic {
-                stack: DiagnosticStack::Fingerprint { frames, source },
+                stack:
+                    DiagnosticStack::Fingerprint {
+                        frames,
+                        source,
+                        pushed,
+                    },
                 fault,
             }) => {
-                let positions = positions(frames.iter().chain([source]));
+                let positions = positions(frames.iter().chain([source]).chain(pushed));
                 self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n{positions}\n\nReason:\n{fault}"));
             }
             Some(EvaluationDiagnostic {

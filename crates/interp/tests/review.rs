@@ -42,7 +42,7 @@ fn violated(r: Result<Report, Stop>) -> String {
 
 fn config_error(r: Result<Report, Stop>) -> String {
     match r {
-        Err(Stop::Config(m) | Stop::ConstantCheck(m)) => m,
+        Err(Stop::Config(m) | Stop::ConstantCheck { message: m, .. }) => m,
         other => panic!("expected a cfg error, got {other:?}"),
     }
 }

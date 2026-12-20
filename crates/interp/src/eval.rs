@@ -2974,7 +2974,8 @@ impl<'p> Machine<'p> {
                     _ => self.local(*s, env, cx).map(|v| Callable::Val(v, None)),
                 }
             }
-            ExprKind::Tuple(_) => self
+            // Tool.evalAppl sets the source of the TupleValue and RecordValue it builds
+            ExprKind::Tuple(_) | ExprKind::Record(_) => self
                 .eval_node(e, env, cx)
                 .map(|v| Callable::Val(v, Some(e.id()))),
             // TLC's second pass over Init holds the value object an assignment built
