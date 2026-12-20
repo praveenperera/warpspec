@@ -1266,6 +1266,60 @@ Next == {next}
 }
 
 #[test]
+fn prints_declares_only_the_search_prints() {
+    // `rt_start` replays Init's prints before the workers start, so only a print the search
+    // makes sets `prints`, which the host reads as one it must keep in TLC's order
+    for (init, next, prints, expected_prints) in [
+        (
+            r#"x = 0 /\ PrintT("init")"#,
+            "UNCHANGED x",
+            false,
+            vec![vec!["\"init\"".to_owned()]],
+        ),
+        (
+            "x = 0",
+            r#"PrintT("next") /\ UNCHANGED x"#,
+            true,
+            vec![vec!["\"next\"".to_owned()]],
+        ),
+    ] {
+        let spec = format!(
+            r"---- MODULE PrintScope ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == {init}
+Next == {next}
+====
+"
+        );
+        let ran = run(
+            "print_scope",
+            &spec,
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 1))],
+            ModelPurpose::VerdictReady,
+        );
+        let m = verdict(&ran);
+        assert!(m.meta.runtime, "{init} {next}");
+        assert_eq!(
+            (m.meta.one_worker, m.meta.prints),
+            (false, prints),
+            "{init} {next}"
+        );
+        let (found, printed) = both_printing(&ran);
+        assert_eq!(
+            found,
+            Found {
+                distinct: 1,
+                generated: 2,
+                stop: None
+            }
+        );
+        assert_eq!(printed, expected_prints, "{init} {next}");
+    }
+}
+
+#[test]
 fn except_with_a_model_value_key_declines_to_the_interpreter() {
     for (case, init) in [
         ("tuple", "[<<0>> EXCEPT ![mv] = 2]"),

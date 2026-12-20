@@ -839,7 +839,8 @@ fn runtime_flags(dir: &std::path::Path, name: &str, tla: &str, cfg: &str) -> (bo
 }
 
 /// A search that prints, or whose only writes are Init's, is not declared as one that writes
-/// registers: only a search write serializes the workers
+/// registers: only a search write serializes the workers. Only a search print is declared as
+/// one, as the host reads Init's from what the model's start records
 #[test]
 fn prints_and_init_writes_leave_the_search_parallel() {
     let dir = tempfile::tempdir().unwrap();
@@ -871,7 +872,7 @@ Next == x < 3 /\ x' = x + 1
 ====
 "#,
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-            (true, false, true),
+            (true, false, false),
         ),
         (
             "SearchWrites",

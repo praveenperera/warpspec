@@ -1013,11 +1013,10 @@ fn runtime_plan(
         ));
     }
     // Init finishes before workers start, and a search that only reads sees the registers it
-    // left, so only search writes serialize the workers
+    // left, so only search writes serialize the workers; `prints` is the search's alone, as
+    // `rt_start` replays Init's before the workers start and the host reads those from it
     let mut search_writes = false;
-    let mut prints = start
-        .iter()
-        .any(|(_, e)| matches!(e, StartEffect::Print(_)));
+    let mut prints = false;
     each_search_stmt(program, &mut |s| {
         if let Stmt::Effect { effect, .. } = s {
             match effect {

@@ -515,9 +515,11 @@ pub struct ModelRuntime {
     pub install: Option<unsafe extern "C" fn(ctx: *mut c_void, runtime: *const crate::rt::Hooks)>,
     /// Required: replays what Init printed and set; the runner calls it once, before the search
     pub start: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
-    /// The search must run on one worker, as the model writes TLC's registers
+    /// The search runs on one worker, as it writes TLC's registers or draws; Init's writes,
+    /// which `start` records, and the search's reads and prints leave it false
     pub one_worker: bool,
-    /// Version 12: the model prints with Print or PrintT, so one worker checks in TLC's order
+    /// Version 12: the search prints with Print or PrintT, so one worker checks in TLC's
+    /// order; Init's prints alone, which `start` records, leave it false
     pub prints: bool,
     /// Version 19: the following recovery fields are available
     pub recovery_known: bool,

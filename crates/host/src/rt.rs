@@ -49,7 +49,8 @@ pub struct RuntimeMeta {
     /// The search runs on one worker, as the model writes TLC's registers or draws as it
     /// searches; Init's writes, and the search's reads and prints, leave it false
     pub one_worker: bool,
-    /// The model prints with Print or PrintT, so one worker checks in TLC's order
+    /// The search prints with Print or PrintT, so one worker checks in TLC's order; Init's
+    /// prints alone, which `start` records and [`init_prints`] reports, leave it false
     pub prints: bool,
     /// Absent when an older model cannot separate recovery effects from checks
     pub recovery: Option<RecoveryEffects>,
@@ -184,6 +185,12 @@ struct Worker {
     shadow: Option<BTreeMap<i64, i64>>,
     print: Print,
     recording: Option<Vec<(u64, Effect)>>,
+    /// What a rehearsal ([`rehearse`]) mutes on this thread in place of [`MUTED`], so it
+    /// neither mutes nor wakes the other workers, nor clears a halt they share
+    mute: Option<Mute>,
+    /// A rehearsal's own copy of [`PENDING`], which it steps through without the search
+    /// losing the effects it has yet to do
+    pending: Option<VecDeque<(u64, Effect)>>,
 }
 
 thread_local! {
@@ -198,6 +205,8 @@ thread_local! {
         shadow: None,
         print: Print { on: false, fx: 0, parts: Vec::new(), cur: Vec::new() },
         recording: None,
+        mute: None,
+        pending: None,
     }) };
 }
 
@@ -243,9 +252,22 @@ pub(crate) fn at_level<T>(level: u64, f: impl FnOnce() -> T) -> T {
 }
 
 /// Mutes effects while the drivers explore states again, as to rebuild a trace, so nothing
-/// prints twice; returns what was muted before
+/// prints twice; returns what was muted before. Inside a rehearsal ([`rehearse`]) it mutes
+/// this thread's rehearsal alone
 pub fn mute(m: Mute) -> Mute {
-    match MUTED.swap(m as u8, Ordering::Relaxed) {
+    if let Some(was) = worker(|w| w.mute.as_mut().map(|cur| std::mem::replace(cur, m))) {
+        return was;
+    }
+    mute_all(m)
+}
+
+/// Mutes every worker, whatever this thread rehearses
+fn mute_all(m: Mute) -> Mute {
+    as_mute(MUTED.swap(m as u8, Ordering::Relaxed))
+}
+
+fn as_mute(byte: u8) -> Mute {
+    match byte {
         0 => Mute::Off,
         1 => Mute::Prints,
         _ => Mute::All,
@@ -260,12 +282,17 @@ pub fn halt() {
 
 /// `f` checking again states the search already checked, as the compact set's filter checks the
 /// invariants its expansion checked, with none of their prints, which the first check did. A
-/// halt the first check or `f` met stays
+/// halt the first check or `f` met stays. `f` owns the phase and may spread its checks over
+/// workers of its own, which no rehearsal on this thread reaches, so their prints are muted
+/// for every worker until `f` returns
 pub fn again<T>(f: impl FnOnce() -> T) -> T {
     if halted() {
         return f();
     }
+    let was = mute_all(Mute::Prints);
     let (out, stop) = rehearse(|| (f(), halted()));
+    // a worker `f` spread its checks over halts every worker
+    let stop = stop || mute_all(was) == Mute::All;
     if stop { halt(); }
     out
 }
@@ -276,11 +303,20 @@ pub fn halted() -> bool {
 }
 
 fn muted() -> Mute {
-    match MUTED.load(Ordering::Relaxed) {
-        0 => Mute::Off,
-        1 => Mute::Prints,
-        _ => Mute::All,
-    }
+    worker(|w| muted_in(w))
+}
+
+/// What is muted on the thread `w` holds: its rehearsal's mute, else every worker's
+fn muted_in(w: &Worker) -> Mute {
+    w.mute.unwrap_or_else(|| as_mute(MUTED.load(Ordering::Relaxed)))
+}
+
+/// `f` over Init's effects the search has yet to do: a rehearsal's own copy, else the search's
+fn pending<T>(f: impl FnOnce(&mut VecDeque<(u64, Effect)>) -> T) -> T {
+    HOOK_STATE.with_borrow_mut(|w| match &mut w.pending {
+        Some(own) => f(own),
+        None => f(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner())),
+    })
 }
 
 fn regs() -> std::sync::MutexGuard<'static, BTreeMap<i64, i64>> {
@@ -324,32 +360,34 @@ pub fn replay_from_init() {
     if INIT_IN_ORDER.load(Ordering::Relaxed) {
         restore(&BTreeMap::new());
         let saved = INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = saved.into();
+        pending(|p| *p = saved.into());
     } else {
         replay_from_start();
-        PENDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        pending(VecDeque::clear);
     }
 }
 
 /// `f` as a rehearsal of the search's next steps, with no lasting effect: nothing prints, and
 /// register writes, Init's recorded effects done as `f` passes them and this thread's effects
 /// and reads already done for the state it expands all happen, so `f` reads the registers the
-/// search will read there, but are as they were once `f` returns
+/// search will read there, but are as they were once `f` returns. All of it stays on this
+/// thread: the registers, Init's effects yet to do and what is muted are its own copies, so
+/// the other workers print, write and stop as they would without it, and a halt they share
+/// stays
 pub fn rehearse<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore {
-        worker: Worker,
-        pending: VecDeque<(u64, Effect)>,
-        mute: Mute,
-    }
+    struct Restore(Worker);
     impl Drop for Restore {
         fn drop(&mut self) {
-            HOOK_STATE.set(std::mem::take(&mut self.worker));
-            *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pending);
-            mute(self.mute);
+            HOOK_STATE.set(std::mem::take(&mut self.0));
         }
     }
     // a rehearsal has private registers and cannot reach the live draw source
-    let mut copy = Worker { shadow: Some(snapshot()), ..Worker::default() };
+    let mut copy = Worker {
+        shadow: Some(snapshot()),
+        mute: Some(Mute::Prints),
+        pending: Some(pending(|p| p.clone())),
+        ..Worker::default()
+    };
     worker(|w| {
         copy.level = w.level;
         copy.cut = w.cut;
@@ -357,11 +395,7 @@ pub fn rehearse<T>(f: impl FnOnce() -> T) -> T {
         copy.done.clone_from(&w.done);
         copy.reads.clone_from(&w.reads);
     });
-    let _restore = Restore {
-        worker: HOOK_STATE.replace(copy),
-        pending: PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        mute: mute(Mute::Prints),
-    };
+    let _restore = Restore(HOOK_STATE.replace(copy));
     f()
 }
 
@@ -453,11 +487,14 @@ impl ExpansionReads {
     /// Rebuild this expansion with no visible effects, refusing any unsaved input. Each
     /// numbered site sees what it saw in the search, whichever slots the rebuild walks and in
     /// whatever order; a site that consumes another input than it saved, or one never saved,
-    /// makes the rebuild `None`
+    /// makes the rebuild `None`. An unnumbered read sees only what the rebuild itself wrote:
+    /// the search read the live registers there, which later states may have changed since,
+    /// so one the rebuild did not write makes it `None` too
     pub fn replay<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
         rehearse(|| {
             expand_begin();
             worker(|w| {
+                w.shadow = Some(BTreeMap::new());
                 w.level = Some(self.level);
                 // a rebuild nested in a recovery's action cut still rebuilds the whole expansion
                 w.cut = ActionReplay::Search;
@@ -478,7 +515,20 @@ impl ExpansionReads {
 /// the slots that share it see alike, and afresh for 0
 fn read(fx: u64, i: i64) -> Option<i64> {
     worker(|w| {
-        if fx == 0 { return current(w, i); }
+        if fx == 0 {
+            return match &w.inputs {
+                Inputs::Live => current(w, i),
+                // a rebuild's registers start empty, so they hold only what it wrote
+                Inputs::Saved(_) => match w.shadow.as_ref().and_then(|own| own.get(&i)) {
+                    Some(&v) => Some(v),
+                    None => {
+                        w.inputs = Inputs::Missing;
+                        None
+                    }
+                },
+                Inputs::Missing => None,
+            };
+        }
         let seen = w.reads.iter().find_map(|o| match *o {
             Observation::Register { fx: n, key, value } if (n, key) == (fx, i) => Some(value),
             Observation::Register { .. } | Observation::Draw { .. } => None,
@@ -535,6 +585,11 @@ pub extern "C" fn draw(fx: u64, bound: u32) -> u32 {
         });
         if let Some(index) = seen { return index; }
         let (bound, index) = match &w.inputs {
+            // no expansion saves an unnumbered draw, an empty set's included
+            Inputs::Saved(_) if fx == 0 => {
+                w.inputs = Inputs::Missing;
+                return u32::MAX;
+            }
             Inputs::Saved(saved) => match (saved.at(fx), bound) {
                 (Some(Observation::Draw { bound: size, index, .. }), Some(bound)) if size == bound => (bound, index),
                 // the search met the same empty set here and drew nothing
@@ -546,7 +601,7 @@ pub extern "C" fn draw(fx: u64, bound: u32) -> u32 {
             },
             Inputs::Live => {
                 let Some(bound) = bound else { return u32::MAX };
-                if muted() != Mute::Off || w.recording.is_some() || w.draws.is_none() || !w.fresh(fx) { return u32::MAX; }
+                if muted_in(w) != Mute::Off || w.recording.is_some() || w.draws.is_none() || !w.fresh(fx) { return u32::MAX; }
                 let index = w.draws.as_mut().expect("a live draw source")(bound);
                 if index >= bound.get() { return u32::MAX; }
                 committed();
@@ -606,7 +661,7 @@ fn collect_start(start: impl FnOnce()) -> Vec<(u64, Effect)> {
 pub fn record_start(start: fn()) {
     let done = collect_start(start);
     *INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()) = done.clone();
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = done.into();
+    pending(|p| *p = done.into());
 }
 
 /// Does Init's recorded effects numbered at most `cut`, computed from the initial state's place
@@ -615,13 +670,10 @@ pub fn record_start(start: fn()) {
 /// halted search does nothing after its failure
 pub(crate) fn start_through(cut: EffectCut) {
     loop {
-        let next = {
-            let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            match p.front() {
-                Some(&(fx, _)) if fx & !CHECK_EFFECT <= cut.0 => p.pop_front(),
-                _ => None,
-            }
-        };
+        let next = pending(|p| match p.front() {
+            Some(&(fx, _)) if fx & !CHECK_EFFECT <= cut.0 => p.pop_front(),
+            _ => None,
+        });
         match next {
             Some((_, e)) => start_effect(e),
             None => return,
@@ -633,12 +685,11 @@ pub(crate) fn start_through(cut: EffectCut) {
 /// ([`CHECK_EFFECT`]) for [`start_through`] as the search checks each state: TLC's `-dfid`
 /// computes all of Init before it checks any state
 pub(crate) fn start_init_own() {
-    let own: Vec<(u64, Effect)> = {
-        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let own: Vec<(u64, Effect)> = pending(|p| {
         let (own, checks): (Vec<_>, Vec<_>) = p.drain(..).partition(|&(fx, _)| fx & CHECK_EFFECT == 0);
         *p = checks.into();
         own
-    };
+    });
     for (_, e) in own {
         start_effect(e);
     }
@@ -658,6 +709,13 @@ fn start_effect(e: Effect) {
             }
         }
     }
+}
+
+/// Whether the model's start, `start`, prints a line: what the ASSUMEs and Init print, which
+/// [`RuntimeMeta::prints`] leaves out. It records the start's effects on this thread and does
+/// none of them, so a driver may ask before the search begins
+pub fn start_prints(start: fn()) -> bool {
+    collect_start(start).iter().any(|(_, e)| matches!(e, Effect::Print(_)))
 }
 
 /// Whether Init's effects, as [`record_start`] kept them, print a line
@@ -1393,7 +1451,9 @@ mod tests {
         assert_eq!(ExpansionReads::current(), saved);
         // a kept state's build walks slot 2 alone
         assert_eq!(saved.replay(|| reg_get(2, 1)), Some(4));
-        assert_eq!(saved.replay(|| search(true)), Some((4, Some(4), 4)));
+        assert_eq!(saved.replay(|| search(false)), Some((4, None, 4)));
+        // the inline check read the live registers, which no rebuild sees
+        assert_eq!(saved.replay(|| search(true)), None);
         // invariant checks outside any expansion leave nothing behind
         expand_begin();
         set_draw_source(|_| 1);
@@ -1402,6 +1462,109 @@ mod tests {
             assert_eq!(draw(0, 10), 1);
         }
         assert!(ExpansionReads::current().reads.is_empty());
+    }
+
+    #[test]
+    fn rebuilds_read_only_saved_inputs_and_their_own_writes() {
+        begin();
+        set_thread_level(None);
+        reg_set(true, 0, 1, 4);
+        expand_begin();
+        assert_eq!(reg_get(1, 1), 4);
+        let saved = ExpansionReads::current();
+        // a later state writes the register live after the expansion was saved
+        reg_set(true, 0, 1, 77);
+        assert_eq!(saved.replay(|| reg_get(1, 1)), Some(4));
+        for unnumbered in [|| reg_get(0, 1), || i64::from(reg_has(0, 1))] {
+            assert_eq!(saved.replay(unnumbered), None);
+        }
+        // the search drew nothing unnumbered from an empty set either
+        assert_eq!(saved.replay(|| draw(0, 0)), None);
+        // what the rebuild wrote itself it reads back, and the live register stays
+        assert_eq!(saved.replay(|| { reg_set(true, 0, 1, 5); reg_get(0, 1) }), Some(5));
+        assert_eq!(reg_get(0, 1), 77);
+    }
+
+    #[test]
+    fn rebuilds_leave_other_workers_and_the_shared_halt_alone() {
+        fn start() {
+            reg_set(true, 1, 3, 9);
+            let token = pr_begin(true, 2);
+            let token = pr_int(token, true, 7);
+            pr_end(token, true);
+        }
+        let pending = || PENDING.lock().unwrap().clone();
+        begin();
+        set_thread_level(None);
+        record_start(start);
+        let init = pending();
+        assert_eq!(init, [(1, Effect::Set(3, 9)), (2, Effect::Print("7".into()))]);
+        expand_begin();
+        let saved = ExpansionReads::current();
+        // `inside` runs on another worker while this one rebuilds, which does Init's effects
+        // muted and halts itself
+        let beside = |inside: fn() -> bool| {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| {
+                    barrier.wait();
+                    let seen = inside();
+                    barrier.wait();
+                    seen
+                });
+                let rebuilt = saved.replay(|| {
+                    barrier.wait();
+                    barrier.wait();
+                    start_rest();
+                    let regs = snapshot();
+                    halt();
+                    (regs, halted())
+                });
+                (rebuilt, other.join().unwrap())
+            })
+        };
+        let ((rebuilt, seen), log) = PrintLog::collect(true, || beside(|| {
+            let token = pr_begin(true, 0);
+            let token = pr_int(token, true, 1);
+            pr_end(token, true);
+            halted()
+        }));
+        assert_eq!(rebuilt, Some((BTreeMap::from([(3, 9)]), true)));
+        // the other worker printed and was never halted; Init's effects are still to do
+        assert!(!seen);
+        assert_eq!(log.into_lines(), ["1"]);
+        assert!(!halted());
+        assert_eq!(pending(), init);
+        assert_eq!(snapshot(), BTreeMap::new());
+        // a halted search stays halted for every worker through a rebuild
+        halt();
+        let ((rebuilt, seen), log) = PrintLog::collect(true, || beside(halted));
+        assert_eq!(rebuilt, Some((BTreeMap::from([(3, 9)]), true)));
+        assert!(seen);
+        assert!(log.into_lines().is_empty());
+        assert!(halted());
+        assert_eq!(pending(), init);
+        assert_eq!(snapshot(), BTreeMap::new());
+        begin();
+    }
+
+    #[test]
+    fn start_prints_reads_init_prints_without_doing_them() {
+        fn writes() {
+            reg_set(true, 1, 3, 9);
+        }
+        fn prints() {
+            writes();
+            let token = pr_begin(true, 2);
+            pr_end(token, true);
+        }
+        begin();
+        let (found, log) = PrintLog::collect(true, || (start_prints(writes), start_prints(prints)));
+        assert_eq!(found, (false, true));
+        // nothing printed, set or kept for the search to do
+        assert!(log.into_lines().is_empty());
+        assert_eq!(snapshot(), BTreeMap::new());
+        assert!(PENDING.lock().unwrap().is_empty() && !init_prints());
     }
 
     #[test]

@@ -6785,8 +6785,9 @@ impl WithModel for ClaimSearch<'_> {
             bail!("request does not identify the installed model");
         }
         let mut seen = Discoveries::<P>::new();
+        // `prints` declares the search's prints alone, so Init's come from the model's start
         let outcome = if request.liveness
-            || meta.runtime.is_some_and(|rt| rt.prints)
+            || meta.runtime.is_some_and(|rt| rt.prints || crate::rt::start_prints(rt.start))
             || meta.intern.is_some()
             || matches!(meta.init_replay, InitReplay::AllBeforeFirstCheck)
         {

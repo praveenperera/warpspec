@@ -1214,8 +1214,8 @@ pub struct Meta {
     /// Whether the search runs on one worker, as the model writes TLC's registers or draws as
     /// it searches; Init's writes, and the search's reads and prints, leave it false
     pub one_worker: bool,
-    /// Whether the model prints with Print or PrintT, in Init or as it searches, so one worker
-    /// checks in TLC's order
+    /// Whether the search prints with Print or PrintT, so one worker checks in TLC's order;
+    /// Init's prints alone, which `rt_start` replays, leave it false
     #[serde(default)]
     pub prints: bool,
     /// Effects evaluated again when TLC recovers a behavior

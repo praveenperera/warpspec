@@ -290,9 +290,10 @@ pub fn first_failure(a: u32, b: u32) -> u32 {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Runtime {
     /// The search runs on one worker, as the model writes TLC's registers or draws as it
-    /// searches
+    /// searches; Init's writes, and the search's reads and prints, leave it false
     pub one_worker: bool,
-    /// The model prints with Print or PrintT, so one worker checks in TLC's order
+    /// The search prints with Print or PrintT, so one worker checks in TLC's order; Init's
+    /// prints alone, which `rt_start` replays, leave it false
     #[serde(default)]
     pub prints: bool,
     /// Runtime operations visible during trace recovery
