@@ -4451,7 +4451,8 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
             assert_eq!(out.status.code(), Some(1), "{v}");
             return;
         }
-        if v["error"]["kind"] == "build"
+        if compiler == "ptx"
+            && v["error"]["kind"] == "build"
             && let Ok(dev) = warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0))
             && let (major, minor) = dev.compute_capability()
             && major * 10 + minor < warpspec_ptx::MIN_SM as i32
@@ -4504,7 +4505,7 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
             Ok(rendered) => rendered,
             Err(error @ CompileError::ArchTooOld { .. }) => {
                 eprintln!("skipped CUDA comparison: {error}");
-                return;
+                continue;
             }
             Err(error @ (CompileError::Nvrtc(_) | CompileError::UnsupportedArch { .. })) => {
                 eprintln!("skipped NVRTC comparison: {error}");

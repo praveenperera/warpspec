@@ -70,7 +70,9 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
             && e["old"] == false));
     }
     for file in &owned[..2] {
-        fs::File::open(file)
+        fs::File::options()
+            .write(true)
+            .open(file)
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(3600))
             .unwrap();
@@ -83,6 +85,51 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
     assert_eq!(run(&["clean", "--code"], bytes)["removed_entries"], 2);
     assert_eq!(run(&["status"], bytes)["total_bytes"], 0);
     assert!(owned.iter().all(|p| !p.exists()));
+    assert!(foreign.iter().all(|p| p.exists()));
+
+    // 20-hex liveness/pre-upgrade files and pre-v1 ptx/cuda directories are also owned and cleaned
+    let short_key = "c".repeat(20);
+    let short_ptx = format!("{PTX_CACHE_HEADER}.version 8.0\n");
+    let short_cubin = [CUBIN_CACHE_MAGIC, image].concat();
+    let mut legacy_owned = Vec::new();
+    for (area, old) in [
+        ("v1/ptx", false),
+        ("v1/cuda", false),
+        ("ptx", true),
+        ("cuda", true),
+    ] {
+        let path = root.join(area);
+        fs::create_dir_all(&path).unwrap();
+        let ptx_file = path.join(format!("{short_key}.ptx"));
+        let cubin_file = path.join(format!("{short_key}.cubin"));
+        fs::write(&ptx_file, &short_ptx).unwrap();
+        fs::write(&cubin_file, &short_cubin).unwrap();
+        legacy_owned.push((ptx_file, old));
+        legacy_owned.push((cubin_file, old));
+    }
+    let status = run(&["status"], u64::MAX);
+    let entries = status["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 8);
+    for (file, old) in &legacy_owned {
+        assert!(entries.iter().any(|e| e["path"] == file.to_str().unwrap()
+            && e["area"] == "code"
+            && e["old"] == *old));
+    }
+    assert_eq!(run(&["clean", "--old"], u64::MAX)["removed_entries"], 4);
+    assert!(
+        legacy_owned
+            .iter()
+            .filter(|(_, old)| *old)
+            .all(|(p, _)| !p.exists())
+    );
+    assert!(
+        legacy_owned
+            .iter()
+            .filter(|(_, old)| !*old)
+            .all(|(p, _)| p.exists())
+    );
+    assert_eq!(run(&["clean", "--code"], u64::MAX)["removed_entries"], 4);
+    assert!(legacy_owned.iter().all(|(p, _)| !p.exists()));
     assert!(foreign.iter().all(|p| p.exists()));
 }
 

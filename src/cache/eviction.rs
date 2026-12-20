@@ -36,7 +36,8 @@ fn owned_kernel(dir: &CacheDir, name: &str) -> bool {
         "ptx" => false,
         _ => return false,
     };
-    if Key::parse(key).is_none() {
+    // accept 64-digit keys and 20-digit legacy or liveness keys; ownership still requires the header
+    if !matches!(key.len(), 20 | 64) || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let mut head = Vec::new();
@@ -138,31 +139,38 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
             }
         }
     }
-    for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        let dir = kernel_dir(root, compiler);
-        if !matches!(probe_real_dir_under(root, dir.rel())?, ExistingDir::Real) {
-            continue;
-        }
-        for item in fs::read_dir(dir.path())? {
-            let item = item?;
-            if !item.file_type()?.is_file()
-                || !item
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| owned_kernel(&dir, name))
-            {
+    for (compiler, legacy_rel) in [
+        (CudaCompiler::DirectPtx, "ptx"),
+        (CudaCompiler::Nvrtc, "cuda"),
+    ] {
+        for (dir, old) in [
+            (kernel_dir(root, compiler), false),
+            (CacheDir::under(root, legacy_rel), true),
+        ] {
+            if !matches!(probe_real_dir_under(root, dir.rel())?, ExistingDir::Real) {
                 continue;
             }
-            let path = item.path();
-            let (size, used) = measure(&path)?;
-            entries.push(Entry {
-                path,
-                area: Area::Code,
-                old: false,
-                size,
-                used,
-                key: None,
-            });
+            for item in fs::read_dir(dir.path())? {
+                let item = item?;
+                if !item.file_type()?.is_file()
+                    || !item
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| owned_kernel(&dir, name))
+                {
+                    continue;
+                }
+                let path = item.path();
+                let (size, used) = measure(&path)?;
+                entries.push(Entry {
+                    path,
+                    area: Area::Code,
+                    old,
+                    size,
+                    used,
+                    key: None,
+                });
+            }
         }
     }
     entries.sort_by(|a, b| (a.used, &a.path).cmp(&(b.used, &b.path)));
