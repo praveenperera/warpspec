@@ -359,6 +359,7 @@ constant uint STOP_PAUSE = 2;
 /// ws_step's scalar arguments
 struct StepArgs {
     ulong grow_at;  // pause once the table holds this many states
+    ulong front_at; // pause once the next level holds this many states
     uint group;     // threads per threadgroup of ws_expand
     uint pad;
 };
@@ -395,8 +396,8 @@ kernel void ws_expand(
 ///
 /// A stop leaves `ctl[CTL_N]` and `next_len` as the last level left them, so that after a
 /// table that filled mid-level the host can grow it and run that level again. Past
-/// `grow_at` states the step still takes the next level but pauses before it, for the host
-/// to grow the table first
+/// `grow_at` table states, or with `front_at` states in the next level, the step still takes
+/// the next level but pauses before it, for the host to grow the table or the frontiers first
 kernel void ws_step(
     device atomic_uint* next_len [[buffer(0)]],
     device atomic_uint* stats [[buffer(1)]],
@@ -428,7 +429,7 @@ kernel void ws_step(
     atomic_store_explicit(next_len, 0u, memory_order_relaxed);
     ulong added = ulong(atomic_load_explicit(stats + ST_ADDED, memory_order_relaxed))
         | (ulong(atomic_load_explicit(stats + ST_ADDED + 1, memory_order_relaxed)) << 32);
-    if (added >= a.grow_at) {
+    if (added >= a.grow_at || ulong(n) >= a.front_at) {
         ctl[CTL_STOPPED] = STOP_PAUSE;
         grid[0] = 0;
     } else {

@@ -285,19 +285,28 @@ impl Tracer {
     }
 }
 
-impl Expand for Tracer {
-    type Error = eyre::Report;
-
-    fn ordered_init(&mut self) -> Result<Option<Vec<Candidate>>> {
-        let r = self.inner.ordered_init();
+impl Tracer {
+    /// `r` with the GPU time the walk has taken so far, its failure typed as the device
+    /// boundary settles it
+    fn timed<T>(&mut self, r: Result<T>) -> Result<T, SearchError> {
         self.gpu_s = self.inner.dev().gpu_s;
-        r
+        r.map_err(crate::bfs::search_error)
+    }
+}
+
+// typed as CUDA's tracer is, so a buffer the walk had no memory for stays a capacity failure
+// and a record it could not decode stays that record's error
+impl Expand for Tracer {
+    type Error = SearchError;
+
+    fn ordered_init(&mut self) -> Result<Option<Vec<Candidate>>, SearchError> {
+        let r = self.inner.ordered_init();
+        self.timed(r)
     }
 
-    fn ordered_expand(&mut self, states: &[u64]) -> Result<Option<Vec<Row>>> {
+    fn ordered_expand(&mut self, states: &[u64]) -> Result<Option<Vec<Row>>, SearchError> {
         let r = self.inner.ordered_expand(states);
-        self.gpu_s = self.inner.dev().gpu_s;
-        r
+        self.timed(r)
     }
 
     fn action_ids(&self) -> &[u32] {
@@ -328,15 +337,13 @@ impl Expand for Tracer {
         self.inner.init_at()
     }
 
-    fn init(&mut self) -> Result<States> {
+    fn init(&mut self) -> Result<States, SearchError> {
         let r = self.inner.init();
-        self.gpu_s = self.inner.dev().gpu_s;
-        r
+        self.timed(r)
     }
 
-    fn expand(&mut self, states: &[u64]) -> Result<Expansion> {
+    fn expand(&mut self, states: &[u64]) -> Result<Expansion, SearchError> {
         let r = self.inner.expand(states);
-        self.gpu_s = self.inner.dev().gpu_s;
-        r
+        self.timed(r)
     }
 }

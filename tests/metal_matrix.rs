@@ -1,0 +1,566 @@
+//! Metal integration tests. Run the prebuilt test binary in the GPU queue with `--ignored`.
+//! The expected exits, counts and state sequences come from single-worker TLC
+//!
+//! Every test that needs the GPU is ignored, so a plain `cargo test` on a host without Metal
+//! passes, and fails rather than skips when run with `--ignored` where Metal is missing or
+//! `WARPSPEC_NO_GPU` is set. Each one checks that Metal ran it: the device boundary's claim
+//! names this process's Metal device, and a CLI check reports the `metal` backend on it
+
+use serde_json::{Value, json};
+use std::{fs, path::Path, path::PathBuf, process::Command};
+
+const RING: &str = "---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Safe == x < 2
+Keep == x < 2
+====
+";
+const CFG: &str = "INIT Init\nNEXT Next\n";
+const PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Safe\n";
+
+fn cli(spec: &Path, cache: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.arg("check")
+        .arg(spec)
+        .args(["--gpu", "--json", "--cache-dir"])
+        .arg(cache)
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_ARCH")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_CACHE_MAX");
+    cmd
+}
+
+fn json_of(cmd: &mut Command, expected: i32) -> Value {
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(expected), "{cmd:?}: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["exit_code"], expected, "{v}");
+    v
+}
+
+fn write(dir: &Path, name: &str, tla: &str, cfg: &str) -> PathBuf {
+    let spec = dir.join(format!("{name}.tla"));
+    fs::write(&spec, tla).unwrap();
+    fs::write(spec.with_extension("cfg"), cfg).unwrap();
+    spec
+}
+
+/// A forced GPU check with `WARPSPEC_NO_GPU` set declines before it looks for any device,
+/// with no answer
+#[test]
+fn no_gpu_declines_a_forced_check_before_any_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write(dir.path(), "Ring", RING, CFG);
+    let v = json_of(cli(&spec, dir.path()).env("WARPSPEC_NO_GPU", "1"), 1);
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let blockers = &v["gpu_ineligible"]["blockers"];
+    assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+    assert_eq!(
+        blockers,
+        &json!([{
+            "kind": "device",
+            "subject": {"kind": "env", "name": "WARPSPEC_NO_GPU"},
+            "location": null,
+            "reason": "WARPSPEC_NO_GPU is set",
+            "hint": "unset WARPSPEC_NO_GPU (it keeps every check off the GPU)",
+        }]),
+        "{v}"
+    );
+    for field in ["backend", "device", "stats", "violation", "trace", "cache"] {
+        assert!(v[field].is_null(), "{field}: {v}");
+    }
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[test]
+#[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+fn the_metal_matrix_needs_a_macos_build_with_metal() {
+    panic!("the Metal matrix runs only in a macOS build with the metal feature");
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[path = "metal_matrix/fixture.rs"]
+pub mod fixture;
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod metal {
+    use std::time::{Duration, Instant};
+
+    use super::fixture::{
+        self, OrbitCheck, compact_options, device, gpu, growing, options, package, settle,
+    };
+    use super::*;
+    use warpspec_abi::search_counts::WorkerStop;
+    use warpspec_abi::wire::claim::{
+        BfsExit, EngineStop, ExitClaim, SearchExit, Stop as ClaimStop,
+    };
+    use warpspec_abi::{CapacityKind, InvFailure};
+    use warpspec_gpu::LevelStop;
+    use warpspec_lir::{Dialect, RunnableGpu, meta::InitCutoff};
+    use warpspec_metal::{
+        CacheDir, Model,
+        bfs::{self, ERR_INVARIANT, ERR_TABLE_FULL},
+        compact,
+        runtime::ArchiveUse,
+        sim::Simulator,
+        trace::Tracer,
+    };
+    use warpspec_trace::{Failure, InvKind, Val, pruned_init, reconstruct_first_invariant, render};
+
+    /// Two counters, each stepping from 0 to `n`. TLC: for `n = 255`, 130,561 states
+    /// generated, 65,536 distinct, depth 511
+    fn grid(n: u32) -> String {
+        format!(
+            "---- MODULE Grid ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == \\/ x < {n} /\\ x' = x + 1 /\\ y' = y
+        \\/ y < {n} /\\ y' = y + 1 /\\ x' = x
+====
+"
+        )
+    }
+    const GRID_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    /// TLC's (generated, distinct, depth) for `grid(255)`
+    const GRID_COUNTS: (u64, u64, u64) = (130_561, 65_536, 511);
+
+    /// One step from `x = 0` to a hundred states. TLC fails `Inv` at `x = 50`, the 51st new
+    /// state: 52 states generated, 51 distinct, depth 2, 49 left on the queue
+    const FAN: &str = "---- MODULE Fan ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' \\in 0..99
+Inv == x < 50
+====
+";
+    const FAN_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    /// Two counters and the action that moved last, fingerprinted by the counters alone. TLC:
+    /// 25 states generated, 16 distinct, depth 7 (37 and 25 without the VIEW)
+    const STEPS: &str = "---- MODULE Steps ----
+EXTENDS Naturals
+VARIABLES x, y, h
+Init == x = 0 /\\ y = 0 /\\ h = 0
+Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y /\\ h' = 0
+        \\/ y < 3 /\\ y' = y + 1 /\\ x' = x /\\ h' = 1
+Pos == <<x, y>>
+====
+";
+    const STEPS_CFG: &str = "INIT Init\nNEXT Next\nVIEW Pos\nCHECK_DEADLOCK FALSE\n";
+
+    fn runnable(name: &str, tla: &str, cfg: &str, int_bits: Option<u32>) -> RunnableGpu {
+        package(name, tla, cfg, int_bits)
+            .runnable_gpu(name, Dialect::Msl)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    fn finished(generated: u64, distinct: u64, diameter: u64) -> SearchExit {
+        SearchExit::Bfs(BfsExit::Finished {
+            totals: WorkerStop {
+                initial: 1,
+                generated,
+                distinct,
+                queue: 0,
+                diameter,
+            },
+            roots: 1,
+        })
+    }
+
+    fn capacity(claim: &ExitClaim) -> CapacityKind {
+        match claim.outcome() {
+            SearchExit::Stopped(EngineStop {
+                reason: ClaimStop::Capacity { limit },
+                ..
+            }) => *limit,
+            other => panic!("expected a capacity stop, got {other:?}"),
+        }
+    }
+
+    fn totals(t: &warpspec_gpu::Totals) -> (u64, u64, u64) {
+        (t.gen_all, t.distinct, t.depth)
+    }
+
+    /// The CLI's report of a check Metal ran, on this process's Metal device
+    fn report(cmd: &mut Command, expected: i32) -> Value {
+        let v = json_of(cmd, expected);
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(v["device"], gpu().name(), "{v}");
+        assert!(v["gpu_ineligible"].is_null(), "{v}");
+        v
+    }
+
+    fn counts(v: &Value) -> Value {
+        let s = &v["stats"];
+        json!([s["generated"], s["distinct"], s["depth"], s["queue"]])
+    }
+
+    /// The first invariant failure the ordered trace walk finds, as its kept states
+    fn first_failure(model: &Model) -> (u32, Vec<Vec<u64>>) {
+        let mut tracer = Tracer::new(model).unwrap();
+        let first = reconstruct_first_invariant(&mut tracer, &|code| code == 1, 10_000).unwrap();
+        (first.code, first.path.states)
+    }
+
+    /// Every fixture compiles, verifies and seals as an MSL artifact without a device, with
+    /// the layout and reductions the GPU tests rely on
+    #[test]
+    fn fixtures_seal_without_a_device() {
+        let shape = |art: &RunnableGpu| {
+            let m = art.meta();
+            (m.words, m.symmetry, m.view, m.init_generated)
+        };
+        assert_eq!(
+            shape(&runnable("Grid", &grid(1023), GRID_CFG, Some(32))),
+            (1, false, false, 1)
+        );
+        assert_eq!(
+            shape(&runnable("Fan", FAN, FAN_CFG, None)),
+            (1, false, false, 1)
+        );
+        assert_eq!(
+            shape(&runnable("Steps", STEPS, STEPS_CFG, None)),
+            (1, false, true, 1)
+        );
+        for check in [OrbitCheck::Lead, OrbitCheck::Low] {
+            let art = fixture::orbit(check);
+            assert_eq!(shape(&art), (2, true, false, 1));
+            assert_eq!(art.meta().invariant_names, [format!("{check:?}")]);
+            assert_eq!(art.meta().tlc_action_ids, [0, 1]);
+            assert!(!art.meta().check_deadlock);
+        }
+        let (_, art, x) = fixture::all_pruned();
+        assert_eq!(
+            (x, art.meta().init.len(), art.meta().init_generated),
+            (1, 0, 1)
+        );
+        for art in [fixture::orbit(OrbitCheck::Lead), art] {
+            fixture::request(&art, &[]);
+            fixture::model(&art);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn ring_settles_and_reuses_its_binary_archive() {
+        let art = runnable("Ring", RING, CFG, None);
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = fixture::model(&art);
+        model.set_pipeline_cache(Some(CacheDir::root(dir.path())));
+        let request = fixture::request(&art, &[]);
+        let run = || device::metal::run_reporting(&request, &model, &growing(64));
+        let cold = run();
+        let exit = cold.exit.unwrap();
+        assert_eq!(exit.claim().outcome(), &finished(4, 3, 3));
+        assert_eq!(exit.device, Some(gpu().name()));
+        assert!(
+            matches!(
+                cold.archive,
+                Some(ArchiveUse::On {
+                    loaded: false,
+                    stored: true,
+                    ..
+                })
+            ),
+            "{:?}",
+            cold.archive
+        );
+        let warm = run();
+        assert_eq!(warm.archive.map(ArchiveUse::as_str), Some("warm"));
+        assert_eq!(warm.exit.unwrap().claim().outcome(), &finished(4, 3, 3));
+
+        // the CLI runs the same search on Metal and builds no runner
+        let v = report(
+            &mut cli(&write(dir.path(), "Ring", RING, CFG), dir.path()),
+            0,
+        );
+        assert_eq!(counts(&v), json!([4, 3, 3, 0]));
+        assert!(v["trace"].is_null() && v["cache"].is_null(), "{v}");
+    }
+
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn dense_compact_and_spill() {
+        let pkg = package("Ring", RING, CFG, None);
+        let mut ir = pkg.lir().unwrap().clone().into_module();
+        // exercise the bitmap with the verified width of this one-word state
+        ir.meta.dense_key_bits = pkg.plan().schema.total_bits.bits();
+        let art = fixture::seal(ir, "Ring");
+        let model = fixture::model(&art);
+        let mut opts = growing(64);
+        opts.dense = true;
+        let dense = bfs::search(&model, &opts).unwrap();
+        assert!(dense.dense.is_some());
+        assert_eq!(dense.plain.stop, None);
+        assert_eq!(totals(&dense.plain.totals), (4, 3, 3));
+        let exit = settle(&art, &[], &opts).unwrap();
+        assert_eq!(exit.claim().outcome(), &finished(4, 3, 3));
+        let dir = tempfile::tempdir().unwrap();
+        for spill in [None, Some((dir.path(), 1))] {
+            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            assert_eq!(out.geo.nb, 1024);
+            assert_eq!(out.spill.is_some(), spill.is_some());
+            assert_eq!(out.stop, None);
+            assert_eq!(totals(&out.totals), (4, 3, 3));
+            assert_eq!(out.device, gpu().name());
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A fixed table too small for the model stops on its full table, quickly, as a capacity
+    /// stop with no answer
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn a_fixed_table_fills_and_stops_without_an_answer() {
+        let art = runnable("Grid", &grid(1023), GRID_CFG, Some(32));
+        let model = fixture::model(&art);
+        let opts = options(1 << 16, 1 << 16);
+        let start = Instant::now();
+        let out = bfs::search(&model, &opts).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(15));
+        let stop = out
+            .plain
+            .stop
+            .expect("a million states cannot fit 2^18 slots");
+        assert_eq!(stop.err, ERR_TABLE_FULL);
+        assert_eq!(
+            LevelStop::try_from(stop).unwrap(),
+            LevelStop::Capacity(CapacityKind::TableFull)
+        );
+        assert!((1..=1 << bfs::MIN_SLOTS_LOG2).contains(&out.plain.totals.distinct));
+        let exit = settle(&art, &[], &opts).unwrap();
+        assert_eq!(capacity(exit.claim()), CapacityKind::TableFull);
+    }
+
+    /// Frontiers that start too small grow in place to TLC's counts, as CUDA's do; fixed ones
+    /// stop on the full frontier with no answer
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn frontiers_grow_to_tlc_counts() {
+        let art = runnable("Grid", &grid(255), GRID_CFG, Some(32));
+        let model = fixture::model(&art);
+        let grown = bfs::search(&model, &growing(1)).unwrap().plain;
+        assert_eq!(grown.stop, None);
+        assert_eq!(totals(&grown.totals), GRID_COUNTS);
+        // each level is at most one state wider than the last, so growing at a quarter full
+        // always keeps ahead and the search never starts over
+        assert!(grown.frontier_restarts.is_empty(), "{grown:?}");
+        assert!(!grown.frontier_grows.is_empty(), "{grown:?}");
+        assert!(grown.frontier >= 256, "{grown:?}");
+        let exit = settle(&art, &[], &growing(1)).unwrap();
+        let (generated, distinct, depth) = GRID_COUNTS;
+        assert_eq!(
+            exit.claim().outcome(),
+            &finished(generated, distinct, depth)
+        );
+        let fixed = settle(&art, &[], &options(64, 64)).unwrap();
+        assert_eq!(capacity(fixed.claim()), CapacityKind::FrontierFull);
+    }
+
+    /// A level that overflowed its frontier and broke an invariant starts over with a larger
+    /// frontier before the violation settles, so the ordered walk finds TLC's; with no room to
+    /// grow, the provisional violation is never claimed
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn an_overflowed_level_restarts_before_its_violation_settles() {
+        let art = runnable("Fan", FAN, FAN_CFG, None);
+        let model = fixture::model(&art);
+        let searched = bfs::search(&model, &growing(64)).unwrap().plain;
+        assert!(!searched.frontier_restarts.is_empty(), "{searched:?}");
+        assert_eq!(searched.stop.map(|s| s.err), Some(ERR_INVARIANT));
+        let exit = settle(&art, &[], &growing(64)).unwrap();
+        assert!(
+            matches!(
+                exit.claim().outcome(),
+                SearchExit::Bfs(BfsExit::ExpansionFailure(_))
+            ),
+            "{:?}",
+            exit.claim()
+        );
+        assert_eq!(first_failure(&model), (1, vec![vec![0], vec![50]]));
+        let fixed = settle(&art, &[], &options(64, 64)).unwrap();
+        assert_eq!(capacity(fixed.claim()), CapacityKind::FrontierFull);
+
+        let dir = tempfile::tempdir().unwrap();
+        let v = report(
+            &mut cli(&write(dir.path(), "Fan", FAN, FAN_CFG), dir.path()),
+            12,
+        );
+        assert_eq!(v["violation"]["property"], "Inv");
+        assert_eq!(counts(&v), json!([52, 51, 2, 49]));
+        let xs: Vec<&Value> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| &s["vars"]["x"])
+            .collect();
+        assert_eq!(xs, [0, 50]);
+    }
+
+    /// Init's only state is one the CONSTRAINT prunes, and TLC fails `Inv` on it: the exact,
+    /// compact and spilled searches, the simulation's Init and the trace walk all report it
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn initial_endpoint() {
+        let (pkg, art, x) = fixture::all_pruned();
+        assert_eq!(x, 1);
+        let model = fixture::model(&art);
+        let codes = Simulator::new(&model).unwrap().init_codes().unwrap();
+        assert!(codes.is_empty());
+        let initial = model
+            .meta()
+            .first_init_failure(&codes, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            initial.stop.init,
+            Some(InitCutoff {
+                generated: 1,
+                distinct: 0
+            })
+        );
+        assert_eq!(initial.stop.err, ERR_INVARIANT);
+        let plain = bfs::search(&model, &growing(64)).unwrap();
+        assert_eq!(plain.plain.stop, Some(initial.stop));
+        let dir = tempfile::tempdir().unwrap();
+        for spill in [None, Some((dir.path(), 1))] {
+            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            assert_eq!(out.stop, Some(initial.stop));
+        }
+        let mut tracer = Tracer::new(&model).unwrap();
+        let first = reconstruct_first_invariant(&mut tracer, &|code| code == 1, 10).unwrap();
+        assert_eq!(first.code, initial.stop.inv);
+        assert_eq!(first.path, pruned_init(0));
+        let Some(InvFailure::Violated(name)) = model.meta().inv_failure(first.code) else {
+            panic!("expected a false invariant")
+        };
+        assert_eq!(name, "Inv");
+        let failure = Failure::Invariant {
+            code: first.code,
+            name,
+            kind: InvKind::Violated,
+        };
+        let rendered = render(pkg.layout(), &first.path, &failure, Some(&[Val::Int(x)]))
+            .unwrap()
+            .json;
+        assert_eq!(rendered["violation"]["name"], "Inv");
+        assert_eq!(
+            rendered["trace"],
+            json!([{"action":"Initial predicate","pruned":true,"state":1,"tla":{"x":"1"},"vars":{"x":1}}])
+        );
+        // the metadata keeps only a pruned Init state's failure, not its words, and Metal (as
+        // CUDA) streams no Init for the ordered walk, so the device stops without a claim
+        // rather than settle a failure it cannot order
+        let stop = settle(&art, &["Keep"], &growing(64)).unwrap_err();
+        assert!(
+            matches!(stop, device::DeviceStop::Evidence(device::Evidence::Trace(ref why)) if why == "missing pruned Init words"),
+            "{stop:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn successor_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(dir.path(), "Ring", RING, PRUNED);
+        let v = report(&mut cli(&spec, dir.path()), 12);
+        assert_eq!(v["violation"]["property"], "Safe");
+        assert_eq!(counts(&v), json!([3, 2, 2, 0]));
+        let trace = v["trace"].as_array().unwrap();
+        assert_eq!(trace.len(), 3);
+        for (i, step) in trace.iter().enumerate() {
+            assert_eq!(step["vars"]["x"], i);
+            assert_eq!(step.get("pruned"), (i == 2).then_some(&Value::Bool(true)));
+        }
+    }
+
+    /// A state of two words: the search and the trace walk read and write both
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn wide_trace() {
+        const WIDE: &str = r"---- MODULE Wide ----
+EXTENDS Naturals
+VARIABLES a, b, c, d
+Init == /\ a = 0 /\ b = 0 /\ c = 0 /\ d = 0
+Next == /\ a' = a + 1 /\ b' = b + 2 /\ c' = c + 3 /\ d' = d + 4
+Safe == d < 12
+====
+";
+        const CONFIG: &str = "INIT Init\nNEXT Next\nINVARIANT Safe\n";
+        assert_eq!(package("Wide", WIDE, CONFIG, Some(32)).layout().words(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write(dir.path(), "Wide", WIDE, CONFIG);
+        let v = report(cli(&spec, dir.path()).args(["--int-bits", "32"]), 12);
+        assert_eq!(v["violation"]["property"], "Safe");
+        assert_eq!(counts(&v), json!([4, 4, 4, 0]));
+        let trace = v["trace"].as_array().unwrap();
+        assert_eq!(trace.len(), 4);
+        for (i, step) in trace.iter().enumerate() {
+            assert_eq!(step["vars"], json!({"a": i, "b": i*2, "c": i*3, "d": i*4}));
+        }
+    }
+
+    /// A VIEW fingerprints the projection, so states with one view are one; the CLI declines
+    /// a VIEW on the GPU, so the Metal kernels run it from the verified module, and the compact
+    /// set, which cannot keep a view, refuses it
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn view_projection() {
+        let art = runnable("Steps", STEPS, STEPS_CFG, None);
+        assert!(art.meta().view);
+        let model = fixture::model(&art);
+        let out = bfs::search(&model, &growing(64)).unwrap().plain;
+        assert_eq!(out.stop, None);
+        assert_eq!(totals(&out.totals), (25, 16, 7));
+        assert_eq!(out.device, gpu().name());
+        assert!(compact::run(&model, &compact_options(1024, None)).is_err());
+    }
+
+    /// The orbit member a search keeps decides what its asymmetric invariant sees: TLC keeps
+    /// the first one it meets, and so must the exact, compact and spilled Metal searches
+    #[test]
+    #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
+    fn symmetry_keeps_tlc_orbit_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let lead = fixture::orbit(OrbitCheck::Lead);
+        let model = fixture::model(&lead);
+        let exit = settle(&lead, &[], &growing(64)).unwrap();
+        assert_eq!(exit.claim().outcome(), &finished(9, 6, 5));
+        for spill in [None, Some((dir.path(), 1))] {
+            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            assert_eq!(out.stop, None, "{spill:?}");
+            assert_eq!(totals(&out.totals), (9, 6, 5), "{spill:?}");
+        }
+
+        let low = fixture::orbit(OrbitCheck::Low);
+        let model = fixture::model(&low);
+        let exit = settle(&low, &[], &growing(64)).unwrap();
+        assert!(
+            matches!(
+                exit.claim().outcome(),
+                SearchExit::Bfs(BfsExit::ExpansionFailure(_))
+            ),
+            "{:?}",
+            exit.claim()
+        );
+        assert_eq!(
+            first_failure(&model),
+            (
+                1,
+                vec![vec![0, 0], vec![1, 0], vec![2, 0], vec![2, 1], vec![2, 2]]
+            )
+        );
+        for spill in [None, Some((dir.path(), 1))] {
+            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            assert_eq!(out.stop.map(|s| (s.err, s.inv)), Some((ERR_INVARIANT, 1)));
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}

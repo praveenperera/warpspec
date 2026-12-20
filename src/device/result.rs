@@ -107,6 +107,12 @@ pub trait TraceExpandError: fmt::Display {
     fn ordered_record(&self) -> Option<OrderedRecordError> {
         None
     }
+
+    /// Returns why the device had no memory for the walk's buffers, or `None` for any other
+    /// tracer failure
+    fn memory(&self) -> Option<String> {
+        None
+    }
 }
 
 impl TraceExpandError for SearchError {
@@ -123,11 +129,30 @@ impl TraceExpandError for SearchError {
             | Self::Inconsistent(_) => None,
         }
     }
+
+    fn memory(&self) -> Option<String> {
+        match self {
+            Self::Capacity(m) => Some(m.clone()),
+            Self::Device(_)
+            | Self::Load(_)
+            | Self::CapacityLimit { .. }
+            | Self::Stopped(_)
+            | Self::Init(_)
+            | Self::Checks(_)
+            | Self::Inconsistent(_)
+            | Self::OrderedRecord(_) => None,
+        }
+    }
 }
 
 impl TraceExpandError for color_eyre::Report {
     fn ordered_record(&self) -> Option<OrderedRecordError> {
         self.downcast_ref::<OrderedRecordError>().copied()
+    }
+
+    fn memory(&self) -> Option<String> {
+        self.downcast_ref::<SearchError>()
+            .and_then(SearchError::memory)
     }
 }
 
@@ -507,10 +532,20 @@ fn trace_error<E: TraceExpandError>(e: TraceError<E>) -> DeviceStop {
         TraceError::Limit(n) => Evidence::TraceLimit(n),
         TraceError::Unreached(n) => Evidence::Unreached(n),
         TraceError::Broken(i) => Evidence::Broken(i),
-        TraceError::Expand(e) => match e.ordered_record() {
-            Some(err) => Evidence::OrderedRecord(err),
-            None => Evidence::Trace(e.to_string()),
-        },
+        TraceError::Expand(e) => return expand_stop(&e),
+    })
+}
+
+/// How a tracer that failed to expand settles: a buffer the device had no memory for stops
+/// the run as the search's own would, a typed record error is that record's evidence, and
+/// anything else is damaged trace evidence
+fn expand_stop<E: TraceExpandError>(e: &E) -> DeviceStop {
+    if let Some(m) = e.memory() {
+        return DeviceStop::Memory(m);
+    }
+    DeviceStop::Evidence(match e.ordered_record() {
+        Some(err) => Evidence::OrderedRecord(err),
+        None => Evidence::Trace(e.to_string()),
     })
 }
 
@@ -568,10 +603,7 @@ where
     }
     let stream = tracer
         .ordered_init()
-        .map_err(|e| match e.ordered_record() {
-            Some(err) => Evidence::OrderedRecord(err),
-            None => Evidence::Trace(e.to_string()),
-        })?
+        .map_err(|e| expand_stop(&e))?
         .ok_or(Evidence::DisplayOnly)?;
     if stream.len() as u64 != generated {
         return Err(Disagreement::InitLength {
