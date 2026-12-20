@@ -10,7 +10,6 @@ use clap::ValueEnum;
 use std::{
     ffi::OsString,
     fmt,
-    fs::File,
     num::NonZeroU32,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -196,7 +195,7 @@ impl Search {
 struct Invocation {
     request: Request,
     tool: bool,
-    user: Option<File>,
+    user: Option<tool::UserFiles>,
     warnings: Vec<(String, &'static str)>,
 }
 fn parse(
@@ -228,7 +227,7 @@ fn parse(
     let mut cpu = None;
     let (mut max_code_mb, mut max_temps) = (None, None);
     let mut warnings = vec![];
-    let mut user = None;
+    let mut user: Option<tool::UserFiles> = None;
     let mut tool = false;
     let mut search = Search::default();
     let mut metadir = None;
@@ -342,9 +341,18 @@ fn parse(
                 let v = args.next().ok_or_else(|| {
                     ArgError::Tlc("need to specify the full qualified file.".into())
                 })?;
-                let file = std::fs::File::create(&v)
-                    .map_err(|_| ArgError::Tlc("Failed to create user output log file.".into()))?;
-                user = Some(file);
+                let v = PathBuf::from(v);
+                // created only once the command passes its checks, so a refused one leaves it
+                user = Some(match user.take() {
+                    None => tool::UserFiles {
+                        earlier: Vec::new(),
+                        last: v,
+                    },
+                    Some(tool::UserFiles { mut earlier, last }) => {
+                        earlier.push(last);
+                        tool::UserFiles { earlier, last: v }
+                    }
+                });
             }
             "-metadir" => metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => tool = true,

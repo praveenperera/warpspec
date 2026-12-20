@@ -193,6 +193,31 @@ Next == x' = x
     assert_eq!(frames(&out, 0).last(), Some(&(2186, 0)));
     assert_eq!(fs::read(file("first")).unwrap(), b"");
     assert_eq!(fs::read(file("last")).unwrap(), b"\"right\"\n");
+    // a command that stops before the check runs, on its options or on what warpspec
+    // refuses to run, leaves every -userFile untouched
+    let spec = file("ReadProp");
+    let (first, last) = (file("first"), file("last"));
+    for (flags, exit) in [
+        (&["-help"][..], 0),
+        (&["-bogus"][..], 1),
+        (&["-continue"][..], 1),
+    ] {
+        fs::write(&first, "old").unwrap();
+        fs::write(&last, "old").unwrap();
+        let mut args = vec!["tlc", "-tool"];
+        args.extend([
+            "-userFile",
+            first.to_str().unwrap(),
+            "-userFile",
+            last.to_str().unwrap(),
+        ]);
+        args.extend(flags);
+        args.push(spec.to_str().unwrap());
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(exit), "{flags:?}: {out:?}");
+        assert_eq!(fs::read(&first).unwrap(), b"old", "{flags:?}");
+        assert_eq!(fs::read(&last).unwrap(), b"old", "{flags:?}");
+    }
 }
 
 #[test]
@@ -1673,7 +1698,7 @@ fn initial_check_runtime_errors_replay_init_with_the_raising_stack() {
 }
 
 #[test]
-fn initial_check_places_a_constant_and_refuses_a_value_it_cannot_place() {
+fn initial_check_places_a_failure_on_a_constant_where_the_operation_is() {
     let dir = tempfile::tempdir().unwrap();
     let body = |init: &str| {
         format!("VARIABLE x\nStored == <<1>>\nInit == {init}\nNext == x' = x\nInv == x[2] = 1")
@@ -1698,23 +1723,6 @@ fn initial_check_places_a_constant_and_refuses_a_value_it_cannot_place() {
         );
         assert_totals(text, 1, 1, 1, 1);
     }
-    // TLC places a failure on a member of an enumerated set Init picked from inside it
-    // (2147); the interpreter does not track that member's source, so it stops rather than
-    // guess the stack
-    let spec = fixture(
-        dir.path(),
-        &body(r"x \in {<<1>>, <<2>>}"),
-        "INIT Init NEXT Next INVARIANT Inv",
-    );
-    let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains("@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state"),
-        "{text}"
-    );
-    assert!(!text.contains("states generated"), "{text}");
-    assert!(!text.contains("2102:1"), "{text}");
 }
 
 /// The fingerprint stack TLC prints for a failure on a value: the frames active at the
@@ -1799,27 +1807,216 @@ fn values_a_step_builds_keep_their_source_through_its_checks() {
 }
 
 #[test]
-fn a_step_failure_on_a_value_of_unknown_source_is_refused() {
+fn evaluation_errors_answer_with_tlcs_exit_and_counts() {
     let dir = tempfile::tempdir().unwrap();
-    // TLC gives the set's member the source of the tuple it enumerates (2147), which the
-    // interpreter does not track, so it stops rather than print a nested stack (2103)
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    // TLC frames a failure on a value its replay built with the value's source (2147) and any
+    // other with the nested expressions (2103), a stack the interpreter may print either way
+    for (init, next, inv, first, shown, (generated, distinct, queued)) in [
+        (
+            "x = 0",
+            "x' = IF 1 THEN 0 ELSE 1",
+            "TRUE",
+            "1000:1",
+            "x = 0",
+            (1, 1, 0),
+        ),
+        (
+            "x = [a |-> 1]",
+            "x' = x",
+            "x.b = 1",
+            "2102:1",
+            "x = [a |-> 1]",
+            (1, 1, 1),
+        ),
+        (
+            r"x = [i \in {1} |-> i]",
+            "x' = x",
+            "x[2] = 1",
+            "2102:1",
+            "x = <<1>>",
+            (1, 1, 1),
+        ),
+        (
+            r"x \in {0, 1}",
+            "x' = x",
+            r"1 \in 2",
+            "2102:1",
+            "x = 0",
+            (1, 1, 1),
+        ),
+        (
+            "x = 0",
+            r#"x' = [<<1>> EXCEPT !["a"] = 2]"#,
+            "TRUE",
+            "1000:1",
+            "x = 0",
+            (1, 1, 0),
+        ),
+        (
+            "x = 0",
+            r"x' = (1 \in (UNION {1}))",
+            "TRUE",
+            "1000:1",
+            "x = 0",
+            (1, 1, 0),
+        ),
+        (
+            "x = 0",
+            "x' = x",
+            "(IF TRUE THEN <<1>> ELSE <<2>>)[2] = 1",
+            "2102:1",
+            "x = 0",
+            (1, 1, 1),
+        ),
+        // TLC's second pass over Init goes past a failure on a value it built, counting the
+        // initial state after it
+        (
+            r"x \in {0, 1}",
+            "x' = x",
+            "(IF TRUE THEN <<1>> ELSE <<2>>)[2] = 1",
+            "2102:1",
+            "x = 0",
+            (2, 1, 1),
+        ),
+        (
+            r"x \in {0, 1}",
+            "x' = x",
+            r"1 \in (UNION {1})",
+            "2102:1",
+            "x = 0",
+            (2, 1, 1),
+        ),
+        // the interpreter does not track a set member's source, which changes no count where
+        // no initial state follows it, nor on a step, which stops where it fails
+        (
+            r"x \in {<<1>>}",
+            "x' = x",
+            "x[2] = 1",
+            "2102:1",
+            "x = <<1>>",
+            (1, 1, 1),
+        ),
+        (
+            "x = 0",
+            r"x' \in {<<1>>} /\ x'[2] = 1",
+            "TRUE",
+            "1000:1",
+            "x = 0",
+            (1, 1, 0),
+        ),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == {init}\nNext == {next}\nInv == {inv}"),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(75), "{next} {inv}: {text}");
+        let ids = events(&text);
+        let at = ids.iter().position(|&id| id == first);
+        let at = at.unwrap_or_else(|| panic!("{text}"));
+        let stack = match first {
+            "2102:1" => {
+                assert!(
+                    text.contains(&format!("While working on the initial state:\n{shown}\n")),
+                    "{text}"
+                );
+                ids[at + 1]
+            }
+            _ => {
+                assert_eq!(ids[at + 1..at + 3], ["2121:1", "2217:4"], "{text}");
+                assert!(text.contains(&format!("1: <Initial predicate>\n{shown}\n")));
+                ids[at + 3]
+            }
+        };
+        assert!(matches!(stack, "2147:1" | "2103:1"), "{text}");
+        assert_totals(&text, generated, distinct, queued, 1);
+        let report = json_check(&spec, 75);
+        assert_eq!(report["result"], "error", "{report}");
+        let stats = &report["stats"];
+        assert_eq!(
+            (&stats["generated"], &stats["distinct"], &stats["queue"]),
+            (&generated.into(), &distinct.into(), &queued.into()),
+            "{report}"
+        );
+        if jar.is_file() {
+            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+                .output()
+                .unwrap();
+            let expected = String::from_utf8(oracle.stdout).unwrap();
+            assert_eq!(oracle.status.code(), Some(75), "{expected}");
+            assert!(events(&expected).contains(&first), "{expected}");
+            assert_totals(&expected, generated, distinct, queued, 1);
+        }
+    }
+}
+
+#[test]
+fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let members = |init: &str| {
+        format!(
+            "VARIABLE x\nS == {{<<1>>, <<2>>}}\nInit == {init}\nNext == x' = x\nInv == x[2] = 1"
+        )
+    };
+    for (body, generated) in [
+        // TLC goes past the failure, counting the state after it, when its second pass built
+        // the tuple (2 generated), and stops there on one SpecProcessor computed at startup
+        // (1 generated); the interpreter tracks neither member's source
+        (members(r"x \in {<<1>>, <<2>>}"), 2),
+        (members(r"x \in S"), 1),
+        // SpecProcessor fails to compute the definition, so the pass builds the tuple whose
+        // EXCEPT fails, where the interpreter does not place the failure
+        (
+            "VARIABLE x\nS == [<<1>> EXCEPT ![\"a\"] = 2]\nInit == x \\in {0, 1}\nNext == x' = x\nInv == S = 1"
+                .to_owned(),
+            2,
+        ),
+    ] {
+        let spec = fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv");
+        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains(
+                "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
+                 whose source the interpreter does not track"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("2102:1"), "{text}");
+        assert!(!text.contains("states generated"), "{text}");
+        let report = json_check(&spec, 1);
+        assert_eq!(report["result"], "stopped", "{report}");
+        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
+        assert!(report["stats"].is_null(), "{report}");
+        if jar.is_file() {
+            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+                .output()
+                .unwrap();
+            let expected = String::from_utf8(oracle.stdout).unwrap();
+            assert_eq!(oracle.status.code(), Some(75), "{expected}");
+            assert_totals(&expected, generated, 1, 1, 1);
+        }
+    }
+    // with no initial state after the failure, TLC's count is the same either way
     let spec = fixture(
         dir.path(),
-        "VARIABLE x\nInit == x = <<>>\nNext == x' \\in {<<1>>} /\\ x'[2] = 1",
-        "INIT Init NEXT Next",
+        "VARIABLE x\nS == {<<1>>}\nInit == x \\in S\nNext == x' = x\nInv == x[2] = 1",
+        "INIT Init NEXT Next INVARIANT Inv",
     );
     let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains(
-            "@!@!@STARTMSG 1000:1 @!@!@\nan error in a step that TLC's call-stack replay"
-        ),
-        "{text}"
-    );
-    assert!(!text.contains("2103:1"), "{text}");
-    assert!(!text.contains("2147:1"), "{text}");
-    assert!(!text.contains("states generated"), "{text}");
+    assert_eq!(out.status.code(), Some(75), "{text}");
+    assert!(text.contains("@!@!@STARTMSG 2102:1 @!@!@\n"), "{text}");
+    assert_totals(&text, 1, 1, 1, 1);
 }
 
 #[test]
@@ -2284,7 +2481,9 @@ fn an_initial_view_failure_is_traced_as_tlc_fingerprints_the_state() {
         "{tool}"
     );
     assert_totals(&plain, 1, 0, 0, 1);
-    // a value read out of a record Init built has a source the interpreter does not track
+    // the interpreter does not track the source of a value read out of a record Init built,
+    // which changes no count with no initial state after it, so it answers as TLC does with
+    // either stack
     let spec = fixture(
         dir.path(),
         &body("x = [a |-> <<1>>]", "x.a[2]"),
@@ -2292,10 +2491,14 @@ fn an_initial_view_failure_is_traced_as_tlc_fingerprints_the_state() {
     );
     let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert_eq!(out.status.code(), Some(75), "{text}");
+    let ids = events(&text);
+    let at = ids.iter().position(|&id| id == "2102:1");
+    let at = at.unwrap_or_else(|| panic!("{text}"));
+    assert!(matches!(ids[at + 1], "2147:1" | "2103:1"), "{text}");
     assert!(
-        text.contains("@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state"),
+        text.contains("While working on the initial state:\nx = [a |-> <<1>>]\n"),
         "{text}"
     );
-    assert!(!text.contains("2147:1"), "{text}");
+    assert_totals(&text, 1, 0, 0, 1);
 }

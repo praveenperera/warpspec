@@ -5,6 +5,7 @@ use std::{
     fmt::Display,
     fs::File,
     io::Write,
+    path::PathBuf,
     process::ExitCode,
     time::{Instant, SystemTime},
 };
@@ -60,9 +61,26 @@ pub(super) fn bad_command(tool: bool, error: &super::ArgError) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The `-userFile`s a command names, in order: TLC creates each and prints to the last
+pub(crate) struct UserFiles {
+    pub(crate) earlier: Vec<PathBuf>,
+    pub(crate) last: PathBuf,
+}
+
+/// Where the spec's prints go
+enum UserLog {
+    /// No `-userFile`: standard output
+    Console,
+    /// `-userFile`s not created yet, as a command that stops before it runs leaves them
+    /// untouched
+    Named(UserFiles),
+    /// The last `-userFile`, created
+    Open(File),
+}
+
 pub(crate) struct Printer {
     stream: Stream,
-    user: Option<File>,
+    user: UserLog,
     workers: u32,
     warn: bool,
     warnings: Vec<(String, &'static str)>,
@@ -75,7 +93,7 @@ pub(crate) struct Printer {
 impl Printer {
     pub(super) fn new(
         tool: bool,
-        user: Option<File>,
+        user: Option<UserFiles>,
         request: &crate::request::Request,
         warnings: Vec<(String, &'static str)>,
     ) -> Self {
@@ -84,13 +102,36 @@ impl Printer {
         let warn = opts.after_assigned != AfterAssigned::Walk;
         Self {
             stream,
-            user,
+            user: user.map_or(UserLog::Console, UserLog::Named),
             workers: opts.workers,
             warn,
             warnings,
             started: Instant::now(),
             warned: Cell::new(false),
         }
+    }
+    /// Creates the `-userFile`s, once the command has passed the checks that can stop it
+    /// before it runs, so a stopped command leaves them untouched
+    pub(crate) fn create_user_files(&mut self) -> Result<(), ExitCode> {
+        let UserLog::Named(files) = &self.user else {
+            return Ok(());
+        };
+        let mut created = None;
+        for path in files.earlier.iter().chain([&files.last]) {
+            match File::create(path) {
+                Ok(file) => created = Some(file),
+                Err(_) => {
+                    return Err(bad_command(
+                        self.stream.0,
+                        &super::ArgError::Tlc("Failed to create user output log file.".into()),
+                    ));
+                }
+            }
+        }
+        if let Some(file) = created {
+            self.user = UserLog::Open(file);
+        }
+        Ok(())
     }
     fn preamble(&self) {
         self.stream.version();
@@ -139,7 +180,8 @@ impl Printer {
         &self,
         prints: impl IntoIterator<Item = &'a Vec<String>>,
     ) -> std::io::Result<()> {
-        if let Some(mut file) = self.user.as_ref() {
+        if let UserLog::Open(file) = &self.user {
+            let mut file: &File = file;
             for p in prints {
                 writeln!(file, "{}", print_text(p))?;
             }
@@ -149,7 +191,7 @@ impl Printer {
     }
 
     fn prints(&self, prints: &[Vec<String>]) {
-        if self.user.is_none() {
+        if matches!(self.user, UserLog::Console) {
             for p in prints {
                 println!("{}", print_text(p));
             }
@@ -849,7 +891,7 @@ impl<'a> PreparedTranscript<'a> {
                     },
                 fault,
             }) => {
-                let positions = positions(frames.iter().chain([source]).chain(pushed));
+                let positions = positions(frames.iter().chain(source).chain(pushed));
                 self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n{positions}\n\nReason:\n{fault}"));
             }
             // `FingerprintException.getTrace` with no call stack numbers its one entry itself

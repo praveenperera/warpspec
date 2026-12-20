@@ -4164,10 +4164,13 @@ fn user_file_takes_the_prints() {
         std::fs::read_to_string(&last).expect("the last file"),
         "\"checks\"\n\"checks\"\n\"cfg\"\n"
     );
-    // TLC truncates the file as it reads the option, so before an option after it fails
-    for (args, left) in [
-        (&["-userFile", "FILE", "-bogus"][..], ""),
-        (&["-bogus", "-userFile", "FILE"][..], "stale\n"),
+    // a command that stops before it runs, on its options or on what warpspec refuses to
+    // run, leaves the file untouched
+    for (args, exit) in [
+        (&["-userFile", "FILE", "-bogus"][..], 1),
+        (&["-bogus", "-userFile", "FILE"][..], 1),
+        (&["-userFile", "FILE", "-help"][..], 0),
+        (&["-userFile", "FILE", "-continue"][..], 1),
     ] {
         std::fs::write(&first, "stale\n").expect("write the stale file");
         let path = first.to_str().expect("a UTF-8 path");
@@ -4177,10 +4180,10 @@ fn user_file_takes_the_prints() {
             .chain(["tests/specs/tlc/PostOp"])
             .collect();
         let out = tlc(&args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
+        assert_eq!(out.status.code(), Some(exit), "{args:?}: {}", stdout(&out));
         assert_eq!(
             std::fs::read_to_string(&first).expect("the user file"),
-            left,
+            "stale\n",
             "{args:?}"
         );
     }

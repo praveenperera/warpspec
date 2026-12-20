@@ -157,17 +157,6 @@ impl CheckError {
         }
     }
 
-    /// The kind of error this is where a diagnostic pass raised it, none for one no pass
-    /// raises: an incomplete assignment, or a value TLC could not print
-    fn replayed(&self) -> Option<Raised> {
-        match self {
-            Self::Raised(error) => Raised::of(&error.to_fault()),
-            Self::NoChoice(_) => Some(Raised::Tlc),
-            Self::NonBoolean(_) => Some(Raised::NotBoolean),
-            Self::Incomplete(_) | Self::Unprintable(_) => None,
-        }
-    }
-
     pub(crate) fn non_boolean(at: &str) -> Self {
         Self::NonBoolean(format!(
             "TLC expected a boolean value, but did not find one. {at}"
@@ -519,16 +508,28 @@ pub(crate) enum Raised {
     Runtime,
 }
 
+/// How TLC's second pass over Init raises an error, as far as the interpreter can tell
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replayed {
+    /// The pass raises it as this kind
+    Known(Raised),
+    /// An operation on a value whose source the interpreter does not track, which TLC raises
+    /// as a `FingerprintException` (going past it) only when the pass built that value
+    UnknownSource,
+}
+
 /// How a diagnostic pass with TLC's call-stack tool raises an error of kind `raised`, from
 /// where the replay placed it: an operation on a value the pass built raises a
 /// `FingerprintException` (which TLC's second pass over Init goes past, counting every initial
-/// state), and any other error is raised where it is. None when the interpreter cannot tell
-/// which TLC raises, as it does not know the source of the value the operation applied to
-fn replayed(raised: Raised, thrown: Option<Thrown>) -> Option<Raised> {
+/// state), and an error raised outside any value's source, the evaluator's own included, is
+/// raised where it is. An error the replay did not place is of unknown source
+fn replayed(raised: Raised, thrown: Option<Thrown>) -> Replayed {
     match (raised, thrown) {
-        (Raised::Tlc | Raised::Sourced, Some(Thrown::Fingerprint)) => Some(Raised::Sourced),
-        (Raised::Tlc, Some(Thrown::Nested)) => Some(Raised::Runtime),
-        (Raised::Tlc | Raised::Sourced, _) => None,
+        (Raised::Sourced, _) | (Raised::Tlc, Some(Thrown::Fingerprint)) => {
+            Replayed::Known(Raised::Sourced)
+        }
+        (Raised::Tlc, Some(Thrown::UnknownSource) | None) => Replayed::UnknownSource,
+        (Raised::Tlc, Some(Thrown::Nested)) => Replayed::Known(Raised::Runtime),
         (
             Raised::Method
             | Raised::Undefined
@@ -538,26 +539,21 @@ fn replayed(raised: Raised, thrown: Option<Thrown>) -> Option<Raised> {
             | Raised::NotBoolean
             | Raised::Runtime,
             _,
-        ) => Some(raised),
+        ) => Replayed::Known(raised),
     }
 }
 
-/// [`replayed`] in `pass`, or the refusal when the interpreter cannot tell how TLC raises it
-fn replayed_or_refuse(pass: DiagnosticPass, raised: Raised, thrown: Option<Thrown>) -> R<Raised> {
-    replayed(raised, thrown).ok_or_else(|| {
-        Fault::unsupported(match pass {
-            DiagnosticPass::Init => {
-                "an error checking an initial state that TLC's second pass over Init raises as \
-                 a FingerprintException only when an operation on a value the pass built raised \
-                 it, which the interpreter does not track"
-            }
-            DiagnosticPass::Step => {
-                "an error in a step that TLC's call-stack replay raises as a \
-                 FingerprintException only when an operation on a value the replay built raised \
-                 it, which the interpreter does not track"
-            }
-        })
-    })
+/// [`replayed`] in TLC's second pass over Init, which goes past an error of unknown source
+/// as if it were a `FingerprintException`, noting it in `unknown_source` so the pass can tell
+/// afterwards whether the source changed TLC's answer
+fn init_replayed(raised: Raised, thrown: Option<Thrown>, unknown_source: &mut bool) -> Raised {
+    match replayed(raised, thrown) {
+        Replayed::Known(r) => r,
+        Replayed::UnknownSource => {
+            *unknown_source = true;
+            Raised::Sourced
+        }
+    }
 }
 
 impl Raised {
@@ -5968,14 +5964,16 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut pass2_stop: Option<Pass2> = None;
         let mut placed = None;
         let mut reported: Option<InitReported> = None;
+        let mut unknown_source = false;
         m.level.set(0);
         let res = {
             let this = &mut *self;
-            let (pass2_gen, pass2_past, pass2_stop, reported) = (
+            let (pass2_gen, pass2_past, pass2_stop, reported, unknown_source) = (
                 &mut pass2_gen,
                 &mut pass2_past,
                 &mut pass2_stop,
                 &mut reported,
+                &mut unknown_source,
             );
             let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
                 if let Some(n) = pass2_past {
@@ -6002,8 +6000,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                         Err(f) => match Raised::of(&f) {
                             Some(r) => {
-                                let r =
-                                    replayed_or_refuse(DiagnosticPass::Init, r, this.m.thrown())?;
+                                let r = init_replayed(r, this.m.thrown(), unknown_source);
                                 *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
                                 if r.counts_past() {
                                     *pass2_past = Some(*pass2_gen);
@@ -6032,11 +6029,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             }
                             Err(f) => match Raised::of(&f) {
                                 Some(r) => {
-                                    let r = replayed_or_refuse(
-                                        DiagnosticPass::Init,
-                                        r,
-                                        this.m.thrown(),
-                                    )?;
+                                    let r = init_replayed(r, this.m.thrown(), unknown_source);
                                     *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
                                     if r.counts_past() {
                                         *pass2_past = Some(*pass2_gen);
@@ -6087,11 +6080,8 @@ impl<'m, 'p> Search<'m, 'p> {
                                     return Ok(false);
                                 }
                                 Breach::Error { message, raised } => {
-                                    let raised = replayed_or_refuse(
-                                        DiagnosticPass::Init,
-                                        raised,
-                                        this.m.thrown(),
-                                    )?;
+                                    let raised =
+                                        init_replayed(raised, this.m.thrown(), unknown_source);
                                     *pass2_stop = Some(Pass2::InvError {
                                         k,
                                         state: t.clone(),
@@ -6116,11 +6106,8 @@ impl<'m, 'p> Search<'m, 'p> {
                                     return Ok(false);
                                 }
                                 Breach::Error { message, raised } => {
-                                    let raised = replayed_or_refuse(
-                                        DiagnosticPass::Init,
-                                        raised,
-                                        this.m.thrown(),
-                                    )?;
+                                    let raised =
+                                        init_replayed(raised, this.m.thrown(), unknown_source);
                                     *pass2_stop = Some(Pass2::InitPropError { k, message, raised });
                                     if raised.counts_past() {
                                         *pass2_past = Some(*pass2_gen);
@@ -6150,9 +6137,11 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Err(recovery("a different failure replaying initial checks"));
                     }
                     // a pass that goes past the error keeps pushing onto TLC's frozen stack
+                    // an error of unknown source counts as TLC's only if no state follows it,
+                    // where TLC stops there with nothing pushed
                     placed = Some(match pass2_past {
-                        Some(_) => m.diagnostic_going_on(fault),
-                        None => m.diagnostic_at(fault),
+                        Some(_) if !*unknown_source => m.diagnostic_going_on(fault),
+                        Some(_) | None => m.diagnostic_at(fault),
                     });
                 }
                 if this.prog.uses_trace {
@@ -6171,6 +6160,28 @@ impl<'m, 'p> Search<'m, 'p> {
             m.keep_frozen_pushes(d);
         }
         let caught = m.finish_diagnostic();
+        if unknown_source {
+            // TLC goes past the error, counting every initial state after it, only when the
+            // pass built the value it applied to, so its totals are known only where Init
+            // gives no state after it
+            if res.is_err() || pass2_past != Some(pass2_gen) {
+                return Err(Fault::unsupported(
+                    "an error checking an initial state, on a value whose source the \
+                     interpreter does not track, where Init gives more initial states after it \
+                     and TLC counts them only when its second pass built that value",
+                ));
+            }
+            pass2_past = None;
+            match pass2_stop.as_mut() {
+                Some(
+                    Pass2::InitError(_, raised)
+                    | Pass2::AtomError { raised, .. }
+                    | Pass2::InvError { raised, .. }
+                    | Pass2::InitPropError { raised, .. },
+                ) => *raised = Raised::Runtime,
+                Some(Pass2::Unprintable(_)) | None => {}
+            }
+        }
         let live = match cause {
             InitReplay::Check { context, .. } => {
                 if let Err(f) = res {
@@ -6768,7 +6779,6 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Replay::Quiet
         };
-        let thrown = m.thrown();
         let caught = m.finish_diagnostic();
         m.set_rng_state(rng);
         self.stats.queue += queued;
@@ -6782,13 +6792,6 @@ impl<'m, 'p> Search<'m, 'p> {
             && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
         {
             return Err(recovery("a different failure during the call-stack replay"));
-        }
-        // TLC prints these failures with the stack its replay raised them with, which the
-        // replay here must have placed as TLC does
-        if expected.is_some()
-            && let Some(raised) = caught.as_ref().and_then(|d| d.fault.replayed())
-        {
-            replayed_or_refuse(DiagnosticPass::Step, raised, thrown)?;
         }
         if matches!(
             origin,

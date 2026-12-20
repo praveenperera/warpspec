@@ -157,6 +157,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             return output.show(Err(stop), startup_prints);
         }
     };
+    if let Some(tlc) = output.tlc.as_mut()
+        && let Err(code) = tlc.create_user_files()
+    {
+        return code;
+    }
     r.options.slots = plan.slots;
     let bounded = r.options.slots.is_some() || r.options.workers > 1;
     let cache = match crate::cache::Store::for_check(&r, &pinned) {

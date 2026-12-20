@@ -5,9 +5,10 @@ use warpspec_sema::hir::{Expr, ExprId};
 
 use crate::{
     CheckError,
-    error::{Fault, R},
+    error::{Fault, R, TlcError},
     eval::{Ctx, Machine, St},
     load::SpecLoc,
+    value::Value,
 };
 
 /// A failure together with the frames active when it was raised
@@ -28,8 +29,9 @@ pub enum DiagnosticStack {
     Fingerprint {
         /// Expressions active at the operation
         frames: Vec<SpecLoc>,
-        /// The expression that constructed the receiver
-        source: SpecLoc,
+        /// The expression that constructed the receiver, none where the interpreter knows the
+        /// operation applied to a value the expression built but not where it built it
+        source: Option<SpecLoc>,
         /// Expressions TLC's frozen stack kept after the source, as its pass went past the
         /// failure
         pushed: Vec<SpecLoc>,
@@ -60,18 +62,18 @@ impl DiagnosticStack {
 pub(crate) enum Thrown {
     /// A `FingerprintException`: an operation on a value the replay built, with its source
     Fingerprint,
-    /// An exception the raising site placed outside any value's source
+    /// An exception raised where it is, outside any value's source: the evaluator's own error,
+    /// or an operation on a value TLC holds with no source
     Nested,
-    /// Caught only where it left an expression's frame, so the operation that raised it is
-    /// unknown: TLC raises it as a `FingerprintException` when that operation's receiver is a
-    /// value its replay built, which the interpreter does not track
-    Unplaced,
+    /// An operation on a value whose source the interpreter cannot tell: TLC raises it as a
+    /// `FingerprintException` only when its replay built that value
+    UnknownSource,
 }
 
-/// A failure held with how the site that raised it placed it
+/// A failure held with whether the site that raised it could tell its receiver's source
 struct Frozen {
     diagnostic: EvaluationDiagnostic,
-    placed: bool,
+    unknown_source: bool,
     /// The last expression of the stack held, which TLC prints once when pushed again next
     top: Option<ExprId>,
 }
@@ -106,8 +108,7 @@ pub(crate) enum ValueSource {
     /// TLC holds it with no source, as a constant computed at startup or a value of the state
     /// a step leaves: the operation's error is raised where the operation is
     Unsourced,
-    /// The interpreter cannot tell which, so it leaves the error unplaced ([`Thrown::Unplaced`])
-    /// and a pass that must place it refuses
+    /// The interpreter cannot tell which ([`Thrown::UnknownSource`])
     Unknown,
 }
 
@@ -211,17 +212,15 @@ impl Machine<'_> {
 
     /// How TLC raises the failure the diagnostic evaluation holds, none when it holds none
     pub(crate) fn thrown(&self) -> Option<Thrown> {
-        self.calls
-            .failure
-            .borrow()
-            .as_ref()
-            .map(|f| match (&f.diagnostic.stack, f.placed) {
+        self.calls.failure.borrow().as_ref().map(|f| {
+            match (&f.diagnostic.stack, f.unknown_source) {
                 (DiagnosticStack::Fingerprint { .. } | DiagnosticStack::State { .. }, _) => {
                     Thrown::Fingerprint
                 }
-                (DiagnosticStack::Nested(_), true) => Thrown::Nested,
-                (DiagnosticStack::Nested(_), false) => Thrown::Unplaced,
-            })
+                (DiagnosticStack::Nested(_), true) => Thrown::UnknownSource,
+                (DiagnosticStack::Nested(_), false) => Thrown::Nested,
+            }
+        })
     }
 
     pub(crate) fn frame<T>(&self, e: &Expr, run: impl FnOnce() -> R<T>) -> R<T> {
@@ -245,7 +244,7 @@ impl Machine<'_> {
                 if let Ok(fault) = CheckError::raised(f.clone()) {
                     self.calls
                         .failure
-                        .replace(Some(self.capture(fault, None, false)));
+                        .replace(Some(self.capture(fault, None, true)));
                 }
             }
             // a speculative evaluation may catch a fault and return a value
@@ -291,7 +290,7 @@ impl Machine<'_> {
         self.calls
             .failure
             .take()
-            .unwrap_or_else(|| self.capture(fault.clone(), None, false))
+            .unwrap_or_else(|| self.capture(fault.clone(), None, true))
     }
 
     /// Holds `fault` as raised here, by an operation on a value built at `source`, or outside
@@ -300,11 +299,31 @@ impl Machine<'_> {
         if self.calls.pass.get().is_some() {
             self.calls
                 .failure
-                .replace(Some(self.capture(fault, source, true)));
+                .replace(Some(self.capture(fault, source, false)));
         }
     }
 
-    fn capture(&self, fault: CheckError, source: Option<ExprId>, placed: bool) -> Frozen {
+    /// The evaluator's own error `reason`, which TLC's `Tool` raises where it is, outside any
+    /// value's source
+    pub(crate) fn evaluator_fault(&self, reason: String) -> Fault {
+        self.freeze(CheckError::Raised(TlcError::Eval(reason.clone())), None);
+        Fault::eval(reason)
+    }
+
+    /// Holds `fault`, raised by an operation on `receiver`, as raised where it is when
+    /// `receiver` is a scalar, which TLC's call-stack tool never gives a source; any other
+    /// receiver's source is left unknown
+    pub(crate) fn raised_on(&self, receiver: &Value, fault: &Fault) {
+        if matches!(
+            receiver,
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+        ) && let Ok(fault) = CheckError::raised(fault.clone())
+        {
+            self.freeze(fault, None);
+        }
+    }
+
+    fn capture(&self, fault: CheckError, source: Option<ExprId>, unknown_source: bool) -> Frozen {
         let ids = self.calls.frames.borrow();
         let top = source.or_else(|| ids.last().copied());
         let mut frames: Vec<SpecLoc> = ids
@@ -322,14 +341,25 @@ impl Machine<'_> {
             },
             Some(source) => DiagnosticStack::Fingerprint {
                 frames,
-                source: source.clone(),
+                source: Some(source.clone()),
                 pushed: Vec::new(),
             },
+            // the interpreter raised it inside a value it knows the expression built, which
+            // TLC's call-stack tool gives a source, but not where it was built
+            None if !self.untraced()
+                && matches!(fault, CheckError::Raised(TlcError::Sourced(_))) =>
+            {
+                DiagnosticStack::Fingerprint {
+                    frames,
+                    source: None,
+                    pushed: Vec::new(),
+                }
+            }
             None => DiagnosticStack::Nested(frames),
         };
         Frozen {
             diagnostic: EvaluationDiagnostic { fault, stack },
-            placed,
+            unknown_source,
             top,
         }
     }

@@ -1858,13 +1858,14 @@ impl<'p> Machine<'p> {
                 if rv.is_fcn() {
                     match rv.apply(&Value::Str(a.clone()), self.budget())? {
                         Some(v) => Ok(v),
-                        None => Err(Fault::eval(format!(
+                        // `Tool`'s `OPCODE_rs` raises these itself, never through a value's source
+                        None => Err(self.evaluator_fault(format!(
                             "Attempted to access nonexistent field '{}' of record\n{rv}",
                             a.as_str()
                         ))),
                     }
                 } else {
-                    Err(Fault::eval(format!(
+                    Err(self.evaluator_fault(format!(
                         "Attempted to access field '{}' of {} {rv}, which is not a record",
                         a.as_str(),
                         rv.describe()
@@ -2422,7 +2423,7 @@ impl<'p> Machine<'p> {
         }
         let Some(written) = self.written_set(set, env, cx, budget) else {
             let s = self.eval(set, env, cx)?;
-            return value::member(x, &s, budget);
+            return value::member(x, &s, budget).inspect_err(|f| self.raised_on(&s, f));
         };
         let (xs, xenv, xcx, keeps) = match written {
             Written::Kept(v) => return value::member(x, &v, budget),
@@ -3428,6 +3429,8 @@ impl<'p> Machine<'p> {
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
                                 None,
                             ),
+                            // left for the expression's frame, which holds it as of unknown
+                            // source
                             ValueSource::Unknown => {}
                         }
                         Fault::eval(reason)
