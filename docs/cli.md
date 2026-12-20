@@ -339,6 +339,8 @@ The interpreter sorts the members of a set such as `{1, "a"}` before it evaluate
 
 After an error in an initial state, TLC runs `Init` again to locate the error. A failure during fingerprinting can increase the generated count if that second pass visits more states. The distinct and queued counts still stop at the error. If the interpreter cannot determine the final generated count, it omits the totals.
 
+An error checking an initial state, such as an `INVARIANT`, `CONSTRAINT` or state-level `PROPERTY` that applies `<<1>>` to `2`, is reported with that state and then a stack from the second pass. TLC prints a fingerprint error when the failing operation reads a value built during that pass, by the check itself or by `Init` (such as `x` after `Init == x = <<1>>`), and the nested positions otherwise. The interpreter tracks a value that `Init` assigns directly as a tuple or record. It stops with exit 1 when the failing value came from elsewhere, such as a constant definition or a set `Init` picks from, since it cannot tell which report TLC would give.
+
 For `f == [y \in {1, "a"} |-> 0]`, TLC can evaluate `<<f, 1>>[2]` and `[f EXCEPT ![1] = 2][1]` without sorting the domain. The target of an application passes this behavior to its operands. For example, `[a |-> f, b |-> 1]["b"]` returns `1`, but `[a |-> f, b |-> 1].b` raises an error. `DOMAIN f`, `Len(<<f, 1>>)`, and an unapplied `[f EXCEPT ![1] = 2]` require the function value. Sorting its domain raises an evaluation error.
 
 Sequence operators convert a function on `1..n` to a tuple when they need its elements. For example, `Append([i \in 1..2 |-> i], 3)[3]` returns `3`. The conversion evaluates both entries. An error in either entry stops the check even if you read only the appended value.

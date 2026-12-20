@@ -1555,3 +1555,171 @@ Next == x' = IF x <= 40 THEN x+40 ELSE x"#,
         assert_totals(text, 120, 80, 0, 2);
     }
 }
+
+#[test]
+fn initial_check_runtime_errors_replay_init_with_the_raising_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let choose = r"(CHOOSE y \in {} : TRUE) = 1";
+    for (init, check, expr, stack, kept) in [
+        ("x = 0", "INVARIANT", choose, "2103:1", 1),
+        (r"x \in {0, 1}", "INVARIANT", choose, "2103:1", 1),
+        (r"x \in {0, 1}", "PROPERTY", choose, "2103:1", 1),
+        ("x = 0", "INVARIANT", "<<x>>[2] = 1", "2147:1", 1),
+        ("x = <<1>>", "INVARIANT", "x[2] = 1", "2147:1", 1),
+        ("x = <<1>>", "CONSTRAINT", "x[2] = 1", "2147:1", 0),
+        ("x = [a |-> 1]", "INVARIANT", r#"x["b"] = 1"#, "2147:1", 1),
+    ] {
+        // the first state Init yields is the one TLC reports
+        let shown = init.replace(r"\in {0, 1}", "= 0");
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == {init}\nNext == x' = x\nInv == {expr}"),
+            &format!("INIT Init NEXT Next {check} Inv"),
+        );
+        let (tool, plain) = diagnostic(&spec, 75, "2102:1");
+        let ids = events(&tool);
+        assert_eq!(
+            ids[ids.iter().position(|&id| id == "2102:1").unwrap() + 1],
+            stack,
+            "{tool}"
+        );
+        assert!(!ids.contains(&"1000:1"), "{tool}");
+        for text in [&tool, &plain] {
+            assert!(
+                text.contains(&format!("While working on the initial state:\n{shown}\n")),
+                "{text}"
+            );
+            assert_totals(text, 1, kept, kept, 1);
+        }
+        assert_eq!(
+            plain.contains("Error: TLC was unable to fingerprint."),
+            stack == "2147:1"
+        );
+    }
+}
+
+#[test]
+fn initial_check_refuses_a_failure_on_a_value_it_cannot_place() {
+    let dir = tempfile::tempdir().unwrap();
+    // TLC places a failure on a precomputed constant outside Init (2103) and one on a
+    // member of an enumerated set Init picked from inside it (2147); the interpreter
+    // tracks neither value's source, so it stops rather than guess the stack
+    for init in ["x = Stored", r"x \in {<<1>>, <<2>>}"] {
+        let spec = fixture(
+            dir.path(),
+            &format!(
+                "VARIABLE x\nStored == <<1>>\nInit == {init}\nNext == x' = x\nInv == x[2] = 1"
+            ),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state"),
+            "{text}"
+        );
+        assert!(!text.contains("states generated"), "{text}");
+        assert!(!text.contains("2102:1"), "{text}");
+    }
+}
+
+#[test]
+fn undefined_primed_variable_in_next_is_a_wrapped_runtime_exception() {
+    let dir = tempfile::tempdir().unwrap();
+    for (vars, init, next, name) in [
+        ("x", "x = 0", "x' = x' + 1", "x"),
+        ("x, y", r"x = 0 /\ y = 0", r"x' = 1 /\ y' = x' + y'", "y"),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLES {vars}\nInit == {init}\nNext == {next}"),
+            "INIT Init NEXT Next",
+        );
+        let (tool, plain) = diagnostic(&spec, 75, "1000:1");
+        assert_eq!(
+            &events(&tool)[5..],
+            [
+                "2189:0", "2190:0", "1000:1", "2280:0", "2121:1", "2217:4", "2103:1", "2200:0",
+                "2199:0", "2194:0", "2186:0"
+            ]
+        );
+        assert!(tool.contains(
+            "@!@!@STARTMSG 1000:1 @!@!@\nTLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.RuntimeException\n: "
+        ));
+        let reason =
+            format!("In evaluation, the identifier {name} is either undefined or not an operator.");
+        for text in [&tool, &plain] {
+            assert!(text.contains(&reason), "{text}");
+            assert!(!text.contains(&format!("identifier {name}'")), "{text}");
+            assert_totals(text, 1, 1, 0, 1);
+        }
+        // a compiled run's claim must agree with the interpreter's replay of the error
+        for backend in ["jit", "rustc"] {
+            let out = command()
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
+            assert_eq!(events(&text), events(&tool), "{backend}: {text}");
+            assert!(text.contains(&reason), "{backend}: {text}");
+            assert_totals(&text, 1, 1, 0, 1);
+        }
+    }
+}
+
+#[test]
+fn loop_closure_names_the_call_that_returned() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture(
+        dir.path(),
+        r"VARIABLE x
+Init == x = 0
+Step(v) == x = 1 - v /\ x' = v
+Next == \E v \in {0, 1} : Step(v)
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Live == <>(x = 2)",
+        "SPECIFICATION Spec PROPERTY Live",
+    );
+    let tool = compare(&["-fp", "0", &spec], 13);
+    assert!(
+        tool.contains("2122:4 @!@!@\n1: Back to state: <Step(0)>\n"),
+        "{tool}"
+    );
+    assert_totals(&tool, 3, 2, 0, 2);
+    let plain = run(&["tlc", "-workers", "1", "-fp", "0", &spec]);
+    assert_eq!(plain.status.code(), Some(13));
+    assert!(
+        String::from_utf8(plain.stdout)
+            .unwrap()
+            .contains("Back to state 1: <Step(0)>\n")
+    );
+}
+
+#[test]
+fn repeated_constant_invariants_warn_once_per_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for (names, warned) in [("T T", &["T"][..]), ("T U T", &["T", "U"][..])] {
+        let spec = fixture(
+            dir.path(),
+            "VARIABLE x\nInit == x = 0\nNext == x' = 1-x\nT == TRUE\nU == 1 < 2",
+            &format!("INIT Init NEXT Next INVARIANT {names}"),
+        );
+        let text = compare(&[&spec], 0);
+        assert_eq!(
+            events(&text).iter().filter(|&&id| id == "2149:3").count(),
+            warned.len(),
+            "{text}"
+        );
+        for name in warned {
+            assert_eq!(
+                text.matches(&format!("The invariant {name} is a constant-level formula"))
+                    .count(),
+                1
+            );
+        }
+        assert_totals(&text, 3, 2, 0, 2);
+    }
+}

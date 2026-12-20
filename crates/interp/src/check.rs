@@ -29,6 +29,7 @@ use warpspec_abi::{
 use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
+use crate::diagnostic::{DiagnosticPass, Thrown};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
@@ -347,6 +348,15 @@ pub struct Lasso {
     pub json: Json,
 }
 
+impl Lasso {
+    /// The action TLC shows closing the cycle (`Back to state`): the call with its arguments
+    /// where the step was a parameterized action's, as every trace row shows it
+    pub fn back_action(&self) -> Option<&str> {
+        let back = &self.json["back_to"];
+        back.get("call").unwrap_or(&back["action"]).as_str()
+    }
+}
+
 /// Where evaluating an invariant raised an error, which decides TLC's exit code and totals
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvariantErrorAt {
@@ -417,7 +427,7 @@ pub enum InitStep {
 pub enum InitialContext {
     /// The initial predicate or a module exception without a state attachment
     Predicate,
-    /// A check rejected the type of the result on this initial state
+    /// TLC reports the error with the initial state it was checking
     AtState(ShownState),
 }
 
@@ -489,6 +499,43 @@ pub(crate) enum Raised {
     /// finds testing the value it got, past any operation that could raise a
     /// `FingerprintException`
     NotBoolean,
+    /// [`Raised::Tlc`] that TLC's second pass over Init raises outside any value's source,
+    /// as a `RuntimeException` that stops the pass there; only that pass tells it apart
+    Runtime,
+}
+
+/// How TLC's second pass over Init, with its call-stack tool, raises an error of kind
+/// `raised` checking an initial state, from where the replay placed it: an operation on a
+/// value the pass built raises a `FingerprintException`, which the pass goes past, counting
+/// every initial state, and any other error stops it. None when the interpreter cannot tell
+/// which TLC raises, as it does not track the source of a value the pass built there
+fn replayed(raised: Raised, thrown: Option<Thrown>) -> Option<Raised> {
+    match (raised, thrown) {
+        (Raised::Tlc | Raised::Sourced, Some(Thrown::Fingerprint)) => Some(Raised::Sourced),
+        (Raised::Tlc, Some(Thrown::Nested)) => Some(Raised::Runtime),
+        (Raised::Tlc | Raised::Sourced, _) => None,
+        (
+            Raised::Method
+            | Raised::Undefined
+            | Raised::Module
+            | Raised::Overflow
+            | Raised::Assert
+            | Raised::NotBoolean
+            | Raised::Runtime,
+            _,
+        ) => Some(raised),
+    }
+}
+
+/// [`replayed`], or the refusal when the interpreter cannot tell how TLC raises it
+fn replayed_or_refuse(raised: Raised, thrown: Option<Thrown>) -> R<Raised> {
+    replayed(raised, thrown).ok_or_else(|| {
+        Fault::unsupported(
+            "an error checking an initial state that TLC's second pass over Init raises as a \
+             FingerprintException only when an operation on a value the pass built raised it, \
+             which the interpreter does not track",
+        )
+    })
 }
 
 impl Raised {
@@ -513,12 +560,30 @@ impl Raised {
     /// for a value that is no Boolean, which TLC finds past the evaluation
     pub(crate) fn kind(self) -> Option<RaisedKind> {
         match self {
-            Raised::Method | Raised::Tlc | Raised::Sourced | Raised::Undefined => {
-                Some(RaisedKind::Core)
-            }
+            Raised::Method
+            | Raised::Tlc
+            | Raised::Sourced
+            | Raised::Undefined
+            | Raised::Runtime => Some(RaisedKind::Core),
             Raised::Module | Raised::Overflow => Some(RaisedKind::Module),
             Raised::Assert => Some(RaisedKind::Assert),
             Raised::NotBoolean => None,
+        }
+    }
+
+    /// Whether TLC reports this error checking an initial state with that state, as
+    /// `EC.TLC_INITIAL_STATE` (2102) "While working on the initial state", rather than alone
+    /// (1000): `ModelChecker.modelCheck` prints a standard module's `EvalException` and a
+    /// false `Assert` without it
+    fn at_state(self) -> bool {
+        match self {
+            Raised::Method
+            | Raised::Tlc
+            | Raised::Sourced
+            | Raised::Undefined
+            | Raised::Runtime
+            | Raised::NotBoolean => true,
+            Raised::Module | Raised::Overflow | Raised::Assert => false,
         }
     }
 
@@ -532,7 +597,8 @@ impl Raised {
                 | Raised::Module
                 | Raised::Overflow
                 | Raised::Assert
-                | Raised::NotBoolean,
+                | Raised::NotBoolean
+                | Raised::Runtime,
                 _,
             ) => InitTotals::SoFar,
             // replay changes the reported count only if it visits another state
@@ -551,6 +617,7 @@ impl Raised {
                 | Raised::Overflow
                 | Raised::Assert
                 | Raised::NotBoolean
+                | Raised::Runtime
         )
     }
 }
@@ -1674,7 +1741,7 @@ impl WireReplay {
                 !b.cause.constraint()
                     && b.successor.is_none()
                     && fault.site == 0
-                    && b.cause.raised() == fault.raised
+                    && b.raised() == fault.raised
             }
             _ => false,
         };
@@ -3183,6 +3250,17 @@ struct Broken {
     then_deadlocked: bool,
 }
 
+impl Broken {
+    /// The class a compiled run's claim gives this error: TLC's undefined identifier error
+    /// keeps a class of its own there, though it exits as any other core error does
+    fn raised(&self) -> RaisedKind {
+        match &self.message {
+            CheckError::Raised(TlcError::Undefined(_)) => RaisedKind::Undefined,
+            _ => self.cause.raised(),
+        }
+    }
+}
+
 /// What checking an initial state found
 enum Initial {
     /// The failure that stops the search there, if any
@@ -3752,12 +3830,13 @@ impl<'m, 'p> Search<'m, 'p> {
                         None => return Err(f),
                     },
                 };
+                // TLC prints the error and places it with a second pass over Init, whose
+                // totals it closes with, counting from 0 again
                 if let Some((site, fault, raised)) = checked.failure()
-                    && !raised.counts_past()
                     && this.replay.is_none()
                     && this.cont.as_ref().is_none_or(|c| c.is_empty())
                 {
-                    let context = if matches!(fault, CheckError::NonBoolean(_)) {
+                    let context = if raised.at_state() {
                         let (text, vars, tla) = show_state(prog, t.iter().map(Some))?;
                         InitialContext::AtState(ShownState { text, vars, tla })
                     } else {
@@ -5850,7 +5929,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         let (m, prog, init) = (self.m, self.prog, self.init);
         let effects = (m.prints.borrow().len(), m.regs.borrow().clone());
-        m.start_diagnostic();
+        m.start_diagnostic(DiagnosticPass::Init);
         let mut next = vec![None; prog.hir.vars.len()];
         let mut pass2_gen = 0u64;
         let mut pass2_past: Option<u64> = None;
@@ -5891,6 +5970,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                         Err(f) => match Raised::of(&f) {
                             Some(r) => {
+                                let r = replayed_or_refuse(r, this.m.thrown())?;
                                 *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
                                 if r.counts_past() {
                                     *pass2_past = Some(*pass2_gen);
@@ -5919,6 +5999,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             }
                             Err(f) => match Raised::of(&f) {
                                 Some(r) => {
+                                    let r = replayed_or_refuse(r, this.m.thrown())?;
                                     *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
                                     if r.counts_past() {
                                         *pass2_past = Some(*pass2_gen);
@@ -5969,6 +6050,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                     return Ok(false);
                                 }
                                 Breach::Error { message, raised } => {
+                                    let raised = replayed_or_refuse(raised, this.m.thrown())?;
                                     *pass2_stop = Some(Pass2::InvError {
                                         k,
                                         state: t.clone(),
@@ -5993,6 +6075,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                     return Ok(false);
                                 }
                                 Breach::Error { message, raised } => {
+                                    let raised = replayed_or_refuse(raised, this.m.thrown())?;
                                     *pass2_stop = Some(Pass2::InitPropError { k, message, raised });
                                     if raised.counts_past() {
                                         *pass2_past = Some(*pass2_gen);
@@ -6560,7 +6643,7 @@ impl<'m, 'p> Search<'m, 'p> {
             .map_err(|_| recovery("the diagnostic actions"))?;
         let mut queued = 0;
         let mut step = 0u64;
-        m.start_diagnostic();
+        m.start_diagnostic(DiagnosticPass::Step);
         let met = 'actions: {
             for index in 0..actions.len() {
                 let mut states = Vec::new();
@@ -6902,6 +6985,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     | Raised::Tlc
                     | Raised::Sourced
                     | Raised::Undefined
+                    | Raised::Runtime
                     | Raised::NotBoolean => NextCause::Eval,
                 };
                 (

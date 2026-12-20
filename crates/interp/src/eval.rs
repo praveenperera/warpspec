@@ -1532,12 +1532,11 @@ impl<'p> Machine<'p> {
         Ok(DepthGuard(&self.depth))
     }
 
-    pub fn var(&self, st: St<'_>, v: VarId, primed: bool) -> R<Value> {
+    /// Variable `v` in `st`: TLC names an unassigned one without its prime, as it reads the
+    /// variable inside the prime
+    pub fn var(&self, st: St<'_>, v: VarId) -> R<Value> {
         let i = v.index();
-        let name = || {
-            let n = &self.prog.hir.vars[i];
-            if primed { format!("{n}'") } else { n.clone() }
-        };
+        let name = || &self.prog.hir.vars[i];
         match st {
             St::Full(s) => Ok(s[i].clone()),
             St::Partial(s) => s[i].clone().ok_or_else(|| {
@@ -1592,9 +1591,14 @@ impl<'p> Machine<'p> {
             ExprKind::Var(i) | ExprKind::Primed(i) => {
                 let primed = matches!(e.kind, ExprKind::Primed(_));
                 let state = if primed { cx.next } else { cx.cur };
-                self.var(state, *i, primed || cx.primed).map_err(|mut fault| {
+                self.var(state, *i).map_err(|mut fault| {
+                    // TLC reads `x` inside the prime of `x'`, and names that `x`
+                    let at = match primed {
+                        true => self.prog.locations.primed(&e.id()),
+                        false => self.prog.locations.get(&e.id()),
+                    };
                     if let Fault::Undefined(reason) = &mut fault
-                        && let Some(at) = self.prog.locations.get(&e.id())
+                        && let Some(at) = at
                     {
                         reason.push_str(".\n");
                         reason.push_str(&at.location());
@@ -2973,6 +2977,14 @@ impl<'p> Machine<'p> {
             ExprKind::Tuple(_) => self
                 .eval_node(e, env, cx)
                 .map(|v| Callable::Val(v, Some(e.id()))),
+            // TLC's second pass over Init holds the value object an assignment built
+            ExprKind::Var(i)
+                if !cx.primed
+                    && let Some(origin) = self.origin(i.index()) =>
+            {
+                self.eval_node(e, env, cx)
+                    .map(|v| Callable::Val(v, Some(origin)))
+            }
             _ => self.eval_node(e, env, cx).map(|v| Callable::Val(v, None)),
         }
     }
@@ -3309,17 +3321,23 @@ impl<'p> Machine<'p> {
             Callable::Val(fv, source) => {
                 // TLC checks it applies a function before it evaluates the argument
                 if !fv.is_fcn() {
-                    return Err(Fault::eval(format!(
+                    let reason = format!(
                         "A non-function ({} {fv}) was applied as a function.",
                         fv.describe()
-                    )));
+                    );
+                    // Tool.evalAppl raises this itself, never through a value's source
+                    self.freeze(
+                        crate::CheckError::Raised(TlcError::Eval(reason.clone())),
+                        None,
+                    );
+                    return Err(Fault::eval(reason));
                 }
                 let k = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
                     return self.lazy_fun_apply(id, &k).map(|v| Callable::Val(v, None));
                 }
                 return fv
-                    .select_with_tuple_error(&k, self.budget(), |reason| {
+                    .select_placing_miss(&k, self.budget(), |reason| {
                         if source.is_some() {
                             self.freeze(
                                 crate::CheckError::Raised(TlcError::Sourced(reason.clone())),

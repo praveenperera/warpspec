@@ -23,7 +23,7 @@ use warpspec_interp::{
     UnderSymmetry,
 };
 use warpspec_syntax::cfg::ErrorKind;
-use warpspec_value::{ArithmeticFault, TlcError};
+use warpspec_value::{ArithmeticFault, TlcError, TlcException};
 
 #[derive(Clone, Copy)]
 struct Stream(bool);
@@ -572,7 +572,7 @@ impl<'a> PreparedTranscript<'a> {
         if lasso.cycle == 0 || back["state"].as_u64() != Some(target) {
             return Err(invalid);
         }
-        let action = back["action"].as_str().ok_or(invalid)?;
+        let action = lasso.back_action().ok_or(invalid)?;
         self.events.push(if lasso.cycle == 1 {
             Event::Stutter(target.checked_add(1).ok_or(invalid)?, warn)
         } else {
@@ -642,16 +642,26 @@ impl<'a> PreparedTranscript<'a> {
                 check_code(message),
                 message,
             ),
+            // `ModelChecker` reports an exception computing a successor as unexpected, inside
+            // a `RuntimeException` frame, unless it is a standard module's `EvalException`
             Verdict::NextError { message, .. } => match message {
-                CheckError::NonBoolean(_)
-                | CheckError::NoChoice(_)
-                | CheckError::Raised(TlcError::Eval(_) | TlcError::Sourced(_)) => self
-                    .unexpected_exception(
-                        "java.lang.RuntimeException",
-                        check_code(message),
-                        message,
-                    ),
-                _ => self.emit(check_code(message), 1, message),
+                CheckError::NonBoolean(_) | CheckError::NoChoice(_) => self.unexpected_exception(
+                    "java.lang.RuntimeException",
+                    check_code(message),
+                    message,
+                ),
+                CheckError::Raised(error) => match error.class().tlc_exception() {
+                    Some(TlcException::Runtime | TlcException::Fingerprint) => self
+                        .unexpected_exception(
+                            "java.lang.RuntimeException",
+                            check_code(message),
+                            message,
+                        ),
+                    Some(TlcException::Eval) | None => self.emit(check_code(message), 1, message),
+                },
+                CheckError::EmptySequence(_)
+                | CheckError::Incomplete(_)
+                | CheckError::Unprintable(_) => self.emit(check_code(message), 1, message),
             },
             Verdict::InitError {
                 at: InitStep::Incomplete,
@@ -965,6 +975,12 @@ struct State<'a> {
     action: &'a str,
     variables: String,
 }
+/// The action a trace row shows: the call with its arguments where the row has one, as TLC
+/// names a parameterized action
+fn shown_action(row: &serde_json::Value) -> Option<&str> {
+    row.get("call").unwrap_or(&row["action"]).as_str()
+}
+
 struct States<'a>(Vec<State<'a>>);
 impl<'a> States<'a> {
     // read structured rows, never state boundaries inferred from user text
@@ -973,7 +989,7 @@ impl<'a> States<'a> {
         let mut extend = |value: &'a serde_json::Value| {
             for row in value.as_array()? {
                 let number = row["state"].as_u64()?;
-                let action = row.get("call").unwrap_or(&row["action"]).as_str()?;
+                let action = shown_action(row)?;
                 let vars = row["tla"].as_object()?;
                 let prefix = if vars.len() > 1 { "/\\ " } else { "" };
                 let variables = vars

@@ -176,7 +176,7 @@ fn apply_alias(
         replace(&mut lasso.json["cycle"]);
         if lasso.cycle == 1 {
             text.push_str(&format!("\nState {}: Stuttering", lasso.stem + 2));
-        } else if let Some(action) = lasso.json["back_to"]["action"].as_str() {
+        } else if let Some(action) = lasso.back_action() {
             text.push_str(&format!("\nBack to state {}: <{action}>", lasso.stem + 1));
         }
         lasso.text = text;

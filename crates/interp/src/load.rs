@@ -298,7 +298,7 @@ pub struct FrozenProgram {
     /// Which values a machine keeps of each operator, by its id's index
     pub(crate) cache_plan: Vec<CachePlan>,
     pub(crate) init_sources: Vec<InitSource>,
-    pub(crate) locations: HashMap<ExprId, SpecLoc>,
+    pub(crate) locations: locations::Locations,
     pub(crate) state_properties: Vec<String>,
     pub(crate) has_specification: bool,
     pub(crate) fingerprint_source: Option<FingerprintSource>,
@@ -3270,7 +3270,7 @@ impl<'a> Loader<'a> {
         let compiled = (0..self.defs.len())
             .map(|id| (id, None))
             .chain(specials.iter().map(|(id, f)| (id.index(), Some(f.clone()))));
-        let mut locations = HashMap::new();
+        let mut locations = locations::Locations::default();
         let mut ops: Vec<OpDef> = compiled
             .map(|(id, apart): (usize, Option<Scope>)| {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);

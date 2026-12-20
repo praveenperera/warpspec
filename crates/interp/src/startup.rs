@@ -237,13 +237,19 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<AssumptionFail
 
 /// Stops as TLC does on a constant INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT of
 /// `kind` whose cfg value is not TRUE or whose constant definition computed to anything but
-/// TRUE; returns names of constant definitions that computed to TRUE, while a definition that
+/// TRUE; returns names of constant definitions that computed to TRUE, each once, as TLC's
+/// `MP.printWarning` prints a warning it has printed before no more, while a definition that
 /// failed to compute is checked on each state instead
 fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<Vec<String>, Stop> {
-    let mut true_defs = Vec::new();
+    let mut true_defs: Vec<String> = Vec::new();
+    let mut held = |name: &String| {
+        if !true_defs.contains(name) {
+            true_defs.push(name.clone());
+        }
+    };
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
         match &c.target {
-            ConstantTarget::True => true_defs.push(c.name.clone()),
+            ConstantTarget::True => held(&c.name),
             ConstantTarget::Valued(shown) => {
                 return Err(Stop::ConstantCheck(format!(
                     "The {} of {} is equal to {shown}",
@@ -260,7 +266,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<V
             }
             ConstantTarget::Op(op) => match m.constant_value(*op) {
                 Ok(None) => {}
-                Ok(Some(Value::Bool(true))) => true_defs.push(c.name.clone()),
+                Ok(Some(Value::Bool(true))) => held(&c.name),
                 // TLC holds the value it computed in place of the definition and refuses any
                 // that is not TRUE, one that is no Boolean too
                 Ok(Some(v)) => {

@@ -33,26 +33,97 @@ pub enum DiagnosticStack {
     },
 }
 
+/// How TLC's call-stack tool raises the failure a diagnostic evaluation holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Thrown {
+    /// A `FingerprintException`: an operation on a value the replay built, with its source
+    Fingerprint,
+    /// An exception the raising site placed outside any value's source
+    Nested,
+    /// Caught only where it left an expression's frame, so the operation that raised it is
+    /// unknown: TLC raises it as a `FingerprintException` when that operation's receiver is a
+    /// value its replay built, which the interpreter does not track
+    Unplaced,
+}
+
+/// A failure held with how the site that raised it placed it
+struct Frozen {
+    diagnostic: EvaluationDiagnostic,
+    placed: bool,
+}
+
+/// What a diagnostic evaluation replays, which decides whether the values it builds hold
+/// the expression that built them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagnosticPass {
+    /// TLC's second pass over Init, with its call-stack tool: a variable holds the value
+    /// object the pass built, with its source
+    Init,
+    /// A step from a state the search kept, whose variables hold values built before the
+    /// replay, with no source
+    Step,
+}
+
 #[derive(Default)]
 pub(crate) struct CallStack {
-    active: Cell<bool>,
+    pass: Cell<Option<DiagnosticPass>>,
     frames: RefCell<Vec<ExprId>>,
-    failure: RefCell<Option<EvaluationDiagnostic>>,
+    failure: RefCell<Option<Frozen>>,
+    /// The expression that built each variable's value in the Init pass, where the
+    /// interpreter knows it
+    origins: RefCell<Vec<Option<ExprId>>>,
 }
 
 impl Machine<'_> {
-    pub(crate) fn start_diagnostic(&self) {
-        self.calls.active.set(true);
+    pub(crate) fn start_diagnostic(&self, pass: DiagnosticPass) {
+        self.calls.pass.set(Some(pass));
         self.calls.failure.take();
+        self.calls.origins.borrow_mut().clear();
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
-        self.calls.active.set(false);
-        self.calls.failure.take()
+        self.calls.pass.set(None);
+        self.calls.origins.borrow_mut().clear();
+        self.calls.failure.take().map(|f| f.diagnostic)
+    }
+
+    /// Records that Init's pass assigned variable `var` the value `origin` built, or a value
+    /// the interpreter cannot trace to one expression when `origin` is none
+    pub(crate) fn assigned_from(&self, var: usize, origin: Option<ExprId>) {
+        if self.calls.pass.get() != Some(DiagnosticPass::Init) {
+            return;
+        }
+        let mut origins = self.calls.origins.borrow_mut();
+        if origins.len() <= var {
+            origins.resize(var + 1, None);
+        }
+        origins[var] = origin;
+    }
+
+    /// The expression that built the value variable `var` holds, when Init's pass built it
+    /// there with its source
+    pub(crate) fn origin(&self, var: usize) -> Option<ExprId> {
+        if self.calls.pass.get() != Some(DiagnosticPass::Init) {
+            return None;
+        }
+        self.calls.origins.borrow().get(var).copied().flatten()
+    }
+
+    /// How TLC raises the failure the diagnostic evaluation holds, none when it holds none
+    pub(crate) fn thrown(&self) -> Option<Thrown> {
+        self.calls
+            .failure
+            .borrow()
+            .as_ref()
+            .map(|f| match (&f.diagnostic.stack, f.placed) {
+                (DiagnosticStack::Fingerprint { .. }, _) => Thrown::Fingerprint,
+                (DiagnosticStack::Nested(_), true) => Thrown::Nested,
+                (DiagnosticStack::Nested(_), false) => Thrown::Unplaced,
+            })
     }
 
     pub(crate) fn frame<T>(&self, e: &Expr, run: impl FnOnce() -> R<T>) -> R<T> {
-        if !self.calls.active.get() {
+        if self.calls.pass.get().is_none() {
             return run();
         }
         let mut frames = self.calls.frames.borrow_mut();
@@ -65,7 +136,10 @@ impl Machine<'_> {
         match &result {
             Err(f) if self.calls.failure.borrow().is_none() => {
                 if let Ok(fault) = CheckError::raised(f.clone()) {
-                    self.freeze(fault, None);
+                    self.calls.failure.replace(Some(Frozen {
+                        diagnostic: self.capture(fault, None),
+                        placed: false,
+                    }));
                 }
             }
             // a speculative evaluation may catch a fault and return a value
@@ -84,25 +158,31 @@ impl Machine<'_> {
         self.calls
             .failure
             .take()
-            .unwrap_or_else(|| self.capture(fault.clone(), None))
+            .map_or_else(|| self.capture(fault.clone(), None), |f| f.diagnostic)
     }
 
+    /// Holds `fault` as raised here, by an operation on a value built at `source`, or outside
+    /// any value's source when `source` is none
     pub(crate) fn freeze(&self, fault: CheckError, source: Option<ExprId>) {
-        if self.calls.active.get() {
-            self.calls
-                .failure
-                .replace(Some(self.capture(fault, source)));
+        if self.calls.pass.get().is_some() {
+            self.calls.failure.replace(Some(Frozen {
+                diagnostic: self.capture(fault, source),
+                placed: true,
+            }));
         }
     }
 
     fn capture(&self, fault: CheckError, source: Option<ExprId>) -> EvaluationDiagnostic {
-        let frames = self
-            .calls
-            .frames
-            .borrow()
+        let ids = self.calls.frames.borrow();
+        let mut frames: Vec<SpecLoc> = ids
             .iter()
             .filter_map(|id| self.prog.locations.get(id).cloned())
             .collect();
+        // a failure inside `x'` is TLC's reading `x` inside the prime, a frame of its own
+        if let Some(read) = ids.last().and_then(|id| self.prog.locations.primed(id)) {
+            frames.push(read.clone());
+        }
+        drop(ids);
         let stack = match source.and_then(|id| self.prog.locations.get(&id)) {
             Some(source) => DiagnosticStack::Fingerprint {
                 frames,

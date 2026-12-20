@@ -571,6 +571,11 @@ impl Value {
                     b,
                 ),
                 (Value::Model(m), _) if model_type(m).is_none() => Ok(None),
+                // RecordValue.select and apply test the argument's kind first
+                _ if self.runtime_class() == RuntimeClass::Record => Err(Fault::eval(format!(
+                    "Attempted to access record by a non-string argument: {}",
+                    crate::formats::ppr(&arg.to_string())
+                ))),
                 _ => Err(Fault::eval(format!(
                     "Attempted to apply record {self} to {} {arg}, which is not a string",
                     arg.describe()
@@ -596,26 +601,35 @@ impl Value {
 
     /// `f[k]` as TLC evaluates it, its error outside the domain included
     pub fn select(&self, k: &Value, b: Budget<'_>) -> R<Value> {
-        self.select_with_tuple_error(k, b, Fault::eval)
+        self.select_placing_miss(k, b, Fault::eval)
     }
 
-    /// Select a value, letting a diagnostic evaluator attach the tuple receiver's source
-    pub fn select_with_tuple_error(
+    /// `f[k]` as [`Value::select`] gives it, with `miss` turning the message for a key outside
+    /// a tuple's or a record's domain into its fault, so a diagnostic evaluator can attach the
+    /// receiver's source: `TupleValue` and `RecordValue` raise these themselves
+    pub fn select_placing_miss(
         &self,
         k: &Value,
         b: Budget<'_>,
-        bounds: impl FnOnce(String) -> Fault,
+        miss: impl FnOnce(String) -> Fault,
     ) -> R<Value> {
         match self.apply(k, b).map_err(|e| self.select_fault(k, e))? {
             Some(v) => Ok(v),
-            None if self.runtime_class() == RuntimeClass::Tuple && matches!(k, Value::Int(_)) =>
-                Err(bounds(format!("Attempted to access index {k} of tuple\n{self}\nwhich is out of bounds."))),
-            None => Err(self.select_fault(
-                k,
-                Fault::eval(format!(
-                    "Attempted to apply function:\n{self}\nto argument {k}, which is not in the domain of the function."
+            None => match (self.runtime_class(), k) {
+                (RuntimeClass::Tuple, Value::Int(_)) => Err(miss(format!(
+                    "Attempted to access index {k} of tuple\n{self}\nwhich is out of bounds."
+                ))),
+                (RuntimeClass::Record, Value::Str(field)) => Err(miss(format!(
+                    "Attempted to access nonexistent field '{}' of record\n{self}",
+                    field.as_str()
+                ))),
+                _ => Err(self.select_fault(
+                    k,
+                    Fault::eval(format!(
+                        "Attempted to apply function:\n{self}\nto argument {k}, which is not in the domain of the function."
+                    )),
                 )),
-            )),
+            },
         }
     }
 

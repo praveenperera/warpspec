@@ -20,7 +20,7 @@ use crate::eval::{
 use crate::list::List;
 use crate::value::{self, Value};
 use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, VarId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpId, VarId};
 
 /// TLC prints operator arguments as part of the call but they are not state values
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -580,7 +580,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 if member < ms.len() {
                     self.skipping = false;
                     let x = ms.get(member, budget)?;
-                    self.assign(i, x, k, act)?;
+                    self.assign(i, x, None, k, act)?;
                 }
                 // the coordinator emits what follows the choice
                 self.skipping = true;
@@ -603,7 +603,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let budget = self.m.budget();
         for j in from..ms.len() {
             let x = ms.get(j, budget)?;
-            if !self.assign(i, x, k, act)? {
+            if !self.assign(i, x, None, k, act)? {
                 return Ok(false);
             }
         }
@@ -627,7 +627,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let mut j = 0;
         while j < n && !fan.wants(n, j) {
             let x = ms.get(j, budget)?;
-            if !self.assign(i, x, k, act)? {
+            if !self.assign(i, x, None, k, act)? {
                 return Ok(false);
             }
             j += 1;
@@ -986,12 +986,27 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             .with_levels(self.outer_level, None, || emit(t, act, known))
     }
 
-    /// Assigns `x'` to `v` for the rest of the conjuncts
-    fn assign(&mut self, i: u32, v: Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+    /// Assigns `x'` to `v` for the rest of the conjuncts, the value the expression `origin`
+    /// built when the interpreter knows it
+    fn assign(
+        &mut self,
+        i: u32,
+        v: Value,
+        origin: Option<ExprId>,
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
+        let init = self.walk == Walk::Init;
+        if init {
+            self.m.assigned_from(i as usize, origin);
+        }
         self.next[i as usize] = Some(v);
         let asked = self.ask();
         let r = self.proceed(k, act);
         self.next[i as usize] = None;
+        if init {
+            self.m.assigned_from(i as usize, None);
+        }
         self.unask(asked);
         r
     }
@@ -1195,7 +1210,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let cx = self.cx();
                         self.m.eval(rhs, env, &cx)?
                     };
-                    return self.assign(i, v, k, act);
+                    // the tuple or record TLC's call-stack tool builds there keeps its source
+                    let origin = matches!(rhs.kind, ExprKind::Tuple(_) | ExprKind::Record(_))
+                        .then(|| rhs.id());
+                    return self.assign(i, v, origin, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1416,7 +1434,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             &Same::Var(i) => {
                 // TLC evaluates the variable before it looks at the successor, so one Init
                 // has not assigned is an error whether or not the action primed it
-                let now = self.m.var(self.s, i, false)?;
+                let now = self.m.var(self.s, i)?;
                 match &self.next[i.index()] {
                     None => {
                         self.next[i.index()] = Some(now);
