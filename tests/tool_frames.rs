@@ -22,31 +22,94 @@ fn run(args: &[&str]) -> Output {
     command().args(args).output().unwrap()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Event<'a> {
+    Start(&'a str),
+    End(&'a str),
+    Payload(&'a str),
+    User(&'a str),
+}
+
+fn parse(text: &str) -> Vec<Event<'_>> {
+    let mut result = vec![];
+    let mut stack = vec![];
+    for mut line in text.lines() {
+        loop {
+            let marker_at = line
+                .find("@!@!@STARTMSG ")
+                .into_iter()
+                .chain(line.find("@!@!@ENDMSG "))
+                .min();
+            let Some(at) = marker_at else {
+                result.push(if stack.is_empty() {
+                    Event::User(line)
+                } else {
+                    Event::Payload(line)
+                });
+                break;
+            };
+            if at > 0 {
+                assert!(!stack.is_empty(), "unexpected frame prefix {line}");
+                result.push(Event::Payload(&line[..at]));
+            }
+            let (marker, rest) = line[at + 5..]
+                .split_once(" @!@!@")
+                .expect("complete marker");
+            if let Some(id) = marker.strip_prefix("STARTMSG ") {
+                let (code, class) = id.split_once(':').expect("class");
+                code.parse::<u16>().unwrap();
+                class.parse::<u8>().unwrap();
+                stack.push(code);
+                result.push(Event::Start(id));
+            } else {
+                let code = marker.strip_prefix("ENDMSG ").expect("end marker");
+                assert_eq!(stack.pop(), Some(code), "{text}");
+                result.push(Event::End(code));
+            }
+            if rest.is_empty() {
+                break;
+            }
+            line = rest;
+        }
+    }
+    assert!(stack.is_empty(), "unclosed frames {stack:?}");
+    result
+}
+
+#[test]
+fn frames_keep_nested_payloads_and_arbitrary_user_lines() {
+    let text = "unlisted @!@!@ value\n@!@!@STARTMSG 1000:1 @!@!@\n: @!@!@STARTMSG 2132:0 @!@!@\nboom\n@!@!@ENDMSG 2132 @!@!@\n@!@!@ENDMSG 1000 @!@!@\n\nafter";
+    assert_eq!(
+        parse(text),
+        [
+            Event::User("unlisted @!@!@ value"),
+            Event::Start("1000:1"),
+            Event::Payload(": "),
+            Event::Start("2132:0"),
+            Event::Payload("boom"),
+            Event::End("2132"),
+            Event::End("1000"),
+            Event::User(""),
+            Event::User("after"),
+        ]
+    );
+}
+
 fn frames(out: &Output, exit: i32) -> Vec<(u16, u8)> {
     let text = std::str::from_utf8(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(exit), "{text} {:?}", out.stderr);
     assert!(out.stderr.is_empty(), "{:?}", out.stderr);
-    let mut lines = text.lines();
-    let mut result = vec![];
-    while let Some(start) = lines.next() {
-        let (code, class) = start
-            .strip_prefix("@!@!@STARTMSG ")
-            .unwrap()
-            .strip_suffix(" @!@!@")
-            .unwrap()
-            .split_once(':')
-            .unwrap();
-        let end = format!("@!@!@ENDMSG {code} @!@!@");
-        assert!(
-            lines
-                .by_ref()
-                .take_while(|line| !line.starts_with("@!@!@STARTMSG"))
-                .any(|line| line == end),
-            "{text}"
-        );
-        result.push((code.parse().unwrap(), class.parse().unwrap()));
-    }
-    result
+    parse(text)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Start(id) => {
+                let (code, class) = id.split_once(':').unwrap();
+                Some((code.parse().unwrap(), class.parse().unwrap()))
+            }
+            Event::User(line) => panic!("unexpected user output {line}"),
+            Event::Payload(_) | Event::End(_) => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -274,13 +337,15 @@ fn compare_with_local_tlc_when_available() {
             .output()
             .unwrap();
         assert_eq!(oracle.status.code(), Some(exit), "{name}: {oracle:?}");
-        let codes = std::str::from_utf8(&oracle.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| line.strip_prefix("@!@!@STARTMSG "))
-            .map(|line| {
-                let (code, class) = line.split_once(' ').unwrap().0.split_once(':').unwrap();
-                (code.parse::<u16>().unwrap(), class.parse::<u8>().unwrap())
+        let codes = parse(std::str::from_utf8(&oracle.stdout).unwrap())
+            .into_iter()
+            .filter_map(|event| {
+                if let Event::Start(id) = event {
+                    let (code, class) = id.split_once(':').unwrap();
+                    Some((code.parse::<u16>().unwrap(), class.parse::<u8>().unwrap()))
+                } else {
+                    None
+                }
             })
             .collect::<Vec<_>>();
         let expected = fs::read(&log).unwrap();
@@ -292,10 +357,22 @@ fn compare_with_local_tlc_when_available() {
 }
 
 fn events(text: &str) -> Vec<&str> {
-    text.lines()
-        .filter_map(|line| match line {
-            "\"assume\"" | "\"init\"" | "\"next\"" | "3" | "2" => Some(line),
-            _ => line.strip_prefix("@!@!@STARTMSG ")?.strip_suffix(" @!@!@"),
+    // Java lists SANY input files between the two SANY messages
+    let mut sany = false;
+    parse(text)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Start(id) => {
+                if id == "2220:0" {
+                    sany = true;
+                }
+                if id == "2219:0" {
+                    sany = false;
+                }
+                Some(id)
+            }
+            Event::User(line) if !sany => Some(line),
+            Event::User(_) | Event::Payload(_) | Event::End(_) => None,
         })
         .collect()
 }
@@ -435,7 +512,7 @@ Live == <>(x \in {a,b})
     assert!(
         String::from_utf8(plain.stdout)
             .unwrap()
-            .contains("Back to state: <Next>\n\n3\n2\n")
+            .contains("Back to state 1: <Next>\n\n3\n2\n")
     );
 }
 
@@ -642,4 +719,302 @@ Show == PrintT("after")
         frames(&cmd.output().unwrap(), 1),
         [(2262, 0), (1000, 1), (2186, 0)]
     );
+}
+
+fn fixture(dir: &Path, body: &str, cfg: &str) -> String {
+    let path = dir.join("Order");
+    fs::write(
+        path.with_extension("tla"),
+        format!("---- MODULE Order ----\nEXTENDS Naturals, TLC\n{body}\n====\n"),
+    )
+    .unwrap();
+    fs::write(path.with_extension("cfg"), cfg).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+fn json_check(spec: &str, exit: i32) -> serde_json::Value {
+    let out = run(&[
+        "check",
+        &format!("{spec}.tla"),
+        &format!("{spec}.cfg"),
+        "--cpu",
+        "--cpu-backend",
+        "interp",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(exit), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["exit_code"], exit);
+    report
+}
+
+const BEHAVIOR: &str = r#"VARIABLE x
+Init == x = 0
+Next == x' = 1-x
+Done == x = 0 /\ x' = 1
+Inv == x = 0
+Act == [][x' = 0]_x
+Live == <>[](x = 0)
+Bad == PrintT(<<"post",TLCGet("distinct")>>) /\ FALSE
+Thrown == PrintT(<<"post",TLCGet("distinct")>>) /\ Assert(FALSE,"end")
+Show == [v |-> Print("alias",x)]"#;
+
+#[test]
+fn postconditions_follow_each_counterexample_and_preserve_its_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    for (cfg, exit, primary, result) in [
+        ("Next INVARIANT Inv", 12, "2110:1", "violation"),
+        ("Done", 11, "2114:1", "deadlock"),
+        ("Next PROPERTY Act", 13, "2112:1", "violation"),
+        ("Next PROPERTY Live", 13, "2116:1", "violation"),
+    ] {
+        for (post, frame, held) in [("Bad", "2404:1", "false"), ("Thrown", "2405:1", "failed")] {
+            let spec = fixture(
+                dir.path(),
+                BEHAVIOR,
+                &format!("INIT Init NEXT {cfg} ALIAS Show POSTCONDITION {post}"),
+            );
+            let text = compare(&[&spec], exit);
+            let ids = events(&text);
+            let at = |s| {
+                ids.iter()
+                    .position(|&e| e == s)
+                    .unwrap_or_else(|| panic!("missing {s}: {text}"))
+            };
+            assert!(at(primary) < at("2217:4"));
+            let parsed = parse(&text);
+            let header = parsed
+                .iter()
+                .skip_while(|e| **e != Event::Start(primary))
+                .skip(1)
+                .take_while(|e| !matches!(e, Event::End(_)));
+            assert!(header.collect::<Vec<_>>().iter().all(|e| !matches!(e, Event::Payload(line) if line.contains("Postcondition") || line.contains("postcondition"))), "{text}");
+            assert!(ids.iter().rposition(|&e| e == "2217:4").unwrap() < at(r#"<<"post", 2>>"#));
+            assert!(at(r#"<<"post", 2>>"#) < at(frame));
+            assert_eq!(ids.iter().filter(|&&e| e == frame).count(), 1);
+            let report = json_check(&spec, exit);
+            assert_eq!(report["result"], result);
+            assert_eq!(report["postcondition"]["checked"][0]["outcome"], held);
+            assert_eq!(
+                report["postcondition"]["printed"],
+                serde_json::json!([r#"<<"post", 2>>"#])
+            );
+            assert_eq!(report["stats"]["distinct"], 2);
+            assert_eq!(
+                report["prints"].as_array().unwrap().last().unwrap(),
+                r#"<<"post", 2>>"#
+            );
+            assert!(report["error"].is_null());
+            if cfg == "Next PROPERTY Live" {
+                assert_eq!(report["violation"]["property"], "Live");
+                assert_eq!(report["lasso_trace"]["cycle"][0]["vars"]["v"], 0);
+            } else {
+                assert_eq!(report["trace"][1]["vars"]["v"], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_aliases_and_witness_prints_stay_between_the_recorded_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture(
+        dir.path(),
+        r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ PrintT(<<"next",x>>) /\ x' = x+1
+Show == [v |-> Print("alias",x)]"#,
+        "INIT Init NEXT Next ALIAS Show",
+    );
+    let text = compare(&[&spec], 11);
+    let ids = events(&text);
+    let n0 = r#"<<"next", 0>>"#;
+    let n1 = r#"<<"next", 1>>"#;
+    let a0 = r#""alias"  0"#;
+    let a1 = r#""alias"  1"#;
+    let a2 = r#""alias"  2"#;
+    assert_eq!(
+        &ids[7..],
+        [
+            n0, n1, "2114:1", n0, "2121:1", a0, "2217:4", a1, "2217:4", n1, a2, "2217:4", n0, n1,
+            a0, a1, a2, "2200:0", "2199:0", "2194:0", "2186:0"
+        ]
+    );
+    let path = dir.path().join("values");
+    let out = run(&["tlc", "-tool", "-userFile", path.to_str().unwrap(), &spec]);
+    assert_eq!(
+        frames(&out, 11).iter().filter(|&&f| f == (2217, 4)).count(),
+        3
+    );
+    assert_eq!(
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [n0, n1, n0, a0, a1, n1, a2, n0, n1, a0, a1, a2]
+    );
+}
+
+#[test]
+fn plain_progress_and_partial_initial_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for (cfg, exit, progress) in [("INVARIANT Inv", 12, 0), ("PROPERTY Live", 13, 1)] {
+        let spec = fixture(dir.path(), BEHAVIOR, &format!("INIT Init NEXT Next {cfg}"));
+        let out = run(&["tlc", &spec]);
+        assert_eq!(out.status.code(), Some(exit));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.matches("Progress(").count(), progress);
+        if progress == 1 {
+            assert!(text.contains("Back to state 1: <Next>"), "{text}");
+        }
+        let framed = run(&["tlc", "-tool", &spec]);
+        assert_eq!(
+            frames(&framed, exit)
+                .iter()
+                .filter(|&&f| f == (2200, 0))
+                .count(),
+            progress + 1
+        );
+    }
+    let spec = fixture(
+        dir.path(),
+        "VARIABLES x,y\nInit == x = 0\nNext == UNCHANGED <<x,y>>",
+        "INIT Init NEXT Next",
+    );
+    let text = compare(&[&spec], 255);
+    assert_eq!(&events(&text)[6..], ["2102:1", "2186:0"]);
+    assert!(
+        text.contains("While working on the initial state:\n/\\ x = 0\n/\\ y = null"),
+        "{text}"
+    );
+}
+
+#[test]
+fn startup_prints_survive_configuration_errors_without_search_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    for (cfg, code) in [
+        ("INIT Init INVARIANT Inv", "2232:1"),
+        ("INIT Init NEXT Next INVARIANT Bad", "2230:1"),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            r#"VARIABLE x
+Boot == PrintT("startup")
+Init == x = 0
+Next == x' = x
+Inv == x = 0
+Bad == FALSE"#,
+            cfg,
+        );
+        let text = compare(&[&spec], 151);
+        assert_eq!(
+            &events(&text)[1..],
+            [
+                "2187:0",
+                "2220:0",
+                "2219:0",
+                "2185:0",
+                r#""startup""#,
+                code,
+                "2186:0"
+            ]
+        );
+        let report = json_check(&spec, 151);
+        assert_eq!(report["result"], "stopped");
+        assert_eq!(report["prints"], serde_json::json!([r#""startup""#]));
+        for key in ["trace", "stats", "violation", "lasso_trace", "simulation"] {
+            assert_eq!(report.get(key), Some(&serde_json::Value::Null));
+        }
+    }
+}
+
+#[test]
+fn refusals_keep_tlc_spelling_and_one_error_prefix() {
+    for args in [
+        &["-workers", "0"][..],
+        &["-coverage", "1"],
+        &["-difftrace"],
+        &["-dumpTrace", "json", "ignored"],
+    ] {
+        let out = run(&[&["tlc"], args, &["Missing"]].concat());
+        assert_eq!(out.status.code(), Some(1));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.matches("Error: ").count(), 1, "{text}");
+        assert!(!text.contains("--"), "{text}");
+        if args[0] != "-workers" {
+            assert!(text.contains(args[0]), "{text}");
+        }
+    }
+}
+
+#[test]
+fn exception_frames_belong_to_the_check_that_raised_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"VARIABLE x
+Init == x = 0
+Next == x' = 1-x
+Div == 1 \div (1-x) > 0
+Fail == Assert(x = 0, "boom")
+ADiv == 1 \div (1-x') > 0
+AFail == Assert(x' = 0, "boom")
+LDiv == <>Div
+LFail == <>Fail
+IDiv == <>(1 \div x > 0)
+IFail == <>Assert(x # 0,"boom")"#;
+    for (cfg, exit, outer, inner) in [
+        ("INVARIANT Div", 76, "2111:1", "2179:0"),
+        ("INVARIANT Fail", 76, "2111:1", "2132:0"),
+        ("PROPERTY IDiv", 255, "1000:1", "2179:0"),
+        ("PROPERTY IFail", 255, "1000:1", "2132:0"),
+        ("CONSTRAINT Div", 255, "2179:1", "2121:1"),
+        ("CONSTRAINT Fail", 14, "2132:1", "2121:1"),
+        ("ACTION_CONSTRAINT ADiv", 255, "2179:1", "2121:1"),
+        ("ACTION_CONSTRAINT AFail", 14, "2132:1", "2121:1"),
+        ("PROPERTY LDiv", 255, "2103:1", "2179:1"),
+        ("PROPERTY LFail", 14, "2103:1", "2132:1"),
+    ] {
+        let spec = fixture(dir.path(), body, &format!("INIT Init NEXT Next {cfg}"));
+        let text = compare(&[&spec], exit);
+        assert!(
+            events(&text).windows(2).any(|pair| pair == [outer, inner]),
+            "{cfg}: {text}"
+        );
+        let problem = if cfg.ends_with("Div") {
+            r"The second argument of \div is 0."
+        } else {
+            "The first argument of Assert evaluated to FALSE"
+        };
+        assert!(
+            parse(&text)
+                .iter()
+                .any(|e| matches!(e,Event::Payload(line) if line.starts_with(problem))),
+            "{cfg}: {text}"
+        );
+    }
+}
+
+#[test]
+fn interrupted_recovery_shows_only_the_recovered_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture(
+        dir.path(),
+        r#"VARIABLE x
+Init == x = 0
+Next == x' \in {1,2} /\ (x'=1 \/ Assert(FALSE,"late"))
+Inv == x = 0"#,
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    let text = compare(&[&spec], 12);
+    assert_eq!(
+        &events(&text)[7..],
+        [
+            "2110:1", "2121:1", "2217:4", "1000:1", "2132:0", "2200:0", "2199:0", "2194:0",
+            "2186:0"
+        ]
+    );
+    assert!(text.contains("1: <Initial predicate>\nx = 0"));
+    assert!(text.contains("\"late\""));
 }

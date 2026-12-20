@@ -225,7 +225,9 @@ warpspec tlc -tool -userFile prints.txt MySpec
 warpspec tlc -help
 ```
 
-`-tool` frames messages with TLC's message codes. The final progress message and totals follow the verdict and any trace. `Print` and `PrintT` write outside the frames unless you give `-userFile FILE`. Each `-userFile` creates or truncates its file. Only the last file receives output.
+`-tool` frames messages with TLC's message codes. Both formats show progress before temporal checking. Only `-tool` adds a closing progress message before the totals. `Print` and `PrintT` write outside the frames unless you give `-userFile FILE`. Each `-userFile` creates or truncates its file. Only the last file receives output. The checker flushes it before it reports the verdict.
+
+Trace recovery and `ALIAS` can print values between states. A failed postcondition follows its own prints and the trace. It changes a passing exit to 10. An earlier violation keeps its exit code.
 
 The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` and `-seed` to select the fingerprint and seed, and `-maxSetSize` to limit enumerated sets. `-nowarning` suppresses warnings and keeps enumerating alternatives after the last variable is assigned. `-noGenerateSpecTE` and `-noGenerateSpecTEBin` also accept `-noTE` and `-noTEBin`. Use `--sound-symmetry-liveness` to check temporal properties over all states instead of symmetry orbits.
 

@@ -42,7 +42,7 @@ fn violated(r: Result<Report, Stop>) -> String {
 
 fn config_error(r: Result<Report, Stop>) -> String {
     match r {
-        Err(Stop::Config(m)) => m,
+        Err(Stop::Config(m) | Stop::ConstantCheck(m)) => m,
         other => panic!("expected a cfg error, got {other:?}"),
     }
 }
@@ -1458,7 +1458,7 @@ fn inv_error_on_init(name: &str) -> String {
                     ..
                 },
             ..
-        }) if invariant == "Inv" => message,
+        }) if invariant == "Inv" => message.to_string(),
         other => panic!("{name}: expected Inv to fail on an initial state, got {other:?}"),
     }
 }

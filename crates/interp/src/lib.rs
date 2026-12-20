@@ -73,10 +73,10 @@ pub use capability::{
     Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant,
 };
 pub use check::{
-    Cancel, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals,
-    InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters,
-    Printed, Progress, PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace,
-    UnderSymmetry, Verdict,
+    Cancel, CheckError, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep,
+    InitTotals, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER,
+    PossibleRegisters, PrintGroups, Printed, Progress, PropertyKind, Pruner, RecoveredTrace,
+    Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};

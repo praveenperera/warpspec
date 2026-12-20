@@ -8,7 +8,7 @@ use crate::{
         rustc,
     },
 };
-use std::{path::PathBuf, process::ExitCode};
+use std::process::ExitCode;
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim::{
@@ -34,11 +34,22 @@ enum Refusal {
 }
 
 impl Refusal {
-    fn stop(self) -> Stop {
+    fn stop(self, tlc: bool) -> Stop {
         let (kind, flag) = match self {
             Self::Search(f) => ("search mode", f),
             Self::Storage(f) => ("storage mode", f),
             Self::Feature(f) => ("option", f),
+        };
+        let flag = if tlc {
+            match flag {
+                "--checkpoint-interval" => "-checkpoint",
+                "--dump-dot" | "--dump-states" => "-dump",
+                "--dump-trace-json" | "--dump-trace-tla" => "-dumpTrace",
+                "--diff-trace" => "-difftrace",
+                _ => flag.strip_prefix('-').unwrap_or(flag),
+            }
+        } else {
+            flag
         };
         Stop::Unsupported(format!("{kind} {flag} is not supported"))
     }
@@ -139,12 +150,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
-            let mut stop = match reason {
-                Refusal::Search(flag) if output.tlc.is_some() => {
-                    Refusal::Search(flag.strip_prefix('-').unwrap_or(flag)).stop()
-                }
-                other => other.stop(),
-            };
+            let mut stop = reason.stop(output.tlc.is_some());
             if let Backend::Gpu { cuda } = r.backend {
                 stop = eligibility::mode_without_cpu(cuda, stop.message(), &mut output);
             }
@@ -171,8 +177,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                         &mut output,
                     ))
                 } else {
-                    Ok(report::Completion::Answer(Box::new(
-                        report::Answer::settled(done),
+                    Ok(report::Completion::Answer(report::Answer::Settled(
+                        Box::new(done),
                     )))
                 }
             }

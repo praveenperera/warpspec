@@ -1321,7 +1321,7 @@ Next == x' = x
     )
     .expect("NormFunSetRawCap checks");
     assert!(
-        matches!(&r.verdict, Verdict::Assumption { message } if message.contains("too many elements (>15)")),
+        matches!(&r.verdict, Verdict::Assumption { message, .. } if message.contains("too many elements (>15)")),
         "{:?}",
         r.verdict
     );
@@ -1343,7 +1343,7 @@ Next == x' = x
     )
     .expect("FoldBagLazyCount checks");
     assert!(
-        matches!(&r.verdict, Verdict::Assumption { message } if message.contains("hit first")),
+        matches!(&r.verdict, Verdict::Assumption { message, .. } if message.contains("hit first")),
         "{:?}",
         r.verdict
     );
@@ -2905,14 +2905,41 @@ Prop == <>((y = 1 /\ x = 5) => (1 \div (x - 5) = 0))
 ====
 "#;
     let earlier_parent_err_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
-    let e1 = check_temp(
+    let r1 = check_temp(
         "LiveEarlierParentErrBeforeLaterInv",
         earlier_parent_err_tla,
         earlier_parent_err_cfg,
         &o1,
         Limits::default(),
     )
-    .expect_err("earlier completed parent's liveness atom error must fire before later Inv");
+    .expect("the first tableau predicate is reached before the later invariant");
+    assert_eq!(
+        r1.verdict,
+        Verdict::LivenessError {
+            atom: "Prop: state predicate 0".into(),
+            error: warpspec_value::TlcError::Arithmetic(
+                warpspec_value::ArithmeticFault::DivisionByZero,
+                "The second argument of \\div is 0.".into(),
+            ),
+            stacked: true,
+        }
+    );
+    assert_eq!(
+        (
+            r1.stats.generated,
+            r1.stats.distinct,
+            r1.stats.queue,
+            r1.stats.depth
+        ),
+        (46, 46, 40, 2)
+    );
+    let trace = r1.trace.expect("trace to the failing parent");
+    let states = trace.json["trace"].as_array().unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0]["vars"]["x"], 5);
+    assert_eq!(states[0]["vars"]["y"], 0);
+
+    // the parallel flush cannot reconstruct the totals at the failing parent
     let e4 = check_temp(
         "LiveEarlierParentErrBeforeLaterInv",
         earlier_parent_err_tla,
@@ -2921,14 +2948,10 @@ Prop == <>((y = 1 /\ x = 5) => (1 \div (x - 5) = 0))
         Limits::default(),
     )
     .expect_err("earlier completed parent's liveness atom error must fire before later Inv (w4)");
-    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+    let Stop::Unsupported(m4) = e4 else {
         panic!("expected Unsupported liveness atom error");
     };
-    // one worker declines the tableau atom TLC may not reach, four decline it from the
-    // parallel flush: both on parent x = 5's error, before x = 35's Inv
-    for m in [&m1, &m4] {
-        assert!(m.contains("The second argument of \\div is 0."), "{m}");
-    }
+    assert!(m4.contains("The second argument of \\div is 0."), "{m4}");
 
     // 8a. Init ordering with tableau (`<>(...)`): TLC calls `TableauLiveChecker.addInitState`
     //     before initial-state invariants, so the tableau atom error fires first.
@@ -2956,9 +2979,11 @@ Prop == <>(1 \div x = 0)
             r.verdict,
             Verdict::InitTemporalError {
                 atom: "Prop: state predicate 0".into(),
-                message: "The second argument of \\div is 0.".into(),
+                error: warpspec_value::TlcError::Arithmetic(
+                    warpspec_value::ArithmeticFault::DivisionByZero,
+                    "The second argument of \\div is 0.".into()
+                ),
                 reported: Some(warpspec_interp::InitReported::Invariant("Inv".into())),
-                undefined: false,
                 totals: warpspec_interp::InitTotals::SoFar,
             },
             "{label}"
@@ -4188,7 +4213,7 @@ Next == UNCHANGED x
     )
     .expect("TLCGet(\"config\").sched evaluates to assumption error in BFS");
     assert!(
-        matches!(r.verdict, Verdict::Assumption { ref message } if message.contains("sched")),
+        matches!(r.verdict, Verdict::Assumption { ref message, .. } if message.contains("sched")),
         "{:?}",
         r.verdict
     );

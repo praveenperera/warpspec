@@ -23,7 +23,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use crate::action::LabelArgs;
 use crate::check::{Stop, UnderSymmetry, Verdict, permutations, stop};
-use crate::error::Fault;
+use crate::error::{Fault, TlcError};
 use crate::eval::{Binding, Ctx, Env, Machine};
 use crate::live::{Plan, PlanError, ResolvedProps, resolve_props};
 use crate::load::{CheckKind, ConstantTarget, FrozenProgram, Program, PropPart, SpecConstant};
@@ -187,7 +187,9 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
 }
 
 /// Evaluates ASSUMEs once the checker has finished temporal setup
-pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop> {
+pub(crate) fn check_assumptions(
+    m: &Machine<'_>,
+) -> Result<Option<(String, Option<TlcError>)>, Stop> {
     for (at, e) in &m.prog.plan.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
@@ -198,12 +200,14 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop>
                 format!("ASSUME at {at}: its value {s} is not a Boolean")
             }
             Err(f) if f.is_tlc_error() => {
-                m.messages.borrow_mut().exception = crate::error::TlcError::of(&f);
-                format!("ASSUME at {at}: {}", f.message())
+                return Ok(Some((
+                    format!("ASSUME at {at}: {}", f.message()),
+                    TlcError::of(&f),
+                )));
             }
             Err(u) => return Err(stop(u)),
         };
-        return Ok(Some(message));
+        return Ok(Some((message, None)));
     }
     Ok(None)
 }
@@ -215,7 +219,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
         match &c.target {
             ConstantTarget::Valued(shown) => {
-                return Err(Stop::Config(format!(
+                return Err(Stop::ConstantCheck(format!(
                     "The {} of {} is equal to {shown}",
                     kind.word(),
                     c.name
@@ -235,7 +239,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                 Ok(Some(v)) => {
                     let mut shown = String::new();
                     v.write_tla(&mut shown);
-                    return Err(Stop::Config(format!(
+                    return Err(Stop::ConstantCheck(format!(
                         "The {} of {} is equal to {shown}",
                         kind.word(),
                         c.name
@@ -333,9 +337,9 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
     m.diameter.set(Some(1));
     m.queue.set(crate::eval::Queue::Running);
     m.distinct.set(Some(0));
-    if let Some(message) = check_assumptions(m)? {
+    if let Some((message, error)) = check_assumptions(m)? {
         return Ok(Begun::Settled {
-            verdict: Verdict::Assumption { message },
+            verdict: Verdict::Assumption { message, error },
             under_symmetry,
         });
     }

@@ -429,11 +429,22 @@ fn begin<'run, C: RunGrant, T>(
     };
     let m = Machine::with_limits(prog, host.authority(), cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
-    let begun = run_startup(&m, &mut notes).map_err(|e| settle(&m, &limits, e));
-    if let Some(why) = m.memory.stopped() {
-        return Err(Stop::Memory(why));
-    }
-    let started = match begun? {
+    let begun = run_startup(&m, &mut notes);
+    let begun = match m.memory.stopped() {
+        Some(why) => Err(Stop::Memory(why)),
+        None => begun.map_err(|e| settle(&m, &limits, e)),
+    };
+    let started = match begun.map_err(|stop| {
+        let prints = m.prints.take();
+        if prints.is_empty() {
+            stop
+        } else {
+            Stop::Startup {
+                stop: Box::new(stop),
+                prints,
+            }
+        }
+    })? {
         Begun::Settled {
             verdict,
             under_symmetry,
@@ -597,7 +608,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 initial,
                 lookups,
             }) => {
-                self.m.messages.borrow_mut().init_end = Some(self.m.prints.borrow().len());
+                self.m.init_end.set(Some(self.m.prints.borrow().len()));
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;

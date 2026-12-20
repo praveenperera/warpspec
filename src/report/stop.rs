@@ -42,15 +42,22 @@ pub(super) fn show(
 ) -> ExitCode {
     let message = stop.message().to_owned();
     let (mut kind, mut reason, prints) = match stop {
+        Stop::Startup { stop, prints } => return show(output, *stop, prints, post),
         Stop::UnsupportedAfterStartup { startup, .. } => {
             (StopKind::Runner, Some("unsupported"), startup)
         }
         Stop::Unsupported(_) => (StopKind::Runner, Some("unsupported"), startup),
         Stop::MaybeEval(_) => (StopKind::Runner, Some("unsettled"), startup),
         Stop::Spec(_) => (StopKind::Spec, None, startup),
+        Stop::ConstantCheck(_) => {
+            if let Some(tlc) = &output.tlc {
+                return tlc.configuration(2230, &message, &startup);
+            }
+            (StopKind::Config, None, startup)
+        }
         Stop::MissingNext => {
             if let Some(tlc) = &output.tlc {
-                return tlc.missing_next(&message);
+                return tlc.configuration(2232, &message, &startup);
             }
             (StopKind::Config, None, startup)
         }

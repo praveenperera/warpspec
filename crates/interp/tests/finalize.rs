@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{CheckKind, Disposition, OutputEvent, ResolutionFailure};
 use warpspec_interp::{
-    FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome, Postconditions,
-    Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
+    CheckError, FinalReport, Limits, Options, PostconditionHeld, PostconditionOutcome,
+    Postconditions, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
 };
+use warpspec_value::{ArithmeticFault, TlcError};
 
 /// A directory of its own for the spec, removed when the test ends
 struct Dir(PathBuf);
@@ -359,8 +360,7 @@ fn a_postcondition_that_raises_reports_tlcs_error() {
         [(
             "Post",
             &PostconditionHeld::Failed {
-                message: "TLCGet(10) was undefined.".into(),
-                raised: RaisedKind::Core,
+                message: CheckError::Raised(TlcError::Eval("TLCGet(10) was undefined.".into())),
             }
         )]
     );
@@ -494,8 +494,10 @@ fn a_passing_check_never_looks_its_alias_up() {
 #[test]
 fn a_postcondition_whose_fold_raised_is_evaluated() {
     let failed = PostconditionHeld::Failed {
-        message: "The second argument of \\div is 0.".into(),
-        raised: RaisedKind::Module,
+        message: CheckError::Raised(TlcError::Arithmetic(
+            ArithmeticFault::DivisionByZero,
+            "The second argument of \\div is 0.".into(),
+        )),
     };
     let r = check(
         "FailingConstPost",
@@ -1303,8 +1305,8 @@ Post == TLCGet(\"distinct\")";
                     assert_eq!(got_name, name);
                     assert_eq!(at, expected_at, "{name}");
                     assert_eq!(
-                        message,
-                        &format!(
+                        message.to_string(),
+                        format!(
                             "TLC expected a boolean value, but did not find one. {expected_at}"
                         ),
                         "{name}"

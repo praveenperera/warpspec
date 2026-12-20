@@ -1,4 +1,5 @@
 //! TLC's message stream, emitted only after report finalization
+use crate::report::{Answer, Resolved};
 use std::{
     fmt::Display,
     fs::File,
@@ -8,15 +9,17 @@ use std::{
 };
 use warpspec_abi::{
     check_order::KeepCallStack,
+    finalization::OutputEvent,
     stop::StopKind,
     trace_recovery::{InvariantSite, TraceFailure},
 };
 use warpspec_interp::{
-    AfterAssigned, PostconditionHeld, PropertyKind, Stats, Trace, Verdict, print_text,
+    AfterAssigned, CheckError, Lasso, PostconditionHeld, PostconditionOutcome, PropertyKind, Stats,
+    Trace, Verdict, print_text,
 };
 use warpspec_interp::{
-    CheckMessages, InitCount, InitStep, InvariantErrorAt, NextCause, Replay, SymmetryLiveness,
-    TableauError, UnderSymmetry,
+    CheckMessages, InitCount, InitStep, InvariantErrorAt, Replay, SymmetryLiveness, TableauError,
+    UnderSymmetry,
 };
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{ArithmeticFault, TlcError};
@@ -64,23 +67,6 @@ pub(crate) struct Printer {
     orbits: bool,
     warn: bool,
     started: Instant,
-}
-
-pub(crate) struct Answer<'a> {
-    pub verdict: &'a Verdict,
-    pub stats: Option<&'a Stats>,
-    pub trace: Option<&'a Trace>,
-    pub prints: &'a [Vec<String>],
-    pub post_prints: usize,
-    pub post_failure: Option<&'a PostconditionHeld>,
-    pub replay_prints: &'a [Vec<String>],
-    pub startup_prints: usize,
-    pub init: Option<InitCount>,
-    pub messages: &'a CheckMessages,
-    pub notes: &'a [String],
-    pub under_symmetry: Option<&'a UnderSymmetry>,
-    pub message: &'a str,
-    pub code: u8,
 }
 
 impl Printer {
@@ -163,9 +149,14 @@ impl Printer {
         }
     }
 
-    pub(crate) fn missing_next(&self, message: &str) -> ExitCode {
+    pub(crate) fn configuration(&self, id: u16, message: &str, prints: &[Vec<String>]) -> ExitCode {
+        if let Err(e) = self.write_user(prints) {
+            self.stream.emit(1000, 1, e);
+            return self.finish(1);
+        }
         self.start(&[]);
-        self.stream.emit(2232, 1, message);
+        self.prints(prints);
+        self.stream.emit(id, 1, message);
         self.finish(StopKind::Config.exit_code())
     }
 
@@ -176,6 +167,9 @@ impl Printer {
     }
 
     pub(crate) fn stop(&self, kind: StopKind, message: &str, prints: &[Vec<String>]) -> ExitCode {
+        if kind == StopKind::Config {
+            return self.configuration(5002, message, prints);
+        }
         if let Err(e) = self.write_user(prints) {
             self.stream.emit(1000, 1, e);
             return self.finish(1);
@@ -190,297 +184,125 @@ impl Printer {
                     format_args!("Parsing or semantic analysis failed.\n{message}"),
                 );
             }
-            StopKind::Config => {
-                self.start(&[]);
-                self.stream.emit(5002, 1, message);
-            }
+
             _ => self.stream.emit(1000, 1, message),
         }
         self.finish(kind.exit_code())
     }
 
-    pub(crate) fn answer(&self, a: Answer<'_>) -> ExitCode {
+    pub(crate) fn answer(&self, resolved: &Resolved<'_>) -> ExitCode {
+        let a = resolved.answer;
         let s = self.stream;
-        let (before, post) = a.prints.split_at(a.prints.len() - a.post_prints);
-        let (startup, rest) = before.split_at(a.startup_prints);
-        let Some(states) = States::parse(&a) else {
+        let (messages, symmetry, startup, diagnostic) = match a {
+            Answer::Settled(r) => (
+                &r.messages,
+                r.under_symmetry.as_ref(),
+                r.prints.as_slice(),
+                &[][..],
+            ),
+            Answer::Finished(r) => {
+                let prints = r.report.print_groups();
+                (
+                    &r.report.messages,
+                    r.report.under_symmetry.as_ref(),
+                    prints.startup,
+                    prints.diagnostic,
+                )
+            }
+        };
+        let Some(states) = States::parse(a) else {
             return self.stop(
                 StopKind::Runner,
                 "cannot render the counterexample",
                 startup,
             );
         };
-        // a failed user log must not leave a successful result on stdout
-        if let Err(e) = self.write_user(a.prints.iter().chain(a.replay_prints)) {
+        if let Err(e) = self.write_user(a.prints().chain(diagnostic)) {
             s.emit(1000, 1, e);
             return self.finish(1);
         }
-        self.start(a.notes);
-        if self.warn {
-            if self.orbits && a.under_symmetry.is_some_and(|s| s.tableau.is_empty()) {
-                s.emit(2279, 3, "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.");
-            }
-            for property in &a.messages.state_properties {
-                s.emit(2255,3,format_args!("The formula {property} is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula {property} holds in all states of every behavior, use INVARIANT {property} instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula {property} changes it into a temporal formula, asserting that {property} holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details."));
-            }
-        }
-        if let Some(n) = a.messages.temporal {
-            s.emit(
-                2212,
-                0,
-                format_args!("Implied-temporal checking--satisfiability problem has {n} branches."),
-            );
-        }
+        self.start(&resolved.warnings);
+        self.warnings(messages, symmetry);
         self.prints(startup);
-        let fault = a.messages.exception.as_ref();
-        match a.verdict {
-            Verdict::Assumption { .. } => {
-                if let Some(f) = fault {
-                    s.nested(2105, "Evaluating assumption failed.\n", fault_code(f), f);
-                } else {
-                    s.emit(2104, 1, a.message);
-                }
-                return self.finish(a.code);
-            }
-            Verdict::SpecError { .. } | Verdict::Continued(_) => {
-                s.emit(1000, 1, a.message);
-                return self.finish(a.code);
-            }
-            Verdict::TemporalError { failure, .. } => {
-                s.tableau(failure);
-                return self.finish(a.code);
-            }
-            Verdict::Passed
-            | Verdict::NoNextAction
-            | Verdict::Violated { .. }
-            | Verdict::Deadlock
-            | Verdict::PropertyViolated { .. }
-            | Verdict::LivenessViolated { .. }
-            | Verdict::NextError { .. }
-            | Verdict::ActionPropertyError { .. }
-            | Verdict::InvariantError { .. }
-            | Verdict::InitError { .. }
-            | Verdict::InitPropertyError { .. }
-            | Verdict::InitTemporalError { .. }
-            | Verdict::LivenessError { .. } => s.emit(2189, 0, "Computing initial states..."),
-        }
-        let (initial, search) = rest.split_at(
-            a.messages
-                .init_end
-                .map_or(rest.len(), |end| end - a.startup_prints),
-        );
-        self.prints(initial);
-        if let Some(init) = a.init {
+        let Answer::Finished(r) = a else {
+            s.header(resolved, &states, None);
+            return self.finish(resolved.code);
+        };
+        let report = &r.report;
+        let groups = report.print_groups();
+        s.emit(2189, 0, "Computing initial states...");
+        self.prints(groups.initial);
+        if let Some(init) = report.stats.init {
             s.init(init);
         }
-        self.prints(search);
-        let failure = a.trace.and_then(Trace::failure);
-        let mut stack = None;
-        let tail;
-        match a.verdict {
-            Verdict::Passed => {
-                if let (Some(_), Some(stats)) = (a.messages.temporal, a.stats) {
-                    s.live(stats);
-                    s.live_done();
-                }
-                self.prints(post);
-                if a.code == 0 {
-                    s.emit(
-                        2193,
-                        0,
-                        "Model checking completed. No error has been found.",
-                    );
-                    tail = Tail::Success;
-                } else {
-                    let code = match a.post_failure {
-                        Some(PostconditionHeld::False) => 2404,
-                        Some(PostconditionHeld::Failed { .. }) => 2405,
-                        _ => 1000,
-                    };
-                    s.emit(code, 1, a.message);
-                    tail = Tail::PostError;
-                }
-            }
-            Verdict::NoNextAction => {
-                s.emit(2115, 1, a.message);
-                return self.finish(a.code);
-            }
-            Verdict::Violated { invariant }
-                if failure == Some(TraceFailure::Invariant(InvariantSite::InitialState)) =>
-            {
-                tail = Tail::Initial;
-                s.initial(2107, "Invariant", invariant, &states)
-            }
-            Verdict::Violated { .. } => {
-                s.emit(2110, 1, a.message);
-                tail = Tail::Behavior { outdegree: false };
-            }
-            Verdict::Deadlock => {
-                s.emit(2114, 1, a.message);
-                tail = Tail::Behavior { outdegree: false };
-            }
-            Verdict::PropertyViolated { kind, property } => match kind {
-                PropertyKind::Initial => {
-                    tail = Tail::Initial;
-                    s.initial(2108, "Property", property, &states)
-                }
-                PropertyKind::Action => {
-                    s.emit(
-                        2112,
-                        1,
-                        format_args!("Action property {property} is violated."),
-                    );
-                    tail = Tail::Behavior { outdegree: false };
-                }
-                PropertyKind::SafetyTemporal => {
-                    s.emit(2110, 1, format_args!("Invariant {property} is violated."));
-                    tail = Tail::Behavior { outdegree: false };
-                }
-            },
-            Verdict::LivenessViolated { property, lasso } => {
-                if let Some(stats) = a.stats {
-                    s.live(stats);
-                }
-                s.emit(
-                    2116,
-                    1,
-                    format_args!("Temporal property {property} was violated.\n"),
-                );
-                s.emit(
-                    2264,
-                    1,
-                    "The following behavior constitutes a counter-example:\n",
-                );
-                s.states(&states);
-                if lasso.cycle == 1 {
-                    s.emit(2218, 4, format_args!("{}: Stuttering", lasso.stem + 2));
-                } else if let Some(action) = lasso.json["back_to"]["action"].as_str() {
-                    s.emit(
-                        2122,
-                        4,
-                        format_args!("{}: Back to state: <{action}>\n", lasso.stem + 1),
-                    );
-                }
-                tail = Tail::Lasso;
-            }
-            Verdict::InvariantError {
-                invariant,
-                at: InvariantErrorAt::Successor(replay),
-                ..
-            } => {
-                s.emit(
-                    2111,
-                    1,
-                    format_args!("Evaluating invariant {invariant} failed.\n{}", a.message),
-                );
-                tail = Tail::Behavior {
-                    outdegree: *replay == Replay::Quiet,
-                };
-            }
-            Verdict::NextError {
-                cause,
-                keep_call_stack,
-                ..
-            }
-            | Verdict::ActionPropertyError {
-                cause,
-                keep_call_stack,
-                ..
-            } => {
-                let code = fault.map_or_else(|| next_code(*cause), fault_code);
-                if let Verdict::ActionPropertyError { property, .. } = a.verdict {
-                    s.nested(
-                        2113,
-                        &format!("Evaluating action property {property} failed.\n"),
-                        code,
-                        a.message,
-                    );
-                } else {
-                    s.emit(code, 1, a.message);
-                }
-                tail = Tail::Behavior { outdegree: false };
-                if *keep_call_stack == KeepCallStack::Kept && *cause != NextCause::Incomplete {
-                    stack = Some(if code == 1000 { 2147 } else { 2103 });
-                }
-            }
-            Verdict::InitError {
-                at: InitStep::Incomplete,
-                ..
-            } => {
-                tail = Tail::Initial;
-                s.emit(2102, 1, a.message)
-            }
-            Verdict::InitError {
-                at: InitStep::Unprintable,
-                ..
-            } => {
-                tail = Tail::Initial;
-                s.emit(1000, 1, a.message)
-            }
-            Verdict::InitError { .. }
-            | Verdict::InvariantError {
-                at: InvariantErrorAt::Initial(_),
-                ..
-            }
-            | Verdict::InitPropertyError { .. } => {
-                if let Some(f) = fault {
-                    s.nested(1000, "", fault_code(f), f);
-                } else {
-                    s.emit(1000, 1, a.message);
-                }
-                tail = Tail::Initial;
-                stack = Some(2103);
-            }
-            Verdict::InitTemporalError { undefined, .. } => {
-                tail = Tail::Initial;
-                s.emit(if *undefined { 2280 } else { 1000 }, 1, a.message)
-            }
-            Verdict::LivenessError { atom, raised } => {
-                s.emit(
-                    if *raised == warpspec_abi::RaisedKind::Assert {
-                        2132
-                    } else {
-                        1000
-                    },
-                    1,
-                    format_args!("Evaluating temporal predicate {atom} failed."),
-                );
-                tail = Tail::Behavior { outdegree: false };
-            }
-            Verdict::Assumption { .. }
-            | Verdict::SpecError { .. }
-            | Verdict::TemporalError { .. }
-            | Verdict::Continued(_) => unreachable!("startup returned before Init"),
-        }
-        match tail {
-            Tail::Behavior { .. } => {
-                if a.trace.is_some() {
-                    s.emit(2121, 1, "The behavior up to this point is:");
-                    s.states(&states);
-                }
-                self.prints(post);
-            }
-            Tail::Lasso => {
-                self.prints(post);
+        self.prints(groups.search);
+        let trace = report.trace.as_ref();
+        let verdict = &report.verdict;
+        let temporal = messages.temporal.is_some()
+            && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. });
+        if temporal {
+            s.live(&report.stats);
+            if matches!(verdict, Verdict::Passed) {
                 s.live_done();
             }
-            Tail::Initial => self.prints(post),
-            Tail::Success | Tail::PostError => {}
         }
-        self.prints(a.replay_prints);
-        if let Some(code) = stack {
+        let mut rows = states.0.iter().peekable();
+        let mut checks = [].iter();
+        for event in a.events() {
+            match event {
+                OutputEvent::Header => s.header(resolved, &states, trace),
+                OutputEvent::Behavior => s.emit(2121, 1, "The behavior up to this point is:"),
+                OutputEvent::Print(values) => self.prints(std::slice::from_ref(values)),
+                OutputEvent::Row => {
+                    let row = rows.next().expect("recorded display row");
+                    if !matches!(
+                        trace.and_then(Trace::failure),
+                        Some(
+                            TraceFailure::Invariant(InvariantSite::InitialState)
+                                | TraceFailure::InitialProperty
+                        )
+                    ) {
+                        s.state(row);
+                    }
+                    if rows.peek().is_none()
+                        && let Verdict::LivenessViolated { lasso, .. } = verdict
+                    {
+                        s.close_loop(lasso);
+                    }
+                }
+                OutputEvent::Interrupted => {
+                    if let Some(error) = trace
+                        .and_then(|t| t.recovery.as_ref())
+                        .and_then(|r| r.rebuild_error.as_ref())
+                    {
+                        s.unexpected(fault_code(error), error);
+                    } else {
+                        s.emit(1000, 1, "TLC could not recover the next state.");
+                    }
+                }
+                OutputEvent::Checking => checks = a.checks().iter(),
+                OutputEvent::Checked => s.checked(checks.next().expect("recorded check outcome")),
+            }
+        }
+        if let Some(why) = resolved.resolution_error() {
+            s.emit(1000, 1, why);
+        }
+        if matches!(verdict, Verdict::LivenessViolated { .. }) {
+            s.live_done();
+        }
+        if resolved.code == 0 {
             s.emit(
-                code,
-                1,
-                if code == 2147 {
-                    "TLC was unable to fingerprint."
-                } else {
-                    "The error occurred when TLC was evaluating the nested expressions."
-                },
+                2193,
+                0,
+                "Model checking completed. No error has been found.",
             );
         }
-        if let Some(stats) = a.stats {
-            s.progress(stats);
+        self.prints(diagnostic);
+        s.stack(verdict);
+        if let Some(stats) = &resolved.stats {
+            if s.0 {
+                s.progress(stats);
+            }
             s.emit(2199, 0, totals(stats));
             s.emit(
                 2194,
@@ -490,25 +312,248 @@ impl Printer {
                     stats.depth
                 ),
             );
-            if matches!(tail, Tail::Success | Tail::Behavior { outdegree: true })
-                && stats.distinct > 0
+            if stats.distinct > 0
+                && (resolved.code == 0
+                    || matches!(
+                        verdict,
+                        Verdict::LivenessError { .. }
+                            | Verdict::InvariantError {
+                                at: InvariantErrorAt::Successor(Replay::Quiet),
+                                ..
+                            }
+                    ))
             {
                 s.emit(2268, 0, "Outdegree statistics are unavailable.");
             }
         }
-        self.finish(a.code)
+        self.finish(resolved.code)
+    }
+
+    fn warnings(&self, messages: &CheckMessages, symmetry: Option<&UnderSymmetry>) {
+        let s = self.stream;
+        if self.warn {
+            if self.orbits && symmetry.is_some_and(|s| s.tableau.is_empty()) {
+                s.emit(2279, 3, "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.");
+            }
+            for property in &messages.state_properties {
+                s.emit(2255,3,format_args!("The formula {property} is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula {property} holds in all states of every behavior, use INVARIANT {property} instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula {property} changes it into a temporal formula, asserting that {property} holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details."));
+            }
+        }
+        if let Some(n) = messages.temporal {
+            s.emit(
+                2212,
+                0,
+                format_args!("Implied-temporal checking--satisfiability problem has {n} branches."),
+            );
+        }
     }
 }
 
-// TLC runs the finalizer after a counterexample but before announcing success
-enum Tail {
-    Initial,
-    Behavior { outdegree: bool },
-    Lasso,
-    Success,
-    PostError,
+impl Stream {
+    fn header(self, resolved: &Resolved<'_>, states: &States, trace: Option<&Trace>) {
+        let message = &resolved.message;
+        match resolved.answer.verdict() {
+            Verdict::Assumption {
+                error: Some(error), ..
+            } => self.nested(
+                2105,
+                "Evaluating assumption failed.\n",
+                fault_code(error),
+                error,
+            ),
+            Verdict::Assumption { error: None, .. } => self.emit(2104, 1, message),
+            Verdict::SpecError { .. } => self.emit(1000, 1, message),
+            Verdict::TemporalError { failure, .. } => self.tableau(failure),
+            Verdict::NoNextAction => self.emit(2115, 1, message),
+            Verdict::Violated { invariant }
+                if trace.and_then(Trace::failure)
+                    == Some(TraceFailure::Invariant(InvariantSite::InitialState)) =>
+            {
+                self.initial(2107, "Invariant", invariant, states)
+            }
+            Verdict::Violated { .. } => self.emit(2110, 1, message),
+            Verdict::Deadlock => self.emit(2114, 1, message),
+            Verdict::PropertyViolated { kind, property } => match kind {
+                PropertyKind::Initial => self.initial(2108, "Property", property, states),
+                PropertyKind::Action => self.emit(
+                    2112,
+                    1,
+                    format_args!("Action property {property} is violated."),
+                ),
+                PropertyKind::SafetyTemporal => {
+                    self.emit(2110, 1, format_args!("Invariant {property} is violated."))
+                }
+            },
+            Verdict::LivenessViolated { property, .. } => {
+                self.emit(
+                    2116,
+                    1,
+                    format_args!("Temporal property {property} was violated.\n"),
+                );
+                self.emit(
+                    2264,
+                    1,
+                    "The following behavior constitutes a counter-example:\n",
+                );
+            }
+            Verdict::InvariantError {
+                invariant,
+                at: InvariantErrorAt::Successor(_),
+                message,
+            } => self.nested(
+                2111,
+                &format!("Evaluating invariant {invariant} failed.\n"),
+                check_code(message),
+                message,
+            ),
+            Verdict::ActionPropertyError {
+                property, message, ..
+            } => self.nested(
+                2113,
+                &format!("Evaluating action property {property} failed.\n"),
+                check_code(message),
+                message,
+            ),
+            Verdict::NextError { message, .. } => self.emit(check_code(message), 1, message),
+            Verdict::InitError {
+                at: InitStep::Incomplete,
+                ..
+            } => {
+                let state = &states.0[0].variables;
+                self.emit(
+                    2102,
+                    1,
+                    format_args!("{message}\nWhile working on the initial state:\n{state}\n"),
+                );
+            }
+            Verdict::InitError { message, .. }
+            | Verdict::InvariantError {
+                at: InvariantErrorAt::Initial(_),
+                message,
+                ..
+            }
+            | Verdict::InitPropertyError { message, .. } => {
+                self.nested(1000, "", check_code(message), message)
+            }
+            Verdict::InitTemporalError { error, .. } => match error {
+                TlcError::Undefined(_) => self.emit(fault_code(error), 1, error),
+                _ => self.nested(1000, "", fault_code(error), error),
+            },
+            Verdict::LivenessError { error, stacked, .. } => {
+                if *stacked {
+                    self.emit(
+                        2103,
+                        1,
+                        "The error occurred when TLC was evaluating the nested expressions.",
+                    );
+                }
+                self.emit(
+                    fault_code(error),
+                    1,
+                    match error {
+                        TlcError::Assert(_) => "The first argument of Assert evaluated to FALSE.",
+                        other => other.message(),
+                    },
+                );
+            }
+            Verdict::Passed | Verdict::Continued(_) => unreachable!("no failure header"),
+        }
+    }
+
+    fn stack(self, verdict: &Verdict) {
+        let code = match verdict {
+            Verdict::NextError {
+                message,
+                keep_call_stack: KeepCallStack::Kept,
+                ..
+            }
+            | Verdict::ActionPropertyError {
+                message,
+                keep_call_stack: KeepCallStack::Kept,
+                ..
+            } => match check_code(message) {
+                2109 => return,
+                1000 => 2147,
+                _ => 2103,
+            },
+            Verdict::InitError {
+                at: InitStep::Predicate | InitStep::State(_),
+                ..
+            }
+            | Verdict::InvariantError {
+                at: InvariantErrorAt::Initial(_),
+                ..
+            }
+            | Verdict::InitPropertyError { .. } => 2103,
+            Verdict::Passed
+            | Verdict::NoNextAction
+            | Verdict::Deadlock
+            | Verdict::Violated { .. }
+            | Verdict::PropertyViolated { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::Continued(_)
+            | Verdict::InvariantError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::NextError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::InitTemporalError { .. } => return,
+        };
+        self.emit(
+            code,
+            1,
+            if code == 2147 {
+                "TLC was unable to fingerprint."
+            } else {
+                "The error occurred when TLC was evaluating the nested expressions."
+            },
+        );
+    }
+
+    fn checked(self, p: &PostconditionOutcome) {
+        match &p.held {
+            PostconditionHeld::True => {}
+            PostconditionHeld::False => self.emit(
+                2404,
+                1,
+                format_args!("Postcondition {} at {} is false.", p.name, p.at),
+            ),
+            PostconditionHeld::Failed { message, .. } => self.nested(
+                2405,
+                &format!("Evaluating postcondition {} at {} failed.\n", p.name, p.at),
+                check_code(message),
+                message,
+            ),
+            PostconditionHeld::Refused(_) => unreachable!("refusal stopped publication"),
+        }
+    }
+    fn close_loop(self, lasso: &Lasso) {
+        if lasso.cycle == 1 {
+            self.emit(2218, 4, format_args!("{}: Stuttering", lasso.stem + 2));
+        } else if let Some(action) = lasso.json["back_to"]["action"].as_str() {
+            if self.0 {
+                self.emit(
+                    2122,
+                    4,
+                    format_args!("{}: Back to state: <{action}>\n", lasso.stem + 1),
+                );
+            } else {
+                println!("Back to state {}: <{action}>\n", lasso.stem + 1);
+            }
+        }
+    }
 }
 
+fn check_code(message: &CheckError) -> u16 {
+    match message {
+        CheckError::Raised(error) => fault_code(error),
+        CheckError::Incomplete(_) => 2109,
+        CheckError::NonBoolean(_) | CheckError::Unprintable(_) => 1000,
+    }
+}
 fn fault_code(f: &TlcError) -> u16 {
     match f {
         TlcError::Assert(_) => 2132,
@@ -520,20 +565,6 @@ fn fault_code(f: &TlcError) -> u16 {
         TlcError::Eval(_) | TlcError::Method(_) | TlcError::Sourced(_) | TlcError::Module(_) => {
             1000
         }
-    }
-}
-
-fn next_code(cause: NextCause) -> u16 {
-    match cause {
-        NextCause::Assert | NextCause::ConstraintAssert(_) => 2132,
-        NextCause::Overflow | NextCause::ConstraintOverflow(_) => 2178,
-        NextCause::Incomplete => 2109,
-        NextCause::Eval
-        | NextCause::ConstraintEval(_)
-        | NextCause::ConstraintNotBoolean(_)
-        | NextCause::Composed
-        | NextCause::Module
-        | NextCause::ConstraintModule(_) => 1000,
     }
 }
 
@@ -551,6 +582,9 @@ impl Stream {
             self.emit(id, 1, format_args!("{prefix}{message}"));
         }
     }
+    fn unexpected(self, code: u16, error: impl Display) {
+        self.nested(1000,"TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: ",code,error);
+    }
     fn tableau(self, failure: &TableauError) {
         let code = match failure {
             TableauError::NotBoolean(_) => 2215,
@@ -558,7 +592,7 @@ impl Stream {
             TableauError::StackOverflow => 1005,
             TableauError::CannotHandleFormula(_) => 2213,
             TableauError::Eval(_) => 1000,
-            TableauError::DivisionByZero => return self.nested(1000, "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: ",2179,failure),
+            TableauError::DivisionByZero => return self.unexpected(2179, failure),
         };
         self.emit(code, 1, failure);
     }
@@ -610,15 +644,15 @@ impl Stream {
             ),
         );
     }
-    fn states(self, states: &States) {
-        for State {
+    fn state(
+        self,
+        State {
             number,
             action,
             variables,
-        } in &states.0
-        {
-            self.emit(2217, 4, format_args!("{number}: <{action}>\n{variables}\n"));
-        }
+        }: &State,
+    ) {
+        self.emit(2217, 4, format_args!("{number}: <{action}>\n{variables}\n"));
     }
 }
 
@@ -630,7 +664,7 @@ struct State<'a> {
 struct States<'a>(Vec<State<'a>>);
 impl<'a> States<'a> {
     // read structured rows, never state boundaries inferred from user text
-    fn parse(answer: &Answer<'a>) -> Option<Self> {
+    fn parse(answer: &'a Answer) -> Option<Self> {
         let mut rows = Vec::new();
         let mut extend = |value: &'a serde_json::Value| {
             for row in value.as_array()? {
@@ -651,17 +685,23 @@ impl<'a> States<'a> {
             }
             Some(())
         };
-        if let Verdict::LivenessViolated { lasso, .. } = answer.verdict {
+        if let Verdict::LivenessViolated { lasso, .. } = answer.verdict() {
             extend(&lasso.json["stem"])?;
             extend(&lasso.json["cycle"])?;
-        } else if let Some(t) = answer.trace {
+        } else if let Answer::Finished(r) = answer
+            && let Some(t) = &r.report.trace
+        {
             extend(&t.json["trace"])?;
         }
         if rows.is_empty()
             && matches!(
-                answer.verdict,
+                answer.verdict(),
                 Verdict::Violated { .. }
                     | Verdict::PropertyViolated { .. }
+                    | Verdict::InitError {
+                        at: InitStep::Incomplete,
+                        ..
+                    }
                     | Verdict::Deadlock
                     | Verdict::LivenessViolated { .. }
             )

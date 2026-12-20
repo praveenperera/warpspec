@@ -40,7 +40,7 @@ use crate::list::List;
 use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
 use crate::load::{OnFull, Program};
 use crate::memory::{BudgetedTable, BudgetedVec};
-use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SuccEntry};
+use crate::par::{self, InvResult, ParPool, SendFault, SuccEntry};
 use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
@@ -128,6 +128,79 @@ struct Diagnostic<'a> {
     stack: Replay,
 }
 
+/// A failure and its original TLC exception, when evaluation raised one
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckError {
+    /// Evaluation raised this exception
+    Raised(TlcError),
+    /// A predicate returned a value other than TRUE or FALSE
+    NonBoolean(String),
+    /// A state was missing one or more assignments
+    Incomplete(String),
+    /// TLC could not print a value it tried to fingerprint
+    Unprintable(String),
+}
+
+impl CheckError {
+    pub(crate) fn raised(f: Fault) -> R<Self> {
+        f.into_deferred()
+            .map(Self::Raised)
+            .map_err(|r| r.into_fault())
+    }
+
+    pub(crate) fn generation(f: Fault, partial: bool, composed: bool) -> R<(Self, NextCause)> {
+        let error = f.into_deferred().map_err(|r| r.into_fault())?;
+        let cause = match error {
+            TlcError::Eval(_)
+            | TlcError::Method(_)
+            | TlcError::Sourced(_)
+            | TlcError::Undefined(_) => {
+                if partial {
+                    return Ok((Self::Incomplete(error.to_string()), NextCause::Incomplete));
+                }
+                NextCause::Eval
+            }
+            TlcError::Module(_) | TlcError::Arithmetic(..) if composed => NextCause::Composed,
+            TlcError::Module(_) | TlcError::Arithmetic(..) => NextCause::Module,
+            TlcError::Overflow(_) => NextCause::Overflow,
+            TlcError::Assert(_) => NextCause::Assert,
+        };
+        Ok((Self::Raised(error), cause))
+    }
+
+    pub(crate) fn constraint(f: Fault, by: Pruner) -> R<(Self, NextCause)> {
+        let error = f.into_deferred().map_err(|r| r.into_fault())?;
+        let cause = match error {
+            TlcError::Eval(_)
+            | TlcError::Method(_)
+            | TlcError::Sourced(_)
+            | TlcError::Undefined(_) => NextCause::ConstraintEval(by),
+            TlcError::Module(_) | TlcError::Arithmetic(..) => NextCause::ConstraintModule(by),
+            TlcError::Overflow(_) => NextCause::ConstraintOverflow(by),
+            TlcError::Assert(_) => NextCause::ConstraintAssert(by),
+        };
+        Ok((Self::Raised(error), cause))
+    }
+}
+
+impl std::ops::Deref for CheckError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Raised(error) => error.message(),
+            Self::NonBoolean(message) | Self::Incomplete(message) | Self::Unprintable(message) => {
+                message
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
 /// How a search ended
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
@@ -142,7 +215,7 @@ pub enum Verdict {
     /// later one, which TLC tells apart by its exit code
     InvariantError {
         invariant: String,
-        message: String,
+        message: CheckError,
         at: InvariantErrorAt,
     },
     Deadlock,
@@ -154,7 +227,7 @@ pub enum Verdict {
     /// Computing a successor raised an error TLC raises too, in the named action
     NextError {
         action: Option<String>,
-        message: String,
+        message: CheckError,
         cause: NextCause,
         /// Whether TLC's liveness step on the state it was expanding left its replay of the
         /// state to run, which decides the exit
@@ -169,17 +242,19 @@ pub enum Verdict {
     /// stops there, exiting 14 for a false Assert and 255 for another
     LivenessError {
         atom: String,
-        raised: RaisedKind,
+        error: TlcError,
+        stacked: bool,
     },
     /// Computing the initial states raised an error TLC raises too
     InitError {
-        message: String,
+        message: CheckError,
         /// What raised it, which decides whether the search's totals are TLC's
         at: InitStep,
     },
     /// An ASSUME is false or fails to evaluate, in TLC's words
     Assumption {
         message: String,
+        error: Option<TlcError>,
     },
     /// A temporal PROPERTY fails on the behavior the lasso shows
     LivenessViolated {
@@ -191,7 +266,7 @@ pub enum Verdict {
     /// an invariant's error does; TLC prints no state with it
     InitPropertyError {
         atom: String,
-        message: String,
+        message: CheckError,
         totals: InitTotals,
     },
     /// Evaluating a temporal PROPERTY's state predicate, the named atom, on an initial state
@@ -200,9 +275,8 @@ pub enum Verdict {
     /// on the second pass
     InitTemporalError {
         atom: String,
-        message: String,
+        error: TlcError,
         reported: Option<InitReported>,
-        undefined: bool,
         totals: InitTotals,
     },
     /// Evaluating a `[][A]_v` conjunct of a PROPERTY on a step raised an error, which TLC
@@ -210,7 +284,7 @@ pub enum Verdict {
     /// unless the liveness step cleared `keep_call_stack`)
     ActionPropertyError {
         property: String,
-        message: String,
+        message: CheckError,
         cause: NextCause,
         keep_call_stack: KeepCallStack,
     },
@@ -258,12 +332,8 @@ pub enum InvariantErrorAt {
 pub use warpspec_abi::check_order::ReplayOutcome as Replay;
 
 enum InitReplay {
-    Evaluation(Fault),
-    Live {
-        atom: String,
-        message: String,
-        raised: Raised,
-    },
+    Evaluation(TlcError),
+    Live { atom: String, error: TlcError },
 }
 
 /// A false check TLC reports during its second pass over Init after a temporal state
@@ -548,7 +618,7 @@ pub struct RecoveredTrace {
     pub decided: tr::DecidedRecovery,
     /// The error TLC raises evaluating the last step's action again, exactly where the
     /// recovery fails like TLC with an evaluation fault
-    pub rebuild_error: Option<String>,
+    pub rebuild_error: Option<TlcError>,
 }
 
 /// A counterexample: TLC's text, and the runner's JSON (`violation` and `trace`)
@@ -578,10 +648,6 @@ pub struct CheckMessages {
     pub state_properties: Vec<String>,
     /// Number of temporal solutions, absent without temporal checking
     pub temporal: Option<usize>,
-    /// The first print after Init, absent when the run never finished Init
-    pub init_end: Option<usize>,
-    /// The original evaluation error before its exception class was reduced to an exit code
-    pub exception: Option<TlcError>,
 }
 
 /// A finished check
@@ -601,6 +667,7 @@ pub struct Report {
     pub prints: Vec<Vec<String>>,
     /// How many of `prints`, from the first, startup made before Init
     pub startup_prints: usize,
+    init_end: Option<usize>,
     /// How the cfg's checks were read, as the generator notes them
     pub notes: Vec<String>,
     /// Whether the check wrote a file or started a process, as the startup definitions and
@@ -653,9 +720,45 @@ pub const POSSIBLE_REGISTER: &str = "s:_possible";
 
 pub use warpspec_sema::startup::UnderSymmetry;
 
+/// Values printed by each part of the check, before and after finalization
+pub struct PrintGroups<'a> {
+    /// Startup definitions and assumptions
+    pub startup: &'a [Vec<String>],
+    /// Initial state generation and checks
+    pub initial: &'a [Vec<String>],
+    /// Exploration before trace recovery
+    pub search: &'a [Vec<String>],
+    /// Diagnostic replay after the finalizers, excluded from JSON search output
+    pub diagnostic: &'a [Vec<String>],
+}
+
+impl Report {
+    /// The run's output grouped where the interpreter changed stages
+    pub fn print_groups(&self) -> PrintGroups<'_> {
+        let end = self.init_end.unwrap_or(self.prints.len());
+        PrintGroups {
+            startup: &self.prints[..self.startup_prints],
+            initial: &self.prints[self.startup_prints..end],
+            search: &self.prints[end..],
+            diagnostic: match &self.init_diagnostic {
+                Some(
+                    InitDiagnostic::Predicate { prints, .. }
+                    | InitDiagnostic::Evaluation { prints, .. },
+                ) => prints,
+                Some(InitDiagnostic::Fingerprint { .. }) | None => &self.stack_prints,
+            },
+        }
+    }
+}
+
 /// Why a check did not finish here
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
+    /// Startup failed after printing values, before the run could hand its machine to the caller
+    Startup {
+        stop: Box<Stop>,
+        prints: Vec<Vec<String>>,
+    },
     /// The search passed a limit
     Limit(String),
     /// The spec met a possible TLC evaluation error in an operation whose eagerness or order
@@ -679,6 +782,8 @@ pub enum Stop {
     ConfigFile(warpspec_syntax::cfg::ErrorKind, String),
     /// The checks require a next-state predicate the configuration omitted
     MissingNext,
+    /// A configured constant check evaluated to a value other than TRUE
+    ConstantCheck(String),
     /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
     /// table of that many slots fills, with what it printed before then
     TableFull(Printed),
@@ -701,11 +806,13 @@ impl Stop {
     /// What it says
     pub fn message(&self) -> &str {
         match self {
+            Stop::Startup { stop, .. } => stop.message(),
             Stop::Limit(m)
             | Stop::MaybeEval(m)
             | Stop::Unsupported(m)
             | Stop::Spec(m)
             | Stop::Config(m)
+            | Stop::ConstantCheck(m)
             | Stop::ConfigFile(_, m)
             | Stop::Memory(m) => m,
             Stop::UnsupportedAfterStartup { why, .. } => why,
@@ -740,25 +847,21 @@ struct Node {
 }
 
 /// How a state fails an invariant
+#[derive(Clone, Debug)]
 pub(crate) enum Breach {
     /// The invariant is FALSE there
     False,
     /// Evaluating it raised an error TLC raises too
-    Error { message: String, raised: Raised },
+    Error { message: CheckError, raised: Raised },
 }
 
 impl Breach {
-    fn raised(m: &Machine<'_>, f: Fault) -> R<Self> {
+    pub(crate) fn raised(f: Fault) -> R<Self> {
         let Some(raised) = Raised::of(&f) else {
             return Err(f);
         };
-        // the diagnostic replay must not replace the original exception
-        let mut messages = m.messages.borrow_mut();
-        if messages.exception.is_none() {
-            messages.exception = TlcError::of(&f);
-        }
         Ok(Self::Error {
-            message: f.to_string(),
+            message: CheckError::raised(f)?,
             raised,
         })
     }
@@ -963,14 +1066,14 @@ pub(crate) fn first_invariant<'p>(
             Ok(Value::Bool(true)) => continue,
             Ok(Value::Bool(false)) => Breach::False,
             Ok(v) => Breach::Error {
-                message: format!(
+                message: CheckError::NonBoolean(format!(
                     "The invariant {} is not a Boolean: it is a {}",
                     inv.name,
                     v.describe()
-                ),
+                )),
                 raised: Raised::NotBoolean,
             },
-            Err(f) => Breach::raised(m, f)?,
+            Err(f) => Breach::raised(f)?,
         };
         return Ok(Some((k, breach)));
     }
@@ -1915,6 +2018,7 @@ pub(crate) fn conclude<T>(
         stats,
         trace,
         startup_prints: m.startup_prints(),
+        init_end: m.init_end.get(),
         prints: m.prints.take(),
         notes,
         changed_world: m.changed_world.get(),
@@ -2875,13 +2979,6 @@ enum ParStep {
     FallbackSeq,
 }
 
-fn send_breach_to_breach(sb: SendBreach) -> Breach {
-    match sb {
-        SendBreach::False => Breach::False,
-        SendBreach::Error { message, raised } => Breach::Error { message, raised },
-    }
-}
-
 /// The failure that stops the search, met in TLC's order: a single worker's, which expands
 /// the states in the order it found them and checks each successor as it generates it
 enum Failure {
@@ -2897,7 +2994,7 @@ enum Failure {
     InitPropertyError {
         k: usize,
         at: At,
-        message: String,
+        message: CheckError,
         raised: Raised,
     },
     /// Evaluating the `[][A]_v` action property at this index into `prog.action_props` raised
@@ -2905,14 +3002,15 @@ enum Failure {
     ActionPropertyError {
         k: usize,
         at: At,
-        message: String,
+        message: CheckError,
         raised: Raised,
     },
     /// TLC's liveness step on kept state `from` raised an error evaluating `atom`
     Liveness {
         from: u32,
         atom: String,
-        raised: Raised,
+        error: TlcError,
+        stacked: bool,
     },
 }
 
@@ -2956,7 +3054,11 @@ enum LiveStep {
     Quiet,
     /// An atom it evaluates whatever the others give raises, the first tier 0 met, and no
     /// error it may raise first exits apart
-    Raised { atom: String, raised: Raised },
+    Raised {
+        atom: String,
+        error: TlcError,
+        stacked: bool,
+    },
 }
 
 /// Computing the successors of kept state `from` failed
@@ -2964,7 +3066,7 @@ struct Broken {
     from: u32,
     /// The action TLC names it in
     action: Option<Rc<str>>,
-    message: String,
+    message: CheckError,
     cause: NextCause,
     /// The successor TLC traces after `from`, `None` where Next left a variable unassigned,
     /// with its action; none for an error evaluating Next itself
@@ -2978,17 +3080,13 @@ enum Initial {
     /// The failure that stops the search there, if any
     Checked(Option<Failure>),
     /// An error TLC raises checking it, in TLC's words, and its kind
-    Raised(String, Raised),
+    Raised(CheckError, Raised),
     /// An error fingerprinting a state whose variable holds an unsorted set enumeration that
     /// TLC also fails to print (`errState.toString()` throws uncaught, exit 255)
     Unprintable(String),
     /// An error evaluating a temporal PROPERTY's tableau state predicate on this initial state
     /// (`LiveCheck.addInitState`), which triggers TLC's second pass over Init
-    LiveError {
-        atom: String,
-        message: String,
-        raised: Raised,
-    },
+    LiveError { atom: String, error: TlcError },
 }
 
 /// How a successor fares with the CONSTRAINTs and ACTION_CONSTRAINTs
@@ -3126,7 +3224,7 @@ impl<'p> Machine<'p> {
                         p.property
                     )));
                 }
-                Err(f) => Breach::raised(self.m, f)?,
+                Err(f) => Breach::raised(f)?,
             };
             return Ok(Some((k, breach)));
         }
@@ -3154,7 +3252,7 @@ impl<'p> Machine<'p> {
                         prop.name
                     )));
                 }
-                Err(f) => Breach::raised(self.m, f)?,
+                Err(f) => Breach::raised(f)?,
             };
             return Ok(Some((k, breach)));
         }
@@ -3485,13 +3583,13 @@ impl<'m, 'p> Search<'m, 'p> {
             gave_up: false,
         });
         // an error checking an initial state, kept apart from one evaluating Init itself
-        let mut checking: Option<(String, Raised)> = None;
+        let mut checking: Option<(CheckError, Raised)> = None;
         // an error fingerprinting an initial state whose variable holds an unsorted set that
         // TLC also fails to print (uncaught RuntimeException, exit 255, no totals)
         let mut unprintable: Option<String> = None;
         // an error evaluating a temporal PROPERTY's tableau state predicate during Init
         // (`LiveCheck.addInitState`), which triggers TLC's second pass over Init
-        let mut live_init_err: Option<(String, String, Raised)> = None;
+        let mut live_init_err: Option<(String, TlcError)> = None;
         // past an error checking an initial state whose totals may count every initial
         // state, Init's states counted so far, which are only counted from there
         let mut past: Option<u64> = None;
@@ -3522,7 +3620,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let checked = match this.initial(t, level, hold) {
                     Ok(c) => c,
                     Err(f) => match Raised::of(&f) {
-                        Some(raised) => Initial::Raised(f.to_string(), raised),
+                        Some(raised) => Initial::Raised(CheckError::raised(f)?, raised),
                         None => return Err(f),
                     },
                 };
@@ -3533,12 +3631,8 @@ impl<'m, 'p> Search<'m, 'p> {
                         this.m.level.set(0);
                         return Ok(false);
                     }
-                    Initial::LiveError {
-                        atom,
-                        message,
-                        raised,
-                    } => {
-                        *live_init_err = Some((atom, message, raised));
+                    Initial::LiveError { atom, error } => {
+                        *live_init_err = Some((atom, error));
                         this.m.level.set(0);
                         return Ok(false);
                     }
@@ -3634,14 +3728,13 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     return Ok((
                         Verdict::InitError {
-                            message,
+                            message: CheckError::Incomplete(message),
                             at: InitStep::Incomplete,
                         },
                         Some(t),
                     ));
                 }
                 fault if fault.is_tlc_error() => {
-                    m.messages.borrow_mut().exception = TlcError::of(&fault);
                     if let Some(a) = self.replay.as_deref() {
                         let Terminal::Init(exit) = a.terminal()? else {
                             return Err(mismatch());
@@ -3651,13 +3744,15 @@ impl<'m, 'p> Search<'m, 'p> {
                         a.evidence(self)?;
                         a.verified.set(true);
                     }
-                    let message = fault.to_string();
+                    let fault = fault.into_deferred().map_err(|r| r.into_fault())?;
                     if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
                         let mut snap = self.stats.clone();
                         snap.depth = self.depth();
                         let mut cont = self.cont.take().expect("checked Some");
                         cont.record(
-                            crate::diag::ContinueKind::InitError { message },
+                            crate::diag::ContinueKind::InitError {
+                                message: fault.to_string(),
+                            },
                             0,
                             (0, self.stats.generated, 0),
                             Some(snap),
@@ -3669,7 +3764,13 @@ impl<'m, 'p> Search<'m, 'p> {
                         return self.replay_init(InitReplay::Evaluation(fault), &mut level);
                     }
                     let at = InitStep::Predicate;
-                    return Ok((Verdict::InitError { message, at }, None));
+                    return Ok((
+                        Verdict::InitError {
+                            message: CheckError::Raised(fault),
+                            at,
+                        },
+                        None,
+                    ));
                 }
                 u => return Err(u),
             },
@@ -3683,21 +3784,14 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             return Ok((
                 Verdict::InitError {
-                    message,
+                    message: CheckError::Unprintable(message),
                     at: InitStep::Unprintable,
                 },
                 None,
             ));
         }
-        if let Some((atom, message, raised)) = live_init_err {
-            return self.replay_init(
-                InitReplay::Live {
-                    atom,
-                    message,
-                    raised,
-                },
-                &mut level,
-            );
+        if let Some((atom, error)) = live_init_err {
+            return self.replay_init(InitReplay::Live { atom, error }, &mut level);
         }
         if let Some((message, raised)) = checking {
             if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
@@ -3705,7 +3799,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 snap.depth = self.depth();
                 let mut cont = self.cont.take().expect("checked Some");
                 cont.record(
-                    crate::diag::ContinueKind::InitError { message },
+                    crate::diag::ContinueKind::InitError {
+                        message: message.to_string(),
+                    },
                     1,
                     (0, self.stats.generated, 0),
                     Some(snap),
@@ -3745,7 +3841,7 @@ impl<'m, 'p> Search<'m, 'p> {
             distinct: self.stats.distinct,
         });
         if self.checks == Checks::All {
-            self.m.messages.borrow_mut().init_end = Some(self.m.prints.borrow().len());
+            self.m.init_end.set(Some(self.m.prints.borrow().len()));
             *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
         }
         if let Some(c) = &mut self.cov {
@@ -3981,33 +4077,8 @@ impl<'m, 'p> Search<'m, 'p> {
             if let Some(a) = self.replay.as_deref_mut() {
                 a.generation(f.split)?;
             }
-            if f.partial.is_none() {
-                m.messages.borrow_mut().exception = TlcError::of(&f.fault);
-            }
-            let (message, cause) = match (f.fault, &f.partial) {
-                (f @ (Fault::EffectRequired | Fault::Unsupported(_)), _) => return Err(f),
-                (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
-                (
-                    Fault::Eval(why)
-                    | Fault::Method(why)
-                    | Fault::Sourced(why)
-                    | Fault::Undefined(why),
-                    Some(_),
-                ) => (why, NextCause::Incomplete),
-                (
-                    Fault::Eval(why)
-                    | Fault::Method(why)
-                    | Fault::Sourced(why)
-                    | Fault::Undefined(why),
-                    None,
-                ) => (why, NextCause::Eval),
-                (Fault::Module(why) | Fault::Arithmetic(_, why), _) if f.in_compose => {
-                    (why, NextCause::Composed)
-                }
-                (Fault::Module(why) | Fault::Arithmetic(_, why), _) => (why, NextCause::Module),
-                (Fault::Overflow(why), _) => (why, NextCause::Overflow),
-                (Fault::Assert(why), _) => (why, NextCause::Assert),
-            };
+            let (message, cause) =
+                CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)?;
             let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
             let then_deadlocked = self.raised_first(count, cause);
             let broken = Failure::Next(Broken {
@@ -4278,26 +4349,26 @@ impl<'m, 'p> Search<'m, 'p> {
     /// stopped the expansion, where what matters is whether TLC's retry under `CallStackTool`
     /// finds a call stack: a value that is not a Boolean leaves none, so TLC's replay stands
     fn live_step(
-        &self,
+        &mut self,
         s: &List<Value>,
         steps: &[List<Value>],
         fresh: &[u32],
         after_stop: bool,
     ) -> R<LiveStep> {
-        let Some(g) = &self.live else {
+        let Some(g) = &mut self.live else {
             return Ok(LiveStep::Quiet);
         };
         let fresh: Vec<List<Value>> = fresh
             .iter()
             .map(|&id| self.nodes[id as usize].state.clone())
             .collect();
-        let faults = g.step_faults(self.m, s, steps, &fresh);
+        let faults = g.step_faults(self.m, s, steps, &fresh, after_stop);
         // each fault's atom, its class, and whether it leaves TLC a call stack
-        let classed = |v: &[(String, AtomFault)]| -> R<Vec<(String, Raised, bool)>> {
+        let classed = |v: &[(String, AtomFault)]| -> R<Vec<(String, TlcError, bool)>> {
             v.iter()
                 .map(|(atom, f)| {
                     let stacked = matches!(f, AtomFault::Raised(_));
-                    Raised::of(f.fault())
+                    TlcError::of(f.fault())
                         .map(|r| (atom.clone(), r, stacked))
                         .ok_or_else(|| f.fault().clone())
                 })
@@ -4326,14 +4397,19 @@ impl<'m, 'p> Search<'m, 'p> {
                  is not known"
             )));
         }
-        let assert = raised == Raised::Assert;
-        if let Some((other, ..)) = all.find(|(_, r, _)| (*r == Raised::Assert) != assert) {
+        let assert = matches!(raised, TlcError::Assert(_));
+        if let Some((other, ..)) = all.find(|(_, r, _)| matches!(r, TlcError::Assert(_)) != assert)
+        {
             return Err(Fault::unsupported(format!(
                 "errors evaluating the liveness atoms {atom} and {other}, which TLC exits \
                  apart for and may raise in either order"
             )));
         }
-        Ok(LiveStep::Raised { atom, raised })
+        Ok(LiveStep::Raised {
+            atom,
+            error: raised,
+            stacked,
+        })
     }
 
     /// What TLC's liveness step on `s`, whose expansion stopped at `f`, leaves of its replay
@@ -4341,7 +4417,7 @@ impl<'m, 'p> Search<'m, 'p> {
     /// `keepCallStack` set and the step raises, else [`Replay::Quiet`], the replay to run.
     /// `steps` and `fresh` are as [`Self::live_step`] reads them. `-continue` is left as it was
     fn liveness_replay(
-        &self,
+        &mut self,
         f: &Failure,
         s: &List<Value>,
         steps: &[List<Value>],
@@ -4383,14 +4459,19 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         let steps = self.stopped_steps(s, None);
         match self.live_step(s, &steps, fresh, false)? {
-            LiveStep::Raised { atom, raised } => {
+            LiveStep::Raised {
+                atom,
+                error,
+                stacked,
+            } => {
                 if let Some(w) = &mut self.dump {
                     w.stop();
                 }
                 self.failed(Failure::Liveness {
                     from: i,
                     atom,
-                    raised,
+                    error,
+                    stacked,
                 })
             }
             LiveStep::Quiet => Err(e),
@@ -4921,7 +5002,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             }
                         };
                         if let Some((k, sb)) = breach_opt {
-                            let breach = send_breach_to_breach(sb);
+                            let breach = sb;
                             let at_fail = match went_id {
                                 Some(id) => At::Kept(id),
                                 None => At::Seen {
@@ -4979,7 +5060,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                 self.stats.generated += committed_count;
                                 let queued = next_level.len() - usize::from(went_id.is_some());
                                 self.stats.queue = (level.len() - at - 1 + queued) as u64;
-                                let fail = match send_breach_to_breach(sb) {
+                                let fail = match sb {
                                     Breach::False => {
                                         Failure::Property(PropertyKind::Action, k, at_fail)
                                     }
@@ -5070,7 +5151,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                 &self.prog.interner,
                                 budget,
                             )?;
-                            let breach = send_breach_to_breach(sb);
+                            let breach = sb;
                             self.stats.generated += committed_count;
                             self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
                             early_stop = Some(EarlyStop::Failure(
@@ -5112,7 +5193,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                     state: state_list,
                                     action: Some(lbl),
                                 };
-                                let fail = match send_breach_to_breach(sb) {
+                                let fail = match sb {
                                     Breach::False => {
                                         Failure::Property(PropertyKind::Action, k, at_fail)
                                     }
@@ -5440,7 +5521,12 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
             }
             InModel::Pruned => None,
-            InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
+            InModel::NotBoolean(_, why) => {
+                return Ok(Initial::Raised(
+                    CheckError::NonBoolean(why),
+                    Raised::NotBoolean,
+                ));
+            }
         };
         if kept.is_none()
             && let Some(a) = self.replay.as_deref_mut()
@@ -5464,13 +5550,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     if let Some((atom, err)) =
                         g.init_state(self.m, id, &self.nodes[id as usize].state)?
                     {
-                        let message = err.fault().to_string();
-                        let raised = Raised::of(err.fault()).ok_or_else(|| err.fault().clone())?;
-                        return Ok(Initial::LiveError {
-                            atom,
-                            message,
-                            raised,
-                        });
+                        let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
+                        return Ok(Initial::LiveError { atom, error });
                     }
                 }
                 (At::Kept(id), norm.unwrap_or(t))
@@ -5526,10 +5607,10 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     Ok(v) => {
                         let breach = Breach::Error {
-                            message: format!(
+                            message: CheckError::NonBoolean(format!(
                                 "The invariant {name} is not a Boolean: it is a {}",
                                 v.describe()
-                            ),
+                            )),
                             raised: Raised::NotBoolean,
                         };
                         return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
@@ -5537,7 +5618,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     Err(f) => {
                         if let Some(raised) = Raised::of(&f) {
                             let breach = Breach::Error {
-                                message: f.to_string(),
+                                message: CheckError::raised(f)?,
                                 raised,
                             };
                             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
@@ -5573,22 +5654,22 @@ impl<'m, 'p> Search<'m, 'p> {
     ) -> R<(Verdict, Option<Trace>)> {
         enum Pass2 {
             Unprintable(String),
-            InitError(String, Raised),
+            InitError(CheckError, Raised),
             AtomError {
                 atom: String,
-                message: String,
+                message: CheckError,
                 raised: Raised,
             },
             InvError {
                 k: usize,
                 state: List<Value>,
                 pruned: bool,
-                message: String,
+                message: CheckError,
                 raised: Raised,
             },
             InitPropError {
                 k: usize,
-                message: String,
+                message: CheckError,
                 raised: Raised,
             },
         }
@@ -5634,12 +5715,15 @@ impl<'m, 'p> Search<'m, 'p> {
                         Ok(InModel::Kept) => true,
                         Ok(InModel::Pruned) => false,
                         Ok(InModel::NotBoolean(_, why)) => {
-                            *pass2_stop = Some(Pass2::InitError(why, Raised::NotBoolean));
+                            *pass2_stop = Some(Pass2::InitError(
+                                CheckError::NonBoolean(why),
+                                Raised::NotBoolean,
+                            ));
                             return Ok(false);
                         }
                         Err(f) => match Raised::of(&f) {
                             Some(r) => {
-                                *pass2_stop = Some(Pass2::InitError(f.to_string(), r));
+                                *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
                                 if r.counts_past() {
                                     *pass2_past = Some(*pass2_gen);
                                     return Ok(true);
@@ -5667,7 +5751,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             }
                             Err(f) => match Raised::of(&f) {
                                 Some(r) => {
-                                    *pass2_stop = Some(Pass2::InitError(f.to_string(), r));
+                                    *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
                                     if r.counts_past() {
                                         *pass2_past = Some(*pass2_gen);
                                         return Ok(true);
@@ -5688,7 +5772,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                     new_id,
                                     &this.nodes[new_id as usize].state,
                                 )? {
-                                    let message = err2.fault().to_string();
+                                    let message = CheckError::raised(err2.fault().clone())?;
                                     let raised = Raised::of(err2.fault())
                                         .ok_or_else(|| err2.fault().clone())?;
                                     *pass2_stop = Some(Pass2::AtomError {
@@ -5766,12 +5850,15 @@ impl<'m, 'p> Search<'m, 'p> {
             m.enter_stage(crate::eval::Stage::Search);
             out
         };
-        let (atom, message, pass1_raised) = match cause {
+        let (atom, error) = match cause {
             InitReplay::Evaluation(fault) => {
                 // a different failure on replay can change TLC's diagnostic and exit
                 match res {
                     Err(f) if f.fault.is_refusal() => return Err(f.fault),
-                    Err(f) if f.partial.is_none() && f.fault == fault && pass2_stop.is_none() => {}
+                    Err(f)
+                        if f.partial.is_none()
+                            && TlcError::of(&f.fault).as_ref() == Some(&fault)
+                            && pass2_stop.is_none() => {}
                     _ => {
                         return Err(Fault::unsupported(
                             "Init did not repeat its evaluation error",
@@ -5794,17 +5881,13 @@ impl<'m, 'p> Search<'m, 'p> {
                 self.stats.generated = pass2_gen;
                 return Ok((
                     Verdict::InitError {
-                        message: fault.to_string(),
+                        message: CheckError::Raised(fault),
                         at: InitStep::Predicate,
                     },
                     None,
                 ));
             }
-            InitReplay::Live {
-                atom,
-                message,
-                raised,
-            } => (atom, message, raised),
+            InitReplay::Live { atom, error } => (atom, error),
         };
         if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
             return Err(Fault::unsupported(
@@ -5819,7 +5902,7 @@ impl<'m, 'p> Search<'m, 'p> {
             return Ok(match stop {
                 Pass2::Unprintable(message) => (
                     Verdict::InitError {
-                        message,
+                        message: CheckError::Unprintable(message),
                         at: InitStep::Unprintable,
                     },
                     None,
@@ -5873,7 +5956,6 @@ impl<'m, 'p> Search<'m, 'p> {
             });
         }
         if let Err(f) = res {
-            m.messages.borrow_mut().exception = TlcError::of(&f.fault);
             return match f.fault {
                 Fault::Eval(message)
                 | Fault::Method(message)
@@ -5888,24 +5970,17 @@ impl<'m, 'p> Search<'m, 'p> {
                     self.stats.generated = pass2_gen + 1;
                     Ok((
                         Verdict::InitError {
-                            message,
+                            message: CheckError::Incomplete(message),
                             at: InitStep::Incomplete,
                         },
                         Some(t),
                     ))
                 }
-                Fault::Eval(msg)
-                | Fault::Method(msg)
-                | Fault::Sourced(msg)
-                | Fault::Undefined(msg)
-                | Fault::Module(msg)
-                | Fault::Arithmetic(_, msg)
-                | Fault::Overflow(msg)
-                | Fault::Assert(msg) => {
+                fault if fault.is_tlc_error() => {
                     self.stats.generated = pass2_gen;
                     Ok((
                         Verdict::InitError {
-                            message: msg,
+                            message: CheckError::raised(fault)?,
                             at: InitStep::Predicate,
                         },
                         None,
@@ -5920,9 +5995,8 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok((
             Verdict::InitTemporalError {
                 atom,
-                message,
+                error,
                 reported,
-                undefined: pass1_raised == Raised::Undefined,
                 totals: InitTotals::SoFar,
             },
             None,
@@ -5995,7 +6069,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // class of the exception as it does in Next: 255 for a standard module's
         // `EvalException` (`\div` by 0, `Head(<<>>)`), 75 for another error (an index outside
         // a tuple)
-        let broken = |message: String, cause| {
+        let broken = |message: CheckError, cause| {
             Ok(Some(Failure::Next(Broken {
                 from: i,
                 action: Some(act.name.clone()),
@@ -6010,22 +6084,15 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(by, why)) => {
-                return broken(why, NextCause::ConstraintNotBoolean(by));
+                return broken(
+                    CheckError::NonBoolean(why),
+                    NextCause::ConstraintNotBoolean(by),
+                );
             }
-            Err((by, Fault::Assert(why))) => return broken(why, NextCause::ConstraintAssert(by)),
-            Err((
-                by,
-                Fault::Eval(why) | Fault::Method(why) | Fault::Sourced(why) | Fault::Undefined(why),
-            )) => {
-                return broken(why, NextCause::ConstraintEval(by));
+            Err((by, fault)) => {
+                let (message, cause) = CheckError::constraint(fault, by)?;
+                return broken(message, cause);
             }
-            Err((by, Fault::Module(why) | Fault::Arithmetic(_, why))) => {
-                return broken(why, NextCause::ConstraintModule(by));
-            }
-            Err((by, Fault::Overflow(why))) => {
-                return broken(why, NextCause::ConstraintOverflow(by));
-            }
-            Err((_, u)) => return Err(u),
         };
         /// Where the successor went, its state built only when a failure shows it
         enum Went {
@@ -6187,10 +6254,10 @@ impl<'m, 'p> Search<'m, 'p> {
                             }
                             Ok(v) => {
                                 let breach = Breach::Error {
-                                    message: format!(
+                                    message: CheckError::NonBoolean(format!(
                                         "The invariant {name} is not a Boolean: it is a {}",
                                         v.describe()
-                                    ),
+                                    )),
                                     raised: Raised::NotBoolean,
                                 };
                                 return Ok(Some(Failure::Invariant(k, at(&went), breach)));
@@ -6198,7 +6265,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             Err(f) => {
                                 if let Some(raised) = Raised::of(&f) {
                                     let breach = Breach::Error {
-                                        message: f.to_string(),
+                                        message: CheckError::raised(f)?,
                                         raised,
                                     };
                                     return Ok(Some(Failure::Invariant(k, at(&went), breach)));
@@ -6643,13 +6710,22 @@ impl<'m, 'p> Search<'m, 'p> {
                     Some(t),
                 )
             }
-            Failure::Liveness { from, atom, raised } => {
+            Failure::Liveness {
+                from,
+                atom,
+                error,
+                stacked,
+            } => {
                 let path = self.path(&At::Kept(from));
-                let t = self.render(&path, Head::Liveness(&atom, raised == Raised::Assert))?;
+                let t = self.render(
+                    &path,
+                    Head::Liveness(&atom, matches!(error, TlcError::Assert(_))),
+                )?;
                 (
                     Verdict::LivenessError {
                         atom,
-                        raised: raised.kind().unwrap_or(RaisedKind::Core),
+                        error,
+                        stacked,
                     },
                     Some(t),
                 )
@@ -7003,7 +7079,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                 recovery("a different counterexample for the worker's walk")
                             })?;
                     }
-                    Finalized::nothing(fin.not_run())
+                    Finalized::failure(fin.not_run(), partial.map(|_| path.len() + 1))
                 };
                 *finalizing.done.borrow_mut() = Some(finalized);
                 decided
@@ -7051,7 +7127,7 @@ impl<'m, 'p> Search<'m, 'p> {
         partial: Option<(&[Option<Value>], &Label)>,
         counterexample: Option<tr::CounterexampleRecovery>,
         mut printer: Option<&mut Printer<'_, '_>>,
-        raised: &mut Option<String>,
+        raised: &mut Option<TlcError>,
     ) -> R<PassEvidence> {
         let (m, prog) = (self.m, self.prog);
         let mut evidence = PassEvidence::NOT_REQUIRED;
@@ -7271,7 +7347,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     let Some(kind) = Raised::of(&f.fault).and_then(Raised::kind) else {
                         return Err(recovered_fault(f.fault));
                     };
-                    *raised = Some(f.fault.to_string());
+                    *raised = TlcError::of(&f.fault);
                     evidence.final_step =
                         StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::EvalFault(kind));
                     return Ok(evidence);

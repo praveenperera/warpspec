@@ -13,7 +13,6 @@
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
 
-use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
     DisplayEnd, DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
@@ -30,7 +29,7 @@ use warpspec_value::TlcException;
 use warpspec_abi::check_order::CheckMode;
 
 use crate::action::Label;
-use crate::check::{Ending, Raised, Stats, Stop, Verdict, after_startup, stop};
+use crate::check::{CheckError, Ending, Stats, Stop, Verdict, after_startup, stop};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
@@ -108,8 +107,7 @@ pub enum PostconditionHeld {
     /// Evaluating it raised an error TLC raises too: TLC's `Evaluating postcondition P at ...
     /// failed.`, then the message
     Failed {
-        message: String,
-        raised: RaisedKind,
+        message: CheckError,
     },
     /// The interpreter cannot evaluate it as TLC does, for this reason, so the check has no
     /// answer and evaluates none after it
@@ -181,6 +179,19 @@ pub struct Finalized {
 }
 
 impl Finalized {
+    /// A failure before a display walk, with the partial behavior for an incomplete successor
+    pub(crate) fn failure(postconditions: Postconditions, partial_rows: Option<usize>) -> Self {
+        let mut events = vec![OutputEvent::Header];
+        if let Some(rows) = partial_rows {
+            events.push(OutputEvent::Behavior);
+            events.extend(std::iter::repeat_n(OutputEvent::Row, rows));
+        }
+        Self {
+            transcript: Transcript(events),
+            ..Self::nothing(postconditions)
+        }
+    }
+
     /// Nothing finalized: no trace shown and no POSTCONDITION run
     pub(crate) fn nothing(postconditions: Postconditions) -> Self {
         Finalized {
@@ -573,10 +584,9 @@ impl Finalizers {
                 Ok(_) => match check.kind() {
                     CheckKind::Postcondition => {
                         out.push(outcome(PostconditionHeld::Failed {
-                            message: format!(
+                            message: CheckError::NonBoolean(format!(
                                 "TLC expected a boolean value, but did not find one. {at}"
-                            ),
-                            raised: RaisedKind::Core,
+                            )),
                         }));
                         Held::Raised
                     }
@@ -593,12 +603,8 @@ impl Finalizers {
                     break;
                 }
                 Err(f) => {
-                    let Some(raised) = Raised::of(&f).and_then(Raised::kind) else {
-                        return Err(f);
-                    };
                     out.push(outcome(PostconditionHeld::Failed {
-                        message: f.message().to_string(),
-                        raised,
+                        message: CheckError::raised(f)?,
                     }));
                     Held::Raised
                 }
@@ -1123,13 +1129,18 @@ fn finalize_ending(
             finalizers.lasso(m, lasso, &states, counts).map_err(stop)
         }
         Ending::NoTrace { .. } if !follow(verdict_end(verdict)) => {
-            Ok(Finalized::nothing(finalizers.not_run()))
+            let post = finalizers.not_run();
+            Ok(if matches!(verdict, Verdict::Passed) {
+                Finalized::nothing(post)
+            } else {
+                Finalized::failure(post, None)
+            })
         }
         Ending::NoTrace { initial } => match verdict {
             Verdict::InitError {
                 at: crate::check::InitStep::Incomplete,
                 ..
-            } => Ok(Finalized::nothing(Postconditions::OverIncompleteInit)),
+            } => Ok(Finalized::failure(Postconditions::OverIncompleteInit, None)),
             Verdict::Passed => {
                 let post = fin::Postconditions::after_success(
                     tlc_workers(m),

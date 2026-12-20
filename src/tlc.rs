@@ -338,11 +338,10 @@ fn parse(
             "-recover" => features.recover = Some(PathBuf::from(value("-recover")?)),
             "-userFile" => {
                 let v = args.next().ok_or_else(|| {
-                    ArgError::Tlc("Error: need to specify the full qualified file.".into())
+                    ArgError::Tlc("need to specify the full qualified file.".into())
                 })?;
-                let file = std::fs::File::create(&v).map_err(|_| {
-                    ArgError::Tlc("Error: Failed to create user output log file.".into())
-                })?;
+                let file = std::fs::File::create(&v)
+                    .map_err(|_| ArgError::Tlc("Failed to create user output log file.".into()))?;
                 user = Some(file);
             }
             "-metadir" => metadir = Some(PathBuf::from(value("-metadir")?)),
@@ -403,7 +402,7 @@ fn parse(
             // TLC reads this option's name in any case
             flag if flag.eq_ignore_ascii_case("-postCondition") => {
                 let v = args.next().ok_or_else(|| {
-                    ArgError::Tlc("Error: Module!Operator for postCondition required.".into())
+                    ArgError::Tlc("Module!Operator for postCondition required.".into())
                 })?;
 
                 if !v
@@ -598,8 +597,7 @@ fn walk(
     if sim_file.is_some() {
         if traces.is_none_or(|n| n == i64::MAX) {
             return Err(ArgError::Tlc(
-                "Error: You need to specify a 'num' argument when using the 'file' argument."
-                    .into(),
+                "You need to specify a 'num' argument when using the 'file' argument.".into(),
             ));
         }
         return Err(unsupported("simulation file output"));
@@ -663,13 +661,13 @@ fn workers(v: &str) -> Result<u32, ArgError> {
     }
     let n: i32 = v.parse().map_err(|_| {
         ArgError::Tlc(format!(
-            "Error: worker number or 'auto' required. But encountered {v}"
+            "worker number or 'auto' required. But encountered {v}"
         ))
     })?;
     u32::try_from(n)
         .ok()
         .filter(|n| *n > 0)
-        .ok_or_else(|| ArgError::Tlc("Error: at least one worker required.".into()))
+        .ok_or_else(|| ArgError::Tlc("at least one worker required.".into()))
 }
 
 /// `-simulate num=N` / `-generate num=N` as a Java long
@@ -688,7 +686,7 @@ fn sim_num(flag: &str, v: &str) -> Result<i64, ArgError> {
 fn sim_depth(v: &str) -> Result<Depth, ArgError> {
     let n: i32 = v.parse().map_err(|_| {
         ArgError::Tlc(format!(
-            "Error: An integer for trace length required. But encountered {v}"
+            "An integer for trace length required. But encountered {v}"
         ))
     })?;
     if n == -1 || n == i32::MAX {

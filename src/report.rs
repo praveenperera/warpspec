@@ -4,14 +4,14 @@ mod stop;
 use crate::dispatch::{Engine, Path};
 
 use crate::request::{Backend, Cpu, Mode, Request};
-pub(crate) use answer::Answer;
+pub(crate) use answer::{Answer, Resolved};
 use serde_json::{Value, json};
 use std::{process::ExitCode, time::Instant};
 pub(crate) use stop::{OverflowPath, overflow, usage};
 use warpspec_interp::Stop;
 
 pub(crate) enum Completion {
-    Answer(Box<Answer>),
+    Answer(Answer),
     Overflow(stop::Overflow),
     Encoding {
         name: String,
@@ -127,7 +127,12 @@ impl Output {
         })
     }
 
-    fn envelope(&self, result: &str, code: u8, prints: &[Vec<String>]) -> Value {
+    fn envelope<'a>(
+        &self,
+        result: &str,
+        code: u8,
+        prints: impl IntoIterator<Item = &'a Vec<String>>,
+    ) -> Value {
         let mut out = json!({
             "tool":"warpspec","version":env!("CARGO_PKG_VERSION"),"schema_version":1,
             "result":result,"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
@@ -176,9 +181,9 @@ impl Output {
         out
     }
 }
-fn lines(prints: &[Vec<String>]) -> Vec<String> {
+fn lines<'a>(prints: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<String> {
     prints
-        .iter()
+        .into_iter()
         .flat_map(|p| {
             warpspec_interp::print_text(p)
                 .lines()
@@ -190,7 +195,7 @@ fn lines(prints: &[Vec<String>]) -> Vec<String> {
 
 impl Completion {
     pub(crate) fn finished(result: warpspec_interp::FinalReport) -> Self {
-        Self::Answer(Box::new(Answer::finished(result)))
+        Self::Answer(Answer::finished(result))
     }
 }
 
