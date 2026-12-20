@@ -1633,6 +1633,9 @@ mod tests {
             ERR_FRONTIER_FULL | ERR_TABLE_FULL | ERR_DEADLOCK,
             ERR_FRONTIER_FULL | ERR_TABLE_FULL | ERR_ENCODING,
             ERR_FRONTIER_FULL | ERR_TABLE_FULL | ERR_INVARIANT,
+            ERR_FRONTIER_FULL | ERR_DEADLOCK,
+            ERR_FRONTIER_FULL | ERR_ENCODING,
+            ERR_FRONTIER_FULL | ERR_INVARIANT,
         ] {
             assert_eq!(
                 next(&ctl(STOP_DONE, 0), &stats(9, err), t, f),
@@ -1644,13 +1647,7 @@ mod tests {
                 Next::Done
             );
         }
-        for err in [
-            0,
-            ERR_INVARIANT,
-            ERR_DEADLOCK,
-            ERR_FRONTIER_FULL | ERR_INVARIANT,
-            ERR_FRONTIER_FULL | ERR_DEADLOCK,
-        ] {
+        for err in [0, ERR_INVARIANT, ERR_DEADLOCK] {
             assert_eq!(next(&ctl(STOP_DONE, 0), &stats(9, err), t, f), Next::Done);
         }
     }
