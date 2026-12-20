@@ -118,20 +118,6 @@ pub(crate) fn sub(b: &mut Body, x: Wide, y: Wide) -> Wide {
     Wide { lo, hi }
 }
 
-/// `x + k` for a small constant `k`
-fn add_k(b: &mut Body, x: Wide, k: u64) -> Wide {
-    let lo = b.carry(ADD_CC, x.lo, k);
-    let hi = b.carry(ADDC, x.hi, 0u64);
-    Wide { lo, hi }
-}
-
-/// `x - k` for a small constant `k`
-fn sub_k(b: &mut Body, x: Wide, k: u64) -> Wide {
-    let lo = b.carry(SUB_CC, x.lo, k);
-    let hi = b.carry(SUBC, x.hi, 0u64);
-    Wide { lo, hi }
-}
-
 /// Two's-complement negation, wrapping
 pub(crate) fn neg(b: &mut Body, x: Wide) -> Wide {
     let lo = b.carry(SUB_CC, 0u64, x.lo);
@@ -366,9 +352,10 @@ pub(crate) fn divide(
     } else {
         // r < 0: q - 1 for a positive divisor, q + 1 for a negative one
         let yneg = negative(b, y);
-        let down = sub_k(b, q, 1);
-        let up = add_k(b, q, 1);
-        let adj = select(b, yneg, up, down);
+        let one = imm(b, 1);
+        let minus_one = imm(b, u128::MAX);
+        let correction = select(b, yneg, one, minus_one);
+        let adj = add(b, q, correction);
         select(b, neg_r, adj, q)
     }
 }

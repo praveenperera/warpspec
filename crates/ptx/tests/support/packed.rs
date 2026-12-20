@@ -258,9 +258,15 @@ pub fn recorded(name: &str) -> Result<(VerifiedModule, ProbeModule), Refusal> {
     }
 }
 
-/// Both policies of each packed input, including external verified models
-pub fn corpus() -> &'static [(String, VerifiedModule, ProbeModule)] {
-    static MODELS: LazyLock<Vec<(String, VerifiedModule, ProbeModule)>> = LazyLock::new(|| {
+type Model = (String, VerifiedModule, ProbeModule);
+
+struct Catalog {
+    models: Vec<Model>,
+    missing: Vec<&'static str>,
+}
+
+fn catalog() -> &'static Catalog {
+    static MODELS: LazyLock<Catalog> = LazyLock::new(|| {
         let mut models = Vec::new();
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let names = |dir: &Path| {
@@ -274,6 +280,7 @@ pub fn corpus() -> &'static [(String, VerifiedModule, ProbeModule)] {
         let mut checked = names(&here.join("../../model/gen"));
         assert!(checked.len() >= 30, "{checked:?}");
         checked.extend(names(&here.join("fixtures")));
+        checked.extend(["ordered_cut".into(), "ordered_trace".into()]);
         checked.sort();
         checked.dedup();
         for name in checked {
@@ -283,7 +290,9 @@ pub fn corpus() -> &'static [(String, VerifiedModule, ProbeModule)] {
             }
         }
         // a regression in a checked-in model must not go unnoticed
-        for required in [
+        let missing = [
+            "ordered_cut",
+            "ordered_trace",
             "abi_faults",
             "init_order_gpu",
             "init_order_pruned",
@@ -305,12 +314,10 @@ pub fn corpus() -> &'static [(String, VerifiedModule, ProbeModule)] {
             "trace_diehard",
             "trace_constraint_fault",
             "trace_samelevel",
-        ] {
-            assert!(
-                models.iter().any(|(name, _, _)| name == required),
-                "missing {required}"
-            );
-        }
+        ]
+        .into_iter()
+        .filter(|&required| !models.iter().any(|(name, _, _)| name == required))
+        .collect();
         if let Some(dirs) = std::env::var_os("WARPSPEC_PTX_MODELS") {
             for d in std::env::split_paths(&dirs) {
                 for entry in std::fs::read_dir(d).unwrap() {
@@ -327,7 +334,19 @@ pub fn corpus() -> &'static [(String, VerifiedModule, ProbeModule)] {
             }
         }
         models.sort_by(|a, b| a.0.cmp(&b.0));
-        models
+        Catalog { models, missing }
     });
     &MODELS
+}
+
+/// Both policies for trace comparisons, including external verified models
+pub fn compiled_models() -> &'static [Model] {
+    &catalog().models
+}
+
+/// Require every mandatory fixture independently of the external models
+pub fn corpus() -> &'static [Model] {
+    let Catalog { models, missing } = catalog();
+    assert!(missing.is_empty(), "missing {missing:?}");
+    models
 }

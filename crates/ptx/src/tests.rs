@@ -62,10 +62,8 @@ fn models() -> Vec<(String, ProbeModule)> {
 
 /// The kernels `emit` builds, optimizer included, as instructions the simulator runs; the
 /// tests compare them with the interpreter of the unoptimized module
-fn ptx(m: &Module) -> Ptx {
-    let o = warpspec_lir::opt::optimize(m);
-    crate::kernels::module(&o, Target::new(89).expect("sm_89"), m.meta.symmetry)
-        .expect("the kernels")
+fn ptx<P: Purpose>(m: &Verified<P>) -> Ptx {
+    crate::kernels::module(&gpu(m), Target::new(89).expect("sm_89")).expect("the kernels")
 }
 
 fn state(s: &[u64]) -> Value {
@@ -1079,12 +1077,20 @@ fn ptxas() -> Option<PathBuf> {
     if cuda.is_file() {
         return Some(cuda);
     }
-    std::process::Command::new("ptxas")
+    match std::process::Command::new("ptxas")
         .arg("--version")
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|_| "ptxas".into())
+    {
+        Ok(output) => {
+            assert!(
+                output.status.success(),
+                "ptxas --version failed: {output:?}"
+            );
+            Some("ptxas".into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("cannot run ptxas: {e}"),
+    }
 }
 
 /// The fuzz cases of warpspec-lir's differential tests, each row through the PTX on the
@@ -1687,9 +1693,7 @@ fn normalized_fn_matches_tlc_on_interp_and_ptx() {
 fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     let m = model("voting");
     assert!(m.meta.symmetry, "voting.rs is a SYMMETRY model");
-    let target = Target::parse("sm_89").expect("target");
-    let p = crate::kernels::module(&warpspec_lir::opt::optimize(&m), target, true)
-        .expect("emit symmetry PTX module");
+    let p = ptx(&m);
     let w = m.meta.words;
     let init = &m.meta.init;
     assert!(!init.is_empty());
