@@ -130,9 +130,9 @@ It classifies the pair as `fuzz report` would and writes `recheck.tsv`, with TLC
 | `matched` | Both sides answered and everything compared matched |
 | `mismatched` | Both sides answered and something differed, or warpspec faulted. A candidate bug |
 | `refused` | warpspec gave no answer it stands behind: a safe stop, such as a successor outside the encoding or an uncertain replay |
-| `unsupported` | The requested backend or mode explicitly cannot run the model |
+| `unsupported` | The requested backend or mode cannot run the model, or the interpreter supplied a matching answer after a fallback |
 | `timed_out` | A side ran past its time limit |
-| `no_reference` | The reference gave no verdict: TLC rejected the spec or crashed |
+| `no_reference` | The reference gave no verdict. This includes matching input rejections and TLC crashes |
 | `skipped` | Not run by design: the template skips the check, or warpspec never saw the entry |
 
 `compared` is `matched + mismatched`, and `attempted` is everything but `skipped`. Coverage is `compared / attempted`. A refusal or a timeout is an attempt that compared nothing, so it never counts toward agreement. Each tally is written with both its counts and its derived totals, and a summary whose totals disagree with its counts is rejected when read back.
@@ -170,6 +170,8 @@ cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
+The TLC jar must match the pinned TLC revision. Differential checks and minimization always load the verified CommunityModules jar. Replay uses the matching source checkout in `third_party/suites/CommunityModules/modules`. Setup follows symlinks and rejects stale jars listed in the TLC manifest beside the target jar.
+
 `--warpspec` defaults to `~/.cache/tla-gpu/target-fuzz/release/warpspec`, and `--tla2tools` (or `TLA2TOOLS_JAR`) to `tools/tla2tools.jar` or the main checkout's. The seed names the campaign, and spec `i` is generated from the seed and `i` alone, so `--only i` reproduces it on any machine.
 
 ### What it generates
@@ -203,7 +205,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants |
 | `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
-| `community` | Sequence folds over valid and invalid index domains and ALIAS traces with nested SVG elements. This opt-in template needs `CommunityModules-deps.jar` beside the TLC jar. The differential runner checks verdicts and trace length; the ALIAS regression tests also compare the text. |
+| `community` | Sequence folds over valid and invalid index domains and ALIAS traces with nested SVG elements. The differential runner checks verdicts and trace length; the ALIAS regression tests also compare the text. |
 | `tlcget-key` | `TLCGet` of an argument that is no string or nonnegative integer, a constant (`TRUE`, `<<1>>`, `-1`, `{}`) or a value drawn from the state (`x = 1`, `{x}`, `[a \|-> x]`), read in an invariant on a kept or a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on with its core error |
 | `runtime-class-set` | empty-domain functions tested against record sets, tuple and record membership in newly built sets, and a filter over a state variable's set of pairs (`{p \in s : P}`), joined by `\cup`, `\cap` and `\` with built sets and products, under an `IF` that a cfg constant or the state decides, and assigned back to the variable. TLC builds the filter where the variable holds a built set and keeps it lazy where it holds an unbuilt one (an initial `{<<0, 0>>} \cup ({1} \X (0..1))` or a product), and merges a union or keeps its repeats the same way, so the predicate is pure, fails or prints, and the new set is enumerated, mapped or counted in the same step or left out of a `VIEW`. Other cases test cached filters over powersets and products, unions with an empty set on either side, and successful and failed membership tests through bindings and projections |
 | `continued-deadlock` | A bounded counter violates an invariant before or at a deadlock. Both continuation checks must find both failures |
@@ -212,7 +214,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `statement-cache` | A definition writes a CSV row at startup. Repeated reads in `ASSUME`, `Init` and `Next` test memoization and write order |
 | `simulation-order` | Ordered successors, seeded `RandomElement`, bounded walks, finite traces and a deadlock with a liveness property |
 
-Put `CommunityModules-deps.jar` beside `tla2tools.jar` for `community-io` and `statement-cache`. Each run starts with a separate copy of the spec and cfg. The comparison includes the names and bytes of the files the templates write.
+For `community-io` and `statement-cache`, each run starts with a separate copy of the spec and cfg. The comparison includes the names and bytes of the files the templates write.
 
 `--template random`, the default, is the typed generator above. Each template's spec `i` comes from the seed and `i` alone, like the random generator's.
 

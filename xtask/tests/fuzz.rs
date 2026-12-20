@@ -21,12 +21,20 @@ fn warpspec() -> &'static Path {
             return PathBuf::from(bin);
         }
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let target = xtask::util::cache_dir().unwrap().join("target-fuzz");
+        let target = repo.join("target");
         let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args(["build", "--release", "--quiet", "-p", "warpspec"])
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--quiet",
+                "-p",
+                "warpspec",
+            ])
             .arg("--manifest-path")
             .arg(repo.join("Cargo.toml"))
-            .env("CARGO_TARGET_DIR", &target)
+            .arg("--target-dir")
+            .arg(&target)
             .status()
             .expect("run cargo build for warpspec");
         assert!(status.success(), "building warpspec failed");
@@ -180,17 +188,23 @@ fn adapter_gives_tlc_verdicts() {
     // TLC exits 255 on division by zero. The adapter keeps that diagnostic but sends
     // stock FuzzTLA its evaluation status, since it accepts 255 only for oversized literals
     let eval = check("specs", "EvalError");
-    assert!(
-        matches!(&eval, Outcome::EvalError { exit: 255, message } if message == "Error: Evaluating Next failed computing a successor with action Next."),
-        "{eval:?}"
+    assert_eq!(
+        eval,
+        Outcome::EvalError {
+            exit: 255,
+            message: r"The second argument of \div is 0.".into(),
+        }
     );
     assert_eq!(eval.exit_code(), 75);
 
     // `f[2]` outside f's domain is TLC's own evaluation error computing a successor: exit 75
     let domain = check("specs", "DomainError");
-    assert!(
-        matches!(&domain, Outcome::EvalError { exit: 75, message } if message.starts_with("Error: Evaluating Next failed computing a successor")),
-        "{domain:?}"
+    assert_eq!(
+        domain,
+        Outcome::EvalError {
+            exit: 75,
+            message: "Attempted to apply function: (0 :> 0 @@ 1 :> 1) to argument 2, which is not in the domain of the function.".into(),
+        }
     );
     assert_eq!(domain.exit_code(), 75);
 
@@ -255,7 +269,7 @@ fn adapter_gives_tlc_verdicts() {
     let out = Command::new(warpspec())
         .arg("check")
         .arg(&module)
-        .args(["--json", "--cpu-backend", "jit"])
+        .args(["--json", "--cpu", "--cpu-backend", "jit"])
         .output()
         .unwrap();
     let stopped = Outcome::from_report(&String::from_utf8_lossy(&out.stdout), out.status.code());

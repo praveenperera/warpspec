@@ -52,6 +52,7 @@ use super::oracle::{CpuBackend, Outcome, Run, Tlc, TlcMode, Unanswered, Walk, Wa
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
 use crate::util;
+use crate::verify::suites;
 use crate::verify::trace_validate::oracle::Failure;
 use coverage::{Shortfall, Tally, Terminal, Threshold};
 
@@ -521,6 +522,13 @@ impl<'a> Session<'a> {
                 result = CheckResult::Agree;
             }
         }
+        // still report a wrong answer from a fallback, but it cannot cover the requested mode
+        if result == CheckResult::Agree && (ws.fallback || reference.fallback) {
+            return Ok(CheckResult::Unanswered {
+                why: Unanswered::Backend,
+                detail: "the interpreter answered after the requested backend declined".into(),
+            });
+        }
         Ok(result)
     }
 }
@@ -827,6 +835,10 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     if !out.is_empty() {
         return CheckResult::Mismatch { mismatches: out };
     }
+    // keep disagreements about startup errors, but two rejections exercised no search
+    if matches!(reference.outcome, Outcome::Rejected(_)) {
+        return unanswered(Unanswered::Tlc, reference);
+    }
     for run in [reference, ws] {
         if let Some(Failure::Unavailable(detail)) = &run.replay_failure {
             return CheckResult::Unanswered {
@@ -870,8 +882,8 @@ pub struct DiffArgs {
     /// ~/.cache/tla-gpu/target-fuzz/release/warpspec)
     #[arg(long, env = "WARPSPEC_BIN")]
     pub warpspec: Option<PathBuf>,
-    /// The tla2tools jar TLC runs from (default: tools/tla2tools.jar, or the main
-    /// checkout's from a linked worktree)
+    /// The pinned tla2tools jar (defaults to tools/tla2tools.jar in this or the main checkout).
+    /// Search and replay also load the verified CommunityModules release
     #[arg(long, env = "TLA2TOOLS_JAR")]
     pub tla2tools: Option<PathBuf>,
     /// The java executable
@@ -958,9 +970,6 @@ pub fn mandatory_checks(
 /// `cargo xtask fuzz minimize`
 #[derive(Debug, Args)]
 pub struct MinimizeArgs {
-    /// Load the pinned CommunityModules jar for a module-overrides reproducer
-    #[arg(long)]
-    pub community: bool,
     /// The module; TLC needs its file name to be its module name
     pub module: PathBuf,
     /// Its cfg (default: the .cfg beside it)
@@ -1011,16 +1020,8 @@ pub fn oracles(
             bin.path().display()
         );
     }
-    let jar = match tla2tools {
-        Some(j) => util::absolute(j)?,
-        None => crate::verify::trace_validate::tools_dir(root, None)?.join("tla2tools.jar"),
-    };
-    if !jar.is_file() {
-        bail!(
-            "{} is missing; pass --tla2tools or set TLA2TOOLS_JAR",
-            jar.display()
-        );
-    }
+    let root = util::absolute(root)?;
+    let (jar, community) = super::setup::differential_jars(&root, tla2tools)?;
     fs::create_dir_all(&cache_dir)?;
     let timeout = Duration::from_secs(timeout);
     Ok(Oracles {
@@ -1032,8 +1033,8 @@ pub fn oracles(
             },
             cache: crate::tlc_cache::TlcCache::from_env()?,
             jar,
-            community: None,
-            modules: util::community_modules(root),
+            community,
+            modules: suites::checkout(&root, &suites::COMMUNITY_MODULES)?.join("modules"),
             timeout,
         },
         warpspec: Warpspec {
@@ -1673,7 +1674,7 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         Some(c) => c.clone(),
         None => out.join("warpspec-cache"),
     };
-    let mut oracles = oracles(
+    let oracles = oracles(
         root,
         a.warpspec.as_deref(),
         a.tla2tools.as_deref(),
@@ -1681,18 +1682,6 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         cache,
         a.timeout,
     )?;
-    if a.template == Template::ModuleOverrides {
-        oracles.tlc.community = Some(crate::verify::suites::community_jar(root)?);
-    }
-    if matches!(
-        a.template,
-        Template::CommunityIo | Template::StatementCache | Template::Community
-    ) {
-        let deps = oracles.tlc.jar.with_file_name("CommunityModules-deps.jar");
-        if !deps.is_file() {
-            bail!("{} requires {}", a.template.label(), deps.display());
-        }
-    }
     let indexes: Vec<u64> = if a.only.is_empty() {
         (a.first..a.first + a.count).collect()
     } else {
@@ -1891,7 +1880,7 @@ pub fn minimize_files(root: &Path, a: &MinimizeArgs) -> Result<()> {
     // the candidates and warpspec's cache go in a directory of this run's own, so nothing
     // already in `out` is reused or removed
     let scratch = fresh_dir(&out, ".minimize")?;
-    let mut oracles = oracles(
+    let oracles = oracles(
         root,
         a.warpspec.as_deref(),
         a.tla2tools.as_deref(),
@@ -1899,9 +1888,6 @@ pub fn minimize_files(root: &Path, a: &MinimizeArgs) -> Result<()> {
         scratch.join("warpspec-cache"),
         a.timeout,
     )?;
-    if a.community {
-        oracles.tlc.community = Some(crate::verify::suites::community_jar(root)?);
-    }
     let work = scratch.join("work");
     write_case(&work, &module, &tla, &cfg)?;
     write_siblings(&work, &siblings)?;
@@ -2001,6 +1987,38 @@ mod tests {
             violations: None,
             detail: String::new(),
             ..Run::new(Outcome::Pass, "")
+        }
+    }
+
+    #[test]
+    fn seeded_walks_compare_order_even_when_the_invariant_and_count_match() {
+        use crate::fuzz::oracle::parse_tlc;
+
+        let trace = "Error: Invariant Second is violated.\n\
+                     State 1: <Init>\nx = 0\n\nState 2: <Next>\nx = 55\n\n\
+                     The number of states generated: 2\n";
+        for (check, walk) in [
+            (Check::Simulate, Walk::Simulate),
+            (Check::Generate, Walk::Generate),
+        ] {
+            let parse = |text| parse_tlc(text, Some(12), TlcMode::Walk(walk));
+            let reference = parse(trace);
+            let rules = Rules::for_check(check);
+            assert_eq!(
+                compare(check, &rules, &reference, &reference),
+                CheckResult::Agree
+            );
+            let mut reversed = reference.clone();
+            reversed.states.reverse();
+            let CheckResult::Mismatch { mismatches } =
+                compare(check, &rules, &reference, &reversed)
+            else {
+                panic!("accepted a different walk");
+            };
+            assert_eq!(mismatches.len(), 1);
+            assert_eq!(mismatches[0].field, Field::StateOrder);
+            let truncated = parse(&trace.replace("x = 55\n\n", ""));
+            assert_eq!(truncated.outcome, Outcome::Unanswered(Unanswered::Tlc));
         }
     }
 
@@ -2375,7 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_rejections_compare_by_exit_code_and_crashes_still_fail() {
+    fn matching_rejections_give_no_coverage_and_different_exits_still_fail() {
         use crate::fuzz::oracle::{parse_tlc_streams, parse_warpspec};
 
         for message in [
@@ -2390,7 +2408,7 @@ mod tests {
                 let ws = parse_warpspec(&report.to_string(), Some(code), CpuBackend::Rustc);
                 compare(Check::Bfs, &Rules::for_check(Check::Bfs), &reference, &ws)
             };
-            assert_eq!(check("config", 151), CheckResult::Agree);
+            assert_eq!(check("config", 151).terminal(), Terminal::NoReference);
             assert_eq!(check("spec", 150).terminal(), Terminal::Mismatched);
             assert_eq!(check("runner", 1).terminal(), Terminal::Mismatched);
         }

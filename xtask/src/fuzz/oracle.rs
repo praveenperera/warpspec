@@ -167,6 +167,8 @@ pub struct Run {
     /// The CPU backend warpspec's report names
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// The interpreter supplied a result after another engine declined the search
+    pub(super) fallback: bool,
     /// warpspec's cached model directory when this run created it, for the session to remove
     /// ([`Warpspec::check`] clears it for one that was there before)
     #[serde(skip)]
@@ -192,6 +194,7 @@ impl Run {
             before_stop: None,
             detail: detail.into(),
             backend: None,
+            fallback: false,
             model_dir: None,
             cache: super::diff::CacheState::Unreported,
             generated: None,
@@ -337,8 +340,8 @@ pub struct Tlc {
     pub cache: crate::tlc_cache::TlcCache,
     pub java: PathBuf,
     pub jar: PathBuf,
-    /// Extra Java bindings for module override cases
-    pub community: Option<PathBuf>,
+    /// Verified Java bindings for differential campaigns
+    pub community: PathBuf,
     /// Source modules used by the replay spec loader
     pub modules: PathBuf,
     pub timeout: Duration,
@@ -346,12 +349,7 @@ pub struct Tlc {
 
 impl Tlc {
     fn classpath(&self) -> Vec<PathBuf> {
-        vec![
-            self.jar.clone(),
-            self.community
-                .clone()
-                .unwrap_or_else(|| self.jar.with_file_name("CommunityModules-deps.jar")),
-        ]
+        vec![self.jar.clone(), self.community.clone()]
     }
 
     /// Replay native reports before the isolated model directory goes away
@@ -519,6 +517,10 @@ pub(crate) fn has_jvm_or_resource_failure(stdout: &str, stderr: &str) -> bool {
     false
 }
 
+fn initial_violation(line: &str) -> bool {
+    line.contains("violated by the initial state")
+}
+
 /// Parses TLC's combined output, given its exit status
 pub fn parse_tlc(out: &str, code: Option<i32>, mode: TlcMode) -> Run {
     parse_tlc_streams(out, "", code, mode)
@@ -554,10 +556,10 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         let before = errors.len();
         if let Some(c) = VIOLATED.captures(line) {
             // an initial state's violation prints the state with no `State 1:` line
-            let initial = u64::from(line.contains("violated by the initial state"));
+            let initial = u64::from(initial_violation(line));
             errors.push((c[1].to_string(), initial, true));
         } else if let Some(c) = PROP_VIOLATED.captures(line) {
-            let initial = u64::from(line.contains("violated by the initial state"));
+            let initial = u64::from(initial_violation(line));
             // Action properties and initial-state properties produce finite prefix traces;
             // Temporal property violations at exit 13 produce lassos whose cycle lengths vary
             let finite = &c[1] != "Temporal property";
@@ -659,7 +661,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         });
         let mut state = None;
         for line in stdout.lines() {
-            if STATE.is_match(line) {
+            if STATE.is_match(line) || (VIOLATED.is_match(line) && initial_violation(line)) {
                 state = Some(String::new());
             } else if let Some(value) = &mut state {
                 if line.is_empty() {
@@ -682,6 +684,17 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         run.trace = Some(*n);
         run.finite_trace =
             *finite || matches!(run.outcome, Outcome::Invariant(_) | Outcome::Deadlock);
+    }
+    if matches!(mode, TlcMode::Walk(_))
+        && run.finite_trace
+        && (run.states.is_empty()
+            || run.states.iter().any(String::is_empty)
+            || run.trace != Some(run.states.len() as u64))
+    {
+        return Run::new(
+            Outcome::Unanswered(Unanswered::Tlc),
+            "incomplete walk trace",
+        );
     }
     if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
         // a tied finite property needs its own TLC prefix, not the first failure's
@@ -882,6 +895,21 @@ fn unsupported(message: &str) -> bool {
 }
 
 fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcMode) -> Run {
+    // the compatibility CLI rejects unknown options before it prints any TLC output
+    let flag = match mode {
+        TlcMode::Walk(walk) => Some(walk.flag()),
+        TlcMode::ContinueDeadlock | TlcMode::Continue => Some("-continue"),
+        TlcMode::Bfs | TlcMode::Dfid(_) => None,
+    };
+    if code == Some(1)
+        && stdout.is_empty()
+        && stderr
+            .trim()
+            .strip_prefix("unsupported TLC argument: ")
+            .is_some_and(|arg| Some(arg) == flag)
+    {
+        return Run::new(Outcome::Unanswered(Unanswered::Backend), stderr.trim());
+    }
     let mut run = parse_tlc_streams(stdout, stderr, code, mode);
     if matches!(run.outcome, Outcome::Unanswered(_)) {
         let message = run.detail.strip_prefix("Error: ").unwrap_or(&run.detail);
@@ -1020,10 +1048,8 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
         && report.exit_code == 75
         && error.kind == "init_evaluation"
         && report.cpu_backend.as_deref() == Some("interp")
-        && raw["tier0"]["outcome"] == "checked"
         && raw["runner"].is_null()
-        && raw["compiled_bfs"].is_null()
-        && raw["stats"].is_null();
+        && raw["compiled_bfs"].is_null();
     if report.result != "stopped"
         && !unbuilt_error
         && !init_probe
@@ -1043,6 +1069,14 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     }
     let mut run = Run::new(outcome, message);
     run.backend = report.cpu_backend;
+    // auto can settle a check in tier zero before attempting compilation
+    run.fallback = run.outcome.answered()
+        && run.backend.as_deref() == Some("interp")
+        && match backend {
+            CpuBackend::Interp => false,
+            CpuBackend::Auto => raw["tier0"]["outcome"] != "checked",
+            CpuBackend::Jit | CpuBackend::Rustc => true,
+        };
     run.before_stop = report.invariants_before_stop;
     let totals = if run.before_stop.is_some() {
         match (&raw["compiled_bfs"], &raw["stopped_bfs"]) {
@@ -1155,6 +1189,58 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
 mod tests {
     use super::*;
 
+    #[test]
+    fn interpreter_answers_distinguish_tier_zero_from_fallback() {
+        let mut report = serde_json::json!({
+            "result":"ok", "exit_code":0, "cpu_backend":"interp",
+            "stats":{"distinct":1,"generated":1,"depth":1},
+            "tier0":{"outcome":"checked"}
+        });
+        let checked = parse_report_value(&report, Some(0), CpuBackend::Auto);
+        assert_eq!(checked.outcome, Outcome::Pass);
+        assert!(!checked.fallback);
+        report["tier0"]["outcome"] = "skipped".into();
+        let fallback = parse_report_value(&report, Some(0), CpuBackend::Auto);
+        assert_eq!(fallback.outcome, Outcome::Pass);
+        assert!(fallback.fallback);
+    }
+
+    #[test]
+    fn walk_initial_violation_has_one_unnumbered_state() {
+        let output =
+            "Error: Invariant Inv is violated by the initial state:\nx = 0\n\nFinished in 00s\n";
+        for mode in [TlcMode::Walk(Walk::Generate), TlcMode::Walk(Walk::Simulate)] {
+            for run in [
+                parse_tlc(output, Some(12), mode),
+                parse_compatibility(output, "", Some(12), mode),
+            ] {
+                assert_eq!(run.outcome, Outcome::Invariant("Inv".into()));
+                assert_eq!(run.trace, Some(1));
+                assert_eq!(run.states, ["x = 0\n"]);
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_argument_must_match_the_requested_mode() {
+        for (mode, flag) in [
+            (TlcMode::Walk(Walk::Generate), "-generate"),
+            (TlcMode::Walk(Walk::Simulate), "-simulate"),
+            (TlcMode::Continue, "-continue"),
+            (TlcMode::ContinueDeadlock, "-continue"),
+        ] {
+            let stderr = format!("unsupported TLC argument: {flag}\n");
+            assert_eq!(
+                parse_compatibility("", &stderr, Some(1), mode).outcome,
+                Outcome::Unanswered(Unanswered::Backend)
+            );
+            assert_eq!(
+                parse_compatibility("", &stderr, Some(1), TlcMode::Bfs).outcome,
+                Outcome::Fault
+            );
+        }
+    }
+
     /// A warpspec that reports `<cache>/v1/models/k` as its model, creating it as a run would
     fn fake_warpspec(dir: &Path) -> Warpspec {
         use std::os::unix::fs::PermissionsExt;
@@ -1201,7 +1287,7 @@ mod tests {
         let tlc = Tlc {
             java: "java".into(),
             jar: dir.path().join("tla2tools.jar"),
-            community: None,
+            community: dir.path().join("deps.jar"),
             modules: dir.path().into(),
             timeout: ws.timeout,
             cache: crate::tlc_cache::TlcCache::new(crate::tlc_cache::CacheSettings::LiveOnly),
@@ -1425,18 +1511,39 @@ mod tests {
 
     #[test]
     fn init_probe_keeps_the_interpreter_as_the_actual_backend() {
-        let mut report = serde_json::json!({
-            "result":"error", "exit_code":75, "cpu_backend":"interp",
-            "tier0":{"outcome":"checked"}, "error":{"kind":"init_evaluation"}
+        for stats in [
+            Value::Null,
+            serde_json::json!({"generated":0,"distinct":0,"depth":0,"queue":0,"init":0,"init_generated":0}),
+        ] {
+            let mut report = serde_json::json!({
+                "result":"error", "exit_code":75, "backend":"cpu", "cpu_backend":"interp",
+                "runner":null, "stats":stats, "trace":null, "violation":null,
+                "error":{"kind":"init_evaluation","message":"The second argument of \\div is 0."}
+            });
+            for backend in [CpuBackend::Jit, CpuBackend::Rustc] {
+                let run = parse_report_value(&report, Some(75), backend);
+                assert_eq!(run.outcome, Outcome::EvalError(Some(75)));
+                assert_eq!(run.backend.as_deref(), Some("interp"));
+                assert_eq!(run.stats.is_some(), !stats.is_null());
+                assert!(run.fallback);
+            }
+            report["tier0"] = serde_json::json!({"outcome":"checked"});
+            assert!(parse_report_value(&report, Some(75), CpuBackend::Jit).fallback);
+        }
+    }
+
+    #[test]
+    fn interpreter_search_cannot_answer_for_a_compiled_backend() {
+        let report = serde_json::json!({
+            "result":"ok", "exit_code":0, "backend":"cpu", "cpu_backend":"interp",
+            "runner":null, "error":null, "stats":{"generated":2,"distinct":1,"depth":1}
         });
-        let run = parse_report_value(&report, Some(75), CpuBackend::Rustc);
-        assert_eq!(run.outcome, Outcome::EvalError(Some(75)));
-        assert_eq!(run.backend.as_deref(), Some("interp"));
-        report["stats"] = serde_json::json!({"generated":1,"distinct":1});
-        assert_eq!(
-            parse_report_value(&report, Some(75), CpuBackend::Rustc).outcome,
-            Outcome::Fault
-        );
+        for backend in [CpuBackend::Jit, CpuBackend::Rustc] {
+            assert_eq!(
+                parse_report_value(&report, Some(0), backend).outcome,
+                Outcome::Fault
+            );
+        }
     }
 
     #[test]
