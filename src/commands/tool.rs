@@ -19,10 +19,7 @@ use warpspec_interp::{
     InitialContext, Lasso, PostconditionHeld, PostconditionOutcome, PropertyKind, Stats, Trace,
     Verdict, print_text,
 };
-use warpspec_interp::{
-    CheckMessages, InitCount, InitStep, InvariantErrorAt, Replay, SymmetryLiveness, TableauError,
-    UnderSymmetry,
-};
+use warpspec_interp::{CheckMessages, InitCount, InitStep, InvariantErrorAt, Replay, TableauError};
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{ArithmeticFault, TlcError, TlcException};
 
@@ -67,7 +64,6 @@ pub(crate) struct Printer {
     stream: Stream,
     user: Option<File>,
     workers: u32,
-    orbits: bool,
     warn: bool,
     warnings: Vec<(String, &'static str)>,
     started: Instant,
@@ -90,7 +86,6 @@ impl Printer {
             stream,
             user,
             workers: opts.workers,
-            orbits: opts.symmetry_liveness == SymmetryLiveness::Orbits,
             warn,
             warnings,
             started: Instant::now(),
@@ -241,19 +236,19 @@ impl Printer {
                 return self.stop(StopKind::Runner, &error.to_string(), startup);
             }
         };
-        let (messages, symmetry) = match a {
-            Answer::Settled(r) => (&r.messages, r.under_symmetry.as_ref()),
-            Answer::Finished(r) => (&r.report.messages, r.report.under_symmetry.as_ref()),
+        let messages = match a {
+            Answer::Settled(r) => &r.messages,
+            Answer::Finished(r) => &r.report.messages,
         };
         self.preamble();
-        if let Err(e) = self.write_user(a.prints().chain(prepared.diagnostic)) {
+        if let Err(e) = self.write_user(a.prints()) {
             s.emit(1000, 1, e);
             return self.finish(1);
         }
         self.start(&resolved.warnings);
         // TLC computes the constants, warns of the cfg's checks, then checks the ASSUMEs
         self.prints(prepared.startup.constants);
-        self.warnings(messages, symmetry);
+        self.warnings(messages);
         self.prints(prepared.startup.assumptions);
         for event in prepared.events {
             match event {
@@ -328,12 +323,9 @@ impl Printer {
         self.warning(2149, format_args!("The invariant {inv} is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to TRUE. To assert constant-level formulas in your spec, use ASSUME ConstInv. If you optionally want to give the assumption a name, write ASSUME YourAssumption == ConstInv instead. See https://explain.tlapl.us/assumptions-and-invariants for additional details."));
     }
 
-    fn warnings(&self, messages: &CheckMessages, symmetry: Option<&UnderSymmetry>) {
+    fn warnings(&self, messages: &CheckMessages) {
         let s = self.stream;
         if self.warn {
-            if self.orbits && symmetry.is_some_and(|s| s.tableau.is_empty()) {
-                self.warning(2279, "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.");
-            }
             for inv in &messages.constant_invariants {
                 self.constant_invariant(inv);
             }
@@ -415,7 +407,6 @@ impl<'a> StartupPrints<'a> {
 #[derive(Default)]
 struct PreparedTranscript<'a> {
     startup: StartupPrints<'a>,
-    diagnostic: &'a [Vec<String>],
     events: Vec<Event<'a>>,
 }
 
@@ -450,7 +441,6 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
             .ok_or(TranscriptError::InvalidPrintRange)?;
         let messages = &report.messages;
         out.startup = StartupPrints::split(groups.startup, messages);
-        out.diagnostic = groups.diagnostic;
         out.emit(2189, 0, "Computing initial states...");
         out.prints(groups.initial);
         if let Some(init) = report.stats.init {
@@ -490,7 +480,6 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
                 "Model checking completed. No error has been found.",
             );
         }
-        out.prints(groups.diagnostic);
         out.stack(
             verdict,
             report.init_diagnostic.as_ref(),

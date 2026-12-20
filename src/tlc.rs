@@ -15,13 +15,13 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use warpspec_interp::{AfterAssigned, Options, SymmetryLiveness};
+use warpspec_interp::{AfterAssigned, Options};
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
 const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -config FILE  -workers N|auto  -deadlock  -fp N  -seed N  -maxSetSize N
   -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal  -noGenerateSpecTE
-  -noGenerateSpecTEBin  -noTE  -noTEBin  --sound-symmetry-liveness
+  -noGenerateSpecTEBin  -noTE  -noTEBin
   -depth N  -aril N  (ignored outside simulation and generation)
   --cpu-backend auto|interp|jit|rustc
   --max-code-mb N  --max-temps N  (0 removes the limit)
@@ -222,7 +222,6 @@ fn parse(
         libs: path.dirs().collect(),
         jvm: jvm.to_sema(),
         generate_spec_te: true,
-        symmetry_liveness: SymmetryLiveness::Orbits,
         ..Default::default()
     };
     let mut features = Features::default();
@@ -354,8 +353,6 @@ fn parse(
                 opts.generate_spec_te = false;
             }
             "-nowarning" => opts.after_assigned = AfterAssigned::Walk,
-            // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
-            "--sound-symmetry-liveness" => opts.symmetry_liveness = SymmetryLiveness::Unreduced,
             "--cpu-backend" => {
                 let v = value("--cpu-backend")?;
                 cpu = Some(

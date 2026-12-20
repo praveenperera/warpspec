@@ -496,15 +496,34 @@ Live == <>(x \in {a,b})
 ===="#,
     )
     .unwrap();
-    fs::write(
-        spec.with_extension("cfg"),
-        "CONSTANTS a = a b = b\nINIT Init\nNEXT Next\nSYMMETRY Perms\nVIEW V\nPROPERTY Live\n",
-    )
-    .unwrap();
-    let text = compare(&[spec.to_str().unwrap()], 0);
+    let cfg = "CONSTANTS a = a b = b\nINIT Init\nNEXT Next\nSYMMETRY Perms\nPROPERTY Live\n";
+    fs::write(spec.with_extension("cfg"), cfg).unwrap();
+    // temporal properties are checked over every state, not TLC's symmetry orbits, so TLC's
+    // warning that the orbits can miss a violation does not apply
+    let sym = run(&["tlc", "-tool", "-workers", "1", spec.to_str().unwrap()]);
+    let text = String::from_utf8(sym.stdout).unwrap();
+    assert_eq!(sym.status.code(), Some(0), "{text}");
+    assert!(!text.contains("2279:3"), "{text}");
+    assert!(text.contains("@!@!@STARTMSG 2193:0 @!@!@"), "{text}");
+    // a VIEW keys states apart from the ones the unreduced check walks, so the check stops
+    // before it gives an answer
+    fs::write(spec.with_extension("cfg"), format!("{cfg}VIEW V\n")).unwrap();
+    let viewed = run(&["tlc", "-tool", "-workers", "1", spec.to_str().unwrap()]);
+    let text = String::from_utf8(viewed.stdout).unwrap();
+    assert_eq!(viewed.status.code(), Some(1), "{text}");
+    assert!(!text.contains("2279:3"), "{text}");
+    assert!(!text.contains("2193:0"), "{text}");
+    assert!(!text.contains("states generated"), "{text}");
+    // a fair behavior alternating Down(a) and Down(b) violates Prop, which TLC's check over
+    // the orbits misses (exit 0)
+    let edges = run(&["tlc", "-tool", "-workers", "1", "specs/regress/SymEdges"]);
+    let text = String::from_utf8(edges.stdout).unwrap();
+    assert_eq!(edges.status.code(), Some(13), "{text}");
     assert!(
-        text.contains("2279:3 @!@!@\nDeclaring symmetry during liveness checking is dangerous.")
+        text.contains("@!@!@STARTMSG 2116:1 @!@!@\nTemporal property Prop was violated."),
+        "{text}"
     );
+    assert!(!text.contains("2279:3"), "{text}");
     let live = compare(&["tests/specs/tlc/PostLiveStats"], 13);
     assert!(
         live.contains("2122:4 @!@!@\n1: Back to state: <Next>\n\n@!@!@ENDMSG 2122 @!@!@\n3\n2\n")
@@ -522,6 +541,32 @@ Live == <>(x \in {a,b})
     );
 }
 
+/// Runs `warpspec tlc -tool` on `args` to stdout and again with `-userFile`, asserting `exit`
+/// for both, and gives the stdout of the first run, the stdout of the second and the lines of
+/// its user file
+fn printed_once(args: &[&str], exit: i32) -> (String, String, Vec<String>) {
+    let base = [&["tlc", "-tool", "-workers", "1"][..], args].concat();
+    let out = run(&base);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(exit), "{text}");
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("user.txt");
+    let logged = run(&[
+        &base[..2],
+        &["-userFile", log.to_str().unwrap()],
+        &base[2..],
+    ]
+    .concat());
+    let framed = String::from_utf8(logged.stdout).unwrap();
+    assert_eq!(logged.status.code(), Some(exit), "{framed}");
+    let lines = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (text, framed, lines)
+}
+
 #[test]
 fn failures_keep_the_exception_and_replay_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -537,16 +582,29 @@ Next == PrintT("next") /\ x' = 1 \div x
     )
     .unwrap();
     fs::write(spec.with_extension("cfg"), "INIT Init\nNEXT Next\n").unwrap();
-    let text = compare(&[spec.to_str().unwrap()], 255);
-    assert_eq!(
-        &events(&text)[7..],
-        [
-            "\"next\"", "2179:1", "2121:1", "2217:4", "\"next\"", "2103:1", "2200:0", "2199:0",
-            "2194:0", "2186:0"
-        ]
-    );
-    assert!(text.contains(r"The second argument of \div is 0."));
-    assert!(text.contains("1: <Initial predicate>\nx = 0"));
+    // TLC prints "next" again as its call-stack replay of the step runs Next again; that
+    // replay only places the error, so the print is published once
+    let (text, framed, logged) = printed_once(&[spec.to_str().unwrap()], 255);
+    let tail = [
+        "2179:1", "2121:1", "2217:4", "2103:1", "2200:0", "2199:0", "2194:0", "2186:0",
+    ];
+    assert_eq!(events(&text)[7], "\"next\"", "{text}");
+    assert_eq!(&events(&text)[8..], tail, "{text}");
+    assert_eq!(&events(&framed)[7..], tail, "{framed}");
+    assert_eq!(logged, ["\"next\""]);
+    for text in [&text, &framed] {
+        assert!(
+            text.contains(r"The second argument of \div is 0."),
+            "{text}"
+        );
+        assert!(text.contains("1: <Initial predicate>\nx = 0"), "{text}");
+        assert!(
+            // the stack TLC prints, which its replay of the print does not change
+            text.contains("positions:\n0. Line 5, column 9 to line 5, column 39 in Fail\n1. Line 5, column 9 to line 5, column 22 in Fail\n2. Line 5, column 27 to line 5, column 39 in Fail\n3. Line 5, column 32 to line 5, column 39 in Fail\n"),
+            "{text}"
+        );
+        assert_totals(text, 1, 1, 0, 1);
+    }
     for (name, code, frame) in [
         ("ErrorsActionDiv", 255, "2179:0"),
         ("ErrorsActionAssert", 14, "2132:0"),
@@ -1489,7 +1547,7 @@ fn compiled_search_omits_unmeasured_outdegree() {
 }
 
 #[test]
-fn initial_check_repeats_only_search_prints() {
+fn initial_check_publishes_search_prints_once() {
     let dir = tempfile::tempdir().unwrap();
     let spec = fixture(
         dir.path(),
@@ -1500,15 +1558,31 @@ Inv == IF PrintT(2) /\ x = 0 THEN 7 ELSE TRUE
 Post == PrintT(3)"#,
         "INIT Init NEXT Next INVARIANT Inv POSTCONDITION Post",
     );
-    let (text, _) = diagnostic(&spec, 75, "2102:1");
+    // TLC prints 1 and 2 again as its second pass over Init replays the failing check; that
+    // pass only places the error, so each print is published once
+    let (text, framed, logged) = printed_once(&[&spec], 75);
+    let tail = [
+        "2102:1", "2215:0", "2103:1", "2200:0", "2199:0", "2194:0", "2186:0",
+    ];
+    assert_eq!(&events(&text)[5..9], ["3", "2189:0", "1", "2"], "{text}");
+    assert_eq!(&events(&text)[9..], tail, "{text}");
     assert_eq!(
-        &events(&text)[5..],
-        [
-            "3", "2189:0", "1", "2", "2102:1", "2215:0", "1", "2", "2103:1", "2200:0", "2199:0",
-            "2194:0", "2186:0"
-        ]
+        &events(&framed)[5..],
+        [&["2189:0"][..], &tail].concat(),
+        "{framed}"
     );
-    assert_totals(&text, 1, 1, 1, 1);
+    assert_eq!(logged, ["3", "1", "2"]);
+    for text in [&text, &framed] {
+        assert!(
+            text.contains("TLC expected a boolean value, but did not find one. line 6, col 8 to line 6, col 45 of module Order\n@!@!@ENDMSG 2215 @!@!@\nWhile working on the initial state:\nx = 0\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("positions:\n0. Line 4, column 9 to line 4, column 26 in Order\n1. Line 4, column 9 to line 4, column 17 in Order\n2. Line 4, column 22 to line 4, column 26 in Order\n"),
+            "{text}"
+        );
+        assert_totals(text, 1, 1, 1, 1);
+    }
 }
 
 #[test]

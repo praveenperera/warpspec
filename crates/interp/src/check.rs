@@ -912,7 +912,7 @@ pub const POSSIBLE_REGISTER: &str = "s:_possible";
 
 pub use warpspec_sema::startup::UnderSymmetry;
 
-/// Values printed by each part of the check, before and after finalization
+/// Values the check printed, by the part of the check that printed them
 pub struct PrintGroups<'a> {
     /// Startup definitions and assumptions
     pub startup: &'a [Vec<String>],
@@ -920,8 +920,6 @@ pub struct PrintGroups<'a> {
     pub initial: &'a [Vec<String>],
     /// Exploration before trace recovery
     pub search: &'a [Vec<String>],
-    /// Diagnostic replay after the finalizers, excluded from JSON search output
-    pub diagnostic: &'a [Vec<String>],
 }
 
 impl Report {
@@ -932,13 +930,6 @@ impl Report {
             startup: self.prints.get(..self.startup_prints)?,
             initial: self.prints.get(self.startup_prints..end)?,
             search: self.prints.get(end..)?,
-            diagnostic: match &self.init_diagnostic {
-                Some(
-                    InitDiagnostic::Predicate { prints, .. }
-                    | InitDiagnostic::Evaluation { prints, .. },
-                ) => prints,
-                Some(InitDiagnostic::Fingerprint { .. }) | None => &self.stack_prints,
-            },
         })
     }
 }
