@@ -129,6 +129,8 @@ If a caller reads stdout before stderr, a full stderr pipe can cause `check` to 
 
 For example, [SymView](../tests/specs/tier0/SymView.tla) uses a `VIEW` that includes a variable changed by `SYMMETRY`. TLC applies the view to the least state in each symmetry class. The generator cannot reproduce this order, so the interpreter checks the model.
 
+When symmetry moves several variables, the interpreter can check a view that keeps all of them unchanged in tuples or records. For example, if only `x` and `y` move, `<<x, y>>` can omit a counter and `[a |-> x, b |-> <<y, c + 1>>]` can use a fixed variable `c`. A view can also ignore all moving variables. The interpreter stops if the view keeps only some of them, uses one in a calculation or test, or reads checker context or causes effects. It also stops if a lazy filter occurs beside another variable that moves.
+
 On Unix, SIGTERM during an interpreter search prints the last complete set of partial counts to the progress stream if it is writable. If a pipe is full, the process skips the line and exits without waiting for a reader. The shell reports status 143. There is no verdict or checkpoint. `--quiet` and `--json` suppress these counts too.
 
 ### Can it run on the GPU?

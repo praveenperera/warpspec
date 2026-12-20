@@ -366,6 +366,154 @@ Next == UNCHANGED x
     );
 }
 
+const PROJECTION: &str = r#"---- MODULE Project ----
+EXTENDS Naturals, TLC
+CONSTANTS a1, a2, b1, b2
+VARIABLES x, y, c
+A == {a1, a2}
+B == {b1, b2}
+Sym == Permutations(A)
+Pair == <<x, y>>
+X == x
+Test(z) == X = z
+V == <<x, y>>
+Init == x = a2 /\ y = a2 /\ c = 0
+Next == c < 2 /\ x' \in A /\ y' \in A /\ c' = c + 1
+Inv == x = y
+====
+"#;
+const PROJECTION_CFG: &str = "CONSTANTS a1 = a1 a2 = a2 b1 = b1 b2 = b2\nINIT Init\nNEXT Next\nVIEW V\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+
+fn check_projection(name: &str, tla: &str, cfg: &str, want: &Tlc) {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = tla.replace("MODULE Project", &format!("MODULE {name}"));
+    let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+    for backend in ["interp", AUTO_COLD, "auto", "jit", "rustc"] {
+        let expected = match backend {
+            "jit" | "rustc" => &Tlc::Stopped("runner"),
+            _ => want,
+        };
+        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
+        let at = format!("{name} {backend}");
+        let report = assert_report(&at, code, v, expected);
+        if matches!(expected, Tlc::Stopped(_)) {
+            assert_eq!(report["result"], "stopped", "{at}");
+            assert_eq!(report["error"]["reason"], "unsupported", "{at}");
+            for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
+                assert!(report[field].is_null(), "{at}: {report}");
+            }
+            assert_eq!(report["prints"], serde_json::json!([]), "{at}");
+        } else {
+            assert_eq!(report["cpu_backend"], "interp", "{at}");
+            match expected {
+                Tlc::Violated(..) => assert_eq!(counts(&report), (2, 3, 2), "{at}"),
+                Tlc::InitEvaluation => assert_eq!(counts(&report), (0, 1, 1), "{at}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn view_symmetry_keeps_all_moving_coordinates() {
+    let nested = PROJECTION
+        .replace("x, y, c", "x, y, c, d")
+        .replace("V == <<x, y>>", "V == [a |-> x, b |-> <<y, c + 1>>]")
+        .replace("c = 0", r"c = 0 /\ d = 0")
+        .replace("c' = c + 1", r"c' = c + 1 /\ d' = d + 1");
+    let product = PROJECTION
+        .replace("Permutations(A)", r"Permutations(A) \cup Permutations(B)")
+        .replace("y = a2", "y = b2")
+        .replace(r"y' \in A", r"y' \in B");
+    for (name, tla, totals) in [
+        ("Project", PROJECTION.to_owned(), (2, 9, 2)),
+        (
+            "Reverse",
+            PROJECTION.replace("x, y, c", "y, x, c"),
+            (2, 9, 2),
+        ),
+        (
+            "Helper",
+            PROJECTION.replace("V == <<x, y>>", "V == lab :: Pair"),
+            (2, 9, 2),
+        ),
+        (
+            "Fixed",
+            PROJECTION.replace("V == <<x, y>>", "V == c"),
+            (3, 9, 3),
+        ),
+        ("Nested", nested, (5, 13, 3)),
+        ("Product", product, (1, 5, 1)),
+    ] {
+        check_projection(name, &tla, PROJECTION_CFG, &Tlc::Passed(totals));
+    }
+}
+
+#[test]
+fn view_symmetry_checks_the_first_concrete_successor() {
+    let cfg = format!("{PROJECTION_CFG}INVARIANT Inv\n");
+    let trace = [
+        serde_json::json!({"x":"a2","y":"a2","c":0}),
+        serde_json::json!({"x":"a1","y":"a2","c":1}),
+    ];
+    check_projection("Failure", PROJECTION, &cfg, &Tlc::Violated("Inv", &trace));
+}
+
+#[test]
+fn view_symmetry_reports_a_constant_coordinate_error() {
+    let tla = PROJECTION.replace("V == <<x, y>>", r"V == <<x, y, 1 \div 0>>");
+    check_projection("ErrView", &tla, PROJECTION_CFG, &Tlc::InitEvaluation);
+}
+
+#[test]
+fn view_symmetry_refuses_a_lazy_filter_beside_a_complete_projection() {
+    let tla = PROJECTION
+        .replace("x, y, c", "x, y, c, d")
+        .replace(
+            "c = 0",
+            r"c = 0 /\ d = {t \in ((1..2) \X (1..2)) : t[1] = 2}",
+        )
+        .replace(
+            r"Next == c < 2 /\ x' \in A /\ y' \in A /\ c' = c + 1",
+            "Next == UNCHANGED <<x, y, c, d>>",
+        );
+    check_projection("FilterPair", &tla, PROJECTION_CFG, &Tlc::Stopped("runner"));
+}
+
+#[test]
+fn view_symmetry_refuses_partial_derived_and_context_reads() {
+    for (name, view) in [
+        ("Drop", "x"),
+        ("Mixed", "<<x, y, x = a1>>"),
+        ("Shared", "<<X, y, X = a1>>"),
+        ("Param", "<<x, y, Test(a1)>>"),
+        ("LetRead", "<<x, y, LET Z == X IN Z>>"),
+        ("SetRead", "<<x, {y}>>"),
+        ("Conditional", "IF x = y THEN <<x,y>> ELSE <<y,x>>"),
+        ("Effect", "<<x, y, Print(c, c)>>"),
+        ("Context", r#"<<x, y, TLCGet("level")>>"#),
+    ] {
+        let tla = PROJECTION.replace("V == <<x, y>>", &format!("V == {view}"));
+        check_projection(name, &tla, PROJECTION_CFG, &Tlc::Stopped("runner"));
+    }
+    let trace = PROJECTION
+        .replace(
+            "EXTENDS Naturals, TLC",
+            "EXTENDS Naturals, TLC, Sequences, TLCExt",
+        )
+        .replace("V == <<x, y>>", "V == <<x, y, Len(Trace)>>")
+        .replace(
+            r"Next == c < 2 /\ x' \in A /\ y' \in A /\ c' = c + 1",
+            "Next == UNCHANGED <<x, y, c>>",
+        );
+    check_projection(
+        "InitialTrace",
+        &trace,
+        PROJECTION_CFG,
+        &Tlc::Stopped("runner"),
+    );
+}
+
 /// Simultaneous `VIEW` + `SYMMETRY` matches TLC's `VIEW(min_orbit(s))` semantics across
 /// symmetric fixed-variable views (compiled + tier-0) and asymmetric / moved-variable views
 /// (tier-0 + `auto` fallback; compiled-only refuses cleanly).
@@ -437,7 +585,7 @@ Next == UNCHANGED st
         &Tlc::Refused,
     );
 
-    // 4. Multi-variable VIEW reading a moved variable depends on SANY's Hashtable order -> refused
+    // dropping b can make the view depend on SANY's variable order
     let multi_var_tla = r#"---- MODULE ViewSymMultiVar ----
 EXTENDS TLC
 CONSTANTS s1, s2

@@ -2627,18 +2627,11 @@ pub(crate) fn check_view_symmetry_order(
     orbit: &Orbit,
 ) -> R<()> {
     let moved_count = orbit.moved.iter().filter(|&&m| m).count();
-    if moved_count > 1 {
-        let reads_moved = orbit
-            .moved
-            .iter()
-            .enumerate()
-            .any(|(i, &m)| m && prog.view_reads_var.get(i).copied().unwrap_or(false));
-        if reads_moved || prog.view_uses_ctx {
-            return Err(Fault::unsupported(
-                "VIEW with SYMMETRY where multiple variables move under the symmetry group, \
-                 whose orbit representative TLC selects in SANY's internal variable order",
-            ));
-        }
+    if moved_count > 1 && !prog.view_projection.order_independent(&orbit.moved) {
+        return Err(Fault::unsupported(
+            "VIEW with SYMMETRY that can distinguish orbit representatives chosen in \
+             SANY's internal variable order",
+        ));
     }
     for (i, v) in built.iter().enumerate() {
         if par::value_holds_filter(v) {
