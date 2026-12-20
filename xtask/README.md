@@ -274,10 +274,9 @@ CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversaria
 `runtime-class-set`, `continued-deadlock`, `mixed-failures`, `community-io`,
 `statement-cache`, `simulation-order`). The checks compare TLC with the interpreter,
 cold default, Cranelift and rustc searches, continuation, DFID and seeded walks. The
-thread and storage checks compare against rustc. Put `CommunityModules-deps.jar`
-beside `tla2tools.jar` for the I/O and statement cache families. Every mismatch is minimized into a module, cfg and `repro.json` under
+thread and storage checks compare against rustc. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`
-shrinks any module and cfg on which a check fails. The `module-overrides` family downloads the pinned CommunityModules jar for TLC. Use `fuzz minimize --community` to run a saved case with the same jar. The command needs `java`, `tla2tools.jar`
+shrinks any module and cfg on which a check fails. Both commands require the pinned TLC revision, load the verified CommunityModules jar and use matching sources for replay. They need `java`, `tla2tools.jar`
 (`--tla2tools` or `TLA2TOOLS_JAR`) and a release `warpspec` (`--warpspec` or
 `WARPSPEC_BIN`). `xtask/tests/fuzz_diff.rs` holds the TLC-backed tests, which PR CI leaves
 out and `.github/workflows/fuzztla-nightly.yml` runs each night before a 300-spec campaign.

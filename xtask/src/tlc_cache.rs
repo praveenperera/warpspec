@@ -515,7 +515,8 @@ struct Jar {
     dependencies: Vec<PathBuf>,
 }
 
-fn manifest_dependencies(jar: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>> {
+/// Resolve local Class-Path entries relative to the supplied jar path
+pub(crate) fn manifest_dependencies(jar: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let Some(name) = archive
         .file_names()
@@ -2285,7 +2286,7 @@ echo 'Finished in 00s'
         .unwrap();
         fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
         let tlc = Tlc {
-            community: None,
+            community: fx.path("tools/deps.jar"),
             java,
             jar: fx.path("tools/tla2tools.jar"),
             modules: fx.path("modules"),

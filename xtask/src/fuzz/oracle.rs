@@ -341,7 +341,7 @@ pub struct Tlc {
     pub java: PathBuf,
     pub jar: PathBuf,
     /// Verified Java bindings for differential campaigns
-    pub community: Option<PathBuf>,
+    pub community: PathBuf,
     /// Source modules used by the replay spec loader
     pub modules: PathBuf,
     pub timeout: Duration,
@@ -349,10 +349,7 @@ pub struct Tlc {
 
 impl Tlc {
     fn classpath(&self) -> Vec<PathBuf> {
-        std::iter::once(&self.jar)
-            .chain(&self.community)
-            .cloned()
-            .collect()
+        vec![self.jar.clone(), self.community.clone()]
     }
 
     /// Replay native reports before the isolated model directory goes away
@@ -1190,6 +1187,50 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
 mod tests {
     use super::*;
 
+    #[test]
+    fn interpreter_answers_distinguish_tier_zero_from_fallback() {
+        let mut report = serde_json::json!({
+            "result":"ok", "exit_code":0, "cpu_backend":"interp",
+            "stats":{"distinct":1,"generated":1,"depth":1},
+            "tier0":{"outcome":"checked"}
+        });
+        let checked = parse_report_value(&report, Some(0), CpuBackend::Auto);
+        assert_eq!(checked.outcome, Outcome::Pass);
+        assert!(!checked.fallback);
+        report["tier0"]["outcome"] = "skipped".into();
+        let fallback = parse_report_value(&report, Some(0), CpuBackend::Auto);
+        assert_eq!(fallback.outcome, Outcome::Pass);
+        assert!(fallback.fallback);
+
+        let init = serde_json::json!({
+            "result":"error", "exit_code":75, "cpu_backend":"interp",
+            "error":{"kind":"init_evaluation"}, "tier0":{"outcome":"checked"}
+        });
+        let run = parse_report_value(&init, Some(75), CpuBackend::Jit);
+        assert_eq!(run.outcome, Outcome::EvalError(Some(75)));
+        assert!(run.fallback);
+    }
+
+    #[test]
+    fn unsupported_argument_must_match_the_requested_mode() {
+        for (mode, flag) in [
+            (TlcMode::Walk(Walk::Generate), "-generate"),
+            (TlcMode::Walk(Walk::Simulate), "-simulate"),
+            (TlcMode::Continue, "-continue"),
+            (TlcMode::ContinueDeadlock, "-continue"),
+        ] {
+            let stderr = format!("unsupported TLC argument: {flag}\n");
+            assert_eq!(
+                parse_compatibility("", &stderr, Some(1), mode).outcome,
+                Outcome::Unanswered(Unanswered::Backend)
+            );
+            assert_eq!(
+                parse_compatibility("", &stderr, Some(1), TlcMode::Bfs).outcome,
+                Outcome::Fault
+            );
+        }
+    }
+
     /// A warpspec that reports `<cache>/v1/models/k` as its model, creating it as a run would
     fn fake_warpspec(dir: &Path) -> Warpspec {
         use std::os::unix::fs::PermissionsExt;
@@ -1236,7 +1277,7 @@ mod tests {
         let tlc = Tlc {
             java: "java".into(),
             jar: dir.path().join("tla2tools.jar"),
-            community: None,
+            community: dir.path().join("deps.jar"),
             modules: dir.path().into(),
             timeout: ws.timeout,
             cache: crate::tlc_cache::TlcCache::new(crate::tlc_cache::CacheSettings::LiveOnly),

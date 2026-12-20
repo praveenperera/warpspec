@@ -3,16 +3,17 @@
 //! two JARs TLC's command line needs beside the TLC FuzzTLA builds against
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure};
-use zip::ZipArchive;
 
 use super::Tools;
-use crate::util;
-use crate::verify::{suites, tlc_suite::TLAPLUS_REV};
+use crate::verify::{
+    suites,
+    tlc_suite::{TLAPLUS_REV, jar_rev},
+};
+use crate::{tlc_cache, util};
 
 /// Resolve the same TLC revision and Java overrides for search and trace replay
 pub(super) fn differential_jars(
@@ -20,31 +21,21 @@ pub(super) fn differential_jars(
     explicit: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf)> {
     let jar = match explicit {
-        Some(path) => util::absolute(path)?,
+        Some(path) => path.to_owned(),
         None => crate::verify::trace_validate::tools_dir(root, None)?.join("tla2tools.jar"),
     };
-    let file = fs::File::open(&jar)
+    let jar = fs::canonicalize(&jar)
         .wrap_err_with(|| format!("open {} (use --tla2tools or TLA2TOOLS_JAR)", jar.display()))?;
-    let mut manifest = String::new();
-    ZipArchive::new(file)?
-        .by_name("META-INF/MANIFEST.MF")?
-        .read_to_string(&mut manifest)?;
-    let manifest = manifest.replace("\r\n ", "").replace("\n ", "");
-    let rev = manifest
-        .lines()
-        .take_while(|l| !l.is_empty())
-        .find_map(|l| l.strip_prefix("X-Git-Revision:"))
-        .map(str::trim);
+    let rev = jar_rev(&jar)?;
     ensure!(
-        rev == Some(TLAPLUS_REV),
+        rev.as_deref() == Some(TLAPLUS_REV),
         "{} has TLC revision {}, expected {TLAPLUS_REV} (use --tla2tools or TLA2TOOLS_JAR)",
         jar.display(),
-        rev.unwrap_or("unknown")
+        rev.as_deref().unwrap_or("unknown")
     );
     let community = suites::community_jar(root)?;
     // the JVM searches the manifest's siblings before the next explicit classpath entry
-    for name in ["CommunityModules-deps.jar", "CommunityModules.jar"] {
-        let sibling = jar.with_file_name(name);
+    for sibling in tlc_cache::manifest_dependencies(&jar, &fs::read(&jar)?)? {
         if sibling.try_exists()? && fs::read(&sibling)? != fs::read(&community)? {
             bail!(
                 "{} shadows the pinned {}",

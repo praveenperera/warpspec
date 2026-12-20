@@ -1454,7 +1454,7 @@ fn checkout_rev(test_model: &Path) -> Option<String> {
 
 /// The `X-Git-Revision` of the jar's `META-INF/MANIFEST.MF`, read directly from the ZIP
 /// archive without invoking external tools such as `unzip`
-fn jar_rev(jar: &Path) -> Result<Option<String>> {
+pub(crate) fn jar_rev(jar: &Path) -> Result<Option<String>> {
     let bytes = fs::read(jar).wrap_err_with(|| format!("read {}", jar.display()))?;
     let Some(manifest) = read_zip_entry(&bytes, "META-INF/MANIFEST.MF")
         .wrap_err_with(|| format!("read manifest from {}", jar.display()))?
@@ -1562,6 +1562,7 @@ fn manifest_rev(manifest: &str) -> Option<String> {
     let unfolded = manifest.replace("\r\n ", "").replace("\n ", "");
     unfolded
         .lines()
+        .take_while(|line| !line.is_empty())
         .find_map(|l| l.strip_prefix("X-Git-Revision:"))
         .map(|r| r.trim().to_string())
 }
@@ -2700,6 +2701,7 @@ mod tests {
         );
         let manifest = "Manifest-Version: 1.0\r\nX-Git-Revision: faafd1753ce53f89ea378419a697cfd2c905f3b7\r\nX-Git-ShortRevision: faafd17\r\n";
         assert_eq!(manifest_rev(manifest).as_deref(), Some(TLAPLUS_REV));
+        assert_eq!(manifest_rev("\nName: entry\nX-Git-Revision: other\n"), None);
     }
 
     #[test]

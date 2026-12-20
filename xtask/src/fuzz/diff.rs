@@ -52,6 +52,7 @@ use super::oracle::{CpuBackend, Outcome, Run, Tlc, TlcMode, Unanswered, Walk, Wa
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
 use crate::util;
+use crate::verify::suites;
 use crate::verify::trace_validate::oracle::Failure;
 use coverage::{Shortfall, Tally, Terminal, Threshold};
 
@@ -969,9 +970,6 @@ pub fn mandatory_checks(
 /// `cargo xtask fuzz minimize`
 #[derive(Debug, Args)]
 pub struct MinimizeArgs {
-    /// Use the pinned CommunityModules jar (now included for all reproducers)
-    #[arg(long)]
-    pub community: bool,
     /// The module; TLC needs its file name to be its module name
     pub module: PathBuf,
     /// Its cfg (default: the .cfg beside it)
@@ -1034,8 +1032,8 @@ pub fn oracles(
             },
             cache: crate::tlc_cache::TlcCache::from_env()?,
             jar,
-            community: Some(community),
-            modules: util::community_modules(root),
+            community,
+            modules: suites::checkout(root, &suites::COMMUNITY_MODULES)?.join("modules"),
             timeout,
         },
         warpspec: Warpspec {

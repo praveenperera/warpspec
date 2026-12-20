@@ -389,7 +389,8 @@ fn module_overrides_need_the_community_jar() {
     assert_eq!(session.check(Check::Interp).unwrap(), CheckResult::Agree);
     drop(session);
 
-    oracles.tlc.community = None;
+    // a missing classpath entry leaves TLC with only the isolated jar
+    let pinned = std::mem::replace(&mut oracles.tlc.community, dir.join("missing.jar"));
     let mut session = Session::for_spec(&oracles, dir, 3);
     let run = session.tlc(TlcMode::Bfs).unwrap();
     assert_eq!(run.outcome, Outcome::Rejected(150));
@@ -398,18 +399,30 @@ fn module_overrides_need_the_community_jar() {
         session.check(Check::Interp).unwrap().terminal(),
         Terminal::Mismatched
     );
-    std::fs::write(dir.join("CommunityModules-deps.jar"), b"stale").unwrap();
-    assert!(
-        diff::oracles(
+    let stale = dir.join("CommunityModules-deps.jar");
+    std::fs::write(&stale, b"stale").unwrap();
+    let link = dir.join("links/tla2tools.jar");
+    std::fs::create_dir(dir.join("links")).unwrap();
+    std::os::unix::fs::symlink(&oracles.tlc.jar, &link).unwrap();
+    for jar in [&oracles.tlc.jar, &link] {
+        let error = diff::oracles(
             &root(),
             Some(&warpspec()),
-            Some(&oracles.tlc.jar),
+            Some(jar),
             &oracles.tlc.java,
             dir.join("cache"),
             300,
         )
-        .is_err()
-    );
+        .expect_err("stale manifest dependency must stop setup");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{} shadows the pinned {}",
+                stale.canonicalize().unwrap().display(),
+                pinned.display()
+            )
+        );
+    }
 }
 
 #[test]
