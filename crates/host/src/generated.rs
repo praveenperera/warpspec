@@ -4987,6 +4987,8 @@ impl WithModel for CpuBfs<'_> {
 
     fn run<P: Spec>(self) -> Result<Value> {
         let Self { args, threads, slots, compact, spill, auto, dense, live_dir, ck, diag } = self;
+        // before any of the search's memory is allocated, and its workers started
+        crate::numa::interleave();
         let t = args.trace;
         compact_view::<P>(compact)?;
         // the compact set, the spill tier and the coloring pass hold 64-bit keys
