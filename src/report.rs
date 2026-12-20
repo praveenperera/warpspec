@@ -32,6 +32,9 @@ struct Invocation {
 pub(crate) struct Output {
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
     path: Option<(Path, Instant)>,
+    /// The cache entry the compiled code came from, none when the check compiled nothing or
+    /// cached nothing
+    cache: Option<crate::cache::CodeUse>,
     request: Option<Invocation>,
     json: bool,
     quiet: bool,
@@ -44,6 +47,14 @@ impl Output {
     }
     pub(crate) fn start_at(&mut self, path: Path, started: Instant) {
         self.path = Some((path, started));
+    }
+    /// Records the cache entry the compiled code came from
+    pub(crate) fn cached(&mut self, code: Option<crate::cache::CodeUse>) {
+        self.cache = code;
+    }
+    /// Stops a check whose warpspec could not be pinned against an upgrade
+    pub(crate) fn replaced(self, e: &crate::install::PinError) -> ExitCode {
+        stop::pin(&self, e)
     }
     pub(crate) fn new(r: &Request) -> Self {
         let (json, quiet) = match r.effects.output {
@@ -69,6 +80,7 @@ impl Output {
         Self {
             decline: None,
             path: None,
+            cache: None,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
                 cfg: r.cfg.display().to_string(),
@@ -113,6 +125,11 @@ impl Output {
             "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
             "total_s":self.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
         });
+        if let Some(c) = &self.cache {
+            // the pipeline compiles the model on every check, so only its code is ever cached
+            out["cache"] =
+                json!({"key":c.key.to_string(),"inputs_hit":false,"hit":c.hit,"dir":c.dir});
+        }
         if let Some(r) = &self.request {
             out["spec"] = json!(r.spec);
             out["cfg"] = json!(r.cfg);

@@ -951,7 +951,7 @@ pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode,
     let loaded = unsafe { parse_checked(vt, None, code, extras, Some(width.words))? };
     installed.0 = Box::into_raw(Box::new(loaded));
     CURRENT.store(installed.0, Ordering::Release);
-    crate::model_abi::with_width!(width.driver, P, (crate::generated::ClaimSearch { request, storage }).run::<P>())
+    crate::model_abi::with_width!(width.driver, P, (crate::generated::ClaimSearch { model: request.model.as_str(), request, storage }).run::<P>())
 }
 
 /// `len` items at `ptr`, which may be null only when `len` is 0

@@ -236,7 +236,7 @@ fn both(model: &str, search: Search) -> ExitClaim {
         liveness: false,
         search,
     };
-    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(request.clone(), &Default::default())
+    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(model, &request, &Default::default())
         .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
         .env(
@@ -270,6 +270,61 @@ fn both(model: &str, search: Search) -> ExitClaim {
         }
     }
     claim
+}
+
+/// A cached runner names its one model by its own label (`EXIT_MODEL_ENV`), and answers a
+/// request whose model is another run's identity with a claim bound to that request; a label
+/// no installed model carries, or a request of another width, is refused
+#[test]
+fn a_named_installed_model_answers_a_request_of_another_identity() {
+    let request = Request {
+        model: "7:0123abcd".to_owned().try_into().unwrap(),
+        words: 1.try_into().unwrap(),
+        deadlock: true,
+        liveness: false,
+        search: Search::Bfs,
+    };
+    let run = |model: &str, request: &Request| {
+        Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+            .env(
+                warpspec_host::EXIT_REQUEST_ENV,
+                serde_json::to_string(request).unwrap(),
+            )
+            .env(warpspec_host::EXIT_MODEL_ENV, model)
+            .output()
+            .unwrap()
+    };
+    let child = run("trace_initinv", &request);
+    assert_eq!(child.status.code(), Some(0), "{:?}", child.stderr);
+    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(
+        "trace_initinv",
+        &request,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(child.stdout, bytes);
+    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    let claim =
+        ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
+    assert_eq!(claim.request().model.as_str(), "7:0123abcd");
+    let SearchExit::Bfs(BfsExit::InitFailure(init)) = claim.outcome() else {
+        panic!("{claim:?}")
+    };
+    assert_eq!(init.checked[0].state, [0]);
+
+    // the request's identity names no installed model, and a label must name one exactly
+    for model in ["7:0123abcd", "trace_initin"] {
+        let child = run(model, &request);
+        assert_ne!(child.status.code(), Some(0), "{model}");
+        assert!(child.stdout.is_empty(), "{model}");
+    }
+    let wide = Request {
+        words: 2.try_into().unwrap(),
+        ..request.clone()
+    };
+    let child = run("trace_initinv", &wide);
+    assert_ne!(child.status.code(), Some(0));
+    assert!(child.stdout.is_empty());
 }
 
 #[test]
@@ -471,7 +526,7 @@ fn search_model<M: warpspec_host::generated::Registry>(model: &str, words: u64) 
         liveness: false,
         search: Search::Bfs,
     };
-    M::with(model, warpspec_host::generated::ClaimSearch { request: &request, storage: &Default::default() }).unwrap().unwrap()
+    M::with(model, warpspec_host::generated::ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap()
 }
 
 #[test]
@@ -530,7 +585,7 @@ fn a_string_named_model_binds_to_its_claim_name() {
     // the claim names the model by that string, and the run settles without rewriting it
     let run = ordered_claim("1:0123abcd");
     assert_eq!(run.claim().request().model.as_str(), "1:0123abcd");
-    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch { request: run.claim().request(), storage: &Default::default() }).is_err());
+    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch { model: run.claim().request().model.as_str(), request: run.claim().request(), storage: &Default::default() }).is_err());
 }
 
 #[test]
@@ -635,7 +690,7 @@ fn parallel_parents_without_an_ordered_walk_report_missing_evidence() {
         search: Search::Bfs,
     };
     let storage = warpspec_host::Storage { workers: Some(2.try_into().unwrap()), ..Default::default() };
-    let run = Models::with("missing_walk", ClaimSearch { request: &request, storage: &storage }).unwrap().unwrap();
+    let run = Models::with("missing_walk", ClaimSearch { model: "missing_walk", request: &request, storage: &storage }).unwrap().unwrap();
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
     assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing original build evidence"), "{stop:?}");
     assert_eq!(run.claim().unverified_totals(), ClosingTotals::Unavailable);
@@ -656,7 +711,7 @@ fn depth_limits_on_branching_models_match_tlc() {
             liveness: false,
             search: Search::Dfid { bound: depth.try_into().unwrap() },
         };
-        let exit = Builtins::with(model, ClaimSearch { request: &request, storage: &Default::default() }).unwrap().unwrap();
+        let exit = Builtins::with(model, ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap();
         let claim = exit.claim();
         assert_eq!(claim.unverified_totals(), ClosingTotals::Dfid(DfidCounts { generated, distinct }), "{model}: {:?}", claim.outcome());
         assert!(matches!(claim.outcome(), SearchExit::Dfid(DfidExit::Finished { completion: Completion::BoundReached, .. })));

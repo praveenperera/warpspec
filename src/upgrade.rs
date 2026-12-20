@@ -83,7 +83,7 @@ impl GeneratorKind {
 const THIS_GENERATOR: GeneratorKind = GeneratorKind::Builtin;
 
 /// The name of the lock file in the install directory that serializes upgrades
-const LOCK_FILE: &str = ".warpspec-upgrade.lock";
+const LOCK_FILE: &str = crate::install::UPGRADE_LOCK;
 
 /// A release target this binary can be replaced from, as release.yml names its archives
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1715,10 +1715,9 @@ fn remove_companion(_lock: &InstallLock, exe: &Path, gen_path: &Path) -> Result<
 }
 
 /// An exclusive lock on the install directory's upgrade lock file, held until dropped; the
-/// functions that change the install take it as proof. A check holds the same file shared
-/// while it runs the generator there (`generator::Generator::pin`), so an upgrade waits for
-/// running checks too. The file stays: removing it would let a waiting upgrade and a new one
-/// each hold a lock
+/// functions that change the install take it as proof. A check or generation holds the same
+/// file shared while it runs (`install::Pinned`), so an upgrade waits for running checks too.
+/// The file stays: removing it would let a waiting upgrade and a new one each hold a lock
 struct InstallLock {
     _file: std::fs::File,
 }

@@ -1023,13 +1023,18 @@ mod gpu {
 
 /// The runner's whole run: parses the command line, runs the command with the generated
 /// models `M` lists, and prints its JSON; when `EXIT_REQUEST_ENV` is set, runs the encoded
-/// exit request directly with only its storage options
+/// exit request directly with only its storage options, on the model `EXIT_MODEL_ENV` names
+/// when it is set and on the request's own model otherwise
 pub fn main<M: Registry>() -> Result<()> {
     if let Some(request) = std::env::var_os(EXIT_REQUEST_ENV) {
         let storage = Storage::child(std::env::args_os())?;
         use std::io::Write;
-        let request = serde_json::from_str(&request.into_string().map_err(|_| color_eyre::eyre::eyre!("invalid search request"))?)?;
-        std::io::stdout().lock().write_all(&generated_claim::<M>(request, &storage)?)?;
+        let request: warpspec_abi::wire::claim::Request = serde_json::from_str(&request.into_string().map_err(|_| color_eyre::eyre::eyre!("invalid search request"))?)?;
+        let installed = std::env::var_os(EXIT_MODEL_ENV)
+            .map(|m| m.into_string().map_err(|_| color_eyre::eyre::eyre!("invalid model name")))
+            .transpose()?;
+        let model = installed.as_deref().unwrap_or(request.model.as_str());
+        std::io::stdout().lock().write_all(&generated_claim::<M>(model, &request, &storage)?)?;
         return Ok(());
     }
     color_eyre::install()?;
@@ -1369,6 +1374,10 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
 /// Environment variable that carries the encoded exit request
 pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 
+/// Environment variable naming the model a cached runner was built with, which answers the
+/// exit request in place of a model named by the request's own per-run identity
+pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
+
 /// Version of the host context, independent of the embedded search ABI
 pub const HOST_VERSION: u64 = 1;
 
@@ -1530,10 +1539,12 @@ impl HostExit {
     }
 }
 
-/// Run the requested model and return the same bytes as the child protocol
+/// Run `request` on the installed model named `model` and return the same bytes as the child
+/// protocol
 pub fn generated_claim<M: Registry>(
-    request: warpspec_abi::wire::claim::Request,
+    model: &str,
+    request: &warpspec_abi::wire::claim::Request,
     storage: &Storage,
 ) -> Result<Vec<u8>> {
-    M::with(request.model.as_str(), generated::ClaimSearch { request: &request, storage })??.encode()
+    M::with(model, generated::ClaimSearch { model, request, storage })??.encode()
 }

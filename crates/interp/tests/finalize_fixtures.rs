@@ -57,7 +57,7 @@ fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>, Vec<String>) {
         .finalized
         .alias
         .iter()
-        .flatten()
+        .flat_map(|a| &a.rows)
         .map(|row| row.shown.text.lines().map(str::to_string).collect())
         .collect();
     (prints, rows, order)

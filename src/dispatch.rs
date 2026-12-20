@@ -125,6 +125,12 @@ pub(super) const BOUNDED_REASON: &str = "fixed table capacity or parallel search
 
 pub(crate) fn check(mut r: Request) -> ExitCode {
     let mut output = report::Output::new(&r);
+    // held for the whole check, so an upgrade waits for it and one that finished first stops it
+    // before it reads or writes the cache or runs compiled code
+    let pinned = match crate::install::Pinned::acquire() {
+        Ok(pinned) => pinned,
+        Err(e) => return output.replaced(&e),
+    };
     let mut startup_prints = vec![];
     let plan = match preflight(&r) {
         Ok(plan) => plan,
@@ -138,7 +144,7 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
     };
     r.options.slots = plan.slots;
     let bounded = r.options.slots.is_some() || r.options.workers > 1;
-    let cache = match crate::cache::Store::for_check(&r) {
+    let cache = match crate::cache::Store::for_check(&r, &pinned) {
         Ok(cache) => cache,
         Err(e) => return output.show(Err(Stop::Unsupported(e.to_string())), startup_prints),
     };
@@ -310,15 +316,9 @@ fn execute(
         Policy::PreferJit => Engine::Jit,
         Policy::Require(engine) => engine,
     };
+    let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
     // a package or request the runner refuses never ran any of the model's code
-    let exit = match run(
-        engine,
-        &package,
-        &request,
-        cache,
-        || cache.and_then(|store| store.artifact(&input, opts, &package)),
-        output,
-    ) {
+    let exit = match run(engine, &package, &request, cache, keyed.as_ref(), output) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return fallback(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Unsupported(why)),
@@ -390,22 +390,30 @@ enum Run {
     Failed(String),
 }
 
-/// The exit of `engine`'s run of `package` for `request`, decoded and bound to the request
+/// The exit of `engine`'s run of `package` for `request`, decoded and bound to the request,
+/// with its compiled code from the cache entry `keyed` names when there is one
 fn run(
     engine: Engine,
     package: &CompiledPackage,
     request: &ClaimRequest,
     cache: Option<&crate::cache::Store>,
-    image: impl FnOnce() -> Option<warpspec_cranelift::wscode::Artifact>,
+    keyed: Option<&crate::cache::Keyed<'_>>,
     output: &mut report::Output,
 ) -> Result<HostExit, Run> {
     match engine {
         Engine::Jit => {
+            let mut used = None;
+            let image = || {
+                let (artifact, code) = keyed?.image(package)?;
+                used = Some(code);
+                Some(artifact)
+            };
             let jit = JitRun::with_image(package, request, image).map_err(|e| match e {
                 JitError::Host(_) => Run::Failed(format!("the JIT runner failed: {e}")),
                 _ => Run::Declined(e.to_string()),
             })?;
             output.start(Path::Compiled(engine));
+            output.cached(used);
             jit.search()
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))
         }
@@ -415,16 +423,27 @@ fn run(
             output.start(Path::Compiled(engine));
             let failed =
                 |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));
-            let work = crate::cache::RunnerDir::open(cache).map_err(failed)?;
-            let runner = source.build(work.path()).map_err(failed)?;
             let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
-            let exit = runner.run(&cwd);
-            // the runner answers only this run's random identity, so no other check, now or
-            // later, can use its directory; keeping it would add a runner to the cache per check
-            if let Some(dir) = runner.path().parent() {
-                let _ = std::fs::remove_dir_all(dir);
+            if let Some(keyed) = keyed.filter(|k| k.keeps_runners()) {
+                let held = keyed.runner(&source).map_err(failed)?;
+                let exit = held.runner.run(&cwd);
+                output.cached(Some(held.code.clone()));
+                return exit.map_err(failed);
             }
-            exit.map_err(failed)
+            // a runner nothing keeps runs from a directory of its own, which no other check
+            // building the same code can remove or replace while it runs
+            let work = crate::cache::RunnerDir::open(cache).map_err(failed)?;
+            let scratch = tempfile::tempdir().map_err(|e| failed(e.into()))?;
+            let runner = source
+                .build_into(work.path(), |built, _| {
+                    let exe = scratch
+                        .path()
+                        .join(format!("runner{}", std::env::consts::EXE_SUFFIX));
+                    std::fs::copy(built, &exe)?;
+                    Ok(exe)
+                })
+                .map_err(failed)?;
+            runner.run(&cwd).map_err(failed)
         }
     }
 }

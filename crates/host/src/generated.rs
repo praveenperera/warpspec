@@ -6768,6 +6768,10 @@ pub(crate) fn claim_refusal(
 
 /// Original generated search, without the standalone driver's diagnostic passes
 pub struct ClaimSearch<'a> {
+    /// The installed model the search runs, by name: the request's own model for a runner
+    /// built for one run, or the label a cached runner's one model carries
+    /// ([`crate::EXIT_MODEL_ENV`]); the claim still answers the request
+    pub model: &'a str,
     /// The model and search to run
     pub request: &'a warpspec_abi::wire::claim::Request,
     /// Limits and key representation for this run
@@ -6781,7 +6785,7 @@ impl WithModel for ClaimSearch<'_> {
         use warpspec_abi::wire::claim::{ExitClaim, Progress, SearchExit};
         let request = self.request;
         let meta = P::meta();
-        if request.words.get() != P::words() as u64 || request.model.as_str() != meta.name {
+        if request.words.get() != P::words() as u64 || self.model != meta.name {
             bail!("request does not identify the installed model");
         }
         let mut seen = Discoveries::<P>::new();
