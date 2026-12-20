@@ -185,21 +185,53 @@ fn apply_alias(
         t.text = text;
     }
 }
-fn outcome(v: &Verdict) -> (u8, &'static str, String) {
+/// What a verdict gives the report: an answer TLC's exit is known for, or a stop with no
+/// answer where it is not
+#[derive(Debug, PartialEq, Eq)]
+enum VerdictOutcome {
+    Answered {
+        code: u8,
+        result: &'static str,
+        message: String,
+    },
+    /// Why the verdict cannot be published
+    Stopped(String),
+}
+
+impl VerdictOutcome {
+    fn answered(code: u8, result: &'static str, message: impl Into<String>) -> Self {
+        Self::Answered {
+            code,
+            result,
+            message: message.into(),
+        }
+    }
+
+    /// An error with the exit TLC gives it, or a stop where that exit is unknown
+    fn error(code: Option<u8>, message: String) -> Self {
+        match code {
+            Some(code) => Self::answered(code, "error", message),
+            None => Self::Stopped(message),
+        }
+    }
+}
+
+fn outcome(v: &Verdict) -> VerdictOutcome {
+    use VerdictOutcome as O;
     match v {
-        Verdict::NoNextAction => (
+        Verdict::NoNextAction => O::answered(
             75,
             "error",
-            "No next state actions defined to generate successor states from.".into(),
+            "No next state actions defined to generate successor states from.",
         ),
-        Verdict::Passed => (0, "ok", "No error has been found.".into()),
-        Verdict::Violated { invariant } => (
+        Verdict::Passed => O::answered(0, "ok", "No error has been found."),
+        Verdict::Violated { invariant } => O::answered(
             12,
             "violation",
             format!("Invariant {invariant} is violated."),
         ),
-        Verdict::Deadlock => (11, "deadlock", "Deadlock reached.".into()),
-        Verdict::PropertyViolated { kind, property } => (
+        Verdict::Deadlock => O::answered(11, "deadlock", "Deadlock reached."),
+        Verdict::PropertyViolated { kind, property } => O::answered(
             if *kind == PropertyKind::SafetyTemporal {
                 12
             } else {
@@ -208,7 +240,9 @@ fn outcome(v: &Verdict) -> (u8, &'static str, String) {
             "violation",
             property.clone(),
         ),
-        Verdict::LivenessViolated { property, .. } => (13, "violation", property.clone()),
+        Verdict::LivenessViolated { property, .. } => {
+            O::answered(13, "violation", property.clone())
+        }
         Verdict::NextError {
             cause,
             message,
@@ -227,31 +261,29 @@ fn outcome(v: &Verdict) -> (u8, &'static str, String) {
             } else {
                 DoNextError::ActionProperty
             };
-            (
-                site.repeated_exit(CheckMode::Bfs, *keep_call_stack, cause.raised())
-                    .unwrap_or(1),
-                "error",
+            O::error(
+                site.repeated_exit(CheckMode::Bfs, *keep_call_stack, cause.raised()),
                 message.to_string(),
             )
         }
-        Verdict::Assumption { message, .. } => (10, "error", message.to_string()),
-        Verdict::SpecError { message, .. } => (255, "error", message.to_string()),
+        Verdict::Assumption { message, .. } => O::answered(10, "error", message.to_string()),
+        Verdict::SpecError { message, .. } => O::answered(255, "error", message.to_string()),
         Verdict::InvariantError { at, message, .. } => {
             use warpspec_abi::check_order::{CheckMode, later_invariant_error_exit};
             use warpspec_interp::InvariantErrorAt;
             let code = match at {
-                InvariantErrorAt::Initial(_) => 75,
+                InvariantErrorAt::Initial(_) => Some(75),
                 InvariantErrorAt::Successor(replay) => {
-                    later_invariant_error_exit(CheckMode::Bfs, None, *replay).unwrap_or(1)
+                    later_invariant_error_exit(CheckMode::Bfs, None, *replay)
                 }
             };
-            (code, "error", message.to_string())
+            O::error(code, message.to_string())
         }
         Verdict::InitError {
             at: warpspec_interp::InitStep::Incomplete | warpspec_interp::InitStep::Unprintable,
             message,
-        } => (255, "error", message.to_string()),
-        Verdict::InitTemporalError { error, .. } => (
+        } => O::answered(255, "error", message.to_string()),
+        Verdict::InitTemporalError { error, .. } => O::answered(
             if matches!(error, TlcError::Undefined(_)) {
                 151
             } else {
@@ -261,10 +293,10 @@ fn outcome(v: &Verdict) -> (u8, &'static str, String) {
             error.to_string(),
         ),
         Verdict::InitError { message, .. } | Verdict::InitPropertyError { message, .. } => {
-            (75, "error", message.to_string())
+            O::answered(75, "error", message.to_string())
         }
-        Verdict::TemporalError { .. } => (255, "error", format!("{v:?}")),
-        Verdict::LivenessError { error, .. } => (
+        Verdict::TemporalError { .. } => O::answered(255, "error", format!("{v:?}")),
+        Verdict::LivenessError { error, .. } => O::answered(
             if matches!(error, TlcError::Assert(_)) {
                 14
             } else {
@@ -273,7 +305,7 @@ fn outcome(v: &Verdict) -> (u8, &'static str, String) {
             "error",
             error.to_string(),
         ),
-        Verdict::Continued(_) => (1, "stopped", format!("{v:?}")),
+        Verdict::Continued(_) => O::Stopped(format!("{v:?}")),
     }
 }
 
@@ -369,10 +401,14 @@ fn check_name(kind: CheckKind) -> &'static str {
 
 impl Answer {
     fn resolve(&self) -> Result<Resolved<'_>, String> {
-        let (mut code, mut result, message) = outcome(self.verdict());
-        if code == 1 {
-            return Err(message);
-        }
+        let (mut code, mut result, message) = match outcome(self.verdict()) {
+            VerdictOutcome::Answered {
+                code,
+                result,
+                message,
+            } => (code, result, message),
+            VerdictOutcome::Stopped(why) => return Err(why),
+        };
         let mut disposition = Publication::Primary;
         match self.post() {
             Postconditions::NotRun | Postconditions::None => {}
@@ -613,6 +649,14 @@ mod tests {
         TableauError,
     };
 
+    /// The exit a verdict answers with, which every verdict here has
+    fn exit(v: &Verdict) -> u8 {
+        match outcome(v) {
+            VerdictOutcome::Answered { code, .. } => code,
+            VerdictOutcome::Stopped(why) => panic!("stopped: {why}"),
+        }
+    }
+
     #[test]
     fn error_exits_follow_the_replay_schedule() {
         for (stack, next, action) in [
@@ -620,40 +664,36 @@ mod tests {
             (KeepCallStack::Cleared, 255, 13),
         ] {
             assert_eq!(
-                outcome(&Verdict::NextError {
+                exit(&Verdict::NextError {
                     action: None,
                     message: CheckError::Raised(TlcError::Eval("bad".into())),
                     cause: NextCause::Eval,
                     keep_call_stack: stack,
                     then_deadlocked: false
-                })
-                .0,
+                }),
                 next
             );
             assert_eq!(
-                outcome(&Verdict::ActionPropertyError {
+                exit(&Verdict::ActionPropertyError {
                     property: "P".into(),
                     message: CheckError::Raised(TlcError::Eval("bad".into())),
                     cause: NextCause::Eval,
                     keep_call_stack: stack
-                })
-                .0,
+                }),
                 action
             );
         }
         assert_eq!(
-            outcome(&Verdict::SpecError {
+            exit(&Verdict::SpecError {
                 message: "bad".into()
-            })
-            .0,
+            }),
             255
         );
         assert_eq!(
-            outcome(&Verdict::TemporalError {
+            exit(&Verdict::TemporalError {
                 property: "P".into(),
                 failure: TableauError::ActionForm
-            })
-            .0,
+            }),
             255
         );
         for (error, code) in [
@@ -661,12 +701,11 @@ mod tests {
             (TlcError::Eval("eval".into()), 255),
         ] {
             assert_eq!(
-                outcome(&Verdict::LivenessError {
+                exit(&Verdict::LivenessError {
                     atom: "P".into(),
                     error,
                     stacked: true
-                })
-                .0,
+                }),
                 code
             );
         }
@@ -680,12 +719,35 @@ mod tests {
                 reported: None,
                 totals: InitTotals::Replayed(7),
             };
-            assert_eq!(outcome(&v).0, code);
+            assert_eq!(exit(&v), code);
             assert_eq!(
                 closing_stats(&v, None, Stats::default()).unwrap().generated,
                 7
             );
         }
+    }
+
+    #[test]
+    fn a_verdict_without_a_known_exit_stops_with_no_answer() {
+        use warpspec_abi::check_order::ReplayCheck;
+        // an undefined name TLC's replay raised has no exit any run has shown
+        let unknown = Verdict::InvariantError {
+            at: InvariantErrorAt::Successor(warpspec_interp::Replay::Raised {
+                check: ReplayCheck::Invariant,
+                kind: None,
+            }),
+            invariant: "Inv".into(),
+            message: CheckError::Raised(TlcError::Eval("bad".into())),
+        };
+        assert_eq!(outcome(&unknown), VerdictOutcome::Stopped("bad".into()));
+        assert!(matches!(
+            outcome(&Verdict::Continued(Vec::new())),
+            VerdictOutcome::Stopped(_)
+        ));
+        assert_eq!(
+            outcome(&Verdict::Deadlock),
+            VerdictOutcome::answered(11, "deadlock", "Deadlock reached.")
+        );
     }
 
     #[test]
