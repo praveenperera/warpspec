@@ -53,7 +53,7 @@ fn saturating_add(b: &mut Body, acc: Reg, add: impl Into<Src>) {
     b.push(Inst::Selp {
         t: It::U32,
         d: acc,
-        a: Src::Imm(u64::from(u32::MAX)),
+        a: Src::Imm(u64::from(warpspec_abi::SATURATED)),
         b: Src::Reg(sum),
         p: wrapped,
     });
@@ -72,34 +72,46 @@ fn store_u32(b: &mut Body, base: Reg, i: Reg, v: impl Into<Src>) {
     });
 }
 
-/// `d = k` when `p` holds and neither `d` nor `other` is set yet, the first build to report
-/// taking it; whether it took it
-fn first_of(b: &mut Body, d: Reg, other: Reg, p: Reg, k: Reg) -> Reg {
-    let unset = b.setp(Cmp::Eq, It::U32, d, u64::from(u32::MAX));
-    let free = b.setp(Cmp::Eq, It::U32, other, u64::from(u32::MAX));
-    let take = b.plogic(PLogic::And, p, unset);
-    let take = b.plogic(PLogic::And, take, free);
-    b.push(Inst::Selp {
-        t: It::U32,
-        d,
-        a: Src::Reg(k),
-        b: Src::Reg(d),
-        p: take,
-    });
-    take
-}
-
-/// `ws_tr_count`'s sink: the counts and the first build that stops the search
+/// Counts and the first stop in the full walk, including a cut before a later fault
 struct CountSink {
     codes: PrunedCodes,
     kids: Reg,
     over: Reg,
-    /// The first pruned sequence cut short; of it and `over`, only the build the walk meets
-    /// first is set, as the CPU runner names it
-    trunc: Reg,
-    /// The overflow site the build at `over` left
     site: Reg,
     npruned: Reg,
+}
+
+impl CountSink {
+    fn first_stop(&self, b: &mut Body, slot: Reg, site: impl Into<Src>, stop: Reg) {
+        let unset = b.setp(
+            Cmp::Eq,
+            It::U32,
+            self.over,
+            u64::from(warpspec_abi::NO_SLOT),
+        );
+        let take = b.plogic(PLogic::And, stop, unset);
+        for (t, d, a) in [
+            (It::U32, self.over, slot.into()),
+            (It::U64, self.site, site.into()),
+        ] {
+            b.push(Inst::Selp {
+                t,
+                d,
+                a,
+                b: Src::Reg(d),
+                p: take,
+            });
+        }
+    }
+}
+
+/// Each sink accepts the events of exactly one verified walk
+trait TraceSink: Sink {
+    const WALK: TraceWalk;
+}
+
+impl TraceSink for CountSink {
+    const WALK: TraceWalk = TraceWalk::Full;
 }
 
 impl Sink for CountSink {
@@ -115,18 +127,11 @@ impl Sink for CountSink {
             TraceArgs::Kept { copies, .. } => saturating_add(b, self.kids, copies),
             TraceArgs::Overflow { slot, site, .. } => {
                 let yes = b.imm(Class::Pred, 1);
-                let took = first_of(b, self.over, self.trunc, yes, slot);
-                b.push(Inst::Selp {
-                    t: It::U64,
-                    d: self.site,
-                    a: Src::Reg(site),
-                    b: Src::Reg(self.site),
-                    p: took,
-                });
+                self.first_stop(b, slot, site, yes);
             }
             TraceArgs::Pruned { slot, code, .. } => {
                 let (truncated, inv) = self.codes.classify(b, code);
-                first_of(b, self.trunc, self.over, truncated, slot);
+                self.first_stop(b, slot, TRUNCATED_SITE, truncated);
                 let add = b.selp(It::U32, 1, 0, inv);
                 saturating_add(b, self.npruned, add);
             }
@@ -156,6 +161,10 @@ struct EmitSink {
     pslot: Reg,
     pafter: Reg,
     pit: Reg,
+}
+
+impl TraceSink for EmitSink {
+    const WALK: TraceWalk = TraceWalk::Full;
 }
 
 impl Sink for EmitSink {
@@ -202,7 +211,8 @@ impl Sink for EmitSink {
                 store_u32(b, self.pcode, self.pat, code);
                 store_u32(b, self.pslot, self.pat, slot);
                 let diff = b.op2(Op2::Sub, It::U64, self.at, self.base_at);
-                let after = b.cvt(It::U32, It::U64, diff);
+                let capped = b.op2(Op2::Min, It::U64, diff, u64::from(warpspec_abi::SATURATED));
+                let after = b.cvt(It::U32, It::U64, capped);
                 store_u32(b, self.pafter, self.pat, after);
                 let a = entry_addr(b, self.pit, self.pat, cursor.len() as u64);
                 store_state(b, a, &cursor);
@@ -230,6 +240,10 @@ struct OrderedSink {
     words: Reg,
     key: Reg,
     inv: Reg,
+}
+
+impl TraceSink for OrderedSink {
+    const WALK: TraceWalk = TraceWalk::Ordered;
 }
 
 impl Sink for OrderedSink {
@@ -310,15 +324,8 @@ impl<'m> Kernels<'_, 'm> {
 
     /// The model's trace walk from the state `s`, its events to `sink`: what `successors`
     /// returns
-    fn walk(
-        &self,
-        data: &mut DataSet,
-        b: &mut Body,
-        which: TraceWalk,
-        s: &[Reg],
-        sink: &dyn Sink,
-    ) -> R<Reg> {
-        let f = self.cx.func(which.name())?;
+    fn walk<S: TraceSink>(&self, data: &mut DataSet, b: &mut Body, s: &[Reg], sink: &S) -> R<Reg> {
+        let f = self.cx.func(S::WALK.name())?;
         match translate(self.cx, data, b, f, vec![state_val(s)], Some(sink))? {
             Val::S(n) if n.class == Class::B32 => Ok(n),
             _ => Err("the trace walk returns no u32".into()),
@@ -364,38 +371,18 @@ impl<'m> Kernels<'_, 'm> {
         let sink = CountSink {
             codes: self.pruned,
             kids: b.imm(Class::B32, 0),
-            over: b.imm(Class::B32, u64::from(u32::MAX)),
-            trunc: b.imm(Class::B32, u64::from(u32::MAX)),
+            over: b.imm(Class::B32, u64::from(warpspec_abi::NO_SLOT)),
             site: b.imm(Class::B64, NO_SITE),
             npruned: b.imm(Class::B32, 0),
         };
-        let generated = self.walk(data, &mut b, TraceWalk::Full, &s, &sink)?;
+        let generated = self.walk(data, &mut b, &s, &sink)?;
         let CountSink {
             kids,
             over,
-            trunc,
             site,
             npruned,
             ..
         } = sink;
-        let none = b.setp(Cmp::Eq, It::U32, over, u64::from(u32::MAX));
-        // a sequence cut short names TRUNCATED_SITE, as the CPU runner names it
-        let cut = b.setp(Cmp::Ne, It::U32, trunc, u64::from(u32::MAX));
-        let cut_site = b.selp(It::U64, TRUNCATED_SITE, NO_SITE, cut);
-        b.push(Inst::Selp {
-            t: It::U64,
-            d: site,
-            a: Src::Reg(cut_site),
-            b: Src::Reg(site),
-            p: none,
-        });
-        b.push(Inst::Selp {
-            t: It::U32,
-            d: over,
-            a: Src::Reg(trunc),
-            b: Src::Reg(over),
-            p: none,
-        });
         for (base, v) in [
             (p[2], kids),
             (p[3], generated),
@@ -445,7 +432,7 @@ impl<'m> Kernels<'_, 'm> {
             pafter: p[10],
             pit: p[11],
         };
-        self.walk(data, &mut b, TraceWalk::Full, &s, &sink)?;
+        self.walk(data, &mut b, &s, &sink)?;
         b.place(done);
         b.push(Inst::Ret);
         Ok(entry("ws_tr_emit", &P, b))
@@ -487,7 +474,7 @@ impl<'m> Kernels<'_, 'm> {
             key: p[10],
             inv: p[11],
         };
-        self.walk(data, &mut b, TraceWalk::Ordered, &s, &sink)?;
+        self.walk(data, &mut b, &s, &sink)?;
         b.place(done);
         b.push(Inst::Ret);
         Ok(entry("ws_tr_ordered", &P, b))

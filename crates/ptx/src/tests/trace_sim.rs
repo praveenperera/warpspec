@@ -5,19 +5,10 @@
 
 use super::*;
 use crate::trace::{NO_SITE, TRUNCATED_SITE};
-use warpspec_abi::TracedBuild;
 use warpspec_abi::trace_recovery::TraceSlots;
+use warpspec_abi::{BuildOutcome, TracedBuild, pack_build};
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
 use warpspec_lir::{VerifiedModule, VerifyError};
-
-/// Verdict modules with checks on pruned successors
-fn models_checking_pruned() -> Vec<(String, VerifiedModule)> {
-    packed::corpus()
-        .iter()
-        .filter(|(_, m, _)| m.meta.pruned_lowered)
-        .map(|(n, m, _)| (n.clone(), m.clone()))
-        .collect()
-}
 
 /// The u32s of the u32 array `a` of `n` elements
 fn u32s(mc: &Machine, a: u64, n: u64) -> Vec<u32> {
@@ -59,7 +50,7 @@ fn pruned_checks_fold_into_the_search() {
     );
 
     let mut compared = 0;
-    for (name, m) in models_checking_pruned() {
+    for (name, m, _) in trace_models().filter(|(_, m, _)| m.meta.pruned_lowered) {
         let it = Interp::new(&m).expect("an interpreter");
         let p = ptx(&m);
         let dl = m.meta.check_deadlock;
@@ -100,14 +91,8 @@ struct Traced {
 
 /// The slot functions as the interpreter runs them, in `successors`' order, written apart
 /// from the kernels' loop; `None` where a call panics
-fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
-    let fam = match it.constant("FAM") {
-        Some(Value::Int(_, v)) => Some(*v as usize),
-        _ => None,
-    };
-    let has = |f: &str| m.func(f).is_some();
-    let famw = fam.unwrap_or(1).max(1);
-    let words = |v: &[u64]| state(v);
+fn interp_traced<P: Purpose>(m: &Verified<P>, it: &Interp, s: &[u64]) -> Option<Traced> {
+    let shape = m.shape().unwrap();
     let call = |f: &str, args: &mut [Value]| -> Option<Value> {
         match it.call(f, args, None) {
             Ok(v) => Some(v),
@@ -115,7 +100,7 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
             Err(e) => panic!("{f}: {e}"),
         }
     };
-    let one = |f: &str, v: &[u64]| call(f, &mut [words(v)]).map(|v| scalar(&v));
+    let one = |f: &str, v: &[u64]| call(f, &mut [state(v)]).map(|v| scalar(&v));
     let mut out = Traced {
         fp: one("fingerprint", s)?,
         code: one("invariants_hold", s)? as u32,
@@ -126,41 +111,23 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         pruned: Vec::new(),
     };
     let (trunc, prop) = (m.meta.pruned_truncated, m.meta.pruned_property);
-    // (r, successor, cursor before the build) of each build
-    let mut builds: Vec<(u32, u32, Vec<u64>, Vec<u64>)> = Vec::new();
-    let mask = call("enabled", &mut [words(s)])?;
-    for (w, word) in words_of(&mask).into_iter().enumerate() {
-        let mut bits = word;
-        while bits != 0 {
-            let k = w as u32 * 64 + bits.trailing_zeros();
-            bits &= bits - 1;
-            let kv = Value::Int(Int::U32, i128::from(k));
-            if has("cursor_done") {
-                let mut cursor = vec![0u64; famw];
-                loop {
-                    let mut args = [words(s), words(s), kv.clone(), words(&cursor)];
-                    let r = scalar(&call("build", &mut args)?) as u32;
-                    builds.push((k, r, words_of(&args[1]), cursor.clone()));
-                    cursor = words_of(&args[3]);
-                    if call("cursor_done", &mut [words(&cursor)])?.bits()? != 0 {
-                        break;
-                    }
-                }
-            } else {
-                let mut args = [words(s), words(s), kv];
-                let r = scalar(&call("build", &mut args)?) as u32;
-                builds.push((k, r, words_of(&args[1]), vec![0; famw]));
-            }
-        }
-    }
+    let (generated, builds) = interp_builds(it, s)?;
     let mut sink_overflow = false;
     let mut stopped = None;
-    for (k, r, t, from) in builds {
+    for (k, copies, _, from, t) in builds.0 {
+        // replay exactly the cursor the verified walk supplied, including nonzero cursors
+        let mut args = vec![state(s), state(s), Value::Int(Int::U32, i128::from(k))];
+        if shape.family {
+            args.push(state(&from));
+        }
+        let r = u32::try_from(scalar(&call("build", &mut args)?)).unwrap();
+        assert_eq!(words(&args[1]), t);
         let before = out.generated;
         let mut representative_failed = false;
         // a count past MULT_MAX packs as 0: one copy, and an overflow
         let dec = warpspec_abi::decode_build(r);
         let j = dec.copies;
+        assert_eq!(j, copies);
         if dec.outcome != warpspec_abi::BuildOutcome::Disabled {
             out.generated = warpspec_abi::saturating_copies_add(out.generated, j);
         }
@@ -180,9 +147,9 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
             out.site = dec.overflow_site(t[0]);
         }
         let mut pruned_stopped = false;
-        if dec.outcome == warpspec_abi::BuildOutcome::Constrained && has("pruned") {
+        if dec.outcome == warpspec_abi::BuildOutcome::Constrained && shape.pruned {
             let kv = Value::Int(Int::U32, i128::from(k));
-            let code = scalar(&call("pruned", &mut [words(s), kv, words(&from)])?) as u32;
+            let code = scalar(&call("pruned", &mut [state(s), kv, state(&from)])?) as u32;
             representative_failed = code != 0;
             pruned_stopped = code != 0;
             if trunc != 0 && code == trunc {
@@ -194,7 +161,7 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
                 out.pruned.push(PrunedRec {
                     code,
                     slot: k,
-                    after_kids: out.kept.len() as u32,
+                    after_kids: u32::try_from(out.kept.len()).unwrap(),
                     from,
                 });
             }
@@ -216,15 +183,12 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
             stopped = Some((prefix, sink_overflow));
         }
     }
+    assert_eq!(out.generated, generated);
     let (search, overflow) = stopped
         .as_ref()
         .map_or((&out, sink_overflow), |(t, o)| (t, *o));
     agrees_with_successors(m, it, s, search, overflow).unwrap_or_else(|e| panic!("{s:x?}: {e}"));
     Some(out)
-}
-
-fn words_of(v: &Value) -> Vec<u64> {
-    words(v)
 }
 
 /// The three trace kernels on state `s` alone, each launched as the host does: count, then
@@ -379,41 +343,138 @@ fn trace_kernels_preserve_runtime_effect_order() {
     }
 }
 
+/// Run both policies without erasing the verified purpose of a verdict module
+fn trace_models() -> impl Iterator<Item = (String, VerifiedModule, ProbeModule)> {
+    // vary the number of pruned candidates following each kept step
+    let walks = (1..=16).map(|step| {
+        let (m, probe) = packed::pair(25, step);
+        (format!("Walk-{step}"), m, probe)
+    });
+    packed::compiled_models().iter().cloned().chain(walks)
+}
+
+/// A simulator entry for a single build at a cursor supplied by the verified walk
+/// Its results are the raw packed word followed by every mutable argument
+fn build_program<P: Purpose>(m: &Verified<P>) -> Ptx {
+    let shape = m.shape().unwrap();
+    let optimized = warpspec_lir::opt::optimize(m);
+    let cx = ModuleCx::new(&optimized).unwrap();
+    let mut data = DataSet::default();
+    let mut body = Body::default();
+    let mut array = |n| Val::Agg((0..n).map(|_| Val::S(body.reg(Class::B64))).collect());
+    let s = array(shape.words);
+    let cursor = shape.family.then(|| array(shape.famw));
+    let slot = Val::S(body.reg(Class::B32));
+    let mut params = Vec::new();
+    s.leaves(&mut params);
+    slot.leaves(&mut params);
+    let mut args = vec![s.clone(), s, slot];
+    if let Some(cursor) = cursor {
+        cursor.leaves(&mut params);
+        args.push(cursor);
+    }
+    let (result, outputs) = crate::lower::translate_out(
+        &cx,
+        &mut data,
+        &mut body,
+        cx.func("build").unwrap(),
+        args,
+        None,
+    )
+    .unwrap();
+    let mut rets = Vec::new();
+    result.leaves(&mut rets);
+    for value in outputs {
+        value.leaves(&mut rets);
+    }
+    body.push(Inst::Ret);
+    let mut funcs = data.functions(&cx).unwrap();
+    funcs.push(Function {
+        name: "replay".into(),
+        kind: Kind::Func { params, rets },
+        body,
+    });
+    let target = Target::new(89).unwrap();
+    Ptx {
+        version: target.ptx_version(),
+        sm: target.sm(),
+        data: data.data,
+        funcs,
+    }
+}
+
+fn compare_builds(mc: &mut Machine, it: &Interp, family: bool, s: &[u64]) {
+    let Some((_, builds)) = interp_builds(it, s) else {
+        return;
+    };
+    for (slot, _, _, cursor, t) in builds.0 {
+        let mut inputs = s.to_vec();
+        inputs.push(u64::from(slot));
+        let mut args = vec![state(s), state(s), Value::Int(Int::U32, i128::from(slot))];
+        if family {
+            inputs.extend(&cursor);
+            args.push(state(&cursor));
+        }
+        let raw = it.call("build", &mut args, None).unwrap();
+        let mut expected = vec![scalar(&raw)];
+        expected.extend(t);
+        if family {
+            expected.extend(words(&args[3]));
+        }
+        assert_eq!(
+            mc.call_n("replay", &inputs).unwrap(),
+            expected,
+            "slot {slot}, cursor {cursor:?}, state {s:x?}"
+        );
+    }
+}
+
 /// The trace kernels give every model's successors in `successors`' order with their slots,
 /// fingerprints and codes, and the pruned ones that fail an invariant with their slots and
 /// cursors, on reachable states and on flipped ones
 #[test]
 fn trace_kernels_match_the_slot_functions() {
-    let mut all = models();
-    all.extend(
-        models_checking_pruned()
-            .into_iter()
-            .map(|(n, m)| (n, m.into())),
-    );
-    let (mut checked, mut with_pruned, mut families, mut cursors) = (0, 0, 0, 0);
-    for (name, m) in all {
-        let it = Interp::new(&m).expect("an interpreter");
-        let p = ptx(&m);
-        let famw = match it.constant("FAM") {
-            Some(Value::Int(_, v)) => (*v as u64).max(1),
-            _ => 1,
-        };
-        for s in sample(&m, &it, 25) {
-            let want = interp_traced(&m, &it, &s);
-            if let Some(t) = &want {
-                with_pruned += usize::from(!t.pruned.is_empty());
-                cursors += t
+    #[derive(Default)]
+    struct Coverage {
+        checked: usize,
+        with_pruned: usize,
+        families: usize,
+        cursors: usize,
+    }
+    fn check<P: Purpose>(name: &str, m: &Verified<P>, stats: &mut Coverage) {
+        let shape = m.shape().unwrap();
+        let p = ptx(m);
+        let raw = build_program(m);
+        let mut mc = Machine::new(&raw);
+        let it = Interp::new(m).unwrap();
+        for s in sample(m, &it, 25) {
+            compare_builds(&mut mc, &it, shape.family, &s);
+            let want = interp_traced(m, &it, &s);
+            let got = ptx_traced(&p, shape.words, shape.famw, &s);
+            assert_eq!(got, want, "{name} {s:x?}");
+            if let Some(t) = got {
+                stats.with_pruned += usize::from(!t.pruned.is_empty());
+                stats.cursors += t
                     .pruned
                     .iter()
                     .filter(|p| p.from.iter().any(|&w| w != 0))
                     .count();
+                stats.checked += 1;
             }
-            let got = ptx_traced(&p, m.meta.words, famw, &s);
-            assert_eq!(got, want, "{name} {s:x?}");
-            checked += 1;
         }
-        families += usize::from(m.func("cursor_done").is_some());
+        stats.families += usize::from(shape.family);
     }
+    let mut stats = Coverage::default();
+    for (name, verdict, probe) in trace_models() {
+        check(&name, &verdict, &mut stats);
+        check(&name, &probe, &mut stats);
+    }
+    let Coverage {
+        checked,
+        with_pruned,
+        families,
+        cursors,
+    } = stats;
     assert!(checked > 1500, "{checked} states");
     assert!(
         with_pruned >= 10,
@@ -432,66 +493,33 @@ fn trace_kernels_match_the_slot_functions() {
 fn trace_kernels_report_trace_pruned_s_pruned_successors() {
     let m = model("trace_pruned");
     let it = Interp::new(&m).expect("an interpreter");
-    let x = |s: &[u64]| (s[0] >> 11) & 3;
-    let s = sample(&m, &it, 20)
-        .into_iter()
-        .find(|s| x(s) == 3)
-        .expect("a reachable x = 3");
-    let got = ptx_traced(&ptx(&m), m.meta.words, 1, &s).expect("no trap");
+    // follow Up(1), Up(2) so the test is independent of the packed field positions
+    let mut s = m.meta.init.clone();
+    for slot in [0, 1] {
+        let mut rec = Rec::default();
+        interp_call(&it, "successors", &s, Some(&mut rec)).unwrap();
+        assert_eq!(rec.emitted.len(), 2);
+        s = rec.emitted.swap_remove(slot);
+    }
+    let shape = m.runner_shape().unwrap();
+    let got = ptx_traced(&ptx(&m), shape.words, shape.famw, &s).expect("no trap");
+    assert_eq!(Some(&got), interp_traced(&m, &it, &s).as_ref());
     assert_eq!((got.kept.len(), got.generated, got.over), (0, 2, u32::MAX));
     let pruned: Vec<(u32, u32)> = got.pruned.iter().map(|p| (p.code, p.slot)).collect();
     assert_eq!(pruned, [(1, 0), (1, 1)]);
 }
 
-/// Locate the cursor of the first build on `slot` that stops the search
-fn failing_cursor(m: &Module, it: &Interp, s: &[u64], slot: u32) -> Vec<u64> {
-    let kv = Value::Int(Int::U32, i128::from(slot));
-    if m.func("cursor_done").is_none() {
-        let mut args = [state(s), state(s), kv];
-        let r = scalar(&it.call("build", &mut args, None).expect("build runs")) as u32;
-        assert!(
-            warpspec_abi::decode_build(r).stops_search(),
-            "slot {slot} finished without stopping the search"
-        );
-        return vec![0];
-    }
-    let famw = match it.constant("FAM") {
-        Some(Value::Int(_, v)) => (*v as usize).max(1),
-        _ => panic!("missing FAM constant for trace fault cursor"),
-    };
-    let mut cursor = vec![0u64; famw];
-    for _ in 0..100_000 {
-        let mut args = [state(s), state(s), kv.clone(), state(&cursor)];
-        let r = scalar(&it.call("build", &mut args, None).expect("build runs")) as u32;
-        if warpspec_abi::decode_build(r).stops_search() {
-            return cursor;
-        }
-        cursor = words_of(&args[3]);
-        if it
-            .call("cursor_done", &mut [state(&cursor)], None)
-            .expect("cursor_done runs")
-            .bits()
-            .expect("bool")
-            != 0
-        {
-            panic!("slot {slot} finished without stopping the search");
-        }
-    }
-    panic!("slot {slot} did not terminate within cursor bound");
-}
-
-/// Use the verifier's uniform fault ABI for scalar and cursor slots
-fn fault_code(m: &Module, it: &Interp, s: &[u64], slot: u32) -> u32 {
-    let cursor = failing_cursor(m, it, s, slot);
-    let mut args = [
-        state(s),
-        Value::Int(Int::U32, i128::from(slot)),
-        state(&cursor),
-    ];
-    scalar(
-        &it.call(warpspec_lir::traced::TRACE_FAULT_FN, &mut args, None)
-            .expect("fault runs"),
-    ) as u32
+/// Check the actual ordered fault record, including the cursor used for fault lookup
+fn fault_code(p: &Ptx, it: &Interp, s: &[u64], slot: u32) -> u32 {
+    let got = ptx_ordered(p, s.len() as u64, 1, s);
+    assert_eq!(got, interp_ordered(it, s));
+    got.unwrap()
+        .1
+        .unwrap()
+        .into_iter()
+        .find(|r| r.slot == slot && r.outcome == TracedBuild::Failed.as_wire())
+        .expect("a failed build")
+        .code
 }
 
 /// pruning_fault: x = 0 keeps x' = 1 and hits state CONSTRAINT Assert (FAULT_ASSERT |
@@ -518,7 +546,7 @@ fn trace_kernels_cover_pruning_faults() {
     );
     assert_ne!(got0.over, u32::MAX);
     assert_eq!(
-        fault_code(&m, &it, &s0, got0.over),
+        fault_code(&p, &it, &s0, got0.over),
         3 | 4,
         "FAULT_ASSERT | FAULT_CONSTRAINT"
     );
@@ -533,7 +561,7 @@ fn trace_kernels_cover_pruning_faults() {
     );
     assert_ne!(got1.over, u32::MAX);
     assert_eq!(
-        fault_code(&m, &it, &s1, got1.over),
+        fault_code(&p, &it, &s1, got1.over),
         2 | 8 | 16,
         "FAULT_EVAL | FAULT_ACTION_CONSTRAINT | FAULT_MODULE"
     );
@@ -573,7 +601,7 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
         assert_eq!(got, interp_traced(&m, &it, &s).unwrap());
         assert_eq!(got.generated, 1);
         assert!(got.kept.is_empty());
-        let code = fault_code(&m, &it, &s, got.over);
+        let code = fault_code(&p, &it, &s, got.over);
         assert_eq!(FaultKind::from_code(code), Some(kind), "x = {x}");
     }
 }
@@ -599,21 +627,20 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
         (1, NO_SLOT, NO_SITE)
     );
 
-    let cases: [(u64, FaultKind, Option<u64>); 6] = [
-        (1, FaultKind::AssertFalse, Some(0)),
-        (2, FaultKind::EvalError, Some(0)),
-        (3, FaultKind::ModuleError, Some(0)),
+    let cases = [
+        (1, FaultKind::AssertFalse, 0),
+        (2, FaultKind::EvalError, 0),
+        (3, FaultKind::ModuleError, 0),
         (
             4,
             FaultKind::ConstraintError(FaultCause::AssertFalse),
-            Some(GENERATED_SITE),
+            GENERATED_SITE,
         ),
         (
             5,
             FaultKind::ActionConstraintError(FaultCause::ModuleError),
-            Some(GENERATED_SITE),
+            GENERATED_SITE,
         ),
-        (6, FaultKind::EncodingLimit, None),
     ];
     for (x, expected_kind, expected_site) in cases {
         let s = [x];
@@ -621,65 +648,53 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
         let got = ptx_traced(&p, m.meta.words, 1, &s).expect("ptx");
         assert_eq!(got, want, "x = {x}");
         assert_ne!(got.over, NO_SLOT, "x = {x}");
-        let code = fault_code(&m, &it, &s, got.over);
+        let code = fault_code(&p, &it, &s, got.over);
         assert_eq!(
             FaultKind::from_code(code),
             Some(expected_kind),
             "x = {x}, code = {code}"
         );
         assert_eq!(code, expected_kind.to_code(), "x = {x}");
-        if let Some(site) = expected_site {
-            assert_eq!(got.site, site, "x = {x}");
-        } else {
-            assert!(
-                matches!(
-                    warpspec_abi::classify_site(got.site),
-                    warpspec_abi::SiteRef::Table(_)
-                ),
-                "x = {x}: expected table site, got {}",
-                got.site
-            );
-        }
+        assert_eq!(got.site, expected_site);
     }
 
-    // Verify FAULT_UNKNOWN round-trips identically through LIR lowering, LIR interpreter, and PTX
+    // the compiler sizes x to hold 100, as TLC does for the successor of x = 6
+    let got = ptx_traced(&p, m.meta.words, 1, &[6]).unwrap();
+    assert_eq!(got, interp_traced(&m, &it, &[6]).unwrap());
+    assert_eq!((got.generated, got.over), (1, NO_SLOT));
+    assert_eq!(got.kept[0].1, [100]);
+
+    // force an encoding stop independently of the layout the compiler chooses
+    let limited = packed_slots(&[(BuildOutcome::Overflow, 1)]);
+    let p = ptx(&limited);
+    let it = Interp::new(&limited).unwrap();
+    let got = ptx_traced(&p, 1, 1, &[0]).unwrap();
+    assert_eq!((got.generated, got.over, got.site), (1, 0, 1));
+    assert_eq!(
+        fault_code(&p, &it, &[0], 0),
+        FaultKind::EncodingLimit.to_code()
+    );
+
+    // verify FAULT_UNKNOWN round-trips identically through LIR lowering, LIR interpreter, and PTX
     // trace kernels alongside FAULT_MODULE.
-    let unk_m = unknown_fault(&m);
+    let unk_m = with_code(m.clone(), "fault", FaultKind::UnknownError.to_code());
     let unk_it = Interp::new(&unk_m).expect("an interpreter");
     let unk_p = ptx(&unk_m);
     let s3 = [3u64];
     let want3 = interp_traced(&unk_m, &unk_it, &s3).expect("interp x = 3");
     let got3 = ptx_traced(&unk_p, unk_m.meta.words, 1, &s3).expect("ptx x = 3");
     assert_eq!(got3, want3);
-    let code3 = fault_code(&unk_m, &unk_it, &s3, got3.over);
+    let code3 = fault_code(&unk_p, &unk_it, &s3, got3.over);
     assert_eq!(FaultKind::from_code(code3), Some(FaultKind::UnknownError));
     assert_eq!(code3, FaultKind::UnknownError.to_code());
 }
 
-/// Exercise an unknown evaluation fault at the failing build of the ABI fixture
-fn unknown_fault(base: &VerifiedModule) -> VerifiedModule {
-    use warpspec_lir::{
-        build::{ModuleBuilder, StagedVal},
-        ir::{Int, Pass, Ty},
-    };
-    let mut m = base.clone().into_module();
-    let mut b = ModuleBuilder::new();
-    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
-    b.func("fault", Ty::Int(Int::U32), false, |f| {
-        f.param("s", state.clone(), Pass::Ref)?;
-        f.param("t", state, Pass::RefMut)?;
-        f.param("k", Ty::Int(Int::U32), Pass::Value)?;
-        f.param(
-            "it",
-            Ty::Array(Box::new(Ty::Int(Int::U64)), 1),
-            Pass::RefMut,
-        )?;
-        f.body().ret(StagedVal::u32(
-            warpspec_abi::FaultKind::UnknownError.to_code(),
-        ))
-    })
-    .unwrap();
-    *m.funcs.iter_mut().find(|f| f.name == "fault").unwrap() = b.finish().unwrap().funcs.remove(0);
+/// Force a callback result independently of the state layout and reverify the walks
+fn with_code(base: VerifiedModule, callback: &str, code: u32) -> VerifiedModule {
+    use warpspec_lir::{build::StagedVal, ir::Stmt};
+    let mut m = base.into_module();
+    let f = m.funcs.iter_mut().find(|f| f.name == callback).unwrap();
+    f.body.stmts = vec![Stmt::Return(Some(StagedVal::u32(code).into_expr()))];
     verify(m).unwrap()
 }
 
@@ -713,17 +728,139 @@ fn trace_kernels_count_a_wide_fork_once_and_overflow() {
     }
 }
 
-/// sum_count from x = 0 keeps 2^30 - 1 copies in each of four slots and 5 in a fifth, 2^32 + 1
-/// in all, which once wrapped to a count of 1 that the emit pass wrote past: the count pass
-/// holds kept successors and what `successors` returns at `u32::MAX`, which the host
-/// (`warpspec_trace::twopass::Counted::new`) refuses before it lays out the emit pass's
-/// buffers, and names no overflow, since every build fits in `build`'s packing
-///
-/// The model lives in ptx/fixtures/count_only, which the sweeps over every model skip: none
-/// could expand 2^32 successors
+/// One build per slot with the requested outcome and multiplicity. The source compiler
+/// expands each copy, so use verified LIR to reach the count limits without that expansion
+fn packed_slots(slots: &[(BuildOutcome, u32)]) -> VerifiedModule {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V, TypedVal, abi},
+        ir::{Pass, Ty},
+    };
+    let w = slots.len() as u64;
+    let mut m = warpspec_gen::fixtures::width(w).into_module();
+    let mut b = ModuleBuilder::new();
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), w);
+    let u32t = Ty::Int(Int::U32);
+    if slots.iter().any(|&(o, _)| o == BuildOutcome::Constrained) {
+        m.meta.pruned_checks = true;
+        m.meta.pruned_lowered = true;
+        *b.meta_mut() = m.meta.clone();
+        b.func("pruned", u32t.clone(), false, |f| {
+            f.param("s", state_ty.clone(), Pass::Ref)?;
+            f.param("k", u32t.clone(), Pass::Value)?;
+            f.param("it", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
+            f.body().ret(V::u32(1))
+        })
+        .unwrap();
+    }
+    b.func("build", u32t.clone(), false, |f| {
+        f.param("s", state_ty.clone(), Pass::Ref)?;
+        let t = f.param("t", state_ty, Pass::RefMut)?;
+        let k = f
+            .param("k", u32t.clone(), Pass::Value)?
+            .get()
+            .cast(Int::U64)?;
+        let mut b = f.body();
+        b.assign(t.place().index(k.clone())?, V::u64(1))?;
+        let outcomes = slots.iter().map(|(o, _)| V::u32(o.to_bits())).collect();
+        let counts = slots.iter().map(|&(_, n)| V::u32(n)).collect();
+        let outcome = TypedVal::from_val(V::array(u32t.clone(), outcomes)?.index(k.clone())?)?;
+        let count = TypedVal::from_val(V::array(u32t, counts)?.index(k)?)?;
+        let packed = abi::pack_build(&mut b, outcome, count)?;
+        b.ret(packed)
+    })
+    .unwrap();
+    m.funcs.retain(|f| f.name != "build");
+    m.funcs.extend(b.finish().unwrap().funcs);
+    let m = verify(m).unwrap();
+    let it = Interp::new(&m).unwrap();
+    for (index, &(outcome, count)) in slots.iter().enumerate() {
+        let s = state(&m.meta.init);
+        let mut args = [s.clone(), s, Value::Int(Int::U32, index as i128)];
+        let raw = it.call("build", &mut args, None).unwrap();
+        assert_eq!(scalar(&raw), u64::from(pack_build(outcome, count)));
+    }
+    m
+}
+
+#[test]
+fn saturated_builds_preserve_pruned_payload_and_fault_priority() {
+    let wide = warpspec_abi::MULT_MAX + 1;
+    let m = packed_slots(&[
+        (BuildOutcome::Built, 3),
+        (BuildOutcome::Constrained, wide),
+        (BuildOutcome::Overflow, wide),
+    ]);
+    let s = &m.meta.init;
+    let it = Interp::new(&m).unwrap();
+    let p = ptx(&m);
+    compare_builds(&mut Machine::new(&build_program(&m)), &it, false, s);
+    let got = ptx_traced(&p, 3, 1, s).unwrap();
+    assert_eq!(
+        (got.generated, got.over, got.site),
+        (5, 1, TraceSlots::FORK_SITE)
+    );
+    assert_eq!(
+        got.pruned,
+        [PrunedRec {
+            code: 1,
+            slot: 1,
+            after_kids: 3,
+            from: vec![0]
+        }]
+    );
+    let ordered = ptx_ordered(&p, 3, 1, s);
+    assert_eq!(ordered, interp_ordered(&it, s));
+    let records = ordered.unwrap().1.unwrap();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records[3].outcome, TracedBuild::Fork.as_wire());
+    assert_eq!(records[4].outcome, TracedBuild::Failed.as_wire());
+    assert_eq!(records[4].site, 0);
+    assert_eq!(records[4].code, warpspec_abi::FAULT_OVERFLOW);
+}
+
+#[test]
+fn ordered_copies_stop_at_the_packed_count_limit() {
+    let m = packed_slots(&[
+        (BuildOutcome::Built, 3),
+        (BuildOutcome::Built, warpspec_abi::MULT_MAX + 1),
+    ]);
+    let it = Interp::new(&m).unwrap();
+    let p = ptx(&m);
+    let s = &m.meta.init;
+    compare_builds(&mut Machine::new(&build_program(&m)), &it, false, s);
+    let got = ptx_traced(&p, 2, 1, s).unwrap();
+    assert_eq!(
+        (got.generated, got.kept.len(), got.over, got.site),
+        (4, 4, 1, TraceSlots::FORK_SITE)
+    );
+    let ordered = ptx_ordered(&p, 2, 1, s);
+    assert_eq!(ordered, interp_ordered(&it, s));
+    let records = ordered.unwrap().1.unwrap();
+    assert_eq!(
+        records.iter().map(|r| r.copy).collect::<Vec<_>>(),
+        [0, 1, 2, 0]
+    );
+    assert_eq!(records[3].outcome, TracedBuild::Fork.as_wire());
+    assert_eq!(records[3].state, [0, 1]);
+}
+
+/// Four maximum counts and five more copies sum to 2^32 + 1. Neither the kept nor
+/// the generated count may wrap to one and let the host allocate a single record
 #[test]
 fn trace_count_saturates_kept_successors_past_a_u32() {
-    let m = model("sum_count");
+    let mut counts = [warpspec_abi::MULT_MAX; 5];
+    counts[4] = 5;
+    let m = packed_slots(&counts.map(|n| (BuildOutcome::Built, n)));
+    let it = Interp::new(&m).unwrap();
+    compare_builds(
+        &mut Machine::new(&build_program(&m)),
+        &it,
+        false,
+        &m.meta.init,
+    );
+    let (n, builds) = interp_builds(&it, &m.meta.init).unwrap();
+    assert_eq!(n, warpspec_abi::SATURATED);
+    assert_eq!(builds.0.iter().map(|b| b.1).collect::<Vec<_>>(), counts);
     let p = ptx(&m);
     let mut mc = Machine::new(&p);
     // the model's one initial state, x = 0
@@ -1401,9 +1538,7 @@ impl interp::Sink for Builds {
     }
 }
 
-/// The interpreter's ordered walk from `s`: what it returns and its records, one per copy;
-/// `None` where a call panics, and no records where they pass [`ORDERED_RECORDS`]
-fn interp_ordered(it: &Interp, s: &[u64]) -> Option<(u32, Option<Vec<OrderedRec>>)> {
+fn interp_builds(it: &Interp, s: &[u64]) -> Option<(u32, Builds)> {
     let mut builds = Builds::default();
     let n = match it.call(
         TraceWalk::Ordered.name(),
@@ -1414,6 +1549,13 @@ fn interp_ordered(it: &Interp, s: &[u64]) -> Option<(u32, Option<Vec<OrderedRec>
         Err(interp::Error::Panic(_)) => return None,
         Err(e) => panic!("{}: {e}", TraceWalk::Ordered.name()),
     };
+    Some((n, builds))
+}
+
+/// The interpreter's ordered walk from `s`: what it returns and its records, one per copy;
+/// `None` where a call panics, and no records where they pass [`ORDERED_RECORDS`]
+fn interp_ordered(it: &Interp, s: &[u64]) -> Option<(u32, Option<Vec<OrderedRec>>)> {
+    let (n, builds) = interp_builds(it, s)?;
     if u64::from(n) > ORDERED_RECORDS {
         return Some((n, None));
     }
@@ -1528,13 +1670,10 @@ struct Seen {
 
 /// The ordered kernel on `m`'s sample states against the interpreter's ordered walk, record
 /// for record, and its kept records against the slot functions' own successors
-fn compare_ordered(name: &str, m: &Module, seen: &mut Seen) {
+fn compare_ordered<P: Purpose>(name: &str, m: &Verified<P>, seen: &mut Seen) {
     let it = Interp::new(m).expect("an interpreter");
     let p = ptx(m);
-    let famw = match it.constant("FAM") {
-        Some(Value::Int(_, v)) => (*v as u64).max(1),
-        _ => 1,
-    };
+    let famw = m.shape().unwrap().famw;
     for s in sample(m, &it, 25) {
         let want = interp_ordered(&it, &s);
         let got = ptx_ordered(&p, m.meta.words, famw, &s);
@@ -1592,19 +1731,87 @@ fn ordered_trace_kernel_covers_every_outcome() {
 /// that check pruned successors included
 #[test]
 fn ordered_trace_kernel_matches_the_interpreter() {
-    let mut all = models();
-    all.extend(
-        models_checking_pruned()
-            .into_iter()
-            .map(|(n, m)| (n, m.into())),
-    );
     let mut seen = Seen::default();
-    for (name, m) in all {
+    for (name, m, probe) in trace_models() {
         compare_ordered(&name, &m, &mut seen);
+        compare_ordered(&name, &probe, &mut seen);
     }
     assert!(seen.states > 1500, "{seen:?}");
     assert!(
         seen.failing_pruned >= 10 && seen.passing_pruned >= 10 && seen.failed > 0,
         "{seen:?}"
     );
+}
+
+#[test]
+fn ordered_cut_preserves_the_failing_cursor_before_a_cut_and_a_fault() {
+    let m = model("ordered_cut");
+    let it = Interp::new(&m).unwrap();
+    let p = ptx(&m);
+    let shape = m.runner_shape().unwrap();
+    assert!(shape.family && shape.pruned);
+    let s = &m.meta.init;
+    compare_builds(&mut Machine::new(&build_program(&m)), &it, shape.family, s);
+    let got = ptx_traced(&p, shape.words, shape.famw, s).unwrap();
+    let ordered = ptx_ordered(&p, shape.words, shape.famw, s).unwrap();
+    assert_eq!(got.generated, 9);
+    assert_eq!(got.kept.len(), 6);
+    assert_eq!(
+        got.pruned,
+        [
+            PrunedRec {
+                code: 1,
+                slot: 3,
+                after_kids: 4,
+                from: vec![1]
+            },
+            PrunedRec {
+                code: 1,
+                slot: 3,
+                after_kids: 6,
+                from: vec![5]
+            }
+        ]
+    );
+    let records = ordered.1.as_ref().unwrap();
+    assert_eq!(records[7].inv, 2);
+    assert_eq!(records[5].outcome, TracedBuild::Pruned.as_wire());
+    assert_eq!(records[5].code, 0);
+    assert_eq!(records.len(), 9);
+    assert!(records[..3].iter().all(|r| r.state == *s));
+    assert_eq!(records[4].state, [489]);
+    assert_eq!(records[4].cursor, got.pruned[0].from);
+    assert_eq!(records[4].code, 1);
+    assert_eq!(records[4].outcome, TracedBuild::Pruned.as_wire());
+    let next = &records[3].state;
+    let replay = ptx_ordered(&p, shape.words, shape.famw, next);
+    assert_eq!(replay, interp_ordered(&it, next));
+    let replay = replay.unwrap().1.unwrap();
+    let fault = replay.last().unwrap();
+    assert_eq!(fault.cursor, [2]);
+    assert_eq!(fault.outcome, TracedBuild::Failed.as_wire());
+    assert_eq!(fault.code, warpspec_abi::FaultKind::ModuleError.to_code());
+    assert_eq!(Some(got), interp_traced(&m, &it, s));
+    assert_eq!(Some(ordered), interp_ordered(&it, s));
+}
+
+#[test]
+fn ordered_cut_names_a_truncation_before_a_fault_in_the_same_slot() {
+    let base = model("ordered_cut");
+    let next = ptx_traced(&ptx(&base), 1, 1, &base.meta.init).unwrap().kept[3]
+        .1
+        .clone();
+    // exercise the truncation sentinel at the pruned Take(2) before Take(3) divides by zero
+    let m = with_code(base, "pruned", warpspec_abi::PRUNED_TRUNCATED);
+    let p = ptx(&m);
+    let it = Interp::new(&m).unwrap();
+    let got = ptx_traced(&p, 1, 1, &next).unwrap();
+    assert_eq!((got.generated, got.over, got.site), (6, 3, TRUNCATED_SITE));
+    assert!(got.pruned.is_empty());
+    let ordered = ptx_ordered(&p, 1, 1, &next);
+    assert_eq!(ordered, interp_ordered(&it, &next));
+    let records = ordered.unwrap().1.unwrap();
+    assert_eq!(records[4].cursor, [1]);
+    assert_eq!(records[4].code, warpspec_abi::PRUNED_TRUNCATED);
+    assert_eq!(records[5].outcome, TracedBuild::Failed.as_wire());
 }

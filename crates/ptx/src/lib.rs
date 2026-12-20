@@ -119,7 +119,8 @@ impl fmt::Display for Target {
 /// first, as for Cranelift, since the driver's JIT does less of that folding than NVVM.
 /// Liveness is not checked here, so `m.live` is ignored. A verified model that checks the
 /// states CONSTRAINT or ACTION_CONSTRAINT prunes comes lowered with those checks, and the
-/// kernels fold their failures into the error bits as a kept state's
+/// kernels fold their failures into the error bits as a kept state's. Trace kernels
+/// consume the [walks](warpspec_lir::traced::walks) installed by verification
 pub fn emit(m: &GpuModule<VerdictReady>, target: Target) -> Result<String, Blocker> {
     search_kernels(m, target)
 }
@@ -135,8 +136,7 @@ pub fn emit_skipping_pruned_checks(
 }
 
 fn search_kernels<P: Purpose>(m: &GpuModule<P>, target: Target) -> Result<String, Blocker> {
-    let ptx = kernels::module(&warpspec_lir::opt::optimize(m), target, m.meta.symmetry)
-        .map_err(|why| Blocker::construct(BACKEND, why))?;
+    let ptx = kernels::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
 }
 

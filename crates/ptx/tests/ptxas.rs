@@ -23,12 +23,17 @@ fn ptxas() -> Option<PathBuf> {
     if cuda.is_file() {
         return Some(cuda);
     }
-    Command::new("ptxas")
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|_| "ptxas".into())
+    match Command::new("ptxas").arg("--version").output() {
+        Ok(output) => {
+            assert!(
+                output.status.success(),
+                "ptxas --version failed: {output:?}"
+            );
+            Some("ptxas".into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("cannot run ptxas: {e}"),
+    }
 }
 
 const ARCHS: [&str; 4] = ["sm_75", "sm_80", "sm_89", "sm_120"];
@@ -95,8 +100,7 @@ fn every_model_assembles() {
         return;
     };
     let dir = scratch("ptxas-models");
-    let models = packed::corpus();
-    assert!(models.len() >= 30, "{} models", models.len());
+    let models = packed::compiled_models();
     let failed: Vec<String> = models
         .iter()
         .filter_map(|(name, m, _)| {
@@ -106,6 +110,19 @@ fn every_model_assembles() {
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+    let required = packed::corpus();
+    assert!(required.len() >= 30, "{} models", required.len());
+}
+
+#[test]
+fn ordered_cut_assembles() {
+    let Some(ptxas) = ptxas() else {
+        eprintln!("skipped: no ptxas");
+        return;
+    };
+    let (m, _) = packed::recorded("ordered_cut").expect("compile OrderedCut");
+    assemble(&ptxas, &scratch("ptxas-ordered-cut"), "ordered_cut", &m)
+        .expect("assemble OrderedCut search, trace and simulation kernels");
 }
 
 #[test]

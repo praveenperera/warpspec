@@ -141,3 +141,75 @@ pub(super) fn cmp(_: &mut Block<'_, '_>, args: &[V]) -> R<V> {
                 .shift_left(V::u32(3))?,
         )
 }
+
+#[test]
+fn wide_arithmetic_matches_both_halves_and_traps() {
+    use super::{
+        case::{Step, chain},
+        run_cases, wm,
+    };
+    // force carry, borrow, the sign bit, shifts across a word and a quotient adjustment
+    let word = 1i128 << 64;
+    let values = [
+        i128::MIN,
+        i128::MIN + 1,
+        -word - 1,
+        -word,
+        -3,
+        -1,
+        0,
+        1,
+        3,
+        63,
+        64,
+        65,
+        127,
+        128,
+        word - 1,
+        word,
+        word + 1,
+        i128::MAX,
+    ];
+    let rows: Vec<_> = values
+        .iter()
+        .flat_map(|&a| values.iter().map(move |&b| vec![a, b]))
+        .collect();
+    let mut cases = Vec::new();
+    for t in [I128, U128] {
+        for step in [Step::Add, Step::Sub, Step::Mul, Step::Shl, Step::Shr] {
+            cases.push(chain(
+                format!("wide_{t:?}_{step:?}"),
+                t,
+                vec![step],
+                rows.clone(),
+            ));
+        }
+        // leave zero and MIN / -1 unguarded so a missing trap fails the comparison
+        for (name, build) in [
+            (
+                "div",
+                (|_: &mut Block<'_, '_>, a: &[V]| a[0].clone().div_trunc(a[1].clone())) as Build,
+            ),
+            ("rem", |_, a| a[0].clone().rem_trunc(a[1].clone())),
+            ("div_euclid", |_, a| {
+                V::intrinsic(Intrinsic::DivEuclid, a.to_vec())
+            }),
+            ("rem_euclid", |_, a| {
+                V::intrinsic(Intrinsic::RemEuclid, a.to_vec())
+            }),
+        ] {
+            cases.push(wm(
+                &format!("wide_{t:?}_{name}"),
+                build,
+                &[t, t],
+                t,
+                rows.clone(),
+            ));
+        }
+    }
+    let expected = values.len() * values.len() * 18;
+    assert_eq!(
+        run_cases(&cases, "wide-arithmetic"),
+        (expected, expected, 2)
+    );
+}
