@@ -43,6 +43,16 @@ const MIN_BATCH: usize = 1 << 16;
 /// 256 MiB past the spill budget
 const BATCH_FLOOR_BYTES: u64 = 16 << 20;
 
+/// Grow a reduced expansion span after sixteen consecutive successful batches
+pub fn grow_span(span: usize, chunk: usize, streak: u32) -> (usize, u32) {
+    let next = streak.saturating_add(1);
+    if next >= 16 && span < chunk {
+        (span.saturating_mul(2).min(chunk), 0)
+    } else {
+        (span, next)
+    }
+}
+
 /// Misses in a batch of states of `w` words beside frontier chunks of `chunk` states, with
 /// `ram` bytes for the runs and chunks: a quarter of that, and at least the larger of
 /// `MIN_BATCH` and a chunk, but no more of the latter than `BATCH_FLOOR_BYTES` holds
@@ -209,9 +219,14 @@ pub struct Counts {
 }
 
 impl Counts {
+    /// Accumulate generated states independently of which faults the caller keeps
+    pub fn add_generated(&mut self, c: Counts) {
+        self.gen_all = self.gen_all.saturating_add(c.gen_all);
+        self.gen_in = self.gen_in.saturating_add(c.gen_in);
+    }
+
     fn add(&mut self, c: Counts) {
-        self.gen_all += c.gen_all;
-        self.gen_in += c.gen_in;
+        self.add_generated(c);
         self.expand.add(c.expand);
         self.reached.add(c.reached);
         self.late.add(c.late);
@@ -1224,7 +1239,7 @@ struct Search<'e, E: Engine + ?Sized> {
     piece: u64,
     chunk: usize,
     /// States one expand call takes: a chunk, halved when the engine overflows and doubled back
-    /// after `GROW_AFTER` calls in a row that did not
+    /// after sixteen calls in a row that did not
     span: usize,
     streak: u32,
     threads: usize,
@@ -1299,7 +1314,7 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
             let (c, cur) = s.level(cur, next, Misses::default(), Counts::default(), true, 0)?;
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC
             tot.gen_all += shape.init_generated;
-            tot.gen_in += c.gen_in;
+            tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
             tot.init = cur.states;
             tot.distinct += cur.states;
             (tot, cur)
@@ -1329,8 +1344,8 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram:
     // the waiting successors are misses of the hot tier
     let (c, cur) = s.level(cur, next, h.pending, h.acc, h.seed, tot.depth)?;
     // `h.tot` counts Init's generated states already, and the seed level's engine counts none
-    tot.gen_all += c.gen_all;
-    tot.gen_in += c.gen_in;
+    tot.gen_all = tot.gen_all.saturating_add(c.gen_all);
+    tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
     if h.seed {
         tot.init = cur.states;
     }
@@ -1391,8 +1406,8 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             self.eng.progress(tot.depth, tot.gen_all, tot.distinct, cur.states);
             let next = Frontier::new(self.w, self.chunk);
             let (c, next) = self.level(cur, next, Misses::default(), Counts::default(), false, tot.depth)?;
-            tot.gen_all += c.gen_all;
-            tot.gen_in += c.gen_in;
+            tot.gen_all = tot.gen_all.saturating_add(c.gen_all);
+            tot.gen_in = tot.gen_in.saturating_add(c.gen_in);
             tot.distinct += next.states;
             cur = next;
         }
@@ -1460,20 +1475,18 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// level already stops the run, when they are dropped. Sets `full` when a single state's
     /// successors overflow the engine, which stops the run once the level is done
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses, acc: &mut Counts, next: &mut Frontier, full: &mut bool) -> Result<()> {
-        const GROW_AFTER: u32 = 16;
         let w = self.w;
         let n = words.len() / w;
         let mut a = 0;
         while a < n {
-            let b = (a + self.span).min(n);
+            let b = a + self.span.min(n - a);
             let kept = out.fps.len();
             match self.eng.expand(&words[a * w..b * w], seed, out)? {
                 // under a SYMMETRY or VIEW a miss past the overflow may be a copy of a
                 // successor it dropped, which TLC never checks, so such a level keeps only its
                 // states' own faults, as below, and its misses are dropped unchecked
                 Expanded::Done(c) if *full && !self.orbits => {
-                    acc.gen_all += c.gen_all;
-                    acc.gen_in += c.gen_in;
+                    acc.add_generated(c);
                     self.past_overflow(Overflowed { before: c.expand, after: Faults::default() }, out, kept, acc)?;
                     a = b;
                 }
@@ -1481,11 +1494,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     acc.add(c);
                     a = b;
                     self.spanned(out, acc, next, *full)?;
-                    self.streak += 1;
-                    if self.streak >= GROW_AFTER && self.span < self.chunk {
-                        self.span = (self.span * 2).min(self.chunk);
-                        self.streak = 0;
-                    }
+                    (self.span, self.streak) = grow_span(self.span, self.chunk, self.streak);
                 }
                 Expanded::Overflow(_) if b - a == 1 && self.eng.grow_level()? => {
                     // the state runs again whole, its successors' faults found again
@@ -1760,6 +1769,19 @@ mod tests {
     use std::collections::{BTreeSet, HashSet};
 
     use super::*;
+
+    #[test]
+    fn full_width_expansion_streak_saturates() {
+        assert_eq!(grow_span(64, 64, u32::MAX), (64, u32::MAX));
+        assert_eq!(grow_span(32, 64, 15), (64, 0));
+    }
+
+    #[test]
+    fn generated_counts_saturate_independently() {
+        let mut c = Counts { gen_all: u64::MAX - 1, gen_in: 3, ..Counts::default() };
+        c.add(Counts { gen_all: 2, gen_in: 1, ..Counts::default() });
+        assert_eq!((c.gen_all, c.gen_in), (u64::MAX, 4));
+    }
 
     fn rng(mut x: u64) -> impl FnMut() -> u64 {
         move || {

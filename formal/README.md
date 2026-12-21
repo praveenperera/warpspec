@@ -1,5 +1,6 @@
 # Search models and proofs
 
+- [Compact sets and GPU counters](compact-set/) checks fingerprint recovery, slot packing and buffer limits.
 - [Compiler expression growth](lir-growth/) checks local sharing and expansion limits.
 - [GPU protocols](tla/gpu-protocols/) checks symmetry retries, split fingerprints and ordered failure replay.
 - [Parallel search](tla/parallel-search/) checks CPU work order, fingerprint publication and GPU capacity handling.
