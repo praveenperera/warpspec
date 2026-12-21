@@ -2,6 +2,7 @@
 //! delegating the chunk loop, adaptive synchronization, and walk reduction to
 //! `warpspec-gpu::sim`.
 
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
@@ -32,7 +33,7 @@ pub struct Options {
     /// Behaviors walked at once
     pub chunk: u64,
     /// Threads per threadgroup
-    pub group: usize,
+    pub group: NonZeroUsize,
 }
 
 /// A finished run
@@ -108,7 +109,7 @@ pub struct Simulator {
 
 struct MetalSim<'s> {
     sim: &'s Simulator,
-    group: usize,
+    group: NonZeroUsize,
 }
 
 struct MetalSimState {
@@ -357,7 +358,7 @@ impl Simulator {
                     Arg::Bytes(bytes_of(&args)),
                 ],
                 self.n_init,
-                self.init_codes.max_threads().min(256),
+                self.init_codes.max_threads().min(crate::DEFAULT_GROUP),
             );
             b.finish()?;
         }
@@ -371,8 +372,7 @@ impl Simulator {
         let group = o
             .group
             .min(self.start.max_threads())
-            .min(self.walk.max_threads())
-            .max(1);
+            .min(self.walk.max_threads());
         let adapter = MetalSim { sim: self, group };
         let sim_opts = SimOptions {
             traces: o.traces,
@@ -424,7 +424,7 @@ impl Simulator {
                 Arg::Bytes(bytes_of(&args)),
             ],
             1,
-            1,
+            NonZeroUsize::MIN,
         );
         let mut pending = Some(b);
         let mut per_cb: u32 = 4;
@@ -445,7 +445,7 @@ impl Simulator {
                         Arg::Bytes(bytes_of(&args)),
                     ],
                     1,
-                    1,
+                    NonZeroUsize::MIN,
                 );
             }
             let done = b.finish()?;

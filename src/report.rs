@@ -11,6 +11,7 @@ pub(crate) use stop::{OverflowPath, overflow, usage};
 use warpspec_interp::Stop;
 
 pub(crate) enum Completion {
+    RunnerFault(String),
     Answer(Answer),
     Overflow(stop::Overflow),
     Encoding {
@@ -102,6 +103,7 @@ impl Output {
 
     pub(crate) fn show(self, run: Result<Completion, Stop>, startup: Vec<Vec<String>>) -> ExitCode {
         match run {
+            Ok(Completion::RunnerFault(message)) => stop::runner_fault(&self, &startup, &message),
             Ok(Completion::Answer(answer)) => answer.publish(&self, startup),
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, startup),
             Ok(Completion::Encoding { name, limit }) => {

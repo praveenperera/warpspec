@@ -86,7 +86,7 @@ pub trait TraceDevice {
     /// Holds the uploaded parent states buffer from [`Self::count`] so [`Self::emit`] reuses
     /// it without a second upload.
     type Uploaded;
-    type Error: std::fmt::Display;
+    type Error: std::fmt::Display + From<OrderedRecordError>;
 
     fn stopped_error(msg: String) -> Self::Error;
 
@@ -94,7 +94,7 @@ pub trait TraceDevice {
     fn wide_keys(&self) -> bool;
 
     /// Complete Init in generation order when metadata omits pruned words or keys are wide,
-    /// None for a device whose Init the model's metadata and [`Self::eval`] give in full
+    /// None to reconstruct from kept words and [`Self::eval`] where possible
     fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, Self::Error>;
 
     /// One record per counted build copy of the first `offsets.ends().len()` states of
@@ -158,6 +158,8 @@ pub struct OrderedRecords {
 /// Why a device's ordered records are not builds a trace search can read
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderedRecordError {
+    /// The device retains kept Init words only, and a constraint pruned at least one state
+    PrunedInit,
     /// A column is not as long as the records it holds
     Length,
     /// The record at `at` names an outcome no walk writes, or one its code or site contradicts
@@ -183,7 +185,8 @@ impl OrderedRecordError {
     /// trace format cannot carry, rather than malformed or contradictory device output
     pub const fn is_unsupported(self) -> bool {
         match self {
-            Self::Constraint { .. }
+            Self::PrunedInit
+            | Self::Constraint { .. }
             | Self::Unassigned { .. }
             | Self::Site {
                 site: SiteRef::Generated,
@@ -213,6 +216,9 @@ impl std::error::Error for OrderedRecordError {}
 impl fmt::Display for OrderedRecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::PrunedInit => {
+                f.write_str("the GPU does not retain constraint-pruned initial states")
+            }
             Self::Length => f.write_str("ordered records of unequal lengths"),
             Self::Outcome { at } => write!(f, "ordered record {at} has no valid outcome"),
             Self::Copy { at } => write!(f, "ordered record {at} breaks its build's copies"),
@@ -511,9 +517,10 @@ impl<D: TraceDevice> Expand for Tracer<D> {
                 "wide keys require an ordered Init stream".into(),
             ));
         }
+        // construction checked the ordinals against the generated count, and init checks both device columns
         let states = self.init()?;
-        if states.len() as u64 != self.init_generated || !self.init_pruned.is_empty() {
-            return Err(D::stopped_error("missing pruned Init words".into()));
+        if (self.evidence.kept() as u64) < self.init_generated {
+            return Err(OrderedRecordError::PrunedInit.into());
         }
         let mut roots = Vec::with_capacity(states.len());
         for (at, item) in self.evidence.items() {
@@ -645,6 +652,7 @@ mod kani_trace;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SearchError;
     use crate::mock::base_meta;
     use warpspec_abi::search_counts::WorkerStop;
     use warpspec_trace::{Admission, Edge, OrderedEnd, reconstruct_ordered};
@@ -654,18 +662,22 @@ mod tests {
         fn wide_keys(&self) -> bool {
             WIDE
         }
-        fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, String> {
+        fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, SearchError> {
             Ok(None)
         }
         type Uploaded = Vec<u64>;
-        type Error = String;
-        fn stopped_error(msg: String) -> String {
-            msg
+        type Error = SearchError;
+        fn stopped_error(msg: String) -> SearchError {
+            SearchError::Stopped(msg)
         }
-        fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), String> {
+        fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
             Ok((states.to_vec(), vec![0; n]))
         }
-        fn count(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, TraceCounts), String> {
+        fn count(
+            &mut self,
+            states: &[u64],
+            n: usize,
+        ) -> Result<(Vec<u64>, TraceCounts), SearchError> {
             Ok((
                 states.to_vec(),
                 TraceCounts {
@@ -686,8 +698,8 @@ mod tests {
             _: &Offsets,
             _: usize,
             _: usize,
-        ) -> Result<Emitted, String> {
-            Err("display-only buffers".into())
+        ) -> Result<Emitted, SearchError> {
+            Err(SearchError::Stopped("display-only buffers".into()))
         }
         fn emit_ordered(
             &mut self,
@@ -695,7 +707,7 @@ mod tests {
             o: &OrderedOffsets,
             _: usize,
             _: usize,
-        ) -> Result<Vec<Build>, String> {
+        ) -> Result<Vec<Build>, SearchError> {
             let mut builds = Vec::new();
             for (&s, &end) in states.iter().zip(o.ends()) {
                 builds.push(Build {
@@ -1052,20 +1064,24 @@ mod tests {
 
     impl TraceDevice for Kernel {
         type Uploaded = Vec<u64>;
-        type Error = String;
-        fn stopped_error(msg: String) -> String {
-            msg
+        type Error = SearchError;
+        fn stopped_error(msg: String) -> SearchError {
+            SearchError::Stopped(msg)
         }
         fn wide_keys(&self) -> bool {
             false
         }
-        fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, String> {
+        fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, SearchError> {
             Ok(None)
         }
-        fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), String> {
+        fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
             Ok((states.to_vec(), vec![0; n]))
         }
-        fn count(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, TraceCounts), String> {
+        fn count(
+            &mut self,
+            states: &[u64],
+            n: usize,
+        ) -> Result<(Vec<u64>, TraceCounts), SearchError> {
             let script: Vec<_> = states.iter().map(|&s| (self.script)(s)).collect();
             let sum = |pick: fn(&(u32, u32, TracedBuild, u32)) -> u32| {
                 script
@@ -1090,8 +1106,8 @@ mod tests {
             _: &Offsets,
             _: usize,
             _: usize,
-        ) -> Result<Emitted, String> {
-            Err("display-only buffers".into())
+        ) -> Result<Emitted, SearchError> {
+            Err(SearchError::Stopped("display-only buffers".into()))
         }
         fn emit_ordered(
             &mut self,
@@ -1099,7 +1115,7 @@ mod tests {
             o: &OrderedOffsets,
             words: usize,
             cursor_words: usize,
-        ) -> Result<Vec<Build>, String> {
+        ) -> Result<Vec<Build>, SearchError> {
             let mut r = OrderedRecords::zeroed(o.total(), words, cursor_words);
             let mut at = 0;
             for &s in &states[..o.ends().len()] {
@@ -1120,7 +1136,8 @@ mod tests {
                     }
                 }
             }
-            r.builds(words, cursor_words).map_err(|e| e.to_string())
+            r.builds(words, cursor_words)
+                .map_err(SearchError::OrderedRecord)
         }
     }
 
@@ -1202,6 +1219,7 @@ mod tests {
     #[test]
     fn ordered_record_error_separates_format_gaps_from_malformed_records() {
         for unsupported in [
+            OrderedRecordError::PrunedInit,
             OrderedRecordError::Constraint { at: 0 },
             OrderedRecordError::Unassigned { at: 0 },
             OrderedRecordError::Site {

@@ -23,7 +23,7 @@ fn check(name: &str) -> live::Outcome {
         slots_log2: pre.slots_log2,
         states: pre.totals.distinct,
         edges: pre.totals.gen_in - model.init_states() as u64,
-        group: 256,
+        group: warpspec_metal::DEFAULT_GROUP,
     };
     let out = live::run(&model, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     eprintln!("{name}: {:?} {:?}", out.totals, out.verdict);

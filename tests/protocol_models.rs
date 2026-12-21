@@ -151,7 +151,6 @@ fn gpu_pause_refill() {
         (8340, 6268, 86)
     );
 }
-
 #[test]
 fn gpu_protocols() {
     let dir = "formal/tla/gpu-protocols";
@@ -180,4 +179,13 @@ fn gpu_protocols() {
     replay.fault("PublishMinCodeAsFirst", "FirstFailure", 5);
     replay.fault("AcceptDeadlockAfterLostCandidate", "CompleteEvidence", 5);
     replay.fault("ReconstructBySlotOnly", "ValidPath", 10);
+}
+
+#[test]
+fn gpu_init_evidence_fallback() {
+    let model = Model("formal/tla/gpu-init-fallback", "GpuInitEvidenceFallback");
+    model.baseline((62, 48, 5));
+    model.fault("BlockFallback", "Dispatch", 3);
+    model.fault("KeptAsGenerated", "Counts", 5);
+    model.fault("MinimumCode", "FirstFailure", 4);
 }

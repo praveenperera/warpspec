@@ -598,21 +598,21 @@ impl Replay {
 }
 
 impl TraceDevice for Replay {
-    type Error = String;
+    type Error = SearchError;
     type Uploaded = Vec<u64>;
-    fn stopped_error(msg: String) -> String {
-        msg
+    fn stopped_error(msg: String) -> SearchError {
+        SearchError::Stopped(msg)
     }
     fn wide_keys(&self) -> bool {
         false
     }
-    fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, String> {
+    fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, SearchError> {
         Ok(None)
     }
-    fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), String> {
+    fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
         Ok((states.to_vec(), vec![0; n]))
     }
-    fn count(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, TraceCounts), String> {
+    fn count(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, TraceCounts), SearchError> {
         let mut counts = TraceCounts {
             generated: vec![1; n],
             kids: vec![0; n],
@@ -655,7 +655,7 @@ impl TraceDevice for Replay {
         o: &OrderedOffsets,
         _: usize,
         _: usize,
-    ) -> Result<Row, String> {
+    ) -> Result<Row, SearchError> {
         assert!(matches!(self, Self::Complete | Self::Short));
         let mut builds: Row = states[..o.ends().len()]
             .iter()
@@ -673,7 +673,7 @@ impl TraceDevice for Replay {
         o: &Offsets,
         _: usize,
         _: usize,
-    ) -> Result<Emitted, String> {
+    ) -> Result<Emitted, SearchError> {
         assert!(matches!(self, Self::Complete | Self::Short));
         let mut out = Emitted::default();
         for b in states[..o.done].iter().copied().flat_map(Self::row) {

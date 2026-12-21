@@ -421,6 +421,13 @@ kernel void ws_step(
         return;
     }
     ctl[CTL_N] = n;
+    // reserve the maximum depth for a capacity stop before another batch can wrap it
+    if (ctl[CTL_DEPTH] >= 0xfffffffeu) {
+        ctl[CTL_DEPTH] = 0xffffffffu;
+        ctl[CTL_STOPPED] = STOP_DONE;
+        grid[0] = 0;
+        return;
+    }
     ctl[CTL_DEPTH] += 1;
     ctl[CTL_WIDEST] = max(ctl[CTL_WIDEST], n);
     for (uint i = 0; i < 4; i++) {

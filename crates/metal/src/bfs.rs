@@ -1,6 +1,7 @@
 //! The breadth-first search on Apple silicon GPUs: thin Metal `BfsDevice` adapter delegating
 //! the pipelined level loop, table growth, refill, and stop resolution to `warpspec-gpu::bfs`.
 
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use eyre::{Result, bail, eyre};
@@ -36,7 +37,7 @@ pub struct Options {
     /// them. Equal to `frontier`, they never grow and a full one stops the search
     pub max_frontier: u64,
     /// Threads per threadgroup
-    pub group: usize,
+    pub group: NonZeroUsize,
     /// Print each level's size and time on stderr, which takes one command buffer a level
     pub levels: bool,
     /// Levels encoded in one command buffer; the GPU stops the search itself, so levels past
@@ -65,7 +66,7 @@ impl Options {
             slots_log2,
             frontier,
             max_frontier: frontier,
-            group: 256,
+            group: crate::DEFAULT_GROUP,
             levels: false,
             batch: BATCH,
             max_slots_log2: slots_log2,
@@ -231,7 +232,7 @@ pub(crate) fn eval_init_states(
             Arg::Bytes(bytes_of(&count)),
         ],
         count,
-        eval.max_threads().min(256),
+        eval.max_threads().min(crate::DEFAULT_GROUP),
     );
     b.finish()?;
     // SAFETY: the dispatch finished
@@ -264,8 +265,8 @@ struct MetalBfs<'g> {
     zero: Kernel,
     rehash: Kernel,
     words: usize,
-    group: usize,
-    group_u32: u32,
+    group: NonZeroUsize,
+    group_u32: NonZeroU32,
     deadlock: bool,
     /// Whether the table is a dense bitmap keyed by the state's one word
     dense: bool,
@@ -303,7 +304,9 @@ impl MetalBfs<'_> {
             &self.zero,
             &[Arg::Buf(&t), Arg::Bytes(bytes_of(&blocks))],
             blocks,
-            self.zero.max_threads().min(1024),
+            self.zero
+                .max_threads()
+                .min(NonZeroUsize::new(1024).unwrap()),
         );
         Ok(t)
     }
@@ -410,7 +413,7 @@ impl BfsDevice for MetalBfs<'_> {
         let step_args = StepArgs {
             grow_at,
             front_at,
-            group: self.group_u32,
+            group: self.group_u32.get(),
             pad: 0,
         };
         let step_list = [
@@ -436,13 +439,13 @@ impl BfsDevice for MetalBfs<'_> {
                 Arg::Buf(&state.ctl),
             ];
             if level == 0 && symmetry {
-                b.dispatch(&self.seed_ordered, &level_args[..6], 1, 1);
+                b.dispatch(&self.seed_ordered, &level_args[..6], 1, NonZeroUsize::MIN);
             } else if level == 0 {
                 b.dispatch(&self.seed, &level_args[..6], n_init, self.group);
             } else {
                 b.dispatch_indirect(&self.expand, &level_args, &state.grid, 0, self.group);
             }
-            b.dispatch(&self.step, &step_list, 1, 1);
+            b.dispatch(&self.step, &step_list, 1, NonZeroUsize::MIN);
         }
         Ok(b.commit())
     }
@@ -463,7 +466,9 @@ impl BfsDevice for MetalBfs<'_> {
         Ok(BfsControl {
             n: u64::from(c[CTL_N]),
             stopped: u64::from(c[CTL_STOPPED]),
-            depth: u64::from(c[CTL_DEPTH]),
+            depth: crate::level_depth(c[CTL_DEPTH]).ok_or_else(|| {
+                SearchError::Capacity("Metal search depth reached its 32-bit limit".into())
+            })?,
             widest: u64::from(c[CTL_WIDEST]),
             snap_gen_all: pair(CTL_SNAP),
             snap_gen_in: pair(CTL_SNAP + 2),
@@ -570,7 +575,7 @@ impl BfsDevice for MetalBfs<'_> {
             }
             state.ctl.slice_mut::<u32>(CTL_WORDS)[CTL_STOPPED] = 0;
             state.grid.slice_mut::<u32>(3).copy_from_slice(&[
-                (ctl.n as u32).div_ceil(self.group_u32),
+                (ctl.n as u32).div_ceil(self.group_u32.get()),
                 1,
                 1,
             ]);
@@ -729,7 +734,7 @@ pub struct Searched {
     /// The dense key the table was a bitmap of, if it was one
     pub dense: Option<warpspec_gpu::dense::DenseKey>,
     /// Threads per threadgroup the kernels ran with
-    pub group: usize,
+    pub group: NonZeroUsize,
 }
 
 /// Compiles `model` and searches its state space
@@ -777,9 +782,9 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
             opts.slots_log2, opts.max_slots_log2
         ))));
     }
-    if opts.max_frontier > MAX_FRONTIER || opts.frontier > opts.max_frontier {
+    if opts.frontier == 0 || opts.max_frontier > MAX_FRONTIER || opts.frontier > opts.max_frontier {
         return Err(eyre::Report::new(SearchError::Capacity(format!(
-            "the Metal frontier holds at most 2^32 - 1 states and grows from {} to at most {}",
+            "the Metal frontier holds 1 to 2^32 - 1 states and grows from {} to at most {}",
             opts.frontier, opts.max_frontier
         ))));
     }
@@ -805,8 +810,8 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
     let rehash = kernel("ws_rehash")?;
     let compile_s = t_compile.elapsed().as_secs_f64();
     let group = opts.group.min(expand.max_threads()).min(seed.max_threads());
-    let group_u32 =
-        u32::try_from(group).map_err(|e| eyre::Report::new(SearchError::Load(e.to_string())))?;
+    let group_u32 = NonZeroU32::try_from(group)
+        .map_err(|e| eyre::Report::new(SearchError::Load(e.to_string())))?;
 
     // a dense bitmap is a fixed table of 2^k slots, 2^(k+6) bits, which no state the model
     // reaches fills; the table's smallest size may hold more bits than the model's keys
@@ -962,6 +967,54 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
         )
     }
 
+    #[test]
+    fn depth_limit_stops_indirect_dispatch_without_wrapping() {
+        let gpu = Gpu::new().unwrap();
+        let lib = gpu.compile(&stepper().source()).unwrap();
+        let step = gpu.kernel(&lib, "ws_step").unwrap();
+        let next = gpu.buffer(4, "next").unwrap();
+        let stats = gpu.buffer(STATS_WORDS * 4, "stats").unwrap();
+        let ctl = gpu.buffer(CTL_WORDS * 4, "control").unwrap();
+        let grid = gpu.buffer(12, "grid").unwrap();
+        let args = StepArgs {
+            grow_at: u64::MAX,
+            front_at: u64::MAX,
+            group: 1,
+            pad: 0,
+        };
+        for depth in [u32::MAX - 1, u32::MAX] {
+            // SAFETY: each buffer is idle and holds the indicated number of words
+            unsafe {
+                next.slice_mut::<u32>(1)[0] = 1;
+                let control = ctl.slice_mut::<u32>(CTL_WORDS);
+                control[CTL_STOPPED] = 0;
+                control[CTL_DEPTH] = depth;
+                grid.slice_mut::<u32>(3)[0] = 1;
+            }
+            let mut batch = gpu.batch().unwrap();
+            batch.dispatch(
+                &step,
+                &[
+                    Arg::Buf(&next),
+                    Arg::Buf(&stats),
+                    Arg::Buf(&ctl),
+                    Arg::Buf(&grid),
+                    Arg::Bytes(bytes_of(&args)),
+                ],
+                1,
+                NonZeroUsize::MIN,
+            );
+            batch.finish().unwrap();
+            // SAFETY: finish completed all writes to the control and grid buffers
+            unsafe {
+                let control = ctl.slice::<u32>(CTL_WORDS);
+                assert_eq!(control[CTL_DEPTH], u32::MAX);
+                assert_ne!(control[CTL_STOPPED], 0);
+                assert_eq!(grid.slice::<u32>(3)[0], 0);
+            }
+        }
+    }
+
     fn expand_after(gpu: &Gpu, lib: &crate::runtime::Library, err: u32) -> (Stats, u32, usize) {
         let k = MIN_SLOTS_LOG2;
         let kernel = gpu.kernel(lib, "ws_expand").expect("ws_expand");
@@ -998,7 +1051,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 Arg::Buf(&ctl),
             ],
             2,
-            32,
+            NonZeroUsize::new(32).unwrap(),
         );
         b.finish().expect("expand");
         // SAFETY: the command buffer finished
@@ -1058,6 +1111,12 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
 
     #[test]
     fn invalid_frontier_bounds_take_precedence_over_init_overflow() {
+        let zero = Options::fixed(MIN_SLOTS_LOG2, 0);
+        assert_eq!(zero.group.get(), 256);
+        assert!(matches!(
+            search(&stepper(), &zero),
+            Err(SearchError::Capacity(_))
+        ));
         let mut opts = Options::fixed(MIN_SLOTS_LOG2, 1);
         opts.max_frontier = 0;
         assert!(matches!(
@@ -1134,7 +1193,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 slots_log2: MIN_SLOTS_LOG2,
                 states: 1,
                 edges: 1,
-                group: 64,
+                group: NonZeroUsize::new(64).unwrap(),
             };
             let Err(err) = crate::live::run(&m, &live_opts) else {
                 panic!("liveness on a model without its checks");

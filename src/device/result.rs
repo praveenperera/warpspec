@@ -500,6 +500,26 @@ where
             finished(request, totals, 0)
         }
         PlainEnd::Finished { totals, seeded } => {
+            // reject contradictory device counts before an unavailable Init stream can hide them
+            let meta = request.meta();
+            let kept = meta.init_states() as u64;
+            if seeded > kept || (!meta.symmetry && seeded != kept) {
+                return Err(Disagreement::Seeded {
+                    device: seeded,
+                    ordered: kept,
+                }
+                .into());
+            }
+            let Some(next_gen) = totals.generated.checked_sub(meta.init_generated) else {
+                return Err(DeviceStop::Claim(ClaimError::Evidence));
+            };
+            if !totals.finished()
+                || (kept == 0) != (totals.distinct == 0)
+                || (seeded == 0 && next_gen != 0)
+                || totals.distinct > seeded.saturating_add(next_gen)
+            {
+                return Err(DeviceStop::Claim(ClaimError::Evidence));
+            }
             let roots = ordered_roots(request, &mut *open()?, totals.initial, seeded)?;
             finished(request, totals, roots)
         }
@@ -509,7 +529,32 @@ where
             None,
             Some(LevelProgress(partial)),
         ),
-        PlainEnd::Failed { stop, .. } => {
+        PlainEnd::Failed { stop, partial } => {
+            let meta = request.meta();
+            let kept = meta.init_states() as u64;
+            let Some(next_gen) = partial.gen_all.checked_sub(meta.init_generated) else {
+                return Err(DeviceStop::Claim(ClaimError::Evidence));
+            };
+            // a symmetric seed stop can insert the failing state before updating partial.init
+            let init_cap = if meta.symmetry && partial.init == 0 && partial.depth == 0 {
+                kept
+            } else {
+                partial.init
+            };
+            if partial.init > kept
+                || (!meta.symmetry && partial.init != kept)
+                || (partial.init == 0 && (next_gen != 0 || partial.depth != 0))
+                || (kept == 0 && (partial.distinct != 0 || next_gen != 0))
+                || partial.distinct > init_cap.saturating_add(next_gen)
+                || stop.init.is_some_and(|cut| {
+                    cut.generated > meta.init_generated
+                        || cut.distinct > cut.generated
+                        || cut.distinct > init_cap
+                        || cut.distinct > partial.distinct
+                })
+            {
+                return Err(DeviceStop::Claim(ClaimError::Evidence));
+            }
             if stop.err & ERR_INIT_VIEW != 0 {
                 return Err(Evidence::InitView.into());
             }

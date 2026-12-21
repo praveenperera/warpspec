@@ -2,6 +2,7 @@
 //! `SpillDevice` adapter delegating the level loop and spill engine to `warpspec-gpu::spill`
 //! and `warpspec-gpu::compact`.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -43,7 +44,7 @@ pub struct Options {
     /// States the candidate buffer holds, and the miss buffer beside it
     pub cands: u64,
     /// Threads per threadgroup
-    pub group: usize,
+    pub group: NonZeroUsize,
     /// Print each level's size and time on stderr
     pub levels: bool,
     pub spill: Option<SpillOptions>,
@@ -144,7 +145,7 @@ struct Metal<'g> {
     k: u32,
     chunk: u64,
     cands: u64,
-    group: usize,
+    group: NonZeroUsize,
     ordered: bool,
     deadlock: bool,
     threads: usize,
@@ -272,7 +273,9 @@ impl<'g> Metal<'g> {
                 &self.zero,
                 &[Arg::Buf(b), Arg::Bytes(bytes_of(&[base, n]))],
                 n,
-                self.zero.max_threads().min(1024),
+                self.zero
+                    .max_threads()
+                    .min(NonZeroUsize::new(1024).unwrap()),
             );
         }
         self.gpu_s += batch.finish()?.gpu_s;
@@ -417,7 +420,7 @@ impl SpillDevice for Metal<'_> {
                     Arg::Bytes(args.bytes()),
                 ],
                 1,
-                1,
+                NonZeroUsize::MIN,
             );
             self.gpu_s += b.finish()?.gpu_s;
 
@@ -473,7 +476,7 @@ impl SpillDevice for Metal<'_> {
             dense: 0,
             pad: 0,
         };
-        let cap_group = [self.cands as u32, self.group as u32];
+        let cap_group = [self.cands as u32, u32::try_from(self.group.get())?];
         let mut b = self.gpu.batch()?;
         let level_args = [
             Arg::Buf(&self.cur),
@@ -485,7 +488,7 @@ impl SpillDevice for Metal<'_> {
             Arg::Buf(&self.ctl),
         ];
         if seed && self.ordered {
-            b.dispatch(&self.seed_ordered, &level_args[..6], 1, 1);
+            b.dispatch(&self.seed_ordered, &level_args[..6], 1, NonZeroUsize::MIN);
         } else if seed {
             b.dispatch(&self.seed, &level_args[..6], n, self.group);
         } else {
@@ -500,7 +503,7 @@ impl SpillDevice for Metal<'_> {
                 Arg::Bytes(bytes_of(&cap_group)),
             ],
             1,
-            1,
+            NonZeroUsize::MIN,
         );
         b.dispatch_indirect(
             &self.filter,
@@ -844,7 +847,7 @@ mod tests {
             level_slots_log2: MIN_SLOTS_LOG2,
             chunk: 1,
             cands: 64,
-            group: 256,
+            group: crate::DEFAULT_GROUP,
             levels: false,
             spill: None,
         };
@@ -867,7 +870,7 @@ mod tests {
             level_slots_log2: MIN_SLOTS_LOG2,
             chunk: 1,
             cands: 64,
-            group: 256,
+            group: crate::DEFAULT_GROUP,
             levels: false,
             spill: None,
         };
@@ -900,7 +903,7 @@ mod tests {
                 level_slots_log2: MIN_SLOTS_LOG2,
                 chunk: 1,
                 cands: 4096,
-                group: 256,
+                group: crate::DEFAULT_GROUP,
                 levels: false,
                 spill: None,
             };

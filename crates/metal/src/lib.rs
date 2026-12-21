@@ -12,6 +12,21 @@
 //! whose threads each walk one random behavior (`sim::Simulator`). The searches and the
 //! tracer exist only on macOS; elsewhere this crate is just the platform-independent metadata
 
+use std::num::NonZeroUsize;
+
+/// Default number of Metal threads per group
+pub const DEFAULT_GROUP: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+
+#[cfg(any(target_os = "macos", test))]
+fn threadgroups(threads: u64, group: NonZeroUsize) -> usize {
+    threads.div_ceil(group.get() as u64).max(1) as usize
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn level_depth(raw: u32) -> Option<u64> {
+    (raw != u32::MAX).then_some(u64::from(raw))
+}
+
 pub use warpspec_cachefile::CacheDir;
 pub use warpspec_lir::meta::{Check, Fair, InvFailure, LiveMeta, Liveness, ModelMeta, Node, Stop};
 
@@ -304,6 +319,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dispatch_limits() {
+        assert!(NonZeroUsize::new(0).is_none());
+        assert_eq!(threadgroups(0, DEFAULT_GROUP), 1);
+        assert_eq!(threadgroups(256, DEFAULT_GROUP), 1);
+        assert_eq!(threadgroups(257, DEFAULT_GROUP), 2);
+        assert_eq!(level_depth(u32::MAX - 1), Some(4294967294));
+        assert_eq!(level_depth(u32::MAX), None);
+    }
+
+    #[test]
     fn metal_kernels_match_warpspec_abi_constants() {
         for (name, v) in [
             ("ERR_INVARIANT", warpspec_abi::ERR_INVARIANT),
@@ -488,13 +513,13 @@ kernel void test_live_flush(
                 &dev_k,
                 &[Arg::Buf(&stats), Arg::Bytes(&case)],
                 u64::from(threads),
-                32,
+                NonZeroUsize::new(32).unwrap(),
             );
             batch.dispatch(
                 &live_k,
                 &[Arg::Buf(&ctl), Arg::Bytes(&case)],
                 u64::from(threads),
-                32,
+                NonZeroUsize::new(32).unwrap(),
             );
             batch.finish().expect("finish batch");
 

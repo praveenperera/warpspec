@@ -461,7 +461,12 @@ Pos == <<x, y>>
         // rather than settle a failure it cannot order
         let stop = settle(&art, &["Keep"], &growing(64)).unwrap_err();
         assert!(
-            matches!(stop, device::DeviceStop::Evidence(device::Evidence::Trace(ref why)) if why == "missing pruned Init words"),
+            matches!(
+                stop,
+                device::DeviceStop::Evidence(device::Evidence::OrderedRecord(
+                    warpspec_gpu::trace::OrderedRecordError::PrunedInit
+                ))
+            ),
             "{stop:?}"
         );
     }

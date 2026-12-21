@@ -1,6 +1,7 @@
 # Search models and proofs
 
 - [Compiler expression growth](lir-growth/) checks local sharing and expansion limits.
+- [GPU initial-state evidence](tla/gpu-init-fallback/) checks CPU fallback, counts and failure order after pruning.
 - [GPU protocols](tla/gpu-protocols/) checks symmetry retries, split fingerprints and ordered failure replay.
 - [Parallel search](tla/parallel-search/) checks CPU work order, fingerprint publication and GPU capacity handling.
 - [Ranked breadth-first search](ranked-bfs/) shows when a search can discard earlier layers.
@@ -15,7 +16,7 @@ warpspec check formal/tla/parallel-search/CpuParallelOrderedSearch.tla --cpu --c
 lean -DwarningAsError=true formal/ranked-bfs/lean/RankedBfs.lean
 ```
 
-Run `cargo test --test protocol_models` to check all seven baseline configurations and nineteen injected faults.
+Run `cargo test --test protocol_models` to check all eight baseline configurations and twenty-two injected faults.
 Each directory gives the full commands and the limits of the results.
 
 ## Bounded Rust trace proofs

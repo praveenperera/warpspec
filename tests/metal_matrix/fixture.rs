@@ -136,7 +136,7 @@ pub fn compact_options(buckets: u64, spill: Option<(&std::path::Path, u64)>) -> 
         level_slots_log2: MIN_SLOTS_LOG2,
         chunk: 1 << 12,
         cands: 1 << 15,
-        group: 256,
+        group: warpspec_metal::DEFAULT_GROUP,
         levels: false,
         spill: spill.map(|(dir, ram)| compact::SpillOptions {
             dir: dir.into(),
