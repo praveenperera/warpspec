@@ -1786,3 +1786,259 @@ Unknown == TLCGet("stats").generated = 5
         }
     }
 }
+
+#[test]
+fn unbounded_walk_depth_and_multiworker_traces_match_tlc() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    // TLC's Simulator reports unbounded depth (-1 or 2147483647) as -1 in TLCGet("config").depth
+    write_file(
+        d,
+        "DepthCfg.tla",
+        r#"---- MODULE DepthCfg ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == TLCGet("config").depth > 0
+====
+"#,
+    );
+    write_file(d, "DepthCfg.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+
+    for backend in [AUTO_COLD, "interp"] {
+        for args in [
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-simulate",
+                "num=1",
+                "-depth",
+                "-1",
+                "DepthCfg",
+            ][..],
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-generate",
+                "num=1",
+                "-depth",
+                "-1",
+                "DepthCfg",
+            ][..],
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-simulate",
+                "num=1",
+                "-depth",
+                "2147483647",
+                "DepthCfg",
+            ][..],
+        ] {
+            let out = tlc_on(backend, d, args);
+            assert_eq!(
+                out.status.code(),
+                Some(12),
+                "{backend} {args:?}: {}\n{}",
+                stdout(&out),
+                stderr(&out)
+            );
+        }
+
+        let finite = tlc_on(
+            backend,
+            d,
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-simulate",
+                "num=1",
+                "-depth",
+                "2147483646",
+                "DepthCfg",
+            ],
+        );
+        assert_eq!(
+            finite.status.code(),
+            Some(0),
+            "{backend} finite depth: {}\n{}",
+            stdout(&finite),
+            stderr(&finite)
+        );
+
+        let check = check_on(
+            backend,
+            d,
+            &[
+                "--simulate",
+                "--traces",
+                "1",
+                "--depth",
+                "-1",
+                "--no-deadlock",
+                "DepthCfg.tla",
+            ],
+        );
+        assert_eq!(
+            check.status.code(),
+            Some(12),
+            "check {backend}: {}\n{}",
+            stdout(&check),
+            stderr(&check)
+        );
+    }
+
+    if let Some(tlc_unbounded) = run_real_tlc(
+        d,
+        &[
+            "-workers",
+            "1",
+            "-deadlock",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "-1",
+            "DepthCfg",
+        ],
+    ) {
+        assert_eq!(
+            tlc_unbounded.status.code(),
+            Some(12),
+            "{}",
+            stdout(&tlc_unbounded)
+        );
+    }
+    if let Some(tlc_max_int) = run_real_tlc(
+        d,
+        &[
+            "-workers",
+            "1",
+            "-deadlock",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "2147483647",
+            "DepthCfg",
+        ],
+    ) {
+        assert_eq!(
+            tlc_max_int.status.code(),
+            Some(12),
+            "{}",
+            stdout(&tlc_max_int)
+        );
+    }
+    if let Some(tlc_finite) = run_real_tlc(
+        d,
+        &[
+            "-workers",
+            "1",
+            "-deadlock",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "2147483646",
+            "DepthCfg",
+        ],
+    ) {
+        assert_eq!(tlc_finite.status.code(), Some(0), "{}", stdout(&tlc_finite));
+    }
+
+    // Omitting num= with multiple workers must stay unbounded and match TLC's wrapped 32-bit
+    // TLCGet("config").traces value (Long.MAX_VALUE * workers narrowed to int)
+    write_file(
+        d,
+        "MultiWorkerUnbounded.tla",
+        r#"---- MODULE MultiWorkerUnbounded ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME PrintT(<<"cfg", TLCGet("config").traces>>)
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 2
+====
+"#,
+    );
+    write_file(
+        d,
+        "MultiWorkerUnbounded.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+
+    for backend in [AUTO_COLD, "interp"] {
+        for args in [
+            &[
+                "-workers",
+                "3",
+                "-simulate",
+                "-depth",
+                "5",
+                "MultiWorkerUnbounded",
+            ][..],
+            &[
+                "-workers",
+                "3",
+                "-simulate",
+                "num=9223372036854775807",
+                "-depth",
+                "5",
+                "MultiWorkerUnbounded",
+            ][..],
+        ] {
+            let out = tlc_on(backend, d, args);
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(12),
+                "{backend} {args:?}: {text}\n{}",
+                stderr(&out)
+            );
+            assert!(
+                text.contains("<<\"cfg\", -3>>"),
+                "{backend} {args:?}: {text}"
+            );
+        }
+
+        let auto_workers = tlc_on(
+            backend,
+            d,
+            &[
+                "-workers",
+                "auto",
+                "-simulate",
+                "-depth",
+                "5",
+                "MultiWorkerUnbounded",
+            ],
+        );
+        assert_eq!(
+            auto_workers.status.code(),
+            Some(12),
+            "{backend} -workers auto: {}\n{}",
+            stdout(&auto_workers),
+            stderr(&auto_workers)
+        );
+    }
+
+    if let Some(tlc_w3) = run_real_tlc(
+        d,
+        &[
+            "-workers",
+            "3",
+            "-simulate",
+            "-depth",
+            "5",
+            "MultiWorkerUnbounded",
+        ],
+    ) {
+        let text = stdout(&tlc_w3);
+        assert_eq!(tlc_w3.status.code(), Some(12), "{text}");
+        assert!(text.contains("<<\"cfg\", -3>>"), "{text}");
+    }
+}

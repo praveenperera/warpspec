@@ -159,7 +159,13 @@ impl Machine<'_> {
                 }
                 "mode" => Ok(Value::Str(i.atom("simulate"))),
                 "depth" if let Some(w) = self.walk.get() => {
-                    Ok(Value::Int(narrow_stat_u64(w.depth)))
+                    // TLC's Simulator reports Integer.MAX_VALUE (unbounded depth) as -1
+                    let depth = if w.depth >= i32::MAX as u64 {
+                        -1
+                    } else {
+                        narrow_stat_u64(w.depth)
+                    };
+                    Ok(Value::Int(depth))
                 }
                 "traces" if let Some(w) = self.walk.get() => {
                     Ok(Value::Int(i64::from(w.traces as i32)))

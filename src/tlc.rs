@@ -602,18 +602,25 @@ fn walk(
             }
         }
     }
-    if sim_file.is_some() && traces.is_none_or(|n| n == i64::MAX) {
+    let unbounded_traces = traces.is_none_or(|n| n == i64::MAX);
+    if sim_file.is_some() && unbounded_traces {
         return Err(ArgError::Tlc(
             "You need to specify a 'num' argument when using the 'file' argument.".into(),
         ));
     }
+    let per_worker = traces.unwrap_or(i64::MAX);
     Ok(Mode::Walk(Walk {
         generate,
         file: sim_file,
-        configured_traces: traces.map(|n| n.wrapping_mul(i64::from(opts.workers))),
-        traces: (traces.unwrap_or(i64::MAX).max(1) as u64)
-            .checked_mul(u64::from(opts.workers))
-            .ok_or_else(|| unsupported("simulation trace count"))?,
+        // TLC's Simulator stores Long.MAX_VALUE * workers and narrows it to Java int in createConfig
+        configured_traces: Some(per_worker.wrapping_mul(i64::from(opts.workers))),
+        traces: if unbounded_traces {
+            u64::MAX
+        } else {
+            (per_worker.max(1) as u64)
+                .checked_mul(u64::from(opts.workers))
+                .ok_or_else(|| unsupported("simulation trace count"))?
+        },
         depth: depth.unwrap_or(Depth::Steps(100)),
         seed: opts
             .seed
@@ -869,5 +876,36 @@ pub(crate) mod tests {
             Some(Path::new("snapshot"))
         );
         assert_eq!(r.features.recover.as_deref(), Some(Path::new("old")));
+    }
+
+    #[test]
+    fn unbounded_simulation_traces_do_not_overflow_multi_worker_counts() {
+        for args in [
+            &["-workers", "3", "-simulate", "-depth", "5", "S"][..],
+            &[
+                "-workers",
+                "3",
+                "-simulate",
+                "num=9223372036854775807",
+                "-depth",
+                "5",
+                "S",
+            ][..],
+        ] {
+            let r = request(args);
+            assert_eq!(
+                r.mode,
+                Mode::Walk(Walk {
+                    generate: false,
+                    traces: u64::MAX,
+                    depth: Depth::Steps(5),
+                    seed: Seed::Random,
+                    aril: 0,
+                    file: None,
+                    configured_traces: Some(i64::MAX.wrapping_mul(3)),
+                })
+            );
+            assert_eq!(i64::MAX.wrapping_mul(3) as i32, -3);
+        }
     }
 }
