@@ -612,26 +612,36 @@ fn answer(
     })
 }
 
-/// Environment variables that would steer `warpspec check` away from the recorded configuration
-const CLEAR_CHECK_ENV: [&str; 5] = [
-    "WARPSPEC_CPU_BACKEND",
-    "WARPSPEC_CUDA_BACKEND",
-    "WARPSPEC_NO_GPU",
-    "WARPSPEC_LIVE_SPILL_RAM",
-    "WARPSPEC_TIER0",
-];
+/// Match any `WARPSPEC_*` environment variable, including legacy baseline knobs and cache paths
+fn is_warpspec_env(key: &std::ffi::OsStr) -> bool {
+    key.as_encoded_bytes()
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"WARPSPEC_"))
+}
 
-fn check_command(bin: &Path, spec: &Path, cfg: &Path, config: CorpusConfig) -> Command {
+fn check_command_with_env(
+    bin: &Path,
+    spec: &Path,
+    cfg: &Path,
+    config: CorpusConfig,
+    env_keys: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("check")
         .arg(spec)
         .arg(cfg)
         .args(["--json", "--threads", &corpus::THREADS.to_string()])
         .args(config.args());
-    for key in CLEAR_CHECK_ENV {
-        cmd.env_remove(key);
+    for key in env_keys {
+        if is_warpspec_env(&key) {
+            cmd.env_remove(key);
+        }
     }
     cmd
+}
+
+fn check_command(bin: &Path, spec: &Path, cfg: &Path, config: CorpusConfig) -> Command {
+    check_command_with_env(bin, spec, cfg, config, env::vars_os().map(|(key, _)| key))
 }
 
 fn check(
@@ -1227,22 +1237,41 @@ mod tests {
 
     #[test]
     fn corpus_check_clears_backend_override_env_vars() {
-        use std::ffi::OsStr;
+        use std::ffi::{OsStr, OsString};
 
+        let inherited = [
+            "WARPSPEC_CPU_BACKEND",
+            "WARPSPEC_CUDA_BACKEND",
+            "WARPSPEC_NO_GPU",
+            "WARPSPEC_LIVE_SPILL_RAM",
+            "WARPSPEC_TIER0",
+            "WARPSPEC_TIER0_MAX_STATES",
+            "WARPSPEC_TIER0_MAX_MS",
+            "WARPSPEC_TIER0_RACE",
+            "WARPSPEC_CACHE_DIR",
+            "WARPSPEC_CACHE_MAX",
+            "WARPSPEC_CODE_CACHE_MAX",
+            "PATH",
+        ];
         for config in CorpusConfig::ALL {
-            let cmd = check_command(
+            let cmd = check_command_with_env(
                 Path::new("warpspec"),
                 Path::new("Spec.tla"),
                 Path::new("Spec.cfg"),
                 config,
+                inherited.into_iter().map(OsString::from),
             );
             let envs: Vec<_> = cmd.get_envs().collect();
-            for key in CLEAR_CHECK_ENV {
+            for key in &inherited[..inherited.len() - 1] {
                 assert!(
                     envs.contains(&(OsStr::new(key), None)),
                     "{config:?} must remove {key}"
                 );
             }
+            assert!(
+                !envs.iter().any(|(k, _)| *k == OsStr::new("PATH")),
+                "{config:?} must leave non-WARPSPEC env vars intact"
+            );
             let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
             assert!(
                 args.ends_with(config.args()),
