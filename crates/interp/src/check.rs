@@ -394,6 +394,8 @@ enum InitReplay {
     Evaluation(TlcError),
     Check {
         site: InitialSite,
+        /// Whether Pass 1 stored this state in the seen set (not pruned by CONSTRAINT)
+        stored: bool,
         fault: CheckError,
         context: Box<InitialContext>,
     },
@@ -3533,15 +3535,28 @@ enum Initial {
 }
 
 impl Initial {
-    fn failure(&self) -> Option<(InitialSite, &CheckError, Raised)> {
+    fn failure(&self) -> Option<(InitialSite, &CheckError, Raised, bool)> {
         match self {
-            Self::Raised(fault, raised) => Some((InitialSite::Admission, fault, *raised)),
-            Self::Checked(Some(Failure::Invariant(k, _, Breach::Error { message, raised }))) => {
-                Some((InitialSite::Invariant(*k), message, *raised))
+            Self::Raised(fault, raised) => Some((InitialSite::Admission, fault, *raised, false)),
+            Self::Checked(Some(Failure::Invariant(k, at, Breach::Error { message, raised }))) => {
+                Some((
+                    InitialSite::Invariant(*k),
+                    message,
+                    *raised,
+                    matches!(at, At::Kept(_)),
+                ))
             }
             Self::Checked(Some(Failure::InitPropertyError {
-                k, message, raised, ..
-            })) => Some((InitialSite::Property(*k), message, *raised)),
+                k,
+                at,
+                message,
+                raised,
+            })) => Some((
+                InitialSite::Property(*k),
+                message,
+                *raised,
+                matches!(at, At::Kept(_)),
+            )),
             _ => None,
         }
     }
@@ -3622,6 +3637,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 .find(hash, |&j| effective.same_as(&nodes[j as usize].state)),
         };
         if let Some(&j) = found {
+            if self.dfid.is_some()
+                && self.prog.plan.view.is_some()
+                && !effective.same_as(&nodes[j as usize].state)
+            {
+                return Err(Fault::unsupported(
+                    "--dfid under the cfg's VIEW merged distinct states, whose representative depends on TLC's discovery order",
+                ));
+            }
             return Ok(Admitted::Seen(j));
         }
         let state = self.pool.state(effective);
@@ -4157,7 +4180,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 // TLC prints the error and places it with a second pass over Init, whose
                 // totals it closes with, counting from 0 again. A compiled claim ends where
                 // this pass does, and the same second pass places its error
-                if let Some((site, fault, raised)) = checked.failure()
+                if let Some((site, fault, raised, stored)) = checked.failure()
                     && this.cont.as_ref().is_none_or(|c| c.is_empty())
                 {
                     let context = if raised.at_state() {
@@ -4175,6 +4198,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     replay_check = Some((
                         InitReplay::Check {
                             site,
+                            stored,
                             fault,
                             context: Box::new(context),
                         },
@@ -6093,13 +6117,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 cause,
                 InitReplay::Check {
                     site: InitialSite::Invariant(_) | InitialSite::Property(_),
+                    stored: true,
                     ..
                 }
             )
         {
             return Err(Fault::unsupported(
-                "evaluating an initial invariant or property failed under --dfid, where TLC's \
-                 second pass skips already-seen initial states and exits 0",
+                "evaluating an initial invariant or property failed on a kept state under --dfid, \
+                 where TLC's second pass skips already-seen initial states and exits 0",
             ));
         }
         let prior_level = level.len() as u64;

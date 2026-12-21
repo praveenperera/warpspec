@@ -1033,4 +1033,77 @@ fn dfid_initial_check_errors_avoid_internal_faults() {
     assert_eq!(v["result"], "stopped", "{v}");
     assert_eq!(v["error"]["reason"], "unsupported", "{v}");
     assert!(v["stats"].is_null(), "{v}");
+
+    // initial INVARIANT or PROPERTY error on a CONSTRAINT-pruned state was never stored in the
+    // fingerprint set, so TLC's second pass repeats the check and exits 75 with 1/0
+    let pruned_spec = dir.path().join("PrunedInitErr.tla");
+    std::fs::write(
+        &pruned_spec,
+        "---- MODULE PrunedInitErr ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         C == x < 0\n\
+         Inv == 1 \\div x = 0\n\
+         ====\n",
+    )
+    .unwrap();
+    for (name, extra, want_exit) in [
+        ("PrunedInv.cfg", "INVARIANT Inv\n", 75),
+        ("PrunedProp.cfg", "PROPERTY Inv\n", 75),
+        ("PrunedOnly.cfg", "", 0),
+    ] {
+        let cfg = dir.path().join(name);
+        std::fs::write(&cfg, format!("INIT Init\nNEXT Next\nCONSTRAINT C\n{extra}")).unwrap();
+        for cpu in ["auto", "interp"] {
+            let (out, v) = dfid(
+                &[
+                    pruned_spec.to_str().unwrap(),
+                    cfg.to_str().unwrap(),
+                    "--cpu-backend",
+                    cpu,
+                ],
+                3,
+            );
+            assert_eq!(out.status.code(), Some(want_exit), "{name} {cpu}: {v}");
+            assert_eq!(v["stats"]["generated"], 1, "{name} {cpu}: {v}");
+            assert_eq!(v["stats"]["distinct"], 0, "{name} {cpu}: {v}");
+        }
+    }
+}
+
+#[test]
+fn dfid_identity_view_passes_while_colliding_view_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("IdView.tla");
+    let cfg = dir.path().join("IdView.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE IdView ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 2\n\
+         Inv == x < 2\n\
+         V == x\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n").unwrap();
+
+    for cpu in ["auto", "interp"] {
+        let (out, v) = dfid(
+            &[
+                spec.to_str().unwrap(),
+                cfg.to_str().unwrap(),
+                "--cpu-backend",
+                cpu,
+            ],
+            3,
+        );
+        assert_eq!(out.status.code(), Some(0), "{cpu}: {v}");
+        assert_eq!(v["stats"]["generated"], 4, "{cpu}: {v}");
+        assert_eq!(v["stats"]["distinct"], 2, "{cpu}: {v}");
+    }
 }

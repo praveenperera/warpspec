@@ -588,7 +588,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         }
     }
 
-    /// Reject searches whose result can depend on TLC's random choice of a VIEW representative
+    /// Reject DFID requests that cannot run (liveness or invalid depth); colliding VIEWs are
+    /// refused only when distinct states actually merge
     pub fn admit_dfid(&self) -> Result<(), Stop> {
         let Some(depth) = self.prog.dfid else {
             return Ok(());
@@ -596,11 +597,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         if self.has_liveness() {
             return Err(Stop::Unsupported(
                 "--dfid does not check temporal properties; rerun with --skip-liveness".into(),
-            ));
-        }
-        if self.prog.plan.view.is_some() {
-            return Err(Stop::Unsupported(
-                "--dfid under the cfg's VIEW is not supported because TLC randomizes the discovery order".into(),
             ));
         }
         if depth.get() < 2 {
