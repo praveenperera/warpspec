@@ -842,8 +842,8 @@ pub struct CheckMessages {
     pub state_properties: Vec<String>,
     /// Number of temporal solutions, absent without temporal checking
     pub temporal: Option<usize>,
-    /// The unsplit action and its source range for a diagnostic trace
-    pub diagnostic_action: Option<Box<(String, String)>>,
+    /// Source ranges for trace captions, absent where a name covers different actions
+    pub diagnostic_actions: BTreeMap<String, Option<String>>,
     /// The exception caught while replaying the failing action or successor check
     pub evaluation: Option<Box<EvaluationDiagnostic>>,
     /// The selected liveness solution requires a warning on a stuttering loop
@@ -1892,6 +1892,12 @@ struct Stem {
     edges: Vec<claim::Occurrence>,
 }
 
+/// A matched occurrence, with the values TLC kept after fingerprinting
+struct WitnessState {
+    values: List<Value>,
+    key: StateKey,
+}
+
 impl WireReplay {
     fn stem(&self, end: &claim::ExpansionExit) -> R<Stem> {
         let h = &end.history;
@@ -1946,18 +1952,19 @@ impl WireReplay {
         )?;
         let close = usize::try_from(l.close_to).map_err(|_| mismatch())?;
         let mut ids = HashMap::new();
-        let mut states: Vec<List<Value>> = Vec::new();
+        let mut expected = Vec::new();
         let mut walk = Vec::new();
         for node in &l.nodes {
             let state = self.decode(&node.state)?;
-            let id = node_id(states.len())?;
+            let id = node_id(expected.len())?;
             walk.push(*ids.entry(node.state.as_slice()).or_insert_with(|| {
-                states.push(state.into());
+                expected.push(state);
                 id
             }));
         }
-        require(states.len() as u64 <= self.expected.distinct)?;
-        s.witness_root(l.initial as usize, &states[walk[0] as usize])?;
+        require(expected.len() as u64 <= self.expected.distinct)?;
+        let root = s.witness_root(l.initial as usize, expected.first().ok_or_else(mismatch)?)?;
+        let mut states = vec![root.values];
         let mut labels = HashMap::new();
         let mut cycle = Vec::new();
         let atoms = plan
@@ -1970,14 +1977,23 @@ impl WireReplay {
         for (i, node) in l.nodes.iter().enumerate() {
             let next = if i + 1 == walk.len() { close } else { i + 1 };
             let (a, b) = (walk[i], walk[next]);
-            let (from, to) = (&states[a as usize], &states[b as usize]);
             match &node.edge {
                 claim::Edge::Stutter {} => require(a == b)?,
                 claim::Edge::Real { occurrence } => {
-                    let label = s.witness_edge(from, to, occurrence, i as u64 + 1)?;
+                    let (label, target) = s.witness_edge(
+                        &states[a as usize],
+                        &expected[b as usize],
+                        occurrence,
+                        i as u64 + 1,
+                    )?;
+                    // a closing edge must not replace the first occurrence of an equal state
+                    if b as usize == states.len() {
+                        states.push(target.values);
+                    }
                     labels.entry((a, b)).or_insert(label);
                 }
             }
+            let (from, to) = (&states[a as usize], &states[b as usize]);
             let q = t.nodes.get(node.tableau as usize).ok_or_else(mismatch)?;
             require((i != 0 || q.init) && q.succ.contains(&(l.nodes[next].tableau as usize)))?;
             let state = Recorder::eval_state_atoms(s.m, plan, &atoms, from)?;
@@ -2035,9 +2051,16 @@ impl Search<'_, '_> {
         self.m.diameter.set(Some(self.stats.depth));
     }
 
-    fn witness_root(&self, ordinal: usize, want: &[Value]) -> R<()> {
+    // decoded values establish equality, but only the matched emission retains TLC's form
+    fn witness_state(&self, t: Succ<'_>, level: u64) -> R<WitnessState> {
+        let mut key = self.derived_key(State::Held(t), level)?;
+        let values = key.state.take().unwrap_or_else(|| t.to_list());
+        Ok(WitnessState { values, key })
+    }
+
+    fn witness_root(&self, ordinal: usize, want: &[Value]) -> R<WitnessState> {
         let mut next = vec![None; want.len()];
-        let mut found = false;
+        let mut found = None;
         let mut pos = 0;
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| {
             if pos == ordinal {
@@ -2046,7 +2069,11 @@ impl Search<'_, '_> {
                     t.iter(),
                     want,
                 )?)?;
-                found = true;
+                require(matches!(
+                    self.in_model(None, t.st(), 1, &Known::NONE)?,
+                    InModel::Kept
+                ))?;
+                found = Some(self.witness_state(t, 1)?);
                 return Ok(false);
             }
             pos += 1;
@@ -2061,13 +2088,10 @@ impl Search<'_, '_> {
             None,
         )
         .map_err(|_| mismatch())?;
-        let t = St::Full(want);
-        require(
-            found
-                && matches!(self.in_model(None, t, 1, &Known::NONE)?, InModel::Kept)
-                && self.invariants(t, 1)?.is_none()
-                && self.init_properties(t)?.is_none(),
-        )
+        let state = found.ok_or_else(mismatch)?;
+        let t = St::Full(&state.values);
+        require(self.invariants(t, 1)?.is_none() && self.init_properties(t)?.is_none())?;
+        Ok(state)
     }
 
     fn witness_edge(
@@ -2076,7 +2100,7 @@ impl Search<'_, '_> {
         want: &[Value],
         occurrence: &claim::Occurrence,
         level: u64,
-    ) -> R<Label> {
+    ) -> R<(Label, WitnessState)> {
         let mut next = vec![None; from.len()];
         let mut cursor = Cursor::default();
         let mut found = None;
@@ -2089,14 +2113,17 @@ impl Search<'_, '_> {
                 t.iter(),
                 want,
             )?)?;
+            require(matches!(
+                self.in_model(Some(from), t.st(), level + 1, known)?,
+                InModel::Kept
+            ))?;
+            let state = self.witness_state(t, level + 1)?;
+            let kept = St::Full(&state.values);
             require(
-                matches!(
-                    self.in_model(Some(from), t.st(), level + 1, known)?,
-                    InModel::Kept
-                ) && self.invariants(t.st(), level + 1)?.is_none()
-                    && self.action_properties(from, t.st(), level)?.is_none(),
+                self.invariants(kept, level + 1)?.is_none()
+                    && self.action_properties(from, kept, level)?.is_none(),
             )?;
-            found = Some(act.label());
+            found = Some((act.label(), state));
             Ok(false)
         };
         self.m.level.set(level);
@@ -2107,21 +2134,19 @@ impl Search<'_, '_> {
 
     fn witness_expansion(&mut self, stem: Stem) -> R<(Verdict, Option<Trace>)> {
         let mut parent = None;
-        for (i, state) in stem.states.into_iter().enumerate() {
-            let label = if let Some(id) = parent {
+        for (i, expected) in stem.states.into_iter().enumerate() {
+            let (label, state) = if let Some(id) = parent {
                 let from = &self.nodes[id as usize].state;
                 let occurrence = stem.edges.get(i - 1).ok_or_else(mismatch)?;
-                Some(self.witness_edge(from, &state, occurrence, i as u64)?)
+                let (label, state) = self.witness_edge(from, &expected, occurrence, i as u64)?;
+                (Some(label), state)
             } else {
-                self.witness_root(stem.ordinal, &state)?;
-                None
+                (None, self.witness_root(stem.ordinal, &expected)?)
             };
             let level = i as u64 + 1;
-            let state = state.into();
-            let raw = State::Built(&state);
-            let key = self.derived_key(raw, level)?;
+            let raw = State::Built(&state.values);
             self.room(None)?;
-            let Admitted::New(id) = self.admit(raw, key, parent, || label, level)? else {
+            let Admitted::New(id) = self.admit(raw, state.key, parent, || label, level)? else {
                 return Err(mismatch());
             };
             parent = Some(id);
@@ -2207,6 +2232,14 @@ pub(crate) struct TraceRequest {
 pub(crate) struct Finalizing {
     finalizers: Finalizers,
     done: RefCell<Option<Finalized>>,
+    interrupted: Cell<Option<PrintedPrefix>>,
+}
+
+/// The exact prefix TLC printed before a recovery error ended its walk
+#[derive(Clone, Copy)]
+struct PrintedPrefix {
+    path: usize,
+    shown: usize,
 }
 
 impl Finalizing {
@@ -2215,6 +2248,7 @@ impl Finalizing {
         Finalizing {
             finalizers,
             done: RefCell::new(None),
+            interrupted: Cell::new(None),
         }
     }
 }
@@ -2680,7 +2714,26 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         return Err(Stop::Limit(why));
     }
     let (mut verdict, trace) = r.map_err(stop)?;
-    if (matches!(
+    if prog.plan.alias.is_some()
+        && let Some(actions) = m.actions.get()
+    {
+        let mut messages = m.messages.borrow_mut();
+        for action in actions {
+            let at = prog
+                .locations
+                .get(&action.predicate().0.id())
+                .map(crate::load::SpecLoc::location);
+            messages
+                .diagnostic_actions
+                .entry(action.act.name.to_string())
+                .and_modify(|previous| {
+                    if *previous != at {
+                        *previous = None
+                    }
+                })
+                .or_insert(at);
+        }
+    } else if (matches!(
         trace.as_ref().and_then(Trace::failure),
         Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
     ) || matches!(
@@ -2691,14 +2744,10 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         }
     )) && let Some([action]) = prog.spec_info.actions.as_deref()
     {
-        let loc = &action.loc;
-        m.messages.borrow_mut().diagnostic_action = Some(Box::new((
-            action.name.clone(),
-            format!(
-                "line {}, col {} to line {}, col {} of module {}",
-                loc.begin_line, loc.begin_col, loc.end_line, loc.end_col, loc.module
-            ),
-        )));
+        m.messages
+            .borrow_mut()
+            .diagnostic_actions
+            .insert(action.name.clone(), Some(action.loc.location()));
     }
     if m.queue.get() == crate::eval::Queue::Finished && (s.live.is_some() || unreduced.is_some()) {
         return Err(Stop::Unsupported(
@@ -7440,7 +7489,21 @@ impl<'m, 'p> Search<'m, 'p> {
                     },
                     None => WitnessPlan::None,
                 };
+                let interrupted = matches!(printed, finalization::DisplayEnd::Interrupted(..));
                 let (rows, witness) = printed.into_witness(witness_plan);
+                if interrupted {
+                    let shown = rows
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Fault::Internal("missing prefix after interrupted recovery".into())
+                        })?
+                        .0
+                        .len();
+                    finalizing.interrupted.set(Some(PrintedPrefix {
+                        path: path.len(),
+                        shown,
+                    }));
+                }
                 let mut decided = decided;
                 let finalized = match witness {
                     Witness::Walk(pending) => {
@@ -8060,7 +8123,20 @@ impl<'m, 'p> Search<'m, 'p> {
     /// [`Self::render`], with `last` after `path`: the state computing it failed on,
     /// `None` where Init or Next left a variable unassigned, as TLC traces it
     fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
-        let rows: Vec<Row<'_>> = path
+        let displayed = match self.finalizing.as_ref().and_then(|f| f.interrupted.get()) {
+            None => path,
+            Some(prefix)
+                if prefix.path == path.len() && prefix.shown < prefix.path && last.is_none() =>
+            {
+                &path[..prefix.shown]
+            }
+            Some(_) => {
+                return Err(Fault::Internal(
+                    "interrupted recovery does not match the trace".into(),
+                ));
+            }
+        };
+        let rows: Vec<Row<'_>> = displayed
             .iter()
             .map(|(s, label, pruned, _)| Row {
                 vars: s.iter().map(Some).collect(),

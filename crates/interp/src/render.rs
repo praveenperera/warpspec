@@ -1,10 +1,10 @@
-//! How TLC prints what a check found: a state's variables, a record an ALIAS gives in their
-//! place, each with the runner's JSON beside TLC's text. Rendering reads a value and the run's
-//! names, and never evaluates the spec
+//! A trace row keeps TLC's text and the corresponding JSON from the same concrete values
 
 use serde_json::{Map, Value as Json};
+use warpspec_tlc_value::formats::java_format;
 
 use crate::error::{Fault, R};
+use crate::finalize::{DisplayKind, DisplayRow};
 use crate::load::Program;
 use crate::value::{Atom, Value};
 
@@ -19,26 +19,60 @@ pub struct ShownState {
     pub tla: Json,
 }
 
-/// State `s` as TLC prints it in a trace, `/\ x = 1` a line for each variable when there
-/// are several, and as the runner's JSON: each variable's value, and its TLA+ text
+/// The number of values is independent of how many of them Next assigned
+pub(crate) fn check_width(prog: &Program, width: usize) -> R<()> {
+    let expected = prog.hir.vars.len();
+    if width != expected {
+        return Err(Fault::Internal(format!(
+            "trace state has {width} values for {expected} variables"
+        )));
+    }
+    Ok(())
+}
+
+/// State variables in declaration order, including any unassigned variables
 pub(crate) fn show_state<'v>(
     prog: &Program,
-    s: impl IntoIterator<Item = Option<&'v Value>>,
+    s: impl ExactSizeIterator<Item = Option<&'v Value>>,
 ) -> R<(String, Json, Json)> {
-    let mut text = String::new();
+    check_width(prog, s.len())?;
+    let shown = render(prog, prog.hir.vars.iter().map(String::as_str).zip(s), None)?;
+    Ok((shown.text, shown.vars, shown.tla))
+}
+
+/// A record in TLC field order, with the optional format applied only to the printed fields
+pub(crate) fn show_record(prog: &Program, fields: &[(Atom, Value)]) -> R<DisplayRow> {
+    let format = fields.iter().find(|(k, _)| k.as_str() == "_format");
+    let template = match format {
+        None => None,
+        Some((_, Value::Str(s))) => Some(s.as_str()),
+        Some(_) => return Err(Fault::unsupported("ALIAS _format is not a string")),
+    };
+    let fields = fields
+        .iter()
+        .filter(|(k, _)| k.as_str() != "_format")
+        .map(|(k, v)| (k.as_str(), Some(v)));
+    Ok(DisplayRow {
+        kind: if template.is_some() {
+            DisplayKind::Formatted
+        } else {
+            DisplayKind::Record
+        },
+        shown: render(prog, fields, template)?,
+    })
+}
+
+fn render<'a, 'v>(
+    prog: &Program,
+    fields: impl Iterator<Item = (&'a str, Option<&'v Value>)>,
+    template: Option<&str>,
+) -> R<ShownState> {
     let mut vars = Map::new();
     let mut tla = Map::new();
-    let many = prog.hir.vars.len() > 1;
-    for (k, (var, v)) in prog.hir.vars.iter().zip(s).enumerate() {
-        if k > 0 {
-            text.push('\n');
-        }
-        if many {
-            text.push_str("/\\ ");
-        }
-        // TLC shows a variable Next left unassigned as null
-        let mut shown = String::new();
-        match v {
+    let mut text = String::new();
+    let mut fields = fields.peekable();
+    while let Some((name, value)) = fields.next() {
+        let shown = match value {
             Some(v) => {
                 if v.has_opaque_lazy() {
                     return Err(Fault::unsupported(
@@ -48,48 +82,28 @@ pub(crate) fn show_state<'v>(
                 if prog.replay_trace {
                     crate::value::check_replay_text(v)?;
                 }
-                v.write_tla(&mut shown);
+                v.to_string()
             }
-            None => shown.push_str("null"),
+            None => "null".into(),
+        };
+        if let Some(template) = template {
+            let line = java_format(template, &[name.to_owned(), shown.clone()]).map_err(|_| {
+                Fault::unsupported(format!("unsupported ALIAS _format {template:?}"))
+            })?;
+            text.push_str(&line);
+        } else {
+            if !vars.is_empty() {
+                text.push('\n');
+            }
+            if !vars.is_empty() || fields.peek().is_some() {
+                text.push_str("/\\ ");
+            }
+            text.push_str(name);
+            text.push_str(" = ");
+            text.push_str(&shown);
         }
-        text.push_str(var);
-        text.push_str(" = ");
-        text.push_str(&shown);
-        vars.insert(var.clone(), v.map_or(Json::Null, |v| v.to_json()));
-        tla.insert(var.clone(), Json::String(shown));
-    }
-    Ok((text, Json::Object(vars), Json::Object(tla)))
-}
-
-/// The record an ALIAS gave, printed as TLC prints it in place of a state: a line for each
-/// field, in the record's order, as it prints variables
-pub(crate) fn show_record(prog: &Program, fields: &[(Atom, Value)]) -> R<ShownState> {
-    let mut text = String::new();
-    let mut vars = Map::new();
-    let mut tla = Map::new();
-    let many = fields.len() > 1;
-    for (k, (name, v)) in fields.iter().enumerate() {
-        if k > 0 {
-            text.push('\n');
-        }
-        if many {
-            text.push_str("/\\ ");
-        }
-        if v.has_opaque_lazy() {
-            return Err(Fault::unsupported(
-                "printing an ALIAS record holding a lazy function or filter whose TLA+ text is not preserved",
-            ));
-        }
-        if prog.replay_trace {
-            crate::value::check_replay_text(v)?;
-        }
-        let mut shown = String::new();
-        v.write_tla(&mut shown);
-        text.push_str(name.as_str());
-        text.push_str(" = ");
-        text.push_str(&shown);
-        vars.insert(name.as_str().to_string(), v.to_json());
-        tla.insert(name.as_str().to_string(), Json::String(shown));
+        vars.insert(name.to_owned(), value.map_or(Json::Null, Value::to_json));
+        tla.insert(name.to_owned(), Json::String(shown));
     }
     Ok(ShownState {
         text,

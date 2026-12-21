@@ -208,7 +208,7 @@ fn lines<'a>(prints: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<String> {
 
 impl Completion {
     pub(crate) fn finished(result: warpspec_interp::FinalReport) -> Self {
-        Self::Answer(Answer::finished(result))
+        Self::Answer(Answer::Finished(Box::new(result)))
     }
     pub(crate) fn settled(report: warpspec_interp::StartupReport) -> Self {
         Self::Answer(Answer::Settled(Box::new(report)))

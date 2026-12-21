@@ -42,25 +42,42 @@ pub(super) fn number_too_big(
 }
 
 impl Answer {
-    pub(crate) fn finished(mut result: FinalReport) -> Self {
-        let r = &mut result.report;
-        if let Some(aliased) = result.finalized.alias.as_mut() {
-            // the rows move into the trace, and the name stays for the report
-            apply_alias(
-                &mut r.verdict,
-                r.trace.as_mut(),
-                std::mem::take(&mut aliased.rows),
-            );
-        }
-        Self::Finished(Box::new(result))
-    }
-
-    /// The cfg's ALIAS when the printed trace went through it
-    fn alias(&self) -> Option<&str> {
+    pub(crate) fn alias(&self) -> Option<&warpspec_interp::AliasedTrace> {
         match self {
             Self::Settled(_) => None,
-            Self::Finished(r) => r.finalized.alias.as_ref().map(|a| a.name.as_str()),
+            Self::Finished(r) => r.finalized.alias.as_ref(),
         }
+    }
+
+    fn alias_warnings(&self) -> Vec<String> {
+        use warpspec_interp::DisplayKind;
+        let Some(alias) = self.alias() else {
+            return Vec::new();
+        };
+        let reasons = [
+            (DisplayKind::NonRecord, "is no record"),
+            (DisplayKind::EvalError, "raised an evaluation error"),
+        ];
+        reasons
+            .into_iter()
+            .filter_map(|(kind, reason)| {
+                let states = alias
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.kind == kind)
+                    .map(|(i, _)| (i + 1).to_string())
+                    .collect::<Vec<_>>();
+                if states.is_empty() {
+                    return None;
+                }
+                let states = states.join(", ");
+                Some(format!(
+                    "ALIAS {} {reason} on states {states}. These states show their variables.",
+                    alias.name
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn verdict(&self) -> &Verdict {
@@ -198,41 +215,94 @@ fn closing_stats(
     Some(stats)
 }
 
-fn apply_alias(
+/// Check the whole display schedule before publishing rows or committing any writes
+fn prepare_trace(result: &mut FinalReport, json: bool) -> Result<(), Stop> {
+    let scheduled = result
+        .finalized
+        .transcript
+        .events()
+        .iter()
+        .filter(|e| matches!(e, OutputEvent::Row))
+        .count();
+    prepare_rows(
+        &mut result.report.verdict,
+        result.report.trace.as_mut(),
+        result.finalized.alias.as_ref(),
+        scheduled,
+        json,
+    )
+}
+
+fn has_counterexample(verdict: &Verdict) -> bool {
+    matches!(
+        verdict,
+        Verdict::Violated { .. }
+            | Verdict::PropertyViolated { .. }
+            | Verdict::Deadlock
+            | Verdict::LivenessViolated { .. }
+    )
+}
+
+fn prepare_rows(
     verdict: &mut Verdict,
     trace: Option<&mut Trace>,
-    rows: Vec<warpspec_interp::DisplayRow>,
-) {
-    let mut text = rows
-        .iter()
-        .map(|row| row.shown.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut rows = rows.into_iter();
-    let mut replace = |states: &mut serde_json::Value| {
-        if let Some(states) = states.as_array_mut() {
-            // the printer may have recovered only a prefix before the witness failed
-            states.truncate(rows.len());
-            for (s, row) in states.iter_mut().zip(&mut rows) {
-                s["vars"] = row.shown.vars;
-                s["tla"] = row.shown.tla;
-            }
-        }
-    };
-    if let Verdict::LivenessViolated { lasso, .. } = verdict {
-        replace(&mut lasso.json["stem"]);
-        replace(&mut lasso.json["cycle"]);
-        if lasso.cycle == 1 {
-            text.push_str(&format!("\nState {}: Stuttering", lasso.stem + 2));
-        } else if let Some(action) = lasso.back_action() {
-            text.push_str(&format!("\nBack to state {}: <{action}>", lasso.stem + 1));
-        }
-        lasso.text = text;
-    } else if let Some(t) = trace {
-        replace(&mut t.json["trace"]);
-        t.text = text;
+    alias: Option<&warpspec_interp::AliasedTrace>,
+    scheduled: usize,
+    json: bool,
+) -> Result<(), Stop> {
+    // initial evaluation diagnostics can carry a partial assignment without a state event
+    if scheduled == 0 && alias.is_none() && !has_counterexample(verdict) {
+        return Ok(());
     }
+    let invalid = || Stop::Fault("trace states and display schedule disagree".into());
+    let rows = alias.map(|a| a.checked_rows(scheduled)).transpose()?;
+    if let Verdict::LivenessViolated { lasso, .. } = verdict {
+        let stem = lasso.json["stem"].as_array().ok_or_else(invalid)?.len();
+        let cycle = lasso.json["cycle"].as_array().ok_or_else(invalid)?.len();
+        if stem as u64 != lasso.stem
+            || cycle as u64 != lasso.cycle
+            || cycle == 0
+            || scheduled != stem + cycle
+        {
+            return Err(invalid());
+        }
+        if json && let Some(rows) = rows {
+            let (first, second) = rows.split_at(stem);
+            replace_rows(&mut lasso.json["stem"], first)?;
+            replace_rows(&mut lasso.json["cycle"], second)?;
+        }
+    } else {
+        let trace = trace.ok_or_else(invalid)?;
+        let states = &mut trace.json["trace"];
+        if states.as_array().ok_or_else(invalid)?.len() != scheduled {
+            return Err(invalid());
+        }
+        if json && let Some(rows) = rows {
+            replace_rows(states, rows)?;
+        }
+    }
+    Ok(())
 }
+
+fn replace_rows(states: &mut Value, rows: &[warpspec_interp::DisplayRow]) -> Result<(), Stop> {
+    let invalid = || Stop::Fault("invalid ALIAS state".into());
+    for (state, row) in states
+        .as_array_mut()
+        .ok_or_else(invalid)?
+        .iter_mut()
+        .zip(rows)
+    {
+        let fields = state.as_object_mut().ok_or_else(invalid)?;
+        let mut raw = serde_json::Map::new();
+        for (key, shown) in [("vars", &row.shown.vars), ("tla", &row.shown.tla)] {
+            let original = fields.get_mut(key).ok_or_else(invalid)?;
+            raw.insert(key.into(), std::mem::replace(original, shown.clone()));
+        }
+        fields.insert("unaliased".into(), Value::Object(raw));
+    }
+    Ok(())
+}
+
 /// What a verdict gives the report: an answer TLC's exit is known for, or a stop with no
 /// answer where it is not
 #[derive(Debug, PartialEq, Eq)]
@@ -558,6 +628,11 @@ impl Answer {
         startup: Vec<Vec<String>>,
         effects: &super::CheckEffects,
     ) -> ExitCode {
+        if let Self::Finished(report) = &mut self
+            && let Err(error) = prepare_trace(report, output.json && !output.no_trace)
+        {
+            return stop::show(output, error, startup, None);
+        }
         let writes = match &mut self {
             Self::Settled(_) => None,
             Self::Finished(r) => Some(std::mem::take(&mut r.report.pending_writes)),
@@ -582,6 +657,18 @@ impl Answer {
             Ok(transcript) => transcript,
             Err(error) => return stop::fault(output, error, &startup),
         };
+        let trace = if output.tlc.is_none()
+            && !output.json
+            && !output.no_trace
+            && (self.alias().is_some() || has_counterexample(self.verdict()))
+        {
+            match crate::tlc::tool::check_trace(&resolved) {
+                Ok(emit) => Some(emit),
+                Err(error) => return stop::fault(output, error, &startup),
+            }
+        } else {
+            None
+        };
         if let Some(writes) = writes
             && let Err(error) = effects.commit(writes)
         {
@@ -594,7 +681,13 @@ impl Answer {
         if let Some(emit) = transcript {
             return emit();
         }
-        if output.json {
+        if let Some(emit) = trace {
+            output.emit_fallback_note();
+            for warning in self.alias_warnings() {
+                println!("Warning: {warning}");
+            }
+            emit();
+        } else if output.json {
             println!("{}", resolved.json(output));
         } else {
             resolved.text(output);
@@ -636,11 +729,8 @@ impl Resolved<'_> {
         if let Some(post) = a.post_json() {
             out["postcondition"] = post;
         }
-        if let Some(name) = a.alias() {
-            // the interpreter shows every printed state through the ALIAS, with TLC's
-            // `_ALIASEvalError` where its evaluation failed, or refuses the check, so no
-            // state prints unaliased and there is nothing to warn of
-            out["alias"] = json!({"name":name,"error":null,"warnings":[]});
+        if let Some(alias) = a.alias() {
+            out["alias"] = json!({"name":alias.name,"error":null,"warnings":a.alias_warnings()});
         }
         if let Some(s) = &self.stats {
             out["stats"] = stats(s);
@@ -733,10 +823,67 @@ mod tests {
     use super::*;
     use warpspec_abi::check_order::KeepCallStack;
     use warpspec_interp::CheckError;
-    use warpspec_interp::{
-        DisplayRow, InitStep, InitTotals, InvariantErrorAt, Lasso, NextCause, ShownState,
-        TableauError,
-    };
+    use warpspec_interp::{InitStep, InitTotals, InvariantErrorAt, NextCause, TableauError};
+
+    #[test]
+    fn trace_and_alias_must_cover_the_same_schedule() {
+        use warpspec_interp::{AliasedTrace, DisplayKind, DisplayRow, Lasso, ShownState};
+        let row = |n: u32| DisplayRow {
+            kind: DisplayKind::Record,
+            shown: ShownState {
+                text: format!("count = {n}"),
+                vars: json!({"count":n}),
+                tla: json!({"count":n.to_string()}),
+            },
+        };
+        let alias = AliasedTrace {
+            name: "Show".into(),
+            rows: vec![row(3), row(4)],
+        };
+        let raw = json!({"vars":{"x":0},"tla":{"x":"0"}});
+        for n in [1, 3] {
+            let mut trace = Trace {
+                recovery: None,
+                text: "raw".into(),
+                json: json!({"trace":vec![raw.clone();n]}),
+            };
+            let original = trace.clone();
+            for display in [None, Some(&alias)] {
+                assert!(matches!(
+                    prepare_rows(&mut Verdict::Deadlock, Some(&mut trace), display, 2, true),
+                    Err(Stop::Fault(_))
+                ));
+                assert_eq!(trace, original);
+            }
+            assert!(matches!(
+                prepare_rows(
+                    &mut Verdict::Deadlock,
+                    Some(&mut trace),
+                    Some(&alias),
+                    n,
+                    true
+                ),
+                Err(Stop::Fault(_))
+            ));
+            assert_eq!(trace, original);
+        }
+        let mut v = Verdict::LivenessViolated {
+            property: "Live".into(),
+            lasso: Lasso {
+                stem: 1,
+                cycle: 1,
+                text: "raw".into(),
+                json: json!({"stem":[raw],"cycle":[raw],"back_to":{"state":2,"action":"Stuttering"}}),
+            },
+        };
+        prepare_rows(&mut v, None, Some(&alias), 2, true).unwrap();
+        let Verdict::LivenessViolated { lasso, .. } = v else {
+            panic!()
+        };
+        assert_eq!(lasso.json["stem"][0]["vars"], json!({"count":3}));
+        assert_eq!(lasso.json["cycle"][0]["vars"], json!({"count":4}));
+        assert_eq!(lasso.json["cycle"][0]["unaliased"], raw);
+    }
 
     /// The exit a verdict answers with, which every verdict here has
     fn exit(v: &Verdict) -> u8 {
@@ -904,43 +1051,6 @@ mod tests {
         assert_eq!(
             closing_stats(&property, Some(TraceFailure::InitialProperty), init_stats),
             None
-        );
-    }
-
-    #[test]
-    fn alias_covers_the_cycle_and_only_the_recovered_prefix() {
-        let row = |n: u32| DisplayRow {
-            shown: ShownState {
-                text: format!("count = {n}"),
-                vars: json!({"count":n}),
-                tla: json!({"count":n.to_string()}),
-            },
-        };
-        let mut v = Verdict::LivenessViolated {
-            property: "Live".into(),
-            lasso: Lasso {
-                stem: 1,
-                cycle: 1,
-                text: "raw".into(),
-                json: json!({"stem":[{}],"cycle":[{}],"back_to":{"state":2,"action":"Stuttering"}}),
-            },
-        };
-        apply_alias(&mut v, None, vec![row(3), row(4)]);
-        let Verdict::LivenessViolated { lasso, .. } = v else {
-            panic!()
-        };
-        assert_eq!(lasso.json["stem"][0]["vars"], json!({"count":3}));
-        assert_eq!(lasso.json["cycle"][0]["vars"], json!({"count":4}));
-        assert_eq!(lasso.text, "count = 3\ncount = 4\nState 3: Stuttering");
-        let mut trace = Trace {
-            recovery: None,
-            text: "raw".into(),
-            json: json!({"trace":[{},{"vars":{"x":2}}]}),
-        };
-        apply_alias(&mut Verdict::Deadlock, Some(&mut trace), vec![row(1)]);
-        assert_eq!(
-            trace.json["trace"],
-            json!([{"vars":{"count":1},"tla":{"count":"1"}}])
         );
     }
 }

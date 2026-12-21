@@ -512,6 +512,7 @@ fn parse(
         return Err(unsupported("-metadir"));
     }
     let spec = path.find(&spec);
+    opts.tool_messages = tool;
     opts.generate_spec_te &= !tool
         && !opts.continue_search
         && !spec

@@ -122,7 +122,10 @@ impl CfgOp {
     pub fn op(&self) -> Option<OpId> {
         match self.target {
             CfgTarget::Definition(id) => Some(id),
-            CfgTarget::Undefined | CfgTarget::Parameterized | CfgTarget::Unclassified => None,
+            CfgTarget::Assigned
+            | CfgTarget::Undefined
+            | CfgTarget::Parameterized
+            | CfgTarget::Unclassified => None,
         }
     }
 }
@@ -136,7 +139,9 @@ pub enum CfgTarget {
     Undefined,
     /// A definition that takes arguments
     Parameterized,
-    /// A declared constant or variable, a name two modules define, one hidden from the spec or
+    /// A value assigned by the configuration to a constant or definition
+    Assigned,
+    /// A name two modules define, one hidden from the spec or
     /// one the cfg replaces by what defines nothing, which TLC looks up in ways the loader does
     /// not model
     Unclassified,

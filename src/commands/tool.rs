@@ -22,7 +22,7 @@ use warpspec_interp::{
 };
 use warpspec_interp::{CheckMessages, InitCount, InitStep, InvariantErrorAt, Replay, TableauError};
 use warpspec_syntax::cfg::ErrorKind;
-use warpspec_value::{ArithmeticFault, TlcError, TlcException};
+use warpspec_value::{TlcError, TlcException};
 
 #[derive(Clone, Copy)]
 struct Stream(bool);
@@ -307,57 +307,7 @@ impl Printer {
         self.prints(prepared.startup.constants);
         self.warnings(messages);
         self.prints(prepared.startup.assumptions);
-        for event in prepared.events {
-            match event {
-                Event::Frame(id, class, text) => s.emit(id, class, text),
-                Event::Nested {
-                    id,
-                    prefix,
-                    code,
-                    reason,
-                    suffix,
-                } => {
-                    if s.0 && code != 1000 {
-                        s.emit(id, 1, format_args!("{prefix}@!@!@STARTMSG {code}:0 @!@!@\n{reason}\n@!@!@ENDMSG {code} @!@!@{suffix}"));
-                    } else {
-                        s.emit(id, 1, format_args!("{prefix}{reason}{suffix}"));
-                    }
-                }
-                Event::Print(values) => self.prints(std::slice::from_ref(values)),
-                Event::Init(count) => s.init(count),
-                Event::Live(stats) => s.live(stats),
-                Event::LiveDone => s.live_done(),
-                Event::Row(row) => s.state(&row, messages.diagnostic_action.as_deref()),
-                Event::Stutter(n, warn) => {
-                    s.emit(2218, 4, format_args!("{n}: Stuttering"));
-                    if self.warn && warn {
-                        self.warning(2257, "The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
-                    }
-                }
-                Event::CloseLoop { target, action } if s.0 => s.emit(
-                    2122,
-                    4,
-                    format_args!("{target}: Back to state: <{action}>\n"),
-                ),
-                Event::CloseLoop { target, action } => {
-                    println!("Back to state {target}: <{action}>\n")
-                }
-                Event::Summary(stats) => {
-                    if s.0 {
-                        s.progress(stats);
-                    }
-                    s.emit(2199, 0, totals(stats));
-                    s.emit(
-                        2194,
-                        0,
-                        format_args!(
-                            "The depth of the complete state graph search is {}.",
-                            stats.depth
-                        ),
-                    );
-                }
-            }
-        }
+        s.events(prepared.events, Some(self));
         self.finish(resolved.code)
     }
 
@@ -588,7 +538,6 @@ impl<'a> PreparedTranscript<'a> {
         let mut rows = states.0.into_iter().peekable();
         let mut pending = None;
         let mut header = false;
-        let mut interrupted = false;
         for event in events {
             match event {
                 OutputEvent::Header => {
@@ -624,7 +573,6 @@ impl<'a> PreparedTranscript<'a> {
                     }
                 }
                 OutputEvent::Interrupted => {
-                    interrupted = true;
                     if let Some(error) = trace
                         .and_then(|t| t.recovery.as_ref())
                         .and_then(|r| r.rebuild_error.as_ref())
@@ -660,7 +608,6 @@ impl<'a> PreparedTranscript<'a> {
             return Err(TranscriptError::InvalidHeader);
         }
         if rows.peek().is_some()
-            && !interrupted
             && !matches!(
                 verdict,
                 Verdict::InitError {
@@ -978,18 +925,7 @@ fn check_code(message: &CheckError) -> u16 {
     }
 }
 fn fault_code(f: &TlcError) -> u16 {
-    match f {
-        TlcError::Assert(_) => 2132,
-        TlcError::Arithmetic(ArithmeticFault::DivisionByZero, _) => 2179,
-        TlcError::Arithmetic(ArithmeticFault::InvalidModulo, _) => 2169,
-        TlcError::Arithmetic(ArithmeticFault::InvalidPower, _) => 2180,
-        TlcError::EmptySequence(_) => 2184,
-        TlcError::Overflow(_) => 2178,
-        TlcError::Undefined(_) => 2280,
-        TlcError::Eval(_) | TlcError::Method(_) | TlcError::Sourced(_) | TlcError::Module(_) => {
-            1000
-        }
-    }
+    f.message_code().unwrap_or(1000)
 }
 
 impl PreparedTranscript<'_> {
@@ -1030,13 +966,108 @@ impl PreparedTranscript<'_> {
         self.emit(
             id,
             1,
-            format_args!("{kind} {name} is violated by the initial state:\n{state}\n"),
+            format_args!("{kind} {name} is violated by the initial state:\n{state}"),
         );
         Ok(())
     }
 }
 
+/// Use the same state and print schedule in a human check without TLC's startup messages
+pub(crate) fn check_trace<'a>(resolved: &'a Resolved<'_>) -> Result<impl FnOnce() + 'a, String> {
+    let a = resolved.answer;
+    let Answer::Finished(r) = a else {
+        return Err(TranscriptError::MissingRow.to_string());
+    };
+    let states = States::parse(a).ok_or_else(|| TranscriptError::InvalidRow.to_string())?;
+    let mut out = PreparedTranscript::default();
+    out.prints(&r.report.prints);
+    out.recorded(
+        Recorded {
+            verdict: a.verdict(),
+            message: &resolved.message,
+            trace: r.report.trace.as_ref(),
+            init: r.report.init_diagnostic.as_ref(),
+            warn_stuttering: false,
+            checks: a.checks(),
+            events: a.events(),
+        },
+        states,
+    )
+    .map_err(|e| e.to_string())?;
+    out.prints(&r.report.liveness_prints);
+    if let Some(why) = resolved.resolution_error() {
+        out.emit(1000, 1, why);
+    }
+    Ok(move || {
+        Stream(false).events(out.events, None);
+        if let Some(stats) = &resolved.stats {
+            println!("{}", totals(stats));
+        }
+    })
+}
+
 impl Stream {
+    fn events(self, events: Vec<Event<'_>>, printer: Option<&Printer>) {
+        let s = self;
+        for event in events {
+            match event {
+                Event::Frame(id, class, text) => s.emit(id, class, text),
+                Event::Nested {
+                    id,
+                    prefix,
+                    code,
+                    reason,
+                    suffix,
+                } => {
+                    if s.0 && code != 1000 {
+                        s.emit(id, 1, format_args!("{prefix}@!@!@STARTMSG {code}:0 @!@!@\n{reason}\n@!@!@ENDMSG {code} @!@!@{suffix}"));
+                    } else {
+                        s.emit(id, 1, format_args!("{prefix}{reason}{suffix}"));
+                    }
+                }
+                Event::Print(values) => match printer {
+                    Some(p) => p.prints(std::slice::from_ref(values)),
+                    None => println!("{}", print_text(values)),
+                },
+                Event::Init(count) => s.init(count),
+                Event::Live(stats) => s.live(stats),
+                Event::LiveDone => s.live_done(),
+                Event::Row(row) => s.state(&row, printer.is_some()),
+                Event::Stutter(n, warn) => {
+                    s.emit(2218, 4, format_args!("{n}: Stuttering"));
+                    if let Some(p) = printer
+                        && p.warn
+                        && warn
+                    {
+                        p.warning(2257, "The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
+                    }
+                }
+                Event::CloseLoop { target, action } if s.0 => s.emit(
+                    2122,
+                    4,
+                    format_args!("{target}: Back to state: <{action}>\n"),
+                ),
+                Event::CloseLoop { target, action } => {
+                    println!("Back to state {target}: <{action}>\n")
+                }
+                Event::Summary(stats) => {
+                    if s.0 {
+                        s.progress(stats);
+                    }
+                    s.emit(2199, 0, totals(stats));
+                    s.emit(
+                        2194,
+                        0,
+                        format_args!(
+                            "The depth of the complete state graph search is {}.",
+                            stats.depth
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     fn live(self, stats: &Stats) {
         self.progress(stats);
         self.emit(2192,0,format_args!("Checking temporal properties for the complete state space with {} total distinct states at ({})",stats.distinct,now()));
@@ -1077,20 +1108,19 @@ impl Stream {
         State {
             number,
             action,
+            source,
             variables,
         }: &State,
-        source: Option<&(String, String)>,
+        location: bool,
     ) {
-        if let Some((name, at)) = source
-            && action == name
-        {
+        if location && let Some(at) = source {
             self.emit(
                 2217,
                 4,
-                format_args!("{number}: <{action} {at}>\n{variables}\n"),
+                format_args!("{number}: <{action} {at}>\n{variables}"),
             );
         } else {
-            self.emit(2217, 4, format_args!("{number}: <{action}>\n{variables}\n"));
+            self.emit(2217, 4, format_args!("{number}: <{action}>\n{variables}"));
         }
     }
 }
@@ -1098,6 +1128,7 @@ impl Stream {
 struct State<'a> {
     number: u64,
     action: &'a str,
+    source: Option<&'a str>,
     variables: String,
 }
 /// The action a trace row shows: the call with its arguments where the row has one, as TLC
@@ -1111,18 +1142,43 @@ impl<'a> States<'a> {
     // read structured rows, never state boundaries inferred from user text
     fn parse(answer: &'a Answer) -> Option<Self> {
         let mut rows = Vec::new();
+        let mut displayed = answer.alias().map(|alias| alias.rows.iter());
         let mut extend = |value: &'a serde_json::Value| {
             for row in value.as_array()? {
                 let number = row["state"].as_u64()?;
                 let action = shown_action(row)?;
-                let vars = row["tla"].as_object()?;
-                let prefix = if vars.len() > 1 { "/\\ " } else { "" };
-                let variables = vars
-                    .iter()
-                    .map(|(k, v)| Some(format!("{prefix}{k} = {}", v.as_str()?)))
-                    .collect::<Option<Vec<_>>>()?
-                    .join("\n");
+                if number != rows.len() as u64 + 1 {
+                    return None;
+                }
+                let variables = if let Some(displayed) = &mut displayed {
+                    let row = displayed.next()?;
+                    let mut text = row.shown.text.clone();
+                    if !matches!(row.kind, warpspec_interp::DisplayKind::Formatted)
+                        && !text.is_empty()
+                    {
+                        text.push('\n');
+                    }
+                    text
+                } else {
+                    let vars = row["tla"].as_object()?;
+                    let prefix = if vars.len() > 1 { "/\\ " } else { "" };
+                    let mut text = String::new();
+                    for (k, v) in vars {
+                        text.push_str(&format!("{prefix}{k} = {}\n", v.as_str()?));
+                    }
+                    text
+                };
+                let source = match answer {
+                    Answer::Finished(r) => r
+                        .report
+                        .messages
+                        .diagnostic_actions
+                        .get(row["action"].as_str()?)
+                        .and_then(Option::as_deref),
+                    Answer::Settled(_) => None,
+                };
                 rows.push(State {
+                    source,
                     number,
                     action,
                     variables,
@@ -1142,6 +1198,9 @@ impl<'a> States<'a> {
             && let Some(t) = &r.report.trace
         {
             extend(&t.json["trace"])?;
+        }
+        if displayed.is_some_and(|mut rows| rows.next().is_some()) {
+            return None;
         }
         if rows.is_empty()
             && matches!(
