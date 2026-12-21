@@ -1,0 +1,42 @@
+name: Miri memory checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', '.github/workflows/miri.yml']
+  pull_request:
+    branches: [master]
+    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', '.github/workflows/miri.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  miri:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-08-21
+      CARGO_BUILD_JOBS: 4
+      RUST_TEST_THREADS: 1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Install Miri
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
+          cargo miri setup
+      - name: Check arena handles, pointers and C callbacks
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo miri test --locked -p warpspec-intern --test ffi
+          cargo miri test --locked -p warpspec-intern --lib -- gm:: compiled::
+      - name: Check ABI values, bitmaps and spill buffers
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo miri test --locked -p warpspec-abi --no-default-features --lib -- --skip effect_gate:: --skip trace_recovery::
+          cargo miri test --locked -p warpspec-store --test word_bytes
+          cargo miri test --locked -p warpspec-store --lib -- dense:: spill::tests::par_sort

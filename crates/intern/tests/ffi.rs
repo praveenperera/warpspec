@@ -201,3 +201,39 @@ fn c_helpers_build_and_operate_on_values() {
         warpspec_arena_free(a);
     }
 }
+
+#[test]
+fn borrowed_handle_slices_survive_index_replacement() {
+    use warpspec_intern::{ArenaConfig, InternArena, gm};
+
+    let arena = InternArena::with_config(ArenaConfig {
+        shard_bits: 0,
+        ..ArenaConfig::default()
+    });
+    let one = arena.intern_int(1).unwrap().raw();
+    let two = arena.intern_int(2).unwrap().raw();
+    let (seq, true) = gm::seq_of(&arena, &[two, one, two]) else {
+        panic!("sequence construction failed")
+    };
+    let (set, true) = gm::set_of(&arena, &[two, one, two]) else {
+        panic!("set construction failed")
+    };
+    let (elements, true) = gm::elems(&arena, seq) else {
+        panic!("sequence lookup failed")
+    };
+    let (members, true) = gm::members(&arena, set) else {
+        panic!("set lookup failed")
+    };
+    // one shard forces multiple index replacements while both slices stay live
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 3..=128 {
+                arena.intern_int(i).unwrap();
+            }
+        });
+        assert_eq!(members, &[one, two]);
+    });
+    assert_eq!(elements, &[two, one, two]);
+    assert_eq!(gm::seq_of(&arena, elements), (seq, true));
+    assert_eq!(gm::set_of(&arena, members), (set, true));
+}

@@ -2,6 +2,12 @@
 
 use crate::{ArithmeticFault, Fault, R};
 
+#[cfg(kani)]
+#[path = "../proofs/diagnostic.rs"]
+mod diagnostic;
+#[cfg(kani)]
+use crate::integer_diagnostic as format;
+
 /// Evaluate integer exponentiation with TLC's argument and overflow diagnostics
 pub fn power(base: i64, exponent: i64) -> R<i64> {
     if exponent < 0 {
@@ -111,3 +117,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+#[path = "../proofs/division.rs"]
+mod kani_division;

@@ -1078,3 +1078,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+#[path = "../proofs/layout.rs"]
+mod kani_layout;
