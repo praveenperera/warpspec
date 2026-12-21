@@ -2855,3 +2855,82 @@ Next == x' = FoldFunctionOnSet(Step, 0, <<1, 2>>, {1, 3})
         assert!(matches!(**end, Action::Raise(_)));
     });
 }
+
+#[test]
+fn stored_powerset_tests_require_the_original_membership_rule() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    let power = "SUBSET {1}";
+    let union = r"(SUBSET {1}) \cup {{2}}";
+    let filter = r"{s \in SUBSET {1} : s # {}}";
+    let member = r"m \notin y";
+    for (set, view, test) in [
+        (power, "x", member),
+        (power, "<<x,y>>", member),
+        (power, "", member),
+        (union, "x", member),
+        (union, "", member),
+        (power, "", r#"{"a", 2} \notin y"#),
+        (power, "x", r"~({m} \subseteq y)"),
+        (power, "x", r"{m} \cap y = {}"),
+        (power, "x", r"{m} \ y = {m}"),
+        (power, "x", r"[i \in y |-> TRUE][m]"),
+        (power, "x", r"{m} \notin SUBSET y"),
+        (filter, "x", member),
+        ("{{}, {1}}", "x", member),
+        (filter, "<<x,y>>", member),
+    ] {
+        let projection = if view.is_empty() { "x" } else { view };
+        let tla = module(
+            "StoredSet",
+            &format!(
+                r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ y' = y
+Inv == IF x = 0 THEN TRUE ELSE {test}
+V == {projection}"
+            ),
+        );
+        let mut cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n"
+            .to_owned();
+        if !view.is_empty() {
+            cfg.push_str("VIEW V\n");
+        }
+        with_input(&tla, &cfg, |input| {
+            let result = pipeline::compile(input, probe());
+            if set == "{{}, {1}}" || (set == filter && view == "<<x,y>>") {
+                result.unwrap();
+            } else {
+                let err = result.expect_err("expected a membership decline");
+                assert!(
+                    matches!(&err, LowerError::Declined(DeclineReason::IdentitySensitive { op: Some(id), .. }) if *id == op(input, "Inv")),
+                    "{set}, {view}, {test}: {err:?}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn an_initial_constraint_tests_the_filter_before_the_view_lists_it() {
+    let tla = module(
+        "FilterConstraint",
+        r"CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {s \in SUBSET {1} : s # {}}
+Next == UNCHANGED <<x,y>>
+Keep == m \notin y
+V == <<x,y>>",
+    );
+    with_input(
+        &tla,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nVIEW V\nCONSTANT m = m\n",
+        |input| {
+            assert!(
+                matches!(analyze(input, probe()), Err(DeclineReason::IdentitySensitive { op: Some(id), .. }) if id == op(input, "Keep"))
+            );
+        },
+    );
+}

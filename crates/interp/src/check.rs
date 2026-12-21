@@ -7300,7 +7300,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     });
                     // its checks read the values the walk built it from, with their sources
                     let stop = m.checking_built(sources, || {
-                        self.replayed(i, s, t, label, &Known::NONE, depth, &mut queued)
+                        self.replayed(i, step - 1, s, t, label, &Known::NONE, depth, &mut queued)
                     })?;
                     if let Some(r) = saved {
                         m.set_rng_state(r);
@@ -7337,6 +7337,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn replayed(
         &mut self,
         i: u32,
+        succ_seq: u64,
         s: &List<Value>,
         t: List<Value>,
         label: Label,

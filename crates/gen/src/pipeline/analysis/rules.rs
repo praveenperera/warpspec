@@ -781,21 +781,7 @@ impl<'p> Rules<'p> {
         } else {
             self.eval_as(b, cx, SetUse::Membership)?
                 .bind_with(|s, fs, c| {
-                    // a filter outside the projection can still test the original domain,
-                    // where TLC may raise instead of finding the candidate absent
-                    if self.input.plan.view.is_some()
-                        && matches!(
-                            fs.class,
-                            SetClass::Lazy(LazyForm::Filter) | SetClass::Unknown
-                        )
-                        && fs.listing == Listing::Unordered
-                        && fs.has_subset
-                    {
-                        return identity(
-                            at,
-                            "membership in a filter over a powerset not proven listed by VIEW",
-                        );
-                    }
+                    Self::lazy_powerset_tested(at, fs)?;
                     Self::fields_compared(at, &[fx.of_value(x), fs])?;
                     Self::unordered_tested(at, fx.holds_unordered(x) && fs.has_subset)?;
                     self.kit.member(at, x, &s, c)
@@ -814,6 +800,25 @@ impl<'p> Rules<'p> {
                  whose members it walks in that order",
             ),
             false => Ok(()),
+        }
+    }
+
+    /// A lazy powerset or a wrapper that delegates to it can reject a non-enumerable
+    /// candidate or compare its members against the base instead of the listed subsets.
+    /// Only a fingerprinted filter switches to listed membership
+    fn lazy_powerset_tested(at: &Expr, target: SetFacts) -> R<()> {
+        let converted_filter = target.class == SetClass::Lazy(LazyForm::Filter)
+            && target.listing == Listing::Canonical;
+        if target.has_subset
+            && matches!(target.class, SetClass::Lazy(_) | SetClass::Unknown)
+            && !converted_filter
+        {
+            identity(
+                at,
+                "membership in a lazy set holding a powerset whose member test differs from a listed set",
+            )
+        } else {
+            Ok(())
         }
     }
 
@@ -850,6 +855,7 @@ impl<'p> Rules<'p> {
                     .eval_as(e, cx.with_env(env.clone()), SetUse::Membership)?
                     .rescope(&caller);
                 f.bind_with(|v, facts, c| {
+                    Self::lazy_powerset_tested(at, facts)?;
                     Self::fields_compared(e, &[facts])?;
                     let has_subset = facts.has_subset;
                     Ok(self.kit.pass(c).map(|()| Tested::Whole {
@@ -1409,6 +1415,7 @@ impl<'p> Rules<'p> {
                     // the key is tested in the bound set as `\in` tests it, record fields and
                     // powerset walks alike
                     Self::fields_compared(at, &[fa.of_value(&a), fdom])?;
+                    Self::lazy_powerset_tested(at, fdom)?;
                     Self::unordered_tested(at, fa.holds_unordered(&a) && fdom.has_subset)?;
                     let (c, before) = c.split();
                     let inside = self.kit.member(at, &a, &dom, c)?;
@@ -2168,6 +2175,7 @@ impl<'p> Rules<'p> {
         };
         for &(m, t) in walks {
             if let (Some(members), Some(target)) = (facts.get(m), facts.get(t)) {
+                Self::lazy_powerset_tested(at, *target)?;
                 Self::unordered_tested(at, members.tests_unordered_in(target))?;
             }
         }

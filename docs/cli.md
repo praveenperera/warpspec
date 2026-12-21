@@ -184,6 +184,8 @@ The report never prints what the spec's `Print` calls print, writes its files or
 
 ### Counterexamples, VIEW and SYMMETRY
 
+Membership in a stored `SUBSET S` can raise an error even when membership in a list of the same subsets returns false. Including the set in a `VIEW` does not change that rule. If a compiled check cannot preserve the test, automatic selection uses the interpreter when the storage mode permits it. An explicit compiled backend stops without a verdict. A filter over the powerset can use its listed members after the state key includes the filter, but not in an initial constraint that runs before the key is built.
+
 Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, and liveness violations print the lasso's stem and cycle. Each state prints through the cfg's `ALIAS` when it names one, as TLC prints it.
 
 An ALIAS record replaces the displayed variables for that state. A non-record leaves the variables visible. A caught evaluation error also adds `_ALIASEvalError`. Later states still use the ALIAS. A string field named `_format` controls how the other fields print. An unsupported format stops the check with exit 1 and no answer.

@@ -454,3 +454,61 @@ Pair(a,b) == <<a,b>>"#;
         assert!(report["stats"].is_null() && report["trace"].is_null());
     }
 }
+
+#[test]
+fn stored_powersets_keep_their_membership_errors() {
+    let power = "SUBSET {1}";
+    let union = r"(SUBSET {1}) \cup {{2}}";
+    let member = r"m \notin y";
+    for (set, view, test, tlc_exit) in [
+        (power, "x", member, 76),
+        (power, "<<x,y>>", member, 76),
+        (power, "", member, 76),
+        (union, "x", member, 76),
+        (union, "", member, 76),
+        (power, "", r#"{"a", 2} \notin y"#, 76),
+        (power, "x", r"~({m} \subseteq y)", 76),
+        ("{{}, {1}}", "x", member, 0),
+        (r"{s \in SUBSET {1} : s # {}}", "<<x,y>>", member, 0),
+    ] {
+        let mut module = format!(
+            r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ y' = y
+Inv == IF x = 0 THEN TRUE ELSE {test}"
+        );
+        let mut cfg = "INVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m".to_owned();
+        if !view.is_empty() {
+            module.push_str(&format!("\nV == {view}"));
+            cfg.push_str("\nVIEW V");
+        }
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            let dir = tempfile::tempdir().unwrap();
+            let spill = dir.path().join("spill");
+            for extra in [
+                &[][..],
+                &["--compact", "1024"],
+                &["--spill", spill.to_str().unwrap(), "--spill-ram", "0"],
+            ] {
+                // compact and spill require a compiled search, including under auto
+                let exit = match backend {
+                    "interp" if !extra.is_empty() => 1,
+                    "interp" => tlc_exit,
+                    AUTO_COLD if extra.is_empty() => tlc_exit,
+                    _ if tlc_exit == 76 => 1,
+                    _ => 0,
+                };
+                let report = check_module(backend, &module, &cfg, exit, extra);
+                if exit == 1 {
+                    assert_eq!(report["result"], "stopped");
+                    assert_eq!(report["error"]["reason"], "unsupported");
+                    assert!(report["stats"].is_null() && report["trace"].is_null());
+                } else {
+                    assert_eq!(counts(&report), (2, 2, 2), "{report}");
+                }
+            }
+        }
+    }
+}
