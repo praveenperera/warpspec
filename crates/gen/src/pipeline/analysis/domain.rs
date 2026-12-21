@@ -120,8 +120,8 @@ pub(crate) enum Lazy {
     Int,
     /// `STRING`
     Strings,
-    /// `Seq(S)` of a finite canonical set `S`
-    SeqOf(CanonValue),
+    /// `Seq(S)` over a canonical or lazy element domain
+    SeqOf(Box<Val>),
 }
 
 /// What one evaluation yields on one path

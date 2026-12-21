@@ -1334,6 +1334,9 @@ impl Checker<'_> {
                 want("a sink call", ty, &ret)
             }
             ExprKind::Host(f, xs) => {
+                if *f == HostFn::VisitHandle && self.model && self.m.intern.is_none() {
+                    return Err("handle visitor without an arena".into());
+                }
                 // the host schedules from metadata, and the trace uses it to visit every slot
                 if self.model && !f.is_visit() && !self.runtime_covers(*f) {
                     return Err(format!("runtime metadata does not cover rt::{}", f.name()));
@@ -1343,6 +1346,9 @@ impl Checker<'_> {
                 want(&format!("rt::{}", f.name()), ty, &ret)
             }
             ExprKind::Arena(f, xs) => {
+                if self.model && self.m.intern.is_none() {
+                    return Err(format!("gm::{} without an arena", f.name()));
+                }
                 let (params, ret) = f.sig();
                 self.args(&format!("gm::{}", f.name()), xs, &params)?;
                 want(&format!("gm::{}", f.name()), ty, &ret)

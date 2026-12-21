@@ -14,6 +14,7 @@ path = "src/lib.rs"
 warpspec-abi = { workspace = true, features = ["wire"] }
 warpspec-sema.workspace = true
 warpspec-value.workspace = true
+warpspec-intern.workspace = true
 warpspec-lir = { workspace = true, features = ["runner"] }
 warpspec-trace.workspace = true
 

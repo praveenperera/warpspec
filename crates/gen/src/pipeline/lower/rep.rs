@@ -77,6 +77,8 @@ impl Kind {
 /// The values of each scalar kind the model names, in TLC's order, and the longest sequence
 /// a register holds
 pub struct Universes {
+    pub(super) seed: Option<std::cell::RefCell<super::arena::Seed>>,
+    pub(super) symmetry: bool,
     rooms: SetRooms,
     bools: Vec<CanonValue>,
     ints: Vec<CanonValue>,
@@ -97,8 +99,10 @@ impl Universes {
         layout: &LayoutPlan,
         tree: &Tree,
         sequence_room: u32,
+        names: &[String],
     ) -> Result<Self, DeclineReason> {
         let mut seen: Vec<CanonValue> = Vec::new();
+        let mut fields = std::collections::BTreeSet::new();
         let mut cap = sequence_room;
         let mut rooms = SetRooms::default();
         for var in layout
@@ -110,7 +114,7 @@ impl Universes {
             // a value a layout lists (an enumeration's members, a bitset's universe, a
             // function's keys) may hold sequences and sets the runtime must also represent
             repr_values(&var.repr, &mut |v| {
-                scalars(v, &mut seen);
+                scalars(v, &mut seen, &mut fields);
                 cap = cap.max(value_seq_cap(v));
                 rooms.constant(v);
             });
@@ -118,14 +122,19 @@ impl Universes {
             rooms.layout(&var.sort, &var.repr);
         }
         let mut seq_domains = false;
+        let mut static_sorts = Vec::new();
         visit_program(program, &mut |seen_now| match seen_now {
             Seen::Val(v, keyish) => {
                 if let CoreVal::Static(c) = v {
+                    let sort = sorts::of_value(c);
+                    if !variant_names(&sort).is_empty() {
+                        static_sorts.push(sort);
+                    }
                     cap = cap.max(value_seq_cap(c));
                     rooms.constant(c);
                     // a bare integer elsewhere (a bound, an addend) is no member of any set
                     if keyish || !matches!(c.node(), Node::Int(_)) {
-                        scalars(c, &mut seen);
+                        scalars(c, &mut seen, &mut fields);
                     }
                 }
             }
@@ -160,6 +169,7 @@ impl Universes {
                     .chain(layout.view.iter().flat_map(|v| &v.vars))
                     .map(|v| &v.sort),
             )
+            .chain(&static_sorts)
             .flat_map(variant_names)
         {
             if let Some(n) = tree.names().get(name) {
@@ -169,7 +179,23 @@ impl Universes {
                 );
             }
         }
+        let needs_arena = layout.schema.uses_intern
+            || layout.view.as_ref().is_some_and(|v| v.uses_intern)
+            || program.temps.iter().any(sorts::has_dynamic);
+        // resolved records can be compared as functions, whose keys use startup order
+        if needs_arena {
+            for key in fields {
+                if let Some(n) = tree.names().get(&key) {
+                    seen.push(
+                        tree.str(n)
+                            .map_err(|_| unsupported("unranked record key".into()))?,
+                    );
+                }
+            }
+        }
         let mut u = Universes {
+            symmetry: layout.has_symmetry,
+            seed: needs_arena.then(|| std::cell::RefCell::new(super::arena::Seed::new(names))),
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
             strs: Vec::new(),
@@ -216,6 +242,15 @@ impl Universes {
             }
         }
         Ok(u)
+    }
+
+    pub(super) fn handle(&self, value: &CanonValue) -> BuildResult<u32> {
+        self.seed
+            .as_ref()
+            .ok_or_else(|| BuildError::InvalidLayout("handle without arena".into()))?
+            .borrow_mut()
+            .value(value)
+            .map_err(|e| BuildError::InvalidLayout(e.to_string()))
     }
 
     fn values_mut(&mut self, k: Kind) -> &mut Vec<CanonValue> {
@@ -407,15 +442,22 @@ fn value_seq_cap(v: &CanonValue) -> u32 {
     }
 }
 
-/// Every scalar inside `v`, record field names aside
-fn scalars(v: &CanonValue, out: &mut Vec<CanonValue>) {
+/// Every scalar inside `v` and the field names needed to compare records
+fn scalars(
+    v: &CanonValue,
+    out: &mut Vec<CanonValue>,
+    fields: &mut std::collections::BTreeSet<String>,
+) {
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => out.push(v.clone()),
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| scalars(x, out)),
-        Node::Rec(fs) => fs.iter().for_each(|(_, x)| scalars(x, out)),
+        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| scalars(x, out, fields)),
+        Node::Rec(fs) => fs.iter().for_each(|(key, x)| {
+            fields.insert(key.as_str().to_owned());
+            scalars(x, out, fields)
+        }),
         Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
-            scalars(k, out);
-            scalars(x, out);
+            scalars(k, out, fields);
+            scalars(x, out, fields);
         }),
     }
 }
@@ -604,6 +646,7 @@ pub(super) fn index(i: usize) -> BuildResult<u32> {
 /// How a value of one sort lives in a register
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Rep {
+    Handle,
     Bool,
     Int,
     /// An index into the string or model value universe
@@ -638,7 +681,11 @@ impl Rep {
         width: &mut NodeBudget,
     ) -> Result<Rep, DeclineReason> {
         width.charge(copies)?;
+        if u.symmetry && sort.permuted_sequence() {
+            return Ok(Rep::Handle);
+        }
         Ok(match sort {
+            Sort::Dynamic => Rep::Handle,
             Sort::Bool => Rep::Bool,
             Sort::Int => Rep::Int,
             Sort::Str => Rep::Atom(Kind::Str),
@@ -721,10 +768,7 @@ impl Rep {
                 )?),
                 u.seq_cap,
             ),
-            other @ Sort::Bottom
-            | other @ Sort::Tuple(_)
-            | other @ Sort::Record(_)
-            | other @ Sort::Dynamic => {
+            other @ Sort::Bottom | other @ Sort::Tuple(_) | other @ Sort::Record(_) => {
                 return Err(unsupported(format!("a value of sort {other:?}")));
             }
         })
@@ -735,7 +779,7 @@ impl Rep {
         match self {
             Rep::Bool => Ty::Bool,
             Rep::Int => Ty::Int(Int::I64),
-            Rep::Atom(_) => Ty::Int(Int::U32),
+            Rep::Handle | Rep::Atom(_) => Ty::Int(Int::U32),
             Rep::Set(_) => Ty::Int(Int::U64),
             Rep::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| x.ty(u)).collect()),
             Rep::Variants(rows) => Ty::Tuple(
@@ -760,7 +804,7 @@ impl Rep {
         Ok(match self {
             Rep::Bool => StagedVal::bool(false),
             Rep::Int => StagedVal::i64(0),
-            Rep::Atom(_) => StagedVal::u32(0),
+            Rep::Handle | Rep::Atom(_) => StagedVal::u32(0),
             Rep::Set(_) => StagedVal::u64(0),
             Rep::Tuple(xs) => {
                 StagedVal::tuple(xs.iter().map(|x| x.zero(u)).collect::<BuildResult<_>>()?)
@@ -816,6 +860,7 @@ impl Rep {
     /// The constant in this representation, or none for an incompatible shape
     pub fn konst(&self, v: &CanonValue, u: &Universes) -> BuildResult<Option<StagedVal>> {
         Ok(match (self, v.node()) {
+            (Rep::Handle, _) => Some(StagedVal::u32(u.handle(v)?)),
             (Rep::Bool, Node::Bool(b)) => Some(StagedVal::bool(b)),
             (Rep::Int, Node::Int(i)) => Some(StagedVal::i64(i64::from(i))),
             (Rep::Atom(k), _) if Kind::of_value(v) == Some(*k) => {

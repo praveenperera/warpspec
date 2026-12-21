@@ -161,6 +161,9 @@ pub(crate) fn gpu_checks<P: crate::Purpose>(
 /// What the host needs to know about a model besides its code
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMeta {
+    /// The state or an intermediate expression needs the compiled arena
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_intern: bool,
     /// The model can test each invariant independently for continued search
     #[serde(default)]
     pub invariant_failed: bool,
@@ -721,6 +724,7 @@ impl ModelMeta {
         Self {
             name: name.to_string(),
             words: m.words as usize,
+            uses_intern: module.intern.is_some(),
             invariant_failed: module.func("invariant_failed").is_some(),
             init: m.init.clone(),
             init_generated: m.init_generated,
@@ -900,6 +904,7 @@ mod tests {
             inv_overflow: 1 << 29,
             liveness: None,
             runtime: None,
+            uses_intern: false,
             invariant_failed: false,
             pruned: Pruned::None,
             init_at: Vec::new(),

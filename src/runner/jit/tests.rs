@@ -1,6 +1,6 @@
 use super::*;
 use warpspec_cranelift::Arena;
-use warpspec_intern::{Handle, Unanswered};
+use warpspec_intern::{Handle, Unanswered, gm};
 use warpspec_lir::ir::Intern;
 use warpspec_lir::verify;
 use warpspec_trace::layout::{Lay, Map, Pos, Ty, Var};
@@ -49,6 +49,10 @@ fn invalid_handles_reject_the_whole_jit_trace_value() {
     .unwrap();
     let mut module = warpspec_gen::fixtures::width(2).into_module();
     module.intern = Some(Intern::default());
+    module.meta.layout = Some(warpspec_lir::ir::LayoutId::for_model(
+        &layout,
+        module.intern.as_ref(),
+    ));
     let module = verify(module).unwrap();
     let meta = ModelMeta::new("handles", &module, None);
     let model = JitModel::compile(&module, &meta, layout, None).unwrap();
@@ -77,7 +81,7 @@ fn invalid_handles_reject_the_whole_jit_trace_value() {
         (status, calls)
     };
     let a = model.arena().unwrap();
-    let good = u64::from(a.get().intern_bool(true).raw());
+    let good = u64::from(a.get().intern_bool(true).unwrap().raw());
     let pair = good | (good << 32);
     assert_eq!(decode([pair, pair], 1), (0, 9));
     for raw in [gm::FAILED, gm::FAILED - 1] {

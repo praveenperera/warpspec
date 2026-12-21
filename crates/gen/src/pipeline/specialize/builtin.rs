@@ -521,7 +521,13 @@ impl<'a> Spec<'a> {
     }
 
     /// `Append(s, x)` (`append`) or `s \o t`
-    fn extend(&mut self, append: bool, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn extend(
+        &mut self,
+        append: bool,
+        x: CoreVal,
+        y: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         if let (CoreVal::Static(p), CoreVal::Static(q)) = (&x, &y) {
             let r = if append {
                 ops::append::<_, OpError>(self.tree, p, q)

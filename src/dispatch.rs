@@ -91,9 +91,9 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         frontier,
         gpu_device,
         auto_ram,
-        checkpoint,
-        checkpoint_interval,
-        recover,
+        checkpoint: _,
+        checkpoint_interval: _,
+        recover: _,
         trace_limit,
         dump_dot,
         dump_states,
@@ -113,9 +113,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         (*fp128, "--fp128"),
         (*no_dense_bitmap, "--no-dense-bitmap"),
         (auto_ram.is_some(), "--auto-ram"),
-        (checkpoint.is_some(), "--checkpoint"),
-        (recover.is_some(), "--recover"),
-        (checkpoint_interval.is_some(), "--checkpoint-interval"),
         (trace_limit.is_some(), "--trace-limit"),
         (dump_dot.is_some(), "--dump-dot"),
         (dump_states.is_some(), "--dump-states"),
@@ -146,6 +143,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Err(e) => return output.replaced(&e),
     };
     let mut startup_prints = vec![];
+    if let Err(err) = output.storage.checkpoint.validate() {
+        return output.stop(Stop::Unsupported(err.to_string()));
+    }
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
@@ -200,6 +200,19 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 if output.tlc.is_some() && ready.needs_tlc_runtime() {
                     return interpret(ready, None, &mut output);
                 }
+                if output.storage.checkpoint.active() {
+                    let cpu = match r.backend {
+                        Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu,
+                        Backend::Gpu { cuda } => {
+                            return Err(eligibility::mode(
+                                cuda,
+                                "checkpoint recovery requires the CPU",
+                                &mut output,
+                            ));
+                        }
+                    };
+                    return execute(ready, cpu, bounded, r.compile, cache.as_ref(), &mut output);
+                }
                 eligibility::dispatch(
                     ready,
                     r.backend,
@@ -244,6 +257,11 @@ fn interpret(
     why: Option<String>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
+    if output.storage.checkpoint.active() {
+        return Err(Stop::Unsupported(why.unwrap_or_else(|| {
+            "checkpoint recovery requires a compiled CPU search".into()
+        })));
+    }
     output.start(why.map_or(Path::Interpreter, Path::Fallback));
     let (run, exit) = ready.search()?;
     Ok(report::Completion::finished(run.finish(exit)?))
@@ -327,7 +345,7 @@ fn execute(
         Ok(i) => i,
         Err(e) => return fallback(ready, e.to_string(), output),
     };
-    let package = match pipeline::compile(&input, opts) {
+    let mut package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
         Err(error) => match lower_decline(error)? {
             // no state exists for a runner; let the original Init walk report its exact fault
@@ -360,7 +378,7 @@ fn execute(
     let model = package
         .lir()
         .ok_or_else(|| Stop::Fault("probe in verdict search".into()))?;
-    let layout = package.layout();
+    let uses_intern = package.layout().uses_intern();
     if model.meta.view
         || model.meta.init.is_empty()
         || !model.meta.init_pruned.is_empty()
@@ -378,11 +396,24 @@ fn execute(
     };
     let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
     // a package or request the runner refuses never ran any of the model's code
-    let exit = match run(engine, &package, &request, cache, keyed.as_ref(), output) {
+    let mut exit = match run(engine, &package, &request, cache, keyed.as_ref(), output) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return fallback(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
+    output.checkpoint = exit.checkpoint().cloned();
+    if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
+        if !output.storage.checkpoint.active() || output.checkpoint.is_none() {
+            return Err(Stop::Fault("missing checkpoint evidence".into()));
+        }
+        return Ok(report::Completion::Paused);
+    }
+    if !matches!(exit.claim().outcome(), SearchExit::Stopped(_)) {
+        package
+            .install_arena(exit.take_arena().as_deref())
+            .map_err(Stop::Fault)?;
+        output.handles = uses_intern;
+    }
     let (claim, registers, seen_states) = exit.into_parts();
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
@@ -393,7 +424,7 @@ fn execute(
         if policy.permits_fallback() {
             return fallback(ready, "invariant encoding overflow".into(), output);
         }
-        return report::overflow(layout, which, path, stats_at(&claim)?);
+        return report::overflow(&package, which, path, stats_at(&claim)?);
     }
     let registers = match (registers, ready.prove_unused()) {
         (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
@@ -497,7 +528,7 @@ fn run(
             let jit = JitRun::with_image(package, request, image).map_err(Run::from)?;
             output.start(Path::Compiled(engine));
             let exit = jit
-                .search()
+                .search_with(&output.storage)
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))?;
             output.cached(used);
             Ok(exit)
@@ -510,7 +541,10 @@ fn run(
             let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
             if let Some(keyed) = keyed.filter(|k| k.keeps_runners()) {
                 let held = keyed.runner(&source).map_err(failed)?;
-                let exit = held.runner.run(&cwd).map_err(failed)?;
+                let exit = held
+                    .runner
+                    .run_with(&cwd, &output.storage)
+                    .map_err(failed)?;
                 output.cached(Some(held.code.clone()));
                 return Ok(exit);
             }
@@ -527,7 +561,7 @@ fn run(
                     Ok(exe)
                 })
                 .map_err(failed)?;
-            runner.run(&cwd).map_err(failed)
+            runner.run_with(&cwd, &output.storage).map_err(failed)
         }
     }
 }

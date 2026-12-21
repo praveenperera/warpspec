@@ -65,7 +65,9 @@ fn runner(m: &Module, shape: &SlotShape, src: &RunnerSource<'_>) -> R<EmittedRus
     // the module was lowered with may decode its states, whatever another one's width
     let lowered = (m.meta.layout)
         .ok_or("the module names no state layout for a trace to decode its states by")?;
-    if LayoutId::of(src.layout) != lowered {
+    if (src.layout.uses_intern() && m.intern.is_none())
+        || LayoutId::for_model(src.layout, m.intern.as_ref()) != lowered
+    {
         return Err("the state layout is not the one the module was lowered with".into());
     }
     if src.layout.slot_names().len() != m.meta.tlc_action_ids.len() {
@@ -922,11 +924,6 @@ impl PrunedVisit for Pending {
     }
 }
 
-fn resolve(id: u32) -> Result<Vec<Op>, DecodeError> {
-    let mut pending = Pending(Ok(Vec::new()));
-    pending.handle(id);
-    pending.0
-}
 
 fn collect(v: &mut impl Visit, decode: impl FnOnce(&mut Pending)) -> Result<(), DecodeError> {
     let mut pending = Pending(Ok(Vec::new()));

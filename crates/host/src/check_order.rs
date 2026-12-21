@@ -2583,11 +2583,12 @@ where
 /// Record admissions in generation order, not in fingerprint table order
 pub(crate) struct Discoveries<P: Spec> {
     states: Vec<P::St>,
+    pub(crate) checkpoint: Option<crate::checkpoint::Session>,
 }
 
 impl<P: Spec> Discoveries<P> {
     pub(crate) fn new() -> Self {
-        Self { states: vec![] }
+        Self { states: vec![], checkpoint: None }
     }
 
     pub(crate) fn into_words(self) -> Vec<Vec<u64>> {
@@ -2805,6 +2806,12 @@ pub(crate) fn original_search<P: Spec>(
     use crate::generated::{BuildOutcome, OrderedWalk};
     let mode = request.search.mode();
     let meta = P::meta();
+    seen.checkpoint = crate::checkpoint::Session::claim::<P>(&storage.checkpoint, request)?;
+    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
+    // recovery installs the saved arena first. A fresh run seeds here, before Init
+    if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
+        return Err(eyre!("cannot initialize the model arena: {why}"));
+    }
     let mut table = crate::explore::ClaimIndex::new::<P>(storage)?;
     let capacity = |stop| match stop {
         crate::explore::IndexStop::Error(e) => Err(e),
@@ -2957,6 +2964,84 @@ pub(crate) fn original_search<P: Spec>(
         _ => None,
     };
     table.start_level(level_end);
+    let mut widest = level_end as u64;
+    let mut generated_in = prefix.emitted;
+    if let Some(saved) = resume {
+        use color_eyre::eyre::ensure;
+        let mut level_start = 0;
+        let prior = saved.history()?;
+        ensure!(prior.roots == history.roots, "checkpoint Init differs");
+        for row in prior.rows {
+            let index = history.rows.len();
+            ensure!(
+                row.parent == index as u64 && index < level_end && row.visit == Visit::Dequeue,
+                "invalid checkpoint parent"
+            );
+            let before = seen.states.len();
+            for e in &row.emissions {
+                let candidate = &e.candidate;
+                ensure!(candidate.state.len() == P::words(), "invalid checkpoint state width");
+                let mut words = candidate.state.clone();
+                words.resize(P::W, 0);
+                let state = P::load(&words);
+                for i in 0..meta.var_names.len() {
+                    P::decode_var(&state, i)?;
+                }
+                if candidate.admission != Admission::Pruned {
+                    generated_in =
+                        generated_in.checked_add(1).ok_or_else(|| eyre!("checkpoint count overflow"))?;
+                    let restored = seen
+                        .admit(&mut table, state)
+                        .map_err(|_| eyre!("cannot restore checkpoint discovery"))?;
+                    ensure!(restored == *candidate, "inconsistent checkpoint discovery");
+                }
+            }
+            let delta = ExpansionDelta::from_visit(
+                row.emissions.len() as u64,
+                0,
+                (seen.states.len() - before) as u64,
+                VisitEnd::Settled,
+            )
+            .ok_or_else(|| eyre!("invalid checkpoint expansion"))?;
+            totals = frontier
+                .as_mut()
+                .and_then(|f| f.expand(delta))
+                .ok_or_else(|| eyre!("invalid checkpoint counters"))?;
+            history.rows.push(row);
+            if history.rows.len() == level_end {
+                level_start = level_end;
+                level_end = seen.states.len();
+                table.start_level(level_end);
+                level = level.checked_add(1).ok_or_else(|| eyre!("checkpoint depth overflow"))?;
+                widest = widest.max(totals.queue);
+            }
+        }
+        ensure!(
+            saved.tot.depth == level
+                && saved.tot.init == prefix.inserted
+                && saved.tot.distinct == totals.distinct
+                && saved.tot.gen_all == totals.generated
+                && saved.states == totals.queue
+                && totals.queue > 0
+                && history.rows.len() == level_start
+                && saved.tot.widest == widest
+                && saved.tot.gen_in == generated_in
+                && totals.diameter == level,
+            "checkpoint counters differ from the search history"
+        );
+        let mut pending = seen.states[history.rows.len()..].iter();
+        saved.read_frontier(P::W, |words| {
+            for state in words.chunks_exact(P::W) {
+                ensure!(
+                    pending.next().map(AsRef::as_ref) == Some(state),
+                    "checkpoint frontier differs from its history"
+                );
+            }
+            Ok(())
+        })?;
+        ensure!(pending.next().is_none(), "incomplete checkpoint frontier");
+    }
+    let mut boundary = true;
     let mut rows = crate::explore::OrderedRows::new::<P>(storage, mode);
     loop {
         let (index, visit) = if let Some(iterations) = &mut dfid {
@@ -2969,12 +3054,47 @@ pub(crate) fn original_search<P: Spec>(
             break;
         };
         if dfid.is_none() && index == level_end {
+            boundary = true;
             level_end = seen.states.len();
             table.start_level(level_end);
             level = level
                 .checked_add(1)
                 .ok_or_else(|| eyre!("level overflow"))?;
         }
+        if boundary && let Some(ck) = &mut seen.checkpoint {
+            use warpspec_abi::{search_counts::BfsFrontier, wire::claim::Checkpoint};
+            let current = &seen.states[index..level_end];
+            widest = widest.max(current.len() as u64);
+            let counts = crate::Totals {
+                init: prefix.inserted,
+                gen_all: totals.generated,
+                gen_in: generated_in,
+                distinct: totals.distinct,
+                depth: level,
+                widest,
+            };
+            if ck.boundary(&counts, |stage| {
+                stage.history(&history)?;
+                stage.frontier(P::W, |out| {
+                    for state in current {
+                        out.put(state.as_ref())?;
+                    }
+                    Ok(())
+                })
+            })? {
+                return Ok(SearchExit::Bfs(BfsExit::Paused(Checkpoint {
+                    sequence: ck.sequence()?,
+                    frontier: BfsFrontier {
+                        initial: prefix.emitted,
+                        generated: totals.generated,
+                        distinct: totals.distinct,
+                        width: (current.len() as u64).try_into()?,
+                        level: level.try_into()?,
+                    },
+                })));
+            }
+        }
+        boundary = false;
         if let Visit::Iteration { depth, .. } = visit { level = depth.get(); }
         if meta.runtime.is_some() {
             crate::rt::set_level(level);
@@ -3124,6 +3244,11 @@ pub(crate) fn original_search<P: Spec>(
         });
         let emitted = row.emissions.len() as u64;
         let inserted = (seen.states.len() - before) as u64;
+        if seen.checkpoint.is_some() {
+            let kept = row.emissions.iter().filter(|e| e.candidate.admission != Admission::Pruned).count();
+            generated_in =
+                generated_in.checked_add(kept as u64).ok_or_else(|| eyre!("checkpoint count overflow"))?;
+        }
         history.rows.push(row);
         let count = match walk {
             OrderedWalk::Walked(count) => count,

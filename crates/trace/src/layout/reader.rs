@@ -151,8 +151,10 @@ macro_rules! layout_types {
 }
 
 /// Why a packed value is not a state the encoder could have written
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {
+    /// The decoder descriptor cannot describe a valid state
+    Layout(String),
     /// The state does not have the declared word count
     WordCount { expected: usize, actual: usize },
     /// A bit outside all placed leaves is set
@@ -178,6 +180,17 @@ pub enum DecodeError {
     /// The model's arena has no value for this state handle
     InvalidHandle(u32),
 }
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Layout(why) => f.write_str(why),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
 
 type Decoded<T> = Result<T, DecodeError>;
 type Resolver<'a> = Option<&'a dyn Fn(u32) -> Option<Val>>;

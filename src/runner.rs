@@ -100,6 +100,8 @@ struct Envelope {
     registers: Registers,
     #[serde(deserialize_with = "object")]
     seen_states: SeenStates,
+    arena: Option<Vec<u8>>,
+    checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
 }
 
 /// Decode one complete envelope and bind its claim to the independent request
@@ -111,7 +113,10 @@ pub fn receive(expected: &Request, bytes: &[u8]) -> Result<HostExit> {
     let envelope: Envelope = serde_json::from_slice(bytes)?;
     ensure!(envelope.version == HOST_VERSION, "unsupported host version");
     let claim = ExitClaim::decode(envelope.claim.as_bytes(), expected)?;
-    HostExit::admit(claim, envelope.registers, envelope.seen_states)
+    Ok(
+        HostExit::admit(claim, envelope.registers, envelope.seen_states)?
+            .with_state(envelope.arena, envelope.checkpoint),
+    )
 }
 
 /// Apply the child decoder even to native producers

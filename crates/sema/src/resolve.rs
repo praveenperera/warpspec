@@ -1104,7 +1104,7 @@ impl<'a> Resolver<'a> {
         self.frames.pop();
         let mut group = LetGroup { defs: group };
         for d in &mut group.defs {
-            d.memo = d.params.is_empty() && !reads_beyond_values(&d.body, 0);
+            d.memo = d.memo_with(|_| false);
         }
         mk(ExprKind::Let(Box::new(group), body))
     }
@@ -1197,10 +1197,18 @@ fn count_reads(e: &Expr, depth: u32, again: bool, reads: &mut [u8]) {
     }
 }
 
+impl LetDef {
+    /// Whether a fixed current state and the given stable local bindings determine the value
+    pub fn memo_with(&self, stable: impl Fn(LocalSlot) -> bool) -> bool {
+        self.params.is_empty() && !reads_beyond_values(&self.body, 0, &stable)
+    }
+}
+
 /// Whether `e` may read a primed variable or a local that is not a plain value of a frame
 /// inside `e`, so its value can differ between two evaluations in one frame. `depth` counts
 /// the frames `e` opened around the point reached
-fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
+fn reads_beyond_values(e: &Expr, depth: u32, stable: &dyn Fn(LocalSlot) -> bool) -> bool {
+    let reads_beyond_values = |e: &Expr, depth| reads_beyond_values(e, depth, stable);
     match &e.kind {
         ExprKind::Primed(_)
         | ExprKind::Fresh(_)
@@ -1222,7 +1230,11 @@ fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
         ) => true,
         ExprKind::Builtin(BuiltinId::Java(op), _) if op.reach() != OverrideEffect::Pure => true,
         // a local of a frame outside `e` may be a lazy argument, or a LET definition
-        ExprKind::Local(s) | ExprKind::CallLocal(s, _) if s.depth >= depth => true,
+        ExprKind::Local(s) if s.depth >= depth => !stable(LocalSlot {
+            depth: s.depth - depth,
+            idx: s.idx,
+        }),
+        ExprKind::CallLocal(s, _) if s.depth >= depth => true,
         // a global operator's level is not known here
         ExprKind::Call(..) | ExprKind::OpRef(_) => true,
         ExprKind::Let(g, body) => {

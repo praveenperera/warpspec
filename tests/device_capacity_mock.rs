@@ -36,6 +36,7 @@ fn model() -> ModelMeta {
         inv_overflow: warpspec_abi::INV_OVERFLOW,
         liveness: None,
         runtime: None,
+        uses_intern: false,
         invariant_failed: false,
         pruned: Pruned::Checked(PrunedCodes {
             init: vec![],

@@ -1241,8 +1241,17 @@ pub struct LayoutId([u8; 32]);
 impl LayoutId {
     /// The identity of `layout`
     pub fn of(layout: &warpspec_trace::Layout) -> Self {
+        Self::for_model(layout, None)
+    }
+
+    /// Identity of the state layout and the arena that gives its handles meaning
+    pub fn for_model(layout: &warpspec_trace::Layout, arena: Option<&Intern>) -> Self {
         use sha2::{Digest, Sha256};
-        let bytes = serde_json::to_vec(layout).expect("a state layout serializes");
+        let bytes = match arena {
+            Some(spec) => serde_json::to_vec(&(layout, spec)),
+            None => serde_json::to_vec(layout),
+        }
+        .expect("a state layout serializes");
         Self(Sha256::digest(bytes).into())
     }
 }

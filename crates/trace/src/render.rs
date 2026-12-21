@@ -126,6 +126,17 @@ pub fn render(
     failure: &Failure,
     pruned: Option<&[Val]>,
 ) -> Result<Rendered, String> {
+    render_with(layout, path, failure, pruned, None)
+}
+
+/// Render a packed trace with the arena that produced its state words
+pub fn render_with(
+    layout: &Layout,
+    path: &Path,
+    failure: &Failure,
+    pruned: Option<&[Val]>,
+    handle: Option<&dyn Fn(u32) -> Option<Val>>,
+) -> Result<Rendered, String> {
     let n = path.states.len();
     if path.slots.len() != n.saturating_sub(1)
         || (n == 0) != matches!(path.end, End::Pruned(PrunedEnd::Init(_)))
@@ -219,7 +230,7 @@ pub fn render(
         .enumerate()
         .map(|(i, s)| {
             Ok((
-                layout.try_decode(s)?,
+                layout.try_decode_with(s, handle)?,
                 i.checked_sub(1).map(|j| path.slots[j]),
                 false,
             ))

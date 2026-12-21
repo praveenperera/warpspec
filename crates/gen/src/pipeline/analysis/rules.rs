@@ -478,13 +478,17 @@ impl<'p> Rules<'p> {
         self.record_facts(e, &f);
         if matches!(
             e.kind,
-            ExprKind::Builtin(BuiltinId::Append | BuiltinId::Concat, _)
+            ExprKind::Builtin(BuiltinId::Append | BuiltinId::Concat, _) | ExprKind::FuncCons(..)
         ) {
             let n = f.sequence_room();
             if n as usize > MEMBER_LIMIT {
                 return too_large(e, "a sequence temporary", n as usize);
             }
             self.applications.sequence_room = self.applications.sequence_room.max(n);
+            if matches!(e.kind, ExprKind::FuncCons(..)) {
+                let bound = self.applications.sequence_walks.entry(e.id()).or_default();
+                *bound = (*bound).max(n);
+            }
         }
         self.record(e, f.summary());
         Ok(f.after(before))
@@ -918,6 +922,13 @@ impl<'p> Rules<'p> {
             ExprKind::Label(x) => self.eval_as(x, cx, usage),
             ExprKind::Var(v) => {
                 match self.reads {
+                    Reads::Successor(root) if cx.target() == Target::Next => {
+                        self.applications
+                            .value_reads
+                            .entry(root)
+                            .or_default()
+                            .insert(*v);
+                    }
                     Reads::Domain(root) if cx.target() == Target::Next => {
                         self.applications
                             .domain_reads
@@ -1249,7 +1260,7 @@ impl<'p> Rules<'p> {
             return gap(at, "a LET operator used as a value");
         }
         let caller = cx.env.clone();
-        if d.memo && cx.fixed() && self.control == Control::Value {
+        if frame.stable(idx) && cx.fixed() && self.control == Control::Value {
             if let Some(m) = frame.memo(idx) {
                 return Ok(Flow::replay(&m, &cx));
             }
@@ -2336,6 +2347,9 @@ impl<'p> Rules<'p> {
                 // TLC returns the empty sequence before it looks at the test
                 AsSequence::Exact(xs) if xs.is_empty() => self.kit.tuple(at, Vec::new(), c),
                 AsSequence::Exact(xs) => {
+                    let n = u32::try_from(xs.len()).unwrap_or(u32::MAX);
+                    let bound = self.applications.sequence_walks.entry(at.id()).or_default();
+                    *bound = (*bound).max(n);
                     let applied = self.kit.apply_operand(at, &test, c);
                     applied.bind(|test, c| self.select_each(at, &xs, facts.taken(), test, c))
                 }

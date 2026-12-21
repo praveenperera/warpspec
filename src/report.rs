@@ -11,6 +11,7 @@ pub(crate) use stop::{OverflowPath, overflow, usage};
 use warpspec_interp::Stop;
 
 pub(crate) enum Completion {
+    Paused,
     RunnerFault(String),
     Answer(Answer),
     Overflow(stop::Overflow),
@@ -33,6 +34,9 @@ struct Invocation {
 pub(crate) struct Output {
     pub(crate) tlc: Option<crate::tlc::tool::Printer>,
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
+    pub(crate) storage: warpspec_host::Storage,
+    pub(crate) checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
+    pub(crate) handles: bool,
     path: Option<(Path, Instant)>,
     /// The cache entry the compiled code came from, none when the check compiled nothing or
     /// cached nothing
@@ -86,6 +90,16 @@ impl Output {
             decline: None,
             tlc: None,
             path: None,
+            handles: false,
+            storage: warpspec_host::Storage {
+                checkpoint: warpspec_host::CheckpointArgs {
+                    checkpoint: r.features.checkpoint.clone(),
+                    recover: r.features.recover.clone(),
+                    checkpoint_interval: r.features.checkpoint_interval,
+                },
+                ..Default::default()
+            },
+            checkpoint: None,
             cache: None,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
@@ -114,6 +128,15 @@ impl Output {
         effects: &CheckEffects,
     ) -> ExitCode {
         match run {
+            Ok(Completion::Paused) => {
+                let out = self.envelope("paused", 3, &startup);
+                if self.json {
+                    println!("{out}");
+                } else if let Some(c) = &self.checkpoint {
+                    println!("Search paused. Checkpoint saved in {}", c.dir.as_str());
+                }
+                ExitCode::from(3)
+            }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::Answer(answer)) => answer.settle(&self, startup, effects),
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, startup),
@@ -156,11 +179,20 @@ impl Output {
             "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
             "total_s":self.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
         });
+        if result != "stopped" {
+            out["checkpoint"] = json!(self.checkpoint);
+        }
         if let Some(r) = &self.request {
             out["spec"] = json!(r.spec);
             out["cfg"] = json!(r.cfg);
             out["mode"] = json!(r.mode);
             out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
+            if self.handles {
+                out["notes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("Interned values are held as handles"));
+            }
             if let Some(decline) = self.decline.as_ref().filter(|d| d.is_fallback()) {
                 out["notes"]
                     .as_array_mut()

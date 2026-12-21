@@ -528,9 +528,9 @@ impl InternArena {
         (hash, model)
     }
 
-    /// `TRUE` or `FALSE`, or [`Handle::FAILED`] if the model could not seed the arena
-    pub fn intern_bool(&self, b: bool) -> Handle {
-        if b { self.consts.tru } else { self.consts.fls }
+    /// `TRUE` or `FALSE`, or a resource stop if the arena failed to seed
+    pub fn intern_bool(&self, b: bool) -> Rt<Handle> {
+        Ok(self.make_bool(b)?)
     }
 
     /// An integer, refused outside TLC's 32-bit range

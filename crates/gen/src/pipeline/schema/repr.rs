@@ -308,26 +308,18 @@ fn count(n: usize) -> u32 {
         .unwrap_or(OPEN_LEN)
 }
 
-/// Whether a value of this sort and these bounds has no packed shape anywhere inside it
-fn dynamic(sort: &Sort, bounds: &Bounds) -> bool {
-    match (sort, bounds) {
-        (Sort::Dynamic, _) | (_, Bounds::Dynamic) => true,
-        (Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(_)) => false,
-        (Sort::Str | Sort::Model, _) => true,
-        (Sort::Set(s), Bounds::SetCap { elem, .. })
-        | (Sort::Seq(s), Bounds::SeqLen { elem, .. }) => dynamic(s, elem),
-        (Sort::Tuple(ss), Bounds::Tuple(bs)) => {
-            ss.len() != bs.len() || ss.iter().zip(bs).any(|(s, b)| dynamic(s, b))
+impl VarRepr {
+    /// Whether any scalar leaf holds a handle, including inactive slots
+    pub fn uses_intern(&self) -> bool {
+        match self {
+            Self::Interned => true,
+            Self::Tuple(xs) => xs.iter().any(Self::uses_intern),
+            Self::Record(fs) => fs.iter().any(|(_, f)| f.uses_intern()),
+            Self::Function { range: elem, .. }
+            | Self::SparseSet { elem, .. }
+            | Self::Seq { elem, .. } => elem.uses_intern(),
+            Self::Bool | Self::Int { .. } | Self::Enum { .. } | Self::BitSet { .. } => false,
         }
-        (Sort::Record(ss), Bounds::Record(bs)) => {
-            ss.len() != bs.len() || ss.iter().zip(bs).any(|((_, s), (_, b))| dynamic(s, b))
-        }
-        (Sort::Function { range, .. }, Bounds::Tuple(bs)) => match bs.as_slice() {
-            [Bounds::FiniteDomain(_), r] => dynamic(range, r),
-            _ => true,
-        },
-        (Sort::Bottom | Sort::Bool | Sort::Int, _) => false,
-        _ => true,
     }
 }
 
@@ -340,16 +332,17 @@ pub(crate) fn repr_of(
     tree: &Tree,
     var: Option<VarId>,
 ) -> Result<(VarRepr, Width), DeclineReason> {
-    if dynamic(sort, bounds) {
+    let interned = || {
         if input.request.target().is_gpu() {
-            return Err(DeclineReason::LayoutLimit {
-                var,
-                why: "a value with no packed shape needs the CPU's interned arena".into(),
+            return Err(DeclineReason::InternedHandle {
+                variable: var.map(|v| (v, input.program.var_name(v).to_owned())),
             });
         }
-        return Ok((VarRepr::Interned, Width::new(HANDLE_BITS)));
-    }
+        Ok((VarRepr::Interned, Width::new(HANDLE_BITS)))
+    };
     match (sort, bounds) {
+        (_, Bounds::Dynamic) => interned(),
+        _ if input.plan.symmetry.is_some() && sort.permuted_sequence() => interned(),
         (Sort::Bottom, _) => Ok((
             VarRepr::Enum {
                 values: Vec::new(),
@@ -425,7 +418,7 @@ pub(crate) fn repr_of(
                 w,
             ))
         }
-        (Sort::Tuple(ss), Bounds::Tuple(bs)) => {
+        (Sort::Tuple(ss), Bounds::Tuple(bs)) if ss.len() == bs.len() => {
             let mut parts = Vec::with_capacity(ss.len());
             let mut w = Width::ZERO;
             for (s, b) in ss.iter().zip(bs) {
@@ -435,7 +428,7 @@ pub(crate) fn repr_of(
             }
             Ok((VarRepr::Tuple(parts), w))
         }
-        (Sort::Record(ss), Bounds::Record(bs)) => {
+        (Sort::Record(ss), Bounds::Record(bs)) if ss.keys().eq(bs.keys()) => {
             let mut parts = Vec::with_capacity(ss.len());
             let mut w = Width::ZERO;
             for ((name, s), (_, b)) in ss.iter().zip(bs) {
@@ -457,9 +450,9 @@ pub(crate) fn repr_of(
                     rw.try_mul(n, var)?,
                 ))
             }
-            _ => Ok((VarRepr::Interned, Width::new(HANDLE_BITS))),
+            _ => interned(),
         },
-        _ => Ok((VarRepr::Interned, Width::new(HANDLE_BITS))),
+        _ => interned(),
     }
 }
 

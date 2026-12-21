@@ -163,6 +163,7 @@ pub(crate) enum Memo {
 }
 
 struct Frame<'p> {
+    stable: Vec<bool>,
     slots: Vec<Binding<'p>>,
     parent: Env<'p>,
     memo: RefCell<Vec<Option<Rc<Vec<Memo>>>>>,
@@ -176,7 +177,26 @@ impl<'p> Env<'p> {
     /// These frames with one more holding `slots`
     pub fn push(&self, slots: Vec<Binding<'p>>) -> Env<'p> {
         let n = slots.len();
+        let stable = slots
+            .iter()
+            .map(|b| match b {
+                Binding::Val(..) => true,
+                Binding::Def { group, idx } => {
+                    let def = &group.defs[*idx];
+                    def.memo
+                        || def.memo_with(|s| {
+                            let Some(depth) = s.depth.checked_sub(1) else {
+                                return false;
+                            };
+                            self.lookup(LocalSlot { depth, idx: s.idx })
+                                .is_some_and(|(_, env)| env.stable(s.idx as usize))
+                        })
+                }
+                Binding::Deferred { .. } | Binding::Op(_) => false,
+            })
+            .collect();
         Env(Some(Rc::new(Frame {
+            stable,
             slots,
             parent: self.clone(),
             memo: RefCell::new(vec![None; n]),
@@ -192,6 +212,13 @@ impl<'p> Env<'p> {
         }
         let b = at.0.as_ref()?.slots.get(s.idx as usize)?.clone();
         Some((b, at))
+    }
+
+    /// This binding sees only the fixed current state and enclosing stable bindings
+    pub fn stable(&self, idx: usize) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|f| f.stable.get(idx) == Some(&true))
     }
 
     /// The kept value of slot `idx` of the innermost frame
@@ -1705,11 +1732,16 @@ impl<'a> Kit<'a> {
                 identity(at, "tests membership of a set TLC holds unconverted")
             }
             (Lazy::SeqOf(s), Val::Seq { elem, .. }) => {
-                if let Some(e) = elem
-                    && let Node::Set(ms) = s.node()
-                {
-                    for m in ms {
-                        self.comparable_with(at, e, m)?;
+                if let Some(e) = elem {
+                    for value in e.choices() {
+                        let cases = self.member(at, &value, s, cx.clone())?;
+                        if cases
+                            .0
+                            .iter()
+                            .any(|case| !matches!(case, Outcome::Return(..)))
+                        {
+                            return gap(at, "sequence membership can fail on an element");
+                        }
                     }
                 }
                 Ok(self.either(true, true, cx))
@@ -1735,18 +1767,18 @@ impl<'a> Kit<'a> {
             }
             (Lazy::SeqOf(s), Node::Seq(xs)) => {
                 let mut all = true;
+                let element = Tested::Whole {
+                    set: (**s).clone(),
+                    has_subset: false,
+                };
                 for e in xs {
-                    match ops::mem::<_, OpError>(self.tree, e, s) {
-                        Ok(true) => {}
-                        // TLC stops at the first element outside S
-                        Ok(false) => {
+                    match self.holds(at, e, &element)? {
+                        Some(true) => {}
+                        Some(false) => {
                             all = false;
                             break;
                         }
-                        Err(err) => match op_failed(at, err) {
-                            Failed::Fault => return Ok(None),
-                            Failed::Halt(h) => return Err(h),
-                        },
+                        None => return Ok(None),
                     }
                 }
                 Some(all)
@@ -3143,7 +3175,7 @@ impl<'a> Kit<'a> {
     pub fn seq_set<'p>(&self, at: &Expr, s: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match s {
             Val::Canon(c) => match c.node() {
-                Node::Set(_) => Ok(Flow::val(Val::Lazy(Lazy::SeqOf(c.clone())), cx)
+                Node::Set(_) => Ok(Flow::val(Val::Lazy(Lazy::SeqOf(Box::new(s.clone()))), cx)
                     .with_facts(|_| SetFacts::infinite(None))),
                 Node::Bool(_)
                 | Node::Int(_)
@@ -3153,7 +3185,9 @@ impl<'a> Kit<'a> {
                 | Node::Rec(_)
                 | Node::Fun(_) => gap(at, "Seq of a value that is no set"),
             },
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => {
+            Val::Lazy(_) => Ok(Flow::val(Val::Lazy(Lazy::SeqOf(Box::new(s.clone()))), cx)
+                .with_facts(|_| SetFacts::infinite(None))),
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
                 gap(at, "Seq of a set not held exactly")
             }
         }

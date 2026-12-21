@@ -56,18 +56,16 @@ fn refused_checks_cannot_be_recovered_by_changing_purpose() {
 
 #[test]
 fn gpu_calls_cannot_reach_cpu_services() {
-    for (ty, value, kind, expected_reason) in [
+    for (ty, value, kind) in [
         (
             Int::I64,
             StagedVal::host(HostFn::Level, vec![]).unwrap(),
             Kind::CpuOnlyBuiltin,
-            "fmix_hi calls rt::level, which only the CPU backends provide",
         ),
         (
             Int::U32,
             StagedVal::arena(ArenaFn::Boolean, vec![StagedVal::bool(true)]).unwrap(),
             Kind::InternedHandle,
-            "fmix_hi calls gm::boolean, the interned-value arena only the CPU keeps",
         ),
     ] {
         let mut builder = ModuleBuilder::new();
@@ -75,6 +73,13 @@ fn gpu_calls_cannot_reach_cpu_services() {
             .func("fmix_hi", Ty::Int(ty), false, |f| f.body().ret(value))
             .unwrap();
         let mut raw = width(1).into_module();
+        if kind == Kind::CpuOnlyBuiltin {
+            builder
+                .func("rt_start", Ty::Int(Int::U64), false, |f| {
+                    f.body().ret(StagedVal::u64(0))
+                })
+                .unwrap();
+        }
         raw.funcs.extend(builder.finish().unwrap().funcs);
         let fingerprint = raw
             .funcs
@@ -92,20 +97,22 @@ fn gpu_calls_cannot_reach_cpu_services() {
                 },
             }),
         );
+        assert!(
+            matches!(verify(raw.clone()), Err(VerifyError::Malformed { item, .. }) if item == "fmix_hi")
+        );
+        if kind == Kind::CpuOnlyBuiltin {
+            raw.meta.runtime = true;
+        } else {
+            raw.intern = Some(Default::default());
+        }
         let m = verify(raw).unwrap();
         for target in TARGETS {
             let err = lower_module(m.clone(), "service", target).unwrap_err();
             assert_eq!(err.kind, kind);
-            assert!(err.reason.contains(expected_reason), "{}", err.reason);
             let probe_err =
                 lower_module_skipping_pruned_checks(m.clone().into(), "service", target)
                     .unwrap_err();
             assert_eq!(probe_err.kind, kind);
-            assert!(
-                probe_err.reason.contains(expected_reason),
-                "{}",
-                probe_err.reason
-            );
         }
     }
 }

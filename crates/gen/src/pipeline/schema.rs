@@ -28,9 +28,9 @@ use warpspec_value::canon::Tree;
 pub use self::repr::{OPEN_LEN, Placement, Position, placement};
 use crate::pipeline::analysis::{Cover, Solved};
 #[cfg(feature = "fixtures")]
-use crate::pipeline::types::{Bounds, Sort};
+use crate::pipeline::types::{Bounds, Sort, VarRepr};
 use crate::pipeline::types::{
-    CompileOptions, DeclineReason, LayoutPlan, StateSchema, VarLayout, VarRepr, Width,
+    CompileOptions, DeclineReason, LayoutPlan, StateSchema, VarLayout, Width,
 };
 
 /// The name of the layout slot a VIEW's value occupies
@@ -296,7 +296,7 @@ impl VarLayout {
 }
 
 fn pack(vars: Vec<VarLayout>, total_bits: Width) -> StateSchema {
-    let uses_intern = vars.iter().any(|v| v.repr == VarRepr::Interned);
+    let uses_intern = vars.iter().any(|v| v.repr.uses_intern());
     StateSchema {
         // a state of only zero-bit variables still has a word to hash and store
         state_words: total_bits.words_u64().max(1),

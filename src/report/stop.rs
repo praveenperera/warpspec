@@ -223,17 +223,19 @@ pub(crate) struct OverflowPath<'a> {
 /// The stop of a run whose invariant `which` left the compiled encoding along `path`, with the
 /// compiled search's counts at that point, rendered through the package's `layout`
 pub(crate) fn overflow(
-    layout: &warpspec_trace::Layout,
+    package: &warpspec_gen::pipeline::CompiledPackage,
     which: &warpspec_abi::wire::claim::Check,
     path: OverflowPath<'_>,
     mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
-    use warpspec_trace::{End, Failure, InvKind, Path, render};
+    use warpspec_trace::{End, Failure, InvKind, Path, render::render_with};
+    let layout = package.layout();
+    let resolve = |id| package.resolve_handle(id);
     let undecodable = |e: String| Stop::Fault(format!("decode the overflow trace: {e}"));
     let (end, values) = match path.pruned {
         Some((end, state)) => {
             let values = layout
-                .try_decode(&state)
+                .try_decode_with(&state, Some(&resolve))
                 .map_err(undecodable)?
                 .into_iter()
                 .map(|(_, v)| v)
@@ -262,7 +264,8 @@ pub(crate) fn overflow(
     if path.len() == 1 {
         stats.init = None;
     }
-    let rendered = render(layout, &path, &failure, values.as_deref()).map_err(Stop::Fault)?;
+    let rendered = render_with(layout, &path, &failure, values.as_deref(), Some(&resolve))
+        .map_err(Stop::Fault)?;
     Ok(super::Completion::Overflow(Overflow {
         name,
         stats,

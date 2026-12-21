@@ -1547,13 +1547,26 @@ fn main() {{
         .unwrap();
     let handle_fn = handle_mb.finish().unwrap().funcs.pop().unwrap();
     let mut with_handle = m.clone();
+    with_handle.intern = Some(warpspec_lir::ir::Intern {
+        order: vec![],
+        seed: vec![],
+        seed_strs: vec![],
+        lazies: vec![],
+        perms: vec![],
+    });
     with_handle.pruned_trace = Some(Ok(warpspec_lir::ir::PrunedTrace {
         funcs: vec![handle_fn],
         strings: vec![],
         init: vec![],
     }));
-    let emitted_handle = emit_rust_with(&verified(with_handle.clone()), &RustOptions::default())
-        .expect("emit handle");
+    let emitted_handle = emit_rust_with(
+        &verified(with_handle.clone()),
+        &RustOptions {
+            allow_omitted_intern: true,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit handle");
     assert!(emitted_handle.features.uses_pruned_trace);
     assert_eq!(emitted_handle.features.widest_int, 128);
     assert!(
@@ -2486,8 +2499,8 @@ fn invalid_handles_reject_the_whole_rustc_trace_value() {
         })
         .unwrap();
     let mut m = base.module.into_module();
-    m.meta.layout = Some(LayoutId::of(&layout));
     m.intern = Some(Intern::default());
+    m.meta.layout = Some(LayoutId::for_model(&layout, m.intern.as_ref()));
     m.pruned_trace = Some(Ok(PrunedTrace {
         funcs: decoder.finish().unwrap().funcs,
         strings: vec![],

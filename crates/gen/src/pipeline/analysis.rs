@@ -64,6 +64,11 @@ use crate::pipeline::types::{
 };
 
 impl Sort {
+    /// A sequence whose symmetry images must permute every model atom
+    pub(super) fn permuted_sequence(&self) -> bool {
+        matches!(self, Self::Seq(e) if **e == Self::Model || e.permuted_sequence())
+    }
+
     /// Whether a value stored in this layout is an applicable, built function
     pub(super) fn is_function(&self) -> bool {
         matches!(
@@ -324,6 +329,8 @@ pub enum Selection<'p> {
 /// Entry and application facts are separate from the joined effect summary
 #[derive(Default)]
 pub(super) struct Applications<'p> {
+    /// Maximum number of elements reached by each eager sequence walk
+    pub(super) sequence_walks: HashMap<ExprId, u32>,
     /// Longest intermediate sequence reached by an append or concatenation
     pub(super) sequence_room: u32,
     /// How TLC holds the set each expression evaluates to and what building it charges,
@@ -340,6 +347,8 @@ pub(super) struct Applications<'p> {
     pub(super) constrained_sequences: BTreeSet<VarId>,
     /// Current-state reads needed to enumerate a domain, by action root
     pub(super) domain_reads: HashMap<ExprId, BTreeSet<VarId>>,
+    /// Variables whose current values a successor action reads
+    pub(super) value_reads: HashMap<ExprId, BTreeSet<VarId>>,
     sites: HashMap<(ExprId, Entry), Application<'p>>,
     domains: HashMap<OpId, CanonValue>,
     pub(super) operators: HashMap<ExprId, OperatorSource<'p>>,
@@ -678,7 +687,7 @@ impl<'a> PreparedPlan<'a> {
         roots.extend(&plan.constraints);
         roots.extend(&plan.action_constraints);
         roots.extend(&plan.view);
-        roots.extend(&plan.symmetry);
+        // startup supplies the evaluated group, only ordinary reads need the definition
         roots.extend(&plan.fairness);
         roots
     }
@@ -939,11 +948,6 @@ pub fn analyze<'i, 's>(
     unsupported(input, &graph)?;
     admission(input, &graph)?;
     let search = prepared.admit()?;
-    if plan.symmetry.is_some() {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "SYMMETRY keeps permuted states the analysis does not follow".into(),
-        });
-    }
 
     let sccs = graph.sccs();
     let mut op_recursion = vec![RecursionKind::NonRecursive; input.program.ops.len()];

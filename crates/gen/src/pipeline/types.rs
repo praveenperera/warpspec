@@ -134,6 +134,8 @@ pub enum DeclineReason {
     UnsupportedEffect { op: Option<OpId>, why: String },
     /// A recursive operator cycle cannot be compiled cleanly within static or loop bounds
     UnboundedRecursion { scc: Vec<OpId>, why: String },
+    /// The device cannot resolve a handle held by this state variable or temporary
+    InternedHandle { variable: Option<(VarId, String)> },
     /// State or field encoding exceeds checked bit-width or word limits
     LayoutLimit { var: Option<VarId>, why: String },
     /// A limit of the engine, not of TLC, stopped evaluation at compile time, such as a value
@@ -191,6 +193,13 @@ impl fmt::Display for DeclineReason {
             }
             Self::UnsupportedEffect { why, .. } => write!(f, "unsupported effect: {why}"),
             Self::UnboundedRecursion { why, .. } => write!(f, "unbounded recursion: {why}"),
+            Self::InternedHandle { variable } => match variable {
+                Some((_, name)) => write!(
+                    f,
+                    "variable `{name}` holds handles into the interned-value arena"
+                ),
+                None => f.write_str("a temporary needs the CPU's interned-value arena"),
+            },
             Self::LayoutLimit { why, .. } => write!(f, "layout limit: {why}"),
             Self::ResourceLimit { stop, .. } => write!(f, "resource limit: {stop}"),
             Self::UnboundedSet {
@@ -691,7 +700,18 @@ pub struct CompiledPackage {
     request: CompileRequest,
     plan: LayoutPlan,
     decoder: Layout,
+    arena: Option<std::sync::Arc<RunArena>>,
 }
+
+struct RunArena(warpspec_intern::gm::Model);
+
+impl std::fmt::Debug for RunArena {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunArena")
+    }
+}
+
+warpspec_intern::arena_reader!(arena_val, Val, '_, str::to_owned);
 
 impl CompiledPackage {
     /// The package of `artifact`, compiled for `request`, whose states pack by `plan`; an
@@ -720,8 +740,10 @@ impl CompiledPackage {
                 "the module calls the checker's runtime, and its request grants no effects".into(),
             ));
         }
-        let layout_id = LayoutId::of(&decoder);
-        if !module.meta.optimized
+        let layout_id = LayoutId::for_model(&decoder, module.intern.as_ref());
+        if (decoder.uses_intern() && module.intern.is_none())
+            || decoder.uses_intern() != plan.schema.uses_intern
+            || !module.meta.optimized
             || module.meta.layout != Some(layout_id)
             || module.meta.words != decoder.words() as u64
             || module.meta.words != plan.schema.state_words
@@ -748,10 +770,35 @@ impl CompiledPackage {
             startup,
             artifact_id,
             decoder,
+            arena: None,
             artifact,
             request,
             plan,
         })
+    }
+
+    /// Resolve a handle only against the installed arena of this run
+    pub fn resolve_handle(&self, id: u32) -> Option<Val> {
+        arena_val(self.arena.as_ref()?.0.get(), id).ok()
+    }
+
+    /// Bind this run's state words to the original seed and the exact arena extension
+    pub fn install_arena(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
+        match (self.lir().and_then(|m| m.intern.as_ref()), bytes) {
+            (None, None) => Ok(()),
+            (Some(seed), Some(bytes)) if self.arena.is_none() => {
+                let model = warpspec_intern::gm::Model::new(
+                    seed.order.clone(),
+                    seed.seed.clone(),
+                    seed.seed_strs.clone(),
+                    Default::default(),
+                );
+                model.install(bytes).map_err(|e| e.to_string())?;
+                self.arena = Some(std::sync::Arc::new(RunArena(model)));
+                Ok(())
+            }
+            _ => Err("runner arena does not match the compiled model".into()),
+        }
     }
 
     /// Canonical module name from startup
@@ -820,7 +867,7 @@ impl PackedModel for CompiledPackage {
     }
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
         self.layout()
-            .try_decode(state)?
+            .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?
             .into_iter()
             .map(|(_, v)| canon(v, tree))
             .collect()

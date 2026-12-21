@@ -30,6 +30,39 @@ pub struct Layout {
     masks: std::collections::BTreeMap<usize, u64>,
 }
 
+impl Ty {
+    fn uses_intern(&self) -> bool {
+        match self {
+            Self::Handle => true,
+            Self::Seq { elem, .. } => elem.uses_intern(),
+            Self::Var { fields, .. } => fields.iter().any(|f| f.ty.uses_intern()),
+            Self::Dom(d) => d.val.ty.uses_intern(),
+            Self::Map(m) => m.members().any(|f| f.ty.uses_intern()),
+            Self::Int { .. }
+            | Self::Bool
+            | Self::Range { .. }
+            | Self::Enum { .. }
+            | Self::Set { .. } => false,
+        }
+    }
+}
+
+impl Lay {
+    fn uses_intern(&self) -> bool {
+        match self {
+            Self::Leaf { ty, .. } | Self::Wide { ty, .. } | Self::Sparse { ty, .. } => {
+                ty.uses_intern()
+            }
+            Self::Dom { dom, .. } => dom.val.uses_intern(),
+            Self::Map(m) => m.members().any(Lay::uses_intern),
+            Self::Sequence { elems, .. } | Self::Members { elems, .. } => {
+                elems.iter().any(Lay::uses_intern)
+            }
+            Self::Set { .. } => false,
+        }
+    }
+}
+
 impl Pos {
     fn mask(&self) -> u64 {
         if self.width == 0 {
@@ -50,9 +83,9 @@ struct Unchecked {
 }
 
 impl TryFrom<Unchecked> for Layout {
-    type Error = String;
+    type Error = DecodeError;
 
-    fn try_from(u: Unchecked) -> Result<Self, String> {
+    fn try_from(u: Unchecked) -> Result<Self, DecodeError> {
         Layout::new(u.words, u.vars, u.slots, u.univs)
     }
 }
@@ -64,6 +97,15 @@ const MAX_SEQ_LEN: u64 = 1 << 16;
 impl Layout {
     /// A layout of `words`-word states, refused when a position or universe falls outside it
     pub fn new(
+        words: usize,
+        vars: Vec<Var>,
+        slots: Vec<String>,
+        univs: Vec<Vec<Val>>,
+    ) -> Result<Self, DecodeError> {
+        Self::checked(words, vars, slots, univs).map_err(DecodeError::Layout)
+    }
+
+    fn checked(
         words: usize,
         vars: Vec<Var>,
         slots: Vec<String>,
@@ -238,7 +280,8 @@ impl Layout {
             _ => Err(format!("{what} needs more than 128 bits")),
         };
         match ty {
-            Ty::Int { .. } | Ty::Bool | Ty::Handle => Ok(()),
+            Ty::Int { .. } | Ty::Bool => Ok(()),
+            Ty::Handle => fits("an arena handle", Some(32)),
             Ty::Range { lo, hi } => {
                 if lo <= hi {
                     Ok(())
@@ -323,6 +366,11 @@ impl Layout {
         }
     }
 
+    /// Whether any active branch of a variable can reference an arena value
+    pub fn uses_intern(&self) -> bool {
+        self.vars.iter().any(|v| v.lay.uses_intern())
+    }
+
     /// Words per state
     pub fn words(&self) -> usize {
         self.words
@@ -358,6 +406,16 @@ impl Layout {
         self.try_decode_var(state, i).ok()
     }
 
+    /// Decode with the producing runner's arena, retaining the first error
+    pub fn try_decode_var_with(
+        &self,
+        state: &[u64],
+        i: usize,
+        handle: &dyn Fn(u32) -> Option<Val>,
+    ) -> Decoded<Val> {
+        self.read_var(state, i, Some(handle))
+    }
+
     /// Decode one variable, rejecting the entire value if any arena lookup fails
     pub fn decode_var_with(
         &self,
@@ -365,7 +423,7 @@ impl Layout {
         i: usize,
         handle: &dyn Fn(u32) -> Option<Val>,
     ) -> Option<Val> {
-        self.read_var(state, i, Some(handle)).ok()
+        self.try_decode_var_with(state, i, handle).ok()
     }
 
     /// Look up a slot from an untrusted trace without inventing an action
@@ -380,13 +438,22 @@ impl Layout {
 
     /// Decode a complete state or identify the invalid word or variable
     pub fn try_decode(&self, state: &[u64]) -> Result<Vec<(&str, Val)>, String> {
+        self.try_decode_with(state, None)
+    }
+
+    /// Decode all variables with the producing arena, checking the complete state first
+    pub fn try_decode_with(
+        &self,
+        state: &[u64],
+        handle: Option<&dyn Fn(u32) -> Option<Val>>,
+    ) -> Result<Vec<(&str, Val)>, String> {
         self.check_state(state)
             .map_err(|e| format!("invalid packed state: {e:?}"))?;
         self.vars
             .iter()
             .map(|v| {
                 let value = self
-                    .lay(state, &v.lay, None)
+                    .lay(state, &v.lay, handle)
                     .map_err(|e| format!("invalid packed value for {}: {e:?}", v.name))?;
                 Ok((v.name.as_str(), value))
             })
@@ -412,7 +479,7 @@ impl Layout {
 mod tests {
     use super::*;
 
-    fn packed(ty: Ty, width: u32) -> Result<Layout, String> {
+    fn packed(ty: Ty, width: u32) -> Result<Layout, DecodeError> {
         Layout::new(
             1,
             vec![Var {
@@ -955,7 +1022,10 @@ mod tests {
         };
         assert!(bad(sparse(0, 0)).is_ok());
         let e = bad(sparse(60, 0)).unwrap_err();
-        assert!(e.contains("key part"), "{e}");
+        assert!(
+            matches!(e, DecodeError::Layout(ref why) if why.contains("key part")),
+            "{e}"
+        );
         assert!(bad(sparse(0, 57)).is_err());
         // a 32-bit length over one-bit elements would decode billions of them
         let e = bad(Lay::Leaf {
@@ -968,7 +1038,10 @@ mod tests {
             },
         })
         .unwrap_err();
-        assert!(e.contains("a sequence needs more than 128 bits"), "{e}");
+        assert!(
+            matches!(e, DecodeError::Layout(ref why) if why.contains("a sequence needs more than 128 bits")),
+            "{e}"
+        );
         // elements of one value take no bits, so a long queue of them fits in its length
         let ticks = Lay::Leaf {
             at: pos(0, 0, 8),

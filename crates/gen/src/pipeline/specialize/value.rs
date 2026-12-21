@@ -1058,15 +1058,34 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let value = self.value(seq, env, st)?;
-        let CoreVal::Static(v) = &value else {
-            return unsupported("SelectSeq on a run-time sequence");
-        };
+
         // the operand proof carries TLC's literal conversion. Resolve the lexical
         // binding even if the method never invokes the predicate
         let (body, outer) = match self.callable(test, env)? {
             Callable::Global(id) => (&self.input.program.ops[id].body, None),
             Callable::Lambda(l, outer) => (&l.body, outer),
             Callable::Let(def, outer) => (&def.body, outer),
+        };
+        let CoreVal::Static(v) = &value else {
+            if operand == JavaOperator::Literal || !matches!(sorts::of(&value), Sort::Seq(_)) {
+                return unsupported("SelectSeq without a sequence and a callable predicate");
+            }
+            let Some(&cap) = id.and_then(|i| self.applications.sequence_walks.get(&i)) else {
+                return unsupported("SelectSeq without a proved input bound");
+            };
+            let len = self
+                .b
+                .bind(CoreExpr::Unary(CoreUnOp::Len, value.clone()), Sort::Int);
+            return self.sequence_walk(len, cap, id, |s, i, acc| {
+                let x = s.apply(value.clone(), i, id)?;
+                let inner = push(&outer, vec![Bound::Val(x.clone())]);
+                let keep = s.unfold(|s| s.truth(body, &inner, st, "a sequence predicate"))?;
+                s.cond(
+                    keep,
+                    |s| s.extend(true, acc.clone(), x, id),
+                    |_| Ok(acc.clone()),
+                )
+            });
         };
         let tree = self.tree;
         let mut predicate = |x: &CanonValue| -> R<bool> {
@@ -1086,6 +1105,35 @@ impl<'a> Spec<'a> {
             Err(CallbackError::Halt(h)) => Err(h),
             Err(CallbackError::Op(e)) => self.op(Err(e), FaultCause::ModuleError, id),
         }
+    }
+
+    /// Visit only live positions in index order, including the checks in each body
+    fn sequence_walk(
+        &mut self,
+        len: CoreVal,
+        cap: u32,
+        id: Option<ExprId>,
+        mut step: impl FnMut(&mut Self, CoreVal, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        if cap as usize > super::MAX_UNROLL {
+            return unsupported("a sequence walk too large to unroll");
+        }
+        self.charge(cap as usize)?;
+        let max = CoreVal::Static(self.tree.int(cap as i32));
+        let fits = self.compare(CoreBinOp::Le, len.clone(), max, id)?;
+        self.check(
+            fits,
+            FaultCause::EncodingLimit,
+            "sequence exceeds the analyzed bound".into(),
+            id,
+        )?;
+        let mut acc = self.make_seq(vec![], id)?;
+        for j in 1..=cap {
+            let i = CoreVal::Static(self.tree.int(j as i32));
+            let live = self.compare(CoreBinOp::Le, i.clone(), len.clone(), id)?;
+            acc = self.cond(live, |s| step(s, i, acc.clone()), |_| Ok(acc.clone()))?;
+        }
+        Ok(acc)
     }
 
     /// The argument `args` give a function: the one value, or the tuple of several
@@ -1513,6 +1561,36 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
             return unsupported("a function constructor mixing a tuple bound with others");
+        }
+        if let [bind] = binds
+            && !bind.tuple
+            && let ExprKind::Builtin(BuiltinId::Range, endpoints) = &bind.set.kind
+            && let [lo, hi] = endpoints.as_slice()
+            && let Some(&cap) = self.applications.sequence_walks.get(&e.id())
+            && matches!(&lo.kind, ExprKind::Lit(Literal::Int(1)))
+        {
+            let upper = self.value(hi, env, st)?;
+            let upper = self.integer(upper, id)?;
+            if matches!(upper, CoreVal::Static(_)) {
+                let Some(n) = static_int(&upper) else {
+                    return unsupported("a non-integer sequence length");
+                };
+                if n.max(0) as usize > super::MAX_UNROLL {
+                    return unsupported("a sequence constructor too large to unroll");
+                }
+                let mut xs = Vec::new();
+                for j in 1..=n {
+                    let inner = push(env, vec![Bound::Val(CoreVal::Static(self.tree.int(j)))]);
+                    xs.push(self.value(body, &inner, st)?);
+                }
+                return self.make_seq(xs, id);
+            } else {
+                return self.sequence_walk(upper, cap, id, |s, i, acc| {
+                    let inner = push(env, vec![Bound::Val(i)]);
+                    let x = s.value(body, &inner, st)?;
+                    s.extend(true, acc, x, id)
+                });
+            }
         }
         let sets = self.bind_sets(binds, env, st, id)?;
         let Some(statics) = all_static(&sets) else {

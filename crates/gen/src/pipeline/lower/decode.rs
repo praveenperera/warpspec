@@ -81,7 +81,7 @@ pub(super) fn layout(
         .collect::<LR<_>>()?;
     let words =
         usize::try_from(schema.state_words).or_else(|_| bug("state too wide for decoder"))?;
-    Layout::new(words, vars, slots, decoder.univs).or_else(bug)
+    Layout::new(words, vars, slots, decoder.univs).or_else(|e| bug(e.to_string()))
 }
 
 fn pos(leaf: Option<Leaf>) -> LR<Pos> {
@@ -154,6 +154,10 @@ impl Decoder<'_, '_> {
     fn field(&mut self, f: &Field, rep: &Rep) -> LR<Lay> {
         let leaf = |p, ty| Ok(Lay::Leaf { at: pos(p)?, ty });
         match (f, rep) {
+            (Field::Handle(p), _) => {
+                self.names();
+                leaf(Some(*p), Packed::Handle)
+            }
             (Field::Bool(p), _) => leaf(Some(*p), Packed::Bool),
             (Field::Int { leaf: p, min, max }, _) => leaf(*p, Packed::Range { lo: *min, hi: *max }),
             (Field::Enum { leaf: p, values }, r) => {
@@ -396,7 +400,7 @@ pub fn pruned_trace(
 /// Collects the record field names form `r` visits
 fn field_names(r: &Rep, out: &mut Strings) -> LR<()> {
     match r {
-        Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => Ok(()),
+        Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => Ok(()),
         Rep::Variants(xs) | Rep::Tuple(xs) => xs.iter().try_for_each(|x| field_names(x, out)),
         Rep::Record(fs) => fs.iter().try_for_each(|(n, x)| {
             out.add(n.clone())?;
@@ -496,6 +500,7 @@ impl Visit<'_> {
         let x = b.share("shown", x)?;
         let u = self.l.u;
         match rep {
+            Rep::Handle => Self::host(b, HostFn::VisitHandle, vec![x]),
             Rep::Bool => Self::host(b, HostFn::VisitBool, vec![x]),
             Rep::Int => Self::host(b, HostFn::VisitInt, vec![x]),
             Rep::Atom(k) => {
