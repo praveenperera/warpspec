@@ -405,4 +405,84 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         assert_eq!(resumed["stats"]["depth"], expected["stats"]["depth"]);
         assert_eq!(resumed["trace"], expected["trace"]);
     }
+
+    // send SIGTERM as soon as the parent installs its handler, before the child finishes startup
+    #[cfg(target_os = "linux")]
+    {
+        let ck_dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["check"])
+            .arg(&spec)
+            .arg(&cfg)
+            .args(["--cpu", "--cpu-backend", "rustc", "--checkpoint"])
+            .arg(ck_dir.path())
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let status_path = format!("/proc/{pid}/status");
+        let term_bit = 1u64 << (libc::SIGTERM - 1);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(text) = fs::read_to_string(&status_path)
+                && let Some(hex) = text.lines().find_map(|line| line.strip_prefix("SigCgt:\t"))
+                && let Ok(mask) = u64::from_str_radix(hex.trim(), 16)
+                && (mask & term_bit) != 0
+            {
+                break;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "warpspec exited ({status}) before catching SIGTERM: stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for parent SIGTERM handler"
+            );
+            std::thread::yield_now();
+        }
+        // SAFETY: sends SIGTERM to the spawned warpspec process during runner startup
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let paused_out = child.wait_with_output().unwrap();
+        let paused: Json = serde_json::from_slice(&paused_out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "startup SIGTERM did not produce paused JSON ({e}): status={:?} stderr={}",
+                paused_out.status,
+                String::from_utf8_lossy(&paused_out.stderr)
+            )
+        });
+        assert_eq!(paused_out.status.code(), Some(3), "{paused}");
+        assert_eq!(paused["exit_code"], 3);
+        assert_eq!(paused["result"], "paused");
+        assert!(paused["trace"].is_null() && paused["stats"].is_null());
+        assert_eq!(paused["checkpoint"]["saves"], 1);
+        assert!(paused["checkpoint"]["depth"].as_u64().unwrap() >= 1);
+        assert!(ck_dir.path().join("manifest.json").exists());
+
+        let resumed_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["check"])
+            .arg(&spec)
+            .arg(&cfg)
+            .args(["--cpu", "--cpu-backend", "rustc", "--recover"])
+            .arg(ck_dir.path())
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(resumed_out.status.code(), Some(12), "{resumed_out:?}");
+        let resumed: Json = serde_json::from_slice(&resumed_out.stdout).unwrap();
+        assert_eq!(resumed["violation"], expected["violation"]);
+        assert_eq!(resumed["stats"]["distinct"], expected["stats"]["distinct"]);
+        assert_eq!(
+            resumed["stats"]["generated"],
+            expected["stats"]["generated"]
+        );
+        assert_eq!(resumed["stats"]["depth"], expected["stats"]["depth"]);
+        assert_eq!(resumed["trace"], expected["trace"]);
+    }
 }

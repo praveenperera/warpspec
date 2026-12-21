@@ -558,6 +558,15 @@ fn install_handlers() {
             libc::sigaction(sig, &act, std::ptr::null_mut());
         }
     }
+    // unblock signals the parent held across exec so a startup pause delivers to on_signal now
+    // SAFETY: sigemptyset, sigaddset and sigprocmask only touch the stack-local sigset_t
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
 }
 
 #[cfg(windows)]

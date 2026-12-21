@@ -97,12 +97,23 @@ mod imp {
         // whether the terminal sent it to the foreground group or a script to this pid alone
         cmd.process_group(0);
         #[cfg(target_os = "linux")]
-        {
-            let parent = std::process::id();
-            // SAFETY: prctl, getppid and raise are async-signal-safe, and the closure
-            // allocates nothing
-            unsafe {
-                cmd.pre_exec(move || {
+        let parent = std::process::id();
+        // SAFETY: sigemptyset, sigaddset, sigprocmask, prctl, getppid and raise are
+        // async-signal-safe, and the closure allocates nothing
+        unsafe {
+            cmd.pre_exec(move || {
+                // block SIGINT and SIGTERM across exec so a signal forwarded before the runner
+                // installs its checkpoint pause handlers stays pending instead of killing it
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut set) == -1
+                    || libc::sigaddset(&mut set, libc::SIGINT) == -1
+                    || libc::sigaddset(&mut set, libc::SIGTERM) == -1
+                    || libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
                     // if this process dies without passing a signal on, the runner pauses
                     // rather than searching unseen
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
@@ -111,9 +122,9 @@ mod imp {
                     if u32::try_from(libc::getppid()).ok() != Some(parent) {
                         libc::raise(libc::SIGTERM);
                     }
-                    Ok(())
-                });
-            }
+                }
+                Ok(())
+            });
         }
     }
 
