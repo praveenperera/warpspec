@@ -9,10 +9,13 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use warpspec_abi::FaultKind;
+use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
 use warpspec_lir::ir::LayoutId;
 use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
-use warpspec_trace::Layout;
+use warpspec_sema::startup::{PackedModel, StartupIdentity};
+use warpspec_trace::{Layout, Val};
+use warpspec_value::canon::Tree;
 use warpspec_value::canon::{AdmissionError, CanonValue};
 use warpspec_value::error::ResourceStop;
 
@@ -556,6 +559,8 @@ pub enum CompiledArtifact {
 /// package never pairs a module with another check's request or layout
 #[derive(Clone, Debug)]
 pub struct CompiledPackage {
+    startup: StartupIdentity,
+    artifact_id: ArtifactId,
     artifact: CompiledArtifact,
     request: CompileRequest,
     plan: LayoutPlan,
@@ -568,6 +573,7 @@ impl CompiledPackage {
     /// the checker's runtime under a request that grants no effects, which the passes before
     /// lowering decline
     pub(crate) fn new(
+        startup: StartupIdentity,
         artifact: CompiledArtifact,
         request: CompileRequest,
         plan: LayoutPlan,
@@ -588,8 +594,9 @@ impl CompiledPackage {
                 "the module calls the checker's runtime, and its request grants no effects".into(),
             ));
         }
+        let layout_id = LayoutId::of(&decoder);
         if !module.meta.optimized
-            || module.meta.layout != Some(LayoutId::of(&decoder))
+            || module.meta.layout != Some(layout_id)
             || module.meta.words != decoder.words() as u64
             || module.meta.words != plan.schema.state_words
             || module.meta.tlc_action_ids.len() != decoder.slot_names().len()
@@ -598,12 +605,51 @@ impl CompiledPackage {
                 "inconsistent compiled state layout or artifact".into(),
             ));
         }
+        let artifact = match artifact {
+            CompiledArtifact::Verdict(m) => {
+                CompiledArtifact::Verdict(m.with_startup(startup.id).map_err(LowerError::Internal)?)
+            }
+            CompiledArtifact::Probe(m) => {
+                CompiledArtifact::Probe(m.with_startup(startup.id).map_err(LowerError::Internal)?)
+            }
+        };
+        let (_, artifact_id) = match &artifact {
+            CompiledArtifact::Verdict(m) => m.origin(),
+            CompiledArtifact::Probe(m) => m.origin(),
+        }
+        .expect("bound module");
         Ok(CompiledPackage {
+            startup,
+            artifact_id,
             decoder,
             artifact,
             request,
             plan,
         })
+    }
+
+    /// Canonical module name from startup
+    pub fn name(&self) -> &str {
+        &self.startup.name
+    }
+
+    /// Whether this execution selects the exact startup and state decoder
+    pub fn matches_request(&self, request: &Request) -> bool {
+        request.startup == self.startup.id
+            && request.model.as_str() == self.name()
+            && request.encoding == self.encoding()
+    }
+
+    /// Frozen startup that owns this package
+    pub fn startup_id(&self) -> warpspec_abi::wire::claim::StartupId {
+        self.startup.id
+    }
+
+    /// Wire identity of this package's decoder
+    pub fn encoding(&self) -> Encoding {
+        Encoding::Packed {
+            artifact: self.artifact_id,
+        }
     }
 
     /// The checked state decoder bound to the optimized module
@@ -624,6 +670,78 @@ impl CompiledPackage {
     /// The layout plan the module's states pack by
     pub fn plan(&self) -> &LayoutPlan {
         &self.plan
+    }
+}
+
+impl PackedModel for CompiledPackage {
+    fn startup(&self) -> &StartupIdentity {
+        &self.startup
+    }
+    fn projection(&self) -> CompileRequest {
+        self.request
+    }
+    fn artifact_id(&self) -> ArtifactId {
+        self.artifact_id
+    }
+    fn matches_slots(&self, claim: &warpspec_abi::wire::claim::ExitClaim) -> bool {
+        self.lir().is_some_and(|m| {
+            m.shape()
+                .is_some_and(|shape| claim.matches_slots(&m.meta.tlc_action_ids, shape.famw))
+        })
+    }
+    fn words(&self) -> u64 {
+        self.plan.schema.state_words
+    }
+    fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
+        self.layout()
+            .try_decode(state)?
+            .into_iter()
+            .map(|(_, v)| canon(v, tree))
+            .collect()
+    }
+}
+
+/// A value of the compiled layout as a canonical value of the projection's `tree`
+fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
+    let ranked = |s: &str| {
+        tree.names()
+            .get(s)
+            .ok_or_else(|| format!("unranked compiled name {s:?}"))
+    };
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    match v {
+        Val::Int(i) => Ok(tree.int(i.try_into().map_err(|e| err(&e))?)),
+        Val::Bool(b) => Ok(tree.bool(b)),
+        Val::Str(s) => tree.str(ranked(&s)?).map_err(|e| err(&e)),
+        Val::Model(s) => tree.model(ranked(&s)?).map_err(|e| err(&e)),
+        Val::Set(xs) => {
+            let members = xs
+                .into_iter()
+                .map(|x| canon(x, tree))
+                .collect::<Result<Vec<_>, _>>()?;
+            tree.set(members).map_err(|e| err(&e))
+        }
+        Val::Seq(xs) => {
+            let elems = xs
+                .into_iter()
+                .map(|x| canon(x, tree))
+                .collect::<Result<Vec<_>, _>>()?;
+            tree.seq(elems).map_err(|e| err(&e))
+        }
+        Val::Rec(fs) => {
+            let fields = fs
+                .into_iter()
+                .map(|(k, x)| Ok((ranked(&k)?, canon(x, tree)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            tree.record(fields).map_err(|e| err(&e))
+        }
+        Val::Fun(kvs) => {
+            let graph = kvs
+                .into_iter()
+                .map(|(k, x)| Ok((canon(k, tree)?, canon(x, tree)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            tree.function(graph).map_err(|e| err(&e))
+        }
     }
 }
 
@@ -664,6 +782,10 @@ mod tests {
         let effects = verify(m).expect("verify");
         let package = |m: &warpspec_lir::VerifiedModule, target| {
             CompiledPackage::new(
+                super::StartupIdentity {
+                    id: warpspec_abi::wire::claim::StartupId::fresh(),
+                    name: "Step".into(),
+                },
                 CompiledArtifact::Verdict(m.clone()),
                 CompileRequest::verdict(target),
                 plan.clone(),
@@ -695,12 +817,20 @@ mod tests {
         // a module is packaged only for a request of its own purpose
         let mismatched = [
             CompiledPackage::new(
+                super::StartupIdentity {
+                    id: warpspec_abi::wire::claim::StartupId::fresh(),
+                    name: "Step".into(),
+                },
                 CompiledArtifact::Verdict(pure.clone()),
                 CompileRequest::probe(ProbePlatform::Cpu),
                 plan.clone(),
                 decoder.clone(),
             ),
             CompiledPackage::new(
+                super::StartupIdentity {
+                    id: warpspec_abi::wire::claim::StartupId::fresh(),
+                    name: "Step".into(),
+                },
                 CompiledArtifact::Probe(pure.clone().into()),
                 CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
                 plan.clone(),

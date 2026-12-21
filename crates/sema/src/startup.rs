@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::ops::Deref;
 
+use warpspec_abi::wire::claim::{ArtifactId, StartupId};
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
 use crate::hir::{Expr, ExprId, LetGroup};
@@ -149,6 +150,8 @@ impl<'s> CompilerInput<'s> {
 
 /// What a compiler reads of a run's startup. A view alone is not a compiler input
 pub struct CompilerView<'s> {
+    /// Identity shared by projections of this exact snapshot
+    pub identity: &'s StartupIdentity,
     /// The resolved spec
     pub program: &'s ResolvedProgram,
     /// The cfg resolved against that spec
@@ -591,4 +594,29 @@ pub struct TemporalPlan<'s> {
     pub schedule: &'s TemporalSchedule,
     /// Original formulas and atoms where startup enabled effectful replay
     pub replay: Option<TemporalReplay<'s>>,
+}
+
+/// Provenance of all projections of one immutable startup
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupIdentity {
+    /// Unique to the frozen snapshot, independent of the target
+    pub id: StartupId,
+    /// Root module name from the loader
+    pub name: String,
+}
+
+/// A compiled model supplies the decoder for its own states
+pub trait PackedModel {
+    /// Frozen startup that lowering consumed
+    fn startup(&self) -> &StartupIdentity;
+    /// Purpose and target of the projection
+    fn projection(&self) -> CompileRequest;
+    /// Identity of the optimized module and verified decoder
+    fn artifact_id(&self) -> ArtifactId;
+    /// Whether every occurrence names a slot and cursor of this model
+    fn matches_slots(&self, claim: &warpspec_abi::wire::claim::ExitClaim) -> bool;
+    /// State width in words
+    fn words(&self) -> u64;
+    /// Read one state in the projection's canonical tree
+    fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String>;
 }

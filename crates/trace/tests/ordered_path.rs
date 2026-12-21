@@ -406,8 +406,18 @@ fn failing_discovery_is_inserted_but_not_queued() {
         ]],
         10,
     );
-    assert_eq!(p.rows()[0][0].replay_cursor(), &[] as &[u64]);
-    assert_eq!(p.rows()[0][1].replay_cursor(), &[1]);
+    for (i, n) in [3, 5].into_iter().enumerate() {
+        assert_eq!(
+            p.rows()[0][i].claim_occurrence(),
+            warpspec_abi::wire::claim::Occurrence {
+                action: 4,
+                emission: i as u64,
+                slot: i as u32,
+                cursor: vec![n, n + 10],
+                copy: 0
+            }
+        );
+    }
     assert_eq!(
         p.rows()[0][1].result,
         Kept {

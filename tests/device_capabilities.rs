@@ -52,7 +52,7 @@ fn both_compilers_bind_the_same_search_and_trace_functions() {
         let pkg = package(extra);
         let module = pkg.gpu_module().unwrap();
         for dialect in [Dialect::Msl, Dialect::Cuda] {
-            let runnable = pkg.runnable_gpu("Ring", dialect).unwrap();
+            let runnable = pkg.runnable_gpu(dialect).unwrap();
             assert_eq!(runnable.module(), &module);
             let cap = runnable.capabilities();
             assert_eq!(cap.entries, expected);
@@ -192,7 +192,7 @@ fn a_probe_that_omits_pruned_checks_stays_a_probe() {
         assert_eq!(probe.meta().pruned, Pruned::Skipped);
         assert_eq!(probe.capabilities().pruned, PrunedCoverage::Skipped);
         assert_eq!(
-            pkg.runnable_gpu("Ring", dialect).unwrap_err().kind,
+            pkg.runnable_gpu(dialect).unwrap_err().kind,
             Kind::UnsupportedConstruct
         );
     }
@@ -230,7 +230,7 @@ Safe == x = 0
         .compile(GPU, Default::default())
         .unwrap();
     for dialect in [Dialect::Cuda, Dialect::Msl] {
-        let run = pkg.runnable_gpu("InitOnly", dialect).unwrap();
+        let run = pkg.runnable_gpu(dialect).unwrap();
         assert_eq!(run.capabilities().pruned, PrunedCoverage::Checked);
         assert_eq!(run.meta().init_generated, 2);
         assert_eq!(run.meta().init_states(), 1);

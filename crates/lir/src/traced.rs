@@ -114,44 +114,7 @@ pub enum Event<'a> {
     },
 }
 
-/// What the ordered walk found one build to be, with the operands its outcome reads
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// Kept by the CONSTRAINT and ACTION_CONSTRAINT
-    Kept,
-    /// Pruned, its checks failing with `code`, 0 when they pass
-    Pruned { code: u32 },
-    /// A failed check with its `FAULT_*` code, at the overflow site it left
-    Failed { fault: u32, site: u64 },
-    /// A count past `MULT_MAX`, at `FORK_SITE`
-    Fork,
-}
-
-impl Outcome {
-    /// The outcome of a `trace_build` event's `outcome`, `code` and `site` operands, None for
-    /// an outcome no walk writes or operands its outcome contradicts
-    pub fn of_event(outcome: u32, code: u32, site: u64) -> Option<Self> {
-        Some(match TracedBuild::from_wire(outcome)? {
-            TracedBuild::Kept if code == 0 && site == warpspec_abi::NO_SITE => Self::Kept,
-            TracedBuild::Pruned if site == warpspec_abi::NO_SITE => Self::Pruned { code },
-            TracedBuild::Failed => Self::Failed { fault: code, site },
-            TracedBuild::Fork if code == 0 && site == TraceSlots::FORK_SITE => Self::Fork,
-            TracedBuild::Kept | TracedBuild::Pruned | TracedBuild::Fork => return None,
-        })
-    }
-
-    /// The `outcome`, `code` and `site` operands of the event this outcome reads from, the
-    /// inverse of [`Self::of_event`]
-    pub fn operands(self) -> (u32, u32, u64) {
-        let none = warpspec_abi::NO_SITE;
-        match self {
-            Self::Kept => (TracedBuild::Kept.as_wire(), 0, none),
-            Self::Pruned { code } => (TracedBuild::Pruned.as_wire(), code, none),
-            Self::Failed { fault, site } => (TracedBuild::Failed.as_wire(), fault, site),
-            Self::Fork => (TracedBuild::Fork.as_wire(), 0, TraceSlots::FORK_SITE),
-        }
-    }
-}
+pub use warpspec_abi::trace_recovery::BuildOutcome as Outcome;
 
 impl Event<'_> {
     /// The slot whose build the event reports

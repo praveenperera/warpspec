@@ -50,8 +50,11 @@ fn package(name: &str, src: &str, cfg: &str) -> CompiledPackage {
 
 fn build_only(backend: CudaCompiler) {
     let pkg = package("Ring", RING, CFG);
-    let model = cuda::model(&pkg, "Ring").unwrap();
+    let model = cuda::model(&pkg).unwrap();
     let claim = Request {
+        startup: pkg.startup_id(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: pkg.encoding(),
         model: "Ring".to_owned().try_into().unwrap(),
         words: NonZeroU64::MIN,
         deadlock: model.meta().check_deadlock,
@@ -67,7 +70,7 @@ fn build_only(backend: CudaCompiler) {
             NonZeroU64::MAX,
         ),
         CudaCompiler::Nvrtc => {
-            gpu = pkg.runnable_gpu("Ring", Dialect::Cuda).unwrap();
+            gpu = pkg.runnable_gpu(Dialect::Cuda).unwrap();
             DeviceRequest::for_runnable(claim, &gpu, Default::default(), NonZeroU64::MAX)
         }
     }
@@ -157,7 +160,7 @@ fn storage(backend: CudaCompiler) {
 }
 
 fn full_table(backend: CudaCompiler) {
-    let model = cuda::model(&package("Ring", RING, CFG), "Ring").unwrap();
+    let model = cuda::model(&package("Ring", RING, CFG)).unwrap();
     let kernels = compile(&device(), backend, &model, Program::Search, None).unwrap();
     let mut opts = options(&model);
     opts.slots = 1;

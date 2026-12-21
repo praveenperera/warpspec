@@ -102,7 +102,13 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     if request.target().is_gpu() {
         gpu_admitted(&artifact)?;
     }
-    CompiledPackage::new(artifact, request, core.layout().plan().clone(), decoder)
+    CompiledPackage::new(
+        core.layout().input().identity.clone(),
+        artifact,
+        request,
+        core.layout().plan().clone(),
+        decoder,
+    )
 }
 
 /// Declines a module a GPU target cannot run as compiled: one whose kernels reach the

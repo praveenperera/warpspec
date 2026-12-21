@@ -104,7 +104,7 @@ pub struct JitRun {
 }
 
 impl JitRun {
-    /// Admits `package` to the run `request` asks for, then compiles it under `request.model`.
+    /// Admits `package` to the run `request` asks for, then compiles it under its startup name.
     /// Refuses, before lowering or compiling anything, a probe, a package compiled for another
     /// target than the CPU, and a model [`Admission`] refuses: a state wider than the host's
     /// drivers take, or a request whose width, deadlock, liveness or search disagrees with the
@@ -126,11 +126,10 @@ impl JitRun {
             return Err(JitError::Probe);
         }
         let m = package.lir().ok_or(JitError::Probe)?;
-        let name = request.model.as_str();
+        let name = package.name();
         let words = usize::try_from(m.meta.words)
             .map_err(|_| JitError::Refused(Refusal::Request("state width")))?;
         let checks = Checks {
-            // the model is compiled under the request's name, which is the run's identity
             name,
             words,
             deadlock: m.meta.check_deadlock,
@@ -138,6 +137,9 @@ impl JitRun {
         };
         // admitted before cloning, lowering or compiling anything
         Admission::check(checks, request).map_err(JitError::Refused)?;
+        if !package.matches_request(request) {
+            return Err(JitError::Refused(Refusal::Request("startup or decoder")));
+        }
         let CpuLowered { meta, .. } =
             lower_cpu_module(m.clone(), name).map_err(JitError::Lowering)?;
         let model = Arc::new(JitModel::compile(

@@ -1108,13 +1108,25 @@ impl Cursor {
 
     fn matches(&mut self, split: u64, o: &claim::Occurrence) -> R<bool> {
         let n = self.advance(split)?;
-        Ok(split == u64::from(o.slot)
-            && o.copy == 0
-            && if n == 0 {
-                o.cursor.is_empty()
-            } else {
-                o.cursor == [n]
-            })
+        Ok(split == u64::from(o.action) && n == o.emission)
+    }
+}
+
+/// A claim whose execution contract matched before decoding any state
+pub(crate) struct MatchedClaim(claim::ExitClaim);
+
+impl MatchedClaim {
+    pub(crate) fn admit(
+        request: &claim::Request,
+        model: Option<&dyn crate::PackedModel>,
+        claim: claim::ExitClaim,
+    ) -> Option<Self> {
+        (claim.request() == request && model.is_none_or(|m| m.matches_slots(&claim)))
+            .then_some(Self(claim))
+    }
+
+    pub(crate) fn claim(&self) -> &claim::ExitClaim {
+        &self.0
     }
 }
 
@@ -1172,7 +1184,7 @@ impl WireReplay {
     }
 
     pub(crate) fn bind(
-        claim: claim::ExitClaim,
+        MatchedClaim(claim): MatchedClaim,
         states: StateWords,
         lookups: Lookups,
     ) -> R<BoundEvidence> {

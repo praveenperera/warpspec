@@ -118,12 +118,14 @@ pub struct Edge {
 }
 
 impl Edge {
-    /// Logical cursor used by interpreter replay, independent of physical family layout
-    pub fn replay_cursor(&self) -> &[u64] {
-        if self.action_index == 0 {
-            &[]
-        } else {
-            std::slice::from_ref(&self.action_index)
+    /// The logical replay position and the exact physical build that emitted it
+    pub fn claim_occurrence(&self) -> warpspec_abi::wire::claim::Occurrence {
+        warpspec_abi::wire::claim::Occurrence {
+            action: self.action,
+            emission: self.action_index,
+            slot: self.slot,
+            cursor: self.cursor.clone(),
+            copy: self.copy,
         }
     }
 }

@@ -85,6 +85,46 @@ pub enum TraceSlots {
     WithPruned,
 }
 
+/// What the ordered walk found one build to be, parsed from a `trace_build` event's
+/// `outcome`, `code` and `site` operands
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildOutcome {
+    /// Kept by the CONSTRAINT and ACTION_CONSTRAINT
+    Kept,
+    /// Pruned, its checks failing with `code`, 0 when they pass
+    Pruned { code: u32 },
+    /// A failed check with its `FAULT_*` code, at the overflow site it left
+    Failed { fault: u32, site: u64 },
+    /// A count past `MULT_MAX`, at `FORK_SITE`
+    Fork,
+}
+
+impl BuildOutcome {
+    /// The outcome of a `trace_build` event's operands, None for an outcome no walk writes
+    /// or operands its outcome contradicts
+    pub fn of_event(outcome: u32, code: u32, site: u64) -> Option<Self> {
+        Some(match TracedBuild::from_wire(outcome)? {
+            TracedBuild::Kept if code == 0 && site == crate::NO_SITE => Self::Kept,
+            TracedBuild::Pruned if site == crate::NO_SITE => Self::Pruned { code },
+            TracedBuild::Failed => Self::Failed { fault: code, site },
+            TracedBuild::Fork if code == 0 && site == TraceSlots::FORK_SITE => Self::Fork,
+            TracedBuild::Kept | TracedBuild::Pruned | TracedBuild::Fork => return None,
+        })
+    }
+
+    /// The `outcome`, `code` and `site` operands of the event this outcome reads from, the
+    /// inverse of [`Self::of_event`]
+    pub fn operands(self) -> (u32, u32, u64) {
+        let none = crate::NO_SITE;
+        match self {
+            Self::Kept => (TracedBuild::Kept.as_wire(), 0, none),
+            Self::Pruned { code } => (TracedBuild::Pruned.as_wire(), code, none),
+            Self::Failed { fault, site } => (TracedBuild::Failed.as_wire(), fault, site),
+            Self::Fork => (TracedBuild::Fork.as_wire(), 0, TraceSlots::FORK_SITE),
+        }
+    }
+}
+
 impl TraceSlots {
     /// Parse the lowered interface before a trace adapter emits or executes a walk
     pub const fn from_model(
@@ -1769,6 +1809,31 @@ mod tests {
     use TraceRecoveryOutcome::{Succeeded, Unresolved};
     use UnresolvedRecoveryReason as Why;
     const EVAL_FAULT: K = K::EvalFault(crate::RaisedKind::Core);
+
+    #[test]
+    fn event_operands_are_inverses() {
+        use BuildOutcome::*;
+        for expected in [
+            Kept,
+            Pruned { code: 0 },
+            Pruned { code: 7 },
+            Failed { fault: 3, site: 17 },
+            Fork,
+        ] {
+            let (tag, code, site) = expected.operands();
+            assert_eq!(BuildOutcome::of_event(tag, code, site), Some(expected));
+        }
+        for (tag, code, site) in [
+            (u32::MAX, 0, 0),
+            (TracedBuild::Kept.as_wire(), 1, crate::NO_SITE),
+            (TracedBuild::Kept.as_wire(), 0, 42),
+            (TracedBuild::Pruned.as_wire(), 1, 42),
+            (TracedBuild::Fork.as_wire(), 0, 42),
+            (TracedBuild::Fork.as_wire(), 1, TraceSlots::FORK_SITE),
+        ] {
+            assert_eq!(BuildOutcome::of_event(tag, code, site), None);
+        }
+    }
 
     const NONE: SpecFeatures = SpecFeatures {
         symmetry: false,

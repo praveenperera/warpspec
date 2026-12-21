@@ -310,7 +310,21 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
+        use warpspec_abi::wire::claim::Encoding;
         let meta = admitted.meta();
+        let executable = match admitted {
+            Admitted::Meta(_) => None,
+            Admitted::Runnable(gpu) => Some(gpu.module()),
+            Admitted::Module(m) => Some(m.module),
+        };
+        if let Some(module) = executable {
+            let Encoding::Packed { artifact } = claim.encoding else {
+                return Err(DeviceStop::Request(Mismatch::Model));
+            };
+            if module.origin() != Some((claim.startup, artifact)) {
+                return Err(DeviceStop::Request(Mismatch::Model));
+            }
+        }
         check_model_checks(meta).map_err(|r| DeviceStop::Metadata(r.into()))?;
         // the ordered trace walk names each build's TLC action through this table
         if meta.tlc_action_ids.is_empty() {
@@ -455,11 +469,13 @@ pub fn run_package(
     let checks_liveness = package.checks_liveness();
     // preflight refuses --trace-limit until device search wires a user cap
     let limit = NonZeroU64::MAX;
-    let name = claim.model.as_str();
+    if !package.matches_request(&claim) {
+        return Err(DeviceStop::Request(Mismatch::Model));
+    }
     match target {
         Backend::Metal => {
             let gpu = package
-                .runnable_gpu(name, Dialect::Msl)
+                .runnable_gpu(Dialect::Msl)
                 .map_err(|b| DeviceStop::Lowering(Box::new(b)))?;
             let request = DeviceRequest::admit(
                 target,
@@ -504,7 +520,7 @@ pub fn run_package(
             let gpu;
             let request = match compiler {
                 CudaCompiler::DirectPtx => {
-                    model = cuda::model(package, name)?;
+                    model = cuda::model(package)?;
                     DeviceRequest::admit(
                         target,
                         claim,
@@ -516,7 +532,7 @@ pub fn run_package(
                 }
                 CudaCompiler::Nvrtc => {
                     gpu = package
-                        .runnable_gpu(name, Dialect::Cuda)
+                        .runnable_gpu(Dialect::Cuda)
                         .map_err(|b| DeviceStop::Lowering(Box::new(b)))?;
                     model = warpspec_cuda::Model::from_runnable(&gpu)
                         .map_err(|_| DeviceStop::Request(Mismatch::Model))?;

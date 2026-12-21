@@ -60,7 +60,9 @@ pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
     ProbePlatform, StartupOutput, StartupRegister,
 };
-use warpspec_sema::startup::{CompilerView, Permutation, StartupSource, UnderSymmetry};
+use warpspec_sema::startup::{
+    CompilerView, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
+};
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
 
@@ -432,6 +434,7 @@ impl FrozenSemanticStore {
 /// is a copy of the run's startup for whatever reads it apart from the run's own machine,
 /// which continues the run
 pub struct StartupSnapshot {
+    identity: StartupIdentity,
     program: Arc<FrozenProgram>,
     store: FrozenSemanticStore,
     /// The checks startup made active and Next's actions, as the check resolved them
@@ -510,6 +513,10 @@ impl StartupSnapshot {
             .map(|p| FrozenPermutation::freeze(p, store.names()))
             .collect::<Result<_, _>>()?;
         Ok(StartupSnapshot {
+            identity: StartupIdentity {
+                id: warpspec_abi::wire::claim::StartupId::fresh(),
+                name: prog.module_name.clone(),
+            },
             program: Arc::clone(prog.frozen()),
             store,
             checks,
@@ -592,6 +599,7 @@ unsafe impl StartupSource for StartupSnapshot {
             .map(|p| p.project(&startup.tree, self.store.names()))
             .collect::<Result<_, _>>()?;
         Ok(CompilerView {
+            identity: &self.identity,
             program: &self.program.hir,
             plan: &self.program.plan,
             names: self.store.names(),

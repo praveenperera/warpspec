@@ -120,8 +120,8 @@ fn settle(name: &str, tla: &str, cfg: &str) -> Result<Settled, Unsettled> {
             let input = snap.compiler_input(CPU).unwrap();
             let package = compiler::compile(&input, Default::default()).unwrap();
             let bound = ready.bind_input(&input).unwrap();
-            let words = package.lir().unwrap().meta.words;
-            let request = ready.claim_request_words(&bound, words)?;
+
+            let request = ready.packed_request(&bound, &package)?;
             let exit = match JitRun::new(&package, &request).and_then(|run| run.search()) {
                 Ok(exit) => exit,
                 Err(JitError::Refused(refusal)) => return Ok(Err(Unsettled::Refused(refusal))),
@@ -133,15 +133,12 @@ fn settle(name: &str, tla: &str, cfg: &str) -> Result<Settled, Unsettled> {
                 return Ok(Err(Unsettled::Stopped(stop.reason.clone())));
             }
             assert_eq!(registers, Registers::Unchanged {});
-            let layout = package.layout();
-            let tree = &input.startup.tree;
             let exit = ready.bind_packed_claim(
                 &bound,
-                words,
+                &package,
                 claim,
                 CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                 CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
-                |state| runner::canonical(layout, tree, state),
             )?;
             let (searched, verified) = ready.accept_claim(exit)?;
             let report = searched.finish(verified)?.report;
@@ -160,6 +157,9 @@ fn package(name: &str, tla: &str, cfg: &str, request: CompileRequest) -> Compile
 
 fn request(model: &str, words: u64) -> Request {
     Request {
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
         model: model.to_owned().try_into().unwrap(),
         words: NonZeroU64::new(words).unwrap(),
         deadlock: true,

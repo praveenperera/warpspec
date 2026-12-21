@@ -505,8 +505,8 @@ fn damaged_evidence_never_settles() {
                 .unwrap();
             let package = pipeline::compile(&input, Default::default()).unwrap();
             let bound = ready.bind_input(&input).unwrap();
-            let words = package.lir().unwrap().meta.words;
-            let request = ready.claim_request_words(&bound, words)?;
+
+            let request = ready.packed_request(&bound, &package)?;
             let (claim, _, _) = runner::jit::JitRun::new(&package, &request)
                 .unwrap()
                 .search()
@@ -542,11 +542,10 @@ fn damaged_evidence_never_settles() {
             let bind = |claim| {
                 ready.bind_packed_claim(
                     &bound,
-                    words,
+                    &package,
                     claim,
                     CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                     CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
-                    |state| runner::canonical(package.layout(), &input.startup.tree, state),
                 )
             };
             bind(claim)?;
@@ -563,4 +562,119 @@ fn damaged_evidence_never_settles() {
         },
     )
     .unwrap();
+}
+
+#[path = "../src/device.rs"]
+pub mod device;
+
+#[test]
+fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
+    use device::{DeviceRequest, DeviceStop, Mismatch, cuda};
+    use std::num::NonZeroU64;
+    use warpspec_lir::Dialect;
+
+    let dir = fixture("INVARIANT Inv");
+    let spec = dir.path().join("Cut.tla");
+    let cfg = dir.path().join("Cut.cfg");
+    let cpu = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let gpu = CompileRequest::verdict(CompileTarget::Gpu);
+    let config = || RunConfig::recorded(Default::default(), Default::default());
+    // even the module name, invariant name and state decoder agree
+    fs::write(&spec, CUT.replace("Inv == x < 2", "Inv == x < 3")).unwrap();
+    let (first, finished) = startup(&spec, &cfg, config(), |out| {
+        let StartupOutcome::Ready(ready) = out else {
+            panic!("expected search")
+        };
+        let snapshot = ready.snapshot().unwrap();
+        let input = snapshot.compiler_input(cpu).unwrap();
+        let package = pipeline::compile(&input, Default::default()).unwrap();
+        let bound = ready.bind_input(&input).unwrap();
+        let request = ready.packed_request(&bound, &package)?;
+        let (claim, _, _) = runner::jit::JitRun::new(&package, &request)
+            .unwrap()
+            .search()
+            .unwrap()
+            .into_parts();
+        let SearchExit::Bfs(BfsExit::Finished { totals, .. }) = claim.outcome() else {
+            panic!("{claim:?}")
+        };
+        assert_eq!((totals.generated, totals.distinct, totals.queue), (4, 3, 0));
+        let next = ready.bind_input(&input).unwrap();
+        let again = ready.packed_request(&next, &package)?;
+        assert_ne!(request.execution, again.execution);
+        assert_eq!(request.startup, again.startup);
+        assert_eq!(
+            runner::rustc::prepare(&package, &request).unwrap().label(),
+            runner::rustc::prepare(&package, &again).unwrap().label()
+        );
+        assert!(
+            ready
+                .bind_packed_claim(
+                    &next,
+                    &package,
+                    claim.clone(),
+                    CompiledRegisters::Unused(ready.prove_unused().unwrap()),
+                    CompiledSeenStates::Unused(ready.prove_unused().unwrap())
+                )
+                .is_err()
+        );
+        Ok((snapshot.clone(), claim))
+    })
+    .unwrap();
+
+    fs::write(&spec, CUT).unwrap();
+    startup(&spec, &cfg, config(), |out| {
+        let StartupOutcome::Ready(ready) = out else { panic!("expected search") };
+        let snapshot = ready.snapshot().unwrap();
+        let input = snapshot.compiler_input(cpu).unwrap();
+        let passing = pipeline::compile(&first.compiler_input(cpu).unwrap(), Default::default()).unwrap();
+        let device_a = pipeline::compile(&first.compiler_input(gpu).unwrap(), Default::default()).unwrap();
+        let failing = pipeline::compile(&input, Default::default()).unwrap();
+        let bound = ready.bind_input(&input).unwrap();
+        let request = ready.packed_request(&bound, &failing)?;
+        let other = finished.request();
+        assert_eq!(request.words, other.words);
+        assert_eq!(passing.lir().unwrap().meta.layout, failing.lir().unwrap().meta.layout);
+        assert_ne!(request.encoding, other.encoding);
+        assert_eq!(request.model, other.model);
+        assert_eq!(request.search, other.search);
+        assert_eq!(request.deadlock, other.deadlock);
+        assert_eq!(request.liveness, other.liveness);
+        assert_ne!(request.startup, other.startup);
+        assert!(ready.packed_request(&bound, &passing).is_err());
+        assert!(matches!(runner::jit::JitRun::new(&passing, &request),
+            Err(runner::jit::JitError::Refused(_))));
+        assert!(matches!(runner::rustc::prepare(&passing, &request),
+            Err(runner::rustc::Refused::Request(_))));
+        let exit = runner::jit::JitRun::new(&failing, &request).unwrap().search().unwrap();
+        assert!(matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::ExpansionFailure(e))
+            if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")));
+        let reject = |claim| ready.bind_packed_claim(&bound, &failing, claim,
+            CompiledRegisters::Unused(ready.prove_unused().unwrap()),
+            CompiledSeenStates::Unused(ready.prove_unused().unwrap())).is_err();
+        assert!(reject(finished.clone()));
+        let mut foreign = request.clone();
+        foreign.startup = other.startup;
+        assert!(reject(ExitClaim::new(foreign, finished.outcome().clone()).unwrap()));
+
+        let input = snapshot.compiler_input(gpu).unwrap();
+        let device_b = pipeline::compile(&input, Default::default()).unwrap();
+        let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &device_b)?;
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            let artifact = device_a.runnable_gpu(dialect).unwrap();
+            assert!(matches!(DeviceRequest::for_runnable(request.clone(), &artifact, Default::default(), NonZeroU64::MAX),
+                Err(DeviceStop::Request(Mismatch::Model))));
+            let artifact = device_b.runnable_gpu(dialect).unwrap();
+            assert_eq!(DeviceRequest::for_runnable(request.clone(), &artifact, Default::default(), NonZeroU64::MAX).unwrap().claim(), &request);
+        }
+        let scalar = ready.claim_request(&ready.bind_input(&input).unwrap())?;
+        let gpu_b = device_b.runnable_gpu(Dialect::Msl).unwrap();
+        assert!(matches!(DeviceRequest::for_runnable(scalar.clone(), &gpu_b, Default::default(), NonZeroU64::MAX), Err(DeviceStop::Request(Mismatch::Model))));
+        let model_b = cuda::model(&device_b).unwrap();
+        assert!(matches!(DeviceRequest::for_module(scalar, cuda::sealed(&model_b).unwrap(), Default::default(), NonZeroU64::MAX), Err(DeviceStop::Request(Mismatch::Model))));
+        let model = cuda::model(&device_a).unwrap();
+        assert!(matches!(DeviceRequest::for_module(request, cuda::sealed(&model).unwrap(), Default::default(), NonZeroU64::MAX),
+            Err(DeviceStop::Request(Mismatch::Model))));
+        Ok(())
+    }).unwrap();
 }

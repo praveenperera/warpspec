@@ -97,9 +97,9 @@ impl CompiledPackage {
         GpuModule::try_from(self.lir()?.clone()).ok()
     }
 
-    /// The verdict kernel and host tables for `dialect`, named `name` in reports; a refusal
+    /// The verdict kernel and host tables for `dialect`; a refusal
     /// names why the GPU cannot run the package as compiled
-    pub fn runnable_gpu(&self, name: &str, dialect: Dialect) -> Result<RunnableGpu, Blocker> {
+    pub fn runnable_gpu(&self, dialect: Dialect) -> Result<RunnableGpu, Blocker> {
         let not_gpu = |why: &str| Blocker::construct(dialect.backend(), why);
         if self.request().target() != CompileTarget::Gpu {
             return Err(not_gpu("the package was compiled for a CPU target"));
@@ -107,6 +107,6 @@ impl CompiledPackage {
         let Some(m) = self.lir() else {
             return Err(not_gpu("a probe package carries no verdict"));
         };
-        Ok(warpspec_lir::lower_module(m.clone(), name, dialect)?.into_runnable())
+        Ok(warpspec_lir::lower_module(m.clone(), self.name(), dialect)?.into_runnable())
     }
 }

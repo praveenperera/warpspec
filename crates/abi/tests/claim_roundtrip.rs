@@ -18,6 +18,9 @@ fn text(s: &str) -> NonEmpty {
 }
 fn request(search: Search) -> Request {
     Request {
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
         model: text("Counter/Inv"),
         words: nz(1),
         deadlock: true,
@@ -98,6 +101,8 @@ fn init_inv(fate: Fate, predicate: Predicate) -> InitialCheck {
 }
 fn occ(slot: u32) -> Occurrence {
     Occurrence {
+        action: slot,
+        emission: 0,
         slot,
         cursor: vec![],
         copy: 0,
@@ -1425,4 +1430,52 @@ fn missing_nullable_field_is_a_malformed_shape_not_bad_evidence() {
         ExitClaim::decode(&serde_json::to_vec(&value).unwrap(), &r),
         Err(ClaimError::Malformed(_))
     ));
+}
+
+#[test]
+fn occurrence_preserves_both_coordinate_systems() {
+    let occurrence = Occurrence {
+        action: 2,
+        emission: 7,
+        slot: 5,
+        cursor: vec![13, 21],
+        copy: 1,
+    };
+    let mut value = serde_json::to_value(&occurrence).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Occurrence>(value.clone()).unwrap(),
+        occurrence
+    );
+    value["extra"] = json!(0);
+    assert!(serde_json::from_value::<Occurrence>(value).is_err());
+}
+
+#[test]
+fn packed_claim_preserves_startup_artifact_and_execution() {
+    let mut expected = request(Search::Bfs);
+    expected.encoding = Encoding::Packed {
+        artifact: ArtifactId::from_hex(&"a4".repeat(32)).unwrap(),
+    };
+    let claim = ExitClaim::new(expected.clone(), pause(frontier())).unwrap();
+    let bytes = serde_json::to_vec(&claim).unwrap();
+    assert_eq!(ExitClaim::decode(&bytes, &expected).unwrap(), claim);
+    for other in [
+        Request {
+            startup: StartupId::fresh(),
+            ..expected.clone()
+        },
+        Request {
+            execution: ExecutionId::fresh(),
+            ..expected.clone()
+        },
+        Request {
+            encoding: Encoding::Scalar,
+            ..expected
+        },
+    ] {
+        assert!(matches!(
+            ExitClaim::decode(&bytes, &other),
+            Err(ClaimError::WrongMode)
+        ));
+    }
 }
