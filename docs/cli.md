@@ -279,14 +279,14 @@ The command exits 0 when the JIT is available and the checks pass. No GPU or Rus
 
 `check`, `gen`, `doctor` and `cache` use `--cache-dir DIR` first, then `WARPSPEC_CACHE_DIR`. An empty environment variable is unset. A path made only of spaces is an error. The default is `$XDG_CACHE_HOME/warpspec` or `~/.cache/warpspec`.
 
-- `cache status --json` reports `cache_dir`, `exists`, `total_bytes` and managed `entries`. Each entry has an `area`, `path`, `bytes` and `old`. Old entries are outside `v1/`.
-- `cache clean` removes current and old entries except NVRTC. Select areas with `--models`, `--code`, `--target` and `--nvrtc`. The rustc build and its runtime are one target entry.
+- `cache status --json` reports `cache_dir`, `exists`, `total_bytes` and managed `entries`. Each entry has an `area`, `path`, `bytes` and `old`. Old entries are outside `v1/`. Status includes the size of the old `runner/` build directory as an old target. It has no ownership stamp, so clean and prune leave it in place.
+- `cache clean` removes current and old entries except NVRTC. Select areas with `--models`, `--code`, `--target` and `--nvrtc`. The rustc build and its runtime are one target entry. A failed build can leave a model directory with an ownership stamp. Only a completed runner can be reused.
 - `cache prune [--max-age DAYS | --max-bytes BYTES]` removes entries older than the age limit or removes the least recently used entries until the selected total fits. The default scope excludes old entries and NVRTC. With neither limit, prune uses `WARPSPEC_CACHE_MAX` or 128 MiB.
 - Both commands accept `--old` (alias `--legacy`) for old entries only. **`--all` includes both old entries and NVRTC**, even for prune. Use `--dry-run --json` to see the entry and byte counts without deleting anything.
 
-Only regular files named with a 64-digit hexadecimal key and the `.wscode` extension count as code entries. Model, target and NVRTC directories need a matching name and ownership stamp. Other entries and symlinked areas are skipped. **Cleanup removes a stamped directory as a unit, including any files added to it.** Keep personal files outside these directories.
+Code entries include regular `.wscode` files with a 64-digit hexadecimal key and PTX and CUDA kernel files with a recognized key and ownership header. Model, target and NVRTC directories need a matching name and ownership stamp. Other entries and symlinked areas are skipped. **Cleanup removes a stamped directory as a unit, including any files added to it.** Keep personal files outside these directories.
 
-The JIT cache key includes the model, options, compiler sources, runtime, file format and CPU target. `WARPSPEC_CODE_CACHE_MAX` limits native images separately. Set it to `0` to bypass this cache without disabling the rustc build cache. After writing a native image, warpspec tries to trim code first and then all current managed entries except NVRTC. `--cache-max` overrides `WARPSPEC_CACHE_MAX` for a check. Limits accept byte counts, size suffixes such as `128M` and `2G`, or `unlimited`.
+The JIT cache key includes the model, options, compiler sources, runtime, file format and CPU target. `WARPSPEC_CODE_CACHE_MAX` limits native images separately. Set it to `0` to bypass this cache without disabling the rustc build cache. A total limit of `0` bypasses native image reads and writes even if the code limit is higher. Automatic cleanup applies the native image limit first. The default 128 MiB limit excludes shared rustc build targets. An explicit total limit includes these targets. Both exclude old entries and NVRTC. `--cache-max` overrides `WARPSPEC_CACHE_MAX` for a check. Limits accept byte counts, size suffixes such as `128M` and `2G`, or `unlimited`.
 
 ### Locking
 

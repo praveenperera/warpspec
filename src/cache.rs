@@ -63,7 +63,7 @@ pub(crate) fn image(
     m: &VerifiedModule,
     limits: Limits,
 ) -> Result<Artifact> {
-    if limits.code == CacheLimit::Bytes(0) {
+    if !limits.keeps_images() {
         return compile(m);
     }
     Ok(cached_image(root, key, m, limits)?.0)
@@ -134,7 +134,7 @@ pub(crate) struct Store {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
-    limit: CacheLimit,
+    limit: Option<CacheLimit>,
     code: CacheLimit,
 }
 
@@ -166,7 +166,7 @@ fn kernel_dir(root: &Path, compiler: CudaCompiler) -> CacheDir {
 impl Store {
     /// Bypass the cache if disabled or if the layout cannot be locked
     pub(crate) fn cuda_session(&self, compiler: CudaCompiler) -> Option<impl KernelCache + '_> {
-        if self.limits.limit == CacheLimit::Bytes(0) {
+        if !self.limits.enabled() {
             return None;
         }
         Some(CudaSession {
@@ -179,7 +179,7 @@ impl Store {
     /// Whether rustc runners and their shared build directory may be kept: a cache limit of
     /// 0 keeps nothing under the cache directory
     pub(crate) fn keeps_runners(&self) -> bool {
-        self.limits.limit != CacheLimit::Bytes(0)
+        self.limits.enabled()
     }
 
     /// The cache a check reads and writes, none under `--no-cache`; the pin keeps an upgrade
@@ -270,7 +270,7 @@ impl Keyed<'_> {
     /// when the code cache is off or cannot be used, which leaves the JIT to compile it
     pub(crate) fn image(&self) -> Option<(Artifact, CodeUse)> {
         let store = self.store;
-        if store.limits.code == CacheLimit::Bytes(0) {
+        if !store.limits.keeps_images() {
             return None;
         }
         let (artifact, hit) =
@@ -328,16 +328,19 @@ impl Keyed<'_> {
         // rather than replace it under a running check or stamp bytes it did not write
         let built = source.build_or_reuse(
             work.path(),
-            || Ok(stamped().then(|| path.clone())),
-            |built, _| {
-                // only a successful build owns a cache entry; a foreign directory never does
-                if !dir.create_dir()? && read_text(&dir, MODEL_MARKER).is_none_or(|m| m != marker) {
+            || {
+                // claim a new directory under the build lock before publishing any runner
+                if dir.create_dir()? {
+                    dir.write_atomic(MODEL_MARKER, marker.as_bytes(), Replace::Any)?;
+                } else if read_text(&dir, MODEL_MARKER).is_none_or(|m| m != marker) {
                     return Err(eyre!(
                         "{} is not a warpspec runner directory",
                         dir.path().display()
                     ));
                 }
-                dir.write_atomic(MODEL_MARKER, marker.as_bytes(), Replace::Any)?;
+                Ok(stamped().then(|| path.clone()))
+            },
+            |built, _| {
                 dir.copy_atomic(built, &exe, Replace::Any)?;
                 // the stamp hashes the bytes the entry holds, not the ones cargo wrote
                 let bytes =
@@ -407,9 +410,17 @@ fn runner_stamp(key: &Key, label: &str, runner: &[u8]) -> String {
 }
 
 impl Limits {
+    fn enabled(self) -> bool {
+        self.limit != Some(CacheLimit::Bytes(0))
+    }
+
+    fn keeps_images(self) -> bool {
+        self.enabled() && self.code != CacheLimit::Bytes(0)
+    }
+
     fn new(limit: Option<CacheLimit>, code: Option<CacheLimit>) -> Self {
         Self {
-            limit: limit.unwrap_or(DEFAULT_LIMIT),
+            limit,
             code: code.unwrap_or(CacheLimit::Unlimited),
         }
     }
@@ -425,7 +436,10 @@ impl Limits {
 
     fn trim(self, root: &Path) {
         if let Ok(_lock) = lock(root, true) {
-            for (limit, only_jit) in [(self.code, true), (self.limit, false)] {
+            for (limit, only_jit) in [
+                (self.code, true),
+                (self.limit.unwrap_or(DEFAULT_LIMIT), false),
+            ] {
                 if let CacheLimit::Bytes(bytes) = limit
                     && let Ok(mut entries) = eviction::scan(root)
                 {
@@ -435,6 +449,7 @@ impl Limits {
                                 e.key.is_some()
                             } else {
                                 e.area != eviction::Area::Nvrtc
+                                    && (self.limit.is_some() || e.area != eviction::Area::Target)
                             }
                     });
                     let _ = eviction::trim(entries, eviction::Limit::Bytes(bytes), false);

@@ -68,7 +68,7 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
     let root = dir.path();
     fs::write(root.join("Ring.tla"),"---- MODULE Ring ----\nEXTENDS Naturals, TLC\nASSUME PrintT(123)\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 5\n====\n").unwrap();
     fs::write(root.join("Ring.cfg"), "INIT Init NEXT Next\n").unwrap();
-    let run = |budget: &str| {
+    let run = |budget: &str, total: &str, args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(root)
             .env_remove("WARPSPEC_CACHE_MAX")
@@ -85,6 +85,8 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
                 "cache",
             ])
             .env("WARPSPEC_CODE_CACHE_MAX", budget)
+            .env("WARPSPEC_CACHE_MAX", total)
+            .args(args)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -92,10 +94,17 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
         assert_eq!(report["stats"]["distinct"], 5);
         assert_eq!(report["stats"]["generated"], 6);
         assert_eq!(report["prints"], serde_json::json!(["123"]));
+        report["cache"].clone()
     };
-    run("0");
-    assert!(!root.join("cache/v1/code").exists());
-    run("128M");
+    for (code, total, args) in [
+        ("0", "128M", &[][..]),
+        ("128M", "0", &[]),
+        ("128M", "128M", &["--cache-max", "0"]),
+    ] {
+        assert!(run(code, total, args).is_null());
+        assert!(!root.join("cache/v1/code").exists());
+    }
+    assert_eq!(run("128M", "128M", &[])["hit"], false);
     let path = fs::read_dir(root.join("cache/v1/code"))
         .unwrap()
         .next()
@@ -104,13 +113,15 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
         .path();
     let modified = || fs::metadata(&path).unwrap().modified().unwrap();
     let before = modified();
-    run("128M");
+    assert!(run("128M", "0", &[]).is_null());
+    assert!(run("128M", "128M", &["--cache-max", "0"]).is_null());
+    assert_eq!(run("128M", "128M", &[])["hit"], true);
     assert_eq!(modified(), before);
     fs::File::open(&path)
         .unwrap()
         .set_modified(std::time::SystemTime::UNIX_EPOCH)
         .unwrap();
-    run("128M");
+    assert_eq!(run("128M", "128M", &[])["hit"], true);
     assert!(modified() >= before);
 }
 
@@ -155,9 +166,14 @@ fn rustc_builds_use_a_managed_target_or_a_temporary_directory() {
     assert_eq!(failed["error"]["kind"], "runner");
     let status = run(&["cache", "status"]);
     let entries = status["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["area"], "target");
-    assert_eq!(entries[0]["old"], false);
+    assert_eq!(entries.len(), 2);
+    let model = entries.iter().find(|e| e["area"] == "models").unwrap();
+    let path = root.join(model["path"].as_str().unwrap());
+    assert!(path.join(".warpspec-model").is_file());
+    assert!(!path.join(".warpspec-runner").exists());
+    assert!(entries.iter().any(|e| e["area"] == "target"));
+    assert!(entries.iter().all(|e| e["old"] == false));
+    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 1);
     assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
     assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
 }

@@ -72,6 +72,19 @@ fn measure(path: &Path) -> io::Result<(u64, SystemTime)> {
     ))
 }
 
+/// The old standalone build had no ownership stamp, so only status may see it
+pub(crate) fn legacy_runner(root: &Path) -> io::Result<Option<(PathBuf, u64)>> {
+    if !matches!(
+        probe_real_dir_under(root, Path::new("runner"))?,
+        ExistingDir::Real
+    ) {
+        return Ok(None);
+    }
+    let path = root.join("runner");
+    let (size, _) = measure(&path)?;
+    Ok(Some((path, size)))
+}
+
 pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = vec![];
     if root.try_exists()? && !root.is_dir() {
