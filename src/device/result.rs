@@ -18,7 +18,7 @@ use warpspec_abi::search_counts::{ClosingTotals, InitPrefix, WorkerStop};
 use warpspec_abi::wire::claim::{
     Admission as ClaimAdmission, BfsExit, Candidate as ClaimCandidate, ClaimError, Emission,
     EngineStop, ExitClaim, Expansion, ExpansionExit, ExpansionFault, Fault, History, InitExit,
-    InitFault, InitTail, InitialCheck, Occurrence, PartialState, Predicate, Progress, SearchExit,
+    InitFault, InitTail, InitialCheck, PartialState, Predicate, Progress, SearchExit,
     Stop as ClaimStop, SuccessorCheck, Visit,
 };
 use warpspec_abi::{
@@ -930,20 +930,9 @@ impl<T> Failure<T> {
     }
 }
 
-/// An emission in the coordinates the interpreter replays a claim by: its TLC action and its
-/// position among that action's emissions from the parent, each copy one emission, never the
-/// physical slot, family cursor or copy a backend's layout gives
-fn occurrence(e: &Edge) -> Occurrence {
-    Occurrence {
-        slot: e.action,
-        cursor: e.replay_cursor().to_vec(),
-        copy: 0,
-    }
-}
-
 fn emission(e: &Edge, candidate: ClaimCandidate) -> Emission {
     Emission {
-        occurrence: occurrence(e),
+        occurrence: e.claim_occurrence(),
         candidate,
     }
 }
@@ -1064,7 +1053,7 @@ fn successor(
         }
         Candidate::Fault { site, raised, .. } => Failure::Check {
             check: ExpansionFault::Next {
-                occurrence: occurrence(e),
+                occurrence: e.claim_occurrence(),
                 fault: fault(*site, *raised)?,
             },
             bits: ERR_ENCODING | ERR_INVARIANT,
@@ -1075,7 +1064,7 @@ fn successor(
         },
         Candidate::Incomplete(words) => Failure::Check {
             check: ExpansionFault::SuccessorUnassigned {
-                occurrence: occurrence(e),
+                occurrence: e.claim_occurrence(),
                 state: PartialState {
                     words: words.clone(),
                 },

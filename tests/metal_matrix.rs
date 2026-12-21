@@ -158,7 +158,7 @@ Pos == <<x, y>>
 
     fn runnable(name: &str, tla: &str, cfg: &str, int_bits: Option<u32>) -> RunnableGpu {
         package(name, tla, cfg, int_bits)
-            .runnable_gpu(name, Dialect::Msl)
+            .runnable_gpu(Dialect::Msl)
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 

@@ -919,6 +919,8 @@ fn exact_runtime_witness_bypasses_the_limit() {
                             visit: Visit::Dequeue,
                             emissions: vec![Emission {
                                 occurrence: Occurrence {
+                                    action: 0,
+                                    emission: 0,
                                     slot: 0,
                                     cursor: vec![],
                                     copy: 0,

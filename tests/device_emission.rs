@@ -83,7 +83,7 @@ const PTX_KERNELS: [&str; 11] = [
 ];
 
 fn emitted(pkg: &CompiledPackage, name: &str, dialect: Dialect) -> RunnableGpu {
-    let run = pkg.runnable_gpu(name, dialect).unwrap();
+    let run = pkg.runnable_gpu(dialect).unwrap();
     assert_eq!(run.dialect(), dialect);
     run.require_dialect(dialect).unwrap();
     assert_eq!(run.meta().name, name);
@@ -192,7 +192,7 @@ fn a_scalar_counter_emits_every_dialect_without_pruned_checks() {
     );
     assert_eq!(cpu.lir().unwrap().meta.init, m.meta.init);
     assert!(cpu.gpu_module().is_none());
-    let err = cpu.runnable_gpu("Counter", Dialect::Msl).unwrap_err();
+    let err = cpu.runnable_gpu(Dialect::Msl).unwrap_err();
     assert_eq!(err.kind, warpspec_lir::gpu::Kind::UnsupportedConstruct);
     assert!(
         err.reason
@@ -239,7 +239,7 @@ fn a_gpu_target_refuses_what_it_cannot_run_rather_than_dropping_it() {
         CompileRequest::probe(ProbePlatform::Gpu),
     );
     assert!(probe.lir().is_none() && probe.gpu_module().is_none());
-    let err = probe.runnable_gpu("Cut", Dialect::Cuda).unwrap_err();
+    let err = probe.runnable_gpu(Dialect::Cuda).unwrap_err();
     assert!(
         err.reason.contains("a probe package carries no verdict"),
         "{err}"

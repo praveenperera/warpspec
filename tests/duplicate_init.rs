@@ -134,6 +134,9 @@ Keep == {keep}
     assert!(meta.runtime);
     let generated = meta.init_generated;
     let request = Request {
+        startup: package.startup_id(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: package.encoding(),
         model: "Replay".to_owned().try_into().unwrap(),
         words: NonZeroU64::new(meta.words).unwrap(),
         deadlock: true,

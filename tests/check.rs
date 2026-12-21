@@ -5008,7 +5008,7 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
 
         let gpu = metal_fixture::gpu();
         let art = package("Grid", GRID, GRID_CFG, Some(32))
-            .runnable_gpu("Grid", warpspec_lir::Dialect::Msl)
+            .runnable_gpu(warpspec_lir::Dialect::Msl)
             .expect("an MSL artifact");
         let exit = settle(&art, &[], &growing(1 << 16)).expect("an exact Metal search");
         assert_eq!(

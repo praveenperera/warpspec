@@ -1023,8 +1023,8 @@ mod gpu {
 
 /// The runner's whole run: parses the command line, runs the command with the generated
 /// models `M` lists, and prints its JSON; when `EXIT_REQUEST_ENV` is set, runs the encoded
-/// exit request directly with only its storage options, on the model `EXIT_MODEL_ENV` names
-/// when it is set and on the request's own model otherwise
+/// exit request directly. Packed requests require the registry key in `EXIT_MODEL_ENV`;
+/// a scalar model defaults to the request name
 pub fn main<M: Registry>() -> Result<()> {
     if let Some(request) = std::env::var_os(EXIT_REQUEST_ENV) {
         let storage = Storage::child(std::env::args_os())?;
@@ -1374,8 +1374,7 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
 /// Environment variable that carries the encoded exit request
 pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 
-/// Environment variable naming the model a cached runner was built with, which answers the
-/// exit request in place of a model named by the request's own per-run identity
+/// Registry key of the installed model, independent of the execution token
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
@@ -1546,5 +1545,8 @@ pub fn generated_claim<M: Registry>(
     request: &warpspec_abi::wire::claim::Request,
     storage: &Storage,
 ) -> Result<Vec<u8>> {
+    if model != request.installed_model() {
+        color_eyre::eyre::bail!("request does not identify the installed model");
+    }
     M::with(model, generated::ClaimSearch { model, request, storage })??.encode()
 }

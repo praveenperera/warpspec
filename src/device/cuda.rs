@@ -44,12 +44,12 @@ impl KernelCache for &CacheDir {
 }
 
 /// The model of a package compiled for a GPU verdict, sealed from its verified module with
-/// its own checks, named `name` in reports
-pub fn model(package: &CompiledPackage, name: &str) -> Result<Model, DeviceStop> {
+/// its own checks and root module name
+pub fn model(package: &CompiledPackage) -> Result<Model, DeviceStop> {
     let module = package
         .gpu_module()
         .ok_or(DeviceStop::Request(Mismatch::Package))?;
-    Model::from_module(module, name).map_err(|refusal| {
+    Model::from_module(module, package.name()).map_err(|refusal| {
         DeviceStop::Metadata(match refusal {
             ModelRefusal::Checks(r) => r.into(),
             ModelRefusal::NoSlots => Metadata::NoSlots,

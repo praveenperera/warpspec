@@ -91,15 +91,13 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use warpspec_abi::wire::claim;
-use warpspec_sema::startup::ModelPurpose;
+use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
@@ -126,28 +124,18 @@ use crate::value::{Cutoff, Value};
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
 /// so two runs' brands never unify and nothing branded by one is accepted by another
 pub struct RunIdentity<'run> {
-    model: String,
     brand: PhantomData<fn(&'run ()) -> &'run ()>,
 }
 
 impl RunIdentity<'_> {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .expect("run identity exhausted");
-        RunIdentity {
-            model: format!("{id}:{}", RandomState::new().hash_one(id)),
-            brand: PhantomData,
-        }
+        RunIdentity { brand: PhantomData }
     }
 }
 
-/// Reads one packed state as its variables' values in a projection's tree
-type PackedDecode<'d> = &'d dyn Fn(&[u64]) -> Result<Vec<CanonValue>, String>;
-
 /// A compiler projection checked against the ready machine's own startup
 pub struct BoundInput<'run, 's> {
+    execution: claim::ExecutionId,
     brand: PhantomData<RunIdentity<'run>>,
     input: &'s CompilerInput<'s>,
 }
@@ -498,12 +486,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// Bind a detached projection only if this machine ran its startup
     pub fn bind_input<'s>(&self, input: &'s CompilerInput<'s>) -> Option<BoundInput<'run, 's>> {
-        input
-            .belongs_to(self.startup_output())
-            .then_some(BoundInput {
-                brand: PhantomData,
-                input,
-            })
+        input.belongs_to(self.startup_output()).then(|| BoundInput {
+            execution: claim::ExecutionId::fresh(),
+            brand: PhantomData,
+            input,
+        })
     }
 
     /// What startup left, frozen for other threads, or why it cannot leave this machine
@@ -646,28 +633,35 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// The request for this run's immutable verdict projection. Each variable occupies
     /// one word: a sign-extended TLC integer, or a high half of 1 (Boolean), 2 (string)
     /// or 3 (model value) and a low half of 0/1 or the startup name rank respectively.
-    /// Slots are startup action splits, with the first build at
-    /// the empty cursor and later builds at their zero-based ordinal within that split
     pub fn claim_request(&self, input: &BoundInput<'run, '_>) -> Result<claim::Request, Stop> {
-        self.request_with(input, self.prog.hir.vars.len() as u64)
+        self.request_with(input, None)
     }
 
-    /// The request for this run's verdict projection over states packed in a compiled layout
-    /// of `words` words each, which [`Self::bind_packed_claim`] reads back through the
-    /// layout's decoder
-    pub fn claim_request_words(
+    /// Select the verified decoder and width from this startup's compiled package
+    pub fn packed_request(
         &self,
         input: &BoundInput<'run, '_>,
-        words: u64,
+        model: &dyn PackedModel,
     ) -> Result<claim::Request, Stop> {
-        self.request_with(input, words)
+        self.request_with(input, Some(model))
     }
 
     fn request_with(
         &self,
         input: &BoundInput<'run, '_>,
-        words: u64,
+        model: Option<&dyn PackedModel>,
     ) -> Result<claim::Request, Stop> {
+        let identity = input.input.identity;
+        let (words, encoding) = match model {
+            Some(m) if m.startup() == identity && m.projection() == input.input.request => (
+                m.words(),
+                claim::Encoding::Packed {
+                    artifact: m.artifact_id(),
+                },
+            ),
+            Some(_) => return Err(self.rejected()),
+            None => (self.prog.hir.vars.len() as u64, claim::Encoding::Scalar),
+        };
         if input.input.request.purpose() != ModelPurpose::VerdictReady
             || self.prog.dump.is_some()
             || self.prog.coverage
@@ -675,9 +669,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             return Err(self.rejected());
         }
         Ok(claim::Request {
-            model: self
-                .identity
-                .model
+            startup: identity.id,
+            execution: input.execution,
+            encoding,
+            model: identity
+                .name
                 .clone()
                 .try_into()
                 .map_err(|_| self.rejected())?,
@@ -701,40 +697,33 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
     ) -> Result<BoundClaim<'run>, Stop> {
-        let words = self.prog.hir.vars.len() as u64;
-        self.bind_claim_with(input, words, claim, registers, seen, None)
+        self.bind_claim_with(input, claim, registers, seen, None)
     }
 
-    /// Bind the wire evidence of states packed `words` words each
-    /// ([`Self::claim_request_words`]) to the active checks before consuming the machine:
-    /// `decode` reads one packed state as its variables' values in the projection's tree, and
-    /// reads each state the claim carries once
+    /// Bind packed evidence using the same package that supplied the execution contract
     pub fn bind_packed_claim(
         &self,
         input: &BoundInput<'run, '_>,
-        words: u64,
+        model: &dyn PackedModel,
         claim: claim::ExitClaim,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
-        decode: impl Fn(&[u64]) -> Result<Vec<CanonValue>, String>,
     ) -> Result<BoundClaim<'run>, Stop> {
-        self.bind_claim_with(input, words, claim, registers, seen, Some(&decode))
+        self.bind_claim_with(input, claim, registers, seen, Some(model))
     }
 
-    /// The one binding of wire evidence: a scalar claim's words read one per variable, a
-    /// packed claim's through `packed`
     fn bind_claim_with(
         &self,
         input: &BoundInput<'run, '_>,
-        words: u64,
         claim: claim::ExitClaim,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
-        packed: Option<PackedDecode<'_>>,
+        packed: Option<&dyn PackedModel>,
     ) -> Result<BoundClaim<'run>, Stop> {
-        if claim.request() != &self.request_with(input, words)? {
-            return Err(self.rejected());
-        }
+        let expected = self.request_with(input, packed)?;
+        let matched = crate::check::MatchedClaim::admit(&expected, packed, claim)
+            .ok_or_else(|| self.rejected())?;
+        let claim = matched.claim();
         let value = self.decoder(input);
         let lookups = self.decode_lookups(registers, seen, value)?;
         let states = match packed {
@@ -742,9 +731,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 let vars = self.prog.hir.vars.len();
                 let mut table = HashMap::new();
                 for state in
-                    WireReplay::claim_states(&claim).map_err(|f| after_startup(&self.m, stop(f)))?
+                    WireReplay::claim_states(claim).map_err(|f| after_startup(&self.m, stop(f)))?
                 {
-                    let row = decode(&state).map_err(|_| self.rejected())?;
+                    let row = decode
+                        .decode(&input.input.startup.tree, &state)
+                        .map_err(|_| self.rejected())?;
                     if row.len() != vars {
                         return Err(self.rejected());
                     }
@@ -769,7 +760,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     .collect::<Result<_, _>>()?,
             ),
         };
-        let evidence = WireReplay::bind(claim, states, lookups)
+        let evidence = WireReplay::bind(matched, states, lookups)
             .map_err(|f| after_startup(&self.m, stop(f)))?;
         Ok(BoundClaim {
             evidence,
@@ -1185,7 +1176,9 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                                 visit: Visit::Dequeue,
                                 emissions: vec![Emission {
                                     occurrence: Occurrence {
-                                        slot: u32::from(change == "slot"),
+                                        action: u32::from(change == "slot"),
+                                        emission: u64::from(change == "cursor"),
+                                        slot: 0,
                                         cursor: if change == "cursor" { vec![1] } else { vec![] },
                                         copy: u32::from(change == "copy"),
                                     },

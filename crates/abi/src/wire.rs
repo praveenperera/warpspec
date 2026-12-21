@@ -1426,7 +1426,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 3;
+    pub const VERSION: u64 = 4;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -1601,6 +1601,7 @@ pub mod claim {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct HistoryIndex {
         origins: Vec<Discovery>,
+        slots: BTreeSet<(u32, u32, usize)>,
         initial: u64,
         widest: u64,
     }
@@ -1681,7 +1682,11 @@ pub mod claim {
     #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Occurrence {
-        /// Zero-based action slot
+        /// TLC action in startup order
+        pub action: u32,
+        /// Zero-based emission within this action, including copies
+        pub emission: u64,
+        /// Physical slot in the compiled model
         pub slot: u32,
         /// Family cursor immediately before the build, empty for a scalar slot
         pub cursor: Vec<u64>,
@@ -1911,18 +1916,24 @@ pub mod claim {
     }
 
     impl Occurrence {
-        fn admit(&self) -> Result<(), ClaimError> {
-            if self.slot == crate::NO_SLOT || self.copy >= crate::MULT_MAX {
+        fn admit(&self, index: &mut HistoryIndex) -> Result<(), ClaimError> {
+            if self.action == crate::NO_SLOT
+                || self.slot == crate::NO_SLOT
+                || self.copy >= crate::MULT_MAX
+            {
                 return Err(ClaimError::Evidence);
             }
+            index
+                .slots
+                .insert((self.slot, self.action, self.cursor.len()));
             Ok(())
         }
     }
 
     impl Edge {
-        fn admit(&self) -> Result<(), ClaimError> {
+        fn admit(&self, index: &mut HistoryIndex) -> Result<(), ClaimError> {
             match self {
-                Self::Real { occurrence } => occurrence.admit(),
+                Self::Real { occurrence } => occurrence.admit(index),
                 Self::Stutter {} => Ok(()),
             }
         }
@@ -2080,11 +2091,84 @@ pub mod claim {
             }
         }
     }
+    macro_rules! identity {
+        ($name:ident, $doc:literal) => {
+            #[doc = $doc]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+            pub struct $name([u64; 2]);
+
+            impl $name {
+                /// Mint a process-unique serial with an independent salt across processes
+                pub fn fresh() -> Self {
+                    use core::sync::atomic::{AtomicU64, Ordering};
+                    use std::hash::{BuildHasher, RandomState};
+                    static NEXT: AtomicU64 = AtomicU64::new(0);
+                    let id = NEXT
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                        .expect("identity exhausted");
+                    Self([id, RandomState::new().hash_one(id)])
+                }
+            }
+        };
+    }
+    identity!(
+        StartupId,
+        "The exact frozen startup, including its checks and options"
+    );
+    identity!(
+        ExecutionId,
+        "One execution, never part of an artifact cache key"
+    );
+
+    /// Content identity of verified code including its checks and decoder
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct ArtifactId([u8; 32]);
+
+    impl ArtifactId {
+        /// Read the compiler’s SHA-256 module digest
+        pub fn from_hex(digest: &str) -> Result<Self, String> {
+            let invalid = || String::from("invalid module digest");
+            if digest.len() != 64 || !digest.is_ascii() {
+                return Err(invalid());
+            }
+            let mut bytes = [0; 32];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).map_err(|_| invalid())?;
+            }
+            Ok(Self(bytes))
+        }
+    }
+
+    impl fmt::Display for ArtifactId {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            for byte in self.0 {
+                write!(f, "{byte:02x}")?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The state representation the supervisor expects to decode
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Encoding {
+        /// One scalar per variable in startup order
+        Scalar,
+        /// The verified module including its full decoder
+        Packed { artifact: ArtifactId },
+    }
+
     /// Identity supplied independently by the supervisor
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Request {
-        /// Model, layout and configured checks identity
+        /// Origin of the selected checks and options
+        pub startup: StartupId,
+        /// Execution admitted by the supervisor
+        pub execution: ExecutionId,
+        /// State decoder
+        pub encoding: Encoding,
+        /// Root module name
         pub model: NonEmpty,
         /// State width in words
         pub words: NonZeroU64,
@@ -2122,6 +2206,14 @@ pub mod claim {
     }
 
     impl Request {
+        /// Name baked into a standalone runner, independent of the executing startup
+        pub fn installed_model(&self) -> String {
+            match self.encoding {
+                Encoding::Scalar => self.model.as_str().into(),
+                Encoding::Packed { artifact } => std::format!("{}:{artifact}", self.model.as_str()),
+            }
+        }
+
         /// Whether the search the request selects is one a runner answers: depth-limited
         /// search only to a bound of at least 2 and without temporal checks, and a walk
         /// selected among the walks requested. Every runner and the claim decoder admit a
@@ -2669,6 +2761,13 @@ pub mod claim {
         pub fn request(&self) -> &Request {
             &self.0.request
         }
+        /// Check the physical coordinates indexed during admission against the compiled walk
+        pub fn matches_slots(&self, actions: &[u32], cursor_words: u64) -> bool {
+            self.2.slots.iter().all(|&(slot, action, width)| {
+                actions.get(slot as usize) == Some(&action) && width as u64 == cursor_words
+            })
+        }
+
         /// Locate a discovery without scanning the history again
         pub fn discovery(&self, id: usize) -> Option<Discovery> {
             self.2.origins.get(id).copied()
@@ -2790,8 +2889,13 @@ pub mod claim {
     }
     type BuildKey<'a> = (u32, &'a [u64]);
     impl<'a> Builds<'a> {
-        fn emit(&mut self, o: &'a Occurrence, state: &'a [u64]) -> ResultOf<()> {
-            o.admit()?;
+        fn emit(
+            &mut self,
+            index: &mut HistoryIndex,
+            o: &'a Occurrence,
+            state: &'a [u64],
+        ) -> ResultOf<()> {
+            o.admit(index)?;
             let (next, result) = self
                 .results
                 .entry((o.slot, &o.cursor))
@@ -2800,8 +2904,8 @@ pub mod claim {
             *next += 1;
             Ok(())
         }
-        fn incomplete(&self, o: &Occurrence) -> ResultOf<()> {
-            o.admit()?;
+        fn incomplete(&self, index: &mut HistoryIndex, o: &Occurrence) -> ResultOf<()> {
+            o.admit(index)?;
             require(o.copy == 0 && !self.results.contains_key(&(o.slot, &o.cursor)))
         }
     }
@@ -2979,7 +3083,7 @@ pub mod claim {
             for (i, e) in emissions.iter().enumerate() {
                 let c = &e.candidate;
                 self.state(&c.state)?;
-                builds.emit(&e.occurrence, &c.state)?;
+                builds.emit(&mut self.index, &e.occurrence, &c.state)?;
                 require(
                     c.admission != Admission::BeforeInsertion
                         || (i + 1 == emissions.len()
@@ -3009,12 +3113,12 @@ pub mod claim {
             let placement = match end {
                 None => VisitEnd::Settled,
                 Some(ExpansionFault::Next { occurrence, fault }) => {
-                    builds.incomplete(occurrence)?;
+                    builds.incomplete(&mut self.index, occurrence)?;
                     fault.admit(FaultContext::Next)?;
                     VisitEnd::Settled
                 }
                 Some(ExpansionFault::SuccessorUnassigned { occurrence, state }) => {
-                    builds.incomplete(occurrence)?;
+                    builds.incomplete(&mut self.index, occurrence)?;
                     self.partial(state)?;
                     VisitEnd::Incomplete
                 }
@@ -3154,7 +3258,7 @@ pub mod claim {
             let totals = self.history(&exit.history, earlier, None)?;
             self.name(List::Atom, &exit.atom)?;
             exit.fault.admit(FaultContext::TemporalAction)?;
-            exit.edge.admit()?;
+            exit.edge.admit(&mut self.index)?;
             if let Edge::Real { occurrence } = &exit.edge {
                 let source = *at(&self.graph.discoveries, parent.parent)?;
                 require(self.graph.transitions.contains_key(&(source, occurrence)))?;
@@ -3179,7 +3283,7 @@ pub mod claim {
             for (i, n) in l.nodes.iter().enumerate() {
                 self.state(&n.state)?;
                 let target = &l.nodes.get(i + 1).unwrap_or(close).state;
-                n.edge.admit()?;
+                n.edge.admit(&mut self.index)?;
                 match &n.edge {
                     Edge::Stutter {} => {
                         require(n.state == *target)?;
@@ -3268,13 +3372,13 @@ pub mod claim {
             }
         }
 
-        fn walk(&self, path: &Path, stats: WalkStats) -> ResultOf<u64> {
+        fn walk(&mut self, path: &Path, stats: WalkStats) -> ResultOf<u64> {
             counts(path.initial.ordinal < stats.initial)?;
             self.state(&path.initial.state)?;
             let mut needed = 0u64;
             for step in &path.steps {
                 self.state(&step.state)?;
-                step.occurrence.admit()?;
+                step.occurrence.admit(&mut self.index)?;
                 needed = needed
                     .checked_add(u64::from(step.occurrence.copy) + 1)
                     .ok_or(ClaimError::Counts)?;
@@ -3365,15 +3469,15 @@ pub mod claim {
                             let mut builds = Builds::default();
                             for step in successors {
                                 self.state(&step.state)?;
-                                builds.emit(&step.occurrence, &step.state)?;
+                                builds.emit(&mut self.index, &step.occurrence, &step.state)?;
                             }
                             match failure {
                                 ExpansionFault::Next { occurrence, fault } => {
-                                    builds.incomplete(occurrence)?;
+                                    builds.incomplete(&mut self.index, occurrence)?;
                                     fault.admit(FaultContext::Next)?;
                                 }
                                 ExpansionFault::SuccessorUnassigned { occurrence, state } => {
-                                    builds.incomplete(occurrence)?;
+                                    builds.incomplete(&mut self.index, occurrence)?;
                                     self.partial(state)?;
                                 }
                                 ExpansionFault::Check(f) => {
@@ -3670,6 +3774,9 @@ pub mod claim {
                 selected_walk: None,
             };
             let request = Request {
+                startup: crate::wire::claim::StartupId::fresh(),
+                execution: crate::wire::claim::ExecutionId::fresh(),
+                encoding: crate::wire::claim::Encoding::Scalar,
                 model: NonEmpty::try_from(String::from("Counter")).unwrap(),
                 words,
                 deadlock: true,
@@ -3693,6 +3800,8 @@ pub mod claim {
                     successors: vec![Step {
                         state: vec![1],
                         occurrence: Occurrence {
+                            action: 1,
+                            emission: 0,
                             slot: 1,
                             cursor: vec![],
                             copy: 0,

@@ -225,6 +225,9 @@ Next == x' = (x + 1) % 3
         )
         .unwrap();
     let request = Request {
+        startup: package.startup_id(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: package.encoding(),
         model: "Ring".to_owned().try_into().unwrap(),
         words: package.lir().unwrap().meta.words.try_into().unwrap(),
         deadlock: true,
@@ -303,6 +306,9 @@ Inv == x < 3
         )
         .unwrap();
     let request = Request {
+        startup: package.startup_id(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: package.encoding(),
         model: "Branch".to_owned().try_into().unwrap(),
         words: package.lir().unwrap().meta.words.try_into().unwrap(),
         deadlock: true,

@@ -1550,6 +1550,9 @@ fn search<P: Spec>(
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
@@ -1557,6 +1560,33 @@ mod tests {
     use crate::checkpoint::CheckpointArgs;
     use crate::generated::{AutoArgs, CpuBfs, Models, TraceArgs, with_spec_64};
     use crate::spill::SpillArgs;
+
+    #[test]
+    fn parallel_rows_retain_the_family_cursor_before_each_build() {
+        use crate::generated::{OrderedWalk, Registry};
+        use super::test_support::{Models, family::Params};
+        assert_eq!(Models::NAMES, &["family"]);
+        let state = Params::init()[0];
+        let storage = Storage { workers: std::num::NonZeroUsize::new(2), ..Default::default() };
+        let mut rows = OrderedRows::new::<Params>(&storage, crate::check_order::CheckMode::Bfs);
+        rows.prepare::<Params>(&[state, state]);
+        assert_eq!(rows.ready.len(), 2);
+        let mut expected = Vec::new();
+        let end = Params::ordered_builds(&state, &mut |b| {
+            expected.push((b.slot, b.cursor.to_vec(), b.copies));
+            false
+        });
+        assert!(matches!(end, OrderedWalk::Walked(n) if n > 0));
+        assert_eq!(&expected[..2], &[(0, vec![0], 1), (0, vec![1], 1)]);
+        for _ in 0..2 {
+            let mut actual = Vec::new();
+            assert_eq!(rows.walk::<Params>(&state, &mut |b| {
+                actual.push((b.slot, b.cursor.to_vec(), b.copies));
+                false
+            }), end);
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn automatic_storage_stays_in_memory_and_respects_the_model_key() {
@@ -2180,7 +2210,7 @@ pub(crate) struct OrderedRows<St> {
 }
 
 struct RecordedRow<St> {
-    builds: Vec<(u32, u32, crate::generated::BuildOutcome, St)>,
+    builds: Vec<(u32, u32, crate::generated::BuildOutcome, St, Vec<u64>)>,
     end: crate::generated::OrderedWalk,
 }
 
@@ -2207,7 +2237,7 @@ impl<St: Copy + Sync + Send> OrderedRows<St> {
             self.ready = par_chunks_ordered(&[batch], 1, self.workers, |_: &mut (), _, states| {
                 let mut builds = Vec::new();
                 let end = P::ordered_builds(&states[0], &mut |b| {
-                    builds.push((b.slot, b.copies, b.outcome, *b.state));
+                    builds.push((b.slot, b.copies, b.outcome, *b.state, b.cursor.to_vec()));
                     false
                 });
                 RecordedRow { builds, end }
@@ -2230,10 +2260,10 @@ impl<St: Copy + Sync + Send> OrderedRows<St> {
             return OrderedWalk::Malformed;
         }
         let mut visited = 0u32;
-        for (slot, copies, outcome, state) in row.builds {
+        for (slot, copies, outcome, state, cursor) in row.builds {
             visited += copies;
             // the claim owner assigns replay coordinates from TLC action order
-            if visit(OrderedBuild { slot, copies, outcome, state: &state, cursor: &[] }) {
+            if visit(OrderedBuild { slot, copies, outcome, state: &state, cursor: &cursor }) {
                 break;
             }
         }

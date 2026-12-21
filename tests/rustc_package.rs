@@ -97,8 +97,8 @@ fn check(work: &Path, name: &str, tla: &str, cfg: &str) -> Checked {
             let package = compiler::compile(&input, Default::default())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let bound = ready.bind_input(&input).unwrap();
-            let words = package.lir().unwrap().meta.words;
-            let request = ready.claim_request_words(&bound, words)?;
+
+            let request = ready.packed_request(&bound, &package)?;
             let runner = rustc::prepare(&package, &request)
                 .unwrap()
                 .build(work)
@@ -109,15 +109,12 @@ fn check(work: &Path, name: &str, tla: &str, cfg: &str) -> Checked {
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let (claim, registers, seen_states) = exit.into_parts();
             assert_eq!(claim.request(), &request);
-            let layout = package.layout();
-            let tree = &input.startup.tree;
             let exit = ready.bind_packed_claim(
                 &bound,
-                words,
+                &package,
                 claim.clone(),
                 CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                 CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
-                |state| runner::canonical(layout, tree, state),
             )?;
             let (searched, verified) = ready.accept_claim(exit)?;
             let settled = Settled::of(&searched.finish(verified)?.report);
@@ -149,9 +146,11 @@ const RING_CHECKS: [&str; 4] = [
 #[test]
 fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk() {
     let work = work_dir();
-    let replayed = |slot, n| Occurrence {
-        slot,
-        cursor: if n == 0 { vec![] } else { vec![n] },
+    let replayed = Occurrence {
+        action: 0,
+        emission: 0,
+        slot: 0,
+        cursor: vec![0],
         copy: 0,
     };
 
@@ -199,13 +198,13 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
         "kept: {exit:?}"
     );
     assert_eq!(exit.history.rows.len(), 2);
-    assert_eq!(exit.history.rows[0].emissions[0].occurrence, replayed(0, 0));
+    assert_eq!(exit.history.rows[0].emissions[0].occurrence, replayed);
     assert_eq!(exit.history.rows[0].emissions[0].candidate.state, vec![1]);
     assert_eq!(
         exit.history.rows[0].emissions[0].candidate.admission,
         Admission::New
     );
-    assert_eq!(exit.history.rows[1].emissions[0].occurrence, replayed(0, 0));
+    assert_eq!(exit.history.rows[1].emissions[0].occurrence, replayed);
     assert_eq!(exit.history.rows[1].emissions[0].candidate.state, vec![2]);
     assert_eq!(
         exit.history.rows[1].emissions[0].candidate.admission,
@@ -275,11 +274,9 @@ fn a_cpu_runner_settles_pass_kept_and_pruned_violations_through_the_ordered_walk
     }
 }
 
-/// A runner built for a four-state ring, a model of its own, inside its own work directory,
-/// for a request under `model` when given or else the run's own identity, which each startup
-/// numbers anew
+/// A runner built for a four-state ring, inside its own work directory
 #[cfg(unix)]
-fn ring_runner(work: &Path, dir: &Path, model: Option<&Request>) -> rustc::Runner {
+fn ring_runner(work: &Path, dir: &Path) -> rustc::Runner {
     let fixture = dir.join("Ring.tla");
     let config = dir.join("Ring.cfg");
     // a model of its own, which no other test's runner shares a directory with
@@ -298,15 +295,9 @@ fn ring_runner(work: &Path, dir: &Path, model: Option<&Request>) -> rustc::Runne
             };
             let input = ready.snapshot().unwrap().compiler_input(CPU).unwrap();
             let package = compiler::compile(&input, Default::default()).unwrap();
-            let words = package.lir().unwrap().meta.words;
-            let request = ready.claim_request_words(&ready.bind_input(&input).unwrap(), words)?;
-            let request = match model {
-                Some(earlier) => Request {
-                    model: earlier.model.clone(),
-                    ..request
-                },
-                None => request,
-            };
+
+            let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &package)?;
+
             Ok(rustc::prepare(&package, &request)
                 .unwrap()
                 .build(work)
@@ -323,7 +314,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     use std::process::Command;
     let work = work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let runner = ring_runner(work.path(), dir.path(), None);
+    let runner = ring_runner(work.path(), dir.path());
     let request = serde_json::to_string(runner.request()).unwrap();
     // the runner's own answer, as a passing run prints it
     let good = runner.run(dir.path()).unwrap();
@@ -350,11 +341,23 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     assert!(refused.stdout.is_empty());
     // the child answers only for the model it was built with, named by its label: neither the
     // request's identity nor another label names it
-    for model in [runner.request().model.as_str(), "Ring"] {
+    for model in [runner.request().model.as_str(), "Other"] {
         let identity = answer(model, &request);
         assert!(!identity.status.success(), "{model}");
         assert!(identity.stdout.is_empty(), "{model}");
     }
+    let mut foreign = runner.request().clone();
+    foreign.model = "Other".to_owned().try_into().unwrap();
+    let mismatch = answer(runner.model(), &serde_json::to_string(&foreign).unwrap());
+    assert!(!mismatch.status.success());
+    assert!(mismatch.stdout.is_empty());
+    let mut foreign = runner.request().clone();
+    foreign.encoding = warpspec_abi::wire::claim::Encoding::Packed {
+        artifact: warpspec_abi::wire::claim::ArtifactId::from_hex(&"ab".repeat(32)).unwrap(),
+    };
+    let mismatch = answer(runner.model(), &serde_json::to_string(&foreign).unwrap());
+    assert!(!mismatch.status.success());
+    assert!(mismatch.stdout.is_empty());
     let unnamed = Command::new(runner.path())
         .env(warpspec_host::EXIT_REQUEST_ENV, &request)
         .output()
@@ -363,7 +366,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     assert!(unnamed.stdout.is_empty());
     // a run of another identity gets a claim bound to its own request from the same runner
     let other = Request {
-        model: "Ring".to_owned().try_into().unwrap(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
         ..runner.request().clone()
     };
     let theirs = answer(runner.model(), &serde_json::to_string(&other).unwrap());
@@ -392,16 +395,25 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     assert_eq!(damaged.stdout, answered.stdout);
     assert!(runner.run(dir.path()).is_err());
     // the next build of the same request replaces the damaged runner
-    let rebuilt = ring_runner(work.path(), dir.path(), Some(runner.request()));
+    let rebuilt = ring_runner(work.path(), dir.path());
     assert_eq!(rebuilt.path(), runner.path());
-    assert_eq!(rebuilt.request(), runner.request());
-    assert_eq!(rebuilt.run(dir.path()).unwrap(), good);
+    assert_ne!(rebuilt.request().execution, runner.request().execution);
+    assert_ne!(rebuilt.request().startup, runner.request().startup);
+    assert_eq!(rebuilt.request().encoding, runner.request().encoding);
+    assert_eq!(rebuilt.model(), runner.model());
+    assert_eq!(
+        rebuilt.run(dir.path()).unwrap().claim().outcome(),
+        good.claim().outcome()
+    );
 }
 
 /// The request a runner for the ring would answer
 fn ring_request(model: &str, package: &CompiledPackage) -> Request {
     let meta = &package.lir().unwrap().meta;
     Request {
+        startup: package.startup_id(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: package.encoding(),
         model: model.to_owned().try_into().unwrap(),
         words: NonZeroU64::new(meta.words).unwrap(),
         deadlock: meta.check_deadlock,
@@ -436,7 +448,6 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
                 .unwrap()
             };
             let cpu = compile(CPU);
-            // the runner's model takes the run's identity as its name, whatever it is
             let identity = ready.claim_request(
                 &ready
                     .bind_input(&snapshot.compiler_input(CPU).unwrap())
@@ -444,7 +455,7 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
             )?;
             let request = ring_request(identity.model.as_str(), &cpu);
             assert!(rustc::prepare(&cpu, &request).is_ok());
-            assert!(rustc::prepare(&cpu, &ring_request("Cut \"quoted\"", &cpu)).is_ok());
+            assert!(rustc::prepare(&cpu, &ring_request("Cut \"quoted\"", &cpu)).is_err());
             for probe in [ProbePlatform::Cpu, ProbePlatform::Gpu] {
                 let package = compile(CompileRequest::probe(probe));
                 let refused = rustc::prepare(&package, &request).unwrap_err();

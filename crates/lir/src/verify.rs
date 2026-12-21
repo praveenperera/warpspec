@@ -128,6 +128,10 @@ impl Purpose for VerdictReady {
 /// was verified is what runs
 #[derive(Clone, Debug, PartialEq)]
 pub struct Verified<P: Purpose> {
+    origin: Option<(
+        warpspec_abi::wire::claim::StartupId,
+        warpspec_abi::wire::claim::ArtifactId,
+    )>,
     module: Module,
     entries: Entries,
     purpose: PhantomData<P>,
@@ -167,6 +171,29 @@ impl<P: Purpose> Deref for Verified<P> {
 }
 
 impl<P: Purpose> Verified<P> {
+    /// Attach the frozen startup to the executable, never to the cacheable IR
+    pub fn with_startup(
+        mut self,
+        id: warpspec_abi::wire::claim::StartupId,
+    ) -> Result<Self, String> {
+        let digest = crate::wire::module_digest(&self.module)?;
+        self.origin = Some((
+            id,
+            warpspec_abi::wire::claim::ArtifactId::from_hex(&digest)?,
+        ));
+        Ok(self)
+    }
+
+    /// Origin of this executable, absent for standalone IR
+    pub fn origin(
+        &self,
+    ) -> Option<(
+        warpspec_abi::wire::claim::StartupId,
+        warpspec_abi::wire::claim::ArtifactId,
+    )> {
+        self.origin
+    }
+
     /// The module, its trace walks among its functions
     pub fn module(&self) -> &Module {
         &self.module
@@ -197,6 +224,7 @@ impl<P: Purpose> Verified<P> {
     /// The module with its liveness pass dropped for the reason `why`: a backend that cannot
     /// run the atoms still runs the safety search, which no liveness function is part of
     pub fn without_liveness(mut self, why: String) -> Self {
+        self.origin = None;
         self.module.live = Liveness::Unsupported(why);
         self
     }
@@ -205,6 +233,7 @@ impl<P: Purpose> Verified<P> {
 impl From<VerifiedModule> for ProbeModule {
     fn from(m: VerifiedModule) -> Self {
         Verified {
+            origin: m.origin,
             module: m.module,
             entries: m.entries,
             purpose: PhantomData,
@@ -277,6 +306,7 @@ fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
         shape.map_or(Entries::Library, Entries::Slots)
     };
     Ok(Verified {
+        origin: None,
         module: m,
         entries,
         purpose: PhantomData,

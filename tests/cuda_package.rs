@@ -82,14 +82,14 @@ struct Sealed {
 }
 
 impl Sealed {
-    fn new(package: &CompiledPackage, name: &str, compiler: CudaCompiler) -> Self {
+    fn new(package: &CompiledPackage, compiler: CudaCompiler) -> Self {
         match compiler {
             CudaCompiler::DirectPtx => Self {
-                model: cuda::model(package, name).unwrap(),
+                model: cuda::model(package).unwrap(),
                 runnable: None,
             },
             CudaCompiler::Nvrtc => {
-                let runnable = package.runnable_gpu(name, Dialect::Cuda).unwrap();
+                let runnable = package.runnable_gpu(Dialect::Cuda).unwrap();
                 Self {
                     model: Model::from_runnable(&runnable).unwrap(),
                     runnable: Some(runnable),
@@ -114,7 +114,11 @@ impl Sealed {
 }
 
 fn claim(model: &Model) -> Request {
+    let (startup, artifact) = model.module().unwrap().origin().unwrap();
     Request {
+        startup,
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Packed { artifact },
         model: model.meta().name.clone().try_into().unwrap(),
         words: NonZeroU64::MIN,
         deadlock: model.meta().check_deadlock,
@@ -139,18 +143,18 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
     ] {
         let package = fixture.compile(target, Default::default()).unwrap();
         assert!(matches!(
-            cuda::model(&package, "Ring"),
+            cuda::model(&package),
             Err(DeviceStop::Request(Mismatch::Package))
         ));
     }
     let package = fixture.compile(GPU, Default::default()).unwrap();
-    let model = cuda::model(&package, "Ring").unwrap();
-    let other = cuda::model(&package, "Other").unwrap();
+    let model = cuda::model(&package).unwrap();
+    let other = Model::from_module(package.gpu_module().unwrap(), "Other").unwrap();
     let changed = pipeline::Fixture::load("Ring", &RING.replace("% 3", "% 4"), CFG)
         .unwrap()
         .compile(GPU, Default::default())
         .unwrap();
-    let mixed = cuda::model(&changed, "Ring").unwrap();
+    let mixed = cuda::model(&changed).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let cache = CacheDir::root(dir.path());
     let direct = compile_direct(&model, "sm_89", Some(&cache)).unwrap();
@@ -169,7 +173,7 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         compile_direct(&other, "sm_89", Some(&cache)).unwrap().key()
     );
     for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        let sealed = Sealed::new(&package, "Ring", compiler);
+        let sealed = Sealed::new(&package, compiler);
         let admitted = sealed.request(claim(&model), Default::default());
         assert_eq!(admitted.backend(), Backend::Cuda(compiler));
         // other kernels, and the same module under another name, are another model
@@ -197,7 +201,7 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         );
     }
     // an MSL artifact admits a Metal request, which the CUDA runner refuses
-    let msl = package.runnable_gpu("Ring", Dialect::Msl).unwrap();
+    let msl = package.runnable_gpu(Dialect::Msl).unwrap();
     let metal = DeviceRequest::for_runnable(claim(&model), &msl, Default::default(), trace_limit())
         .unwrap();
     assert_eq!(metal.backend(), Backend::Metal);
@@ -293,8 +297,8 @@ fn both_cuda_compilers_settle_tlc_verdicts_and_traces() {
                     let input = snap.compiler_input(GPU).unwrap();
                     let package = compiler::compile(&input, Default::default()).unwrap();
                     let bound = ready.bind_input(&input).unwrap();
-                    let claim = ready.claim_request(&bound)?;
-                    let sealed = Sealed::new(&package, claim.model.as_str(), compiler);
+                    let claim = ready.packed_request(&bound, &package)?;
+                    let sealed = Sealed::new(&package, compiler);
                     let constraints = ConstraintNames {
                         state: names(case.state),
                         action: names(case.action),
@@ -317,8 +321,9 @@ fn both_cuda_compilers_settle_tlc_verdicts_and_traces() {
                         "{compiler:?} {}",
                         case.extra
                     );
-                    let bound_exit = ready.bind_claim(
+                    let bound_exit = ready.bind_packed_claim(
                         &bound,
+                        &package,
                         exit.into_claim(),
                         CompiledRegisters::Supplied(vec![]),
                         CompiledSeenStates::Unused(ready.prove_unused().unwrap()),

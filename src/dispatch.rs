@@ -3,7 +3,6 @@ use crate::{
     report,
     request::{Backend, Cache, Cpu, Effects, Features, Mode, Output, Request, Storage, Table},
     runner::{
-        canonical,
         jit::{JitError, JitRun},
         rustc,
     },
@@ -21,11 +20,9 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, Options, ReadyRun, Recorded,
-    RunConfig, StartupOutcome, Stats, Stop,
+    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, Options, PackedModel,
+    ReadyRun, Recorded, RunConfig, StartupOutcome, Stats, Stop,
 };
-use warpspec_lir::VerifiedModule;
-use warpspec_trace::PrunedEnd;
 
 enum Refusal {
     Search(&'static str),
@@ -311,7 +308,7 @@ fn execute(
     let bound = ready
         .bind_input(&input)
         .ok_or_else(|| Stop::Unsupported("the compiler input is not this run's".into()))?;
-    let request = ready.claim_request_words(&bound, model.meta.words)?;
+    let request = ready.packed_request(&bound, &package)?;
     let engine = match policy {
         Policy::PreferJit => Engine::Jit,
         Policy::Require(engine) => engine,
@@ -330,7 +327,7 @@ fn execute(
         let why = format!("the {} runner stopped: {:?}", engine.name(), stop.reason);
         return policy.decline(ready, Stop::Unsupported(why), output);
     }
-    if let Some((which, path)) = invariant_overflow(&claim, model)? {
+    if let Some((which, path)) = invariant_overflow(&claim, &package)? {
         if policy.permits_fallback() {
             return fallback(ready, "invariant encoding overflow".into(), output);
         }
@@ -359,13 +356,12 @@ fn execute(
         }
     };
     let tree = &input.startup.tree;
-    let decode = |state: &[u64]| canonical(layout, tree, state);
     let seen = match (ready.prove_unused(), seen_states) {
         (Some(proof), _) => CompiledSeenStates::Unused(proof),
         (None, SeenStates::Recorded { states }) => CompiledSeenStates::Supplied(
             states
                 .iter()
-                .map(|s| decode(s))
+                .map(|s| package.decode(tree, s))
                 .collect::<Result<_, _>>()
                 .map_err(|e| Stop::Unsupported(format!("decode the seen states: {e}")))?,
         ),
@@ -376,8 +372,7 @@ fn execute(
             )));
         }
     };
-    let bound =
-        ready.bind_packed_claim(&bound, model.meta.words, claim, registers, seen, decode)?;
+    let bound = ready.bind_packed_claim(&bound, &package, claim, registers, seen)?;
     let (run, verified) = ready.accept_claim(bound)?;
     Ok(report::Completion::finished(run.finish(verified)?))
 }
@@ -404,7 +399,7 @@ fn run(
         Engine::Jit => {
             let mut used = None;
             let image = || {
-                let (artifact, code) = keyed?.image(package)?;
+                let (artifact, code) = keyed?.image()?;
                 used = Some(code);
                 Some(artifact)
             };
@@ -454,8 +449,8 @@ fn run(
 /// state it failed on, when that is how the claim's search ended
 fn invariant_overflow<'c>(
     claim: &'c ExitClaim,
-    model: &VerifiedModule,
-) -> Result<Option<(&'c Check, report::OverflowPath)>, Stop> {
+    package: &CompiledPackage,
+) -> Result<Option<(&'c Check, report::OverflowPath<'c>)>, Stop> {
     let broken = || Stop::Unsupported("a malformed encoding overflow claim".into());
     match claim.outcome() {
         SearchExit::Bfs(BfsExit::InitFailure(InitExit {
@@ -473,7 +468,7 @@ fn invariant_overflow<'c>(
                 which,
                 report::OverflowPath {
                     states: vec![last.state.clone()],
-                    slots: vec![],
+                    steps: vec![],
                     pruned: None,
                 },
             )))
@@ -487,21 +482,14 @@ fn invariant_overflow<'c>(
                     predicate: Predicate::EncodingOverflow {},
                 }),
         })) => {
-            // the physical slot that builds a TLC action's successors, first in Next's order
-            let slot = |action: u32| {
-                model
-                    .meta
-                    .tlc_action_ids
-                    .iter()
-                    .position(|&a| a == action)
-                    .and_then(|s| u32::try_from(s).ok())
-                    .ok_or_else(broken)
-            };
+            if !package.matches_slots(claim) {
+                return Err(broken());
+            }
             let last = history.rows.len().checked_sub(1).ok_or_else(broken)?;
             let failing = history.rows[last].emissions.last().ok_or_else(broken)?;
             // the discovery chain from the failing row's parent back to its root
             let mut states = vec![];
-            let mut slots = vec![];
+            let mut steps = vec![];
             let mut row = last;
             loop {
                 match claim.discovery(row).ok_or_else(broken)? {
@@ -519,27 +507,20 @@ fn invariant_overflow<'c>(
                             .and_then(|r| r.emissions.get(emission))
                             .ok_or_else(broken)?;
                         states.push(step.candidate.state.clone());
-                        slots.push(slot(step.occurrence.slot)?);
+                        steps.push(&step.occurrence);
                         row = parent;
                     }
                 }
             }
             states.reverse();
-            slots.reverse();
-            let at = slot(failing.occurrence.slot)?;
+            steps.reverse();
             let pruned = match fate {
                 Fate::Kept => {
                     states.push(failing.candidate.state.clone());
-                    slots.push(at);
+                    steps.push(&failing.occurrence);
                     None
                 }
-                Fate::Pruned => Some((
-                    PrunedEnd::Successor {
-                        slot: at,
-                        it: failing.occurrence.cursor.clone(),
-                    },
-                    failing.candidate.state.clone(),
-                )),
+                Fate::Pruned => Some((&failing.occurrence, failing.candidate.state.clone())),
                 // a seen state was checked when it was first found
                 Fate::Seen => return Err(broken()),
             };
@@ -547,7 +528,7 @@ fn invariant_overflow<'c>(
                 which,
                 report::OverflowPath {
                     states,
-                    slots,
+                    steps,
                     pruned,
                 },
             )))
@@ -619,3 +600,6 @@ pub(crate) fn tlc_check(
         features: Features::default(),
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -3661,6 +3661,9 @@ mod tests {
         // while a model is installed for good, claim_alone refuses without disturbing it
         let before = D::meta().name;
         let req = Request {
+            startup: warpspec_abi::wire::claim::StartupId::fresh(),
+            execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+            encoding: warpspec_abi::wire::claim::Encoding::Scalar,
             model: before.to_owned().try_into().unwrap(),
             words: NonZeroU64::MIN,
             deadlock: D::meta().check_deadlock,

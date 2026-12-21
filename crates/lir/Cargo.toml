@@ -10,7 +10,7 @@ links = "warpspec_lir"
 build = "build.rs"
 
 [dependencies]
-warpspec-abi = { workspace = true }
+warpspec-abi = { workspace = true, features = ["wire"] }
 # the state layout a generated runner decodes its counterexample states by
 warpspec-trace = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }

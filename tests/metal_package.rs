@@ -51,14 +51,18 @@ fn package(name: &str, tla: &str, cfg: &str, request: CompileRequest) -> Compile
 
 fn runnable(name: &str, tla: &str, cfg: &str) -> RunnableGpu {
     package(name, tla, cfg, GPU)
-        .runnable_gpu(name, Dialect::Msl)
+        .runnable_gpu(Dialect::Msl)
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 /// The supervisor's request for a breadth-first search of `gpu`, as startup would make it
 fn claim_request(gpu: &RunnableGpu) -> Request {
     let meta = gpu.meta();
+    let (startup, artifact) = gpu.module().origin().unwrap();
     Request {
+        startup,
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Packed { artifact },
         model: meta.name.clone().try_into().unwrap(),
         words: NonZeroU64::new(meta.words as u64).unwrap(),
         deadlock: meta.check_deadlock,
@@ -151,12 +155,12 @@ Keep == x < 2
         let model = Model::from_runnable(&ring).unwrap();
         assert_eq!(bound(&ring).backend(), Backend::Metal);
         let pkg = package("Ring", RING, RING_PASS, GPU);
-        let nvrtc = pkg.runnable_gpu("Ring", Dialect::Cuda).unwrap();
+        let nvrtc = pkg.runnable_gpu(Dialect::Cuda).unwrap();
         let direct = warpspec_cuda::Model::from_module(pkg.gpu_module().unwrap(), "Ring").unwrap();
         let requests = [
             bound(&nvrtc),
             DeviceRequest::for_module(
-                claim_request(&ring),
+                claim_request(&nvrtc),
                 device::cuda::sealed(&direct).unwrap(),
                 constraints(&[]),
                 trace_limit(),
@@ -284,7 +288,7 @@ Keep == x < 2
     fn a_cuda_artifact_is_refused() {
         let msl = runnable("Ring", RING, RING_PASS);
         let cuda = package("Ring", RING, RING_PASS, GPU)
-            .runnable_gpu("Ring", Dialect::Cuda)
+            .runnable_gpu(Dialect::Cuda)
             .unwrap();
         assert!(Model::from_runnable(&cuda).is_err());
         assert_eq!(
@@ -390,12 +394,8 @@ Inv == x \\in {0, 1}
                 let pkg = warpspec_gen::pipeline::compile(&input, Default::default())
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let bound = ready.bind_input(&input).unwrap();
-                let claim = ready.claim_request(&bound)?;
-                // the artifact carries the name the run's request gives the model, as
-                // admission requires
-                let gpu = pkg
-                    .runnable_gpu(claim.model.as_str(), Dialect::Msl)
-                    .unwrap();
+                let claim = ready.packed_request(&bound, &pkg)?;
+                let gpu = pkg.runnable_gpu(Dialect::Msl).unwrap();
                 let mut model = Model::from_runnable(&gpu).unwrap();
                 model.set_pipeline_cache(cache.map(CacheDir::root));
                 let request = DeviceRequest::for_runnable(
@@ -422,7 +422,8 @@ Inv == x \\in {0, 1}
                     CompiledRegisters::Unused,
                 );
                 let seen = CompiledSeenStates::Unused(ready.prove_unused().unwrap());
-                let bound_claim = ready.bind_claim(&bound, exit.into_claim(), registers, seen)?;
+                let bound_claim =
+                    ready.bind_packed_claim(&bound, &pkg, exit.into_claim(), registers, seen)?;
                 let (searched, verified) = ready.accept_claim(bound_claim)?;
                 let report = searched.finish(verified)?;
                 Ok(Checked {
@@ -560,10 +561,8 @@ Inv == x \\in {0, 1}
                 let input = snapshot.compiler_input(GPU).unwrap();
                 let pkg = warpspec_gen::pipeline::compile(&input, Default::default()).unwrap();
                 let bound = ready.bind_input(&input).unwrap();
-                let claim = ready.claim_request(&bound)?;
-                let gpu = pkg
-                    .runnable_gpu(claim.model.as_str(), Dialect::Msl)
-                    .unwrap();
+                let claim = ready.packed_request(&bound, &pkg)?;
+                let gpu = pkg.runnable_gpu(Dialect::Msl).unwrap();
                 let model = Model::from_runnable(&gpu).unwrap();
                 let request =
                     DeviceRequest::for_runnable(claim, &gpu, constraints(&[]), trace_limit())
@@ -611,7 +610,7 @@ Inv == x \\in {0, 1}
             CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
         );
         assert_eq!(
-            cpu.runnable_gpu("Ring", Dialect::Msl).unwrap_err().kind,
+            cpu.runnable_gpu(Dialect::Msl).unwrap_err().kind,
             Kind::UnsupportedConstruct
         );
         let probe = package(
@@ -622,11 +621,11 @@ Inv == x \\in {0, 1}
         );
         assert!(probe.lir().is_none());
         assert_eq!(
-            probe.runnable_gpu("Ring", Dialect::Msl).unwrap_err().kind,
+            probe.runnable_gpu(Dialect::Msl).unwrap_err().kind,
             Kind::UnsupportedConstruct
         );
         let cuda = package("Ring", RING, RING_PASS, GPU)
-            .runnable_gpu("Ring", Dialect::Cuda)
+            .runnable_gpu(Dialect::Cuda)
             .unwrap();
         let mismatch = Model::from_runnable(&cuda).unwrap_err();
         assert_eq!(
