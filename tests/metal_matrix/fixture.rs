@@ -55,9 +55,15 @@ pub fn package(name: &str, src: &str, cfg: &str, int_bits: Option<u32>) -> Compi
 /// The verified MSL artifact of `module`, named `name`
 pub fn seal(module: Module, name: &str) -> RunnableGpu {
     let verified = verify(module).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-    lower_module(verified, name, Dialect::Msl)
-        .unwrap_or_else(|e| panic!("{name}: {e}"))
-        .into_runnable()
+    lower_module(
+        verified
+            .with_startup(warpspec_abi::wire::claim::StartupId::fresh())
+            .unwrap(),
+        name,
+        Dialect::Msl,
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
+    .into_runnable()
 }
 
 /// The Metal model sealed from `gpu`
@@ -69,7 +75,11 @@ pub fn model(gpu: &RunnableGpu) -> Model {
 /// would admit it, with the cfg's state constraints `state`
 pub fn request<'g>(gpu: &'g RunnableGpu, state: &[&str]) -> DeviceRequest<'g> {
     let meta = gpu.meta();
+    let (startup, artifact) = gpu.module().origin().unwrap();
     let claim = Request {
+        startup,
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Packed { artifact },
         model: meta.name.clone().try_into().unwrap(),
         words: NonZeroU64::new(meta.words as u64).unwrap(),
         deadlock: meta.check_deadlock,
@@ -222,8 +232,14 @@ pub fn all_pruned() -> (CompiledPackage, RunnableGpu, i64) {
         panic!("missing pruned x")
     };
     let x = *x;
-    let gpu = lower_module(verified, "SpillAllPruned", Dialect::Msl)
-        .unwrap()
-        .into_runnable();
+    let gpu = lower_module(
+        verified
+            .with_startup(warpspec_abi::wire::claim::StartupId::fresh())
+            .unwrap(),
+        "SpillAllPruned",
+        Dialect::Msl,
+    )
+    .unwrap()
+    .into_runnable();
     (package, gpu, x)
 }

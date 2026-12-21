@@ -11,7 +11,7 @@ name = "warpspec_gen"
 path = "src/lib.rs"
 
 [dependencies]
-warpspec-abi.workspace = true
+warpspec-abi = { workspace = true, features = ["wire"] }
 warpspec-sema.workspace = true
 warpspec-value.workspace = true
 warpspec-lir = { workspace = true, features = ["runner"] }

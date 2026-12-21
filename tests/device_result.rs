@@ -253,6 +253,9 @@ fn with_pruned_init(
 
 fn claim_request(deadlock: bool) -> Request {
     Request {
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
         model: "mock".to_owned().try_into().unwrap(),
         words: NonZeroU64::new(1).unwrap(),
         deadlock,
@@ -396,9 +399,11 @@ fn new(s: u64) -> Checked {
 fn at(action: u32, n: u64, s: u64, admission: Admission) -> Emission {
     Emission {
         occurrence: Occurrence {
+            action,
+            emission: n,
             slot: action,
-            cursor: if n == 0 { Vec::new() } else { vec![n] },
-            copy: 0,
+            cursor: Vec::new(),
+            copy: u32::try_from(n).unwrap(),
         },
         candidate: Checked {
             state: vec![s],
@@ -733,6 +738,8 @@ fn a_fault_and_a_deadlock_resolve_by_dequeue_order() {
             },
             failure: ExpansionFault::Next {
                 occurrence: Occurrence {
+                    action: 0,
+                    emission: 0,
                     slot: 0,
                     cursor: Vec::new(),
                     copy: 0,

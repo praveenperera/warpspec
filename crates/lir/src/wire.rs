@@ -93,11 +93,24 @@ pub fn module_digest(module: &Module) -> Result<String, String> {
         intern: Option<&'a Intern>,
     }
     let live = wire_live(module);
+    // source expression numbers belong to one parse, not the reusable executable
+    // retain which sites share an expression without changing diagnostic metadata
+    let mut meta = std::borrow::Cow::Borrowed(&module.meta);
+    if meta.sites.iter().any(|site| site.expr.is_some()) {
+        let mut expressions = BTreeMap::new();
+        for site in &mut meta.to_mut().sites {
+            if let Some(expr) = &mut site.expr {
+                let next = std::num::NonZeroU64::new(expressions.len() as u64 + 1)
+                    .ok_or("too many source expressions")?;
+                *expr = *expressions.entry(*expr).or_insert(next);
+            }
+        }
+    }
     let out = DigestOut {
         format: format(),
         consts: &module.consts,
         funcs: &module.funcs,
-        meta: &module.meta,
+        meta: &meta,
         live,
         pruned_trace: module.pruned_trace.as_ref(),
         intern: module.intern.as_ref(),

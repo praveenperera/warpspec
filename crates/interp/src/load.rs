@@ -291,6 +291,7 @@ const _: () = {
 /// What loading a spec and its cfg decided that no evaluation changes, which every machine of
 /// a run shares, on any thread: no value, interner or cache of one machine is in it
 pub struct FrozenProgram {
+    pub(crate) module_name: String,
     /// The spec's names bound once: variables, operators and the cfg's constants
     pub(crate) hir: ResolvedProgram,
     /// The cfg's parts the check evaluates, and TLC's startup order
@@ -4267,6 +4268,12 @@ impl<'a> Loader<'a> {
         let interned_at_load = interner.ranked();
         let frozen = FrozenProgram {
             has_next,
+            module_name: self
+                .modules
+                .last()
+                .expect("loaded root module")
+                .name
+                .clone(),
             cache_plan,
             action_source,
             fp: opts.fp,

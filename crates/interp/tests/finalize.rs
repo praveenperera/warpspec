@@ -1420,6 +1420,8 @@ mod compiled {
                 visit: Visit::Dequeue,
                 emissions: vec![Emission {
                     occurrence: Occurrence {
+                        action: 0,
+                        emission: 0,
                         slot: 0,
                         cursor: vec![],
                         copy: 0,
@@ -1483,6 +1485,8 @@ mod compiled {
                 .enumerate()
                 .map(|(i, candidate)| Emission {
                     occurrence: Occurrence {
+                        action: 0,
+                        emission: i as u64,
                         slot: 0,
                         cursor: if i == 0 { vec![] } else { vec![i as u64] },
                         copy: 0,
@@ -1519,7 +1523,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                         ],
                     };
                     if wrong_cursor {
-                        history.rows[0].emissions[1].occurrence.cursor = vec![2];
+                        history.rows[0].emissions[1].occurrence.emission = 2;
                     }
                     SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
                         history,
@@ -1592,7 +1596,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                         ],
                     };
                     if bad {
-                        history.rows[1].emissions[0].occurrence.slot = 1;
+                        history.rows[1].emissions[0].occurrence.action = 1;
                     }
                     let nodes = history
                         .rows

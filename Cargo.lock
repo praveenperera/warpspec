@@ -1681,6 +1681,7 @@ dependencies = [
 name = "warpspec-sema"
 version = "0.5.0"
 dependencies = [
+ "warpspec-abi",
  "warpspec-modules",
  "warpspec-syntax",
  "warpspec-value",

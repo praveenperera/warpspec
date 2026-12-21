@@ -395,6 +395,9 @@ Inv == x < 2
             )
             .unwrap();
         let request = Request {
+            startup: package.startup_id(),
+            execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+            encoding: package.encoding(),
             model: "Ring".to_owned().try_into().unwrap(),
             words: package.lir().unwrap().meta.words.try_into().unwrap(),
             deadlock: true,
@@ -491,6 +494,9 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             )
             .unwrap();
         let request = Request {
+            startup: package.startup_id(),
+            execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+            encoding: package.encoding(),
             model: name.to_owned().try_into().unwrap(),
             words: package.lir().unwrap().meta.words.try_into().unwrap(),
             deadlock,

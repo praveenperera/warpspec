@@ -14,6 +14,9 @@ use warpspec_host::{HostExit, Registers, SeenStates};
 
 fn request(search: Search) -> Request {
     Request {
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
         model: "counter".to_owned().try_into().unwrap(),
         words: 1.try_into().unwrap(),
         deadlock: false,

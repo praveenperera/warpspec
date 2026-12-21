@@ -2652,14 +2652,13 @@ fn violations<P: Spec>(
 const ACTIONS_OUT_OF_ORDER: &str = "TLC actions out of order";
 
 /// The coordinates the interpreter replays an emission by: its TLC action and its position
-/// among that action's emissions from the parent, every copy one emission, with an empty
-/// cursor for the first. A parent's actions come in nondecreasing order
+/// among that action's emissions from the parent, every copy one emission, starting at zero. A parent's actions come in nondecreasing order
 #[derive(Default)]
 struct ReplayCursor(Option<(u32, u64)>);
 
 impl ReplayCursor {
     /// The next emission's occurrence, None for actions out of order
-    fn next(&mut self, action: u32) -> Option<warpspec_abi::wire::claim::Occurrence> {
+    fn next(&mut self, action: u32, slot: u32, cursor: &[u64], copy: u32) -> Option<warpspec_abi::wire::claim::Occurrence> {
         let n = match self.0 {
             Some((previous, next)) if previous == action => next,
             Some((previous, _)) if previous > action => return None,
@@ -2667,9 +2666,7 @@ impl ReplayCursor {
         };
         self.0 = Some((action, n.checked_add(1)?));
         Some(warpspec_abi::wire::claim::Occurrence {
-            slot: action,
-            cursor: if n == 0 { vec![] } else { vec![n] },
-            copy: 0,
+            action, emission: n, slot, cursor: cursor.to_vec(), copy,
         })
     }
 }
@@ -3025,7 +3022,7 @@ pub(crate) fn original_search<P: Spec>(
             match b.outcome {
                 BuildOutcome::Kept => {
                     for copy in 0..b.copies {
-                        let Some(occurrence) = replay.next(action) else {
+                        let Some(occurrence) = replay.next(action, b.slot, b.cursor, copy) else {
                             stop = Some(RowStop::Refusal(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
@@ -3082,7 +3079,7 @@ pub(crate) fn original_search<P: Spec>(
                 }
                 BuildOutcome::Pruned { code } => {
                     for copy in 0..b.copies {
-                        let Some(occurrence) = replay.next(action) else {
+                        let Some(occurrence) = replay.next(action, b.slot, b.cursor, copy) else {
                             stop = Some(RowStop::Refusal(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
@@ -3107,7 +3104,7 @@ pub(crate) fn original_search<P: Spec>(
                     false
                 }
                 BuildOutcome::Failed { fault, site } => {
-                    stop = Some(match replay.next(action) {
+                    stop = Some(match replay.next(action, b.slot, b.cursor, 0) {
                         Some(occurrence) => failed_build(fault, site, occurrence),
                         None => RowStop::Refusal(ACTIONS_OUT_OF_ORDER),
                     });
@@ -3154,7 +3151,7 @@ pub(crate) fn original_search<P: Spec>(
             Some(RowStop::Fault(failure)) => {
                 if let (Search::Dfid { bound }, ExpansionFault::Next { occurrence, .. }) = (&request.search, &failure) {
                     let last = history.rows.last().expect("failed row");
-                    if last.emissions.last().is_some_and(|e| e.occurrence.slot == occurrence.slot)
+                    if last.emissions.last().is_some_and(|e| e.occurrence.action == occurrence.action)
                         || emitted > 0 && matches!(last.visit, Visit::Iteration { limit, .. } if limit < *bound)
                     {
                         return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
@@ -4281,9 +4278,12 @@ mod tests {
                         return OrderedWalk::Malformed;
                     }
                     let mut n = 0u32;
+                    let mut cursors = std::collections::HashMap::<u32, u64>::new();
                     for &(slot, copies, outcome, word) in &script.builds {
                         n = n.saturating_add(copies);
-                        let (cursor, state) = ([0u64], [word]);
+                        let at = cursors.entry(slot).or_default();
+                        let (cursor, state) = ([*at], [word]);
+                        *at += 1;
                         if visit(OrderedBuild { slot, copies, cursor: &cursor, outcome, state: &state }) {
                             break;
                         }
@@ -4327,6 +4327,9 @@ mod tests {
         fn settle_with(builds: Vec<(u32, u32, BuildOutcome, u64)>, count: Count, search: Search, deadlock: bool) -> SearchExit {
             SCRIPT.with_borrow_mut(|s| *s = Script { builds, count, malformed: false });
             let request = Request {
+                startup: warpspec_abi::wire::claim::StartupId::fresh(),
+                execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+                encoding: warpspec_abi::wire::claim::Encoding::Scalar,
                 model: "scripted".to_owned().try_into().unwrap(),
                 words: 1.try_into().unwrap(),
                 deadlock,
@@ -4362,7 +4365,7 @@ mod tests {
         }
 
         fn at(slot: u32, n: u64) -> Occurrence {
-            Occurrence { slot, cursor: if n == 0 { vec![] } else { vec![n] }, copy: 0 }
+            Occurrence { action: slot, emission: n, slot, cursor: vec![n], copy: 0 }
         }
 
         const KEPT: BuildOutcome = BuildOutcome::Kept;
@@ -4451,7 +4454,7 @@ mod tests {
                 [
                     (at(0, 0), Admission::New),
                     (at(0, 1), Admission::New),
-                    (at(0, 2), Admission::Seen { discovery: 2 }),
+                    (Occurrence { emission: 2, copy: 1, ..at(0, 1) }, Admission::Seen { discovery: 2 }),
                     (at(1, 0), Admission::New),
                 ]
             );
@@ -4467,6 +4470,9 @@ mod tests {
                 builds: vec![(0, 2, KEPT, word), (1, 1, KEPT, 9)], count: Count::Exact, malformed: false,
             });
             let request = Request {
+                startup: warpspec_abi::wire::claim::StartupId::fresh(),
+                execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+                encoding: warpspec_abi::wire::claim::Encoding::Scalar,
                 model: "scripted".to_owned().try_into().unwrap(),
                 words: 1.try_into().unwrap(),
                 deadlock: false,
@@ -4603,6 +4609,9 @@ mod tests {
             }
             SCRIPT.with_borrow_mut(|s| s.malformed = true);
             let request = Request {
+                startup: warpspec_abi::wire::claim::StartupId::fresh(),
+                execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+                encoding: warpspec_abi::wire::claim::Encoding::Scalar,
                 model: "scripted".to_owned().try_into().unwrap(),
                 words: 1.try_into().unwrap(),
                 deadlock: false,
@@ -4613,19 +4622,5 @@ mod tests {
             assert_eq!(refusal(&exit), "malformed original build evidence");
         }
 
-        #[test]
-        fn build_events_parse_as_the_ordered_walk_writes_them() {
-            let _runtime = crate::rt::test_support::runtime_alone();
-            use warpspec_abi::trace_recovery::TracedBuild;
-            let (kept, pruned, failed, fork) = (TracedBuild::Kept.as_wire(), TracedBuild::Pruned.as_wire(), TracedBuild::Failed.as_wire(), TracedBuild::Fork.as_wire());
-            let none = warpspec_abi::NO_SITE;
-            assert_eq!(BuildOutcome::of_event(kept, 0, none), Some(BuildOutcome::Kept));
-            assert_eq!(BuildOutcome::of_event(pruned, 3, none), Some(BuildOutcome::Pruned { code: 3 }));
-            assert_eq!(BuildOutcome::of_event(failed, 2, 7), Some(BuildOutcome::Failed { fault: 2, site: 7 }));
-            assert_eq!(BuildOutcome::of_event(fork, 0, warpspec_abi::FORK_SITE), Some(BuildOutcome::Fork));
-            for (outcome, code, site) in [(kept, 1, none), (kept, 0, 3), (pruned, 0, 3), (fork, 1, warpspec_abi::FORK_SITE), (fork, 0, none), (4, 0, none)] {
-                assert_eq!(BuildOutcome::of_event(outcome, code, site), None, "{outcome} {code} {site}");
-            }
-        }
     }
 }

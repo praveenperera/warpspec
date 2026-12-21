@@ -230,6 +230,9 @@ use warpspec_abi::wire::claim::{
 
 fn both(model: &str, search: Search) -> ExitClaim {
     let request = Request {
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
         model: model.to_owned().try_into().unwrap(),
         words: 1.try_into().unwrap(),
         deadlock: true,
@@ -272,13 +275,14 @@ fn both(model: &str, search: Search) -> ExitClaim {
     claim
 }
 
-/// A cached runner names its one model by its own label (`EXIT_MODEL_ENV`), and answers a
-/// request whose model is another run's identity with a claim bound to that request; a label
-/// no installed model carries, or a request of another width, is refused
+/// The installed label cannot redirect a request to another model
 #[test]
-fn a_named_installed_model_answers_a_request_of_another_identity() {
+fn a_named_installed_model_only_answers_its_own_requests() {
     let request = Request {
-        model: "7:0123abcd".to_owned().try_into().unwrap(),
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
+        model: "trace_initinv".to_owned().try_into().unwrap(),
         words: 1.try_into().unwrap(),
         deadlock: true,
         liveness: false,
@@ -306,14 +310,14 @@ fn a_named_installed_model_answers_a_request_of_another_identity() {
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     let claim =
         ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
-    assert_eq!(claim.request().model.as_str(), "7:0123abcd");
+    assert_eq!(claim.request().model.as_str(), "trace_initinv");
     let SearchExit::Bfs(BfsExit::InitFailure(init)) = claim.outcome() else {
         panic!("{claim:?}")
     };
     assert_eq!(init.checked[0].state, [0]);
 
-    // the request's identity names no installed model, and a label must name one exactly
-    for model in ["7:0123abcd", "trace_initin"] {
+    // neither a different installed model nor a partial name identifies this one
+    for model in ["trace_hanoi", "trace_initin"] {
         let child = run(model, &request);
         assert_ne!(child.status.code(), Some(0), "{model}");
         assert!(child.stdout.is_empty(), "{model}");
@@ -480,6 +484,9 @@ fn recorded_registers_and_invalid_state_sets() {
     use warpspec_abi::wire::claim::BfsExit;
     use warpspec_host::{HostExit, Registers, SeenStates};
     let request = Request {
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
         model: "counter".to_owned().try_into().unwrap(),
         words: 1.try_into().unwrap(),
         deadlock: false,
@@ -520,6 +527,9 @@ warpspec_host::models!(register_model => "fixtures/register_model.rs" [runtime],
 
 fn search_model<M: warpspec_host::generated::Registry>(model: &str, words: u64) -> warpspec_host::HostExit {
     let request = Request {
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
         model: model.to_owned().try_into().unwrap(),
         words: words.try_into().unwrap(),
         deadlock: true,
@@ -564,10 +574,9 @@ fn ordered_claim(model: &str) -> warpspec_host::HostExit {
     search_model::<ordered::Models>(model, 1)
 }
 
-/// The occurrence the interpreter replays: TLC action `action`, its `n`th emission from the
-/// parent with an empty cursor for the first, and never a copy
+/// One family build per emission in these fixtures
 fn replayed(action: u32, n: u64) -> warpspec_abi::wire::claim::Occurrence {
-    warpspec_abi::wire::claim::Occurrence { slot: action, cursor: if n == 0 { vec![] } else { vec![n] }, copy: 0 }
+    warpspec_abi::wire::claim::Occurrence { action, emission: n, slot: action, cursor: vec![n], copy: 0 }
 }
 
 /// The occurrence, state and admission of each emission of `row`
@@ -611,8 +620,7 @@ fn an_ordered_family_model_settles_a_kept_violation_in_replay_coordinates() {
     let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) = run.claim().outcome() else { panic!("{run:?}") };
     assert!(matches!(&exit.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Kept, .. }) if which.name.as_str() == "Inv" && which.index == 0), "{exit:?}");
     assert_eq!(exit.history.rows.len(), 1);
-    // Take emits twice from the initial state, the second with the ordinal cursor
-    // `Cursor::matches` replays rather than the family cursor its slot walked
+    // Take emits from two successive family cursors
     let row = emissions(&exit.history.rows[0]);
     assert_eq!(row.iter().map(|(o, _, a)| (o.clone(), a.clone())).collect::<Vec<_>>(), [(replayed(0, 0), Admission::New), (replayed(0, 1), Admission::New)]);
     assert_ne!(row[0].1, row[1].1);
@@ -683,6 +691,9 @@ fn parallel_parents_without_an_ordered_walk_report_missing_evidence() {
     use warpspec_abi::wire::claim::Stop;
     use warpspec_host::generated::{ClaimSearch, Registry};
     let request = Request {
+        startup: warpspec_abi::wire::claim::StartupId::fresh(),
+        execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+        encoding: warpspec_abi::wire::claim::Encoding::Scalar,
         model: "missing_walk".to_owned().try_into().unwrap(),
         words: 1.try_into().unwrap(),
         deadlock: true,
@@ -705,6 +716,9 @@ fn depth_limits_on_branching_models_match_tlc() {
         ("ewd998_n3", 3, 6912, 3064),
     ] {
         let request = Request {
+            startup: warpspec_abi::wire::claim::StartupId::fresh(),
+            execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
+            encoding: warpspec_abi::wire::claim::Encoding::Scalar,
             model: model.to_owned().try_into().unwrap(),
             words: 1.try_into().unwrap(),
             deadlock: true,

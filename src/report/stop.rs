@@ -190,12 +190,12 @@ pub(crate) struct Overflow {
 }
 
 /// The path to a state whose invariant left the compiled encoding, as the runner's claim
-/// carries it: its states in the compiled layout, the slot of each step, and the pruned
+/// carries it: its states in the compiled layout, the original occurrence of each step, and the pruned
 /// successor it ends at when the CONSTRAINT or ACTION_CONSTRAINT pruned that state
-pub(crate) struct OverflowPath {
+pub(crate) struct OverflowPath<'a> {
     pub states: Vec<Vec<u64>>,
-    pub slots: Vec<u32>,
-    pub pruned: Option<(warpspec_trace::PrunedEnd, Vec<u64>)>,
+    pub steps: Vec<&'a warpspec_abi::wire::claim::Occurrence>,
+    pub pruned: Option<(&'a warpspec_abi::wire::claim::Occurrence, Vec<u64>)>,
 }
 
 /// The stop of a run whose invariant `which` left the compiled encoding along `path`, with the
@@ -203,7 +203,7 @@ pub(crate) struct OverflowPath {
 pub(crate) fn overflow(
     layout: &warpspec_trace::Layout,
     which: &warpspec_abi::wire::claim::Check,
-    path: OverflowPath,
+    path: OverflowPath<'_>,
     mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
     use warpspec_trace::{End, Failure, InvKind, Path, render};
@@ -216,13 +216,19 @@ pub(crate) fn overflow(
                 .into_iter()
                 .map(|(_, v)| v)
                 .collect::<Vec<_>>();
-            (End::Pruned(end), Some(values))
+            (
+                End::Pruned(warpspec_trace::PrunedEnd::Successor {
+                    slot: end.slot,
+                    it: end.cursor.clone(),
+                }),
+                Some(values),
+            )
         }
         None => (End::Last, None),
     };
     let path = Path {
         states: path.states,
-        slots: path.slots,
+        slots: path.steps.iter().map(|step| step.slot).collect(),
         end,
     };
     let name = which.name.as_str().to_owned();

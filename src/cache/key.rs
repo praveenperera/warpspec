@@ -2,7 +2,7 @@ use color_eyre::eyre::{Result, eyre};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
-use warpspec_interp::{CompilerInput, Options};
+use warpspec_interp::{CompilerInput, Options, PackedModel};
 use warpspec_syntax::{Library, SearchDir, check_file};
 
 include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
@@ -65,9 +65,9 @@ impl Sources {
         package: &CompiledPackage,
     ) -> Result<Key> {
         let mut hash = self.0.clone();
-        let m = package
-            .lir()
-            .ok_or_else(|| eyre!("probe code cannot supply a verdict"))?;
+        if package.lir().is_none() || package.startup() != input.identity {
+            return Err(eyre!("cache input does not identify the verdict package"));
+        }
         let startup = &input.startup;
         field(
             &mut hash,
@@ -97,10 +97,7 @@ impl Sources {
                 )
             ),
         );
-        field(
-            &mut hash,
-            warpspec_lir::wire::module_digest(m.module()).map_err(|e| eyre!(e))?,
-        );
+        field(&mut hash, package.artifact_id().to_string());
         field(&mut hash, crate::runner::runtime::Tree::hash());
         field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
         field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());

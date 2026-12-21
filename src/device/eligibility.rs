@@ -6,7 +6,6 @@ use crate::{
     },
     report,
     request::{Backend as Selection, Cpu, CudaBackend},
-    runner::canonical,
 };
 use serde::Serialize;
 use std::time::Instant;
@@ -376,8 +375,8 @@ fn attempt<'a>(
             "compiler input belongs to another run".into(),
         ));
     };
-    let words = model.meta.words;
-    let request = match ready.claim_request_words(&bound, words) {
+
+    let request = match ready.packed_request(&bound, &package) {
         Ok(req) => req,
         Err(e) => return Attempt::Declined(unsupported(e.message())),
     };
@@ -401,11 +400,10 @@ fn attempt<'a>(
     output.start_at(Path::Device(target, name), started);
     match ready.bind_packed_claim(
         &bound,
-        words,
+        &package,
         exit.into_claim(),
         CompiledRegisters::Unused(registers),
         CompiledSeenStates::Unused(seen),
-        |state| canonical(package.layout(), &input.startup.tree, state),
     ) {
         Ok(claim) => Attempt::Claim(claim),
         Err(stop) => Attempt::Damaged(stop),

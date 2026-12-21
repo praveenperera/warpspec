@@ -221,17 +221,21 @@ impl Store {
 
     /// This check's entry for `package`, none when its key cannot be computed, which leaves
     /// the check uncached
-    pub(crate) fn keyed(
-        &self,
+    pub(crate) fn keyed<'s>(
+        &'s self,
         input: &CompilerInput<'_>,
         flags: CompileOptions,
-        package: &CompiledPackage,
-    ) -> Option<Keyed<'_>> {
+        package: &'s CompiledPackage,
+    ) -> Option<Keyed<'s>> {
         let key = key::Sources::read(&self.spec, &self.cfg, &self.options)
             .ok()?
             .key(input, flags, package)
             .ok()?;
-        Some(Keyed { store: self, key })
+        Some(Keyed {
+            store: self,
+            key,
+            module: package.lir()?,
+        })
     }
 }
 
@@ -247,6 +251,7 @@ pub(crate) struct CodeUse {
 
 /// One check's compiled package under its cache key
 pub(crate) struct Keyed<'s> {
+    module: &'s VerifiedModule,
     store: &'s Store,
     key: Key,
 }
@@ -263,13 +268,13 @@ const RUNNER_STAMP: &str = ".warpspec-runner";
 impl Keyed<'_> {
     /// The JIT code image of `package`, from the cache or compiled and written there; none
     /// when the code cache is off or cannot be used, which leaves the JIT to compile it
-    pub(crate) fn image(&self, package: &CompiledPackage) -> Option<(Artifact, CodeUse)> {
+    pub(crate) fn image(&self) -> Option<(Artifact, CodeUse)> {
         let store = self.store;
         if store.limits.code == CacheLimit::Bytes(0) {
             return None;
         }
         let (artifact, hit) =
-            cached_image(&store.root, &self.key, package.lir()?, store.limits).ok()?;
+            cached_image(&store.root, &self.key, self.module, store.limits).ok()?;
         let code = CodeUse {
             key: self.key.clone(),
             hit,
@@ -323,21 +328,16 @@ impl Keyed<'_> {
         // rather than replace it under a running check or stamp bytes it did not write
         let built = source.build_or_reuse(
             work.path(),
-            || {
-                // an entry is warpspec's by its stamp; a directory of this name without one is not
+            || Ok(stamped().then(|| path.clone())),
+            |built, _| {
+                // only a successful build owns a cache entry; a foreign directory never does
                 if !dir.create_dir()? && read_text(&dir, MODEL_MARKER).is_none_or(|m| m != marker) {
                     return Err(eyre!(
                         "{} is not a warpspec runner directory",
                         dir.path().display()
                     ));
                 }
-                if stamped() {
-                    return Ok(Some(path.clone()));
-                }
                 dir.write_atomic(MODEL_MARKER, marker.as_bytes(), Replace::Any)?;
-                Ok(None)
-            },
-            |built, _| {
                 dir.copy_atomic(built, &exe, Replace::Any)?;
                 // the stamp hashes the bytes the entry holds, not the ones cargo wrote
                 let bytes =
