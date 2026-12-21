@@ -1935,6 +1935,40 @@ fn check_with(args: &[&str], tier0: Tier0) -> Output {
         .expect("run warpspec check")
 }
 
+/// `warpspec tlc -maxSetSize` takes TLC's positive Java `int` and, as TLC 2026.11.28 does,
+/// exits 1 before checking on 0, a negative count, a count past `2147483647` or no integer
+#[test]
+fn tlc_max_set_size_takes_a_positive_int() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = dir.path().join("SetBound.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE SetBound ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(dir.path().join("SetBound.cfg"), "INIT Init\nNEXT Next\n")
+        .expect("write the cfg");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    for (n, exit) in [
+        ("0", 1),
+        ("-1", 1),
+        ("2147483648", 1),
+        ("abc", 1),
+        ("2147483647", 0),
+        ("10", 0),
+    ] {
+        let out = tlc(&["-maxSetSize", n, spec]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(exit), "-maxSetSize {n}: {text}");
+        // a rejected count stops before the check reports anything
+        assert_eq!(
+            text.contains("2 states generated, 1 distinct states found"),
+            exit == 0,
+            "-maxSetSize {n}: {text}"
+        );
+    }
+}
+
 #[test]
 fn tlc_continue_exits_as_tlc_does() {
     for c in CONTINUE_CASES {

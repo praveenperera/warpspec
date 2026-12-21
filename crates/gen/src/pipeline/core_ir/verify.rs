@@ -19,8 +19,9 @@ use warpspec_sema::startup::{CompilerInput, ModelPurpose};
 use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
-    Action, Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, EffectPhase,
-    EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, Sort, Stmt, TempId, each_operand,
+    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, EffectPhase,
+    EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
+    each_operand,
 };
 use crate::pipeline::analysis::uncompiled_checks;
 use crate::pipeline::schema::Layout;
@@ -88,6 +89,8 @@ pub enum CoreVerifyError {
     Candidate(String),
     /// A loop plan with no bound, or a domain that is no set
     Plan(String),
+    /// A set producer or consumer with an inconsistent result or element type
+    InvalidSet(TempId),
     /// A count past what the ABI's fields hold
     AbiRange(String),
 }
@@ -415,6 +418,7 @@ impl Verifier<'_> {
             | other @ Sort::Set(_)
             | other @ Sort::Seq(_)
             | other @ Sort::Tuple(_)
+            | other @ Sort::Variants(_)
             | other @ Sort::Record(_)
             | other @ Sort::Function { .. }
             | other @ Sort::Dynamic => Err(CoreVerifyError::NotBoolean(format!(
@@ -472,6 +476,7 @@ impl Verifier<'_> {
                     match def {
                         Def::Expr(e) => {
                             self.expr(e, r)?;
+                            self.set_expr(*dst, sort, e, r)?;
                             // the check just before must prove the operation's own condition
                             // on its own operands
                             let guarded = i.checked_sub(1).is_some_and(|j| {
@@ -552,8 +557,9 @@ impl Verifier<'_> {
     }
 
     /// Whether `cond` holding proves the partial `e` cannot fail: `q # 0` before `p \div q`,
-    /// `q > 0` before `p % q`, `Len(s) > 0` before `Head(s)` or `Tail(s)`, and
-    /// `k \in DOMAIN f` before `f[k]`, each on the operation's own operands
+    /// `q > 0` before `p % q`, `Len(s) > 0` before `Head(s)` or `Tail(s)`,
+    /// `Cardinality(s) > 0` before the first member of `s`, and `k \in DOMAIN f` before
+    /// `f[k]`, each on the operation's own operands
     fn proves(&self, cond: &CoreVal, e: &CoreExpr) -> bool {
         let CoreVal::Dynamic(t, _) = cond else {
             return false;
@@ -574,6 +580,10 @@ impl Verifier<'_> {
                 (*op == CoreBinOp::Gt && zero(b) && self.is_len(a, s))
                     || (*op == CoreBinOp::Lt && zero(a) && self.is_len(b, s))
             }
+            CoreExpr::First(s) => {
+                (*op == CoreBinOp::Gt && zero(b) && self.is_card(a, s))
+                    || (*op == CoreBinOp::Lt && zero(a) && self.is_card(b, s))
+            }
             CoreExpr::Binary(CoreBinOp::Apply, f, k) => {
                 *op == CoreBinOp::In && a == k && self.within_domain(b, f)
             }
@@ -583,11 +593,21 @@ impl Verifier<'_> {
             | CoreExpr::Unary(..)
             | CoreExpr::Binary(..)
             | CoreExpr::Select { .. }
-            | CoreExpr::MakeSet(_)
+            | CoreExpr::Set(_)
             | CoreExpr::MakeSeq(_)
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::InternOp { .. } => false,
+        }
+    }
+
+    /// Whether `c` is `Cardinality(s)`
+    fn is_card(&self, c: &CoreVal, s: &CoreVal) -> bool {
+        match c {
+            CoreVal::Dynamic(t, _) => {
+                matches!(self.defs.get(t), Some(CoreExpr::Unary(CoreUnOp::Card, x)) if x == s)
+            }
+            CoreVal::Static(_) => false,
         }
     }
 
@@ -644,10 +664,86 @@ impl Verifier<'_> {
                     | Sort::Set(_)
                     | Sort::Seq(_)
                     | Sort::Function { .. }
+                    | Sort::Variants(_)
                     | Sort::Dynamic => false,
                 }
             }
         }
+    }
+
+    fn set_expr(&mut self, dst: TempId, sort: &Sort, e: &CoreExpr, r: Region) -> V {
+        let bad = || CoreVerifyError::InvalidSet(dst);
+        let elem = |v: &CoreVal| {
+            let Sort::Set(x) = sorts::of(v) else {
+                return Err(bad());
+            };
+            Ok(*x)
+        };
+        let valid = match e {
+            CoreExpr::Set(set) => {
+                let Sort::Set(member) = sort else {
+                    return Err(bad());
+                };
+                if sorts::has_dynamic(member) || set.capacity > i32::MAX as u32 {
+                    return Err(bad());
+                }
+                match &set.source {
+                    SetSource::Listed(xs) => {
+                        xs.iter()
+                            .all(|v| sorts::join(member, &sorts::of(v)) == **member)
+                            && xs.len() <= set.capacity as usize
+                    }
+                    SetSource::Combine(_, a, b) => sorts::join(&elem(a)?, &elem(b)?) == **member,
+                    SetSource::Power(x) => {
+                        sorts::of(x) == **member
+                            && matches!(**member, Sort::Set(_))
+                            && set.capacity > 0
+                    }
+                    SetSource::Flatten(x) => elem(x)? == *sort,
+                    SetSource::Comprehension { kind, plan, body } => {
+                        let want = match kind {
+                            Collect::Map => member.as_ref(),
+                            Collect::Filter => {
+                                if !matches!(plan.bounds.as_slice(), [b] if b.sort == **member) {
+                                    return Err(bad());
+                                }
+                                &Sort::Bool
+                            }
+                        };
+                        self.scoped(|v| {
+                            v.plan(plan)?;
+                            v.loops += 1;
+                            let result = v.block(body, want, r);
+                            v.loops -= 1;
+                            result
+                        })?;
+                        true
+                    }
+                }
+            }
+            CoreExpr::First(x) => elem(x)? == *sort,
+            CoreExpr::Unary(CoreUnOp::Card, x) => {
+                matches!(sorts::of(x), Sort::Set(_)) && *sort == Sort::Int
+            }
+            CoreExpr::Binary(CoreBinOp::In, x, y) => {
+                let m = elem(y)?;
+                *sort == Sort::Bool && !sorts::has_dynamic(&sorts::join(&sorts::of(x), &m))
+            }
+            CoreExpr::Binary(CoreBinOp::SubsetEq, x, y) => {
+                *sort == Sort::Bool && !sorts::has_dynamic(&sorts::join(&elem(x)?, &elem(y)?))
+            }
+            CoreExpr::Val(_)
+            | CoreExpr::ReadVar(_)
+            | CoreExpr::ReadPrime(_)
+            | CoreExpr::Unary(..)
+            | CoreExpr::Binary(..)
+            | CoreExpr::Select { .. }
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+            | CoreExpr::Except { .. }
+            | CoreExpr::InternOp { .. } => true,
+        };
+        valid.then_some(()).ok_or_else(bad)
     }
 
     fn expr(&self, e: &CoreExpr, r: Region) -> V {
@@ -659,7 +755,8 @@ impl Verifier<'_> {
             | CoreExpr::Unary(..)
             | CoreExpr::Binary(..)
             | CoreExpr::Select { .. }
-            | CoreExpr::MakeSet(_)
+            | CoreExpr::Set(_)
+            | CoreExpr::First(..)
             | CoreExpr::MakeSeq(_)
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
@@ -718,6 +815,7 @@ impl Verifier<'_> {
                 | other @ Sort::Set(_)
                 | other @ Sort::Seq(_)
                 | other @ Sort::Tuple(_)
+                | other @ Sort::Variants(_)
                 | other @ Sort::Record(_)
                 | other @ Sort::Function { .. }
                 | other @ Sort::Dynamic => {
@@ -839,11 +937,12 @@ fn partial(e: &CoreExpr) -> bool {
             matches!(op, CoreBinOp::Div | CoreBinOp::Mod | CoreBinOp::Apply)
         }
         CoreExpr::Unary(op, _) => matches!(op, CoreUnOp::Head | CoreUnOp::Tail),
+        CoreExpr::First(_) => true,
         CoreExpr::Val(_)
         | CoreExpr::ReadVar(_)
         | CoreExpr::ReadPrime(_)
         | CoreExpr::Select { .. }
-        | CoreExpr::MakeSet(_)
+        | CoreExpr::Set(_)
         | CoreExpr::MakeSeq(_)
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
@@ -897,7 +996,8 @@ fn total_on(e: &CoreExpr) -> bool {
         | CoreExpr::Unary(..)
         | CoreExpr::Binary(..)
         | CoreExpr::Select { .. }
-        | CoreExpr::MakeSet(_)
+        | CoreExpr::Set(_)
+        | CoreExpr::First(..)
         | CoreExpr::MakeSeq(_)
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }

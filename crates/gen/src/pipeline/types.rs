@@ -70,6 +70,8 @@ pub enum EncodingLimit {
     Integer { bits: u32, available: u32 },
     /// Entries needed for a state sequence
     Sequence { len: u32, available: u32 },
+    /// Members needed by a kept set
+    Set { len: u32, available: u32 },
 }
 
 impl fmt::Display for EncodingLimit {
@@ -78,6 +80,7 @@ impl fmt::Display for EncodingLimit {
             Self::Integer { bits, available } => {
                 write!(f, "needs {bits} integer bits, has {available}")
             }
+            Self::Set { len, available } => write!(f, "needs {len} set members, has {available}"),
             Self::Sequence { len, available } => {
                 write!(f, "needs {len} sequence entries, has {available}")
             }
@@ -139,6 +142,13 @@ pub enum DeclineReason {
         expr: Option<ExprId>,
         stop: ResourceStop,
     },
+    /// TLC may raise its `-maxSetSize` error building a set here: a vector it grows may pass
+    /// `limit` (`max(10, -maxSetSize)`) with `entries`, or with a count nothing bounds
+    UnboundedSet {
+        expr: Option<ExprId>,
+        entries: Option<u64>,
+        limit: u64,
+    },
     /// A valid TLA+ construct not yet lowered by the compiled pipeline
     UnsupportedFeature { why: String },
     /// A verdict-bearing compile meets an active check the compiled search does not make, so
@@ -183,6 +193,20 @@ impl fmt::Display for DeclineReason {
             Self::UnboundedRecursion { why, .. } => write!(f, "unbounded recursion: {why}"),
             Self::LayoutLimit { why, .. } => write!(f, "layout limit: {why}"),
             Self::ResourceLimit { stop, .. } => write!(f, "resource limit: {stop}"),
+            Self::UnboundedSet {
+                entries: Some(n),
+                limit,
+                ..
+            } => write!(
+                f,
+                "set size: building {n} entries may pass TLC's limit of {limit}"
+            ),
+            Self::UnboundedSet { limit, .. } => {
+                write!(
+                    f,
+                    "set size: no bound proves a set build stays within TLC's limit of {limit}"
+                )
+            }
             Self::UnsupportedFeature { why } => write!(f, "unsupported feature: {why}"),
             Self::UncompiledCheck { kind, name } => {
                 let kind = match kind {
@@ -278,13 +302,47 @@ impl EffectSummary {
     }
 }
 
+/// What the analysis proved about one operator. An operator nothing the search evaluates
+/// reached has no proof, so no caller can read its missing summary as "no effects"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpFacts {
+    /// Startup computed the definition, so the search only reads its value
+    Kept,
+    /// The solve reached the body and proved its class and effects
+    Solved {
+        class: ExprClass,
+        effects: EffectSummary,
+    },
+    /// Nothing the search evaluates reached the body, so nothing is proven of it
+    Unsolved,
+}
+
+impl OpFacts {
+    /// The operator's proven class, none where no proof covers it
+    pub fn class(self) -> Option<ExprClass> {
+        match self {
+            OpFacts::Kept => Some(ExprClass::ValuePure),
+            OpFacts::Solved { class, .. } => Some(class),
+            OpFacts::Unsolved => None,
+        }
+    }
+
+    /// The effects the search may perform evaluating the operator, none where no proof
+    /// covers it
+    pub fn effects(self) -> Option<EffectSummary> {
+        match self {
+            OpFacts::Kept => Some(EffectSummary::default()),
+            OpFacts::Solved { effects, .. } => Some(effects),
+            OpFacts::Unsolved => None,
+        }
+    }
+}
+
 /// Immutable output of static semantic analysis over `CompilerInput`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Analysis {
-    /// Semantic class of each operator, indexed by `OpId`
-    pub op_classes: Vec<ExprClass>,
-    /// Reachable effects of each operator, indexed by `OpId`
-    pub op_effects: Vec<EffectSummary>,
+    /// What the analysis proved of each operator, indexed by `OpId`
+    pub op_facts: Vec<OpFacts>,
     /// Recursion classification of each operator, indexed by `OpId`
     pub op_recursion: Vec<RecursionKind>,
     /// Call-graph strongly connected components in reverse topological order
@@ -372,6 +430,8 @@ pub enum Sort {
     Seq(Box<Sort>),
     Tuple(Vec<Sort>),
     Record(BTreeMap<String, Sort>),
+    /// Alternative record domains, indexed by their sorted field names
+    Variants(Vec<BTreeMap<String, Sort>>),
     Function {
         dom: Box<Sort>,
         range: Box<Sort>,
@@ -507,8 +567,6 @@ pub enum CoreUnOp {
     Neg,
     Card,
     Domain,
-    Union,
-    Subset,
     Len,
     Head,
     Tail,
@@ -532,9 +590,6 @@ pub enum CoreBinOp {
     Range,
     In,
     SubsetEq,
-    SetUnion,
-    SetIntersect,
-    SetDiff,
     Append,
     Concat,
     Apply,
@@ -542,7 +597,52 @@ pub enum CoreBinOp {
     Or,
 }
 
-/// Side-effect-free ANF expression node over [`CoreVal`] operands
+/// A set combination on normalized operands
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Difference,
+}
+
+/// How a bounded set collects results in TLC enumeration order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collect {
+    /// Retain the single bound member when the body is true
+    Filter,
+    /// Evaluate the body once per context before removing duplicates
+    Map,
+}
+
+/// A producer of canonical members, separate from the capacity of a stored state
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetSource {
+    /// All operands in source order, including repetitions
+    Listed(Vec<CoreVal>),
+    /// A binary set operation
+    Combine(SetOp, CoreVal, CoreVal),
+    /// Union of the members of a set of sets
+    Flatten(CoreVal),
+    /// All subsets in size and member order
+    Power(CoreVal),
+    /// A scoped producer that evaluates its body only on live members
+    Comprehension {
+        kind: Collect,
+        plan: super::core_ir::IterPlan,
+        body: super::core_ir::Block,
+    },
+}
+
+/// Maximum live entries of a temporary, independent of the member universe
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetExpr {
+    /// Bound on the distinct result count
+    pub capacity: u32,
+    /// The computation, before normalization
+    pub source: SetSource,
+}
+
+/// ANF expression node over [`CoreVal`] operands
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreExpr {
     Val(CoreVal),
@@ -555,7 +655,11 @@ pub enum CoreExpr {
         then_val: CoreVal,
         else_val: CoreVal,
     },
-    MakeSet(Vec<CoreVal>),
+    /// A bounded set temporary
+    Set(Box<SetExpr>),
+    /// The first member of a set in TLC's order, partial: the check just before it must
+    /// prove `Cardinality(set) > 0`
+    First(CoreVal),
     MakeSeq(Vec<CoreVal>),
     MakeRecord(Vec<(String, CoreVal)>),
     Except {

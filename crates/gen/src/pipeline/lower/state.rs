@@ -404,15 +404,21 @@ impl Field {
                 }
                 all_fit(range.iter().map(|f| (f, &**r)), u)
             }
-            (Field::Seq { elems, .. }, Rep::Seq(e, cap)) => {
+            (Field::BitSet { universe, .. }, Rep::Members(e, cap)) => {
+                if universe.len() > *cap as usize {
+                    return Ok(false);
+                }
+                for x in universe {
+                    konst(e, x, u)?;
+                }
+                Ok(true)
+            }
+            (Field::Sparse { elems, .. }, Rep::Members(e, cap))
+            | (Field::Seq { elems, .. }, Rep::Seq(e, cap)) => {
                 if elems.len() > *cap as usize {
                     return Ok(false);
                 }
                 all_fit(elems.iter().map(|f| (f, &**e)), u)
-            }
-            (Field::Sparse { elems, .. }, Rep::Set(k)) => {
-                let scalar = scalar_rep(*k);
-                all_fit(elems.iter().map(|f| (f, &scalar)), u)
             }
             (
                 Field::Bool(_)
@@ -425,45 +431,6 @@ impl Field {
                 | Field::Sparse { .. },
                 _,
             ) => bug("a layout whose form disagrees with its sort"),
-        }
-    }
-
-    /// The universe positions of kind `k` whose value a sparse set's slot `slot` can hold,
-    /// with the value in the slot's register form
-    fn sparse_members(
-        slot: &Field,
-        k: Kind,
-        u: &Universes,
-    ) -> BuildResult<Vec<(u64, CanonValue, StagedVal)>> {
-        let scalar = scalar_rep(k);
-        let mut out = Vec::new();
-        for (g, v) in u.values(k).iter().enumerate() {
-            let mut scratch = vec![0u64; slot.words()];
-            if slot.pack(v, u, &mut scratch).is_ok()
-                && let Some(x) = scalar.konst(v, u)?
-            {
-                out.push((g as u64, v.clone(), x));
-            }
-        }
-        Ok(out)
-    }
-
-    /// The words of the state the part lies in
-    fn words(&self) -> usize {
-        match self {
-            Field::Bool(l) => l.state_words() as usize,
-            Field::Int { leaf, .. } | Field::Enum { leaf, .. } | Field::BitSet { leaf, .. } => {
-                leaf.map_or(1, |l| l.state_words() as usize)
-            }
-            Field::Tuple(fs) => fs.iter().map(Field::words).max().unwrap_or(1),
-            Field::Record(fs) => fs.iter().map(|(_, f)| f.words()).max().unwrap_or(1),
-            Field::Fun { range, .. } => range.iter().map(Field::words).max().unwrap_or(1),
-            Field::Seq { len: n, elems } | Field::Sparse { count: n, elems } => elems
-                .iter()
-                .map(Field::words)
-                .chain(n.map(|l| l.state_words() as usize))
-                .max()
-                .unwrap_or(1),
         }
     }
 
@@ -561,7 +528,11 @@ impl Field {
                     StagedVal::array(r.ty(u), elems)?,
                 ])
             }
-            (Field::Seq { len, elems }, Rep::Seq(e, cap)) => {
+            (Field::BitSet { leaf, universe }, Rep::Members(..)) => {
+                expand_mask(b, raw(leaf)?, universe, rep, u)?
+            }
+            (Field::Sparse { count: len, elems }, Rep::Members(e, cap))
+            | (Field::Seq { len, elems }, Rep::Seq(e, cap)) => {
                 let n = b.share("len", raw(len)?)?;
                 let mut parts = Vec::with_capacity(*cap as usize);
                 for j in 0..*cap as usize {
@@ -577,26 +548,6 @@ impl Field {
                 }
                 StagedVal::tuple(vec![n, StagedVal::array(e.ty(u), parts)?])
             }
-            (Field::Sparse { count, elems }, Rep::Set(k)) => {
-                let n = b.share("len", raw(count)?)?;
-                let scalar = scalar_rep(*k);
-                let mut mask = StagedVal::u64(0);
-                for (j, f) in elems.iter().enumerate() {
-                    let x = f.read(b, state, &scalar, u)?;
-                    let x = b.share("member", x)?;
-                    let mut bit = StagedVal::u64(0);
-                    for (g, _, c) in Field::sparse_members(f, *k, u)? {
-                        bit = StagedVal::select(
-                            eq(b, &scalar, x.clone(), c, u)?,
-                            StagedVal::u64(1 << g),
-                            bit,
-                        )?;
-                    }
-                    let live = StagedVal::u64(j as u64).lt(n.clone())?;
-                    mask = mask.bit_or(StagedVal::select(live, bit, StagedVal::u64(0))?)?;
-                }
-                mask
-            }
             _ => return unmatched(),
         })
     }
@@ -605,11 +556,11 @@ impl Field {
     pub fn fits(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        v: StagedVal,
+        v: &StagedVal,
         rep: &Rep,
         u: &Universes,
     ) -> LR<StagedVal> {
-        let v = b.share("checked", v)?;
+        let v = &b.share("checked", v.clone())?;
         Ok(match (self, rep) {
             (Field::Bool(_), Rep::Bool) => StagedVal::bool(true),
             (Field::Int { min, max, .. }, Rep::Int) => {
@@ -620,7 +571,7 @@ impl Field {
                 let mut any = StagedVal::bool(false);
                 for x in values.all() {
                     let k = konst(r, x, u)?;
-                    any = any.or(eq(b, r, v.clone(), k, u)?)?;
+                    any = any.or(eq(b, r, v, &k, u)?)?;
                     any = b.share("matches", any)?;
                 }
                 any
@@ -637,7 +588,7 @@ impl Field {
             (Field::Tuple(fs), Rep::Tuple(rs)) if fs.len() == rs.len() => {
                 let mut all = StagedVal::bool(true);
                 for (i, (f, r)) in fs.iter().zip(rs).enumerate() {
-                    all = all.and(f.fits(b, v.clone().field(index(i)?)?, r, u)?)?;
+                    all = all.and(f.fits(b, &v.clone().field(index(i)?)?, r, u)?)?;
                     all = b.share("fits", all)?;
                 }
                 all
@@ -646,7 +597,7 @@ impl Field {
                 let mut all = StagedVal::bool(true);
                 for (i, (n, r)) in rs.iter().enumerate() {
                     let f = named(fs, n)?;
-                    all = all.and(f.fits(b, v.clone().field(index(i)?)?, r, u)?)?;
+                    all = all.and(f.fits(b, &v.clone().field(index(i)?)?, r, u)?)?;
                     all = b.share("fits", all)?;
                 }
                 all
@@ -660,37 +611,30 @@ impl Field {
                 for (key, f) in keys.iter().zip(range) {
                     let g = position(u, key)? as u64;
                     let at = v.clone().field(1)?.index(StagedVal::u64(g))?;
-                    all = all.and(f.fits(b, at, r, u)?)?;
+                    all = all.and(f.fits(b, &at, r, u)?)?;
                     all = b.share("fits", all)?;
                 }
                 all
             }
-            (Field::Seq { elems, .. }, Rep::Seq(e, _)) => {
+            (Field::BitSet { universe, .. }, Rep::Members(e, _)) => {
+                let mask = encode_mask(b, v, universe, e, u)?;
+                TypedVal::<u64>::from_val(mask)?
+                    .count_ones()
+                    .into_val()
+                    .cast(Int::U64)?
+                    .eq(v.clone().field(0)?)?
+            }
+            (Field::Sparse { elems, .. }, Rep::Members(e, _))
+            | (Field::Seq { elems, .. }, Rep::Seq(e, _)) => {
                 let n = b.share("len", v.clone().field(0)?)?;
                 let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
                 for (j, f) in elems.iter().enumerate() {
                     let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
                     let past = StagedVal::u64(j as u64).ge(n.clone())?;
-                    all = all.and(past.or(f.fits(b, at, e, u)?)?)?;
+                    all = all.and(past.or(f.fits(b, &at, e, u)?)?)?;
                     all = b.share("fits", all)?;
                 }
                 all
-            }
-            (Field::Sparse { elems, .. }, Rep::Set(k)) => {
-                // every member is a value a slot holds, and no more members than slots
-                let allowed = match elems.first() {
-                    Some(f) => Field::sparse_members(f, *k, u)?
-                        .iter()
-                        .fold(0u64, |m, (g, _, _)| m | 1 << g),
-                    None => 0,
-                };
-                let members = TypedVal::<u64>::from_val(v.clone())?
-                    .count_ones()
-                    .into_val();
-                v.clone()
-                    .bit_and(StagedVal::u64(!allowed))?
-                    .eq(StagedVal::u64(0))?
-                    .and(members.le(StagedVal::u32(index(elems.len())?))?)?
             }
             _ => return unmatched(),
         })
@@ -725,11 +669,8 @@ impl Field {
                 let mut idx = StagedVal::u64(0);
                 for (i, x) in values.all().enumerate().skip(1) {
                     let k = konst(r, x, u)?;
-                    idx = StagedVal::select(
-                        eq(b, r, v.clone(), k, u)?,
-                        StagedVal::u64(i as u64),
-                        idx,
-                    )?;
+                    let same = eq(b, r, &v, &k, u)?;
+                    idx = StagedVal::select(same, StagedVal::u64(i as u64), idx)?;
                     idx = b.share("encoded", idx)?;
                 }
                 Ok(write(b, place.clone(), *l, idx)?)
@@ -773,7 +714,15 @@ impl Field {
                 }
                 Ok(())
             }
-            (Field::Seq { len, elems }, Rep::Seq(e, _)) => {
+            (Field::BitSet { leaf, universe }, Rep::Members(e, _)) => {
+                if let Some(l) = leaf {
+                    let bits = encode_mask(b, &v, universe, e, u)?;
+                    write(b, place.clone(), *l, bits)?;
+                }
+                Ok(())
+            }
+            (Field::Sparse { count: len, elems }, Rep::Members(e, _))
+            | (Field::Seq { len, elems }, Rep::Seq(e, _)) => {
                 let n = b.share("len", v.clone().field(0)?)?;
                 if let Some(l) = len {
                     write(b, place.clone(), *l, n.clone())?;
@@ -789,39 +738,6 @@ impl Field {
                     })?;
                 }
                 Ok(())
-            }
-            (Field::Sparse { count, elems }, Rep::Set(k)) => {
-                let scalar = scalar_rep(*k);
-                // the members fill the slots in the universe's order, which is TLC's
-                let filled = b.let_val("filled", StagedVal::u64(0))?;
-                for f in elems {
-                    f.clear(b, place)?;
-                }
-                let members = match elems.first() {
-                    Some(f) => Field::sparse_members(f, *k, u)?,
-                    None => Vec::new(),
-                };
-                for (g, _, c) in members {
-                    let on = v
-                        .clone()
-                        .shift_right(StagedVal::u64(g))?
-                        .bit_and(StagedVal::u64(1))?
-                        .ne(StagedVal::u64(0))?;
-                    carry(|h| {
-                        b.if_then(on, |b| {
-                            for (j, f) in elems.iter().enumerate() {
-                                b.if_then(filled.get().eq(StagedVal::u64(j as u64))?, |b| {
-                                    h.hold(f.store(b, place, c.clone(), &scalar, u))
-                                })?;
-                            }
-                            b.assign_local(&filled, filled.get().wrapping_add(StagedVal::u64(1))?)
-                        })
-                    })?;
-                }
-                match count {
-                    Some(l) => Ok(write(b, place.clone(), *l, filled.get())?),
-                    None => Ok(()),
-                }
             }
             _ => unmatched(),
         }
@@ -935,23 +851,69 @@ impl Field {
                 if xs.len() > elems.len() {
                     return Err(format!("{v} has more members than the variable's capacity"));
                 }
-                // the run time fills the slots in the universe's order
-                let mut members: Vec<(usize, &CanonValue)> = Vec::with_capacity(xs.len());
-                for x in xs {
-                    let g = u
-                        .index(x)
-                        .ok_or_else(|| format!("{x} is outside the set's universe"))?;
-                    members.push((g, x));
-                }
-                members.sort_by_key(|(g, _)| *g);
+                // canonical values are already strictly ordered, including nested members
                 put(out, count, xs.len() as u64);
                 elems
                     .iter()
-                    .zip(members)
-                    .try_for_each(|(f, (_, x))| f.pack(x, u, out))
+                    .zip(xs)
+                    .try_for_each(|(f, x)| f.pack(x, u, out))
             }
         }
     }
+}
+
+/// Expand a small closed domain in the layout's canonical order
+pub fn expand_mask(
+    b: &mut BlockBuilder<'_, '_>,
+    mask: StagedVal,
+    universe: &[CanonValue],
+    rep: &Rep,
+    u: &Universes,
+) -> LR<StagedVal> {
+    let Rep::Members(elem, cap) = rep else {
+        return unmatched();
+    };
+    if universe.len() > *cap as usize || universe.len() > 64 {
+        return bug("mask wider than its temporary");
+    }
+    let out = b.let_val("ordered", rep.zero(u)?)?;
+    for (j, x) in universe.iter().enumerate() {
+        let v = konst(elem, x, u)?;
+        let live = mask
+            .clone()
+            .bit_and(StagedVal::u64(1u64 << j))?
+            .ne(StagedVal::u64(0))?;
+        b.if_then(live, |b| {
+            let n = out.get().field(0)?;
+            b.assign(out.place().field(1)?.index(n.clone())?, v)?;
+            b.assign(out.place().field(0)?, n.wrapping_add(StagedVal::u64(1))?)
+        })?;
+    }
+    Ok(out.get())
+}
+
+fn encode_mask(
+    b: &mut BlockBuilder<'_, '_>,
+    set: &StagedVal,
+    universe: &[CanonValue],
+    elem: &Rep,
+    u: &Universes,
+) -> LR<StagedVal> {
+    let mask = b.let_val("bits", StagedVal::u64(0))?;
+    carry(|held| {
+        b.for_range_val("j", StagedVal::u64(0), set.clone().field(0)?, |b, j| {
+            let x = set.clone().field(1)?.index(j)?;
+            for (i, v) in universe.iter().enumerate() {
+                let expected = held.hold(konst(elem, v, u))?;
+                let same = eq(b, elem, &x, &expected, u)?;
+                b.if_then(same, |b| {
+                    b.assign_local(&mask, mask.get().bit_or(StagedVal::u64(1u64 << i))?)
+                })?;
+            }
+            Ok(())
+        })
+    })?;
+    Ok(mask.get())
 }
 
 /// The register form of a scalar of kind `k`
@@ -963,24 +925,37 @@ pub fn scalar_rep(k: Kind) -> Rep {
     }
 }
 
-/// Whether the register values `a` and `b` (pure expressions) of form `rep` are equal
+/// Whether the register values `x` and `y` (pure expressions) of form `rep` are equal. A
+/// set or sequence compares its lengths, then its elements below the length in a loop that
+/// stops at the first pair that differs
 pub fn eq(
-    block: &mut BlockBuilder<'_, '_>,
+    b: &mut BlockBuilder<'_, '_>,
     rep: &Rep,
-    a: StagedVal,
-    b: StagedVal,
+    x: &StagedVal,
+    y: &StagedVal,
     u: &Universes,
 ) -> BuildResult<StagedVal> {
-    let a = block.share("left", a)?;
-    let b = block.share("right", b)?;
+    let x = b.share("left", x.clone())?;
+    let y = b.share("right", y.clone())?;
     match rep {
-        Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => a.eq(b),
+        Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => x.clone().eq(y.clone()),
+        Rep::Variants(rows) => {
+            let mut all = x.clone().field(0)?.eq(y.clone().field(0)?)?;
+            for (i, r) in rows.iter().enumerate() {
+                let j = index(i + 1)?;
+                let part = eq(b, r, &x.clone().field(j)?, &y.clone().field(j)?, u)?;
+                all = all.and(part)?;
+                all = b.share("equal", all)?;
+            }
+            Ok(all)
+        }
         Rep::Tuple(rs) => {
             let mut all = StagedVal::bool(true);
             for (i, r) in rs.iter().enumerate() {
                 let i = index(i)?;
-                all = all.and(eq(block, r, a.clone().field(i)?, b.clone().field(i)?, u)?)?;
-                all = block.share("equal", all)?;
+                let part = eq(b, r, &x.clone().field(i)?, &y.clone().field(i)?, u)?;
+                all = all.and(part)?;
+                all = b.share("equal", all)?;
             }
             Ok(all)
         }
@@ -988,30 +963,39 @@ pub fn eq(
             let mut all = StagedVal::bool(true);
             for (i, (_, r)) in fs.iter().enumerate() {
                 let i = index(i)?;
-                all = all.and(eq(block, r, a.clone().field(i)?, b.clone().field(i)?, u)?)?;
-                all = block.share("equal", all)?;
+                let part = eq(b, r, &x.clone().field(i)?, &y.clone().field(i)?, u)?;
+                all = all.and(part)?;
+                all = b.share("equal", all)?;
             }
             Ok(all)
         }
-        Rep::Seq(e, cap) => {
-            // positions past the length hold the zero, so the elements compare whole
-            let mut all = a.clone().field(0)?.eq(b.clone().field(0)?)?;
-            for i in 0..u64::from(*cap) {
-                let x = a.clone().field(1)?.index(StagedVal::u64(i))?;
-                let y = b.clone().field(1)?.index(StagedVal::u64(i))?;
-                all = all.and(eq(block, e, x, y, u)?)?;
-                all = block.share("equal", all)?;
-            }
-            Ok(all)
+        Rep::Members(e, cap) | Rep::Seq(e, cap) => {
+            let n = x.clone().field(0)?;
+            let same = b.let_val("same", n.clone().eq(y.clone().field(0)?)?)?;
+            // a length never passes the capacity, and the walk never reads past it
+            let cap = StagedVal::u64(u64::from(*cap));
+            let end = StagedVal::select(n.clone().le(cap.clone())?, n, cap)?;
+            b.if_then(same.get(), |b| {
+                b.for_range_val("j", StagedVal::u64(0), end, |b, j| {
+                    let p = x.clone().field(1)?.index(j.clone())?;
+                    let q = y.clone().field(1)?.index(j)?;
+                    let differ = eq(b, e, &p, &q, u)?.logical_not()?;
+                    b.if_then(differ, |b| {
+                        b.assign_local(&same, StagedVal::bool(false))?;
+                        b.break_loop()
+                    })
+                })
+            })?;
+            Ok(same.get())
         }
         Rep::Fun(k, r) => {
             // absent entries hold the zero, so the entries compare whole
-            let mut all = a.clone().field(0)?.eq(b.clone().field(0)?)?;
+            let mut all = x.clone().field(0)?.eq(y.clone().field(0)?)?;
             for i in 0..u.values(*k).len() as u64 {
-                let x = a.clone().field(1)?.index(StagedVal::u64(i))?;
-                let y = b.clone().field(1)?.index(StagedVal::u64(i))?;
-                all = all.and(eq(block, r, x, y, u)?)?;
-                all = block.share("equal", all)?;
+                let p = x.clone().field(1)?.index(StagedVal::u64(i))?;
+                let q = y.clone().field(1)?.index(StagedVal::u64(i))?;
+                all = all.and(eq(b, r, &p, &q, u)?)?;
+                all = b.share("equal", all)?;
             }
             Ok(all)
         }

@@ -148,6 +148,12 @@ pub enum CheckError {
 }
 
 impl CheckError {
+    // the call-stack tool can attach the source of a value to the same evaluation error
+    fn replayed_as(&self, replay: &Self) -> bool {
+        self == replay
+            || matches!((self, replay), (Self::Raised(TlcError::Eval(a)), Self::Raised(TlcError::Sourced(b))) if a == b)
+    }
+
     /// The exception TLC catches on replay, absent for an incomplete assignment
     pub fn exception(&self) -> Option<TlcException> {
         match self {
@@ -1388,7 +1394,12 @@ impl StateWords {
 
     /// Whether `values`, some unassigned, are the incomplete state `state`: word by word for
     /// scalar words; a packed state is read only whole, so an incomplete one never matches
-    fn partial_matches(&self, values: &[Option<Value>], state: &claim::PartialState) -> R<bool> {
+    fn partial_matches(
+        &self,
+        budget: Budget<'_>,
+        values: &[Option<Value>],
+        state: &claim::PartialState,
+    ) -> R<bool> {
         match self {
             Self::Scalar(atoms) => {
                 if values.len() != state.words.len() {
@@ -1408,8 +1419,15 @@ impl StateWords {
                 let Some(row) = table.get(&words) else {
                     return Ok(false);
                 };
-                Ok(values.len() == row.len()
-                    && values.iter().zip(row).all(|(v, r)| v.as_ref() == Some(r)))
+                let Some(values) = values
+                    .iter()
+                    .map(Option::as_ref)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Ok(false);
+                };
+                // a literal the replay holds in insertion order is still the decoded value
+                replay_matches(budget, values.into_iter(), row)
             }
         }
     }
@@ -1432,6 +1450,7 @@ fn word_value(atoms: &[Atom], word: u64) -> R<Value> {
 
 /// Only the terminal row needs an emission cursor. Parent links were indexed on admission
 pub(crate) struct WireReplay {
+    integers: crate::IntegerPolicy,
     claim: Box<claim::ExitClaim>,
     expected: WorkerStop,
     states: StateWords,
@@ -1543,12 +1562,14 @@ impl WireReplay {
     pub(crate) fn bind(
         MatchedClaim(claim): MatchedClaim,
         states: StateWords,
+        integers: crate::IntegerPolicy,
         lookups: Lookups,
     ) -> R<BoundEvidence> {
         let ClosingTotals::Bfs(expected) = claim.unverified_totals() else {
             return Err(mismatch());
         };
         let w = Self {
+            integers,
             claim: Box::new(claim),
             expected,
             states,
@@ -1810,12 +1831,48 @@ impl WireReplay {
         Ok(())
     }
     fn same_words<'a>(&self, values: impl Iterator<Item = &'a Value>, words: &[u64]) -> R<bool> {
-        Ok(values.eq(self.decode(words)?.iter()))
+        replay_matches(
+            Budget::outside_eval(self.integers),
+            values,
+            &self.decode(words)?,
+        )
     }
 
     fn partial_matches(&self, values: &[Option<Value>], state: &claim::PartialState) -> R<bool> {
-        self.states.partial_matches(values, state)
+        self.states
+            .partial_matches(Budget::outside_eval(self.integers), values, state)
     }
+}
+
+/// Replay can see a literal in insertion order before the search lists its members. An error
+/// comparing them is no answer TLC gives, so it stops the replay as unsupported with the
+/// comparison's own message rather than passing as a mismatch
+fn replay_matches<'a>(
+    budget: Budget<'_>,
+    mut values: impl Iterator<Item = &'a Value>,
+    decoded: &[Value],
+) -> R<bool> {
+    for expected in decoded {
+        let Some(actual) = values.next() else {
+            return Ok(false);
+        };
+        // the decoded value receives the comparison, which lists only its receiver in
+        // place, and no order is normalized in place: the replayed value is a successor TLC
+        // has not fingerprinted, whose constraints still read it as its step built it
+        let same = if actual.needs_fingerprint_norm() {
+            value::eq(expected, actual, budget.immutable_order()).map_err(|f| {
+                Fault::unsupported(format!(
+                    "compiled evidence cannot be compared with the started interpreter: {f}"
+                ))
+            })?
+        } else {
+            actual == expected
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(values.next().is_none())
 }
 
 /// The part of the discovery chain before the failing expansion
@@ -1974,7 +2031,11 @@ impl Search<'_, '_> {
         let mut pos = 0;
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| {
             if pos == ordinal {
-                require(t.same_as(want))?;
+                require(replay_matches(
+                    Budget::outside_eval(self.prog.integers),
+                    t.iter(),
+                    want,
+                )?)?;
                 found = true;
                 return Ok(false);
             }
@@ -2013,7 +2074,11 @@ impl Search<'_, '_> {
             if !cursor.matches(act.split(), occurrence)? {
                 return Ok(true);
             }
-            require(t.same_as(want))?;
+            require(replay_matches(
+                Budget::outside_eval(self.prog.integers),
+                t.iter(),
+                want,
+            )?)?;
             require(
                 matches!(
                     self.in_model(Some(from), t.st(), level + 1, known)?,
@@ -5999,7 +6064,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let InitReplay::Check { site, fault, .. } = &cause
                     && let Some(stop) = pass2_stop.as_ref()
                 {
-                    let repeated = match stop {
+                    let (replayed_site, replayed_fault) = match stop {
                         Pass2::InitError(message, _) => (InitialSite::Admission, message),
                         Pass2::InvError { k, message, .. } => (InitialSite::Invariant(*k), message),
                         Pass2::InitPropError { k, message, .. } => {
@@ -6007,15 +6072,15 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                         _ => return Err(recovery("a different error checking an initial state")),
                     };
-                    if repeated != (*site, fault) {
+                    if replayed_site != *site || !fault.replayed_as(replayed_fault) {
                         return Err(recovery("a different failure replaying initial checks"));
                     }
                     // a pass that goes past the error keeps pushing onto TLC's frozen stack
                     // an error of unknown source counts as TLC's only if no state follows it,
                     // where TLC stops there with nothing pushed
                     placed = Some(match pass2_past {
-                        Some(_) if !*unknown_source => m.diagnostic_going_on(fault),
-                        Some(_) | None => m.diagnostic_at(fault),
+                        Some(_) if !*unknown_source => m.diagnostic_going_on(replayed_fault),
+                        Some(_) | None => m.diagnostic_at(replayed_fault),
                     });
                 }
                 if this.prog.uses_trace {
@@ -8500,6 +8565,69 @@ mod tests {
             Err(Fault::Unsupported(m)) => assert!(m.contains("4294967296"), "{m}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    /// Comparing a replayed successor with the compiled evidence leaves a lazy union it holds
+    /// unlisted, as TLC has not converted it: a later walk still meets its repeats
+    #[test]
+    fn replay_compares_without_listing_a_union_in_place() {
+        let b = Budget::TLC32_TEST;
+        let ints = |xs: &[i64]| Value::set(xs.iter().copied().map(Value::Int).collect(), b, true);
+        let cup = Value::Lazy(value::LazySet::new(Lazy::cup(
+            ints(&[1, 2]).unwrap(),
+            ints(&[2, 3]).unwrap(),
+        )));
+        let actual = [cup];
+        assert!(super::replay_matches(b, actual.iter(), &[ints(&[1, 2, 3]).unwrap()]).unwrap());
+        assert!(!super::replay_matches(b, actual.iter(), &[ints(&[1, 2]).unwrap()]).unwrap());
+        let Value::Lazy(l) = &actual[0] else {
+            panic!("a lazy union")
+        };
+        assert!(l.union_listing().is_some_and(|listed| !listed.known()));
+    }
+
+    #[test]
+    fn replay_checks_the_members_of_unlisted_tuple_sets() {
+        let b = Budget::TLC32_TEST;
+        let tuple = |i| Value::seq(vec![Value::Int(i)], b).unwrap();
+        let actual = [Value::enumeration(vec![tuple(2), tuple(1), tuple(2)], b).unwrap()];
+        let listed = |i| Value::set(vec![tuple(1), tuple(i)], b, true).unwrap();
+        assert_ne!(actual[0], listed(2));
+        assert!(super::replay_matches(b, actual.iter(), &[listed(2)]).unwrap());
+        assert!(!super::replay_matches(b, actual.iter(), &[listed(3)]).unwrap());
+        assert!(!super::replay_matches(b, actual.iter(), &[]).unwrap());
+    }
+
+    #[test]
+    fn a_packed_partial_state_matches_a_literal_in_insertion_order() {
+        let b = Budget::TLC32_TEST;
+        let tuple = |i| Value::seq(vec![Value::Int(i)], b).unwrap();
+        let listed = |i| Value::set(vec![tuple(1), tuple(i)], b, true).unwrap();
+        let words = super::StateWords::Packed(HashMap::from([(vec![7u64], vec![listed(2)])]));
+        let state = |w: Option<u64>| super::claim::PartialState { words: vec![w] };
+        let actual = Value::enumeration(vec![tuple(2), tuple(1), tuple(2)], b).unwrap();
+        assert_ne!(actual, listed(2));
+        assert!(
+            words
+                .partial_matches(b, &[Some(actual.clone())], &state(Some(7)))
+                .unwrap()
+        );
+        assert!(
+            !words
+                .partial_matches(b, &[Some(actual.clone())], &state(Some(8)))
+                .unwrap()
+        );
+        assert!(!words.partial_matches(b, &[None], &state(Some(7))).unwrap());
+        assert!(
+            !words
+                .partial_matches(b, &[Some(actual)], &state(None))
+                .unwrap()
+        );
+        assert!(
+            !words
+                .partial_matches(b, &[Some(listed(3))], &state(Some(7)))
+                .unwrap()
+        );
     }
 
     #[test]

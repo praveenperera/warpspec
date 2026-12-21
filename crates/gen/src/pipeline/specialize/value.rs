@@ -17,7 +17,7 @@ use crate::pipeline::analysis::{Application, Cover, OperatorCall, Selection};
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
 use warpspec_sema::hir::{
-    Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
+    Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, OpId, PathEl, VarId,
 };
 use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, OpError};
@@ -31,7 +31,13 @@ use super::{
 use crate::pipeline::core_ir::{
     Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, Sort, Stmt, each_stmt,
 };
+use crate::pipeline::core_ir::{Collect, SetSource};
 use crate::pipeline::types::{DeclineReason, ExprClass};
+
+/// TLC's error where no member of a `CHOOSE`'s set satisfies its predicate, the empty set
+/// included
+const CHOOSE_NONE: &str = "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, \
+                           but no element of S satisfied P";
 
 /// What a walk wants of the value it computes
 #[derive(Clone, Copy, Debug)]
@@ -113,16 +119,22 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         self.charge(1)?;
         let id = Some(e.id());
-        // a conditional or local call can hide a lazy union until after the stream
-        // has requested a single value, where its repeats can no longer be represented
+        // a conditional or local call can hide a set that enumerates repeats until after the
+        // stream has requested a single value, where its repeats can no longer be represented
         if matches!(d, Demand::Assignment)
             && matches!(
                 e.kind,
-                ExprKind::Builtin(BuiltinId::Union | BuiltinId::BigUnion, _)
+                ExprKind::Builtin(
+                    BuiltinId::Union
+                        | BuiltinId::BigUnion
+                        | BuiltinId::Intersect
+                        | BuiltinId::SetMinus,
+                    _
+                ) | ExprKind::SetFilter(..)
             )
-            && !self.reduces(e, env)?
+            && !self.enumerates_distinct(e, env, 32)?
         {
-            return unsupported("a lazy union inside an assignment value");
+            return unsupported("a lazy set that may repeat members inside an assignment value");
         }
         let v = match &e.kind {
             // forms whose arms or body take the demand
@@ -231,13 +243,9 @@ impl<'a> Spec<'a> {
                 let v = self.eq(a, b, id)?;
                 self.not(v)
             }
-            ExprKind::In(x, s) => {
-                let xv = self.value(x, env, st)?;
-                self.member_of(xv, s, env, st)?
-            }
+            ExprKind::In(x, s) => self.member_of(x, s, env, st)?,
             ExprKind::NotIn(x, s) => {
-                let xv = self.value(x, env, st)?;
-                let v = self.member_of(xv, s, env, st)?;
+                let v = self.member_of(x, s, env, st)?;
                 self.not(v)
             }
             ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, env, st, e)?,
@@ -307,17 +315,21 @@ impl<'a> Spec<'a> {
 
     /// The canonical string of a name the program states, ranked as startup interned it
     pub(super) fn string(&self, n: Name) -> R<CanonValue> {
-        let text = self.input.program.names.text(n);
-        let Some(name) = self.tree.names().get(text) else {
-            return Err(Halt::Decline(DeclineReason::IdentitySensitive {
-                op: None,
-                expr: None,
-                why: format!("the string {text:?} has no rank startup gave it"),
-            }));
-        };
+        let name = self.ranked_name(self.input.program.names.text(n))?;
         self.tree
             .str(name)
             .map_err(|d| Halt::Decline(decline(d, None)))
+    }
+
+    /// The name `text` with the rank startup interned it at, which orders record fields
+    pub(super) fn ranked_name(&self, text: &str) -> R<warpspec_value::canon::Name> {
+        self.tree.names().get(text).ok_or_else(|| {
+            Halt::Decline(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: None,
+                why: format!("the string {text:?} has no rank startup gave it"),
+            })
+        })
     }
 
     fn local(&mut self, slot: LocalSlot, env: &Env<'a>, st: &St, d: Demand) -> R<CoreVal> {
@@ -328,7 +340,7 @@ impl<'a> Spec<'a> {
             Bound::Val(v) => self.demand(v, d, None),
             Bound::Lazy(x, xenv) => self.value_by(x, &xenv, st, d),
             Bound::Let(def) if def.params.is_empty() => {
-                self.no_let_effects(def, &at)?;
+                self.no_let_effects(def)?;
                 self.unfold(|s| s.value_by(&def.body, &at, st, d))
             }
             Bound::Let(_) | Bound::Op(_) => unsupported("an operator used as a value"),
@@ -337,12 +349,8 @@ impl<'a> Spec<'a> {
 
     /// Declines a LET definition with effects: whether TLC runs them at each use or once is
     /// a matter of how its lazy values cache, which this pass does not follow
-    pub(super) fn no_let_effects(
-        &mut self,
-        def: &'a warpspec_sema::hir::LetDef,
-        at: &Env<'a>,
-    ) -> R<()> {
-        if self.has_effects(&def.body, at)? {
+    pub(super) fn no_let_effects(&self, def: &'a warpspec_sema::hir::LetDef) -> R<()> {
+        if self.has_effects(&def.body)? {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!("the LET definition {} has effects", def.name),
@@ -361,11 +369,11 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         match lookup(env, slot) {
             Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
-                self.no_let_effects(def, &at)?;
+                self.no_let_effects(def)?;
                 self.unfold(|s| s.value_by(&def.body, &at, st, d))
             }
             Some((Bound::Let(def), at)) => {
-                self.no_let_effects(def, &at)?;
+                self.no_let_effects(def)?;
                 self.call(Callable::Let(def, at), args, env, st, d)
             }
             Some((Bound::Op(c), _)) => self.call(c, args, env, st, d),
@@ -484,7 +492,7 @@ impl<'a> Spec<'a> {
                 out.push(Bound::Op(self.callable(a, env)?));
                 continue;
             }
-            if self.applications.demanded(a.id()) && self.has_effects(a, env)? {
+            if self.applications.demanded(a.id()) && self.has_effects(a)? {
                 return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                     op: None,
                     why: "an argument with effects, which TLC evaluates at each use".into(),
@@ -525,175 +533,28 @@ impl<'a> Spec<'a> {
         self.unfold(|s| s.value_by(body, &fenv, st, d))
     }
 
-    /// Whether specializing `e` in `env` may perform an effect
-    pub(super) fn has_effects(&mut self, e: &Expr, env: &Env<'a>) -> R<bool> {
-        // the solve sees through nested binder frames, unlike a structural scan
-        if let Some(class) = self.analysis.expr_classes.get(&e.id()) {
-            return Ok(!matches!(
-                class,
-                ExprClass::ValuePure | ExprClass::ValueFault
-            ));
-        }
-        let mut hit = false;
-        self.scan_effects(e, env, Frames::Known, &mut hit, 0)?;
-        Ok(hit)
+    /// Whether evaluating the global operator `op` may perform an effect during the search,
+    /// as the analysis proved, none where no proof covers it. Startup computed a kept
+    /// definition, so the search only reads its value
+    pub(super) fn op_has_effects(&self, op: OpId) -> Option<bool> {
+        let facts = self.analysis.op_facts.get(op.index())?;
+        facts.effects().map(|e| e.any())
     }
 
-    /// Sets `hit` where `e` may perform an effect. A name is resolved in `env` only where no
-    /// binder inside the scanned expression opens a frame around it ([`Frames`]); a name that
-    /// cannot be resolved, or stands for an operator whose effects are unknown, counts as one
-    fn scan_effects(
-        &mut self,
-        e: &Expr,
-        env: &Env<'a>,
-        frames: Frames,
-        hit: &mut bool,
-        depth: u32,
-    ) -> R<()> {
-        if *hit || depth > MAX_UNFOLD {
-            *hit = true;
-            return Ok(());
+    /// Whether specializing `e` may perform an effect, as the analysis proved: the solve
+    /// classes every expression the search evaluates, through every binder frame and call.
+    /// One no proof covers declines, since nothing shows it performs no effect
+    pub(super) fn has_effects(&self, e: &Expr) -> R<bool> {
+        match self.analysis.expr_classes.get(&e.id()) {
+            Some(ExprClass::ValuePure | ExprClass::ValueFault) => Ok(false),
+            Some(ExprClass::IdentitySensitive | ExprClass::Effectful) => Ok(true),
+            None => Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "an expression no analysis proof covers, so nothing shows it performs no \
+                      effect"
+                    .into(),
+            })),
         }
-        self.charge(1)?;
-        match &e.kind {
-            ExprKind::Builtin(b, _) if b.impure() || b.effect_source().is_some() => {
-                *hit = true;
-            }
-            ExprKind::Call(op, _) | ExprKind::OpRef(op) => {
-                *hit |= self.op_effects(*op, depth)?;
-            }
-            ExprKind::CallLocal(slot, _) => {
-                if frames == Frames::Opened {
-                    *hit = true;
-                } else {
-                    match lookup(env, *slot) {
-                        Some((Bound::Let(def), at)) => {
-                            // a definition taking arguments reads frames its call opens
-                            let inner = if def.params.is_empty() {
-                                Frames::Known
-                            } else {
-                                Frames::Opened
-                            };
-                            self.scan_effects(&def.body, &at, inner, hit, depth + 1)?;
-                        }
-                        // a global operator passed through a parameter does what its body does
-                        Some((Bound::Op(Callable::Global(op)), _)) => {
-                            *hit |= self.op_effects(op, depth)?;
-                        }
-                        Some((Bound::Op(Callable::Let(def, at)), _)) => {
-                            self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1)?;
-                        }
-                        Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
-                            self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1)?;
-                        }
-                        Some((Bound::Lazy(x, xenv), _)) => {
-                            self.scan_effects(x, &xenv, Frames::Known, hit, depth + 1)?;
-                        }
-                        Some((Bound::Val(_), _)) | None => *hit = true,
-                    }
-                }
-            }
-            ExprKind::Local(slot) => {
-                if frames == Frames::Opened {
-                    *hit = true;
-                } else {
-                    match lookup(env, *slot) {
-                        Some((Bound::Val(_), _)) => {}
-                        Some((Bound::Let(def), at)) => {
-                            let inner = if def.params.is_empty() {
-                                Frames::Known
-                            } else {
-                                Frames::Opened
-                            };
-                            self.scan_effects(&def.body, &at, inner, hit, depth + 1)?;
-                        }
-                        Some((Bound::Lazy(x, xenv), _)) => {
-                            self.scan_effects(x, &xenv, Frames::Known, hit, depth + 1)?;
-                        }
-                        Some((Bound::Op(Callable::Global(op)), _)) => {
-                            *hit |= self.op_effects(op, depth)?;
-                        }
-                        Some((Bound::Op(Callable::Let(def, at)), _)) => {
-                            self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1)?;
-                        }
-                        Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
-                            self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1)?;
-                        }
-                        None => *hit = true,
-                    }
-                }
-            }
-            ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Var(_)
-            | ExprKind::Primed(_)
-            | ExprKind::Prime(_)
-            | ExprKind::Fresh(_)
-            | ExprKind::Label(_)
-            | ExprKind::Lambda(_)
-            | ExprKind::Builtin(..)
-            | ExprKind::And(_)
-            | ExprKind::Or(_)
-            | ExprKind::Not(_)
-            | ExprKind::Implies(..)
-            | ExprKind::Equiv(..)
-            | ExprKind::Eq(..)
-            | ExprKind::Neq(..)
-            | ExprKind::In(..)
-            | ExprKind::NotIn(..)
-            | ExprKind::If(..)
-            | ExprKind::Case(..)
-            | ExprKind::Let(..)
-            | ExprKind::Quant(..)
-            | ExprKind::Choose(..)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetFilter(..)
-            | ExprKind::SetMap(..)
-            | ExprKind::FuncCons(..)
-            | ExprKind::FuncSet(..)
-            | ExprKind::Record(_)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Except(..)
-            | ExprKind::App(..)
-            | ExprKind::Field(..)
-            | ExprKind::Tuple(_)
-            | ExprKind::Product(_)
-            | ExprKind::Unchanged(_)
-            | ExprKind::SquareAct(..)
-            | ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => {}
-        }
-        if !*hit {
-            let inner = if opens_frame(&e.kind) {
-                Frames::Opened
-            } else {
-                frames
-            };
-            let mut result = Ok(());
-            e.each_child(&mut |c| {
-                if result.is_ok() {
-                    result = self.scan_effects(c, env, inner, hit, depth + 1);
-                }
-            });
-            result?;
-        }
-        Ok(())
-    }
-
-    /// Whether global operator `op` may perform an effect: analysis's summary where it has
-    /// one, else a scan of its body, whose parameters' frame the scan does not hold
-    fn op_effects(&mut self, op: warpspec_sema::hir::OpId, depth: u32) -> R<bool> {
-        if let Some(summary) = self.analysis.op_effects.get(op.index()) {
-            return Ok(summary.any());
-        }
-        let mut hit = false;
-        let body = &self.input.program.ops[op].body;
-        self.scan_effects(body, &None, Frames::Opened, &mut hit, depth + 1)?;
-        Ok(hit)
     }
 
     // Booleans and conditionals
@@ -728,6 +589,7 @@ impl<'a> Spec<'a> {
                 | Sort::Seq(_)
                 | Sort::Tuple(_)
                 | Sort::Record(_)
+                | Sort::Variants(_)
                 | Sort::Function { .. },
             ) => non_boolean(self, "a value that is no Boolean".into()),
         }
@@ -986,9 +848,6 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Range
                 | CoreBinOp::In
                 | CoreBinOp::SubsetEq
-                | CoreBinOp::SetUnion
-                | CoreBinOp::SetIntersect
-                | CoreBinOp::SetDiff
                 | CoreBinOp::Append
                 | CoreBinOp::Concat
                 | CoreBinOp::Apply
@@ -1020,6 +879,7 @@ impl<'a> Spec<'a> {
                 | Sort::Seq(_)
                 | Sort::Tuple(_)
                 | Sort::Record(_)
+                | Sort::Variants(_)
                 | Sort::Function { .. },
             ) => self.fail(
                 FaultCause::EvalError,
@@ -1067,6 +927,7 @@ impl<'a> Spec<'a> {
                     .op(self.tree.set(keys), FaultCause::EvalError, id)
                     .map(CoreVal::Static);
             }
+            Sort::Variants(_) => Sort::Str,
             Sort::Seq(_) => Sort::Int,
             Sort::Function { dom, .. } => (**dom).clone(),
             Sort::Bottom
@@ -1096,6 +957,16 @@ impl<'a> Spec<'a> {
         let dom = self.domain(f.clone(), id)?;
         self.check_domain(k.clone(), dom, id)?;
         let sort = match (&fs, &k) {
+            (Sort::Variants(rows), CoreVal::Static(n)) => {
+                let Some(name) = static_str(n) else {
+                    return unsupported("a variant indexed by a non-string");
+                };
+                let sort = sorts::join_all(rows.iter().filter_map(|fs| fs.get(&name).cloned()));
+                if matches!(sort, Sort::Bottom | Sort::Dynamic) {
+                    return unsupported("a variant field of unknown sort");
+                }
+                sort
+            }
             (Sort::Record(fields), CoreVal::Static(n)) => static_str(n)
                 .and_then(|s| fields.get(&s).cloned())
                 .unwrap_or_else(|| sorts::apply(&fs)),
@@ -1284,6 +1155,16 @@ impl<'a> Spec<'a> {
                 None => Ok(f),
             };
         }
+        // a literal cannot read @ or run effects. Sequence updates already test the index,
+        // so building and walking the domain twice would only duplicate that check
+        if rest.is_empty()
+            && matches!(x.kind, ExprKind::Lit(_))
+            && matches!(sorts::of(&f), Sort::Seq(_))
+            && sorts::of(k) == Sort::Int
+        {
+            let new = self.value(x, env, st)?;
+            return self.except_one(f, k.clone(), new, id);
+        }
         let has = self.has_key(&f, k, id)?;
         self.cond(
             has,
@@ -1302,7 +1183,7 @@ impl<'a> Spec<'a> {
         let same_kind = match sorts::of(f) {
             Sort::Function { .. } => true,
             Sort::Seq(_) | Sort::Tuple(_) => sorts::of(k) == Sort::Int,
-            Sort::Record(_) => sorts::of(k) == Sort::Str,
+            Sort::Record(_) | Sort::Variants(_) => sorts::of(k) == Sort::Str,
             Sort::Bottom
             | Sort::Bool
             | Sort::Int
@@ -1344,17 +1225,16 @@ impl<'a> Spec<'a> {
 
     // construction
 
+    /// A set of the values `vs`, which TLC preallocates, so building it charges nothing
+    /// against `-maxSetSize`
     pub(super) fn make_set(&mut self, vs: Vec<CoreVal>, id: Option<ExprId>) -> R<CoreVal> {
-        self.set_budget(vs.len())?;
         if let Some(cs) = all_static(&vs) {
             return self
                 .op(self.tree.set(cs), FaultCause::EvalError, id)
                 .map(CoreVal::Static);
         }
         let sort = self.member_sort(&vs, id)?;
-        Ok(self
-            .b
-            .bind(CoreExpr::MakeSet(vs), Sort::Set(Box::new(sort))))
+        self.produce(SetSource::Listed(vs), Sort::Set(Box::new(sort)), id)
     }
 
     /// A runtime enumeration must admit the same comparisons even if only tested for membership
@@ -1508,7 +1388,20 @@ impl<'a> Spec<'a> {
         let binds = std::slice::from_ref(b);
         let sets = self.bind_sets(binds, env, st, id)?;
         let Some(statics) = all_static(&sets) else {
-            return unsupported("CHOOSE over a set known only at run time");
+            if crate::pipeline::analysis::first_member(b, body) {
+                let domain = sets[0].clone();
+                let elem = sorts::elem(&sorts::of(&domain));
+                let card = self
+                    .b
+                    .bind(CoreExpr::Unary(CoreUnOp::Card, domain.clone()), Sort::Int);
+                let zero = CoreVal::Static(self.tree.int(0));
+                let found = self
+                    .b
+                    .bind(CoreExpr::Binary(CoreBinOp::Gt, card, zero), Sort::Bool);
+                self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
+                return Ok(self.b.bind(CoreExpr::First(domain), elem));
+            }
+            return unsupported("a dynamic CHOOSE predicate");
         };
         let mut found = self.bool(false);
         let mut res: Option<CoreVal> = None;
@@ -1529,14 +1422,7 @@ impl<'a> Spec<'a> {
                 break;
             }
         }
-        self.check(
-            found,
-            FaultCause::EvalError,
-            "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, but no \
-             element of S satisfied P"
-                .into(),
-            id,
-        )?;
+        self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
         match res {
             Some(r) => Ok(r),
             None => unsupported("a CHOOSE over no member that a check did not stop"),
@@ -1554,16 +1440,11 @@ impl<'a> Spec<'a> {
         st: &St,
         e: &'a Expr,
     ) -> R<CoreVal> {
-        if self.reduces(&b.set, env)? {
-            return self.filter(b, p, env, st, e);
-        }
-        let n = if b.tuple { b.n as usize } else { 1 };
-        let benv = push(env, vec![Bound::Val(self.bool(true)); n]);
-        if self.has_effects(p, &benv)? {
-            return unsupported("a filter with effects over a set TLC keeps lazily");
+        if self.reduces(&b.set) {
+            return self.filter(b, p, env, st, e, false);
         }
         self.b.open();
-        let r = self.filter(b, p, env, st, e);
+        let r = self.filter(b, p, env, st, e, true);
         let stmts = self.b.close();
         let mut checks = false;
         each_stmt(&stmts, &mut |s| {
@@ -1601,19 +1482,23 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let sets = self.bind_sets(binds, env, st, id)?;
+        // TLC adds a member per context to a growing vector before it normalizes them,
+        // which -maxSetSize bounds even where the normalized set is small
         let Some(statics) = all_static(&sets) else {
-            return unsupported("a set map over a set known only at run time");
+            self.built(id)?;
+            return self.collect_set(Collect::Map, (binds, sets), body, env, st, id);
         };
+        self.bounded(id)?;
         let ctxs = self.contexts(&statics)?;
-        // TLC builds the members before it normalizes them, which -maxSetSize bounds
-        self.set_budget(ctxs.len())?;
         let mut vs = Vec::with_capacity(ctxs.len());
         for ctx in ctxs {
             let frames = self.bind_frames(binds, &ctx, id)?;
             let benv = push_frames(env, frames);
             vs.push(self.value(body, &benv, st)?);
         }
-        self.make_set(vs, id)
+        let set = self.make_set(vs, id)?;
+        self.built(id)?;
+        Ok(set)
     }
 
     /// `[x \in S |-> e]` built whole: its domains, then the body at each context in order
@@ -1681,15 +1566,18 @@ impl<'a> Spec<'a> {
             .iter()
             .map(|set| self.set_members(set, id))
             .collect::<R<_>>()?;
+        // listing the product grows a vector by every member it enumerates
+        self.bounded(id)?;
         let rows = ops::product_rows(factors, super::MAX_UNROLL, what);
         let rows = self.op(rows, FaultCause::EvalError, id)?;
-        self.set_budget(rows.len())?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let graph = keys.iter().cloned().zip(row).collect();
             out.push(self.op(self.tree.function(graph), FaultCause::EvalError, id)?);
         }
-        self.op(self.tree.set(out), FaultCause::EvalError, id)
+        let set = self.op(self.tree.set(out), FaultCause::EvalError, id)?;
+        self.built(id)?;
+        Ok(set)
     }
 
     /// Evaluate each factor once and reject a non-set before entering the next
@@ -1754,6 +1642,7 @@ fn except_sort(f: &Sort, k: &CoreVal, v: &Sort) -> Option<Sort> {
         | Sort::Str
         | Sort::Model
         | Sort::Set(_)
+        | Sort::Variants(_)
         | Sort::Dynamic => None,
     }
 }
@@ -1773,6 +1662,7 @@ fn contains_model(s: &Sort) -> bool {
         Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str => false,
         Sort::Set(e) | Sort::Seq(e) => contains_model(e),
         Sort::Tuple(xs) => xs.iter().any(contains_model),
+        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(contains_model)),
         Sort::Record(fs) => fs.values().any(contains_model),
         Sort::Function { dom, range } => contains_model(dom) || contains_model(range),
     }
@@ -1786,29 +1676,4 @@ pub(super) fn all_static(vs: &[CoreVal]) -> Option<Vec<CanonValue>> {
             CoreVal::Dynamic(..) => None,
         })
         .collect()
-}
-
-/// Whether an effect scan knows the frames around the expression it is at: the scan pushes
-/// none for the binders it passes, so past one a local name may name a frame the scan lacks
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Frames {
-    /// Every frame is in the scan's environment
-    Known,
-    /// A binder inside the scanned expression, or a call the scan entered, opened a frame
-    Opened,
-}
-
-/// Whether a node of `kind` opens a frame for some of its children
-fn opens_frame(kind: &ExprKind) -> bool {
-    matches!(
-        kind,
-        ExprKind::Lambda(_)
-            | ExprKind::Let(..)
-            | ExprKind::Quant(..)
-            | ExprKind::Choose(..)
-            | ExprKind::SetFilter(..)
-            | ExprKind::SetMap(..)
-            | ExprKind::FuncCons(..)
-            | ExprKind::Except(..)
-    )
 }

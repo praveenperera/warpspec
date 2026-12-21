@@ -129,9 +129,7 @@ fn elem_of(elem: Option<&Cover>, tree: &Tree) -> (Sort, Bounds) {
 
 /// `vals` once each in TLC's order, none when two are not comparable
 fn tlc_sorted(tree: &Tree, vals: &[CanonValue]) -> Option<Vec<CanonValue>> {
-    let mut seen = HashSet::new();
-    let distinct: Vec<CanonValue> = vals.iter().filter(|v| seen.insert(*v)).cloned().collect();
-    CheckedSet::sorted(tree, distinct)
+    CheckedSet::new(tree, vals.to_vec())
         .ok()
         .map(|s| s.members().to_vec())
 }
@@ -192,7 +190,21 @@ fn exact(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
             let ps = parts(vs);
             let max = ps.iter().map(|p| p.len()).max().unwrap_or(0);
             let members: Vec<CanonValue> = ps.iter().flat_map(|p| p.iter().cloned()).collect();
-            let (s, b) = exact(&members, tree);
+            let (s, b) = match exact(&members, tree) {
+                // alternate record domains need a common tag only inside the set
+                (Sort::Dynamic, _) if members.iter().all(|m| matches!(m.node(), Node::Rec(_))) => {
+                    let sort = crate::pipeline::specialize::sorts::join_all(
+                        members
+                            .iter()
+                            .map(crate::pipeline::specialize::sorts::of_value),
+                    );
+                    match (sort, tlc_sorted(tree, &members)) {
+                        (s @ Sort::Variants(_), Some(values)) => (s, Bounds::FiniteDomain(values)),
+                        _ => dynamic_shape(),
+                    }
+                }
+                shape => shape,
+            };
             (
                 Sort::Set(Box::new(s)),
                 Bounds::SetCap {
@@ -300,7 +312,7 @@ fn count(n: usize) -> u32 {
 fn dynamic(sort: &Sort, bounds: &Bounds) -> bool {
     match (sort, bounds) {
         (Sort::Dynamic, _) | (_, Bounds::Dynamic) => true,
-        (Sort::Str | Sort::Model, Bounds::FiniteDomain(_)) => false,
+        (Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(_)) => false,
         (Sort::Str | Sort::Model, _) => true,
         (Sort::Set(s), Bounds::SetCap { elem, .. })
         | (Sort::Seq(s), Bounds::SeqLen { elem, .. }) => dynamic(s, elem),
@@ -362,7 +374,7 @@ pub(crate) fn repr_of(
             var,
         ),
         (Sort::Int, _) => int_repr((0, 0), (true, true), opts, input.config.integers, var),
-        (Sort::Str | Sort::Model, Bounds::FiniteDomain(values)) => {
+        (Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(values)) => {
             let bits = Width::try_bits_for_count(values.len() as u64, var)?;
             Ok((
                 VarRepr::Enum {
@@ -470,11 +482,14 @@ fn open_seq_len(elem: Width, opts: &CompileOptions) -> u32 {
 }
 
 /// Exact bounds determine the layout once. Only an explicitly fixed budget
-/// can refuse that layout, before any state is packed
+/// (`--int-bits`, `--seq-words`, `--set-cap`) under `--no-auto-widen` can refuse that
+/// layout, before any state is packed. A bounded set's budget is measured against the
+/// `kept` members the states the search keeps hold
 pub(super) fn admit(
     name: &str,
     bounds: &Bounds,
     repr: &VarRepr,
+    kept: Option<u32>,
     opts: &CompileOptions,
     integers: IntegerPolicy,
 ) -> Result<(), DeclineReason> {
@@ -505,6 +520,14 @@ pub(super) fn admit(
                 len: *max_len,
                 available,
             })
+        }
+        (Bounds::SetCap { max_len, .. }, VarRepr::SparseSet { .. }) if *max_len != OPEN_LEN => {
+            match (opts.set_cap, kept) {
+                (Some(available), Some(len)) if len > available => {
+                    Some(EncodingLimit::Set { len, available })
+                }
+                (Some(_) | None, _) => None,
+            }
         }
         _ => None,
     };
@@ -561,7 +584,7 @@ fn int_repr(
 /// enough to keep one bit each
 fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> {
     match (sort, elem) {
-        (Sort::Bool | Sort::Str | Sort::Model, Bounds::FiniteDomain(vs))
+        (Sort::Bool | Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(vs))
             if vs.len() as u64 <= BITSET_LIMIT =>
         {
             Some(vs.clone())

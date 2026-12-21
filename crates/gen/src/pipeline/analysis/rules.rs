@@ -34,14 +34,18 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::callgraph::kept;
 use super::domain::{Lazy, Val};
+use super::facts::{Listing, SetFacts};
+use super::proof::{Operation, converted};
 use super::transfer::{
     AsSequence, Binding, BooleanResult, Closure, Cx, Env, Flow, Halt, IntCmp, IntOp, Kit,
-    MEMBER_LIMIT, NormalizedMembers, Operand, R, SetOp, SetUnary, Summary, Target, gap, identity,
-    too_large,
+    MEMBER_LIMIT, NormalizedMembers, Operand, R, SetOp, SetUnary, Summary, Target, Tested, gap,
+    identity, proven, too_large,
 };
 use super::{
-    Application, Applications, OperatorCall, OperatorSource, Selection, application, saved,
+    Application, Applications, MemberShape, OperatorCall, OperatorSource, Selection, ShapeFrames,
+    UnionOrder, application, member_shape, saved,
 };
+use crate::pipeline::types::EffectSummary;
 
 /// Calls nested in one another before the analysis stops following a recursion
 const CALL_DEPTH: usize = 200;
@@ -120,6 +124,9 @@ enum SetUse {
     Membership,
 }
 
+/// A value with how TLC holds it
+type Facted = (Val, SetFacts);
+
 /// The evaluator, and the proof of every expression it has evaluated
 pub(crate) struct Rules<'p> {
     pub kit: Kit<'p>,
@@ -132,6 +139,29 @@ pub(crate) struct Rules<'p> {
     depth: usize,
     steps: u64,
     expansion: NodeBudget,
+    /// How TLC holds each kept definition's value, read once from the value startup admitted
+    kept_facts: HashMap<OpId, SetFacts>,
+}
+
+impl<'p> ShapeFrames<'p> for Env<'p> {
+    fn global() -> Self {
+        Env::default()
+    }
+
+    fn let_group(&self, g: &'p LetGroup) -> Self {
+        let_frame(g, self)
+    }
+
+    fn alias(&self, slot: LocalSlot) -> Option<(&'p Expr, Self)> {
+        match self.lookup(slot)? {
+            (Binding::Def { group, idx }, frame) => {
+                let def = &group.defs[idx];
+                def.params.is_empty().then_some((&def.body, frame))
+            }
+            (Binding::Deferred { e, env }, _) => Some((e, env)),
+            (Binding::Val(..) | Binding::Op(_), _) => None,
+        }
+    }
 }
 
 impl<'p> Rules<'p> {
@@ -151,6 +181,7 @@ impl<'p> Rules<'p> {
             depth: 0,
             steps: 0,
             expansion: NodeBudget::default(),
+            kept_facts: HashMap::new(),
         }
     }
 
@@ -270,15 +301,22 @@ impl<'p> Rules<'p> {
                 .built_function(at)?;
             self.prove_application(at, entry, Application::EagerFunction(f, args))?;
             return values
-                .bind(|fv, c| {
-                    let ks = self.without_target(|this| this.each(args, c))?;
-                    ks.bind(|ks, c| match <[Val; 1]>::try_from(ks) {
+                .bind_with(|fv, facts, c| {
+                    let taken = facts.taken();
+                    let ks = self.without_target(|this| this.each_with(args, c))?;
+                    let ks = ks.bind(|ks, c| {
+                        Self::key_compared(at, facts, &ks)?;
+                        let ks: Vec<Val> = ks.into_iter().map(|(k, _)| k).collect();
+                        Ok(self.kit.pass(c).map(|()| ks.clone()))
+                    })?;
+                    let applied = ks.bind(|ks: Vec<Val>, c| match <[Val; 1]>::try_from(ks) {
                         Ok([k]) => self.kit.apply(at, &fv, &k, c),
                         Err(ks) => {
                             let key = self.kit.tuple(at, ks, c)?;
                             key.bind(|k, c| self.kit.apply(at, &fv, &k, c))
                         }
-                    })
+                    })?;
+                    Ok(applied.with_facts(|_| taken))
                 })
                 .map(Step::Applied);
         };
@@ -437,6 +475,7 @@ impl<'p> Rules<'p> {
             }
         };
         Self::bounded(e, &f)?;
+        self.record_facts(e, &f);
         if matches!(
             e.kind,
             ExprKind::Builtin(BuiltinId::Append | BuiltinId::Concat, _)
@@ -449,6 +488,96 @@ impl<'p> Rules<'p> {
         }
         self.record(e, f.summary());
         Ok(f.after(before))
+    }
+
+    /// Joins how every path holds the set `e` evaluates to into `e`'s facts, and whether its
+    /// value of any kind holds a set TLC lists in an order of its own
+    fn record_facts(&mut self, e: &Expr, values: &Flow<'p, Val>) {
+        if let Some(f) = values.set_facts() {
+            self.applications
+                .set_facts
+                .entry(e.id())
+                .and_modify(|g| *g = g.join(&f))
+                .or_insert(f);
+        }
+        if let Some(u) = values.holds_unordered() {
+            *self.applications.unordered.entry(e.id()).or_default() |= u;
+        }
+    }
+
+    /// The facts joined so far of the set each bound ranges over, which its evaluation just
+    /// recorded; a bound sharing the set before it reads that set's
+    fn bound_facts(&self, binds: &[Bind]) -> Vec<SetFacts> {
+        let mut out: Vec<SetFacts> = Vec::with_capacity(binds.len());
+        for b in binds {
+            let facts = match (b.shares_set, out.last()) {
+                (true, Some(prev)) => *prev,
+                (true, None) | (false, _) => self.facts_of(&b.set),
+            };
+            out.push(facts);
+        }
+        out
+    }
+
+    /// The facts joined so far of the set `e` evaluated to
+    fn facts_of(&self, e: &Expr) -> SetFacts {
+        self.applications
+            .set_facts
+            .get(&e.id())
+            .copied()
+            .unwrap_or(SetFacts::UNKNOWN)
+    }
+
+    /// A comparison TLC makes between values held as `facts` say: `SetOfRcdsValue.equals`,
+    /// `compareTo` and `member` walk a record product's fields in their names' rank order,
+    /// which canonical comparison does not follow, wherever a compared value is one or holds
+    /// one
+    fn fields_compared(at: &Expr, facts: &[SetFacts]) -> R<()> {
+        Self::declines_fields(at, facts.iter().any(SetFacts::compares_record_fields))
+    }
+
+    fn declines_fields(at: &Expr, walks: bool) -> R<()> {
+        match walks {
+            true => identity(
+                at,
+                "a comparison with a record product, which TLC makes field by field in its \
+                 names' rank order",
+            ),
+            false => Ok(()),
+        }
+    }
+
+    /// TLC's test of the members of sets held as `members` say against one another, which
+    /// compares them as [`Self::fields_compared`] says, in a set held as `tested` says,
+    /// whose membership may walk a record product's fields
+    fn members_compared(at: &Expr, members: &[SetFacts], tested: Option<SetFacts>) -> R<()> {
+        let walks = tested.is_some_and(|t| t.compares_record_fields());
+        Self::declines_fields(at, walks || members.iter().any(|m| m.deep_record_fields))
+    }
+
+    /// TLC looks the key `ks` (one argument, or a tuple of several) up among the keys of a
+    /// function held as `f` says by comparing it with them (`FcnRcdValue.lookupIndex`,
+    /// membership in an unbuilt function's bound set): a key that is or holds a record
+    /// product, or a function that holds one anywhere, compares as
+    /// [`Self::fields_compared`] says. A string key of a record only matches its names
+    fn key_compared(at: &Expr, f: SetFacts, ks: &[Facted]) -> R<()> {
+        let named = matches!(ks, [(Val::Canon(c), _)] if matches!(c.node(), Node::Str(_)));
+        let keyed = ks
+            .iter()
+            .any(|(k, f)| f.of_value(k).compares_record_fields());
+        Self::declines_fields(at, keyed || (f.deep_record_fields && !named))
+    }
+
+    /// How TLC holds a definition startup kept, read from the value startup admitted
+    /// ([`SetFacts::admitted`]), never from evaluating the definition again
+    fn kept(&mut self, at: &'p Expr, v: &CanonValue) -> SetFacts {
+        let ExprKind::Call(op, _) = &at.kind else {
+            return SetFacts::admitted(v);
+        };
+        *self
+            .kept_facts
+            .entry(*op)
+            .or_insert_with(|| SetFacts::admitted(v))
     }
 
     /// A stored function has no constructor left to defer
@@ -552,9 +681,183 @@ impl<'p> Rules<'p> {
         Ok(f)
     }
 
-    fn pair(&mut self, a: &'p Expr, b: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, (Val, Val)>> {
+    /// `xs` evaluated left to right, each with how it is held
+    fn each_with(&mut self, xs: &'p [Expr], cx: Cx<'p>) -> R<Flow<'p, Vec<Facted>>> {
+        let mut f = self.kit.pass(cx).map(|()| Vec::new());
+        for x in xs {
+            f = f.bind(|vs, c| {
+                Ok(self.eval(x, c)?.map_with(|v, facts| {
+                    let mut vs = vs.clone();
+                    vs.push((v, facts));
+                    vs
+                }))
+            })?;
+        }
+        Ok(f)
+    }
+
+    /// `a`'s value and then `b`'s, each with how it is held
+    fn pair_with(&mut self, a: &'p Expr, b: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, (Facted, Facted)>> {
         let fa = self.eval(a, cx)?;
-        fa.bind(|x, c| Ok(self.eval(b, c)?.map(|y| (x.clone(), y))))
+        fa.bind_with(|x, fx, c| {
+            Ok(self
+                .eval(b, c)?
+                .map_with(|y, fy| ((x.clone(), fx), (y, fy))))
+        })
+    }
+
+    /// `x \in b`, with `x` held as `fx` says and `b` tested as `shape` says. A powerset
+    /// (`SubsetValue.member`) walks an exact `x` in the order TLC lists it, each member tested
+    /// in its base, until the first outside; the shape's own sets are checked as they are
+    /// tested
+    fn membership(
+        &mut self,
+        at: &'p Expr,
+        b: &'p Expr,
+        shape: &MemberShape<'p, Env<'p>>,
+        x: &Val,
+        fx: SetFacts,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        if let (MemberShape::Subsets(base), Val::Canon(_)) = (shape, x) {
+            Self::fields_compared(at, &[fx.of_value(x)])?;
+            let listing = fx.settle(x).listing;
+            return self.tested(b, base, cx)?.bind(|base, c| {
+                // each member is tested canonically, which follows TLC only where no set
+                // inside it lists in an order of its own
+                Self::unordered_tested(at, fx.deep_unordered && base.has_subset())?;
+                self.kit.powerset_member(at, x, listing, &base, c)
+            });
+        }
+        if shape.walks_fields() {
+            Self::fields_compared(at, &[fx.of_value(x)])?;
+            self.tested(b, shape, cx)?.bind(|s, c| {
+                Self::unordered_tested(at, fx.holds_unordered(x) && s.has_subset())?;
+                self.kit.shape_member(at, x, &s, c)
+            })
+        } else {
+            self.eval_as(b, cx, SetUse::Membership)?
+                .bind_with(|s, fs, c| {
+                    Self::fields_compared(at, &[fx.of_value(x), fs])?;
+                    Self::unordered_tested(at, fx.holds_unordered(x) && fs.has_subset)?;
+                    self.kit.member(at, x, &s, c)
+                })
+        }
+    }
+
+    /// A test that enters a powerset with a value that is or holds a set TLC lists in an order
+    /// of its own: `SubsetValue.member` walks that set's members in its order, which the
+    /// canonical test does not follow
+    fn unordered_tested(at: &Expr, unordered: bool) -> R<()> {
+        match unordered {
+            true => identity(
+                at,
+                "a powerset test of a value holding a set TLC lists in an order of its own, \
+                 whose members it walks in that order",
+            ),
+            false => Ok(()),
+        }
+    }
+
+    /// The sets a membership shape tests, evaluated in written order. A definition or
+    /// argument the shape aliases is evaluated again here, where TLC evaluates it once, so
+    /// no part may perform an effect
+    fn tested(
+        &mut self,
+        at: &'p Expr,
+        shape: &MemberShape<'p, Env<'p>>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Tested>> {
+        let (inner, before) = cx.split();
+        let f = self.without_target(|this| this.shape_parts(at, shape, inner))?;
+        if f.summary().effects != EffectSummary::default() {
+            return identity(
+                at,
+                "a record product test whose sets perform effects TLC performs once",
+            );
+        }
+        Ok(f.after(before))
+    }
+
+    fn shape_parts(
+        &mut self,
+        at: &'p Expr,
+        shape: &MemberShape<'p, Env<'p>>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Tested>> {
+        match shape {
+            MemberShape::Whole(e, env) => {
+                let caller = cx.env.clone();
+                let f = self
+                    .eval_as(e, cx.with_env(env.clone()), SetUse::Membership)?
+                    .rescope(&caller);
+                f.bind_with(|v, facts, c| {
+                    Self::fields_compared(e, &[facts])?;
+                    let has_subset = facts.has_subset;
+                    Ok(self.kit.pass(c).map(|()| Tested::Whole {
+                        set: v.clone(),
+                        has_subset,
+                    }))
+                })
+            }
+            MemberShape::Records(fields) => {
+                let program = self.program;
+                let mut f = self.kit.pass(cx).map(|()| Vec::new());
+                for (n, x) in fields {
+                    let name = program.names.text(*n);
+                    f = f.bind(|done: Vec<(&'p str, Tested)>, c| {
+                        Ok(self.shape_parts(at, x, c)?.map(|t| {
+                            let mut done = done.clone();
+                            done.push((name, t));
+                            done
+                        }))
+                    })?;
+                }
+                f.bind(|fs, c| {
+                    let ranked = self.kit.ranked(at, fs)?;
+                    Ok(self.kit.pass(c).map(|()| Tested::Records(ranked.clone())))
+                })
+            }
+            MemberShape::Union(parts) => {
+                let mut f = self.kit.pass(cx).map(|()| Vec::new());
+                for p in parts {
+                    f = f.bind(|done: Vec<Tested>, c| {
+                        Ok(self.shape_parts(at, p, c)?.map(|t| {
+                            let mut done = done.clone();
+                            done.push(t);
+                            done
+                        }))
+                    })?;
+                }
+                let class = |e: &Expr| self.facts_of(e).class;
+                let order = match parts.as_slice() {
+                    [a, b] => UnionOrder::of(a.reduces(class), b.reduces(class)),
+                    _ => None,
+                };
+                let Some(order) = order else {
+                    return identity(
+                        at,
+                        "membership in a union whose operand TLC tests first the analysis \
+                         cannot tell",
+                    );
+                };
+                Ok(f.map(|parts| Tested::Union(order.arrange(parts))))
+            }
+            MemberShape::Functions(domain, range) => {
+                let d = self.shape_parts(at, domain, cx)?;
+                d.bind(|d, c| {
+                    if !matches!(d, Tested::Whole { .. }) {
+                        return gap(at, "a function set over a domain tested by its parts");
+                    }
+                    Ok(self
+                        .shape_parts(at, range, c)?
+                        .map(|r| Tested::Functions(Box::new(d.clone()), Box::new(r))))
+                })
+            }
+            MemberShape::Subsets(base) => Ok(self
+                .shape_parts(at, base, cx)?
+                .map(|b| Tested::Subsets(Box::new(b)))),
+        }
     }
 
     fn negate(&self, f: Flow<'p, Val>, at: &'p Expr) -> R<Flow<'p, Val>> {
@@ -578,7 +881,10 @@ impl<'p> Rules<'p> {
             Application::LazyDomain(operand) => {
                 return self.controlled(Control::Domain, |this| this.eval(operand, cx));
             }
-            Application::Kept(v) => return self.materialized(e, self.kit.startup(v, cx)),
+            Application::Kept(v) => {
+                let facts = self.kept(e, v);
+                return self.materialized(e, self.kit.startup(v, facts, cx));
+            }
             Application::Selected(selection) => return self.selected(e, selection, cx, Self::eval),
             Application::LazyOperator(OperatorCall::Global(id, args)) => {
                 return self.call(e, id, args, cx);
@@ -601,7 +907,9 @@ impl<'p> Rules<'p> {
             ExprKind::Lit(Literal::Bool(b)) => Ok(self.kit.bool_lit(*b, cx)),
             ExprKind::Lit(Literal::Str(n)) => self.kit.str_lit(e, program.names.text(*n), cx),
             ExprKind::Const(c) => match self.input.startup.cfg.get(c.index()) {
-                Some(Ok(v)) => Ok(self.kit.startup(v, cx)),
+                // a configured value is held as startup admitted it: a set is an enumeration
+                // TLC normalized, and a record, tuple or function is built over listed keys
+                Some(Ok(v)) => Ok(self.kit.startup(v, SetFacts::admitted(v), cx)),
                 Some(Err(_)) | None => gap(e, "a constant startup did not admit"),
             },
             ExprKind::EvalError(_) => Ok(self.kit.eval_error(e, cx)),
@@ -660,19 +968,25 @@ impl<'p> Rules<'p> {
                 })
             }
             ExprKind::Eq(a, b) => {
-                let f = self.pair(a, b, cx)?;
-                f.bind(|(x, y), c| self.kit.equal(e, &x, &y, c))
+                let f = self.pair_with(a, b, cx)?;
+                f.bind(|((x, fx), (y, fy)), c| {
+                    Self::fields_compared(e, &[fx.of_value(&x), fy.of_value(&y)])?;
+                    self.kit.equal(e, &x, &y, c)
+                })
             }
             ExprKind::Neq(a, b) => {
-                let f = self.pair(a, b, cx)?;
-                let eq = f.bind(|(x, y), c| self.kit.equal(e, &x, &y, c))?;
+                let f = self.pair_with(a, b, cx)?;
+                let eq = f.bind(|((x, fx), (y, fy)), c| {
+                    Self::fields_compared(e, &[fx.of_value(&x), fy.of_value(&y)])?;
+                    self.kit.equal(e, &x, &y, c)
+                })?;
                 self.negate(eq, e)
             }
             ExprKind::In(a, b) | ExprKind::NotIn(a, b) => {
-                let m = self.eval(a, cx)?.bind(|x, c| {
-                    self.eval_as(b, c, SetUse::Membership)?
-                        .bind(|s, c| self.kit.member(e, &x, &s, c))
-                })?;
+                let shape = member_shape(self.input, b, cx.env.clone());
+                let m = self
+                    .eval(a, cx)?
+                    .bind_with(|x, fx, c| self.membership(e, b, &shape, &x, fx, c))?;
                 if matches!(e.kind, ExprKind::NotIn(..)) {
                     self.negate(m, e)
                 } else {
@@ -697,8 +1011,22 @@ impl<'p> Rules<'p> {
             }
             ExprKind::Choose(b, body) => self.without_target(|this| this.choose(e, b, body, cx)),
             ExprKind::SetEnum(xs) => {
-                let f = self.each(xs, cx)?;
-                f.bind(|vs, c| self.kit.set_enum(e, vs, c))
+                let f = self.each_with(xs, cx)?;
+                f.bind(|vs, c| {
+                    let n = vs.len();
+                    // normalizing compares the members (`SetEnumValue.normalize`)
+                    if n > 1 {
+                        let held: Vec<SetFacts> = vs.iter().map(|(v, f)| f.of_value(v)).collect();
+                        Self::fields_compared(e, &held)?;
+                    }
+                    let elems: Vec<SetFacts> =
+                        vs.iter().filter_map(|(v, f)| f.element(v)).collect();
+                    let vals = vs.into_iter().map(|(v, _)| v).collect();
+                    Ok(self
+                        .kit
+                        .set_enum(e, vals, c)?
+                        .with_facts(|v| SetFacts::listed(n, &elems, v)))
+                })
             }
             ExprKind::SetFilter(b, body) => self.without_target(|this| this.filter(e, b, body, cx)),
             ExprKind::SetMap(body, binds) => {
@@ -719,36 +1047,73 @@ impl<'p> Rules<'p> {
                         SetUse::Membership => self.eval_as(b, c, SetUse::Membership)?,
                         SetUse::Value => self.enumerating(|this| this.eval(b, c))?,
                     };
-                    range.bind(|t, c| self.kit.func_set(e, &s, &t, c))
+                    range.bind(|t, c| {
+                        let (d, r) = (self.facts_of(a), self.facts_of(b));
+                        Ok(self
+                            .kit
+                            .func_set(e, &s, &t, c)?
+                            .with_facts(|v| SetFacts::function_set(&d, &r, v)))
+                    })
                 })
             }
             ExprKind::Record(fields) => {
-                let f = self.fields(fields, cx)?;
-                f.bind(|fs, c| self.kit.record(e, fs, c))
+                let f = self.fields_with(fields, cx)?;
+                f.bind(|fs, c| {
+                    let parts: Vec<SetFacts> =
+                        fs.iter().filter_map(|(_, (v, f))| f.element(v)).collect();
+                    let fs = fs.into_iter().map(|(n, (v, _))| (n, v)).collect();
+                    let facts = SetFacts::built(&parts);
+                    Ok(self.kit.record(e, fs, c)?.with_facts(|_| facts))
+                })
             }
             ExprKind::RecordSet(fields) => {
                 let f = self.without_target(|this| this.fields(fields, cx))?;
-                f.bind(|fs, c| self.kit.record_set(e, fs, c))
+                f.bind(|fs, c| {
+                    let parts: Vec<SetFacts> =
+                        fields.iter().map(|(_, x)| self.facts_of(x)).collect();
+                    Ok(self
+                        .kit
+                        .record_set(e, fs, c)?
+                        .with_facts(|v| SetFacts::record_product(&parts, v)))
+                })
             }
             ExprKind::Except(f, ups) => {
                 let mut flow = self.eval(f, cx)?;
                 for (path, rhs) in ups {
-                    flow = flow.bind(|v, c| self.except_one(e, v, path, rhs, c))?;
+                    flow = flow.bind_with(|v, fv, c| self.except_one(e, v, fv, path, rhs, c))?;
                 }
                 Ok(flow)
             }
             ExprKind::App(..) => gap(e, "function without a call proof"),
             ExprKind::Field(r, n) => {
                 let f = self.eval(r, cx)?;
-                f.bind(|v, c| self.kit.field(e, &v, program.names.text(*n), c))
+                f.bind_with(|v, facts, c| {
+                    let taken = facts.taken();
+                    Ok(self
+                        .kit
+                        .field(e, &v, program.names.text(*n), c)?
+                        .with_facts(|_| taken))
+                })
             }
             ExprKind::Tuple(xs) => {
-                let f = self.each(xs, cx)?;
-                f.bind(|vs, c| self.kit.tuple(e, vs, c))
+                let f = self.each_with(xs, cx)?;
+                f.bind(|vs, c| {
+                    let parts: Vec<SetFacts> =
+                        vs.iter().filter_map(|(v, f)| f.element(v)).collect();
+                    let vs = vs.into_iter().map(|(v, _)| v).collect();
+                    let facts = SetFacts::built(&parts);
+                    Ok(self.kit.tuple(e, vs, c)?.with_facts(|_| facts))
+                })
             }
             ExprKind::Product(xs) => {
                 let f = self.without_target(|this| this.each(xs, cx))?;
-                f.bind(|vs, c| self.kit.product(e, vs, c))
+                f.bind(|vs, c| {
+                    let parts: Vec<SetFacts> = xs.iter().map(|x| self.facts_of(x)).collect();
+                    Ok(self
+                        .kit
+                        .product(e, vs, c)?
+                        .with_facts(|v| SetFacts::product(&parts, v)))
+                })
             }
             ExprKind::Unchanged(x) => self.same_value(e, x, cx),
             ExprKind::SquareAct(a, v) => {
@@ -829,6 +1194,27 @@ impl<'p> Rules<'p> {
         Ok(f)
     }
 
+    /// [`Self::fields`], each value with how it is held
+    fn fields_with(
+        &mut self,
+        fields: &'p [(warpspec_sema::hir::Name, Expr)],
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Vec<(&'p str, Facted)>>> {
+        let program = self.program;
+        let mut f = self.kit.pass(cx).map(|()| Vec::new());
+        for (n, x) in fields {
+            let name = program.names.text(*n);
+            f = f.bind(|fs, c| {
+                Ok(self.eval(x, c)?.map_with(|v, facts| {
+                    let mut fs = fs.clone();
+                    fs.push((name, (v, facts)));
+                    fs
+                }))
+            })?;
+        }
+        Ok(f)
+    }
+
     // ---- locals and calls ----
 
     fn local(&mut self, at: &'p Expr, s: LocalSlot, cx: Cx<'p>) -> R<Flow<'p, Val>> {
@@ -836,7 +1222,7 @@ impl<'p> Rules<'p> {
             return gap(at, "a local outside its frame");
         };
         match b {
-            Binding::Val(v) => self.materialized(at, self.kit.bound(&v, cx)),
+            Binding::Val(v, facts) => self.materialized(at, self.kit.bound(&v, facts, cx)),
             Binding::Deferred { e, env } => {
                 let caller = cx.env.clone();
                 Ok(self.eval(e, cx.with_env(env))?.rescope(&caller))
@@ -934,7 +1320,12 @@ impl<'p> Rules<'p> {
                     self.record(f, Summary::default());
                 }
                 (
-                    self.kit.startup(&domain, cx),
+                    // startup lists a recursive function's saved domain
+                    self.kit.startup(
+                        &domain,
+                        SetFacts::normalized(&Val::Canon(domain.clone())),
+                        cx,
+                    ),
                     key,
                     body,
                     Env::default(),
@@ -942,33 +1333,38 @@ impl<'p> Rules<'p> {
                 )
             }
         };
-        domains.bind(|dom, c| {
+        domains.bind_with(|dom, fdom, c| {
             if !matches!(&dom, Val::Set { .. })
                 && !matches!(&dom, Val::Canon(v) if matches!(v.node(), Node::Set(_)))
             {
                 return gap(at, "an application without a finite set domain");
             }
-            self.without_target(|this| this.eval(arg, c))?.bind(|a, c| {
-                let (c, before) = c.split();
-                let inside = self.kit.member(at, &a, &dom, c)?;
-                let f = inside.bind(|t, c| {
-                    self.kit.as_bool(at, &t, c).bind(|t, c| {
-                        if !t.holds() {
-                            return Ok(self.kit.case_exhausted(at, &c));
-                        }
-                        self.enter(at)?;
-                        let caller = c.env.clone();
-                        let env = base.push(vec![Binding::Val(a.clone())]);
-                        let f = run(self, body, c.with_env(env))?;
-                        self.leave();
-                        Ok(f.rescope(&caller))
-                    })
-                })?;
-                if let Some(root) = root {
-                    self.record(root, f.summary());
-                }
-                Ok(f.after(before))
-            })
+            self.without_target(|this| this.eval(arg, c))?
+                .bind_with(|a, fa, c| {
+                    // the key is tested in the bound set as `\in` tests it, record fields and
+                    // powerset walks alike
+                    Self::fields_compared(at, &[fa.of_value(&a), fdom])?;
+                    Self::unordered_tested(at, fa.holds_unordered(&a) && fdom.has_subset)?;
+                    let (c, before) = c.split();
+                    let inside = self.kit.member(at, &a, &dom, c)?;
+                    let f = inside.bind(|t, c| {
+                        self.kit.as_bool(at, &t, c).bind(|t, c| {
+                            if !t.holds() {
+                                return Ok(self.kit.case_exhausted(at, &c));
+                            }
+                            self.enter(at)?;
+                            let caller = c.env.clone();
+                            let env = base.push(vec![Binding::Val(a.clone(), fa)]);
+                            let f = run(self, body, c.with_env(env))?;
+                            self.leave();
+                            Ok(f.rescope(&caller))
+                        })
+                    })?;
+                    if let Some(root) = root {
+                        self.record(root, f.summary());
+                    }
+                    Ok(f.after(before))
+                })
         })
     }
 
@@ -995,7 +1391,7 @@ impl<'p> Rules<'p> {
                 let binds = self.bind_args(at, &group.defs[idx].params, args, &cx)?;
                 self.apply_value(at, Closure::Def { group, idx, frame }, binds, cx)
             }
-            Binding::Val(_) | Binding::Deferred { .. } => match args.is_empty() {
+            Binding::Val(..) | Binding::Deferred { .. } => match args.is_empty() {
                 true => self.local(at, s, cx),
                 false => gap(at, "a value applied as an operator"),
             },
@@ -1057,7 +1453,7 @@ impl<'p> Rules<'p> {
         match cx.env.lookup(slot) {
             Some((Binding::Op(c), _)) => Ok(c),
             Some((Binding::Def { group, idx }, frame)) => Ok(Closure::Def { group, idx, frame }),
-            Some((Binding::Val(_) | Binding::Deferred { .. }, _)) | None => {
+            Some((Binding::Val(..) | Binding::Deferred { .. }, _)) | None => {
                 gap(a, "a value passed where an operator is needed")
             }
         }
@@ -1181,7 +1577,8 @@ impl<'p> Rules<'p> {
         })
     }
 
-    /// The frames one choice of members binds, one frame a bound
+    /// The frames one choice of members binds, one frame a bound, each member held as its
+    /// set holds its members
     fn frames(
         &self,
         at: &'p Expr,
@@ -1190,17 +1587,32 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Env<'p>>> {
         let base = cx.env.clone();
+        let sets = self.bound_facts(binds);
         let mut f = self.kit.pass(cx).map(|()| base.clone());
-        for (b, m) in binds.iter().zip(combo) {
+        for ((b, m), set) in binds.iter().zip(combo).zip(sets) {
+            let member = set.taken();
             f = f.bind(|env, c| match b.tuple {
-                true => Ok(self
-                    .kit
-                    .untuple(at, m, b.n, c)
-                    .map(|parts| env.push(parts.into_iter().map(Binding::Val).collect()))),
+                true => Ok(self.kit.untuple(at, m, b.n, c).map(|parts| {
+                    // a product's member holds each part as that factor holds its members
+                    let factors: Vec<SetFacts> = if let ExprKind::Product(xs) = &b.set.kind
+                        && xs.len() == parts.len()
+                    {
+                        xs.iter().map(|x| self.facts_of(x).taken()).collect()
+                    } else {
+                        vec![member.taken(); parts.len()]
+                    };
+                    env.push(
+                        parts
+                            .into_iter()
+                            .zip(factors)
+                            .map(|(p, f)| Binding::Val(p, f))
+                            .collect(),
+                    )
+                })),
                 false => Ok(self
                     .kit
                     .pass(c)
-                    .map(|()| env.push(vec![Binding::Val(Val::Canon(m.clone()))]))),
+                    .map(|()| env.push(vec![Binding::Val(Val::Canon(m.clone()), member)]))),
             })?;
         }
         Ok(f)
@@ -1233,7 +1645,11 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         let binds = std::slice::from_ref(b);
-        let doms = self.enumerating(|this| this.bind_members(at, binds, Demand::Eager, cx))?;
+        let doms = if super::first_member(b, body) {
+            self.bind_members(at, binds, Demand::Eager, cx)?
+        } else {
+            self.enumerating(|this| this.bind_members(at, binds, Demand::Eager, cx))?
+        };
         doms.bind(|ms, c| {
             let mut bodies = Vec::new();
             for combo in combos(at, &ms)? {
@@ -1243,7 +1659,8 @@ impl<'p> Rules<'p> {
                     bodies.push((m.clone(), t));
                 }
             }
-            Ok(self.kit.choose(at, bodies, c))
+            let member = self.facts_of(&b.set).taken();
+            Ok(self.kit.choose(at, bodies, c).with_facts(|_| member))
         })
     }
 
@@ -1258,6 +1675,7 @@ impl<'p> Rules<'p> {
         let doms = self.bind_members(at, binds, Demand::Lazy, cx)?;
         doms.bind(|ms, c| {
             let all = combos(at, &ms)?;
+            let base = self.facts_of(&b.set);
             let mut parts = Vec::new();
             for combo in &all {
                 let envs = self.frames(at, binds, combo, c.clone())?;
@@ -1270,7 +1688,10 @@ impl<'p> Rules<'p> {
                     .filter(|(_, t)| t.holds())
                     .filter_map(|(combo, _)| combo.first().cloned())
                     .collect();
-                self.kit.collected(at, members, c)
+                Ok(self
+                    .kit
+                    .collected(at, members, c)?
+                    .with_facts(|v| SetFacts::filter(&base, v)))
             })
         })
     }
@@ -1284,17 +1705,27 @@ impl<'p> Rules<'p> {
     ) -> R<Flow<'p, Val>> {
         let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
+            let all = combos(at, &ms)?;
+            let domains = self.bound_facts(binds);
             let mut parts = Vec::new();
-            for combo in combos(at, &ms)? {
+            for combo in all {
                 let envs = self.frames(at, binds, &combo, c.clone())?;
                 parts.push(envs.bind(|env, c| self.eval(body, c.with_env(env)))?);
+            }
+            let elems: Vec<SetFacts> = parts.iter().flat_map(Flow::elements).collect();
+            // normalizing compares the members, as a set enumeration's
+            if parts.len() > 1 {
+                Self::fields_compared(at, &elems)?;
             }
             // a member held only by its bounds makes a set known by its size
             self.kit.each_member(at, false, parts, c, |vals, c| {
                 if vals.len() > MEMBER_LIMIT {
                     return too_large(at, "a set", vals.len());
                 }
-                self.kit.set_enum(at, vals, c)
+                Ok(self
+                    .kit
+                    .set_enum(at, vals, c)?
+                    .with_facts(|v| SetFacts::map(&domains, &elems, v)))
             })
         })
     }
@@ -1358,7 +1789,15 @@ impl<'p> Rules<'p> {
                         self.without_target(|this| this.eval(body, c.with_env(env)))
                     })?);
                 }
-                self.kit.each_member(at, lazy, parts, c, |vals, c| {
+                // TLC's domain of the unbuilt function is its one bound set itself
+                let body: Vec<SetFacts> = parts.iter().flat_map(Flow::elements).collect();
+                let bounds = self.bound_facts(binds);
+                let bound = match binds {
+                    [b] if b.n == 1 && !b.tuple => bounds.first(),
+                    _ => None,
+                };
+                let facts = SetFacts::lambda(bound, &bounds, &body);
+                let built = self.kit.each_member(at, lazy, parts, c, |vals, c| {
                     let graph = keys
                         .iter()
                         .cloned()
@@ -1366,7 +1805,8 @@ impl<'p> Rules<'p> {
                         .map(|(k, v)| v.map(|v| (k, v)))
                         .collect::<R<Vec<_>>>()?;
                     self.kit.function(at, graph, c)
-                })
+                })?;
+                Ok(built.with_facts(|_| facts))
             })
         })
     }
@@ -1377,6 +1817,7 @@ impl<'p> Rules<'p> {
         &mut self,
         at: &'p Expr,
         f: Val,
+        facts: SetFacts,
         path: &'p [PathEl],
         rhs: &'p Expr,
         cx: Cx<'p>,
@@ -1388,10 +1829,18 @@ impl<'p> Rules<'p> {
                 let k = match el {
                     PathEl::Field(n) => self.kit.str_lit(at, program.names.text(*n), c)?,
                     PathEl::Idx(ix) => {
-                        let vs = self.without_target(|this| this.each(ix, c))?;
-                        vs.bind(|vs, c| match <[Val; 1]>::try_from(vs) {
-                            Ok([k]) => Ok(self.kit.bound(&k, c)),
-                            Err(vs) => self.kit.tuple(at, vs, c),
+                        let vs = self.without_target(|this| this.each_with(ix, c))?;
+                        vs.bind(|vs, c| {
+                            Self::key_compared(at, facts, &vs)?;
+                            let vs: Vec<Val> = vs.into_iter().map(|(k, _)| k).collect();
+                            Ok(self.kit.pass(c).map(|()| vs.clone()))
+                        })?
+                        .bind(|vs: Vec<Val>, c| {
+                            match <[Val; 1]>::try_from(vs) {
+                                // a key only selects
+                                Ok([k]) => Ok(self.kit.bound(&k, SetFacts::UNKNOWN, c)),
+                                Err(vs) => self.kit.tuple(at, vs, c),
+                            }
                         })?
                     }
                 };
@@ -1402,31 +1851,39 @@ impl<'p> Rules<'p> {
                 }))
             })?;
         }
-        keys.bind(|ks, c| self.except_at(at, &f, &ks, rhs, c))
+        keys.bind(|ks, c| self.except_at(at, &f, facts, &ks, rhs, c))
     }
 
-    /// `v` with the value at `keys` replaced by `rhs`, evaluated with `@` the value there; `v`
-    /// itself where a key is outside its domain, with `rhs` never evaluated
+    /// `v`, held as `facts` say, with the value at `keys` replaced by `rhs`, evaluated with
+    /// `@` the value there; `v` itself where a key is outside its domain, with `rhs` never
+    /// evaluated
     fn except_at(
         &mut self,
         at: &'p Expr,
         v: &Val,
+        facts: SetFacts,
         keys: &[Val],
         rhs: &'p Expr,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         let Some((k, rest)) = keys.split_first() else {
             let caller = cx.env.clone();
-            let env = caller.push(vec![Binding::Val(v.clone())]);
+            let env = caller.push(vec![Binding::Val(v.clone(), facts)]);
             return Ok(self.eval(rhs, cx.with_env(env))?.rescope(&caller));
         };
         let sel = self.kit.select(at, v, k, cx)?;
         sel.bind(|old, c| match old {
-            None => Ok(self.kit.bound(v, c)),
+            None => Ok(self.kit.bound(v, facts, c)),
             Some(old) => {
-                let inner = self.except_at(at, &Val::Canon(old), rest, rhs, c)?;
+                let inner = self.except_at(at, &Val::Canon(old), facts.taken(), rest, rhs, c)?;
                 let (fv, kv) = (Kit::exact(at, v)?, Kit::exact(at, k)?);
-                inner.bind(|new, c| self.kit.except(at, &fv, &kv, &new, c))
+                inner.bind_with(|new, held, c| {
+                    let rebuilt = facts.excepted(held.element(&new).as_ref());
+                    Ok(self
+                        .kit
+                        .except(at, &fv, &kv, &new, c)?
+                        .with_facts(|_| rebuilt))
+                })
             }
         })
     }
@@ -1440,6 +1897,22 @@ impl<'p> Rules<'p> {
         args: &'p [Expr],
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
+        if let (BuiltinId::Subseteq, [left, right]) = (b, args) {
+            let shape = member_shape(self.input, right, cx.env.clone());
+            // TLC walks the left set in the order it lists it, each member tested by the
+            // parts of a set tested by its parts: a powerset walks each member in turn
+            if shape.walks_fields() || matches!(shape, MemberShape::Subsets(_)) {
+                let values = self.eval(left, cx)?;
+                return values.bind_with(|xs, fx, c| {
+                    Self::members_compared(at, &[fx], None)?;
+                    let listing = fx.settle(&xs).listing;
+                    self.tested(right, &shape, c)?.bind(|s, c| {
+                        Self::unordered_tested(at, fx.deep_unordered && s.has_subset())?;
+                        self.kit.shape_subset(at, &xs, listing, &s, c)
+                    })
+                });
+            }
+        }
         let prim = match b {
             BuiltinId::Plus => Prim::Arith(IntOp::Add),
             BuiltinId::Minus => Prim::Arith(IntOp::Sub),
@@ -1526,14 +1999,195 @@ impl<'p> Rules<'p> {
             BuiltinId::Java(_) => return gap(at, "an operator TLC computes in Java"),
         };
         let vals = if matches!((&prim, self.reads), (Prim::Len, Reads::Constraint)) {
-            self.reading(Reads::Length, |this| this.each(args, cx))?
+            self.reading(Reads::Length, |this| this.each_with(args, cx))?
         } else {
-            self.each(args, cx)?
+            self.each_with(args, cx)?
         };
-        vals.bind(|vs, c| self.prim(at, &prim, &vs, c))
+        vals.bind(|vs, c| {
+            let (vals, facts): (Vec<Val>, Vec<SetFacts>) = vs
+                .into_iter()
+                .map(|(v, f)| {
+                    let f = f.settle(&v);
+                    (v, f)
+                })
+                .unzip();
+            self.tested_operands(at, &prim, &facts)?;
+            if let (Prim::TlcEval, [a]) = (&prim, facts.as_slice()) {
+                // TLC converts the operand before it hands it back, which the compiled value
+                // follows only where the conversion leaves it as the analysis holds it
+                proven(
+                    at,
+                    Operation::Convert,
+                    Some(a),
+                    self.input.config.max_set_size,
+                )?;
+            }
+            let out = self.prim(at, &prim, &vals, &facts, c)?;
+            Ok(Self::built(&prim, &vals, &facts, out))
+        })
     }
 
-    fn prim(&self, at: &'p Expr, p: &Prim, vs: &[Val], cx: Cx<'p>) -> R<Flow<'p, Val>> {
+    /// TLC's comparisons of operands' members a record product decides: `\cap` tests one
+    /// operand's members in the other, `\` and `\subseteq` their left operand's in their
+    /// right, an eager `\cup` the right operand's in its left, and `@@` compares both
+    /// functions' keys
+    fn tested_operands(&self, at: &Expr, p: &Prim, facts: &[SetFacts]) -> R<()> {
+        // each comparison, with the operand whose membership it tests
+        let tested: &[Option<usize>] = match p {
+            Prim::Sets(SetOp::Intersect) => &[Some(0), Some(1)],
+            Prim::Sets(SetOp::Minus) | Prim::Subseteq => &[Some(1)],
+            Prim::Sets(SetOp::Union) | Prim::AtAt => &[None],
+            Prim::Arith(_)
+            | Prim::Neg
+            | Prim::Cmp(_)
+            | Prim::Range
+            | Prim::Infinite(_)
+            | Prim::Booleans
+            | Prim::Unary(_)
+            | Prim::SeqOf
+            | Prim::Len
+            | Prim::Head
+            | Prim::Tail
+            | Prim::Append
+            | Prim::Concat
+            | Prim::SubSeq
+            | Prim::IsFinite
+            | Prim::Cardinality
+            | Prim::Print
+            | Prim::PrintT
+            | Prim::Assert
+            | Prim::TlcSet
+            | Prim::ColonGt
+            | Prim::ToString
+            | Prim::TlcEval => &[],
+        };
+        for t in tested {
+            Self::members_compared(at, facts, t.and_then(|i| facts.get(i).copied()))?;
+        }
+        // each test of one operand's members in another, which may enter a powerset
+        let walks: &[(usize, usize)] = match p {
+            Prim::Sets(SetOp::Intersect) => &[(0, 1), (1, 0)],
+            Prim::Sets(SetOp::Minus) | Prim::Subseteq => &[(0, 1)],
+            Prim::Sets(SetOp::Union)
+            | Prim::AtAt
+            | Prim::Arith(_)
+            | Prim::Neg
+            | Prim::Cmp(_)
+            | Prim::Range
+            | Prim::Infinite(_)
+            | Prim::Booleans
+            | Prim::Unary(_)
+            | Prim::SeqOf
+            | Prim::Len
+            | Prim::Head
+            | Prim::Tail
+            | Prim::Append
+            | Prim::Concat
+            | Prim::SubSeq
+            | Prim::IsFinite
+            | Prim::Cardinality
+            | Prim::Print
+            | Prim::PrintT
+            | Prim::Assert
+            | Prim::TlcSet
+            | Prim::ColonGt
+            | Prim::ToString
+            | Prim::TlcEval => &[],
+        };
+        for &(m, t) in walks {
+            if let (Some(members), Some(target)) = (facts.get(m), facts.get(t)) {
+                Self::unordered_tested(at, members.tests_unordered_in(target))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How TLC holds the set or sequence a built-in operator builds, or the element it takes,
+    /// from operands held as `facts` say
+    fn built(p: &Prim, vals: &[Val], facts: &[SetFacts], out: Flow<'p, Val>) -> Flow<'p, Val> {
+        // an operand as a part of the value built from it, none where it holds no set
+        let part = |i: usize| -> Vec<SetFacts> {
+            match (vals.get(i), facts.get(i)) {
+                (Some(v), Some(f)) => f.element(v).into_iter().collect(),
+                (Some(_) | None, _) => Vec::new(),
+            }
+        };
+        match (p, facts) {
+            (Prim::Range, _) => out.with_facts(SetFacts::interval),
+            (Prim::Sets(SetOp::Union), [a, b]) => out.with_facts(|v| SetFacts::union(a, b, v)),
+            (Prim::Sets(SetOp::Intersect), [a, b]) => {
+                out.with_facts(|v| SetFacts::intersect(a, b, v))
+            }
+            (Prim::Sets(SetOp::Minus), [a, b]) => out.with_facts(|v| SetFacts::difference(a, b, v)),
+            (Prim::Unary(SetUnary::Subset), [a]) => out.with_facts(|v| SetFacts::subset(a, v)),
+            (Prim::Unary(SetUnary::Union), [a]) => out.with_facts(|v| SetFacts::flatten(a, v)),
+            (Prim::Unary(SetUnary::Domain), [f]) => out.with_facts(|v| f.domain(v)),
+            (Prim::Head, [s]) => {
+                let taken = s.taken();
+                out.with_facts(|_| taken)
+            }
+            // TLCEval and Print hand back their operand as it is
+            (Prim::TlcEval, [a]) => out.with_facts(|_| converted(a)),
+            (Prim::Print, [_, a]) => out.with_facts(|_| *a),
+            (Prim::SeqOf, [a]) => out.with_facts(|_| SetFacts::infinite(Some(a))),
+            (Prim::Tail | Prim::SubSeq, [s, ..]) => {
+                let facts = SetFacts::rebuilt(std::slice::from_ref(s), &[]);
+                out.with_facts(|_| facts)
+            }
+            (Prim::Append, [s, _]) => {
+                let facts = SetFacts::rebuilt(std::slice::from_ref(s), &part(1));
+                out.with_facts(|_| facts)
+            }
+            (Prim::Concat | Prim::AtAt, [a, b]) => {
+                let facts = SetFacts::rebuilt(&[*a, *b], &[]);
+                out.with_facts(|_| facts)
+            }
+            (Prim::ColonGt, [_, _]) => {
+                let facts = SetFacts::single(part(0).first(), &part(1));
+                out.with_facts(|_| facts)
+            }
+            (
+                Prim::Tail
+                | Prim::Append
+                | Prim::Concat
+                | Prim::SubSeq
+                | Prim::ColonGt
+                | Prim::AtAt,
+                _,
+            ) => out.with_facts(|_| SetFacts::UNKNOWN),
+            (
+                Prim::Arith(_)
+                | Prim::Neg
+                | Prim::Cmp(_)
+                | Prim::Infinite(_)
+                | Prim::Booleans
+                | Prim::Sets(_)
+                | Prim::Subseteq
+                | Prim::Unary(_)
+                | Prim::SeqOf
+                | Prim::Len
+                | Prim::Head
+                | Prim::IsFinite
+                | Prim::Cardinality
+                | Prim::Print
+                | Prim::PrintT
+                | Prim::Assert
+                | Prim::TlcSet
+                | Prim::ToString
+                | Prim::TlcEval,
+                _,
+            ) => out,
+        }
+    }
+
+    fn prim(
+        &self,
+        at: &'p Expr,
+        p: &Prim,
+        vs: &[Val],
+        facts: &[SetFacts],
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
         let k = &self.kit;
         let arity = |n: usize| -> R<()> {
             match vs.len() == n {
@@ -1575,7 +2229,9 @@ impl<'p> Rules<'p> {
             }
             Prim::Subseteq => {
                 arity(2)?;
-                k.subseteq(at, &vs[0], &vs[1], cx)
+                // TLC walks the left set in the order it lists it
+                let listing = facts.first().map_or(Listing::Unordered, |f| f.listing);
+                k.subseteq(at, &vs[0], listing, &vs[1], cx)
             }
             Prim::Unary(op) => {
                 arity(1)?;
@@ -1645,7 +2301,7 @@ impl<'p> Rules<'p> {
             }
             Prim::AtAt => {
                 arity(2)?;
-                k.at_at(at, &vs[0], &vs[1], cx)
+                k.at_at(at, &vs[0], &vs[1], self.input.config.max_set_size, cx)
             }
             Prim::ToString => {
                 arity(1)?;
@@ -1653,7 +2309,7 @@ impl<'p> Rules<'p> {
             }
             Prim::TlcEval => {
                 arity(1)?;
-                Ok(k.bound(&vs[0], cx))
+                Ok(k.bound(&vs[0], SetFacts::UNKNOWN, cx))
             }
         }
     }
@@ -1673,41 +2329,49 @@ impl<'p> Rules<'p> {
         };
         self.prove_application(at, Entry::Value, Application::SelectSeq(s, kind, source))?;
         let fs = self.eval(s, cx)?;
-        fs.bind(|sv, c| {
+        fs.bind_with(|sv, facts, c| {
+            let rebuilt = SetFacts::rebuilt(&[facts.settle(&sv)], &[]);
             let seq = self.kit.as_seq(at, &sv, c)?;
-            seq.bind(|seq, c| match seq {
+            let kept = seq.bind(|seq, c| match seq {
                 // TLC returns the empty sequence before it looks at the test
                 AsSequence::Exact(xs) if xs.is_empty() => self.kit.tuple(at, Vec::new(), c),
                 AsSequence::Exact(xs) => {
                     let applied = self.kit.apply_operand(at, &test, c);
-                    applied.bind(|test, c| self.select_each(at, &xs, test, c))
+                    applied.bind(|test, c| self.select_each(at, &xs, facts.taken(), test, c))
                 }
                 AsSequence::Abstract { .. } => gap(at, "SelectSeq of a sequence not held exactly"),
-            })
+            })?;
+            Ok(kept.with_facts(|_| rebuilt))
         })
     }
 
-    /// The members of `xs` the test keeps, in order, each test a Boolean
+    /// The elements of `xs`, each held as `facts` say, the test keeps, in order, each test
+    /// a Boolean
     fn select_each(
         &mut self,
         at: &'p Expr,
         xs: &[CanonValue],
+        facts: SetFacts,
         test: Closure<'p>,
         c: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
+        let max_set_size = self.input.config.max_set_size;
         let mut kept = self.kit.pass(c).map(|()| Vec::new());
         for x in xs {
             kept = kept.bind(|ks: Vec<Val>, c| {
-                let arg = vec![Binding::Val(Val::Canon(x.clone()))];
+                let arg = vec![Binding::Val(Val::Canon(x.clone()), facts)];
                 let r = self.apply_value(at, test.clone(), arg, c)?;
                 let t = r.bind(|v, c| Ok(self.kit.as_bool(at, &v, c)))?;
-                Ok(t.map(|t| {
+                t.bind(|t, c| {
                     let mut ks = ks.clone();
                     if t.holds() {
                         ks.push(Val::Canon(x.clone()));
+                        // TLC keeps the selected elements in a vector it grows, and raises its
+                        // size error at the element that passes the limit, before later tests
+                        proven(at, Operation::Grow(ks.len() as u64), None, max_set_size)?;
                     }
-                    ks
-                }))
+                    Ok(self.kit.pass(c).map(move |()| ks.clone()))
+                })
             })?;
         }
         kept.bind(|ks, c| self.kit.tuple(at, ks, c))
@@ -1762,14 +2426,18 @@ impl<'p> Rules<'p> {
             ExprKind::Eq(a, b) => match self.target_var(e, a, &cx)? {
                 Some(v) => {
                     let f = self.eval(b, cx)?;
-                    f.bind(|x, c| self.kit.assign(e, v, x, c))
+                    f.bind_with(|x, facts, c| self.kit.assign(e, v, x, facts, c))
                 }
                 None => self.test(e, cx),
             },
             ExprKind::In(a, b) => match self.target_var(e, a, &cx)? {
+                // the member is held as the set holds it until the step ends
                 Some(v) => {
                     let f = self.eval(b, cx)?;
-                    f.bind(|s, c| self.kit.assign_in(e, v, &s, c))
+                    f.bind_with(|s, facts, c| {
+                        let member = facts.settle(&s).taken();
+                        self.kit.assign_in(e, v, &s, member, c)
+                    })
                 }
                 None => self.test(e, cx),
             },
@@ -1779,9 +2447,17 @@ impl<'p> Rules<'p> {
                 [lhs, set] => match self.target_var(e, lhs, &cx)? {
                     Some(v) => {
                         let f = self.eval(set, cx)?;
-                        f.bind(|s, c| {
-                            let all = self.kit.set_unary(e, SetUnary::Subset, &s, c)?;
-                            all.bind(|all, c| self.kit.assign_in(e, v, &all, c))
+                        f.bind_with(|s, facts, c| {
+                            let base = facts.settle(&s);
+                            let all = self
+                                .kit
+                                .set_unary(e, SetUnary::Subset, &s, c)?
+                                .with_facts(|v| SetFacts::subset(&base, v));
+                            self.record_facts(e, &all);
+                            all.bind_with(|all, facts, c| {
+                                let member = facts.settle(&all).taken();
+                                self.kit.assign_in(e, v, &all, member, c)
+                            })
                         })
                     }
                     None => self.test(e, cx),
@@ -1853,7 +2529,7 @@ impl<'p> Rules<'p> {
                 let c = self.applied(at, c, 0)?;
                 self.apply_action(at, c, Vec::new(), cx)
             }
-            Binding::Val(_) => self.test(at, cx),
+            Binding::Val(..) => self.test(at, cx),
         }
     }
 
@@ -1877,7 +2553,7 @@ impl<'p> Rules<'p> {
                 let binds = self.bind_args(at, &group.defs[idx].params, args, &cx)?;
                 self.apply_action(at, Closure::Def { group, idx, frame }, binds, cx)
             }
-            Binding::Val(_) | Binding::Deferred { .. } => match args.is_empty() {
+            Binding::Val(..) | Binding::Deferred { .. } => match args.is_empty() {
                 true => self.local_action(at, s, cx),
                 false => gap(at, "a value applied as an operator"),
             },
@@ -1991,7 +2667,7 @@ impl<'p> Rules<'p> {
         let f = match &e.kind {
             ExprKind::Var(v) if cx.target() == Target::Next && cx.unassigned_target(*v) => {
                 let now = self.eval(e, cx)?;
-                now.bind(|val, c| self.kit.assign(at, *v, val, c))?
+                now.bind_with(|val, facts, c| self.kit.assign(at, *v, val, facts, c))?
             }
             ExprKind::Tuple(xs) => {
                 self.enter(at)?;
@@ -2153,7 +2829,7 @@ impl<'p> Rules<'p> {
                 let d = &group.defs[idx];
                 d.params.is_empty().then_some((&d.body, frame))
             }
-            Binding::Op(Closure::Lambda(..)) | Binding::Val(_) => None,
+            Binding::Op(Closure::Lambda(..)) | Binding::Val(..) => None,
         }
     }
 

@@ -58,6 +58,16 @@ pub struct Fixture(Arc<StartupSnapshot>);
 impl Fixture {
     /// Start a module under its own file name so the real loader checks its header
     pub fn load(name: &str, tla: &str, cfg: &str) -> Result<Self, StartupError> {
+        Self::load_with(name, tla, cfg, Options::default())
+    }
+
+    /// [`Fixture::load`] under the checker options `options`, such as TLC's `-maxSetSize`
+    pub fn load_with(
+        name: &str,
+        tla: &str,
+        cfg: &str,
+        options: Options,
+    ) -> Result<Self, StartupError> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(StartupError::Files(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -72,7 +82,7 @@ impl Fixture {
         startup(
             &spec,
             &config,
-            RunConfig::recorded(Options::default(), Limits::default()),
+            RunConfig::recorded(options, Limits::default()),
             |outcome| {
                 Ok(match outcome {
                     StartupOutcome::Settled(report) => Err(StartupError::Settled(Box::new(report))),

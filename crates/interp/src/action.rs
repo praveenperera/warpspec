@@ -556,6 +556,16 @@ pub(crate) fn witnesses_changed<'p>(
 }
 
 impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
+    /// How a LET this walk crosses enters its frame: as TLC's `enabled` takes it while
+    /// searching an ENABLED's witness, and as its walk of Init or an action otherwise
+    fn let_from(&self) -> LetFrom {
+        if self.sink.witness() {
+            LetFrom::Enabled
+        } else {
+            LetFrom::Action
+        }
+    }
+
     fn cur_opt(&self, i: usize) -> Option<&Value> {
         match self.s {
             St::Full(s) => s.get(i),
@@ -741,7 +751,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             ExprKind::Label(x) => return self.resolve_alias(x, env),
             ExprKind::Let(g, body) => {
-                let fenv = let_frame(g, &env, LetFrom::Action);
+                let fenv = let_frame(g, &env, self.let_from());
                 return self.resolve_alias(body, fenv);
             }
             _ => {}
@@ -1141,7 +1151,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             ExprKind::Label(x) => self.go(x, env, k, act),
             ExprKind::Let(g, body) => {
-                let env = let_frame(g, env, LetFrom::Action);
+                let env = let_frame(g, env, self.let_from());
                 self.go(body, &env, k, act)
             }
             ExprKind::Quant(false, binds, body) => {

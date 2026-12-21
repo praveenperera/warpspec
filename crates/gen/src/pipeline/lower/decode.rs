@@ -139,24 +139,48 @@ impl Decoder<'_, '_> {
         self.univs.len() - 1
     }
 
+    /// The string and model value universes in TLC's order: equal-length record domains
+    /// compare by the ranks of their field names, and records on one domain by their values,
+    /// model values among them, wherever a set of such records is checked for its order
+    fn names(&mut self) {
+        if !self.l.u.values(Kind::Str).is_empty() {
+            self.universe(self.l.u.values(Kind::Str).iter());
+        }
+        if !self.l.u.values(Kind::Model).is_empty() {
+            self.universe(self.l.u.values(Kind::Model).iter());
+        }
+    }
+
     fn field(&mut self, f: &Field, rep: &Rep) -> LR<Lay> {
         let leaf = |p, ty| Ok(Lay::Leaf { at: pos(p)?, ty });
         match (f, rep) {
             (Field::Bool(p), _) => leaf(Some(*p), Packed::Bool),
             (Field::Int { leaf: p, min, max }, _) => leaf(*p, Packed::Range { lo: *min, hi: *max }),
-            (Field::Enum { leaf: p, values }, _) => leaf(
-                *p,
-                Packed::Enum {
-                    univ: self.universe(values.all()),
-                },
-            ),
-            (Field::BitSet { leaf: p, universe }, _) => leaf(
-                *p,
-                Packed::Set {
-                    univ: self.universe(universe.iter()),
-                    len: u32::try_from(universe.len()).or_else(|_| bug("set past u32"))?,
-                },
-            ),
+            (Field::Enum { leaf: p, values }, r) => {
+                if matches!(r, Rep::Variants(_)) {
+                    self.names();
+                }
+                leaf(
+                    *p,
+                    Packed::Enum {
+                        univ: self.universe(values.all()),
+                    },
+                )
+            }
+            (Field::BitSet { leaf: p, universe }, r) => {
+                // a set of record alternatives a sparse set holds is ordered among its
+                // neighbours by its members' field names
+                if matches!(r, Rep::Members(e, _) if matches!(**e, Rep::Variants(_))) {
+                    self.names();
+                }
+                leaf(
+                    *p,
+                    Packed::Set {
+                        univ: self.universe(universe.iter()),
+                        len: u32::try_from(universe.len()).or_else(|_| bug("set past u32"))?,
+                    },
+                )
+            }
             (Field::Tuple(fs), Rep::Tuple(rs)) => {
                 if fs.len() != rs.len() {
                     return bug("tuple field count mismatch");
@@ -225,11 +249,13 @@ impl Decoder<'_, '_> {
                 len: pos(*len)?,
                 elems: elems.iter().map(|x| self.field(x, r)).collect::<LR<_>>()?,
             }),
-            (Field::Sparse { count, elems }, Rep::Set(k)) => {
-                let r = super::state::scalar_rep(*k);
+            (Field::Sparse { count, elems }, Rep::Members(r, _)) => {
+                // the slots are sorted among themselves, and comparing two elements may compare
+                // the strings or model values any of them holds, however deep
+                self.names();
                 Ok(Lay::Members {
                     count: pos(*count)?,
-                    elems: elems.iter().map(|x| self.field(x, &r)).collect::<LR<_>>()?,
+                    elems: elems.iter().map(|x| self.field(x, r)).collect::<LR<_>>()?,
                 })
             }
             _ => bug("decoder field disagrees with its representation"),
@@ -371,12 +397,12 @@ pub fn pruned_trace(
 fn field_names(r: &Rep, out: &mut Strings) -> LR<()> {
     match r {
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => Ok(()),
-        Rep::Tuple(xs) => xs.iter().try_for_each(|x| field_names(x, out)),
+        Rep::Variants(xs) | Rep::Tuple(xs) => xs.iter().try_for_each(|x| field_names(x, out)),
         Rep::Record(fs) => fs.iter().try_for_each(|(n, x)| {
             out.add(n.clone())?;
             field_names(x, out)
         }),
-        Rep::Fun(_, x) | Rep::Seq(x, _) => field_names(x, out),
+        Rep::Members(x, _) | Rep::Fun(_, x) | Rep::Seq(x, _) => field_names(x, out),
     }
 }
 
@@ -505,6 +531,15 @@ impl Visit<'_> {
                 }
                 Self::close(b)
             }
+            Rep::Members(e, _) => {
+                Self::open(b, warpspec_abi::KIND_SET)?;
+                carry(|held| {
+                    b.for_range_val("j", u64v(0), x.clone().field(0)?, |b, j| {
+                        held.hold(self.rep(b, x.field(1)?.index(j)?, e))
+                    })
+                })?;
+                Self::close(b)
+            }
             Rep::Tuple(rs) => {
                 Self::open(b, warpspec_abi::KIND_SEQ)?;
                 for (i, r) in rs.iter().enumerate() {
@@ -512,6 +547,18 @@ impl Visit<'_> {
                 }
                 Self::close(b)
             }
+            Rep::Variants(rows) => carry(|held| {
+                b.switch_unit(x.clone().field(0)?, |cases| {
+                    for (tag, row) in rows.iter().enumerate() {
+                        cases.arm(&[tag as i128], |b| {
+                            held.hold(self.rep(b, x.clone().field(index(tag + 1)?)?, row))
+                        })?;
+                    }
+                    cases.default(|b| {
+                        b.host_stmt(HostFn::VisitString, vec![StagedVal::u32(INVALID_VISIT)])
+                    })
+                })
+            }),
             Rep::Record(fs) => {
                 if fs.is_empty() {
                     Self::open(b, warpspec_abi::KIND_SEQ)?;

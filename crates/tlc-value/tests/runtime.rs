@@ -119,7 +119,9 @@ fn max_set_size_is_checked_when_forced() {
     assert_eq!(s.members_for_enum(b).unwrap().len(), 11);
     assert!(matches!(s.force(b), Err(Fault::Eval(_))));
     assert!(matches!(s.force(b.speculative()), Err(Fault::MaybeEval(_))));
-    assert!(matches!(s.clone().normalized(b), Err(Fault::MaybeEval(_))));
+    let kept = s.clone().normalized(b).unwrap();
+    assert!(kept.listed().is_none());
+    assert!(matches!(kept.force(b), Err(Fault::Eval(_))));
     let held = s.normalized(B).unwrap();
     assert_eq!(held.runtime_class(), Class::SetDiff);
     assert_eq!(held.normalization(), Normalization::Normalized);
@@ -172,7 +174,7 @@ fn snapshots_and_normalized_identity_are_distinct() {
 #[test]
 fn bag_cup_checks_the_limit_only_for_new_keys() {
     let mut b = B;
-    b.max_set_size = Budget::TLC_VALUE_VEC_INITIAL;
+    b.max_set_size = warpspec_value::VALUE_VEC_INITIAL;
     let bag = graph(&(1..=10).map(|i| (i, 1)).collect::<Vec<_>>());
     let merged = bags::bag_cup(&bag, &graph(&[(5, 1)]), b).unwrap();
     assert_eq!(bags::copies_in(&Int(5), &merged, b).unwrap(), Int(2));
@@ -456,7 +458,10 @@ fn subset_and_sequence_listings_preserve_order_and_remove_duplicates() {
     assert!(stdlib::contains_in_seq(&xs, &Int(1), B).unwrap());
     let short = stdlib::remove_first(&xs, &Int(1), B).unwrap();
     assert!(stdlib::is_prefix(&short, &xs, B).unwrap());
-    assert_eq!(stdlib::range(&xs, B).unwrap(), set(vec![Int(1)]));
+    // the comprehension keeps its repeat until something normalizes it
+    let range = stdlib::range(&xs, B).unwrap();
+    assert!(eq(&range, &set(vec![Int(1)]), B).unwrap());
+    assert_eq!(&range.members(B).unwrap()[..], &[Int(1)]);
     assert_eq!(stdlib::anti_function(&xs, B).unwrap(), graph(&[(1, 1)]));
     let s = lazy(Lazy::Interval(1, 3));
     let subsets = stdlib::k_subset_members(2, &s, B).unwrap();
@@ -772,6 +777,9 @@ impl LazyEval for Functions {
         unreachable!()
     }
     fn filter_materialize(&self, _: LazyFilterId) -> R<Value> {
+        unreachable!()
+    }
+    fn filter_elements(&self, _: LazyFilterId) -> R<Items<Value>> {
         unreachable!()
     }
 }

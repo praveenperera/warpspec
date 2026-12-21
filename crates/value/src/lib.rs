@@ -34,6 +34,6 @@ pub use error::{
 };
 pub use kind::{
     Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,
-    MAX_SUBSET_BASE, SetRep, Top, clash,
+    MAX_SUBSET_BASE, SetRep, Top, VALUE_VEC_INITIAL, clash, value_vec_limit,
 };
 pub use text::{is_name, str_lit, write_str_lit};

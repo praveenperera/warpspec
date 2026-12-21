@@ -682,6 +682,30 @@ pub(crate) enum LetFrom {
     Expression,
     /// Walked as part of Init or an action: TLC evaluates a definition again at each use
     Action,
+    /// Walked while searching an ENABLED's witness, which TLC's `enabled` does with the
+    /// definitions in its context, as an expression's; each is evaluated again at each use,
+    /// as an action's
+    Enabled,
+}
+
+impl LetFrom {
+    /// Whether the frame keeps each definition's value once computed
+    pub(crate) fn keeps_values(self) -> bool {
+        match self {
+            LetFrom::Expression => true,
+            LetFrom::Action | LetFrom::Enabled => false,
+        }
+    }
+
+    /// Whether TLC holds the frame's definitions in its `Context`: its walk of Init and of
+    /// an action (`getInitStates`, `getNextStates`, `getActions`) takes a LET's body without
+    /// them, which keeps `TLCEval`'s cache of a constant there
+    pub(crate) fn in_tlc_context(self) -> bool {
+        match self {
+            LetFrom::Expression | LetFrom::Enabled => true,
+            LetFrom::Action => false,
+        }
+    }
 }
 
 /// An operator value
@@ -2620,7 +2644,7 @@ impl<'p> Machine<'p> {
         if !d.params.is_empty() {
             return None;
         }
-        let keep = d.memo || from == LetFrom::Expression;
+        let keep = d.memo || from.keeps_values();
         if keep && let Some(v) = memo.get(cx, budget) {
             return Some(Written::Kept(v));
         }
@@ -2670,7 +2694,7 @@ impl<'p> Machine<'p> {
                 }
                 // an expression's LET keeps every value, as TLC keeps it, effects and all;
                 // one an action walks keeps only a value that cannot differ between uses
-                let keep = d.memo || *from == LetFrom::Expression;
+                let keep = d.memo || from.keeps_values();
                 if keep {
                     match memo.get_callable(cx, self.budget(), Some(frame)) {
                         Some(Callable::Val(v, _)) => return Ok(v),
@@ -3003,7 +3027,7 @@ impl<'p> Machine<'p> {
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
-                        let keep = d.memo || *from == LetFrom::Expression;
+                        let keep = d.memo || from.keeps_values();
                         if keep && let Some(c) = memo.get_callable(cx, self.budget(), Some(frame)) {
                             return Ok(c);
                         }
@@ -3915,6 +3939,44 @@ impl<'p> Machine<'p> {
         Ok(sets)
     }
 
+    /// Walks a lazy filter's set as TLC's enumerator does and keeps each entry whose
+    /// predicate holds, repeats included; `into_vector` grows the `ValueVec` of
+    /// `SetPredValue.toSetEnum`, which `-maxSetSize` bounds
+    fn filter_walk(&self, id: value::LazyFilterId, into_vector: bool) -> R<Vec<Value>> {
+        let _g = self.enter()?;
+        let entry = self.lazy_filters.borrow()[id.0 as usize].clone();
+        let budget = self.budget();
+        let non_enum = match &entry.set {
+            Value::Set(_) => false,
+            Value::Lazy(l) => matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
+            _ => true,
+        };
+        if non_enum {
+            return Err(Fault::eval(format!(
+                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
+                entry.set
+            )));
+        }
+        let members = Members::of(&entry.set, budget)?;
+        let cx = entry.ctx.as_ctx();
+        let mut out = Vec::new();
+        for i in 0..members.len() {
+            budget.tick()?;
+            let x = members.get(i, budget)?;
+            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
+            if self
+                .bool(entry.body, &env2, &cx)
+                .map_err(Fault::demote_module)?
+            {
+                budget.push(&mut out, x)?;
+                if into_vector {
+                    budget.check_set_size(out.len() as u64)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The members of `members` that pass the filter `{b : body}`, onto `out`, under
     /// -maxSetSize where TLC lists the filter (`reducible`)
     fn filter_members(
@@ -4484,36 +4546,13 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn filter_materialize(&self, id: value::LazyFilterId) -> R<Value> {
-        let _g = self.enter()?;
-        let entry = self.lazy_filters.borrow()[id.0 as usize].clone();
-        let budget = self.budget();
-        let non_enum = match &entry.set {
-            Value::Set(_) => false,
-            Value::Lazy(l) => matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
-            _ => true,
-        };
-        if non_enum {
-            return Err(Fault::eval(format!(
-                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
-                entry.set
-            )));
-        }
-        let members = Members::of(&entry.set, budget)?;
-        let cx = entry.ctx.as_ctx();
-        let mut out = Vec::new();
-        for i in 0..members.len() {
-            budget.tick()?;
-            let x = members.get(i, budget)?;
-            let env2 = push(&entry.env, destructure_slots(entry.bind, &x)?);
-            if self
-                .bool(entry.body, &env2, &cx)
-                .map_err(Fault::demote_module)?
-            {
-                budget.push(&mut out, x)?;
-                budget.check_set_size(out.len() as u64)?;
-            }
-        }
-        Value::set_unsized(out, budget, false)
+        let out = self.filter_walk(id, true)?;
+        Value::set_unsized(out, self.budget(), false)
+    }
+
+    fn filter_elements(&self, id: value::LazyFilterId) -> R<Items<Value>> {
+        let out = self.filter_walk(id, false)?;
+        self.budget().items(out)
     }
 
     fn filter_is_empty(&self, id: value::LazyFilterId) -> R<bool> {
@@ -4978,7 +5017,9 @@ impl Members {
                     return Ok(Self::Interval(*a, len));
                 }
                 Lazy::Subset(s) => {
-                    let base = s.members_for_enum(budget).map_err(|f| l.caught(f))?;
+                    // `SubsetValue.elementsNormalized` lists its base with `toSetEnum`, whose
+                    // growing vector -maxSetSize bounds
+                    let base = s.normalized_members(budget).map_err(|f| l.caught(f))?;
                     if base.len() < 63 {
                         let len = 1u128 << base.len();
                         return Ok(Self::Subset(base, len));
@@ -4991,7 +5032,9 @@ impl Members {
                     if value_is_empty(set, budget)? {
                         return Ok(Self::Listed(Items::small(Vec::new())));
                     }
-                    let dom = d.members_for_enum(budget)?;
+                    // `SetOfFcnsValue$Enumerator` lists its domain with `toSetEnum`, whose growing
+                    // vector -maxSetSize bounds, and walks its range raw
+                    let dom = d.normalized_members(budget)?;
                     if dom.is_empty() {
                         return Ok(Self::Listed(Items::small(vec![value::fun_sorted(
                             Vec::new(),

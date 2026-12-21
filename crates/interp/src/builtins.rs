@@ -1028,7 +1028,10 @@ impl<'p> Machine<'p> {
                             other => other,
                         })?
                     {
+                        // `Sequences.SelectSeq` keeps each selected element in a growing
+                        // `ValueVec`, which -maxSetSize bounds
                         budget.push(&mut out, x.clone())?;
+                        budget.check_set_size(out.len() as u64)?;
                     }
                 }
                 Ok(Value::tuple(budget.items(out)?))
@@ -1292,9 +1295,12 @@ impl<'p> Machine<'p> {
                 ))
             }
             // EvaluatingValue.eval wraps every throwable from the Java override
-            BuiltinId::TlcEval => ev(0)
-                .and_then(|v| tlc_eval(v, self.budget()))
-                .map_err(Fault::wrapped),
+            BuiltinId::TlcEval => {
+                let cached = self.tlc_eval_caches(&args[0], env);
+                ev(0)
+                    .and_then(|v| tlc_eval(v, cached, self.budget()))
+                    .map_err(Fault::wrapped)
+            }
             // TLC draws anew each time it evaluates the call: once for what it computes at
             // startup, which any draw stands for as TLC seeds at random, and for each state
             // during the search, whose draws would make other states than TLC's
@@ -2214,22 +2220,50 @@ fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Memb
     }
 }
 
-/// `TLCEval(v)` as TLC forces it: a set it holds lazily is listed, an interval too, and `Nat`,
-/// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
-/// infinite set is TLC's error
-fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
+/// `TLCEval(v)` as TLC forces it (`TLCEval.convert`): an unbuilt function is built, and a
+/// set is converted with `toSetEnum` ([`value::to_set_enum`]), normalized where TLC caches
+/// the call (`tlcEvalConst`)
+fn tlc_eval(v: Value, cached: bool, budget: value::Budget<'_>) -> R<Value> {
     if let Value::LazyFun(_) = v {
         return Ok(crate::eval::concrete_function(&v, budget)?.into_owned());
     }
-    let Value::Lazy(l) = &v else {
-        return Ok(v);
-    };
-    match &**l {
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Ok(v),
-        l if is_unlisted(l) && value::definitely_non_enumerable(&v, budget)? => Err(Fault::eval(
-            format!("Attempted to enumerate the non-enumerable set {v} computing TLCEval"),
-        )),
-        l => value::materialize(l, budget),
+    value::to_set_enum(v, cached, budget)
+}
+
+impl<'p> Machine<'p> {
+    /// Whether TLC caches `TLCEval(e)` here (`tlcEvalConst`): `e` is a constant expression as
+    /// SANY levels it and the call's context binds nothing (`Context.isDeepEmpty`), so TLC
+    /// normalizes the value it computes once. Every other call converts what `e` evaluates to
+    /// afresh
+    fn tlc_eval_caches(&self, e: &'p Expr, env: &Env<'p>) -> bool {
+        let level = *self
+            .tlc_cache_levels
+            .borrow_mut()
+            .entry(e.id())
+            .or_insert_with(|| {
+                crate::level::expr_level(
+                    self.prog.hir.ops.defs(),
+                    e,
+                    env,
+                    crate::level::LevelSemantics::SanyLexical,
+                    crate::level::Outer::Formal,
+                )
+            });
+        if level != crate::level::Level::Constant {
+            return false;
+        }
+        // a quantifier's or operator's binding, or an expression's LET, is in TLC's context
+        let mut frame = env.as_deref();
+        while let Some(f) = frame {
+            if f.slots.iter().any(|b| match b {
+                Binding::Let(_, from, _) => from.in_tlc_context(),
+                Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) | Binding::Op(_) => true,
+            }) {
+                return false;
+            }
+            frame = f.next.as_deref();
+        }
+        true
     }
 }
 

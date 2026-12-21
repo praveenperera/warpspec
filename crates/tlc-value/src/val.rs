@@ -33,7 +33,7 @@ use crate::list::{List, Part, mix};
 use crate::memory::{ADMIT_FROM, Gate};
 use crate::order::{Order, OrderLog};
 use warpspec_value::error::{Fault, R, TlcError};
-use warpspec_value::kind::{DEFAULT_MAX_SET_SIZE, LIST_LIMIT};
+use warpspec_value::kind::{DEFAULT_MAX_SET_SIZE, LIST_LIMIT, value_vec_limit};
 use warpspec_value::text::write_str_lit;
 
 /// Evaluation steps between deadline / cancellation clock checks.
@@ -100,6 +100,9 @@ pub trait LazyEval {
     /// Lists a lazy filter to a `Value::Set` (TLC's `SetPredValue.toSetEnum`), raising
     /// `Fault::Eval` when `S` is non-enumerable
     fn filter_materialize(&self, id: LazyFilterId) -> R<Value>;
+    /// The entries TLC's `SetPredValue.elements()` meets: each entry of `S`'s own walk, repeats
+    /// included, whose predicate holds, with no growing vector
+    fn filter_elements(&self, id: LazyFilterId) -> R<Items<Value>>;
     /// Whether a lazy filter has no elements (TLC's `SetPredValue.isEmpty()`), evaluating
     /// `P` only up to the first passing element and raising `Fault::Eval` on non-enumerable `S`
     fn filter_is_empty(&self, id: LazyFilterId) -> R<bool>;
@@ -517,11 +520,6 @@ impl<'a> Budget<'a> {
         }
     }
 
-    /// TLC's `ValueVec` starts at capacity 10 and checks `TLCGlobals.setBound` (`-maxSetSize`)
-    /// only when growing past its current capacity, so `new ValueVec()` accepts up to
-    /// `max(10, max_set_size)` elements before failing with `(>max_set_size)`
-    pub const TLC_VALUE_VEC_INITIAL: u64 = 10;
-
     /// Refuse a speculative listing past the bound when TLC may only walk the set
     pub fn speculative(mut self) -> Self {
         self.size_check = SizeCheck::Speculative;
@@ -530,7 +528,8 @@ impl<'a> Budget<'a> {
 
     #[inline]
     pub fn check_set_size(&self, n: u64) -> R<()> {
-        let cap = self.max_set_size.max(Self::TLC_VALUE_VEC_INITIAL);
+        // a growing ValueVec holds max(10, max_set_size) before failing with (>max_set_size)
+        let cap = value_vec_limit(self.max_set_size);
         if n > cap {
             if matches!(self.size_check, SizeCheck::Speculative) {
                 return Err(Fault::maybe_eval(format!(
@@ -1277,17 +1276,28 @@ impl Value {
         Value::Lazy(LazySet::new(Lazy::Unreduced(xs, walk, origin)))
     }
 
-    /// Keep literal order when comparing members can fail or normalize a shared value
+    /// A set enumeration (`SetEnumValue`) of the entries `xs`, a literal's or a map's: listed
+    /// where its members compare and repeat none. TLC holds the entries as written, repeats
+    /// included, until something normalizes the set in place, and an eager `\cup` copies them
+    /// all, so a set with a repeat keeps them; one whose members cannot be compared keeps
+    /// written order
     pub fn enumeration(mut xs: Vec<Value>, budget: Budget<'_>) -> R<Value> {
         let storage = budget.for_storage();
         for x in &mut xs {
             budget.tick()?;
             normalize_in_place(x, storage)?;
         }
-        if sort_concrete(&mut xs, budget)? {
-            Ok(Self::Set(budget.items(xs)?))
-        } else {
-            Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum))
+        match concrete_order(&xs, budget)? {
+            ConcreteOrder::Incomparable | ConcreteOrder::Sorted { repeats: true, .. } => {
+                Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum))
+            }
+            ConcreteOrder::Sorted {
+                order,
+                repeats: false,
+            } => {
+                permute(&mut xs, order, budget.for_storage())?;
+                Ok(Self::Set(budget.items(xs)?))
+            }
         }
     }
 
@@ -4001,42 +4011,81 @@ pub(crate) fn concrete(v: &Value) -> bool {
     }
 }
 
-fn sort_concrete(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<bool> {
+/// How values sort in TLC's order, found without moving them
+enum ConcreteOrder {
+    /// Some value is not concrete, or two of them do not compare
+    Incomparable,
+    /// The values sort: by the stable permutation `order` (none where they are in order
+    /// already), equal ones beside each other where `repeats`
+    Sorted {
+        order: Option<Vec<usize>>,
+        repeats: bool,
+    },
+}
+
+fn concrete_order(xs: &[Value], budget: Budget<'_>) -> R<ConcreteOrder> {
     let b = budget.for_storage();
     let mut ordered = true;
     for (i, x) in xs.iter().enumerate() {
         b.tick()?;
         if !concrete(x) {
-            return Ok(false);
+            return Ok(ConcreteOrder::Incomparable);
         }
         if ordered && i > 0 {
             match cmp_prepared(x, &xs[i - 1], b) {
                 Ok(order) => ordered = !order.is_lt(),
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(ConcreteOrder::Incomparable),
             }
         }
     }
-    if !ordered {
-        // sort indices so a clash can restart TLC's insertion sequence on the
-        // original vector. The stable order keeps the first equal representative
-        let mut order = b.collect(0..xs.len())?;
-        if try_sort_by(&mut order, b, |&i, &j| cmp_prepared(&xs[i], &xs[j], b)).is_err() {
-            return Ok(false);
-        }
-        for start in 0..order.len() {
-            b.tick()?;
-            let mut at = start;
-            while order[at] != start {
-                let next = order[at];
-                xs.swap(at, next);
-                order[at] = at;
-                at = next;
-            }
+    if ordered {
+        let repeats = xs.windows(2).any(|w| w[0] == w[1]);
+        return Ok(ConcreteOrder::Sorted {
+            order: None,
+            repeats,
+        });
+    }
+    // sort indices so a clash can restart TLC's insertion sequence on the original
+    // vector. The stable order keeps the first equal representative
+    let mut order = b.collect(0..xs.len())?;
+    if try_sort_by(&mut order, b, |&i, &j| cmp_prepared(&xs[i], &xs[j], b)).is_err() {
+        return Ok(ConcreteOrder::Incomparable);
+    }
+    let repeats = order.windows(2).any(|w| xs[w[0]] == xs[w[1]]);
+    Ok(ConcreteOrder::Sorted {
+        order: Some(order),
+        repeats,
+    })
+}
+
+/// Moves `xs` into the order the stable permutation `order` gives, in place
+fn permute(xs: &mut [Value], order: Option<Vec<usize>>, b: Budget<'_>) -> R<()> {
+    let Some(mut order) = order else {
+        return Ok(());
+    };
+    for start in 0..order.len() {
+        b.tick()?;
+        let mut at = start;
+        while order[at] != start {
+            let next = order[at];
+            xs.swap(at, next);
             order[at] = at;
+            at = next;
+        }
+        order[at] = at;
+    }
+    Ok(())
+}
+
+fn sort_concrete(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<bool> {
+    match concrete_order(xs, budget)? {
+        ConcreteOrder::Incomparable => Ok(false),
+        ConcreteOrder::Sorted { order, .. } => {
+            permute(xs, order, budget.for_storage())?;
+            xs.dedup();
+            Ok(true)
         }
     }
-    xs.dedup();
-    Ok(true)
 }
 
 /// A stable sort by a fallible comparison, stopping at the first that fails, checking
@@ -4144,7 +4193,7 @@ pub(crate) fn fun_in_order(
 /// other lazy set is listed into a [`Lazy::Held`] that keeps the set TLC holds. TLC keeps
 /// the set unlisted there and lists it only when it must (to compare, print or fingerprint
 /// it), so an error listing it here, such as passing `-maxSetSize`, is one TLC raises later
-/// or never: it is [`Fault::MaybeEval`], never a verdict
+/// or never: the set stays as it was built, and whatever lists it later raises the error
 fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     let Value::Lazy(l) = v else {
         return Ok(());
@@ -4191,23 +4240,26 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     }
     let listed = match materialize(l, budget) {
         Ok(v) => v,
-        // Keep huge finite `UNION` sets lazy inside containers until forced or fingerprinted
-        Err(Fault::Unsupported(_)) if matches!(&**l, Lazy::Union(_)) => return Ok(()),
-        Err(
-            Fault::Eval(why)
-            | Fault::Method(why)
-            | Fault::Sourced(why)
-            | Fault::Undefined(why)
-            | Fault::Module(why)
-            | Fault::Arithmetic(_, why)
-            | Fault::EmptySequence(why)
-            | Fault::Overflow(why)
-            | Fault::Assert(why),
-        ) => {
-            return Err(Fault::maybe_eval(format!(
-                "listing a set kept inside a value or state, which TLC lists only when it must: {why}"
-            )));
+        // Keep huge finite `UNION` sets and lazy products or record sets whose repeat walk
+        // passes `-maxSetSize` lazy inside containers until forced or fingerprinted
+        Err(Fault::Unsupported(_))
+            if matches!(&**l, Lazy::Union(_) | Lazy::Product(_) | Lazy::RecSet(_)) =>
+        {
+            return Ok(());
         }
+        // TLC keeps the set unlisted here, so the error belongs to whatever lists it later (a
+        // comparison, a count, a fingerprint), or to nothing: keep it as it was built
+        Err(
+            Fault::Eval(_)
+            | Fault::Method(_)
+            | Fault::Sourced(_)
+            | Fault::Undefined(_)
+            | Fault::Module(_)
+            | Fault::Arithmetic(..)
+            | Fault::EmptySequence(_)
+            | Fault::Overflow(_)
+            | Fault::Assert(_),
+        ) => return Ok(()),
         Err(u) => return Err(u),
     };
     let Value::Set(xs) = listed else {
@@ -4741,6 +4793,34 @@ impl Listing {
     }
 }
 
+/// Refuses to list a product or set of records `what` of the factors `factors` where a factor
+/// TLC walks with repeats (an unbuilt union, intersection, difference or filter) takes the walk
+/// past the growing vector's bound though the distinct members fit: TLC's own listing of it
+/// then meets its set-size error where it classifies the error by the phase that lists the
+/// product (exit 255 once a state holds it), which the interpreter does not follow
+fn product_repeats<'a>(
+    factors: impl Iterator<Item = &'a Value>,
+    what: &str,
+    budget: Budget<'_>,
+) -> R<()> {
+    let mut raw: u128 = 1;
+    let mut distinct: u128 = 1;
+    for s in factors {
+        let walked = union_outer_members(s, budget)?.len() as u128;
+        let listed = s.members_for_enum(budget)?.len() as u128;
+        raw = raw.saturating_mul(walked);
+        distinct = distinct.saturating_mul(listed);
+    }
+    let cap = u128::from(value_vec_limit(budget.max_set_size));
+    if raw != distinct && raw > cap {
+        return Err(Fault::unsupported(format!(
+            "listing {what} whose factors TLC walks with repeats past -maxSetSize, an error TLC \
+             classifies by the phase that lists it"
+        )));
+    }
+    Ok(())
+}
+
 fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
     if matches!(l, Lazy::Any) {
         return Err(Fault::eval("cannot enumerate ANY"));
@@ -4788,7 +4868,8 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         } else {
             (b, a)
         };
-        let ms = small.members_for_enum(budget)?;
+        // SetCapValue.toSetEnum walks one side's elements(), repeats included
+        let ms = union_outer_members(small, budget)?;
         let mut out = Vec::new();
         for x in ms.iter() {
             budget.tick()?;
@@ -4801,10 +4882,11 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         }
         return Value::set_unsized(out, budget, false);
     }
-    if let Lazy::Unreduced(xs, walk, _) = l {
+    if let Lazy::Unreduced(xs, walk, origin) = l {
         // TLC's toSetEnum lists each member its walk meets into a ValueVec, which
-        // -maxSetSize bounds, then sorts them
-        if check_bound {
+        // -maxSetSize bounds, then sorts them; a set enumeration is its own listing, which
+        // it sorts in place
+        if check_bound && !matches!(origin, Origin::Enum) {
             budget.check_set_size(xs.len() as u64)?;
         }
         return match walk {
@@ -4825,8 +4907,10 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 "Attempted to enumerate the non-enumerable set {s}"
             )));
         }
-        let ma = a.members_for_enum(budget)?;
-        let mb = b.members_for_enum(budget)?;
+        // SetCupValue.toSetEnum adds every entry each side's walk meets, a nested union's
+        // repeats included
+        let ma = union_outer_members(a, budget)?;
+        let mb = union_outer_members(b, budget)?;
         let total = (ma.len() as u64).saturating_add(mb.len() as u64);
         if check_bound {
             budget.check_set_size(total)?;
@@ -4863,7 +4947,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                         .into(),
                 ));
             }
-            let mm = m.members_for_enum(budget)?;
+            let mm = union_outer_members(m, budget)?;
             let next_total = (xs.len() as u64).saturating_add(mm.len() as u64);
             if check_bound {
                 budget.check_set_size(next_total)?;
@@ -4945,7 +5029,12 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             Ok(Value::Set(budget.items(out)?))
         }
         Lazy::Subset(s) => {
-            let base = s.members_for_enum(budget)?;
+            // `SubsetValue.size` and `elementsNormalized` list the base with `toSetEnum`
+            let base = if check_bound {
+                s.normalized_members(budget)?
+            } else {
+                s.members_for_enum(budget)?
+            };
             let n = 1u64 << base.len();
             let mut out = budget.vec(n as usize)?;
             for i in 0..n {
@@ -4955,7 +5044,14 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             Ok(Value::Set(budget.items(out)?))
         }
         Lazy::FunSet(d, r) => {
-            let (dom, rng) = (d.members_for_enum(budget)?, r.members_for_enum(budget)?);
+            // `SetOfFcnsValue$Enumerator` lists the domain with `toSetEnum` and walks the range's
+            // elements(), repeats included, once per key
+            let dom = if check_bound {
+                d.normalized_members(budget)?
+            } else {
+                d.members_for_enum(budget)?
+            };
+            let rng = union_outer_members(r, budget)?;
             let mut out = Vec::new();
             let mut idx = budget.collect(std::iter::repeat_n(0usize, dom.len()))?;
             if !dom.is_empty() && rng.is_empty() {
@@ -4970,6 +5066,10 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 )?;
                 // TLC builds each function on the domain as the set of functions holds it
                 budget.push(&mut out, fun_sorted(kv, Dom::of(d), budget)?)?;
+                // `toSetEnum` adds each function the walk meets to its growing vector
+                if check_bound {
+                    budget.check_set_size(out.len() as u64)?;
+                }
                 // the last key changes fastest
                 let mut j = dom.len();
                 loop {
@@ -4994,6 +5094,9 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                         return Ok(Value::empty_set());
                     }
                 }
+            }
+            if check_bound {
+                product_repeats(fs.iter().map(|(_, s)| s), "a set of records", budget)?;
             }
             let mut sets: Vec<Items<Value>> = Vec::with_capacity(fs.len());
             for (_, s) in fs {
@@ -5036,6 +5139,9 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                         return Ok(Value::empty_set());
                     }
                 }
+            }
+            if check_bound {
+                product_repeats(ss.iter(), "a Cartesian product", budget)?;
             }
             let mut sets: Vec<Items<Value>> = Vec::with_capacity(ss.len());
             for s in ss {
@@ -5189,12 +5295,12 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                     "Attempted to check if the non-enumerable value {x} is element of {s}"
                 )));
             }
-            for m in x.members_for_enum(budget)?.iter() {
-                if !member(m, base, budget)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            // SubsetValue.member walks the candidate's `elements()`, a lazy union left then
+            // right, until the first member outside the base
+            let outside = union_walk(x, "x \\in SUBSET S", budget, &|m| {
+                Ok(!member(m, base, budget)?)
+            })?;
+            Ok(!outside)
         }
         Lazy::FunSet(d, r) => {
             if let Value::LazyFun(id) = x {
@@ -5636,8 +5742,9 @@ fn union_walk(
     if let Value::Lazy(l) = sets {
         match &**l {
             // `SetCupValue$Enumerator` checks both operands can be enumerated in its
-            // constructor, then walks `a` before `b` without eagerly advancing `b`
-            Lazy::Cup(a, b, _) => {
+            // constructor, then walks `a` before `b` without eagerly advancing `b`, until
+            // something converts the union in place and it walks that sorted listing
+            Lazy::Cup(a, b, listed) if !listed.known() => {
                 check_enumerator_init(a, budget)?;
                 check_enumerator_init(b, budget)?;
                 if union_walk(a, what, budget, hit)? {
@@ -5645,7 +5752,7 @@ fn union_walk(
                 }
                 return union_walk(b, what, budget, hit);
             }
-            Lazy::Union(inner) => {
+            Lazy::Union(inner) if !l.union_listing().is_some_and(Listed::known) => {
                 check_enumerator_init(inner, budget)?;
                 return union_walk(inner, what, budget, &|m| {
                     if !walkable(m) {
@@ -5655,6 +5762,13 @@ fn union_walk(
                     }
                     union_walk(m, what, budget, hit)
                 });
+            }
+            // TLC holds the union it was given inside a value and walks that object, which
+            // the interpreter listed only to keep it
+            Lazy::Held(_, held @ Value::Lazy(h))
+                if matches!(&**h, Lazy::Cup(..) | Lazy::Union(_)) && !walks_sorted(held) =>
+            {
+                return union_walk(held, what, budget, hit);
             }
             Lazy::FailedFilter(base, passed, err) => {
                 check_enumerator_init(base, budget)?;
@@ -5704,71 +5818,376 @@ fn union_walk(
     }
 }
 
-/// The members of `sets` in TLC's `elements()` walk without cross-sorting the operands of a
-/// lazy `\cup` or nested `UNION`, while enforcing TLC's normalization on an unsorted set
-/// enumeration (`SetEnumValue.elements()`)
+/// The entries TLC's `elements()` of `sets` meets, in its order, repeats included: a union's
+/// operands one after the other, an intersection's, difference's or filter's walked operand
+/// with each entry it keeps, and any other set's listing. A union TLC built in place walks
+/// its listing, each member once
+pub fn raw_elements(sets: &Value, budget: Budget<'_>) -> R<Items<Value>> {
+    union_outer_members(sets, budget)
+}
+
 fn union_outer_members(sets: &Value, budget: Budget<'_>) -> R<Items<Value>> {
-    if let Value::Lazy(l) = sets {
-        match &**l {
-            // `SetCupValue$Enumerator` checks both operands are enumerable and walks left then right
-            Lazy::Cup(a, b, _) => {
-                if !walkable(a) || !walkable(b) {
+    walk(sets, Parts::Listed, budget)
+}
+
+/// How a walk meets a part TLC walks with an enumerator of its own (a product's or record
+/// set's factor, a function set's range, a held set or a powerset's base)
+#[derive(Clone, Copy)]
+enum Parts {
+    /// By the part's sorted listing, which holds none of the repeats its own walk meets
+    Listed,
+    /// By the part's own walk, as `toSetEnum` meets it
+    Walked,
+}
+
+/// The entries TLC's `elements()` of `sets` meets, in its order, with each part `parts` says
+fn walk(sets: &Value, parts: Parts, budget: Budget<'_>) -> R<Items<Value>> {
+    let Value::Lazy(l) = sets else {
+        return sets.members_for_enum(budget);
+    };
+    if l.union_listing().is_some_and(Listed::known) {
+        return sets.members_for_enum(budget);
+    }
+    match &**l {
+        // `SetCupValue$Enumerator` checks both operands are enumerable and walks left then right
+        Lazy::Cup(a, b, _) => {
+            if !walkable(a) || !walkable(b) {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate {sets}, whose sides are not both enumerable"
+                )));
+            }
+            let ma = walk(a, parts, budget)?;
+            let mb = walk(b, parts, budget)?;
+            let total = (ma.len() as u64).saturating_add(mb.len() as u64);
+            if total > LIST_LIMIT {
+                return Err(Fault::unsupported(format!(
+                    "listing a set of {total} members, more than the interpreter lists"
+                )));
+            }
+            let mut out = budget.vec(total as usize)?;
+            for x in ma.iter().chain(mb.iter()) {
+                budget.tick()?;
+                out.push(x.clone());
+            }
+            budget.items(out)
+        }
+        Lazy::Union(inner) => {
+            if !walkable(inner) {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate the non-enumerable set {sets}"
+                )));
+            }
+            let outer = walk(inner, parts, budget)?;
+            let mut out = Vec::new();
+            for m in outer.iter() {
+                budget.tick()?;
+                if !walkable(m) {
                     return Err(Fault::eval(format!(
-                        "Attempted to enumerate {sets}, whose sides are not both enumerable"
+                        "Attempted to enumerate {sets}, but member {m} is non-enumerable"
                     )));
                 }
-                let ma = union_outer_members(a, budget)?;
-                let mb = union_outer_members(b, budget)?;
-                let total = (ma.len() as u64).saturating_add(mb.len() as u64);
+                let mm = walk(m, parts, budget)?;
+                let total = (out.len() as u64).saturating_add(mm.len() as u64);
                 if total > LIST_LIMIT {
                     return Err(Fault::unsupported(format!(
                         "listing a set of {total} members, more than the interpreter lists"
                     )));
                 }
-                let mut out = budget.vec(total as usize)?;
-                for x in ma.iter() {
+                for x in mm.iter() {
                     budget.tick()?;
-                    out.push(x.clone());
+                    budget.push(&mut out, x.clone())?;
                 }
-                for x in mb.iter() {
-                    budget.tick()?;
-                    out.push(x.clone());
-                }
-                return budget.items(out);
             }
-            Lazy::Union(inner) => {
-                if !walkable(inner) {
-                    return Err(Fault::eval(format!(
-                        "Attempted to enumerate the non-enumerable set {sets}"
-                    )));
-                }
-                let outer = union_outer_members(inner, budget)?;
-                let mut out = Vec::new();
-                for m in outer.iter() {
-                    budget.tick()?;
-                    if !walkable(m) {
-                        return Err(Fault::eval(format!(
-                            "Attempted to enumerate {sets}, but member {m} is non-enumerable"
-                        )));
-                    }
-                    let mm = union_outer_members(m, budget)?;
-                    let total = (out.len() as u64).saturating_add(mm.len() as u64);
-                    if total > LIST_LIMIT {
-                        return Err(Fault::unsupported(format!(
-                            "listing a set of {total} members, more than the interpreter lists"
-                        )));
-                    }
-                    for x in mm.iter() {
-                        budget.tick()?;
-                        budget.push(&mut out, x.clone())?;
-                    }
-                }
-                return budget.items(out);
+            budget.items(out)
+        }
+        // a lazy `\cap`, `\` or filter the interpreter met as TLC's enumerator walks it
+        // (`SetCapValue`, `SetDiffValue`, `SetPredValue` elements()), repeats included; a
+        // set enumeration normalizes before it lists
+        Lazy::Unreduced(xs, Walk::Elements, origin) if !matches!(origin, Origin::Enum) => {
+            Ok(xs.clone())
+        }
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_elements(*id),
+        Lazy::RecSet(_)
+        | Lazy::Product(_)
+        | Lazy::FunSet(..)
+        | Lazy::Held(..)
+        | Lazy::Subset(_)
+        | Lazy::Cap(..)
+        | Lazy::Diff(..)
+            if matches!(parts, Parts::Walked) =>
+        {
+            walk_parts(sets, l, budget)
+        }
+        Lazy::Any
+        | Lazy::Perms(_)
+        | Lazy::Interval(..)
+        | Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Subset(_)
+        | Lazy::FunSet(..)
+        | Lazy::RecSet(_)
+        | Lazy::Product(_)
+        | Lazy::Seq(_)
+        | Lazy::Cap(..)
+        | Lazy::Diff(..)
+        | Lazy::Unreduced(..)
+        | Lazy::Held(..)
+        | Lazy::FailedFilter(..) => sets.members_for_enum(budget),
+    }
+}
+
+/// The walk of a set built from parts TLC walks with enumerators of their own, each part
+/// walked as `toSetEnum` meets it: a product's or record set's factors (`elements()` each,
+/// the last changing fastest), a function set's domain normalized and its range walked once
+/// per key, a powerset over its normalized base, the set a held set stands for, and an
+/// intersection's or difference's walked operand with each entry the other keeps
+fn walk_parts(sets: &Value, l: &Lazy, budget: Budget<'_>) -> R<Items<Value>> {
+    let walked = |s: &Value| walk(s, Parts::Walked, budget);
+    match l {
+        Lazy::RecSet(fs) => {
+            // TLC's SetOfRcdsValue sorts field names by UniqueString token rank before walking
+            let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+            ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+            if ordered.iter().any(|(_, s)| is_empty(s))
+                && first_empty(ordered.iter().map(|(_, s)| s), budget)?
+            {
+                return Ok(no_values());
             }
-            _ => {}
+            let parts = ordered
+                .iter()
+                .map(|(_, s)| walked(s))
+                .collect::<R<Vec<_>>>()?;
+            odometer(&parts, budget, |idx| {
+                let rec = budget.collect(
+                    ordered
+                        .iter()
+                        .zip(idx)
+                        .zip(&parts)
+                        .map(|(((a, _), &i), s)| (a.clone(), s[i].clone())),
+                )?;
+                Ok(Value::Rec(budget.items(rec)?, RecordForm::Record))
+            })
+        }
+        Lazy::Product(ss) => {
+            if ss.iter().any(is_empty) && first_empty(ss.iter(), budget)? {
+                return Ok(no_values());
+            }
+            let parts = ss.iter().map(walked).collect::<R<Vec<_>>>()?;
+            odometer(&parts, budget, |idx| {
+                Ok(Value::tuple(budget.items_from(
+                    idx.len(),
+                    idx.iter().zip(&parts).map(|(&i, s)| s[i].clone()),
+                )?))
+            })
+        }
+        // `SetOfFcnsValue$Enumerator` normalizes the domain's `toSetEnum` and walks the range's
+        // elements(), repeats included, once per key
+        Lazy::FunSet(d, r) => {
+            let dom = normalized(d, budget)?;
+            if dom.is_empty() {
+                return budget.items(vec![fun_sorted(Vec::new(), Dom::of(d), budget)?]);
+            }
+            let rng = walked(r)?;
+            let parts = budget.collect(std::iter::repeat_n(rng, dom.len()))?;
+            odometer(&parts, budget, |idx| {
+                let kv = budget.collect(
+                    dom.iter()
+                        .zip(idx)
+                        .zip(&parts)
+                        .map(|((k, &i), s)| (k.clone(), s[i].clone())),
+                )?;
+                fun_sorted(kv, Dom::of(d), budget)
+            })
+        }
+        // `SubsetValue` walks the subsets of its base's normalized `toSetEnum`
+        Lazy::Subset(s) if s.is_set() => {
+            let base = Value::Set(normalized(s, budget)?);
+            Value::Lazy(LazySet::new(Lazy::Subset(base))).members_for_enum(budget)
+        }
+        // TLC walks the set it holds, not the interpreter's listing of it
+        Lazy::Held(_, held) => walked(held),
+        // `SetCapValue$Enumerator` walks the first enumerable side, keeping each entry the
+        // other holds
+        Lazy::Cap(a, b) if !is_unlisted(l) => {
+            let (small, other) = if tlc_enumerable(a) || !tlc_enumerable(b) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            kept(&walked(small)?, |x| member(x, other, budget), budget)
+        }
+        // `SetDiffValue$Enumerator` walks its left side, keeping each entry the right lacks
+        Lazy::Diff(a, b) if tlc_enumerable(a) => kept(
+            &walked(a)?,
+            |x| member(x, b, budget).map(|inside| !inside),
+            budget,
+        ),
+        _ => sets.members_for_enum(budget),
+    }
+}
+
+/// The entries of `xs` that `keep` holds of, in order, with TLC's membership errors
+fn kept(
+    xs: &Items<Value>,
+    keep: impl Fn(&Value) -> R<bool>,
+    budget: Budget<'_>,
+) -> R<Items<Value>> {
+    let mut out = Vec::new();
+    for x in xs.iter() {
+        budget.tick()?;
+        if keep(x).map_err(Fault::demote_module)? {
+            budget.push(&mut out, x.clone())?;
         }
     }
-    sets.members_for_enum(budget)
+    budget.items(out)
+}
+
+/// Every combination of one entry from each of `parts`, built by `build` from the entries'
+/// indices, the last part changing fastest as TLC's product enumerators step
+fn odometer(
+    parts: &[Items<Value>],
+    budget: Budget<'_>,
+    mut build: impl FnMut(&[usize]) -> R<Value>,
+) -> R<Items<Value>> {
+    if parts.iter().any(|p| p.is_empty()) {
+        return Ok(no_values());
+    }
+    let total = parts
+        .iter()
+        .try_fold(1u64, |n, p| n.checked_mul(p.len() as u64));
+    let total = match total {
+        Some(n) if n <= LIST_LIMIT => n,
+        _ => {
+            return Err(Fault::unsupported(
+                "listing a product of more members than the interpreter lists",
+            ));
+        }
+    };
+    let mut out = budget.vec(total as usize)?;
+    let mut idx = budget.collect(std::iter::repeat_n(0usize, parts.len()))?;
+    loop {
+        budget.tick()?;
+        out.push(build(&idx)?);
+        let mut j = parts.len();
+        loop {
+            if j == 0 {
+                return budget.items(out);
+            }
+            j -= 1;
+            idx[j] += 1;
+            if idx[j] < parts[j].len() {
+                break;
+            }
+            idx[j] = 0;
+        }
+    }
+}
+
+/// Whether TLC finds one of `factors` empty before it walks any, testing them in turn
+fn first_empty<'a>(factors: impl Iterator<Item = &'a Value>, budget: Budget<'_>) -> R<bool> {
+    for s in factors {
+        if tlc_is_empty(s, budget)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The members of the set `v` as TLC's `toSetEnum().normalize()` lists them: walked, then
+/// sorted, a comparison that fails being TLC's error
+fn normalized(v: &Value, budget: Budget<'_>) -> R<Items<Value>> {
+    match v {
+        Value::Set(xs) => Ok(xs.clone()),
+        Value::Lazy(l) => {
+            let walked = walk(v, Parts::Walked, budget)?;
+            if lists_into_vector(l) {
+                budget.check_set_size(walked.len() as u64)?;
+            }
+            match Value::set_unsized(budget.vec_of(&walked)?, budget, true)? {
+                Value::Set(xs) => Ok(xs),
+                _ => unreachable!("a set lists to a set"),
+            }
+        }
+        _ => v.members_for_enum(budget),
+    }
+}
+
+/// Whether TLC's `toSetEnum()` of a set held as `l` grows a vector that `-maxSetSize`
+/// bounds: every set but an interval and a powerset, which size it first, a permutation set
+/// and a set enumeration, which is its own listing
+fn lists_into_vector(l: &Lazy) -> bool {
+    match l {
+        Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_) => false,
+        Lazy::Unreduced(_, _, Origin::Enum) => false,
+        Lazy::Held(_, Value::Lazy(held)) => lists_into_vector(held),
+        Lazy::Held(..)
+        | Lazy::Any
+        | Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Seq(_)
+        | Lazy::FunSet(..)
+        | Lazy::RecSet(_)
+        | Lazy::Product(_)
+        | Lazy::Cup(..)
+        | Lazy::Cap(..)
+        | Lazy::Diff(..)
+        | Lazy::Union(_)
+        | Lazy::Filter(_)
+        | Lazy::Unreduced(..)
+        | Lazy::FailedFilter(..) => true,
+    }
+}
+
+/// `TLCEval(v)`'s conversion of the set `v` (`TLCEval.convert`), its `toSetEnum()`: a set TLC
+/// holds lazily is walked into a set enumeration that keeps every entry the walk meets, in
+/// order and unsorted, bounded by `-maxSetSize` as it grows, while `Nat`, `Int`, `STRING`
+/// and `Seq(S)`, which TLC never lists, and a set enumeration stay as they are. Listing any
+/// other infinite set is TLC's error. Where TLC caches the call (`tlcEvalConst`, `cached`)
+/// it then runs `deepNormalize()` on the result, so a comparison that fails sorting it is
+/// TLC's error there
+pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
+    let Value::Lazy(l) = &v else {
+        if cached {
+            v.deep_normalize(budget)?;
+        }
+        return Ok(v);
+    };
+    match &**l {
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => return Ok(v),
+        _ if is_unlisted(l) && definitely_non_enumerable(&v, budget)? => {
+            return Err(Fault::eval(format!(
+                "Attempted to enumerate the non-enumerable set {v} computing TLCEval"
+            )));
+        }
+        Lazy::FailedFilter(_, _, err) => return Err(err.to_fault()),
+        // `SetEnumValue.toSetEnum` is the enumeration itself, unsorted, repeats and all
+        Lazy::Unreduced(_, Walk::Elements, Origin::Enum) if !cached => return Ok(v),
+        _ => {}
+    }
+    let walked = walk(&v, Parts::Walked, budget)?;
+    if lists_into_vector(l) {
+        budget.check_set_size(walked.len() as u64)?;
+    }
+    let out = budget.vec_of(&walked)?;
+    if !cached {
+        // TLC normalizes the enumeration where something first walks or compares it, so a
+        // walk that sorts as TLC sorts and repeats nothing is that sorted set; a walk whose
+        // members do not compare, or that repeats one, keeps its entries as walked
+        match Value::set_unsized(budget.vec_of(&walked)?, budget, true) {
+            Ok(Value::Set(xs)) if xs.len() == walked.len() => return Ok(Value::Set(xs)),
+            Ok(_) => {}
+            Err(f) if f.is_refusal() => return Err(f),
+            Err(_) => {}
+        }
+        return Value::enumeration(out, budget);
+    }
+    // `deepNormalize()` normalizes each member before the enumeration itself
+    for x in &out {
+        x.deep_normalize(budget)?;
+    }
+    Value::set_unsized(out, budget, true)
 }
 
 /// Whether TLC's `elements()` walks `v` in its sorted listing's order: a set enumeration
@@ -5779,6 +6198,7 @@ fn walks_sorted(v: &Value) -> bool {
         Value::Set(_) => true,
         Value::Lazy(l) => match &**l {
             Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Unreduced(_, Walk::Sorted, _) => true,
+            Lazy::Cup(..) | Lazy::Union(_) => l.union_listing().is_some_and(Listed::known),
             Lazy::Held(_, held) => walks_sorted(held),
             _ => false,
         },
@@ -5906,13 +6326,10 @@ fn subseteq_inner(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         }
         return Ok(true);
     }
-    for x in a.members_for_enum(budget)?.iter() {
-        budget.tick()?;
-        if !member(x, b, budget)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    // EnumerableValue.isSubsetEq walks `a`'s `elements()`, a lazy union left then right,
+    // until the first member outside `b`
+    let outside = union_walk(a, "S \\subseteq T", budget, &|x| Ok(!member(x, b, budget)?))?;
+    Ok(!outside)
 }
 
 /// Whether TLC holds `v` as an `Enumerable` set, one it can walk: any set but the

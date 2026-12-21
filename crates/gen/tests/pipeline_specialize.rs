@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_cranelift::bfs::{self, ProbeEnd, Stop as CStop};
 use warpspec_cranelift::{CompiledModel, CompiledProbe};
+use warpspec_gen::pipeline::analysis::analyze;
 use warpspec_gen::pipeline::core_ir::{
     Action, CoreProgram, VerifiedCore, verify_core, verify_program,
 };
@@ -30,6 +31,7 @@ use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 use warpspec_lir::meta::ModelMeta;
 use warpspec_lir::pruned::Decoder;
 use warpspec_sema::hir::VarId;
+use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Tree};
 use warpspec_value::error::ResourceStop;
 
@@ -190,17 +192,10 @@ fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>, view: Option<StateSchema
     }
 }
 
-/// The analysis stand-in: no operator known effectful ahead of the specializer's own scan
-fn analysis() -> Analysis {
-    Analysis {
-        op_classes: Vec::new(),
-        op_effects: Vec::new(),
-        op_recursion: Vec::new(),
-        sccs: Vec::new(),
-        expr_classes: BTreeMap::new(),
-        uses_runtime_effects: false,
-        gpu_eligible: true,
-    }
+/// The analysis of `input`, whose proofs the specializer reads as the only evidence of what
+/// an expression may do, or the decline the pipeline gives before specializing anything
+fn analysis(input: &CompilerInput<'_>) -> Result<Analysis, DeclineReason> {
+    analyze(input, CompileOptions::default()).map(|solved| solved.analysis().clone())
 }
 
 /// A CPU compile for `purpose`: a verdict model granted the runtime's effects, or a probe,
@@ -274,15 +269,14 @@ fn run_with(
                 if let Some(adjust) = extra.adjust {
                     adjust(&mut plan);
                 }
-                let core: Result<VerifiedCore, Declined> =
-                    Layout::from_parts(&input, CompileOptions::default(), analysis(), plan)
-                        .and_then(specialize)
-                        .map_err(|d| Declined::from(&d))
-                        .and_then(|p| {
-                            verify_core(p).map_err(|e| {
-                                Declined::Internal(format!("Core does not verify: {e:?}"))
-                            })
-                        });
+                let core: Result<VerifiedCore, Declined> = analysis(&input)
+                    .and_then(|a| Layout::from_parts(&input, CompileOptions::default(), a, plan))
+                    .and_then(specialize)
+                    .map_err(|d| Declined::from(&d))
+                    .and_then(|p| {
+                        verify_core(p)
+                            .map_err(|e| Declined::Internal(format!("Core does not verify: {e:?}")))
+                    });
                 let held = || {
                     extra
                         .probe_name
@@ -1217,13 +1211,13 @@ fn init_disjunction_of_register_writes_forks_only_before_assignment() {
         // only a search that writes registers serializes the workers: Init's writes finish
         // before they start, and a read or a print leaves the registers as Init left them
         for (next, one_worker, prints, expected_prints) in [
-            ("UNCHANGED x", false, false, vec![]),
+            ("UNCHANGED x", false, false, Vec::<Vec<String>>::new()),
             (r"TLCSet(2, 7) /\ UNCHANGED x", true, false, vec![]),
             (
-                r"PrintT(TLCGet(1)) /\ UNCHANGED x",
+                r#"PrintT("next") /\ UNCHANGED x"#,
                 false,
                 true,
-                vec![vec![last.to_string()]],
+                vec![vec!["\"next\"".to_owned()]],
             ),
         ] {
             let spec = format!(
@@ -1266,6 +1260,21 @@ Next == {next}
             assert_eq!(RT.with_borrow(|rt| rt.regs.get(&1).copied()), Some(last));
             assert_eq!(prints, expected_prints);
         }
+        // TLC prints the register Init wrote last, but the analysis follows no TLCGet, so a
+        // search that reads one declines to the interpreter
+        let ran = run(
+            "tlcget_read",
+            &format!(
+                "---- MODULE TlcGetRead ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+                 Init == {init}\nNext == PrintT(TLCGet(1)) /\\ UNCHANGED x\n====\n"
+            ),
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 1))],
+            ModelPurpose::VerdictReady,
+        );
+        assert_eq!(passed(&ran), (1, generated));
+        assert_eq!(reference(&ran).report.prints, vec![vec![last.to_string()]]);
+        assert_eq!(ran.core, Err(Declined::Effect));
     }
 }
 
@@ -1341,8 +1350,9 @@ fn except_with_a_model_value_key_declines_to_the_interpreter() {
         );
         // TLC fails on both ("Attempted to access tuple at a non integral index: mv", and
         // "... record by a non-string argument: mv", 0 states generated; TLC 2026.11.28); the
-        // specializer declines, so no compiled path can pass them
-        assert_eq!(ran.core, Err(Declined::Identity), "{case}");
+        // analysis declines an EXCEPT at a key outside the domain, so no compiled path can
+        // pass them
+        assert_eq!(ran.core, Err(Declined::Feature), "{case}");
         assert!(ran.compiled.is_none(), "{case}: nothing lowers");
         assert!(
             !ran.reference
@@ -1769,15 +1779,15 @@ EXTENDS Naturals, TLC
 VARIABLES x, s
 Init == /\ TLCSet(1, 0)
         /\ x \in {0, 1}
-        /\ PrintT(<<"init", x>>)
+        /\ PrintT(x)
         /\ s = {}
 Inc == /\ x < 3
        /\ TLCSet(1, TLCGet(1) + 1)
        /\ x' = x + 1
        /\ s' = s \cup {x}
-       /\ PrintT(<<x, [n |-> x, ok |-> x > 1]>>)
+       /\ PrintT(x > 1)
 Reset == /\ x = 3
-         /\ Print(<<"reset", TLCGet(1)>>, TRUE)
+         /\ Print(TLCGet(1), TRUE)
          /\ x' = 0
          /\ UNCHANGED s
 Next == Inc \/ Reset
@@ -1799,9 +1809,13 @@ fn effects_vars(tree: &Tree) -> Vec<(Sort, VarRepr)> {
 
 #[test]
 fn prints_and_registers_in_init_and_next_do_as_tlc() {
+    // the analysis follows no TLCGet, so only the registers' writes stay
+    let spec = EFFECTS
+        .replace("TLCGet(1) + 1", "x")
+        .replace("Print(TLCGet(1), TRUE)", "Print(\"reset\", TRUE)");
     let ran = run(
         "effects",
-        EFFECTS,
+        &spec,
         "INIT Init\nNEXT Next\n",
         effects_vars,
         ModelPurpose::VerdictReady,
@@ -1818,22 +1832,23 @@ fn prints_and_registers_in_init_and_next_do_as_tlc() {
             stop: None
         }
     );
-    // each state expanded prints once, the registers counting the expansions TLC made
+    // each state expanded prints once, in the order TLC expanded them
     assert_eq!(prints, reference(&ran).report.prints);
     assert_eq!(
         prints.first().map(Vec::as_slice),
-        Some(&["<<\"init\", 0>>".to_owned()][..])
+        Some(&["0".to_owned()][..])
     );
     assert!(
         prints
             .iter()
-            .any(|p| p.first().is_some_and(|l| l.starts_with("<<\"reset\", "))),
+            .any(|p| p.first().is_some_and(|l| l == "\"reset\"")),
         "a Reset step printed its label: {prints:?}"
     );
 }
 
 #[test]
 fn effects_the_runtime_cannot_do_as_tlc_decline() {
+    // each case also reads a register, which the analysis declines before any other effect
     let cases = [
         // no checker runtime call draws at random
         (
@@ -2136,7 +2151,8 @@ fn an_assert_whose_message_is_known_only_at_run_time_declines() {
         reference(&ran).report.verdict,
         Verdict::NextError { .. }
     ));
-    assert_eq!(ran.core.err(), Some(Declined::Feature));
+    // the message is a tuple, whose text TLC builds from its Java class
+    assert_eq!(ran.core.err(), Some(Declined::Identity));
 }
 
 #[test]
@@ -2427,16 +2443,6 @@ fn searches_stop_where_and_as_tlc_does() {
             site: None,
             prints: None,
         },
-        // a typed model value tested against Nat: TLC's evaluation error (exit 75), 1/1
-        Pin {
-            name: "ModelTyped",
-            spec: "CONSTANT mv\nInit == x = FALSE\nNext == x' = (mv \\in Nat)",
-            cfg: "CONSTANT mv = A_1\nINIT Init\nNEXT Next\n",
-            vars: |_| vec![(Sort::Bool, VarRepr::Bool)],
-            found: found(1, 1, Some("fault")),
-            site: Some((0, FaultKind::EvalError)),
-            prints: Some(vec![]),
-        },
     ];
     for pin in pins {
         let ran = run(
@@ -2481,6 +2487,23 @@ fn searches_stop_where_and_as_tlc_does() {
             pin.name
         );
     }
+    // a typed model value tested against Nat: TLC's evaluation error (exit 75), 1/1, which
+    // the analysis does not follow into an infinite set, so the interpreter answers
+    let ran = run(
+        "pin_ModelTyped",
+        &module(
+            "ModelTyped",
+            "CONSTANT mv\nInit == x = FALSE\nNext == x' = (mv \\in Nat)",
+        ),
+        "CONSTANT mv = A_1\nINIT Init\nNEXT Next\n",
+        |_| vec![(Sort::Bool, VarRepr::Bool)],
+        ModelPurpose::VerdictReady,
+    );
+    assert!(matches!(
+        reference(&ran).report.verdict,
+        Verdict::NextError { .. }
+    ));
+    assert_eq!(ran.core, Err(Declined::Feature));
 }
 
 #[test]
@@ -2515,15 +2538,6 @@ fn effects_and_model_values_run_as_tlc() {
             cfg: "INIT Init\nNEXT Next\nCONSTRAINT C1 C2\n",
             vars: int01,
             counts: (1, 3),
-            prints: vec![],
-        },
-        // the register Init wrote, read in the arm taken: x' = 0, so one distinct state
-        Case {
-            name: "CondRead",
-            spec: "Init == TLCSet(0, 0) /\\ x = 0\nNext == x' = IF x = 0 THEN TLCGet(0) ELSE 1",
-            cfg: "INIT Init\nNEXT Next\n",
-            vars: int01,
-            counts: (1, 2),
             prints: vec![],
         },
         // an action's universal quantifier runs its body for each member, in TLC's order
@@ -2562,10 +2576,11 @@ fn effects_and_model_values_run_as_tlc() {
             prints: vec![line("0"), line("1"), line("2"), line("3")],
         },
         // with one lazy side TLC enumerates the side it reduces first, written second here,
-        // then the lazy one, a member of both twice
+        // then the lazy one, a member of both twice; each pair prints as one integer, since
+        // a printed tuple's text is TLC's Java class's
         Case {
             name: "CupLazy",
-            spec: "Init == x = <<0, 0>>\nNext == x[2] = 0 /\\ x' \\in ({0, 1} \\X {1}) \\cup {<<3, 3>>, <<0, 1>>} /\\ PrintT(x')",
+            spec: "Init == x = <<0, 0>>\nNext == x[2] = 0 /\\ x' \\in ({0, 1} \\X {1}) \\cup {<<3, 3>>, <<0, 1>>} /\\ PrintT(10 * x'[1] + x'[2])",
             cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
             vars: |_| {
                 vec![(
@@ -2574,29 +2589,7 @@ fn effects_and_model_values_run_as_tlc() {
                 )]
             },
             counts: (4, 5),
-            prints: vec![
-                line("<<0, 1>>"),
-                line("<<3, 3>>"),
-                line("<<0, 1>>"),
-                line("<<1, 1>>"),
-            ],
-        },
-        // an untyped model value is in neither Nat nor Int
-        Case {
-            name: "ModelNat",
-            spec: "CONSTANT mv\nInit == x = FALSE\nNext == x' = (mv \\in Nat)",
-            cfg: "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
-            vars: boolean,
-            counts: (1, 2),
-            prints: vec![],
-        },
-        Case {
-            name: "ModelInt",
-            spec: "CONSTANT mv\nInit == x = FALSE\nNext == x' = (mv \\in Int)",
-            cfg: "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
-            vars: boolean,
-            counts: (1, 2),
-            prints: vec![],
+            prints: vec![line("1"), line("33"), line("1"), line("11")],
         },
         // the bound context that decides the existential comes before the failing one
         Case {
@@ -2644,6 +2637,33 @@ fn effects_and_model_values_run_as_tlc() {
         assert_eq!(prints, c.prints, "{}", c.name);
         assert_eq!(reference(&ran).report.prints, c.prints, "{}", c.name);
     }
+    // an untyped model value is in neither Nat nor Int, which TLC answers and the analysis
+    // does not follow into an infinite set
+    for set in ["Nat", "Int"] {
+        let ran = run(
+            &format!("pin_Model{set}"),
+            &format!(
+                "---- MODULE Model{set} ----\nEXTENDS Integers, TLC\nVARIABLE x\nCONSTANT mv\n\
+                 Init == x = FALSE\nNext == x' = (mv \\in {set})\n====\n"
+            ),
+            "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
+            boolean,
+            ModelPurpose::VerdictReady,
+        );
+        assert_eq!(passed(&ran), (1, 2), "{set}");
+        assert_eq!(ran.core, Err(Declined::Feature), "{set}");
+    }
+    // the register Init wrote, read in the arm taken: x' = 0, so one distinct state, but the
+    // analysis follows no TLCGet
+    let ran = run(
+        "pin_CondRead",
+        "---- MODULE CondRead ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == TLCSet(0, 0) /\\ x = 0\nNext == x' = IF x = 0 THEN TLCGet(0) ELSE 1\n====\n",
+        "INIT Init\nNEXT Next\n",
+        int01,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (1, 2));
+    assert_eq!(ran.core, Err(Declined::Effect));
     // TLC reads the register only where the taken arm uses the LET's definition (2/1, the
     // same states as above); an effectful definition is declined, not evaluated eagerly
     let ran = run(
@@ -2675,15 +2695,18 @@ fn forms_tlc_answers_by_representation_decline() {
             "PrintSet",
             "VARIABLE x\nInit == x = 1\nNext == PrintT(1..2) /\\ PrintT({1, 2}) /\\ x' = x",
             "INIT Init\nNEXT Next\n",
+            Declined::Identity,
         ),
-        // TLC fails (exit 75) applying a function with an integer domain to a model value
+        // TLC fails (exit 75) applying a function with an integer domain to a model value,
+        // an EXCEPT at a key outside the domain the analysis does not follow
         (
             "ExModel",
             "CONSTANT mv\nVARIABLE x\nInit == x = [i \\in 1..2 |-> 0]\nNext == x' = [x EXCEPT ![mv] = 1]",
             "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
+            Declined::Feature,
         ),
     ];
-    for (name, body, cfg) in cases {
+    for (name, body, cfg, declined) in cases {
         let spec = format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\n{body}\n====\n");
         let ran = run(
             &format!("pin_{name}"),
@@ -2692,7 +2715,7 @@ fn forms_tlc_answers_by_representation_decline() {
             |_| vec![(Sort::Int, int(0, 1))],
             ModelPurpose::VerdictReady,
         );
-        assert_eq!(ran.core, Err(Declined::Identity), "{name}");
+        assert_eq!(ran.core, Err(declined), "{name}");
         assert!(ran.compiled.is_none(), "{name}");
     }
 }
@@ -3122,8 +3145,9 @@ fn an_applied_function_assigns_in_next_but_not_in_init() {
 
 #[test]
 fn a_lazy_left_union_keeps_left_to_right_evaluation_and_declines_unknown_filters() {
-    // 1. A lazy left operand that faults evaluates before the reducible right operand's Print:
-    // swapping enumeration order must not evaluate the right operand first
+    // 1. A lazy left operand that faults evaluates before the reducible right operand's Print,
+    // so TLC prints nothing. The solve never finishes the union, so nothing proves how TLC
+    // holds it and the assignment from it declines to the interpreter, which answers as TLC
     let fault_left = run(
         "cup_lazy_left_fault",
         r#"---- MODULE CupLazyLeftFault ----
@@ -3148,15 +3172,13 @@ Next == x' \in ({1 \div 0} \X {1}) \cup {Print(2, <<3, 3>>)}
         "left fault stops before right prints: {:?}",
         r.report.prints
     );
-    let (found, prints) = both_printing(&fault_left);
-    assert_eq!(found.stop.as_deref(), Some("fault"));
-    assert!(
-        prints.iter().all(Vec::is_empty),
-        "compiled left fault must not run right operand Print: {prints:?}"
-    );
+    assert!(matches!(r.report.verdict, Verdict::NextError { .. }));
+    assert_eq!(fault_left.core, Err(Declined::Identity));
+    assert!(fault_left.compiled.is_none(), "nothing lowers");
 
-    // 2. A SetFilter over an unknown base (a state variable) may reduce in TLC, so unioning
-    // it with a reducible set must decline as identity-sensitive rather than assuming Lazy
+    // 2. A SetFilter over a state variable unioned with a reducible set: the analysis proves
+    // how TLC holds each operand from the states the search reaches, so the union compiles
+    // with TLC's counts (4 distinct, 13 generated; TLC 2026.11.28)
     let filter_unknown = run(
         "cup_filter_unknown",
         r#"---- MODULE CupFilterUnknown ----
@@ -3181,16 +3203,21 @@ Next == UNCHANGED s /\ x' \in {i \in s : i > 0} \cup {3}
         },
         ModelPurpose::VerdictReady,
     );
-    assert!(
-        matches!(filter_unknown.core, Err(Declined::Identity)),
-        "unknown-base filter union must decline as identity-sensitive: {:?}",
-        filter_unknown.core
+    assert_eq!(passed(&filter_unknown), (4, 13));
+    assert_eq!(
+        both(&filter_unknown),
+        Found {
+            distinct: 4,
+            generated: 13,
+            stop: None
+        }
     );
 }
 
 #[test]
 fn review_regressions_match_tlc_or_decline() {
-    // 1. Unknown-base SetFilter declines as identity-sensitive rather than testing only x
+    // 1. A SetFilter whose predicate faults on another member declines rather than testing
+    // only x: the analysis does not follow a filter whose predicate has no single value
     let const_filter = run(
         "filter_unknown_const",
         r#"---- MODULE FilterUnknownConst ----
@@ -3206,8 +3233,8 @@ Next == UNCHANGED x
         ModelPurpose::VerdictReady,
     );
     assert!(
-        matches!(const_filter.core, Err(Declined::Identity)),
-        "constant-base filter must decline as identity-sensitive: {:?}",
+        matches!(const_filter.core, Err(Declined::Feature)),
+        "constant-base filter must decline: {:?}",
         const_filter.core
     );
 
@@ -3236,8 +3263,8 @@ Next == UNCHANGED s /\ x' = (1 \in {y \in s : 1 \div y = 1})
         ModelPurpose::VerdictReady,
     );
     assert!(
-        matches!(var_filter.core, Err(Declined::Identity)),
-        "state-var-base filter must decline as identity-sensitive: {:?}",
+        matches!(var_filter.core, Err(Declined::Feature)),
+        "state-var-base filter must decline: {:?}",
         var_filter.core
     );
 
@@ -3423,11 +3450,22 @@ Next == UNCHANGED x
         |_| vec![(Sort::Bool, VarRepr::Bool)],
         ModelPurpose::VerdictReady,
     );
-    assert!(
-        matches!(empty_prod_cup.core, Err(Declined::Identity)),
-        "lazy cup membership must decline as identity-sensitive: {:?}",
-        empty_prod_cup.core
+    // TLC keeps the union lazily and asks the product first, which fails on the non-tuple
+    // (0 states generated; TLC 2026.11.28); the analysis proves the union lazy, so the
+    // specialized Init faults there too, and the lowering leaves an Init that stops with an
+    // error to the interpreter
+    assert!(matches!(
+        reference(&empty_prod_cup).report.verdict,
+        Verdict::InitError { .. }
+    ));
+    assert_eq!(
+        empty_prod_cup.core.as_ref().map(|c| c.fault_labels.len()),
+        Ok(1)
     );
+    assert!(matches!(
+        empty_prod_cup.compiled,
+        Some(Err(Declined::Feature))
+    ));
 
     // 6. Static Seq and Function indexed by dynamic key pass verify_core and match TLC
     let static_seq_idx = run(
@@ -3464,15 +3502,18 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
     assert_eq!(found.stop, None);
     assert_eq!((found.distinct, found.generated), (2, 3));
 
-    // 7. Empty-domain Rep::Fun Apply and Except lower cleanly without indexing length-0 array
-    for (name, next_body) in [
+    // 7. Empty-domain Rep::Fun Apply lowers cleanly without indexing a length-0 array; the
+    // analysis does not follow an EXCEPT at a key outside the domain, which declines
+    for (name, next_body, declined) in [
         (
             "empty_fun_apply",
             "UNCHANGED f /\\ x' = IF x \\in DOMAIN f THEN f[x] ELSE 0",
+            None,
         ),
         (
             "empty_fun_except",
             "f' = [f EXCEPT ![x] = 0] /\\ UNCHANGED x",
+            Some(Declined::Feature),
         ),
     ] {
         let spec = format!(
@@ -3500,6 +3541,11 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
             },
             ModelPurpose::VerdictReady,
         );
+        assert_eq!(passed(&ran), (1, 2), "{name}");
+        if let Some(declined) = declined {
+            assert_eq!(ran.core.err(), Some(declined), "{name}");
+            continue;
+        }
         let found = both(&ran);
         assert_eq!(found.stop, None, "{name}");
         assert_eq!((found.distinct, found.generated), (1, 2), "{name}");
@@ -3534,7 +3580,9 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
     );
 
     // 8. SetOfTuplesValue.member on static functions: all-integer domains return FALSE,
-    // non-integer keys raise EvalError (TLC jar verified)
+    // non-integer keys raise EvalError (TLC jar verified). The analysis declines comparing a
+    // function with a set of tuples, whose answer depends on which TLC makes the receiver,
+    // so the interpreter answers both
     let int_key_product = run(
         "int_key_product_member",
         r#"---- MODULE IntKeyProduct ----
@@ -3548,9 +3596,8 @@ Next == x' = IF ((2 :> 1) \in ({1, 2} \X {1})) \/ ([i \in 2..3 |-> 0] \in ({1} \
         |_| vec![(Sort::Int, int(0, 1))],
         ModelPurpose::VerdictReady,
     );
-    let found = both(&int_key_product);
-    assert_eq!(found.stop, None);
-    assert_eq!((found.distinct, found.generated), (1, 2));
+    assert_eq!(passed(&int_key_product), (1, 2));
+    assert_eq!(int_key_product.core.err(), Some(Declined::Identity));
 
     let str_key_product = run(
         "str_key_product_member",
@@ -3565,12 +3612,14 @@ Next == x' = IF ("a" :> 1) \in ({1} \X {1}) THEN 1 ELSE 0
         |_| vec![(Sort::Int, int(0, 1))],
         ModelPurpose::VerdictReady,
     );
-    let found = both(&str_key_product);
-    assert_eq!(
-        found.stop.as_deref(),
-        Some("fault"),
+    assert!(
+        matches!(
+            reference(&str_key_product).report.verdict,
+            Verdict::NextError { .. }
+        ),
         "expected EvalError on non-integer function key"
     );
+    assert_eq!(str_key_product.core.err(), Some(Declined::Identity));
 }
 
 const WATCHED: &str = r#"---- MODULE Watched ----

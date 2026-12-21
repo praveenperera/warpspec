@@ -557,6 +557,14 @@ impl Layout {
         Some(Ordering::Equal)
     }
 
+    fn ordered_set(&self, values: Vec<Val>) -> Decoded<Val> {
+        if values.windows(2).all(|v| self.compare(&v[0], &v[1]) == Some(Ordering::Less)) {
+            Ok(Val::Set(values))
+        } else {
+            Err(DecodeError::MemberOrder)
+        }
+    }
+
     fn lay(&self, s: &[u64], lay: &Lay, h: Resolver<'_>) -> Decoded<Val> {
         match lay {
             Lay::Leaf { at, ty } => self.ty(ty, Self::leaf(s, at), h),
@@ -598,7 +606,7 @@ impl Layout {
                     zero(raw & !mask)?;
                     out.push(self.ty(ty, Self::member_bits(key, raw), h)?);
                 }
-                Ok(Val::Set(out))
+                self.ordered_set(out)
             }
             Lay::Sequence { len, elems } | Lay::Members { count: len, elems } => {
                 let n = count(Self::leaf(s, len), elems.len())?;
@@ -611,13 +619,8 @@ impl Layout {
                     .collect::<Decoded<Vec<_>>>()?;
                 if matches!(lay, Lay::Sequence { .. }) {
                     Ok(Val::Seq(values))
-                } else if values
-                    .windows(2)
-                    .all(|v| self.compare(&v[0], &v[1]) == Some(Ordering::Less))
-                {
-                    Ok(Val::Set(values))
                 } else {
-                    Err(DecodeError::MemberOrder)
+                    self.ordered_set(values)
                 }
             }
             Lay::Map(m) => m.decode(|x| self.lay(s, x, h)),

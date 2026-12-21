@@ -6,8 +6,8 @@ pub use warpspec_tlc_value::{
     Budget, Cancel, Cutoff, Dom, Items, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet, Listed,
     Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
     definitely_non_enumerable, eq, failed_filter_error, fingerprinted, fun_sorted,
-    holds_unlisted_union, is_empty_reducible, is_reducible, is_unlisted, lazy_len, materialize,
-    member, model_type, same, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size,
+    holds_unlisted_union, is_empty_reducible, is_reducible, is_unlisted, lazy_len, member,
+    model_type, same, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size, to_set_enum,
     union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_value::LIST_LIMIT;

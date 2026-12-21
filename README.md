@@ -130,7 +130,7 @@ See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, pl
 
 ## Limits
 
-The compiler can loop over packed and sparse sets for bounded quantifiers such as `\A x, y \in s : x + y <= limit`. Packed sets can contain functions with a shared domain, including functions inside records and tuples, if each member fits in one word. This keeps the generated code small even when the search visits many pairs. If the code size limit forces a set into CPU storage, `--gpu-report` gives the `--max-code-mb` value that keeps it packed.
+A set can have more than 64 members. A sparse set such as `{1, 1000000}` stores the two members in TLC order. A filter can reduce a larger temporary before storage. For example, `--set-cap 2` lets the compiled search keep a sparse set of two members. When the compiler proves how large a set variable can get, that bound sizes the state, as proven bounds do for `--int-bits` and `--seq-words`. With `--no-auto-widen`, `--set-cap` then limits the sets the search keeps: if a kept sparse set needs more space, the check stops before the search and names the variable, and a constraint can still discard a larger candidate after the checker tests its invariants. When no bound is proven, the state holds exactly `--set-cap` members, so any candidate past it, even one a constraint would discard, stops the check with an encoding overflow.
 
 Every variable needs a finite type, either from a `TypeOK`-style invariant or inferred from `Init` and `Next`. Anything outside the supported subset stops with an error instead of returning a wrong result. Checkpointing, coverage, and TLC runtime operators run on the CPU.
 

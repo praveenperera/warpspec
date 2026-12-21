@@ -161,6 +161,7 @@ fn publish(
                 let kind = match limit {
                     EncodingLimit::Integer { .. } => "int",
                     EncodingLimit::Sequence { .. } => "seq_len",
+                    EncodingLimit::Set { .. } => "set_cap",
                 };
                 out["error"]["kind"] = json!("encoding_overflow");
                 out["error"]["invariant"] = Value::Null;

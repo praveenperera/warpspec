@@ -221,18 +221,28 @@ fn effect_scan_bounds_unused_arguments_of_a_lazy_filter() {
         }
         let snap = frozen(&format!("{body}Next == /\\ F{n}(x) = {{}} /\\ x' = x"), "");
         let input = snap.compiler_input(VERDICT).unwrap();
-        let result = compile(&input, CompileOptions::default());
-        if n == 4 {
-            let package = result.unwrap();
-            let jit = CompiledModel::compile(package.lir().unwrap()).unwrap();
-            let mut buf = StateBuf::new(1);
-            assert_eq!(jit.successors(&[0], &mut buf), 1);
-            assert_eq!(buf.states().collect::<Vec<_>>(), [&[0]]);
-        } else {
-            assert!(matches!(
-                result,
-                Err(LowerError::Declined(DeclineReason::Expansion(_)))
-            ));
-        }
+        // over an empty lazy base the predicate is never evaluated, so the unused argument is
+        // never unfolded exponentially
+        let package = compile(&input, CompileOptions::default()).unwrap();
+        let jit = CompiledModel::compile(package.lir().unwrap()).unwrap();
+        let mut buf = StateBuf::new(1);
+        assert_eq!(jit.successors(&[0], &mut buf), 1);
+        assert_eq!(buf.states().collect::<Vec<_>>(), [&[0]]);
     }
+    // over a non-empty lazy base a predicate with effects still declines
+    let snap = frozen(
+        "Init == x = 0\nNext == /\\ {w \\in [{1} -> {1}] : PrintT(1)} = {} /\\ x' = x",
+        "",
+    );
+    let input = snap.compiler_input(VERDICT).unwrap();
+    let result = compile(&input, CompileOptions::default());
+    assert!(
+        matches!(
+            result,
+            Err(LowerError::Declined(
+                DeclineReason::UnsupportedEffect { .. } | DeclineReason::UnsupportedFeature { .. }
+            ))
+        ),
+        "expected decline on effectful non-empty lazy filter, got {result:?}"
+    );
 }

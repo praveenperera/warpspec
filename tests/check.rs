@@ -1983,27 +1983,50 @@ fn sparse_set_past_its_constraint_room_is_checked_then_pruned() {
 /// whichever backend decodes them
 #[test]
 fn sparse_trace_decodes_alike_on_every_cpu_backend() {
-    let traces: Vec<Value> = ["jit", "rustc"]
+    let traces: Vec<Value> = ["interp", "jit", "rustc", "auto"]
         .into_iter()
         .map(|backend| {
-            let v = json(&run(&[
+            let out = run(&[
                 "check",
                 "specs/regress/SparseNested.tla",
                 "specs/regress/SparseNestedTrace.cfg",
                 "--cpu",
+                "--threads",
+                "1",
                 "--cpu-backend",
                 backend,
                 "--json",
-            ]));
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
             assert_eq!(v["result"], "violation", "{backend}: {v}");
-            assert_eq!(v["cpu_backend"], backend, "{v}");
+            assert_eq!(v["violation"]["property"], "Short");
+            assert_eq!(counts(&v), (5, 5, 2));
+            if backend != "auto" {
+                assert_eq!(v["cpu_backend"], backend, "{v}");
+            }
             v["trace"].clone()
         })
         .collect();
     let states = traces[0].as_array().expect("a trace");
     assert_eq!(states.len(), 2, "{}", traces[0]);
-    assert!(traces[0].to_string().contains("<<"), "{}", traces[0]);
-    assert_eq!(traces[1], traces[0], "rustc");
+    assert_eq!(
+        states[0]["tla"]["pieces"],
+        "{{<<2, 2>>}, {<<0, 0>>, <<0, 1>>}}"
+    );
+    assert_eq!(states[1]["action"], "Take");
+    assert_eq!(states[1]["tla"]["pieces"], "{{<<0, 0>>, <<0, 1>>}}");
+    assert_eq!(
+        states[1]["vars"]["msgs"],
+        serde_json::json!([
+            {"type":"a","bal":1},
+            {"type":"b","bal":1,"val":[2],"acc":7},
+            {"type":"b","bal":2,"val":[1,3],"acc":101}
+        ])
+    );
+    for trace in &traces[1..] {
+        assert_eq!(trace, &traces[0]);
+    }
 }
 
 #[test]

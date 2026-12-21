@@ -6,22 +6,26 @@
 //!   before it reuses it), and checked to be enumerable before the next is evaluated, as TLC's
 //!   `ContextEnumerator` does; its contexts run with the first bound varying fastest, and a
 //!   tuple bound is destructured only when its context is reached.
-//! - `x' \in S` assigns the members of S in the order TLC's `elements()` gives them: a union
-//!   of two reducible sets normalizes as any set does, one with a single reducible side puts
-//!   that side first (repeats included), and one with two lazy sides keeps written order,
-//!   while a quantifier ranges over the normalized set.
+//! - `x' \in S` assigns the members of S in the order TLC's `elements()` gives them, as the
+//!   analysis's [`SetFacts`] say TLC holds S: a set TLC reduces enumerates normalized; a lazy
+//!   union puts its reducible side first (repeats included) or keeps written order; a lazy
+//!   `\cap`, `\` or filter enumerates the set it narrows, repeats included, keeping the members
+//!   its test admits; a quantifier ranges over the normalized set
 //! - Membership in `Nat`, `Int`, an interval, `SUBSET`, a function set, a record set or a
 //!   filter evaluates the set's parts once, eagerly, and then tests the member against them,
-//!   so a range or a field set with effects runs once; a filter over a set TLC reduces (an
-//!   enumeration, an interval, a map, or a filter of one) is computed whole first, one over
-//!   any other set tests the member alone
+//!   so a range or a field set with effects runs once. A record set walks the candidate's
+//!   fields beside its own in their names' rank order ([`RankedFields::lockstep`]), and a lazy
+//!   union tests its operands in written order; a filter over a set TLC reduces is computed
+//!   whole first, one over any other set tests the member alone
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::evaluation::Entry;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Node, OpError, Reader, ops};
+use warpspec_sema::evaluation::{Entry, Startup};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId};
+use warpspec_value::canon::{
+    CanonValue, Lockstep, Node, OpError, RankedFields, Reader, WalkEnd, ops,
+};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::value::Demand;
@@ -29,9 +33,13 @@ use super::{
     Halt, MAX_UNROLL, R, Spec, St, members, model_member, sorts, static_bool, too_large,
     unsupported,
 };
-use crate::pipeline::analysis::{Application, OperatorCall};
+use crate::pipeline::analysis::{
+    Application, Count, LazyForm, Listing, MemberShape, OperatorCall, SetClass, ShapeFrames,
+    UnionOrder, member_shape,
+};
 use crate::pipeline::core_ir::{
-    Bound as PlanBound, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, IterPlan, Sort,
+    Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, End, IterPlan, SetExpr,
+    SetOp, SetSource, Sort, Stmt,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -41,6 +49,8 @@ pub(super) enum Stream {
     Static(Vec<CanonValue>),
     /// A set known only at run time, whose members a loop visits in TLC's order
     Dynamic(CoreVal),
+    /// A lazy union enumerates its two streams without deduplicating their overlap
+    Concat(Box<[Stream; 2]>),
 }
 
 /// `env` with one frame per element of `frames`, in order
@@ -48,16 +58,24 @@ pub(super) fn push_frames<'a>(env: &Env<'a>, frames: Vec<Vec<Bound<'a>>>) -> Env
     frames.into_iter().fold(env.clone(), |en, f| push(&en, f))
 }
 
-/// How TLC holds the value a set expression evaluates to, which decides whether a filter over
-/// it is computed whole or tested one member at a time
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Class {
-    /// An enumeration or interval (TLC's `Reducible` values): a filter over it is computed
-    Reducible,
-    /// A set TLC keeps lazily: a filter over it tests each member alone
-    Lazy,
-    /// A value whose form depends on how it was built (a variable, a constant)
-    Unknown,
+/// The frames a membership shape's sets are specialized in: a LET definition of no arguments
+/// and an argument passed unevaluated are aliases the shape follows; a value is not
+impl<'a> ShapeFrames<'a> for Env<'a> {
+    fn global() -> Self {
+        None
+    }
+
+    fn let_group(&self, g: &'a LetGroup) -> Self {
+        let_frame(g, self)
+    }
+
+    fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
+        match lookup(self, slot)? {
+            (Bound::Lazy(x, xenv), _) => Some((x, xenv)),
+            (Bound::Let(def), at) => def.params.is_empty().then_some((&def.body, at)),
+            (Bound::Op(_) | Bound::Val(_), _) => None,
+        }
+    }
 }
 
 /// A set as membership tests it, its parts evaluated
@@ -69,7 +87,10 @@ enum SetVal<'a> {
     Interval(CoreVal, CoreVal),
     Subset(Box<SetVal<'a>>),
     FuncSet(Box<SetVal<'a>>, Box<SetVal<'a>>),
-    RecordSet(Vec<(CanonValue, SetVal<'a>)>),
+    /// `[a : S, b : T, ...]`, its field sets in their names' rank order
+    RecordSet(RankedFields<SetVal<'a>>),
+    /// A union TLC keeps lazily, which tests its operands in written order
+    Union(Vec<SetVal<'a>>),
     Product(Vec<SetVal<'a>>),
     /// `{x \in base : pred}` over a proven lazy base, tested one member at a time
     Filter {
@@ -77,6 +98,16 @@ enum SetVal<'a> {
         pred: &'a Expr,
         env: Env<'a>,
     },
+}
+
+/// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
+enum Keep<'a> {
+    /// The members of this set
+    In(SetVal<'a>),
+    /// The members outside this set
+    Out(SetVal<'a>),
+    /// The members this bound's predicate holds for
+    Pred(&'a Bind, &'a Expr, Env<'a>),
 }
 
 impl<'a> Spec<'a> {
@@ -123,6 +154,7 @@ impl<'a> Spec<'a> {
                 | Sort::Model
                 | Sort::Seq(_)
                 | Sort::Tuple(_)
+                | Sort::Variants(_)
                 | Sort::Record(_)
                 | Sort::Function { .. },
             ) => self.fail(
@@ -216,6 +248,17 @@ impl<'a> Spec<'a> {
 
     /// The members `x' \in e` assigns, in TLC's order
     pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
+        self.charge(1)?;
+        if let Some(op) = self.shared_repeats(e, env, 32)? {
+            return Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                op: Some(op),
+                expr: Some(e.id()),
+                why: "walking a constant definition whose set may repeat members: TLC shares \
+                      the value and meets each repeat only until some operation builds it in \
+                      place"
+                    .into(),
+            }));
+        }
         let Some((e, source)) = self.set_source(e, env, 32)? else {
             return unsupported("an assignment through deeply nested set definitions");
         };
@@ -230,92 +273,369 @@ impl<'a> Spec<'a> {
             let (body, inner) = self.call_frame(&Callable::Global(*op), args, env)?;
             return self.unfold(|s| s.stream(body, &inner, st));
         }
+        let class = self.set_facts(e).class;
         if let ExprKind::Builtin(BuiltinId::BigUnion, args) = &e.kind
             && let [arg] = args.as_slice()
         {
-            match self.big_union_class(arg, env)? {
-                Class::Reducible => return self.whole_stream(e, env, st),
-                Class::Unknown => return unsupported("UNION with unknown enumeration order"),
-                Class::Lazy => {
-                    // normalize the outer set once, but keep overlaps between its members
-                    let Stream::Static(sets) = self.whole_stream(arg, env, st)? else {
-                        return unsupported("UNION known only at run time");
-                    };
-                    let mut out = Vec::new();
-                    for set in sets {
-                        let Some(xs) = members(&set) else {
-                            return unsupported("a non-set member of UNION");
-                        };
-                        out.extend(xs);
-                        if out.len() > MAX_UNROLL {
-                            return too_large("UNION", Some(out.len()), id);
-                        }
-                    }
-                    return Ok(Stream::Static(out));
-                }
-            }
+            return self.flatten_stream(e, arg, class, env, st);
         }
         if let ExprKind::Builtin(BuiltinId::Union, args) = &e.kind
             && let [a, b] = args.as_slice()
         {
-            // TLC evaluates `\cup`'s left operand before its right, then asks the first side
-            // that reduces to take the other: two that reduce make one normalized set; one
-            // that reduces goes first in a lazy union (duplicates included); neither keeps
-            // written order
-            let swapped = match (self.class(a, env)?, self.class(b, env)?) {
-                (Class::Reducible, Class::Reducible) => return self.whole_stream(e, env, st),
-                (Class::Reducible | Class::Lazy, Class::Lazy) => false,
-                (Class::Lazy, Class::Reducible) => {
-                    if self.has_effects(a, env)? {
-                        return Err(Halt::Decline(DeclineReason::IdentitySensitive {
-                            op: None,
-                            expr: id,
-                            why: "an assignment from a union whose lazy left operand has effects \
-                                  that may interleave with enumerating the right operand"
-                                .into(),
-                        }));
-                    }
-                    true
-                }
-                (Class::Unknown, Class::Reducible | Class::Lazy | Class::Unknown)
-                | (Class::Reducible | Class::Lazy, Class::Unknown) => {
-                    return Err(Halt::Decline(DeclineReason::IdentitySensitive {
-                        op: None,
-                        expr: id,
-                        why: "an assignment from a union whose side TLC may or may not hold \
-                              reduced, which decides the order it enumerates"
-                            .into(),
-                    }));
-                }
+            return self.union_stream(e, [a, b], class, env, st);
+        }
+        if let ExprKind::Builtin(op @ (BuiltinId::Intersect | BuiltinId::SetMinus), args) = &e.kind
+            && let [a, b] = args.as_slice()
+        {
+            if !self.narrows_lazily(e, a, class, env)? {
+                return self.whole_stream(e, env, st);
+            }
+            // each member of `a` is tested in `b` canonically
+            if self.set_facts(a).deep_unordered
+                && self.tests_subsets(&member_shape(self.input, b, env.clone()))
+            {
+                return unordered_powerset(id);
+            }
+            let base = self.stream(a, env, st)?;
+            let s = self.set_val(b, env, st)?;
+            let keep = if *op == BuiltinId::SetMinus {
+                Keep::Out(s)
+            } else {
+                Keep::In(s)
             };
-            let x = self.stream(a, env, st)?;
-            let y = self.stream(b, env, st)?;
-            return match (x, y) {
-                (Stream::Static(mut p), Stream::Static(mut q)) => {
-                    let out = if swapped {
-                        q.extend(p);
-                        q
-                    } else {
-                        p.extend(q);
-                        p
-                    };
-                    if out.len() > MAX_UNROLL {
-                        return too_large("a union", Some(out.len()), id);
-                    }
-                    Ok(Stream::Static(out))
-                }
-                (
-                    Stream::Static(_) | Stream::Dynamic(_),
-                    Stream::Static(_) | Stream::Dynamic(_),
-                ) => unsupported("an assignment from a union known only at run time"),
-            };
+            return self.kept_stream(base, &keep, st, id);
+        }
+        if let ExprKind::SetFilter(b, p) = &e.kind {
+            if !self.narrows_lazily(e, &b.set, class, env)? {
+                return self.whole_stream(e, env, st);
+            }
+            let base = self.stream(&b.set, env, st)?;
+            if !matches!(&base, Stream::Static(xs) if xs.is_empty()) && self.has_effects(p)? {
+                return unsupported("a filter with effects TLC runs as it enumerates a lazy set");
+            }
+            return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
         }
         self.whole_stream(e, env, st)
+    }
+
+    /// `UNION arg`: flattened and normalized where TLC flattens it at once; kept lazily over
+    /// a normalized enumeration of intervals, each interval's members in order, repeats
+    /// between them included
+    fn flatten_stream(
+        &mut self,
+        e: &'a Expr,
+        arg: &'a Expr,
+        class: SetClass,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Stream> {
+        let id = Some(e.id());
+        let outer = self.set_facts(arg);
+        match class.reduces() {
+            Some(true) => return self.whole_stream(e, env, st),
+            Some(false)
+                if outer.class == SetClass::Enumerated
+                    && outer.members.class == SetClass::Interval => {}
+            Some(false) | None => return unsupported("UNION with unknown enumeration order"),
+        }
+        // normalize the outer set once, but keep overlaps between its members
+        let Stream::Static(sets) = self.whole_stream(arg, env, st)? else {
+            return unsupported("UNION known only at run time");
+        };
+        let mut out = Vec::new();
+        for set in sets {
+            let Some(xs) = members(&set) else {
+                return unsupported("a non-set member of UNION");
+            };
+            out.extend(xs);
+            if out.len() > MAX_UNROLL {
+                return too_large("UNION", Some(out.len()), id);
+            }
+        }
+        Ok(Stream::Static(out))
+    }
+
+    /// `a \cup b`: TLC evaluates the left operand before the right, then asks the first side
+    /// that reduces to take the other: two that reduce make one normalized set; one that
+    /// reduces goes first in a lazy union (duplicates included); neither keeps written order
+    fn union_stream(
+        &mut self,
+        e: &'a Expr,
+        [a, b]: [&'a Expr; 2],
+        class: SetClass,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Stream> {
+        let id = Some(e.id());
+        let identity = |why: &str| {
+            Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: id,
+                why: why.into(),
+            }))
+        };
+        match class.reduces() {
+            Some(true) => return self.whole_stream(e, env, st),
+            Some(false) => {}
+            None => {
+                return identity(
+                    "an assignment from a union TLC may or may not keep lazily, which decides \
+                     whether it enumerates repeats",
+                );
+            }
+        }
+        let swapped = match (
+            self.set_facts(a).class.reduces(),
+            self.set_facts(b).class.reduces(),
+        ) {
+            (Some(true) | Some(false), Some(false)) => false,
+            (Some(false), Some(true)) => {
+                if self.has_effects(a)? {
+                    return identity(
+                        "an assignment from a union whose lazy left operand has effects that \
+                         may interleave with enumerating the right operand",
+                    );
+                }
+                true
+            }
+            (None, Some(true) | Some(false) | None)
+            | (Some(true) | Some(false), None)
+            | (Some(true), Some(true)) => {
+                return identity(
+                    "an assignment from a union whose side TLC may or may not hold reduced, \
+                     which decides the order it enumerates",
+                );
+            }
+        };
+        let x = self.stream(a, env, st)?;
+        let y = self.stream(b, env, st)?;
+        match if swapped { (y, x) } else { (x, y) } {
+            (Stream::Static(mut p), Stream::Static(q)) => {
+                p.extend(q);
+                if p.len() > MAX_UNROLL {
+                    return too_large("a union", Some(p.len()), id);
+                }
+                Ok(Stream::Static(p))
+            }
+            (first, second) => Ok(Stream::Concat(Box::new([first, second]))),
+        }
+    }
+
+    /// Whether `e`, a `\cap`, `\` or filter of the enumerated operand `base`, must enumerate
+    /// `base`'s own stream: TLC keeps it lazily and `base` may repeat members. Where `base`
+    /// enumerates distinct members, or TLC computes `e`, it enumerates normalized either way
+    fn narrows_lazily(
+        &mut self,
+        e: &'a Expr,
+        base: &'a Expr,
+        class: SetClass,
+        env: &Env<'a>,
+    ) -> R<bool> {
+        if class.reduces() == Some(true) || self.enumerates_distinct(base, env, 32)? {
+            return Ok(false);
+        }
+        match class.reduces() {
+            Some(false) => Ok(true),
+            Some(true) | None => Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: Some(e.id()),
+                why: "an assignment from a set TLC may or may not keep lazily over a set that \
+                      repeats members, which decides whether it enumerates the repeats"
+                    .into(),
+            })),
+        }
+    }
+
+    /// Whether TLC lists the set `e` evaluates to in canonical order, each member once
+    /// ([`Listing::Canonical`])
+    fn lists_canonically(&mut self, e: &'a Expr, env: &Env<'a>) -> R<bool> {
+        Ok(self
+            .set_source(e, env, 32)?
+            .is_some_and(|(e, _)| self.set_facts(e).listing == Listing::Canonical))
+    }
+
+    /// Whether enumerating the set `e` evaluates to yields each member once: TLC normalizes
+    /// an enumeration before it enumerates it ([`Listing::Canonical`]); a lazy union does
+    /// not, nor a lazy `\cap`, `\` or filter of a set that repeats members, and a set whose
+    /// listing depends on what TLC did to it since it was built is not known to
+    pub(super) fn enumerates_distinct(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> R<bool> {
+        let Some(next) = depth.checked_sub(1) else {
+            return Ok(false);
+        };
+        let Some((e, env)) = self.set_source(e, env, 32)? else {
+            return Ok(false);
+        };
+        let facts = self.set_facts(e);
+        if facts.listing == Listing::Canonical {
+            return Ok(true);
+        }
+        match facts.class {
+            SetClass::Enumerated | SetClass::Interval | SetClass::Lazy(LazyForm::Subset) => {
+                return Ok(true);
+            }
+            // TLC walks each field set, factor or range as it enumerates, repeats included
+            SetClass::Lazy(LazyForm::RecordProduct | LazyForm::FunctionSet | LazyForm::Product) => {
+                let parts: Vec<&'a Expr> = match &e.kind {
+                    ExprKind::RecordSet(fields) => fields.iter().map(|(_, x)| x).collect(),
+                    ExprKind::Product(xs) => xs.iter().collect(),
+                    ExprKind::FuncSet(a, b) => vec![&**a, &**b],
+                    ExprKind::Lit(_)
+                    | ExprKind::Const(_)
+                    | ExprKind::EvalError(_)
+                    | ExprKind::Unsupported(_)
+                    | ExprKind::Local(_)
+                    | ExprKind::Label(_)
+                    | ExprKind::Var(_)
+                    | ExprKind::Primed(_)
+                    | ExprKind::Prime(_)
+                    | ExprKind::Fresh(_)
+                    | ExprKind::Call(..)
+                    | ExprKind::CallLocal(..)
+                    | ExprKind::Lambda(_)
+                    | ExprKind::OpRef(_)
+                    | ExprKind::Builtin(..)
+                    | ExprKind::And(_)
+                    | ExprKind::Or(_)
+                    | ExprKind::Not(_)
+                    | ExprKind::Implies(..)
+                    | ExprKind::Equiv(..)
+                    | ExprKind::Eq(..)
+                    | ExprKind::Neq(..)
+                    | ExprKind::In(..)
+                    | ExprKind::NotIn(..)
+                    | ExprKind::If(..)
+                    | ExprKind::Case(..)
+                    | ExprKind::Let(..)
+                    | ExprKind::Quant(..)
+                    | ExprKind::Choose(..)
+                    | ExprKind::SetEnum(_)
+                    | ExprKind::SetFilter(..)
+                    | ExprKind::SetMap(..)
+                    | ExprKind::FuncCons(..)
+                    | ExprKind::Record(_)
+                    | ExprKind::Except(..)
+                    | ExprKind::App(..)
+                    | ExprKind::Field(..)
+                    | ExprKind::Tuple(_)
+                    | ExprKind::Unchanged(_)
+                    | ExprKind::SquareAct(..)
+                    | ExprKind::AngleAct(..)
+                    | ExprKind::Compose(..)
+                    | ExprKind::Enabled(_)
+                    | ExprKind::Temporal(..) => return Ok(false),
+                };
+                for part in parts {
+                    if !self.enumerates_distinct(part, &env, next)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            SetClass::Lazy(LazyForm::Union | LazyForm::Flatten | LazyForm::Infinite) => {
+                return Ok(false);
+            }
+            SetClass::Lazy(LazyForm::Intersect | LazyForm::Difference | LazyForm::Filter)
+            | SetClass::Unknown => {}
+        }
+        // TLC enumerates a lazy `\cap` or `\` by its left operand and a filter by its base,
+        // and computes them normalized otherwise
+        if let ExprKind::Builtin(BuiltinId::Intersect | BuiltinId::SetMinus, args) = &e.kind
+            && let [a, _] = args.as_slice()
+        {
+            return self.enumerates_distinct(a, &env, next);
+        }
+        if let ExprKind::SetFilter(b, _) = &e.kind {
+            return self.enumerates_distinct(&b.set, &env, next);
+        }
+        Ok(false)
+    }
+
+    /// The members of `base` that `keep` admits, in `base`'s order, repeats included. Each
+    /// test runs as TLC runs it while it enumerates the lazy set, so only a test this pass
+    /// decides with no statement left to run is admitted
+    fn kept_stream(
+        &mut self,
+        base: Stream,
+        keep: &Keep<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Stream> {
+        let Stream::Static(ms) = base else {
+            return unsupported("a lazy set narrowed as it enumerates members known at run time");
+        };
+        let mut out = Vec::with_capacity(ms.len());
+        for m in ms {
+            self.b.open();
+            let r = self.keeps(&m, keep, st, id);
+            let stmts = self.b.close();
+            match r {
+                Ok(v) => match static_bool(&v) {
+                    Some(kept) if stmts.is_empty() => {
+                        if kept {
+                            out.push(m);
+                        }
+                    }
+                    Some(_) | None => {
+                        return unsupported(
+                            "a lazy set whose member test runs as it enumerates, known only at \
+                             run time",
+                        );
+                    }
+                },
+                Err(Halt::Fails(_)) => {
+                    return unsupported("a lazy set whose member test fails as it enumerates");
+                }
+                Err(h @ Halt::Decline(_)) => return Err(h),
+            }
+        }
+        Ok(Stream::Static(out))
+    }
+
+    fn keeps(
+        &mut self,
+        m: &CanonValue,
+        keep: &Keep<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let x = CoreVal::Static(m.clone());
+        match keep {
+            Keep::In(s) => self.member(x, s, st, id),
+            Keep::Out(s) => {
+                let v = self.member(x, s, st, id)?;
+                Ok(self.not(v))
+            }
+            Keep::Pred(b, p, env) => {
+                let frames =
+                    self.bind_frames(std::slice::from_ref(*b), std::slice::from_ref(m), id)?;
+                let benv = push_frames(env, frames);
+                self.truth(p, &benv, st, "a set filter's predicate")
+            }
+        }
     }
 
     /// The members of the set `e` evaluates to, in the order TLC enumerates a normalized set
     fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
         let id = Some(e.id());
+        // a set taken out of another value, such as a field or a chosen member, is walked as
+        // its operation left it, a lazy union's repeats included
+        if let Some(facts) = self.facts_at(id)
+            && facts.class != SetClass::Lazy(LazyForm::Infinite)
+            && !self.enumerates_distinct(e, env, 32)?
+        {
+            return Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: id,
+                why: "an assignment from a set TLC may hold unbuilt, which it enumerates with \
+                      repeats"
+                    .into(),
+            }));
+        }
         let v = self.value_by(e, env, st, Demand::Assignment)?;
         match self.enumerable(v, id)? {
             CoreVal::Static(c) => {
@@ -327,6 +647,46 @@ impl<'a> Spec<'a> {
             }
             v @ CoreVal::Dynamic(..) => Ok(Stream::Dynamic(v)),
         }
+    }
+
+    /// The constant definition a walk of `e` reaches through the wrappers [`Spec::set_source`]
+    /// follows, where its value may enumerate repeats. TLC computes such a definition once and
+    /// shares its value, and any use that converts it in place (`Cardinality`, an equality, a
+    /// fingerprint, a listing elsewhere in the spec) makes every later walk meet each member
+    /// once, which the compiled walk cannot follow; a LET definition is computed again at each
+    /// use, so no use builds another's value
+    fn shared_repeats(&mut self, e: &'a Expr, env: &Env<'a>, depth: usize) -> R<Option<OpId>> {
+        let Some(next) = depth.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.charge(1)?;
+        if let ExprKind::Label(x) = &e.kind {
+            return self.shared_repeats(x, env, next);
+        }
+        if let ExprKind::Let(g, body) = &e.kind {
+            return self.shared_repeats(body, &let_frame(g, env), next);
+        }
+        if let ExprKind::Local(slot) = &e.kind {
+            return match lookup(env, *slot) {
+                Some((Bound::Lazy(x, xenv), _)) => self.shared_repeats(x, &xenv, next),
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.shared_repeats(&def.body, &at, next)
+                }
+                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => Ok(None),
+            };
+        }
+        if let ExprKind::Call(op, args) = &e.kind
+            && args.is_empty()
+        {
+            let def = &self.input.program.ops[*op];
+            if def.startup == Startup::Value && !self.enumerates_distinct(e, env, 32)? {
+                return Ok(Some(*op));
+            }
+            if def.params.is_empty() && !def.rec_fn {
+                return self.shared_repeats(&def.body, &None, next);
+            }
+        }
+        Ok(None)
     }
 
     /// Follow transparent wrappers before deciding how TLC enumerates a set
@@ -346,7 +706,8 @@ impl<'a> Spec<'a> {
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(x, xenv), _)) => self.set_source(x, &xenv, next),
                 Some((Bound::Let(def), at))
-                    if def.params.is_empty() && !self.has_effects(&def.body, &at)? =>
+                    if def.params.is_empty()
+                        && matches!(self.has_effects(&def.body), Ok(false)) =>
                 {
                     self.set_source(&def.body, &at, next)
                 }
@@ -356,7 +717,7 @@ impl<'a> Spec<'a> {
             },
             ExprKind::Call(op, args) if args.is_empty() => {
                 let def = &self.input.program.ops[*op];
-                if def.params.is_empty() && !def.rec_fn && !self.has_effects(&def.body, &None)? {
+                if def.params.is_empty() && !def.rec_fn && self.op_has_effects(*op) == Some(false) {
                     self.set_source(&def.body, &None, next)
                 } else {
                     Ok(Some((e, env.clone())))
@@ -409,26 +770,220 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Only an enumeration of enumerations is flattened eagerly by UnionValue.union
-    fn big_union_class(&mut self, arg: &'a Expr, env: &Env<'a>) -> R<Class> {
-        let Some((outer, at)) = self.set_source(arg, env, 32)? else {
-            return Ok(Class::Unknown);
+    /// Bind a bounded producer independently of any state variable that uses it
+    pub(super) fn produce(
+        &mut self,
+        source: SetSource,
+        sort: Sort,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        // the solver sees intermediates even where a filter or constraint narrows storage, and
+        // a set it never evaluated has no room: its producer declines rather than guess one
+        let room = || {
+            self.built(id).map(|f| match f.distinct {
+                Count::AtMost(n) => u32::try_from(n).unwrap_or(u32::MAX),
+                Count::Unknown => u32::MAX,
+            })
         };
-        let ExprKind::SetEnum(sets) = &outer.kind else {
-            return Ok(Class::Unknown);
+        let capacity = match &source {
+            SetSource::Listed(xs) => u32::try_from(xs.len()).unwrap_or(u32::MAX),
+            // the empty set is a member of every powerset
+            SetSource::Power(_) => room()?.max(1),
+            SetSource::Combine(..) | SetSource::Flatten(_) | SetSource::Comprehension { .. } => {
+                room()?
+            }
         };
-        let mut class = Class::Reducible;
-        for set in sets {
-            let Some((member, _)) = self.set_source(set, &at, 32)? else {
-                return Ok(Class::Unknown);
-            };
-            if matches!(member.kind, ExprKind::Builtin(BuiltinId::Range, _)) {
-                class = Class::Lazy;
-            } else if !matches!(member.kind, ExprKind::SetEnum(_)) {
-                return Ok(Class::Unknown);
+        if capacity as usize > MAX_UNROLL {
+            return too_large("a set temporary", Some(capacity as usize), id);
+        }
+        Ok(self
+            .b
+            .bind(CoreExpr::Set(Box::new(SetExpr { capacity, source })), sort))
+    }
+
+    /// Evaluate the comprehension in a fresh scope for each live context
+    pub(super) fn collect_set(
+        &mut self,
+        kind: Collect,
+        domains: (&'a [Bind], Vec<CoreVal>),
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let (binds, sets) = domains;
+        if binds.iter().any(|b| b.tuple) {
+            return unsupported("a tuple bound in a set comprehension");
+        }
+        let (plan, inner) = self.plan(binds, sets, env);
+        self.loops += 1;
+        let result = self.block(|s| match kind {
+            Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
+            Collect::Map => s.value(body, &inner, st),
+        });
+        self.loops -= 1;
+        let body = result?;
+        let elem = match kind {
+            Collect::Filter => plan.bounds[0].sort.clone(),
+            Collect::Map => match &body.end {
+                End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
+                End::If { .. } | End::Raise(_) => {
+                    return unsupported("a set map without a returning body");
+                }
+            },
+        };
+        self.produce(
+            SetSource::Comprehension { kind, plan, body },
+            Sort::Set(Box::new(elem)),
+            id,
+        )
+    }
+
+    /// `left \subseteq right`, testing each member of `left` against `right` without building
+    /// the enclosing powerset or interval. `EnumerableValue.isSubsetEq` walks `left` in the
+    /// order it lists it and stops at the first member outside, so that order decides whether
+    /// a member outside or a member whose test fails comes first: a left set listed
+    /// canonically is walked in its normalized order, and any other in TLC's own stream order,
+    /// repeats included, which [`Self::stream`] follows exactly or declines
+    pub(super) fn subset_of(
+        &mut self,
+        left: &'a Expr,
+        right: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        // each member is tested canonically, which follows TLC only where no set inside it
+        // lists in an order of its own
+        let shape = member_shape(self.input, right, env.clone());
+        if self.set_facts(left).deep_unordered && self.tests_subsets(&shape) {
+            return unordered_powerset(id);
+        }
+        // TLC reduces `SUBSET A \subseteq SUBSET B` to `A \subseteq B`
+        // (`SubsetValue.isSubsetEq`), walking A as it holds it; the powerset walk below meets
+        // A's members in that order (as singletons, which a canonical powerset lists in its
+        // base's order) only where A lists canonically
+        if self.may_be_powerset(right, env)? && !self.powerset_base_canonical(left, env)? {
+            return unordered_powerset(id);
+        }
+        // a set listing each member once in its own order (a product) is still walked in
+        // that order, which only the stream follows
+        if self.lists_canonically(left, env)? {
+            let left = self.value(left, env, st)?;
+            let target = self.set_val(right, env, st)?;
+            return self.all_members(left, &target, st, id);
+        }
+        let members = self.stream(left, env, st)?;
+        let target = self.set_val(right, env, st)?;
+        self.each_member(members, &target, st, id)
+    }
+
+    /// Whether TLC may hold the set `e` evaluates to as a `SubsetValue`
+    fn may_be_powerset(&mut self, e: &'a Expr, env: &Env<'a>) -> R<bool> {
+        let Some((e, _)) = self.set_source(e, env, 32)? else {
+            return Ok(true);
+        };
+        Ok(match self.set_facts(e).class {
+            SetClass::Lazy(LazyForm::Subset) | SetClass::Unknown => true,
+            SetClass::Enumerated
+            | SetClass::Interval
+            | SetClass::Lazy(
+                LazyForm::Union
+                | LazyForm::Intersect
+                | LazyForm::Difference
+                | LazyForm::Filter
+                | LazyForm::Flatten
+                | LazyForm::RecordProduct
+                | LazyForm::FunctionSet
+                | LazyForm::Product
+                | LazyForm::Infinite,
+            ) => false,
+        })
+    }
+
+    /// Whether the set `e` evaluates to is no `SubsetValue`, or is `SUBSET A` of a base A the
+    /// analysis saw listed canonically
+    fn powerset_base_canonical(&mut self, e: &'a Expr, env: &Env<'a>) -> R<bool> {
+        if !self.may_be_powerset(e, env)? {
+            return Ok(true);
+        }
+        let Some((e, env)) = self.set_source(e, env, 32)? else {
+            return Ok(false);
+        };
+        let class = self.set_facts(e).class;
+        if let (ExprKind::Builtin(BuiltinId::Subset, args), SetClass::Lazy(LazyForm::Subset)) =
+            (&e.kind, class)
+        {
+            return Ok(matches!(args.as_slice(), [base] if self.lists_canonically(base, &env)?));
+        }
+        Ok(false)
+    }
+
+    /// Whether every member `members` lists, in that order, is in `target`, stopping at the
+    /// first outside
+    fn each_member(
+        &mut self,
+        members: Stream,
+        target: &SetVal<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match members {
+            Stream::Static(xs) => {
+                let mut ok = self.bool(true);
+                for x in xs {
+                    ok =
+                        self.short(true, ok, |sp| sp.member(CoreVal::Static(x), target, st, id))?;
+                }
+                Ok(ok)
+            }
+            Stream::Dynamic(left) => self.all_members(left, target, st, id),
+            Stream::Concat(_) => {
+                unsupported("walking a lazy union with a side known only at run time")
             }
         }
-        Ok(class)
+    }
+
+    fn all_members(
+        &mut self,
+        left: CoreVal,
+        target: &SetVal<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let SetVal::Value(v) = target {
+            return self.subseteq(left, v.clone(), id);
+        }
+        match self.enumerable(left, id)? {
+            CoreVal::Static(s) => {
+                let mut ok = self.bool(true);
+                for x in self.set_members(&s, id)? {
+                    ok = self.short(true, ok, |sp| {
+                        sp.member(CoreVal::Static(x.clone()), target, st, id)
+                    })?;
+                }
+                Ok(ok)
+            }
+            domain @ CoreVal::Dynamic(..) => {
+                let sort = sorts::elem(&sorts::of(&domain));
+                let elem = self.b.fresh_temp(sort.clone());
+                let x = CoreVal::Dynamic(elem, sort.clone());
+                let plan = IterPlan {
+                    bounds: vec![PlanBound { elem, sort, domain }],
+                };
+                let acc = self.b.fresh_temp(Sort::Bool);
+                self.loops += 1;
+                let body = self.block(|s| s.member(x, target, st, id));
+                self.loops -= 1;
+                self.b.push(Stmt::Fold {
+                    acc,
+                    forall: true,
+                    plan,
+                    body: body?,
+                });
+                Ok(CoreVal::Dynamic(acc, Sort::Bool))
+            }
+        }
     }
 
     /// The members `x' \subseteq S` assigns: each subset of S
@@ -448,24 +1003,144 @@ impl<'a> Spec<'a> {
                 let all = self.op(all, FaultCause::EvalError, id)?;
                 Ok(Stream::Static(self.set_members(&all, id)?.to_vec()))
             }
-            CoreVal::Dynamic(..) => unsupported("the subsets of a set known only at run time"),
+            v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
+                let sort = Sort::Set(Box::new(sorts::of(&v)));
+                self.produce(SetSource::Power(v), sort, id)
+                    .map(Stream::Dynamic)
+            }
+            CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
         }
     }
 
-    /// Whether `x` is in the set `s` denotes, its parts evaluated once
+    /// Whether the value of `x` is in the set `s` denotes, `x` evaluated first and the set's
+    /// parts once. A powerset (`SubsetValue.member`) walks `x`'s members in the order TLC
+    /// lists them until the first outside its base, as `\subseteq` does
     pub(super) fn member_of(
         &mut self,
-        x: CoreVal,
+        x: &'a Expr,
         s: &'a Expr,
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
-        let sv = self.set_val(s, env, st)?;
-        self.member(x, &sv, st, Some(s.id()))
+        let id = Some(s.id());
+        let shape = member_shape(self.input, s, env.clone());
+        if let MemberShape::Subsets(base) = shape {
+            // each member is tested canonically, which follows TLC only where no set inside
+            // it lists in an order of its own
+            if self.set_facts(x).deep_unordered && self.tests_subsets(&base) {
+                return unordered_powerset(id);
+            }
+            if self.lists_unordered(x, env)? {
+                let members = self.stream(x, env, st)?;
+                let base = self.shape_val(*base, st)?;
+                return self.each_member(members, &base, st, id);
+            }
+            let xv = self.value(x, env, st)?;
+            let target = SetVal::Subset(Box::new(self.shape_val(*base, st)?));
+            return self.member(xv, &target, st, id);
+        }
+        if self.tests_subsets(&shape) && self.contains_unordered(x) {
+            return unordered_powerset(id);
+        }
+        let xv = self.value(x, env, st)?;
+        let sv = match shape {
+            MemberShape::Whole(..) => self.whole_val(s, env, st)?,
+            shape @ (MemberShape::Records(_)
+            | MemberShape::Union(_)
+            | MemberShape::Functions(..)
+            | MemberShape::Subsets(_)) => self.shape_val(shape, st)?,
+        };
+        self.member(xv, &sv, st, id)
     }
 
+    /// Whether testing membership in a set of this shape enters a powerset anywhere, as the
+    /// analysis's facts of each set tested whole say ([`SetFacts::has_subset`])
+    pub(super) fn tests_subsets(&self, shape: &MemberShape<'a, Env<'a>>) -> bool {
+        match shape {
+            MemberShape::Records(fields) => fields.iter().any(|(_, s)| self.tests_subsets(s)),
+            MemberShape::Union(parts) => parts.iter().any(|p| self.tests_subsets(p)),
+            MemberShape::Functions(d, r) => self.tests_subsets(d) || self.tests_subsets(r),
+            MemberShape::Subsets(_) => true,
+            MemberShape::Whole(e, _) => self.set_facts(e).has_subset,
+        }
+    }
+
+    /// Whether the analysis saw the set `e` evaluates to listed in an order of its own; a set
+    /// it saw listed canonically, or a value that is no set, is not
+    fn lists_unordered(&mut self, e: &'a Expr, env: &Env<'a>) -> R<bool> {
+        Ok(match self.set_source(e, env, 32)? {
+            Some((e, _)) => self
+                .facts_at(Some(e.id()))
+                .is_some_and(|f| f.listing == Listing::Unordered),
+            None => true,
+        })
+    }
+
+    /// The set `e` denotes as membership tests it: by the shape a record product gives it
+    /// where membership walks one's fields, otherwise by its own form
     fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
+        match member_shape(self.input, e, env.clone()) {
+            MemberShape::Whole(..) => self.whole_val(e, env, st),
+            shape @ (MemberShape::Records(_)
+            | MemberShape::Union(_)
+            | MemberShape::Functions(..)
+            | MemberShape::Subsets(_)) => self.shape_val(shape, st),
+        }
+    }
+
+    fn shape_val(&mut self, shape: MemberShape<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
+        self.charge(1)?;
+        match shape {
+            MemberShape::Records(fields) => {
+                // TLC evaluates the field sets as written, then ranks them by name
+                let mut out = Vec::with_capacity(fields.len());
+                for (n, s) in fields {
+                    let name = self.ranked_name(self.input.program.names.text(n))?;
+                    out.push((name, self.shape_val(s, st)?));
+                }
+                ranked_set(out)
+            }
+            MemberShape::Union(parts) => {
+                let class = |e: &'a Expr| self.set_facts(e).class;
+                let order = match parts.as_slice() {
+                    [a, b] => UnionOrder::of(a.reduces(class), b.reduces(class)),
+                    _ => None,
+                };
+                let Some(order) = order else {
+                    return Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                        op: None,
+                        expr: None,
+                        why: "membership in a union whose operand TLC tests first the analysis \
+                              cannot tell"
+                            .into(),
+                    }));
+                };
+                let mut out = Vec::with_capacity(parts.len());
+                for p in parts {
+                    out.push(self.shape_val(p, st)?);
+                }
+                Ok(SetVal::Union(order.arrange(out)))
+            }
+            MemberShape::Functions(d, r) => {
+                let d = self.shape_val(*d, st)?;
+                let r = self.shape_val(*r, st)?;
+                Ok(SetVal::FuncSet(Box::new(d), Box::new(r)))
+            }
+            MemberShape::Subsets(base) => Ok(SetVal::Subset(Box::new(self.shape_val(*base, st)?))),
+            MemberShape::Whole(e, env) => self.whole_val(e, &env, st),
+        }
+    }
+
+    /// The set `e` denotes by its own form
+    fn whole_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
         let id = Some(e.id());
+        let identity = |why: &str| {
+            Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: id,
+                why: why.into(),
+            }))
+        };
         match &e.kind {
             ExprKind::Builtin(BuiltinId::Nat, args) if args.is_empty() => Ok(SetVal::Nat),
             ExprKind::Builtin(BuiltinId::IntSet, args) if args.is_empty() => Ok(SetVal::Int),
@@ -491,7 +1166,6 @@ impl<'a> Spec<'a> {
                     if values.iter().all(|v| matches!(v, CoreVal::Static(_))) {
                         SetVal::Value(self.make_set(values, Some(r.id()))?)
                     } else {
-                        self.set_budget(values.len())?;
                         self.member_sort(&values, Some(r.id()))?;
                         SetVal::Listed(values)
                     }
@@ -501,12 +1175,13 @@ impl<'a> Spec<'a> {
                 Ok(SetVal::FuncSet(Box::new(d), Box::new(r)))
             }
             ExprKind::RecordSet(fs) => {
+                // TLC evaluates the field sets as written, then ranks them by name
                 let mut out = Vec::with_capacity(fs.len());
                 for (n, x) in fs {
-                    let name = self.string(*n)?;
+                    let name = self.ranked_name(self.input.program.names.text(*n))?;
                     out.push((name, self.set_val(x, env, st)?));
                 }
-                Ok(SetVal::RecordSet(out))
+                ranked_set(out)
             }
             ExprKind::Product(parts) => {
                 let mut out = Vec::with_capacity(parts.len());
@@ -515,34 +1190,63 @@ impl<'a> Spec<'a> {
                 }
                 Ok(SetVal::Product(out))
             }
-            ExprKind::Builtin(
-                BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus,
-                args,
-            ) if args.len() == 2 => {
-                match (self.class(&args[0], env)?, self.class(&args[1], env)?) {
-                    (Class::Reducible, Class::Reducible) => {
-                        Ok(SetVal::Value(self.value(e, env, st)?))
+            // a union TLC keeps lazily tests its operands in the order it keeps them; one it
+            // computes is tested as its value
+            ExprKind::Builtin(BuiltinId::Union, args) if args.len() == 2 => {
+                match self.set_facts(e).class.reduces() {
+                    Some(true) => Ok(SetVal::Value(self.value(e, env, st)?)),
+                    Some(false) => {
+                        let reduces = |x: &'a Expr| self.set_facts(x).class.reduces();
+                        let Some(order) = UnionOrder::of(reduces(&args[0]), reduces(&args[1]))
+                        else {
+                            return identity(
+                                "membership in a lazy union whose operand TLC tests first the \
+                                 analysis cannot tell",
+                            );
+                        };
+                        let a = self.set_val(&args[0], env, st)?;
+                        let b = self.set_val(&args[1], env, st)?;
+                        Ok(SetVal::Union(order.arrange(vec![a, b])))
                     }
-                    _ => Err(Halt::Decline(DeclineReason::IdentitySensitive {
-                        op: None,
-                        expr: Some(e.id()),
-                        why: "membership in a set combination with a non-reducible operand".into(),
-                    })),
+                    None => identity("membership in a union TLC may or may not keep lazily"),
                 }
             }
-            ExprKind::Builtin(BuiltinId::BigUnion, args) if args.len() == 1 => {
-                Err(Halt::Decline(DeclineReason::IdentitySensitive {
-                    op: None,
-                    expr: Some(e.id()),
-                    why: "membership in a lazy UNION set".into(),
-                }))
+            ExprKind::Builtin(BuiltinId::Intersect | BuiltinId::SetMinus, args)
+                if args.len() == 2 =>
+            {
+                match (
+                    self.set_facts(&args[0]).class.reduces(),
+                    self.set_facts(&args[1]).class.reduces(),
+                ) {
+                    (Some(true), Some(true)) => Ok(SetVal::Value(self.value(e, env, st)?)),
+                    (Some(true) | Some(false) | None, Some(false) | None)
+                    | (Some(false) | None, Some(true)) => {
+                        identity("membership in a set combination with a non-reducible operand")
+                    }
+                }
             }
-            ExprKind::SetFilter(b, p) if !b.tuple => match self.class(&b.set, env)? {
-                Class::Reducible => {
+            // `UNION s` of a state variable tests the members of `s` one by one, which may
+            // walk a record product's fields the value alone does not order
+            ExprKind::Builtin(BuiltinId::BigUnion, args)
+                if args.len() == 1 && matches!(args[0].kind, ExprKind::Var(_)) =>
+            {
+                if self.set_facts(e).record_fields {
+                    return identity(
+                        "membership in UNION of a set whose member may walk a record \
+                         product's fields",
+                    );
+                }
+                Ok(SetVal::Value(self.value(e, env, st)?))
+            }
+            ExprKind::Builtin(BuiltinId::BigUnion, args) if args.len() == 1 => {
+                identity("membership in a lazy UNION set")
+            }
+            ExprKind::SetFilter(b, p) if !b.tuple => match self.set_facts(&b.set).class.reduces() {
+                Some(true) => {
                     let v = self.value(e, env, st)?;
                     Ok(SetVal::Value(v))
                 }
-                Class::Lazy => {
+                Some(false) => {
                     let base = self.set_val(&b.set, env, st)?;
                     Ok(SetVal::Filter {
                         base: Box::new(base),
@@ -550,11 +1254,7 @@ impl<'a> Spec<'a> {
                         env: env.clone(),
                     })
                 }
-                Class::Unknown => Err(Halt::Decline(DeclineReason::IdentitySensitive {
-                    op: None,
-                    expr: Some(e.id()),
-                    why: "a filter over a set whose form TLC decides".into(),
-                })),
+                None => identity("a filter over a set whose form TLC decides"),
             },
             ExprKind::Label(x) => self.set_val(x, env, st),
             ExprKind::Lit(_)
@@ -599,133 +1299,29 @@ impl<'a> Spec<'a> {
             | ExprKind::AngleAct(..)
             | ExprKind::Compose(..)
             | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => Ok(SetVal::Value(self.value(e, env, st)?)),
+            | ExprKind::Temporal(..) => {
+                // a record product reached as a value no shape followed (an evaluated
+                // argument, a definition with arguments) loses the order its fields are
+                // walked in
+                if self.set_facts(e).record_fields {
+                    return identity(
+                        "membership in a record product reached through a value, whose field \
+                         order the test cannot follow",
+                    );
+                }
+                Ok(SetVal::Value(self.value(e, env, st)?))
+            }
         }
     }
 
     /// Whether TLC reduces the set `e` evaluates to (an enumeration, an interval, a map, or a
     /// filter of one), computing a filter over it whole
-    pub(super) fn reduces(&mut self, e: &'a Expr, env: &Env<'a>) -> R<bool> {
-        Ok(self.class(e, env)? == Class::Reducible)
-    }
-
-    /// How TLC holds the set `e` evaluates to
-    fn class(&mut self, e: &'a Expr, env: &Env<'a>) -> R<Class> {
-        self.class_at(e, env, 32)
-    }
-
-    fn class_at(&mut self, e: &'a Expr, env: &Env<'a>, depth: usize) -> R<Class> {
-        let Some(next) = depth.checked_sub(1) else {
-            return Ok(Class::Unknown);
-        };
-        self.charge(1)?;
-        Ok(match &e.kind {
-            ExprKind::SetEnum(_) | ExprKind::SetMap(..) => Class::Reducible,
-            ExprKind::Builtin(BuiltinId::Range, _) => Class::Reducible,
-            ExprKind::Builtin(BuiltinId::BigUnion, args) if args.len() == 1 => {
-                self.big_union_class(&args[0], env)?
-            }
-            ExprKind::SetFilter(b, _) => self.class_at(&b.set, env, next)?,
-            // TLC asks the side that reduces to compute these: `\cup` reduces only when both
-            // sides do, `\cap` when either does, and `\` when its left side does
-            ExprKind::Builtin(BuiltinId::Union, args) if args.len() == 2 => {
-                match (
-                    self.class_at(&args[0], env, next)?,
-                    self.class_at(&args[1], env, next)?,
-                ) {
-                    (Class::Reducible, Class::Reducible) => Class::Reducible,
-                    (Class::Lazy, Class::Reducible | Class::Lazy | Class::Unknown)
-                    | (Class::Reducible | Class::Unknown, Class::Lazy) => Class::Lazy,
-                    (Class::Reducible | Class::Unknown, Class::Unknown)
-                    | (Class::Unknown, Class::Reducible) => Class::Unknown,
-                }
-            }
-            ExprKind::Builtin(BuiltinId::Intersect, args) if args.len() == 2 => {
-                match (
-                    self.class_at(&args[0], env, next)?,
-                    self.class_at(&args[1], env, next)?,
-                ) {
-                    (Class::Reducible, Class::Reducible | Class::Lazy | Class::Unknown)
-                    | (Class::Lazy | Class::Unknown, Class::Reducible) => Class::Reducible,
-                    (Class::Lazy, Class::Lazy) => Class::Lazy,
-                    (Class::Lazy | Class::Unknown, Class::Unknown)
-                    | (Class::Unknown, Class::Lazy) => Class::Unknown,
-                }
-            }
-            ExprKind::Builtin(BuiltinId::SetMinus, args) if args.len() == 2 => {
-                self.class_at(&args[0], env, next)?
-            }
-            ExprKind::Builtin(
-                BuiltinId::Subset
-                | BuiltinId::Union
-                | BuiltinId::Intersect
-                | BuiltinId::SetMinus
-                | BuiltinId::Nat
-                | BuiltinId::IntSet,
-                _,
-            )
-            | ExprKind::FuncSet(..)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Product(_) => Class::Lazy,
-            ExprKind::Label(x) => self.class_at(x, env, next)?,
-            ExprKind::Let(g, body) => self.class_at(body, &let_frame(g, env), next)?,
-            ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(x, xenv), _)) => self.class_at(x, &xenv, next)?,
-                Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.class_at(&def.body, &at, next)?
-                }
-                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => Class::Unknown,
-            },
-            ExprKind::Call(op, args) if args.is_empty() => {
-                let def = &self.input.program.ops[*op];
-                if def.params.is_empty() && !def.rec_fn {
-                    self.class_at(&def.body, &None, next)?
-                } else {
-                    Class::Unknown
-                }
-            }
-            ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Var(_)
-            | ExprKind::Primed(_)
-            | ExprKind::Prime(_)
-            | ExprKind::Fresh(_)
-            | ExprKind::Call(..)
-            | ExprKind::CallLocal(..)
-            | ExprKind::Lambda(_)
-            | ExprKind::OpRef(_)
-            | ExprKind::Builtin(..)
-            | ExprKind::And(_)
-            | ExprKind::Or(_)
-            | ExprKind::Not(_)
-            | ExprKind::Implies(..)
-            | ExprKind::Equiv(..)
-            | ExprKind::Eq(..)
-            | ExprKind::Neq(..)
-            | ExprKind::In(..)
-            | ExprKind::NotIn(..)
-            | ExprKind::If(..)
-            | ExprKind::Case(..)
-            | ExprKind::Quant(..)
-            | ExprKind::Choose(..)
-            | ExprKind::FuncCons(..)
-            | ExprKind::Record(_)
-            | ExprKind::Except(..)
-            | ExprKind::App(..)
-            | ExprKind::Field(..)
-            | ExprKind::Tuple(_)
-            | ExprKind::Unchanged(_)
-            | ExprKind::SquareAct(..)
-            | ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => Class::Unknown,
-        })
+    pub(super) fn reduces(&self, e: &'a Expr) -> bool {
+        self.set_facts(e).class.reduces() == Some(true)
     }
 
     fn member(&mut self, x: CoreVal, s: &SetVal<'a>, st: &St, id: Option<ExprId>) -> R<CoreVal> {
+        self.charge(1)?;
         match s {
             SetVal::Value(set) => self.contains(x, set.clone(), id),
             SetVal::Listed(values) => {
@@ -750,6 +1346,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Listed(_)
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
+                    | SetVal::Union(_)
                     | SetVal::RecordSet(_)
                     | SetVal::Product(_)
                     | SetVal::Filter { .. } => Ok(self.bool(true)),
@@ -767,22 +1364,17 @@ impl<'a> Spec<'a> {
                     Ok(s.connect(true, ge, le))
                 })
             }
-            SetVal::Subset(base) => {
-                let SetVal::Value(b) = &**base else {
-                    return unsupported("membership in the subsets of a set TLC keeps lazily");
-                };
-                match (&x, sorts::of(&x)) {
-                    (CoreVal::Static(c), _) if members(c).is_none() => self.fail(
-                        FaultCause::EvalError,
-                        format!("Attempted to check if the value {c} is in a powerset"),
-                        id,
-                    ),
-                    (_, Sort::Set(_)) | (CoreVal::Static(_), _) => self.subseteq(x, b.clone(), id),
-                    (CoreVal::Dynamic(..), _) => {
-                        unsupported("membership in a powerset of a value that may be no set")
-                    }
+            SetVal::Subset(base) => match (&x, sorts::of(&x)) {
+                (CoreVal::Static(c), _) if members(c).is_none() => self.fail(
+                    FaultCause::EvalError,
+                    format!("Attempted to check if the value {c} is in a powerset"),
+                    id,
+                ),
+                (_, Sort::Set(_)) | (CoreVal::Static(_), _) => self.all_members(x, base, st, id),
+                (CoreVal::Dynamic(..), _) => {
+                    unsupported("membership in a powerset of a value that may be no set")
                 }
-            }
+            },
             SetVal::FuncSet(d, r) => {
                 let SetVal::Value(dom) = &**d else {
                     return unsupported("a function set over a domain TLC keeps lazily");
@@ -813,29 +1405,50 @@ impl<'a> Spec<'a> {
                     Ok(acc)
                 })
             }
-            SetVal::RecordSet(fs) => {
-                let names: Vec<CanonValue> = fs.iter().map(|(n, _)| n.clone()).collect();
-                let dom = self.op(self.tree.set(names), FaultCause::EvalError, id)?;
+            SetVal::Union(parts) => {
+                // SetCupValue.member tests its operands in order, stopping at one that holds
+                let mut ok = self.bool(false);
+                for part in parts {
+                    ok = self.short(false, ok, |s| s.member(x.clone(), part, st, id))?;
+                }
+                Ok(ok)
+            }
+            SetVal::RecordSet(product) => {
                 if !self.function_like(&x, id)? {
                     return Ok(self.bool(false));
                 }
-                // TLC calls toRcd before comparing domains. Canonical sequences lose
-                // whether an empty function came from an interval, which cannot convert
-                if !matches!(sorts::of(&x), Sort::Record(_)) {
+                // TLC calls toRcd before it walks the fields. Canonical sequences lose whether
+                // an empty function came from an interval, which cannot convert
+                let Some(candidate) = self.record_names(&x)? else {
                     return unsupported("record-set membership without a known record form");
-                }
-                let have = self.domain(x.clone(), id)?;
-                let dom_ok = self.eq(have, CoreVal::Static(dom), id)?;
-                self.short(true, dom_ok, |s| {
-                    let mut acc = s.bool(true);
-                    for (n, set) in fs {
-                        acc = s.short(true, acc, |s| {
-                            let v = s.apply(x.clone(), CoreVal::Static(n.clone()), id)?;
-                            s.member(v, set, st, id)
-                        })?;
+                };
+                let walk = product.lockstep(&candidate).map_err(|e| {
+                    Halt::Decline(DeclineReason::UnsupportedFeature {
+                        why: format!("a record-set test TLC cannot rank: {e:?}"),
+                    })
+                })?;
+                match walk {
+                    Lockstep::Lengths => Ok(self.bool(false)),
+                    Lockstep::Walk { prefix, end } => {
+                        let mut acc = self.bool(true);
+                        for pair in prefix {
+                            let key = self.op(
+                                self.tree.str(pair.name.clone()),
+                                FaultCause::EvalError,
+                                id,
+                            )?;
+                            acc = self.short(true, acc, |s| {
+                                let v = s.apply(x.clone(), CoreVal::Static(key), id)?;
+                                s.member(v, pair.want, st, id)
+                            })?;
+                        }
+                        match end {
+                            WalkEnd::Matched => Ok(acc),
+                            // the names part after every field before them held
+                            WalkEnd::NameMismatch => self.short(true, acc, |s| Ok(s.bool(false))),
+                        }
                     }
-                    Ok(acc)
-                })
+                }
             }
             SetVal::Product(factors) => match (&x, sorts::of(&x)) {
                 (CoreVal::Static(c), _) => match c.node() {
@@ -925,6 +1538,7 @@ impl<'a> Spec<'a> {
                     | Sort::Int
                     | Sort::Str
                     | Sort::Set(_)
+                    | Sort::Variants(_)
                     | Sort::Record(_),
                 ) => self.fail(
                     FaultCause::EvalError,
@@ -942,11 +1556,53 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// The field names of a record candidate in rank order, none for a value whose record
+    /// form is not known here
+    fn record_names(&self, x: &CoreVal) -> R<Option<RankedFields<()>>> {
+        let names: Vec<_> = match (x, sorts::of(x)) {
+            (CoreVal::Static(c), _) => match c.node() {
+                Node::Rec(fs) => fs.iter().map(|(n, _)| n.clone()).collect(),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Fun(_) => return Ok(None),
+            },
+            (CoreVal::Dynamic(..), Sort::Record(fs)) => {
+                fs.keys().map(|k| self.ranked_name(k)).collect::<R<_>>()?
+            }
+            (
+                CoreVal::Dynamic(..),
+                Sort::Bottom
+                | Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Model
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. }
+                | Sort::Dynamic,
+            ) => return Ok(None),
+        };
+        match RankedFields::new(names.into_iter().map(|n| (n, ())).collect()) {
+            Ok(fields) => Ok(Some(fields)),
+            Err(e) => unsupported(format!("a record whose fields TLC cannot rank: {e:?}")),
+        }
+    }
+
     /// Whether `x` is a value TLC tests against a set of functions: a function, or a model
     /// value an untyped model compares as no member; TLC's error for any other value
     fn function_like(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<bool> {
         match sorts::of(x) {
-            Sort::Seq(_) | Sort::Tuple(_) | Sort::Record(_) | Sort::Function { .. } => Ok(true),
+            Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Variants(_)
+            | Sort::Record(_)
+            | Sort::Function { .. } => Ok(true),
             Sort::Model => match model_member(x, self.typed_models) {
                 Some(false) => Ok(false),
                 Some(true) | None => self.model_fault(x, id),
@@ -978,6 +1634,7 @@ impl<'a> Spec<'a> {
             | Sort::Set(_)
             | Sort::Seq(_)
             | Sort::Tuple(_)
+            | Sort::Variants(_)
             | Sort::Record(_)
             | Sort::Function { .. } => self.fail(
                 FaultCause::EvalError,
@@ -1016,14 +1673,30 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         e: &'a Expr,
+        lazy: bool,
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let set = self.value(&b.set, env, st)?;
         let set = self.enumerable(set, id)?;
         let CoreVal::Static(set) = set else {
-            return unsupported("a set filter over a set known only at run time");
+            if lazy && self.has_effects(p)? {
+                return unsupported("a filter with effects over a set TLC keeps lazily");
+            }
+            self.built(id)?;
+            return self.collect_set(
+                Collect::Filter,
+                (std::slice::from_ref(b), vec![set]),
+                p,
+                env,
+                st,
+                id,
+            );
         };
+        self.bounded(id)?;
         let ctxs = self.contexts(std::slice::from_ref(&set))?;
+        if lazy && !ctxs.is_empty() && self.has_effects(p)? {
+            return unsupported("a filter with effects over a set TLC keeps lazily");
+        }
         let mut kept: Vec<CanonValue> = Vec::new();
         let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
         for ctx in ctxs {
@@ -1037,7 +1710,7 @@ impl<'a> Spec<'a> {
                 None => maybe.push((v, x)),
             }
         }
-        self.set_budget(kept.len() + maybe.len())?;
+        self.built(id)?;
         let base = self.op(self.tree.set(kept), FaultCause::EvalError, id)?;
         let mut acc = CoreVal::Static(base);
         let empty = self.op(self.tree.set(Vec::new()), FaultCause::EvalError, id)?;
@@ -1045,10 +1718,31 @@ impl<'a> Spec<'a> {
             let one = self.op(self.tree.set(vec![x]), FaultCause::EvalError, id)?;
             let part = self.select(c, CoreVal::Static(one), CoreVal::Static(empty.clone()))?;
             let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
-            acc = self
-                .b
-                .bind(CoreExpr::Binary(CoreBinOp::SetUnion, acc, part), sort);
+            acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
         }
         Ok(acc)
+    }
+}
+
+/// A test that enters a powerset with a value that is or holds a set TLC lists in an order of
+/// its own: `SubsetValue.member` walks that set's members in its order, which the canonical
+/// test does not follow
+pub(super) fn unordered_powerset<T>(id: Option<ExprId>) -> R<T> {
+    Err(Halt::Decline(DeclineReason::IdentitySensitive {
+        op: None,
+        expr: id,
+        why: "a powerset test of a value holding a set TLC lists in an order of its own, whose \
+              members it walks in that order"
+            .into(),
+    }))
+}
+
+/// Field sets ranked as TLC's record product ranks them
+fn ranked_set<'a>(fields: Vec<(warpspec_value::canon::Name, SetVal<'a>)>) -> R<SetVal<'a>> {
+    match RankedFields::new(fields) {
+        Ok(fields) => Ok(SetVal::RecordSet(fields)),
+        Err(e) => unsupported(format!(
+            "a record product whose fields TLC cannot rank: {e:?}"
+        )),
     }
 }

@@ -34,6 +34,8 @@
 
 mod callgraph;
 mod domain;
+mod facts;
+mod proof;
 mod recursion;
 mod rules;
 mod solve;
@@ -53,10 +55,12 @@ use warpspec_value::canon::CanonValue;
 
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::domain::{Cover, Iv};
+pub(crate) use self::facts::{Count, LazyForm, Listing, SetClass, SetFacts};
+pub(crate) use self::proof::{Unproven, constructed};
 use self::transfer::{Halt, Summary};
 use crate::pipeline::types::{
     Analysis, CheckKind, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ExprClass,
-    ModelPurpose, RecursionKind, Sort,
+    ModelPurpose, OpFacts, RecursionKind, Sort,
 };
 
 impl Sort {
@@ -64,8 +68,191 @@ impl Sort {
     pub(super) fn is_function(&self) -> bool {
         matches!(
             self,
-            Self::Seq(_) | Self::Tuple(_) | Self::Record(_) | Self::Function { .. }
+            Self::Seq(_)
+                | Self::Tuple(_)
+                | Self::Record(_)
+                | Self::Variants(_)
+                | Self::Function { .. }
         )
+    }
+}
+
+/// Whether CHOOSE takes the first member without inspecting its value
+pub(super) fn first_member(bind: &Bind, body: &Expr) -> bool {
+    !bind.tuple
+        && matches!(
+            body.kind,
+            ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true))
+        )
+}
+
+/// The frames a membership shape's set expressions are evaluated in, as one pass lays them
+/// out
+pub(crate) trait ShapeFrames<'a>: Clone {
+    /// The frames of a global operator's body, which reads no local name
+    fn global() -> Self;
+    /// These frames with LET group `g`'s frame pushed
+    fn let_group(&self, g: &'a LetGroup) -> Self;
+    /// The expression a local name aliases with the frames it is written in: a LET
+    /// definition of no arguments or an operator argument; none for an evaluated value or
+    /// an operator
+    fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)>;
+}
+
+/// How TLC tests membership in a set expression where a record product or a powerset decides
+/// the order of its comparisons: `SetOfRcdsValue.member` walks the candidate's fields beside
+/// its own, both in their names' rank order, a lazy union tests its operands in
+/// [`UnionOrder`] until one holds the candidate, a function set tests each image, and a
+/// powerset (`SubsetValue.member`) each member of the candidate in the order TLC lists it,
+/// whatever its base
+pub(crate) enum MemberShape<'a, F> {
+    /// `[a : S, b : T, ...]`, its field sets in written order
+    Records(Vec<(warpspec_sema::hir::Name, MemberShape<'a, F>)>),
+    /// A union TLC keeps lazily, its operands in written order
+    Union(Vec<MemberShape<'a, F>>),
+    /// `[domain -> range]`
+    Functions(Box<MemberShape<'a, F>>, Box<MemberShape<'a, F>>),
+    /// `SUBSET base`
+    Subsets(Box<MemberShape<'a, F>>),
+    /// Any other set, tested as the value it evaluates to in these frames
+    Whole(&'a Expr, F),
+}
+
+impl<'a, F> MemberShape<'a, F> {
+    /// Whether testing membership walks a record product's fields
+    pub(crate) fn walks_fields(&self) -> bool {
+        match self {
+            MemberShape::Records(_) => true,
+            MemberShape::Union(parts) => parts.iter().any(Self::walks_fields),
+            MemberShape::Functions(_, range) => range.walks_fields(),
+            MemberShape::Subsets(base) => base.walks_fields(),
+            MemberShape::Whole(..) => false,
+        }
+    }
+
+    /// Whether TLC computes the set at once, as [`SetClass::reduces`] says of the class
+    /// `class` gives a set tested whole: a record product, a function set, a powerset and a
+    /// union of one never are
+    pub(crate) fn reduces(&self, class: impl Fn(&'a Expr) -> SetClass) -> Option<bool> {
+        match self {
+            MemberShape::Whole(e, _) => class(e).reduces(),
+            MemberShape::Records(_)
+            | MemberShape::Union(_)
+            | MemberShape::Functions(..)
+            | MemberShape::Subsets(_) => Some(false),
+        }
+    }
+}
+
+/// The order a union TLC keeps lazily tests its operands in for membership. `Tool` hands
+/// `\cup` to a reducible operand where either is one, which keeps itself first, so the
+/// right operand comes first where only it is computed at once
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnionOrder {
+    Written,
+    Swapped,
+}
+
+impl UnionOrder {
+    /// The order for a left and right operand TLC computes at once or not as `left` and
+    /// `right` say; none where the order turns on a class the analysis does not know
+    pub(crate) fn of(left: Option<bool>, right: Option<bool>) -> Option<UnionOrder> {
+        match (left, right) {
+            (Some(false), Some(true)) => Some(UnionOrder::Swapped),
+            (Some(true), _) | (_, Some(false)) => Some(UnionOrder::Written),
+            (Some(false) | None, None) | (None, Some(true)) => None,
+        }
+    }
+
+    /// `parts`, written left then right, in this order
+    pub(crate) fn arrange<T>(self, mut parts: Vec<T>) -> Vec<T> {
+        if self == UnionOrder::Swapped {
+            parts.reverse();
+        }
+        parts
+    }
+}
+
+/// How membership in `e` is tested, following labels, LET groups, aliases and definitions
+/// of no arguments. A definition startup kept is followed only where startup performed no
+/// effect, since its field sets are evaluated again where they are tested
+pub(crate) fn member_shape<'a, F: ShapeFrames<'a>>(
+    input: &'a CompilerInput<'a>,
+    e: &'a Expr,
+    frames: F,
+) -> MemberShape<'a, F> {
+    shape_at(input, e, frames, 32)
+}
+
+fn shape_at<'a, F: ShapeFrames<'a>>(
+    input: &'a CompilerInput<'a>,
+    e: &'a Expr,
+    frames: F,
+    depth: u8,
+) -> MemberShape<'a, F> {
+    let Some(next) = depth.checked_sub(1) else {
+        return MemberShape::Whole(e, frames);
+    };
+    let whole = |frames| MemberShape::Whole(e, frames);
+    match &e.kind {
+        ExprKind::RecordSet(fields) => MemberShape::Records(
+            fields
+                .iter()
+                .map(|(n, x)| (*n, shape_at(input, x, frames.clone(), next)))
+                .collect(),
+        ),
+        ExprKind::Builtin(BuiltinId::Union, args) if args.len() == 2 => {
+            let parts: Vec<_> = args
+                .iter()
+                .map(|a| shape_at(input, a, frames.clone(), next))
+                .collect();
+            // a union with no record product tests membership as the value it builds
+            match parts.iter().any(MemberShape::walks_fields) {
+                true => MemberShape::Union(parts),
+                false => whole(frames),
+            }
+        }
+        ExprKind::FuncSet(d, r) => {
+            let range = shape_at(input, r, frames.clone(), next);
+            match range.walks_fields() {
+                true => {
+                    MemberShape::Functions(Box::new(MemberShape::Whole(d, frames)), Box::new(range))
+                }
+                false => whole(frames),
+            }
+        }
+        // a powerset walks the candidate's members in the order TLC lists them, whatever
+        // its base
+        ExprKind::Builtin(BuiltinId::Subset, args) if args.len() == 1 => {
+            MemberShape::Subsets(Box::new(shape_at(input, &args[0], frames, next)))
+        }
+        ExprKind::Label(x) => shape_at(input, x, frames, next),
+        ExprKind::Let(g, body) => {
+            let inner = frames.let_group(g);
+            match shape_at(input, body, inner, next) {
+                MemberShape::Whole(..) => whole(frames),
+                shape => shape,
+            }
+        }
+        ExprKind::Local(slot) => match frames.alias(*slot) {
+            Some((x, at)) => match shape_at(input, x, at, next) {
+                MemberShape::Whole(..) => whole(frames),
+                shape => shape,
+            },
+            None => whole(frames),
+        },
+        ExprKind::Call(op, args) if args.is_empty() => {
+            let def = &input.program.ops[*op];
+            let kept = matches!(input.startup.memos.get(op.index()), Some(Some(_)));
+            if def.rec_fn || !def.params.is_empty() || (kept && input.startup.had_effects) {
+                return whole(frames);
+            }
+            match shape_at(input, &def.body, F::global(), next) {
+                MemberShape::Whole(..) => whole(frames),
+                shape => shape,
+            }
+        }
+        _ => whole(frames),
     }
 }
 
@@ -139,6 +326,16 @@ pub enum Selection<'p> {
 pub(super) struct Applications<'p> {
     /// Longest intermediate sequence reached by an append or concatenation
     pub(super) sequence_room: u32,
+    /// How TLC holds the set each expression evaluates to and what building it charges,
+    /// joined over every evaluation; an expression the solve never evaluated has none
+    pub(super) set_facts: HashMap<ExprId, SetFacts>,
+    /// Whether some value each expression evaluates to, of any kind, is or holds a set TLC
+    /// lists in an order of its own ([`SetFacts::holds_unordered`]), joined over every
+    /// evaluation; an expression the solve never evaluated has no entry
+    pub(super) unordered: HashMap<ExprId, bool>,
+    /// Largest set each variable needs after constraints, which `--set-cap` bounds under
+    /// `--no-auto-widen`
+    pub(super) kept_sets: HashMap<VarId, u32>,
     /// Sequence lengths read by a constraint, resolved through deferred calls
     pub(super) constrained_sequences: BTreeSet<VarId>,
     /// Current-state reads needed to enumerate a domain, by action root
@@ -165,13 +362,14 @@ impl<'p> Applications<'p> {
     }
 
     /// A fixture supplies state sorts even for reads in unreachable branches
-    /// All other function applications need evidence from the state walk
+    /// All other function applications need evidence from the state walk, so a solve that
+    /// declines declines the fixture too rather than leaving it no proof to read
     #[cfg(feature = "fixtures")]
     fn fixture(
         input: &'p CompilerInput<'p>,
         search: &SearchPlan<'p>,
         layout: &super::types::StateSchema,
-    ) -> Self {
+    ) -> Result<Self, DeclineReason> {
         fn visit<'p>(
             apps: &mut Applications<'p>,
             input: &'p CompilerInput<'p>,
@@ -193,7 +391,7 @@ impl<'p> Applications<'p> {
         }
         let mut apps = solve::solve(input, search)
             .map(|reach| reach.applications)
-            .unwrap_or_default();
+            .map_err(|h| halted(input, h))?;
         for e in input
             .program
             .ops
@@ -208,7 +406,7 @@ impl<'p> Applications<'p> {
         {
             visit(&mut apps, input, layout, e);
         }
-        apps
+        Ok(apps)
     }
 }
 
@@ -662,7 +860,7 @@ impl<'i, 's> Solved<'i, 's> {
     pub(super) fn fixture_applications(
         &self,
         layout: &super::types::StateSchema,
-    ) -> Option<Applications<'i>> {
+    ) -> Option<Result<Applications<'i>, DeclineReason>> {
         self.fixture
             .then(|| Applications::fixture(self.input, &self.search, layout))
     }
@@ -752,18 +950,21 @@ pub fn analyze<'i, 's>(
         (false, true) => ExprClass::ValueFault,
         (false, false) => ExprClass::ValuePure,
     };
-    let mut op_classes = Vec::with_capacity(input.program.ops.len());
-    let mut op_effects = Vec::with_capacity(input.program.ops.len());
-    for (id, op) in input.program.ops.iter() {
-        // startup computed a kept definition, so the search only reads its value
-        let (c, e) = match (kept(input, id), reach.proofs.get(&op.body.id())) {
-            (true, _) => (ExprClass::ValuePure, EffectSummary::default()),
-            (false, Some(s)) => (class_of(*s), s.effects),
-            (false, None) => (ExprClass::ValueFault, EffectSummary::default()),
-        };
-        op_classes.push(c);
-        op_effects.push(e);
-    }
+    let op_facts: Vec<OpFacts> = input
+        .program
+        .ops
+        .iter()
+        .map(
+            |(id, op)| match (kept(input, id), reach.proofs.get(&op.body.id())) {
+                (true, _) => OpFacts::Kept,
+                (false, Some(s)) => OpFacts::Solved {
+                    class: class_of(*s),
+                    effects: s.effects,
+                },
+                (false, None) => OpFacts::Unsolved,
+            },
+        )
+        .collect();
     let expr_classes: BTreeMap<ExprId, ExprClass> = reach
         .proofs
         .iter()
@@ -780,14 +981,13 @@ pub fn analyze<'i, 's>(
         .iter()
         .filter_map(|e| reach.proofs.get(&e.id()))
         .fold(unfollowed, |acc, s| acc.join(s.effects));
-    effects(input, &op_effects, reached)?;
+    effects(input, &op_facts, reached)?;
     Ok(Solved {
         input,
         search,
         opts,
         analysis: Analysis {
-            op_classes,
-            op_effects,
+            op_facts,
             op_recursion,
             sccs,
             expr_classes,
@@ -823,6 +1023,27 @@ fn halted(input: &CompilerInput<'_>, h: Halt) -> DeclineReason {
         Halt::Resource { expr, stop } => DeclineReason::ResourceLimit {
             expr: Some(expr),
             stop,
+        },
+        Halt::Unproven { expr, why } => unproven(input, Some(expr), why),
+    }
+}
+
+/// The decline an operation [`require`] could not prove stands for at `expr`
+pub(crate) fn unproven(
+    input: &CompilerInput<'_>,
+    expr: Option<ExprId>,
+    why: Unproven,
+) -> DeclineReason {
+    match why {
+        Unproven::Size { entries, limit } => DeclineReason::UnboundedSet {
+            expr,
+            entries,
+            limit,
+        },
+        Unproven::Form(why) => DeclineReason::IdentitySensitive {
+            op: expr.and_then(|e| owner(input, e)),
+            expr,
+            why: why.into(),
         },
     }
 }
@@ -958,7 +1179,7 @@ fn recursive_lets(
 /// Declines effects the target cannot perform
 fn effects(
     input: &CompilerInput<'_>,
-    op_effects: &[EffectSummary],
+    op_facts: &[OpFacts],
     reached: EffectSummary,
 ) -> Result<(), DeclineReason> {
     let target = input.request.target();
@@ -969,7 +1190,7 @@ fn effects(
             .program
             .ops
             .iter()
-            .find(|(id, _)| bad(op_effects[id.index()]))
+            .find(|(id, _)| op_facts[id.index()].effects().is_some_and(&bad))
             .map(|(id, _)| id)
     };
     if !input.plan.fairness.is_empty() && denied {

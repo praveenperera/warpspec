@@ -167,7 +167,13 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         let var = VarId::from_index(i);
         let mut options = *opts;
         options.seq_cap_room &= solved.applications.constrained_sequences.contains(&var);
-        vars.push(layout(var, name, c, tree, &options, input, &mut end)?);
+        let slot = Slot {
+            var,
+            name,
+            kept: solved.applications.kept_sets.get(&var).copied(),
+        };
+        let placed = layout(slot, c, tree, &options, input, &mut end)?;
+        vars.push(placed);
     }
     let schema = pack(vars, end);
     let view = match solved.view() {
@@ -175,7 +181,12 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         Some(v) => {
             let slot = VarId::from_index(input.program.vars.len());
             let mut end = Width::ZERO;
-            let view = layout(slot, VIEW_SLOT, v, tree, opts, input, &mut end)?;
+            let slot = Slot {
+                var: slot,
+                name: VIEW_SLOT,
+                kept: None,
+            };
+            let view = layout(slot, v, tree, opts, input, &mut end)?;
             Some(pack(vec![view], end))
         }
         None => None,
@@ -200,19 +211,28 @@ fn has_fairness(plan: &CheckPlan) -> bool {
     !plan.fairness.is_empty()
 }
 
+/// A slot to place: a state variable or the VIEW's value
+struct Slot<'n> {
+    var: VarId,
+    name: &'n str,
+    /// The most members the set the slot holds has in a state the search keeps, where it
+    /// holds one
+    kept: Option<u32>,
+}
+
 /// One slot placed after the preceding variables
 fn layout(
-    var: VarId,
-    name: &str,
+    slot: Slot<'_>,
     c: &Cover,
     tree: &Tree,
     opts: &CompileOptions,
     input: &CompilerInput<'_>,
     end: &mut Width,
 ) -> Result<VarLayout, DeclineReason> {
+    let Slot { var, name, kept } = slot;
     let (sort, bounds) = repr::project(c, tree);
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
-    repr::admit(name, &bounds, &repr, opts, input.config.integers)?;
+    repr::admit(name, &bounds, &repr, kept, opts, input.config.integers)?;
     let bit_offset = *end;
     let placement = repr::place(&repr, u64::from(bit_offset.bits()), Some(var))?;
     *end = width_of(placement.end(), Some(var))?;

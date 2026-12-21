@@ -377,8 +377,8 @@ fn executable_slots(program: &CoreProgram, runtime: bool) -> Vec<ExecutableSlot<
         } else {
             slots.push(ExecutableSlot {
                 source,
-                prefix: Rc::default(),
-                body: &source.body,
+                prefix: prefix.into(),
+                body: action,
             });
         }
     }
@@ -786,14 +786,25 @@ fn slot_fn(
                             at,
                         };
                         let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor));
-                        held.hold(cx.slot(b, &slot.prefix, slot.body))?;
-                        // no emission left at the cursor
-                        if role == Role::Build {
-                            b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
-                            b.ret(StagedVal::u32(warpspec_abi::DISABLED))
-                        } else {
-                            b.ret(StagedVal::u32(0))
+                        let exhausted = |b: &mut BlockBuilder<'_, '_>| {
+                            if role == Role::Build {
+                                b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
+                                b.ret(StagedVal::u32(warpspec_abi::DISABLED))
+                            } else {
+                                b.ret(StagedVal::u32(0))
+                            }
+                        };
+                        // a failed guard ends this slot, so later checks need no nested block
+                        for part in slot.prefix.iter() {
+                            match part {
+                                Prefix::Statements(stmts) => held.hold(cx.stmts(b, stmts))?,
+                                Prefix::Guard(cond) => {
+                                    b.guard(held.hold(cx.boolean(cond))?, exhausted)?
+                                }
+                            }
                         }
+                        held.hold(cx.action(b, slot.body))?;
+                        exhausted(b)
                     })?;
                 }
                 sw.default(|b| {

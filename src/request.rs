@@ -291,6 +291,10 @@ pub(crate) struct Check {
     /// Disable deadlock checking even if CHECK_DEADLOCK is true in the cfg
     #[arg(long)]
     no_deadlock: bool,
+    /// TLC's `-maxSetSize`: the entries a set TLC builds may hold before its size error
+    /// [default: 1000000]
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    max_set_size: Option<u64>,
     /// Skip counterexample trace reconstruction
     #[arg(long)]
     no_trace: bool,
@@ -674,6 +678,7 @@ impl Check {
                 skip_liveness: g.skip_liveness,
                 no_deadlock: self.no_deadlock,
                 workers: self.threads.get(),
+                max_set_size: self.max_set_size.unwrap_or(Options::default().max_set_size),
                 ..Options::default()
             },
             compile: g.limits.into(),

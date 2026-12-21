@@ -8,8 +8,8 @@ use warpspec_gen::pipeline::analysis::{Proof, analyze};
 use warpspec_gen::pipeline::schema::{OPEN_LEN, infer_schema};
 use warpspec_gen::pipeline::{
     Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, DeclineReason,
-    EffectGrant, ExprClass, LayoutPlan, ProbePlatform, RecursionKind, Sort, VarLayout, VarRepr,
-    Width,
+    EffectGrant, ExprClass, LayoutPlan, OpFacts, ProbePlatform, RecursionKind, Sort, VarLayout,
+    VarRepr, Width,
 };
 use warpspec_interp::{
     CompilerInput, Limits, Options, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -129,9 +129,13 @@ fn op(input: &CompilerInput<'_>, name: &str) -> OpId {
 }
 
 /// The class and recursion kind of the operator `name`
-fn op_facts(input: &CompilerInput<'_>, a: &Analysis, name: &str) -> (ExprClass, RecursionKind) {
+fn op_facts(
+    input: &CompilerInput<'_>,
+    a: &Analysis,
+    name: &str,
+) -> (Option<ExprClass>, RecursionKind) {
     let id = op(input, name).index();
-    (a.op_classes[id], a.op_recursion[id])
+    (a.op_facts[id].class(), a.op_recursion[id])
 }
 
 /// The layout of the variable `name`
@@ -182,10 +186,13 @@ fn hour_clock_is_value_pure_with_a_four_bit_hour() {
     );
     with_input(&tla, "INIT HCini\nNEXT HCnxt\n", |input| {
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "HCini").0, ExprClass::ValuePure);
-        assert_eq!(op_facts(input, &a, "HCnxt").0, ExprClass::ValuePure);
-        // the search never evaluates `HC`, so nothing about it is proven
-        assert_eq!(op_facts(input, &a, "HC").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "HCini").0, Some(ExprClass::ValuePure));
+        assert_eq!(op_facts(input, &a, "HCnxt").0, Some(ExprClass::ValuePure));
+        // the search never evaluates `HC`, so nothing about it is proven, not even that it
+        // performs no effect
+        let hc = op(input, "HC").index();
+        assert_eq!(a.op_facts[hc], OpFacts::Unsolved);
+        assert_eq!(a.op_facts[hc].effects(), None);
         assert!(!a.expr_classes.is_empty());
         assert!(a.expr_classes.values().all(|c| *c == ExprClass::ValuePure));
         assert!(
@@ -238,7 +245,11 @@ fn die_hard_jugs_are_explored_exactly_and_never_overflow() {
             "BigToSmall",
             "Next",
         ] {
-            assert_eq!(op_facts(input, &a, pure).0, ExprClass::ValuePure, "{pure}");
+            assert_eq!(
+                op_facts(input, &a, pure).0,
+                Some(ExprClass::ValuePure),
+                "{pure}"
+            );
         }
         let big = var(&plan, "big");
         assert_eq!(big.sort, Sort::Int);
@@ -266,7 +277,7 @@ fn a_let_bound_tuple_applied_in_range_is_value_pure() {
         let (a, plan) = compile(input, &probe());
         assert_eq!(
             op_facts(input, &a, "Next"),
-            (ExprClass::ValuePure, RecursionKind::NonRecursive)
+            (Some(ExprClass::ValuePure), RecursionKind::NonRecursive)
         );
         assert!(a.expr_classes.values().all(|c| *c == ExprClass::ValuePure));
         let y = var(&plan, "y");
@@ -290,8 +301,8 @@ fn reachable_tlc_errors_are_value_faults_the_compiler_keeps() {
     for (tla, max) in [(div, 3), (head, 2)] {
         with_input(&tla, PLAIN, |input| {
             let (a, plan) = compile(input, &probe());
-            assert_eq!(op_facts(input, &a, "Init").0, ExprClass::ValuePure);
-            assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
+            assert_eq!(op_facts(input, &a, "Init").0, Some(ExprClass::ValuePure));
+            assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValueFault));
             assert!(a.expr_classes.values().any(|c| *c == ExprClass::ValueFault));
             assert!(a.gpu_eligible);
             let x = var(&plan, "x");
@@ -311,7 +322,7 @@ fn identity_sensitive_operations_decline_at_their_operator() {
     );
     with_input(&mixed, PLAIN, |input| {
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValueFault));
         assert_eq!(var(&plan, "x").bounds, closed(0, 0));
     });
     // TLC prints a record by its Java class, which a canonical record does not keep
@@ -359,8 +370,10 @@ fn effects_compile_on_the_cpu_and_decline_elsewhere() {
     with_input(&tla, PLAIN, |input| {
         let next = op(input, "Next");
         let (a, plan) = compile(input, &probe());
-        assert_eq!(a.op_classes[next.index()], ExprClass::Effectful);
-        let effects = a.op_effects[next.index()];
+        assert_eq!(a.op_facts[next.index()].class(), Some(ExprClass::Effectful));
+        let effects = a.op_facts[next.index()]
+            .effects()
+            .expect("a solved operator");
         assert!(effects.writes_registers && effects.prints);
         assert!(!effects.writes_files && !effects.reads_seen_states && !effects.unknown_call);
         assert!(a.uses_runtime_effects);
@@ -389,7 +402,7 @@ fn open_integers_take_room_from_the_integer_options() {
         // the default room is 2^5 - 1 values past the open side's seed: 0..36 in 6 bits;
         // each addition must fit the compiled representation
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValueFault));
         let x = var(&plan, "x");
         assert_eq!(
             x.bounds,
@@ -407,7 +420,7 @@ fn open_integers_take_room_from_the_integer_options() {
     with_policy(RUNTIME, IntegerPolicy::Tlc32, &tla, PLAIN, |input| {
         // TLC's own range reaches i32::MAX
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValueFault));
         assert_eq!(var(&plan, "x").repr, int(0, i64::from(i32::MAX), 31));
     });
 }
@@ -569,7 +582,11 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
         "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\n",
         |input| {
             let (a, plan) = compile(input, &probe());
-            assert!(a.op_classes.iter().all(|c| *c == ExprClass::ValuePure));
+            assert!(
+                a.op_facts
+                    .iter()
+                    .all(|f| f.class() == Some(ExprClass::ValuePure))
+            );
             let f = var(&plan, "f");
             assert_eq!(
                 f.sort,
@@ -682,7 +699,10 @@ fn recursion_compiles_only_in_the_shapes_that_end_where_tlc_ends() {
         assert_eq!(op_facts(input, &a, "F").1, RecursionKind::LoopFoldable);
         assert_eq!(op_facts(input, &a, "Next").1, RecursionKind::NonRecursive);
         // every reachable call stays within `fact`'s domain
-        assert_eq!(op_facts(input, &a, "fact!app").0, ExprClass::ValuePure);
+        assert_eq!(
+            op_facts(input, &a, "fact!app").0,
+            Some(ExprClass::ValuePure)
+        );
         // Init gives 2 - 2 and every step (2 + 6 + 2) % 4
         let x = var(&plan, "x");
         assert_eq!(x.bounds, closed(0, 2));
@@ -766,7 +786,7 @@ fn every_action_path_assigns_as_tlc_walks_it() {
                     open_high: true
                 }
             );
-            assert_eq!(op_facts(input, &a, "Inv").0, ExprClass::ValueFault);
+            assert_eq!(op_facts(input, &a, "Inv").0, Some(ExprClass::ValueFault));
         });
     }
     let implies = module(
@@ -778,9 +798,9 @@ fn every_action_path_assigns_as_tlc_walks_it() {
         let (a, plan) = compile(input, &probe());
         // each path assigns `x'` once: the guard bounds the increment, and the search
         // sees the 101 states one by one
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
         assert_eq!(var(&plan, "x").bounds, closed(0, 100));
-        assert_eq!(op_facts(input, &a, "Inv").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Inv").0, Some(ExprClass::ValueFault));
     });
     // an unassigned `x \subseteq S` in Init takes every subset of S
     let subsets = module(
@@ -804,7 +824,7 @@ fn every_action_path_assigns_as_tlc_walks_it() {
     with_input(&retest, PLAIN, |input| {
         let (a, plan) = compile(input, &probe());
         assert_eq!(var(&plan, "x").bounds, closed(0, 1));
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
     });
     // a path that leaves a variable unassigned is TLC's error, on the action itself
     let partial = module(
@@ -829,7 +849,7 @@ fn an_operand_of_several_kinds_keeps_every_success() {
     );
     with_input(&tla, WITH_INV, |input| {
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValueFault));
         let Bounds::IntRange { min, max, .. } = var(&plan, "x").bounds else {
             panic!("expected an integer range");
         };
@@ -853,7 +873,7 @@ fn a_recursive_summary_belongs_to_one_call() {
         let (a, plan) = compile(input, &probe());
         assert_eq!(op_facts(input, &a, "Get").1, RecursionKind::LoopFoldable);
         assert_eq!(var(&plan, "y").bounds, closed(0, 4));
-        assert_eq!(op_facts(input, &a, "Inv").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Inv").0, Some(ExprClass::ValueFault));
     });
 }
 
@@ -868,7 +888,7 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
     with_input(&pow, PLAIN, |input| {
         let (a, plan) = compile(input, &probe());
         assert_eq!(var(&plan, "y").bounds, closed(-8, 4));
-        assert_eq!(op_facts(input, &a, "Init").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Init").0, Some(ExprClass::ValuePure));
     });
     // `0^0` is TLC's error
     let zero = module(
@@ -878,7 +898,7 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
     );
     with_input(&zero, PLAIN, |input| {
         let (a, _) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Init").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Init").0, Some(ExprClass::ValueFault));
     });
     // the runtime guard stops this path before the wide sum enters the state
     let over = module(
@@ -888,7 +908,7 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
     for policy in [IntegerPolicy::Math, IntegerPolicy::Tlc32] {
         with_policy(RUNTIME, policy, &over, PLAIN, |input| {
             let (a, plan) = compile(input, &probe());
-            assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
+            assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValueFault));
             assert_eq!(var(&plan, "x").bounds, closed(2_147_483_600, 2_147_483_600));
         });
     }
@@ -899,7 +919,7 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
     );
     with_input(&typed, WITH_INV, |input| {
         let (a, _) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Inv").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Inv").0, Some(ExprClass::ValueFault));
     });
     // an overflowing power leaves `x` no value; the passes say so instead of panicking
     let div = module(
@@ -909,7 +929,7 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
     with_policy(RUNTIME, IntegerPolicy::Tlc32, &div, PLAIN, |input| {
         let solved = analyze(input, probe()).expect("the analysis accepts a reachable TLC error");
         let a = solved.analysis().clone();
-        assert_eq!(op_facts(input, &a, "Init").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Init").0, Some(ExprClass::ValueFault));
         match infer_schema(solved) {
             Err(DeclineReason::UnsupportedFeature { .. }) => {}
             other => panic!("expected the schema to decline a valueless variable, got {other:?}"),
@@ -975,7 +995,7 @@ fn a_doubling_let_chain_is_evaluated_once_per_definition() {
     body.push_str("a18 % 3");
     with_input(&module("Chain", &body), PLAIN, |input| {
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
         assert_eq!(var(&plan, "x").bounds, closed(0, 2));
     });
 }
@@ -1002,7 +1022,7 @@ fn messages_tlc_shows_follow_the_print_rule() {
     );
     with_input(&text_message, PLAIN, |input| {
         let (a, _) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValueFault));
     });
 }
 
@@ -1389,7 +1409,7 @@ fn a_universal_action_threads_each_path_through_every_member() {
         assert_eq!(var(&plan, "y").bounds, closed(0, 2));
         assert_eq!(var(&plan, "z").bounds, closed(0, 3));
         // <<7>>[2] on the second state is TLC's error
-        assert_eq!(op_facts(input, &a, "Inv").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Inv").0, Some(ExprClass::ValueFault));
     });
     // one member assigns; two members assign different values to one variable, which no
     // step satisfies
@@ -1408,7 +1428,7 @@ fn a_universal_action_threads_each_path_through_every_member() {
     with_input(&module("UniversalVaries", varies), PLAIN, |input| {
         let (a, plan) = compile(input, &probe());
         assert_eq!(var(&plan, "x").bounds, closed(0, 2));
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
     });
 }
 
@@ -1474,7 +1494,7 @@ fn a_call_through_an_operator_parameter_carries_the_callee_s_work() {
     with_input(&module("Callback", faulting), PLAIN, |input| {
         let solved = analyze(input, probe()).expect("analysis");
         let a = solved.analysis().clone();
-        assert_eq!(op_facts(input, &a, "Apply").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Apply").0, Some(ExprClass::ValueFault));
         let body = &input.program.ops[op(input, "Apply")].body;
         assert_eq!(a.expr_classes[&body.id()], ExprClass::ValueFault);
         assert_eq!(next_root(input, &a), ExprClass::ValueFault);
@@ -1486,8 +1506,8 @@ fn a_call_through_an_operator_parameter_carries_the_callee_s_work() {
         let solved = analyze(input, probe()).expect("analysis");
         let a = solved.analysis().clone();
         let apply = op(input, "Apply").index();
-        assert_eq!(a.op_classes[apply], ExprClass::Effectful);
-        assert!(a.op_effects[apply].prints);
+        assert_eq!(a.op_facts[apply].class(), Some(ExprClass::Effectful));
+        assert!(a.op_facts[apply].effects().is_some_and(|e| e.prints));
     });
     // through a LET definition and a lambda alike
     let local = "EXTENDS Naturals\nVARIABLE x\nApply(F(_), n) == F(n)\nInit == x = 0\n\
@@ -1495,7 +1515,7 @@ fn a_call_through_an_operator_parameter_carries_the_callee_s_work() {
     with_input(&module("CallbackLocal", local), PLAIN, |input| {
         let solved = analyze(input, probe()).expect("analysis");
         let a = solved.analysis().clone();
-        assert_eq!(op_facts(input, &a, "Apply").0, ExprClass::ValueFault);
+        assert_eq!(op_facts(input, &a, "Apply").0, Some(ExprClass::ValueFault));
     });
     // the same formal handed a total operator stays pure
     let safe = "EXTENDS Naturals\nVARIABLE x\nApply(F(_), n) == F(n)\nInc(n) == (n + 1) % 3\n\
@@ -1503,7 +1523,7 @@ fn a_call_through_an_operator_parameter_carries_the_callee_s_work() {
     with_input(&module("CallbackSafe", safe), PLAIN, |input| {
         let solved = analyze(input, probe()).expect("analysis");
         let a = solved.analysis().clone();
-        assert_eq!(op_facts(input, &a, "Apply").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Apply").0, Some(ExprClass::ValuePure));
         assert_eq!(next_root(input, &a), ExprClass::ValuePure);
     });
 }
@@ -1543,7 +1563,7 @@ fn a_comparison_that_converts_a_set_of_no_proven_size_declines() {
         |input| {
             let solved = analyze(input, probe()).expect("analysis");
             let a = solved.analysis().clone();
-            assert_eq!(op_facts(input, &a, "Inv").0, ExprClass::ValuePure);
+            assert_eq!(op_facts(input, &a, "Inv").0, Some(ExprClass::ValuePure));
         },
     );
 }
@@ -1646,12 +1666,12 @@ fn a_prime_inside_an_argument_or_let_reads_the_successor() {
             assert!(y.bit_width >= Width::new(1), "{name}");
             assert_eq!(
                 op_facts(input, &a, "Next").0,
-                ExprClass::ValuePure,
+                Some(ExprClass::ValuePure),
                 "{name}"
             );
             assert_eq!(
                 op_facts(input, &a, "Inv").0,
-                ExprClass::ValueFault,
+                Some(ExprClass::ValueFault),
                 "{name}"
             );
         });
@@ -1674,8 +1694,12 @@ fn a_function_over_an_empty_domain_is_the_empty_sequence() {
         with_input(&module(name, &body), WITH_INV, |input| {
             let (a, plan) = compile(input, &probe());
             assert_eq!(var(&plan, "x").bounds, closed(lo, 1), "{name}");
-            assert_eq!(op_facts(input, &a, "Next").0, next, "{name}");
-            assert_eq!(op_facts(input, &a, "Inv").0, ExprClass::ValuePure, "{name}");
+            assert_eq!(op_facts(input, &a, "Next").0, Some(next), "{name}");
+            assert_eq!(
+                op_facts(input, &a, "Inv").0,
+                Some(ExprClass::ValuePure),
+                "{name}"
+            );
         });
     }
 }
@@ -1712,7 +1736,7 @@ fn a_universal_action_walks_members_in_tlc_s_order() {
                 true => (ExprClass::ValuePure, 1),
                 false => (ExprClass::ValueFault, 0),
             };
-            assert_eq!(op_facts(input, &a, "Next").0, class, "{name}");
+            assert_eq!(op_facts(input, &a, "Next").0, Some(class), "{name}");
             assert_eq!(var(&plan, "x").bounds, closed(0, hi), "{name}");
         });
     }
@@ -1723,7 +1747,7 @@ fn a_universal_action_walks_members_in_tlc_s_order() {
                   IF i = \"a\" THEN x' = 1 ELSE IF i = \"z\" THEN y' = x' ELSE y' > 0";
     with_input(&module("ForallMiddle", middle), PLAIN, |input| {
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
         assert_eq!(var(&plan, "x").bounds, closed(0, 1));
         assert_eq!(var(&plan, "y").bounds, closed(0, 1));
     });
@@ -1745,8 +1769,15 @@ fn prints_and_register_reads_keep_their_place_or_decline() {
         with_input(&module(name, &body), PLAIN, |input| {
             let (a, plan) = compile(input, &probe());
             let next = op(input, "Next").index();
-            assert_eq!(a.op_classes[next], ExprClass::Effectful, "{name}");
-            assert!(a.op_effects[next].prints, "{name}");
+            assert_eq!(
+                a.op_facts[next].class(),
+                Some(ExprClass::Effectful),
+                "{name}"
+            );
+            assert!(
+                a.op_facts[next].effects().is_some_and(|e| e.prints),
+                "{name}"
+            );
             assert_eq!(var(&plan, "x").bounds, closed(0, 0), "{name}");
         });
     }
@@ -1804,7 +1835,7 @@ fn operator_arguments_to_library_methods_follow_each_method_s_checks() {
         );
         with_input(&module(name, &body), PLAIN, |input| {
             let (a, _) = compile(input, &probe());
-            assert_eq!(op_facts(input, &a, "Next").0, class, "{name}");
+            assert_eq!(op_facts(input, &a, "Next").0, Some(class), "{name}");
         });
     }
 }
@@ -1858,7 +1889,7 @@ fn is_finite_set_asks_each_operand_as_tlc_does() {
                     let a = solved.analysis().clone();
                     assert_eq!(
                         op_facts(input, &a, "Next").0,
-                        ExprClass::ValueFault,
+                        Some(ExprClass::ValueFault),
                         "{name}"
                     );
                 }
@@ -1870,7 +1901,7 @@ fn is_finite_set_asks_each_operand_as_tlc_does() {
                Next == x' = IF IsFiniteSet(Nat) THEN 1 ELSE 2";
     with_input(&module("NatFinite", nat), PLAIN, |input| {
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
         assert_eq!(var(&plan, "x").bounds, closed(0, 2));
     });
     // TLC returns TRUE on tuples, records and reduced functions, and faults on lazy
@@ -1976,7 +2007,7 @@ fn a_search_past_its_state_limit_keeps_every_value_it_cut_short() {
     );
     with_input(&tla, PLAIN, |input| {
         let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValuePure);
+        assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
         assert_eq!(var(&plan, "x").bounds, closed(0, 149));
         assert_eq!(var(&plan, "y").bounds, closed(0, 150));
     });
@@ -2077,7 +2108,6 @@ fn lazy_set_constructors_of_other_kinds_decline_and_eager_ones_fail() {
         ("LazyFilter", "Head(<<1, {i \\in x : TRUE}>>)"),
         ("LazyFunc", "Head(<<1, [i \\in x |-> 1]>>)"),
         ("LazySeqSet", "Head(<<1, Seq(x)>>)"),
-        ("LazySubseteq", "IF {} \\subseteq (SUBSET x) THEN 1 ELSE 0"),
         // TLC stops on `{1} \cup {"a"}` (exit 75) while keeping `(SUBSET {1}) \cup {"a"}` lazy;
         // canonical values do not track TLC's lazy set wrapper, so union declines conservatively
         ("LazyCupMixed", "Head(<<1, {1} \\cup {\"a\"}>>)"),
@@ -2092,6 +2122,17 @@ fn lazy_set_constructors_of_other_kinds_decline_and_eager_ones_fail() {
         PLAIN,
         identity,
     );
+    // a powerset test walks the candidate's members and stops at the first outside the
+    // base, so an empty candidate never uses the base that is no set: TLC takes the step to
+    // x = 1 (4 generated, 2 distinct)
+    for (name, next) in [
+        ("LazySubseteq", "IF {} \\subseteq (SUBSET x) THEN 1 ELSE 0"),
+        ("LazyPowersetMember", "IF {} \\in (SUBSET x) THEN 1 ELSE 0"),
+    ] {
+        solved(name, &from_zero(next), PLAIN, |_, _, plan| {
+            assert_eq!(var(plan, "x").bounds, closed(0, 1), "{name}");
+        });
+    }
     // TLC evaluates these at once and stops with its error before any step from 0
     for (name, next) in [
         ("EagerMap", "Head(<<1, {1 : i \\in x}>>)"),
@@ -2242,8 +2283,8 @@ fn a_recursive_function_s_effects_belong_to_its_definition() {
         PLAIN,
         |input, a, plan| {
             let f = op(input, "f").index();
-            assert_eq!(a.op_classes[f], ExprClass::Effectful);
-            assert!(a.op_effects[f].prints);
+            assert_eq!(a.op_facts[f].class(), Some(ExprClass::Effectful));
+            assert!(a.op_facts[f].effects().is_some_and(|e| e.prints));
             assert_eq!(next_root(input, a), ExprClass::Effectful);
             assert_eq!(var(plan, "x").bounds, closed(0, 0));
         },
@@ -2287,7 +2328,7 @@ fn cardinality_fails_wherever_a_size_may_pass_tlc_s_integers() {
          Next == s' = s \\cup {n} /\\ n' = (n + 1) % 300\nInv == Cardinality(s) >= 0",
         WITH_INV,
         |input, a, plan| {
-            assert_eq!(op_facts(input, a, "Inv").0, ExprClass::ValueFault);
+            assert_eq!(op_facts(input, a, "Inv").0, Some(ExprClass::ValueFault));
             assert_eq!(var(plan, "n").bounds, closed(0, 299));
             let Bounds::SetCap { elem, .. } = &var(plan, "s").bounds else {
                 panic!("expected a set");
@@ -2610,6 +2651,170 @@ fn a_set_past_what_the_analysis_lists_declines_with_its_typed_limit() {
                 assert_eq!(stop, ResourceStop::TooLarge { what, size }, "{set}");
             }
             other => panic!("{set}: expected a resource limit, got {other:?}"),
+        });
+    }
+}
+
+#[test]
+fn a_set_tlc_lists_in_its_own_order_declines_where_the_order_decides() {
+    // TLC 2026.11.28 walks the lazy union A \cup B in its own order, testing
+    // [a |-> 2, b |-> 0] (outside the right set) first and passing, where the normalized
+    // order meets [a |-> 1, b |-> 0] first and compares 0 with "bad" (exit 75). A constraint
+    // and the invariant of a state the constraint discards see the union before TLC
+    // fingerprints the state, so they walk it unnormalized too (TLC: deadlock, exit 11, and
+    // exit 0)
+    let sets = "EXTENDS Naturals\nA == {[a |-> 2, b |-> 0]}\nB == [a : {1}, b : {0}]\n";
+    let test = r#"~(u \subseteq [a : {1}, b : {"bad"}])"#;
+    let cases = [
+        (
+            module(
+                "HeldInv",
+                &format!(
+                    "{sets}VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
+                     Inv == x = 0 => ~((A \\cup B) \\subseteq [a : {{1}}, b : {{\"bad\"}}])"
+                ),
+            ),
+            WITH_INV,
+            "Inv",
+        ),
+        (
+            module(
+                "HeldCon",
+                &format!(
+                    "{sets}VARIABLES u, x\nInit == u = {{}} /\\ x = 0\n\
+                     Next == x = 0 /\\ x' = 1 /\\ u' = A \\cup B\nCon == x = 0 \\/ {test}"
+                ),
+            ),
+            "INIT Init\nNEXT Next\nCONSTRAINT Con\n",
+            "Con",
+        ),
+        (
+            module(
+                "HeldDiscarded",
+                &format!(
+                    "{sets}VARIABLES u, x\nInit == u = {{}} /\\ x = 0\n\
+                     Next == x = 0 /\\ x' = 1 /\\ u' = A \\cup B\nCon == x = 0\n\
+                     Inv == x = 0 \\/ {test}"
+                ),
+            ),
+            "INIT Init\nNEXT Next\nCONSTRAINT Con\nINVARIANT Inv\n",
+            "Inv",
+        ),
+    ];
+    for (tla, cfg, owner) in cases {
+        with_input(&tla, cfg, |input| match analyze(input, probe()) {
+            Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
+                assert_eq!(at, Some(op(input, owner)), "{tla}");
+                assert!(expr.is_some(), "{tla}");
+            }
+            Err(other) => panic!("{tla}: expected an identity-sensitive decline, got {other:?}"),
+            Ok(_) => panic!("{tla}: expected an identity-sensitive decline"),
+        });
+    }
+}
+
+/// Under a VIEW TLC keeps each state as its step assigned it, so a state two steps reach with
+/// equal values but different set classes is explored as each holds it: here `s` holds
+/// `{[a |-> 1]}` as an enumeration from one step and as a record product from the other, and
+/// only the product's membership walks the candidate's fields
+#[test]
+fn a_view_explores_each_class_a_state_is_held_in() {
+    let spec = |name: &str, product: &str| {
+        module(
+            name,
+            &format!(
+                "VARIABLES s, t\nInit == s = {{}} /\\ t = 0\n\
+                 Next == \\/ t = 0 /\\ t' = 1 /\\ s' = {{[a |-> 1]}}\n\
+                 \x20       \\/ t = 0 /\\ t' = 1 /\\ s' = {product}\n\
+                 \x20       \\/ t = 1 /\\ t' = 2 /\\ s' = s /\\ [b |-> 0] \\in s\nV == <<s, t>>"
+            ),
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nVIEW V\n";
+    with_input(
+        &spec("ViewHeldProduct", "[a : {1}]"),
+        cfg,
+        |input| match analyze(input, probe()) {
+            Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
+                assert_eq!(at, Some(op(input, "Next")));
+                assert!(expr.is_some());
+            }
+            Err(other) => panic!("expected an identity-sensitive decline, got {other:?}"),
+            Ok(_) => panic!("expected an identity-sensitive decline"),
+        },
+    );
+    // the same state reached twice as an enumeration compares records as values
+    with_input(&spec("ViewHeldEnum", "{[a |-> 1]}"), cfg, |input| {
+        compile(input, &probe());
+    });
+}
+
+/// A value holding a record product compares the product field by field in TLC's intern
+/// order, which canonical comparison does not follow, wherever it sits; TLC 2026.11.28 raises
+/// exit 76 on each, so the analysis declines at the comparison
+#[test]
+fn comparisons_of_values_holding_record_products_decline() {
+    let (bad, ok) = (r#"[b : {"bad"}, a : {1}]"#, "[b : {0}, c : {1}]");
+    let cases = [
+        format!("[{bad} -> {{0}}] # [{ok} -> {{0}}]"),
+        format!("{{{bad}}} # {{{ok}}}"),
+        format!("[k |-> {bad}] # [k |-> {ok}]"),
+        format!("<<{bad}>> # <<{ok}>>"),
+        format!(r"[i \in {{1}} |-> {bad}] # [i \in {{1}} |-> {ok}]"),
+        format!(r"{ok} \notin {{{bad}}}"),
+        format!(r"{{{ok}}} \subseteq {{{bad}}}"),
+        format!(r"{{{ok}}} \ {{{bad}}} = {{{ok}}}"),
+        format!(r"{{{ok}}} \cap {{{bad}}} = {{}}"),
+        format!(r"{{{bad}}} \cup {{{ok}}} = {{}}"),
+        format!("Cardinality({{{bad}, {{{ok}}}}}) = 7"),
+        format!(r"[k |-> {bad}] \in [k : {{{ok}}}]"),
+        format!(r"[r \in {{{bad}}} |-> 0][{ok}] = 0"),
+        format!(r"[[r \in {{{bad}}} |-> 0] EXCEPT ![{ok}] = 1] = 0"),
+        format!("(({bad} :> 0) @@ ({ok} :> 1)) = 0"),
+    ];
+    let mut specs: Vec<String> = cases
+        .iter()
+        .map(|inv| {
+            module(
+                "Nested",
+                &format!(
+                    "EXTENDS Naturals, TLC, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+                     Next == x = 0 /\\ x' = 1\nInv == x = 0 \\/ ({inv})"
+                ),
+            )
+        })
+        .collect();
+    // DOMAIN of a function over a product the state holds is that product itself
+    specs.push(module(
+        "Nested",
+        "EXTENDS Naturals\nVARIABLES s, x\nInit == s = [b : {\"bad\"}, a : {1}] /\\ x = 0\n\
+         Next == s' = s /\\ x' = 1\n\
+         Inv == x = 0 \\/ ([b |-> 0, c |-> 1] \\notin DOMAIN [r \\in s |-> 0])",
+    ));
+    for tla in specs {
+        with_input(&tla, WITH_INV, |input| match analyze(input, probe()) {
+            Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
+                assert_eq!(at, Some(op(input, "Inv")), "{tla}");
+                assert!(expr.is_some(), "{tla}");
+            }
+            Err(other) => panic!("{tla}: expected an identity-sensitive decline, got {other:?}"),
+            Ok(_) => panic!("{tla}: expected an identity-sensitive decline"),
+        });
+    }
+    // plain records, and a field of a record holding a product, compare as values
+    for inv in [
+        r#"[k |-> 1] \in [k : {1}] /\ <<1>> \in {<<1>>, <<2>>}"#.to_string(),
+        format!(r#"[f |-> {bad}, g |-> 1]["g"] = 1 /\ [f |-> {bad}, g |-> 1].g = 1"#),
+    ] {
+        let tla = module(
+            "Plain",
+            &format!(
+                "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x = 0 /\\ x' = 1\n\
+                 Inv == x = 0 \\/ ({inv})"
+            ),
+        );
+        with_input(&tla, WITH_INV, |input| {
+            compile(input, &probe());
         });
     }
 }

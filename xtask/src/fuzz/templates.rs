@@ -13,7 +13,8 @@
 //!   names, strings and comments holding quotes, backslashes, comment and raw-string syntax and
 //!   non-ASCII text, all reaching the generated code through `gen/src/text.rs`
 //! - `multiplicity`: primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate
-//!   one successor many times (often past 16), beside nested and multi-path `EXCEPT`s
+//!   one successor many times (often past 16), beside nested and multi-path `EXCEPT`s, and
+//!   unbuilt unions walked with their repeats, held, assigned or converted by `TLCEval`
 //! - `runtime-set-tuple`: tuples of runtime sets lengthened by `\o` and `Append`, so no
 //!   tuple length is fixed by `Init`'s value
 //! - `lazy-function`: `[t \in S |-> body]` with a failing body held in tuples, records,
@@ -40,7 +41,8 @@
 //!   that reads a register after writing it, startup register defaults, cached random
 //!   values, disjunctions of register writes in Init, named writes and stop requests
 //!   before a later invariant violation under `--continue`
-//! - `set-quantifier`: competing faults and decisions in packed and sparse sets
+//! - `set-quantifier`: competing faults and decisions in packed and sparse sets, and powerset
+//!   and subset tests that walk an unbuilt union in TLC's raw order at any depth
 //! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
@@ -1499,6 +1501,107 @@ fn hostile_spec(rng: &mut Rng) -> TextSpec {
 
 fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["multiplicity"]);
+    if rng.chance(1, 8) {
+        // fingerprinting normalizes a state's enumerations and keeps a lazy union lazy, and a
+        // union a record or set literal holds, or one a step just chose, is not yet
+        // fingerprinted, so each walks its repeats as built. `u' \subseteq U` assigns `u`
+        // wherever its left side names the variable, through an alias, a label, a LET
+        // definition or an operator parameter, and listing `SUBSET U` builds the shared union
+        // in place, so a later walk of `U` meets each member once
+        let (feature, defs, init, next) = *rng.pick(&[
+            (
+                "held_lazy_union",
+                "",
+                r"u = P \cup P /\ x = {}",
+                r"UNCHANGED u /\ x' \in u",
+            ),
+            (
+                "held_union_receiver",
+                "",
+                r"u = P \cup P /\ x = {}",
+                r"UNCHANGED u /\ x' \in u \cup {{1}}",
+            ),
+            (
+                "held_built_union",
+                "",
+                r"u = {{1, 2}, {2, 3}} /\ x = 1",
+                r"UNCHANGED u /\ x' \in (UNION u) \cup {1}",
+            ),
+            (
+                "held_field_union",
+                "",
+                r"u = {} /\ x = {}",
+                r"UNCHANGED u /\ x' \in [a |-> P \cup P].a",
+            ),
+            (
+                "held_chosen_union",
+                "",
+                r"u = {} /\ x = {}",
+                r"u' \in {P \cup P} /\ x' \in u'",
+            ),
+            (
+                "assigned_subseteq_direct",
+                "U == P \\cup P\n",
+                r"u = {} /\ x = {}",
+                r"(u' \subseteq U /\ u' = {} /\ UNCHANGED x) \/ (x = {} /\ x' \in U /\ UNCHANGED u)",
+            ),
+            (
+                "assigned_subseteq_alias",
+                "U == P \\cup P\nAlias == u'\n",
+                r"u = {} /\ x = {}",
+                r"(Alias \subseteq U /\ u' = {} /\ UNCHANGED x) \/ (x = {} /\ x' \in U /\ UNCHANGED u)",
+            ),
+            (
+                "assigned_subseteq_label",
+                "U == P \\cup P\n",
+                r"u = {} /\ x = {}",
+                r"((L:: u') \subseteq U /\ u' = {} /\ UNCHANGED x) \/ (x = {} /\ x' \in U /\ UNCHANGED u)",
+            ),
+            (
+                "assigned_subseteq_let",
+                "U == P \\cup P\n",
+                r"u = {} /\ x = {}",
+                r"((LET t == u' IN t \subseteq U) /\ u' = {} /\ UNCHANGED x) \/ (x = {} /\ x' \in U /\ UNCHANGED u)",
+            ),
+            (
+                "assigned_subseteq_param",
+                "U == P \\cup P\nPut(a) == a \\subseteq U\n",
+                r"u = {} /\ x = {}",
+                r"(Put(u') /\ u' = {} /\ UNCHANGED x) \/ (x = {} /\ x' \in U /\ UNCHANGED u)",
+            ),
+            (
+                "assigned_subseteq_init_alias",
+                "U == P \\cup P\nAlias == u\n",
+                r"x = {} /\ Alias \subseteq U /\ u = {}",
+                r"x' \in U /\ UNCHANGED u",
+            ),
+            // `TLCEval` of a constant expression is computed once and normalized, and of one
+            // that reads the state is converted afresh, keeping the union's repeats
+            (
+                "tlceval_constant_union",
+                "",
+                r"u = {} /\ x = {}",
+                r"UNCHANGED u /\ x' \in TLCEval(P \cup P) \cup TLCEval(P \cup P)",
+            ),
+            (
+                "tlceval_state_union",
+                "",
+                r"u = 1..2 /\ x = {}",
+                r"UNCHANGED u /\ x' \in TLCEval((SUBSET u) \cup (SUBSET u)) \cup {{3}}",
+            ),
+        ]);
+        features.insert(feature);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    "VARIABLES u, x\nP == SUBSET {{1, 2}}\n{defs}Init == {init}\nNext == {next}\n"
+                ),
+            ),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     if rng.chance(1, 5) {
         let (feature, init, set) = rng.pick(&[
             ("bare_union", "0", "UNION {0..1, 1..2}"),
@@ -2807,6 +2910,56 @@ Inv == [i \in 2..1 |-> x] \notin [a: {0}]
             features,
         };
     }
+    if rng.chance(1, 10) {
+        // a lazy `\cap`, `\` or filter of a union that repeats members walks the union's
+        // repeats: a LET definition is computed at each use, while a shared definition is
+        // walked as built once a use such as Cardinality or an equality builds it in place,
+        // and a union taken out of a value built in the step is walked as that value holds it
+        let (def, set, guard, feature) = match rng.below(4) {
+            0 => ("", "LET V == P \\cup P IN ", "TRUE", "narrow_let"),
+            1 => ("U == P \\cup P\n", "", "{} \\in U", "narrow_shared_walked"),
+            2 => (
+                "U == P \\cup P\n",
+                "",
+                *rng.pick(&["Cardinality(U) = 4", "U = U"]),
+                "narrow_shared_built",
+            ),
+            _ => ("", "", "TRUE", "narrow_taken"),
+        };
+        let v = if set.is_empty() { "U" } else { "V" };
+        let narrowed = if feature == "narrow_taken" {
+            rng.pick(&[
+                "CHOOSE c \\in {P \\cup P} : TRUE",
+                "[a |-> P \\cup P].a",
+                "<<P \\cup P>>[1]",
+                "[[a |-> {}] EXCEPT !.a = P \\cup P].a",
+                "DOMAIN [t \\in P \\cup P |-> 1]",
+                "DOMAIN [[t \\in P \\cup P |-> 1] EXCEPT ![{}] = 2]",
+            ])
+            .to_string()
+        } else {
+            rng.pick(&[
+                format!("{v} \\cap P"),
+                format!("P \\cap {v}"),
+                format!("{v} \\ {{{{3}}}}"),
+                format!("{{y \\in {v} : TRUE}}"),
+                format!("{{y \\in {v} : 1 \\in y}}"),
+                v.to_string(),
+            ])
+            .clone()
+        };
+        features.insert(feature);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    "VARIABLE s\nP == SUBSET {{1, 2}}\n{def}Init == s = {{}} /\\ {guard}\nNext == {set}s' \\in ({narrowed})\n"
+                ),
+            ),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     let steps = rng.range(2, 4);
     let (init, init_feature) = match rng.below(4) {
         0 => ("{}", "init_empty"),
@@ -3064,6 +3217,74 @@ TypeOK == s \subseteq 1..{width}
             module: wrap("", &body),
             cfg: cfg(&[], &["TypeOK".into()], "", true),
             features: BTreeSet::from([storage, "lazy_before_store"]),
+        };
+    }
+    if rng.chance(1, 8) {
+        // a quantifier normalizes a union that repeats members, a subset test walks it in
+        // TLC's order, and a record product tests a record's fields in lockstep by intern order
+        let (dom, test, feature) = *rng.pick(&[
+            (r"P \cup P", r"(P \cup P) \subseteq SUBSET {1, 2}", "repeat_domain"),
+            (
+                r"(P \cup P) \cap P",
+                r"{y \in P \cup P : 1 \in y} \subseteq P",
+                "narrowed_domain",
+            ),
+            (
+                r"UNION {P \cup P, {}}",
+                r#"\A r \in {[b |-> 1, c |-> 2]} : r \notin [a : {1}, b : {"bad"}]"#,
+                "record_lockstep",
+            ),
+            (
+                r"{y \in P \cup P : TRUE}",
+                r#"{[b |-> 1, c |-> 2]} \subseteq ([b : {1}, c : {2}] \cup [a : {1}, b : {"bad"}])"#,
+                "record_union",
+            ),
+        ]);
+        let body = format!(
+            "VARIABLE s\nP == SUBSET {{1, 2}}\nInit == s = {{}}\nNext == \\E y \\in {dom} : s' = y\nInv == {test}\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features: BTreeSet::from([feature]),
+        };
+    }
+    if rng.chance(1, 4) {
+        // a powerset test walks an unbuilt union in TLC's raw order, left operand first, and
+        // stops at the first member outside the base, so whether it reaches a member whose
+        // comparison is an error depends on that order at any depth, while a quantifier over
+        // the same union lists it normalized
+        let m = *rng.pick(&[
+            r#"{[zz1 |-> 2, zz3 |-> 0]} \cup [{"zz1", "zz2"} -> {"bad"}]"#,
+            r#"[{"zz1", "zz2"} -> {"bad"}] \cup {[zz1 |-> 2, zz3 |-> 0]}"#,
+        ]);
+        let r = r#"{[zz1 |-> 2, zz2 |-> 0]} \cup [{"zz1", "zz2"} -> {1}]"#;
+        let (defs, test, feature) = *rng.pick(&[
+            ("", r"M \notin SUBSET T", "powerset_direct"),
+            ("P == SUBSET T\n", r"M \notin P", "powerset_direct"),
+            ("", r"~({M} \subseteq SUBSET T)", "powerset_family"),
+            ("P == SUBSET T\n", r"~({M} \subseteq P)", "powerset_family"),
+            ("", r"N \notin SUBSET R", "powerset_record_base"),
+            (
+                "",
+                r"[k \in {1} |-> N] \notin [{1} -> SUBSET R]",
+                "powerset_nested",
+            ),
+            ("", r"[a |-> M] \notin [a : SUBSET T]", "powerset_nested"),
+            ("", r"M \notin (SUBSET T) \cup {{}}", "powerset_nested"),
+            ("", r"<<M>> \notin (SUBSET T) \X {1}", "powerset_nested"),
+            ("", r"N \subseteq R", "subseteq_raw_order"),
+            ("", r"\A n \in N : n \in R", "quantifier_normalized"),
+        ]);
+        let body = format!(
+            "VARIABLE s\nM == {m}\nN == {r}\nT == {{[zz1 |-> 1, zz2 |-> 0], [zz1 |-> 9, zz4 |-> 0]}}\n\
+             R == [zz1 : {{1}}, zz2 : {{\"bad\"}}]\n{defs}Init == s = 0\nNext == UNCHANGED s\n\
+             Inv == s = 1 \\/ {test}\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features: BTreeSet::from([feature]),
         };
     }
     let k = rng.range(65, 150);
@@ -3717,10 +3938,11 @@ mod tests {
     #[test]
     fn each_template_reaches_its_bug_class() {
         let features = |t: Template| -> BTreeSet<&'static str> {
-            // the override cases also split on the key class, domain size and value range
+            // the override cases also split on the key class, domain size and value range, and
+            // the multiplicity cases pick one of many held or shared unions only one time in 8
             let seeds = match t {
                 Template::Override => 8192,
-                Template::Temporal => 2048,
+                Template::Temporal | Template::Multiplicity => 2048,
                 _ => 200,
             };
             (0..seeds)
@@ -3827,6 +4049,14 @@ mod tests {
             "multi_except",
             "duplicate_branch",
             "integer_overflow",
+            "assigned_subseteq_direct",
+            "assigned_subseteq_alias",
+            "assigned_subseteq_label",
+            "assigned_subseteq_let",
+            "assigned_subseteq_param",
+            "assigned_subseteq_init_alias",
+            "tlceval_constant_union",
+            "tlceval_state_union",
         ] {
             assert!(m.contains(f), "multiplicity never reaches {f}");
         }
@@ -4098,6 +4328,16 @@ mod tests {
                     "fault_first",
                     "lazy_before_store",
                     "tuple_binder",
+                    "repeat_domain",
+                    "narrowed_domain",
+                    "record_lockstep",
+                    "record_union",
+                    "powerset_direct",
+                    "powerset_family",
+                    "powerset_record_base",
+                    "powerset_nested",
+                    "subseteq_raw_order",
+                    "quantifier_normalized",
                 ][..],
             ),
             (
@@ -4105,6 +4345,10 @@ mod tests {
                 &[
                     "arena_comparison",
                     "function_membership",
+                    "narrow_let",
+                    "narrow_shared_walked",
+                    "narrow_shared_built",
+                    "narrow_taken",
                     "variant_domain",
                     "guarded_filter",
                     "init_empty",

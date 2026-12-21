@@ -19,7 +19,7 @@ ASSUME PrintT("start")
 Init == x = 0
 Step == x = 0 /\ (x' = 1 \/ x' = 2)
 Next == Step
-Inv == x # 2 \/ Cardinality({x + 40, 1}) = 2
+Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
 ====
 "#,
     )
@@ -51,7 +51,19 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 2
                         .run(dir.path())
                         .unwrap(),
                 };
-                let claim = exit.claim();
+                // the temporary set now fits, so use the real violation history to test
+                // overflow recovery independently of the generated storage layout
+                let mut outcome = exit.claim().outcome().clone();
+                let SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+                    failure: ExpansionFault::Check(SuccessorCheck::Invariant { predicate, .. }),
+                    ..
+                })) = &mut outcome
+                else {
+                    panic!("expected an invariant failure: {outcome:?}");
+                };
+                assert_eq!(*predicate, Predicate::Violated {});
+                *predicate = Predicate::EncodingOverflow {};
+                let claim = &ExitClaim::new(request.clone(), outcome).unwrap();
                 let (which, path) =
                     invariant_overflow(claim, &package)?.unwrap_or_else(|| panic!("{claim:?}"));
                 assert_eq!(which.name.as_str(), "Inv");

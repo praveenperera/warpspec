@@ -4,6 +4,17 @@
 /// TLC's default `-maxSetSize` bound (`TLCGlobals.setBound`) on constructed enumerated sets.
 pub const DEFAULT_MAX_SET_SIZE: u64 = 1_000_000;
 
+/// The capacity a TLC `ValueVec` starts at, which it fills without checking `-maxSetSize`
+pub const VALUE_VEC_INITIAL: u64 = 10;
+
+/// The most entries one growing TLC `ValueVec` holds before TLC raises its set-size error:
+/// it starts at [`VALUE_VEC_INITIAL`] and checks `-maxSetSize` only when it grows past its
+/// capacity, so it holds `max(10, max_set_size)`. A vector TLC preallocates to its final size
+/// (a set literal, a powerset) never grows and is never checked
+pub fn value_vec_limit(max_set_size: u64) -> u64 {
+    max_set_size.max(VALUE_VEC_INITIAL)
+}
+
 /// The most members a lazy set may list during dynamic evaluation.
 pub const LIST_LIMIT: u64 = 1 << 22;
 

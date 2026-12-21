@@ -467,20 +467,23 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
 fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("InvOverflow.tla");
+    // x exceeds the exact-value limit so Next widens q's sequence length while keeping seq_cap
+    // at 6; on the pruned 3-element successor, q \o q \o q (length 9) overflows at runtime
     std::fs::write(
         &spec,
         "---- MODULE InvOverflow ----\n\
          EXTENDS Sequences, Integers\n\
-         VARIABLE q\n\
-         Init == q = <<1, 2>>\n\
-         Next == q' = q\n\
-         Inv == {q[1] + 2} # {1}\n\
+         VARIABLES x, q\n\
+         Init == x \\in 1..257 /\\ q = <<1, 2>>\n\
+         Next == x' = x /\\ q' = IF x = 99 THEN Append(q, x * 1000000) ELSE q\n\
+         Constraint == q[Len(q)] <= 2\n\
+         Inv == Len(q \\o q \\o q) >= 6\n\
          ====\n",
     )
     .unwrap();
     std::fs::write(
         spec.with_extension("cfg"),
-        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        "INIT Init\nNEXT Next\nCONSTRAINT Constraint\nINVARIANT Inv\n",
     )
     .unwrap();
 
@@ -494,24 +497,39 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["result"], "ok", "{backend}: {r}");
         assert_eq!(r["cpu_backend"], "interp", "{backend}: {r}");
-        assert_eq!(r["stats"]["distinct"], 1, "{backend}: {r}");
-        assert_eq!(r["stats"]["generated"], 2, "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 257, "{backend}: {r}");
+        assert_eq!(r["stats"]["generated"], 514, "{backend}: {r}");
     }
 
     for backend in ["jit", "rustc"] {
         let out = Command::new(binary())
-            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
+            .args([
+                "check",
+                "--json",
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+            ])
             .arg(&spec)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["result"], "stopped", "{backend}: {r}");
-        assert_eq!(r["error"]["kind"], "encoding_overflow");
-        assert_eq!(r["trace"][0]["vars"]["q"], json!([1, 2]));
-        assert_eq!(r["compiled_bfs"]["distinct"], 1);
-        assert_eq!(r["compiled_bfs"]["init"], Value::Null);
-        assert_eq!(r["stats"], Value::Null);
+        assert_eq!(r["error"]["kind"], "encoding_overflow", "{backend}: {r}");
+        assert_eq!(r["error"]["invariant"], "Inv", "{backend}: {r}");
+        assert_eq!(r["trace"][0]["vars"]["q"], json!([1, 2]), "{backend}: {r}");
+        assert_eq!(
+            r["trace"][1]["vars"]["q"],
+            json!([1, 2, 99_000_000]),
+            "{backend}: {r}"
+        );
+        assert_eq!(r["trace"][1]["pruned"], json!(true), "{backend}: {r}");
+        assert_eq!(r["compiled_bfs"]["distinct"], 257, "{backend}: {r}");
+        assert_eq!(r["compiled_bfs"]["init"], 257, "{backend}: {r}");
+        assert_eq!(r["stats"], Value::Null, "{backend}: {r}");
     }
 }
 

@@ -44,7 +44,8 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::types::DeclineReason;
 pub use super::types::{
-    CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, Sort, TempId,
+    Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, SetExpr, SetOp,
+    SetSource, Sort, TempId,
 };
 pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 
@@ -566,6 +567,17 @@ impl CoreBuilder {
         if let CoreExpr::Val(v) = expr {
             return v;
         }
+        // a comprehension owns a region with checks and possibly effects, not a pure CSE
+        if matches!(&expr, CoreExpr::Set(s) if matches!(s.source, SetSource::Comprehension { .. }))
+        {
+            let dst = self.fresh_temp(sort.clone());
+            self.push(Stmt::Let {
+                dst,
+                sort: sort.clone(),
+                def: Def::Expr(expr),
+            });
+            return CoreVal::Dynamic(dst, sort);
+        }
         let key = digest(&expr, &sort);
         if let Some(t) = self
             .scopes
@@ -663,7 +675,17 @@ pub fn each_operand<'a>(expr: &'a CoreExpr, f: &mut dyn FnMut(&'a CoreVal)) {
             f(then_val);
             f(else_val);
         }
-        CoreExpr::MakeSet(xs) | CoreExpr::MakeSeq(xs) => xs.iter().for_each(f),
+        CoreExpr::First(v) => f(v),
+        CoreExpr::Set(set) => match &set.source {
+            SetSource::Listed(xs) => xs.iter().for_each(f),
+            SetSource::Combine(_, x, y) => {
+                f(x);
+                f(y);
+            }
+            SetSource::Power(x) | SetSource::Flatten(x) => f(x),
+            SetSource::Comprehension { plan, .. } => plan.bounds.iter().for_each(|b| f(&b.domain)),
+        },
+        CoreExpr::MakeSeq(xs) => xs.iter().for_each(f),
         CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| f(v)),
         CoreExpr::Except { base, key, value } => {
             f(base);
@@ -684,6 +706,14 @@ pub fn each_stmt<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
                 each_block_stmt(els, f);
             }
             Stmt::Fold { body, .. } => each_block_stmt(body, f),
+            Stmt::Let {
+                def: Def::Expr(CoreExpr::Set(set)),
+                ..
+            } => {
+                if let SetSource::Comprehension { body, .. } = &set.source {
+                    each_block_stmt(body, f);
+                }
+            }
             Stmt::Let { .. } | Stmt::Check { .. } | Stmt::Effect { .. } => {}
         }
     }

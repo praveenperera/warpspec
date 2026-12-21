@@ -242,6 +242,7 @@ fn compile_error(error: DeclineReason) -> Blocker {
             name,
         } => return unsupported(&error).about(SubjectKind::Property, name),
         DeclineReason::UnsupportedFeature { .. }
+        | DeclineReason::UnboundedSet { .. }
         | DeclineReason::IdentitySensitive { .. }
         | DeclineReason::StartupAdmission { .. }
         | DeclineReason::UnboundedRecursion { .. } => Kind::UnsupportedConstruct,
