@@ -1,8 +1,4 @@
-//! TLC's simulator checks a successor's invariants and action properties before its
-//! CONSTRAINT and ACTION_CONSTRAINT, where warpspec's walk checks the constraints first, as
-//! TLC's search does. A constraint that raised an error on a successor whose invariant fails
-//! was reported as the constraint's error, which TLC never meets; such a stop is now refused
-//! rather than answered in the wrong order
+//! TLC checks simulated successors before applying state and action constraints
 
 use crate::support::{BACKENDS, tlc, write_spec};
 
@@ -22,44 +18,44 @@ A == IF x' = 1 THEN Assert(FALSE, \"LATER-ACTION-CONSTRAINT\") ELSE TRUE
 ";
 
 #[test]
-fn a_simulated_constraint_error_is_refused() {
+fn simulation_checks_invariants_before_constraint_errors() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let cases = [
-        ("SimStateInv", "INVARIANT Inv\nCONSTRAINT C\n", "CONSTRAINT"),
-        (
-            "SimActionInv",
-            "INVARIANT Inv\nACTION_CONSTRAINT A\n",
-            "ACTION_CONSTRAINT",
-        ),
-        (
-            "SimStateHolds",
-            "INVARIANT Ok\nCONSTRAINT C\n",
-            "CONSTRAINT",
-        ),
+        ("SimStateInv", "INVARIANT Inv\nCONSTRAINT C\n"),
+        ("SimActionInv", "INVARIANT Inv\nACTION_CONSTRAINT A\n"),
     ];
-    for (name, cfg, constraint) in cases {
+    for (name, cfg) in cases {
         let tla = SPEC.replace("SimOrder", name);
         write_spec(d, name, &tla, &format!("INIT Init\nNEXT Next\n{cfg}"));
-        for b in BACKENDS {
+        for b in ["interp"].into_iter().chain(BACKENDS) {
             let (code, text) = tlc(
                 d,
                 b,
                 &["-simulate", "num=1", "-depth", "3", "-seed", "1", name],
             );
-            assert_eq!(code, Some(1), "{name} {b}: {text}");
+            if matches!(b, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{name} {b}: {text}");
+                assert!(
+                    text.contains("requires the interpreter")
+                        && !text.contains("The number of states generated:"),
+                    "{text}"
+                );
+                continue;
+            }
+            assert_eq!(code, Some(12), "{name} {b}: {text}");
             assert!(
-                text.contains(&format!(
-                    "the simulation stopped on an error the {constraint} raised on a successor of action Next"
-                )) && text.contains("so warpspec cannot answer as TLC does")
-                    && !text.contains("Invariant")
-                    && !text.contains("LATER-")
-                    && !text.contains("The behavior up to this point is"),
+                text.contains("Invariant Inv is violated.")
+                    && text.contains("x = 0")
+                    && text.contains("x = 1")
+                    && text.contains("The number of states generated: 2")
+                    && !text.contains("LATER-"),
                 "{name} {b}: {text}"
             );
         }
     }
     for (name, cfg) in [
+        ("SimStateHolds", "INVARIANT Ok\nCONSTRAINT C\n"),
         ("SimStateAlone", "CONSTRAINT C\n"),
         ("SimActionAlone", "ACTION_CONSTRAINT A\n"),
     ] {
@@ -71,6 +67,15 @@ fn a_simulated_constraint_error_is_refused() {
                 b,
                 &["-simulate", "num=1", "-depth", "3", "-seed", "1", name],
             );
+            if matches!(b, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{name} {b}: {text}");
+                assert!(
+                    text.contains("requires the interpreter")
+                        && !text.contains("The number of states generated:"),
+                    "{text}"
+                );
+                continue;
+            }
             assert_eq!(code, Some(255), "{name} {b}: {text}");
             assert!(
                 text.contains("TLC threw an unexpected exception.")
@@ -84,7 +89,9 @@ fn a_simulated_constraint_error_is_refused() {
 }
 
 /// TLC (2026.11.28) under `-simulate num=2 -depth 4 -seed 1`:
-/// - `SimInitialProperty` skips initial-state `PROPERTY InitProp` (`x = 1`) and exits 0;
+/// - TLC's `Simulator` omits checking initial-state `PROPERTY` predicates (a known TLC soundness
+///   bug where `SimInitialProperty` silently exits 0 despite `InitProp == x = 1` failing on
+///   `x = 0`); warpspec refuses to publish that missed violation and reports exit 13 instead;
 /// - `SimRank` checks successors in generation order (`x = 1`, then `x = 2`) and exits 12 on
 ///   `Second` (`x = 0, 1`), rather than ranking `First` (`x = 2`) above it by invariant index
 #[test]
@@ -120,7 +127,7 @@ Second == x # 1
         sim_rank,
         "INIT Init\nNEXT Next\nINVARIANTS First Second\n",
     );
-    for b in BACKENDS {
+    for b in ["interp"].into_iter().chain(BACKENDS) {
         let (code, text) = tlc(
             d,
             b,
@@ -134,17 +141,18 @@ Second == x # 1
                 "SimInitialProperty",
             ],
         );
-        assert_eq!(code, Some(0), "SimInitialProperty {b}: {text}");
-        assert!(
-            !text.contains("InitProp is violated"),
-            "SimInitialProperty {b}: {text}"
-        );
+        if matches!(b, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{b}: {text}");
+            assert!(text.contains("requires the interpreter"), "{text}");
+        } else {
+            assert_eq!(code, Some(13), "SimInitialProperty {b}: {text}");
+            assert!(
+                text.contains("InitProp") && !text.contains("No error has been found"),
+                "SimInitialProperty {b}: {text}"
+            );
+        }
 
-        let (code, text) = tlc(
-            d,
-            b,
-            &["-simulate", "num=2", "-depth", "4", "-seed", "1", "SimRank"],
-        );
+        let (code, text) = tlc(d, b, &["-simulate", "num=2", "-depth", "4", "SimRank"]);
         assert_eq!(code, Some(12), "SimRank {b}: {text}");
         assert!(
             text.contains("Error: Invariant Second is violated.")

@@ -27,14 +27,20 @@ fn request(search: Search) -> Request {
 
 fn walks() -> HostExit {
     let request = request(Search::Simulate(WalkRequest {
+        seed: 1,
+        depth: std::num::NonZeroU64::MIN,
+        workers: std::num::NonZeroU32::MIN,
         requested: 3.try_into().unwrap(),
         selected_walk: None,
+        actions: 1,
     }));
     let outcome = SearchExit::Simulate(SimulationExit {
         stats: WalkStats {
             initial: 2,
             generated: 11,
             completed_walks: 3,
+            max_depth_reached: 1,
+            total_depth: 3,
         },
         end: WalkEnd::Completed,
     });

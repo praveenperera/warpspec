@@ -9,11 +9,11 @@ use warpspec_abi::{
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::Stop;
 
-pub(crate) fn usage(message: &str, dfid: bool) {
+pub(crate) fn usage(message: &str, mode: Option<&'static str>) {
     let _ = publish(
         &Output {
             json: true,
-            dfid_usage: dfid,
+            usage_mode: mode,
             ..Default::default()
         },
         StopTag::Kind(StopKind::Usage),

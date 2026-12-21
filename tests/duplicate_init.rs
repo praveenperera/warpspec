@@ -227,8 +227,12 @@ fn compiled_bfs_stops_before_the_duplicate_write_on_failure() {
 }
 
 const WALK: WalkRequest = WalkRequest {
+    seed: 1,
+    depth: std::num::NonZeroU64::MIN,
+    workers: std::num::NonZeroU32::MIN,
     requested: NonZeroU64::MIN,
     selected_walk: None,
+    actions: 1,
 };
 
 #[test]
@@ -283,7 +287,9 @@ fn compiled_walks_apply_only_constraints_before_the_failing_state() {
                     stats: WalkStats {
                         initial: batch,
                         generated: batch,
-                        completed_walks: 0
+                        completed_walks: 0,
+                        max_depth_reached: 0,
+                        total_depth: 0,
                     },
                     end: WalkEnd::Init(WalkInit::Check {
                         initial: Initial {

@@ -2,6 +2,7 @@
 mod answer;
 mod dfid;
 pub(crate) use dfid::Dfid;
+mod simulate;
 mod stop;
 use crate::dispatch::{CheckEffects, Engine, Path};
 
@@ -43,8 +44,8 @@ pub(crate) struct Output {
     /// cached nothing
     cache: Option<crate::cache::CodeUse>,
     request: Option<Invocation>,
+    usage_mode: Option<&'static str>,
     json: bool,
-    dfid_usage: bool,
     pub(crate) dfid: Option<Dfid>,
     pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
     pub(crate) hint: Option<&'static str>,
@@ -106,8 +107,8 @@ impl Output {
                 requested,
                 started: Instant::now(),
             }),
+            usage_mode: None,
             json,
-            dfid_usage: false,
             dfid: None,
             index: None,
             hint: None,
@@ -186,8 +187,8 @@ impl Output {
                 out["runner"] = json!({"index":index});
             }
         }
-        if self.dfid_usage {
-            out["mode"] = json!("dfid");
+        if let Some(mode) = self.usage_mode {
+            out["mode"] = json!(mode);
         }
         if let Some(r) = &self.request {
             out["spec"] = json!(r.spec);

@@ -371,8 +371,12 @@ fn original_init_stops_before_the_next_check() {
         })
     );
     let walks = WalkRequest {
+        seed: 1,
+        depth: std::num::NonZeroU64::MIN,
+        workers: std::num::NonZeroU32::MIN,
         requested: 2.try_into().unwrap(),
         selected_walk: None,
+        actions: 1,
     };
     for search in [Search::Simulate(walks.clone()), Search::Generate(walks)] {
         let claim = both("trace_initinv", search);

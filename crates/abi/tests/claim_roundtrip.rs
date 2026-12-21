@@ -489,8 +489,12 @@ fn lasso_uses_real_transitions_and_not_product_node_count() {
 
 fn walks(selected_walk: Option<u64>) -> Search {
     Search::Simulate(WalkRequest {
+        seed: 1,
+        depth: std::num::NonZeroU64::MIN,
+        workers: std::num::NonZeroU32::MIN,
         requested: nz(5),
         selected_walk,
+        actions: 1,
     })
 }
 fn sim(initial: u64, generated: u64, completed_walks: u64, end: WalkEnd) -> SearchExit {
@@ -499,9 +503,33 @@ fn sim(initial: u64, generated: u64, completed_walks: u64, end: WalkEnd) -> Sear
             initial,
             generated,
             completed_walks,
+            max_depth_reached: 0,
+            total_depth: 0,
         },
         end,
     })
+}
+#[test]
+fn walk_depth_totals_cover_only_completed_behaviors() {
+    let completed = |max_depth_reached, total_depth| {
+        SearchExit::Simulate(SimulationExit {
+            stats: WalkStats {
+                initial: 2,
+                generated: 6,
+                completed_walks: 5,
+                max_depth_reached,
+                total_depth,
+            },
+            end: WalkEnd::Completed,
+        })
+    };
+    assert_eq!(
+        round(walks(None), completed(1, 4)),
+        ClosingTotals::Unavailable
+    );
+    for (max, total) in [(2, 4), (1, 0), (0, 1), (1, 5), (1, 6)] {
+        reject(walks(None), completed(max, total));
+    }
 }
 #[test]
 fn replay_selects_one_of_five_walks_and_walks_can_have_no_steps() {

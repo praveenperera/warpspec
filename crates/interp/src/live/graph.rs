@@ -446,15 +446,6 @@ impl<'p> Recorder<'p> {
         }
     }
 
-    /// Whether a solution can meet a safety-temporal violation as the search runs
-    pub fn has_safety_temporal(&self) -> bool {
-        self.plan
-            .schedule
-            .solutions
-            .iter()
-            .any(|s| !s.safety_checks.is_empty())
-    }
-
     /// TLC evaluates each implied temporal again to name the violated properties
     pub(super) fn replay_properties(&self, m: &Machine<'p>, path: &[u32], cycle: usize) -> R<()> {
         let Some(replay) = &self.plan.replay else {

@@ -340,12 +340,20 @@ fn mismatched_request_checks_and_search_modes_are_refused_before_compile() {
 
     for bad_walk in [
         Search::Simulate(WalkRequest {
+            seed: 1,
+            depth: std::num::NonZeroU64::MIN,
+            workers: std::num::NonZeroU32::MIN,
             requested: NonZeroU64::new(2).unwrap(),
             selected_walk: Some(2),
+            actions: 1,
         }),
         Search::Generate(WalkRequest {
+            seed: 1,
+            depth: std::num::NonZeroU64::MIN,
+            workers: std::num::NonZeroU32::MIN,
             requested: NonZeroU64::new(2).unwrap(),
             selected_walk: Some(5),
+            actions: 1,
         }),
     ] {
         let mut walk = base.clone();

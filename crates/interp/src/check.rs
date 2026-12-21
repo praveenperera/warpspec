@@ -1473,7 +1473,7 @@ pub(crate) struct WireReplay {
     verified: Cell<bool>,
 }
 
-fn mismatch() -> Fault {
+pub(crate) fn mismatch() -> Fault {
     Fault::Internal("compiled evidence differs from the started interpreter".into())
 }
 
@@ -1482,10 +1482,10 @@ fn require(ok: bool) -> R<()> {
 }
 
 #[derive(Default)]
-struct Cursor(Option<(u64, u64)>);
+pub(crate) struct Cursor(Option<(u64, u64)>);
 
 impl Cursor {
-    fn advance(&mut self, split: u64) -> R<u64> {
+    pub(crate) fn advance(&mut self, split: u64) -> R<u64> {
         let n = match self.0 {
             Some((previous, next)) if previous == split => next,
             Some((previous, _)) if previous > split => return Err(mismatch()),
@@ -1868,7 +1868,7 @@ impl WireReplay {
 /// Replay can see a literal in insertion order before the search lists its members. An error
 /// comparing them is no answer TLC gives, so it stops the replay as unsupported with the
 /// comparison's own message rather than passing as a mismatch
-fn replay_matches<'a>(
+pub(crate) fn replay_matches<'a>(
     budget: Budget<'_>,
     mut values: impl Iterator<Item = &'a Value>,
     decoded: &[Value],

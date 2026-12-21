@@ -75,48 +75,7 @@ fn random_seed() -> u64 {
     h.finish() & ((1 << 53) - 1)
 }
 
-/// SplitMix64's output function, a bijection that mixes every input bit into every output bit
-fn mix(z: u64) -> u64 {
-    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// SplitMix64, the generator of one behavior's choices
-struct Rng(u64);
-
-impl Rng {
-    const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-
-    /// The generator for behavior `id` of a run seeded with `seed`
-    fn for_trace(seed: u64, id: u64) -> Self {
-        Self(mix(seed) ^ mix(id.wrapping_add(Self::GAMMA)))
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(Self::GAMMA);
-        mix(self.0)
-    }
-
-    /// A uniform number below `n`, which is not 0 (Lemire's multiply and reject). The
-    /// threshold `2^64 mod n` is below `n`, so it is computed only when the low half is too
-    fn below(&mut self, n: u64) -> u64 {
-        let mut m = u128::from(self.next()) * u128::from(n);
-        if (m as u64) < n {
-            let threshold = n.wrapping_neg() % n;
-            while (m as u64) < threshold {
-                m = u128::from(self.next()) * u128::from(n);
-            }
-        }
-        (m >> 64) as u64
-    }
-
-    /// One of `n` successors, uniformly, as a reservoir of one picks from a stream: the j-th
-    /// from 0 replaces the pick with chance 1 / (j + 1), the first with no draw
-    fn pick(&mut self, n: usize) -> usize {
-        (1..n).fold(0, |p, j| if self.below(j as u64 + 1) == 0 { j } else { p })
-    }
-}
+use warpspec_abi::walk::Rng;
 
 /// One successor event in Next's emission order, paired with `Expansion::generated` when emitted
 #[derive(Clone, Copy)]
@@ -490,7 +449,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
     let mut rng = Rng::for_trace(plan.seed, id);
     // Independent stream for interleaving kept vs pruned/overflow candidates in `-generate`,
     // keeping `rng` aligned with `cli/src/sim_file.rs` on Init and kept-successor picks
-    let mut gen_rng = Rng::for_trace(mix(plan.seed ^ 0xA5A5_5A5A_5A5A_5A5A), id);
+    let mut gen_rng = Rng::retries(plan.seed, id);
     let init = P::init();
     let mut bits = Vec::new();
     let writes = crate::generated::writes_registers::<P>();
@@ -1239,7 +1198,7 @@ mod tests {
         let _runtime = crate::rt::test_support::runtime_alone();
         let draw = |seed, id| {
             let mut r = Rng::for_trace(seed, id);
-            [r.next(), r.next(), r.below(7)]
+            [r.draw(), r.draw(), r.below(7)]
         };
         assert_eq!(draw(42, 3), draw(42, 3));
         assert_ne!(draw(42, 3), draw(42, 4));

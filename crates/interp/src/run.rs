@@ -163,6 +163,7 @@ pub trait Phase: sealed::Phase {}
 
 /// Startup is done and the search has not begun
 pub struct Ready<'run> {
+    walk: Option<crate::WalkPlan>,
     started: Box<Started<'run>>,
     snapshot: Result<Arc<StartupSnapshot>, CompileDecline>,
 }
@@ -340,6 +341,8 @@ impl<'run> VerifiedSearchExit<'run> {
 pub struct FinalReport {
     pub report: Report,
     pub finalized: Finalized,
+    /// Walk counts instead of search totals for simulation and generation
+    pub simulation: Option<crate::Simulation>,
 }
 
 /// Registers a compiled search hands to the finalizer: canonical values or proof unused
@@ -369,11 +372,32 @@ where
     C: RunGrant + Send,
     T: Send,
 {
-    startup_in(LoadMode::Finalized, spec, cfg, config, run)
+    startup_in(LoadMode::Finalized, None, spec, cfg, config, run)
+}
+
+/// Start a simulator with its own Init and temporal semantics on the run's machine
+pub fn startup_walk<C: RunGrant + Send, T: Send>(
+    spec: &Path,
+    cfg: &Path,
+    config: RunConfig<C>,
+    plan: crate::WalkPlan,
+    run: impl for<'run> FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop> + Send,
+) -> Result<T, Stop> {
+    startup_in(
+        LoadMode::Simulate {
+            seed: Some(plan.options.startup_seed),
+        },
+        Some(plan),
+        spec,
+        cfg,
+        config,
+        run,
+    )
 }
 
 fn startup_in<C, T>(
     mode: LoadMode,
+    walk: Option<crate::WalkPlan>,
     spec: &Path,
     cfg: &Path,
     config: RunConfig<C>,
@@ -394,7 +418,7 @@ where
         move |stack| {
             let prog = load(spec, cfg, &options, mode)?;
             let host = host_of(grant);
-            let out = begin(&prog, &host, limits, stack, run)?;
+            let out = begin(&prog, &host, limits, stack, walk, run)?;
             prog.interner.check_order().map_err(Stop::Unsupported)?;
             Ok(out)
         },
@@ -408,6 +432,7 @@ fn begin<'run, C: RunGrant, T>(
     host: &'run crate::capability::RunHost,
     limits: Limits,
     stack: usize,
+    walk: Option<crate::WalkPlan>,
     run: impl FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
     let start = Instant::now();
@@ -417,7 +442,18 @@ fn begin<'run, C: RunGrant, T>(
     };
     let m = Machine::with_limits(prog, host.authority(), cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
-    let begun = run_startup(&m, &mut notes);
+    m.walk
+        .set(walk.as_ref().map(|plan| crate::simulate::WalkContext {
+            kind: plan.kind,
+            traces: plan.configured_traces,
+            depth: plan.options.depth,
+            completed: None,
+        }));
+    let begun = if walk.is_some() {
+        crate::simulate::begin(&m, &mut notes)
+    } else {
+        run_startup(&m, &mut notes)
+    };
     let begun = match m.memory.stopped() {
         Some(why) => Err(Stop::Memory(why)),
         None => begun.map_err(|e| settle(&m, &limits, e)),
@@ -463,7 +499,11 @@ fn begin<'run, C: RunGrant, T>(
         limits,
         start,
         output,
-        phase: Ready { started, snapshot },
+        phase: Ready {
+            started,
+            snapshot,
+            walk,
+        },
         grant: PhantomData,
     }))
 }
@@ -476,6 +516,136 @@ impl<'run, P: Phase, C: RunGrant> ReferenceMachine<'run, P, C> {
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
+    /// Whether each completed behavior must produce a trace file
+    pub fn writes_behavior_files(&self) -> bool {
+        self.phase
+            .walk
+            .as_ref()
+            .is_some_and(|plan| plan.options.file.is_some())
+    }
+
+    /// Bind the active model and every choice of the random walk to the runner request
+    pub fn walk_request(
+        &self,
+        input: &BoundInput<'run, '_>,
+        model: &dyn PackedModel,
+    ) -> Result<claim::Request, Stop> {
+        let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
+        let mut request = self.packed_request(input, model)?;
+        let sim = &plan.options;
+        let actions = u32::try_from(self.m.actions.get().expect("startup split").len())
+            .map_err(|_| self.rejected())?;
+        let w = claim::WalkRequest {
+            seed: sim.seed,
+            workers: std::num::NonZeroU32::new(sim.workers).ok_or_else(|| self.rejected())?,
+            depth: NonZeroU64::new(sim.depth).ok_or_else(|| self.rejected())?,
+            requested: NonZeroU64::new(sim.traces).ok_or_else(|| self.rejected())?,
+            selected_walk: sim.replay,
+            actions,
+        };
+        request.search = match plan.kind {
+            crate::WalkKind::Simulate => claim::Search::Simulate(w),
+            crate::WalkKind::Generate => claim::Search::Generate(w),
+        };
+        Ok(request)
+    }
+
+    /// Verify the runner's counts and decoded counterexample on this startup before finalizing
+    pub fn accept_walk(
+        self,
+        input: &BoundInput<'run, '_>,
+        model: &dyn PackedModel,
+        init_generated: u64,
+        claim: claim::ExitClaim,
+    ) -> Result<FinalReport, Stop> {
+        if claim.request() != &self.walk_request(input, model)?
+            || !model.matches_slots(&claim)
+            || self.writes_behavior_files()
+            || self.needs_tlc_runtime()
+        {
+            return Err(self.rejected());
+        }
+        let claim::SearchExit::Simulate(exit) = claim.outcome() else {
+            return Err(self.rejected());
+        };
+        if init_generated == 0 || exit.stats.initial != init_generated {
+            return Err(self.rejected());
+        }
+        let evidence = crate::simulate::Evidence::decode(exit, |words| {
+            let row = model
+                .decode(&input.input.startup.tree, words)
+                .map_err(|_| self.rejected())?;
+            row.iter().map(self.decoder(input)).collect()
+        })?;
+        self.finish_walk(Some(evidence))
+    }
+
+    /// Walk on the machine that evaluated the assumptions, then apply its finalizers once
+    pub fn walk(self) -> Result<FinalReport, Stop> {
+        self.finish_walk(None)
+    }
+
+    fn finish_walk(self, evidence: Option<crate::simulate::Evidence>) -> Result<FinalReport, Stop> {
+        let m = &self.m;
+        let Some(mut context) = m.walk.get() else {
+            return Err(self.rejected());
+        };
+        let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
+        let sim = &plan.options;
+        let mut files = Vec::new();
+        let found = match evidence {
+            Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
+            None => crate::simulate::search(
+                m,
+                *self.phase.started,
+                sim,
+                context.kind,
+                self.start,
+                &mut files,
+            ),
+        }
+        .map_err(|e| settle(m, &self.limits, after_startup(m, e)))?;
+        context.completed =
+            matches!(found.verdict, Verdict::Passed).then_some(found.stats.traces_completed);
+        m.walk.set(Some(context));
+        let stats = crate::Stats {
+            init: found
+                .stats
+                .initial
+                .map(|(generated, distinct)| crate::InitCount {
+                    generated,
+                    distinct,
+                }),
+            seconds: found.stats.seconds,
+            ..Default::default()
+        };
+        let finalized = crate::finalize::finish_walk(m, &found)?;
+        let result = Ok((
+            (found.verdict, stats, found.trace, None, None, None),
+            finalized,
+        ));
+        let (report, finalized) = conclude(
+            m,
+            self.prog,
+            &self.limits,
+            self.output.notes.clone(),
+            result,
+        )?;
+        let simulation = Some(crate::Simulation {
+            seed: sim.startup_seed,
+            aril: plan.aril,
+            traces: sim.traces,
+            depth: sim.depth,
+            stats: found.stats,
+            files,
+        });
+        Ok(FinalReport {
+            report,
+            finalized,
+            simulation,
+        })
+    }
+
     /// Consume this machine to match observations without repeating startup
     pub fn conform(
         self,
@@ -515,6 +685,14 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// A compiled claim has no temporal transcript or ordered effects. The JVM property
     /// store that governs action composition and runtime lookups also stays on this machine
     pub fn needs_tlc_runtime(&self) -> bool {
+        // the wire path has neither a TLC draw transcript nor initial and action property events
+        if let Some(walk) = &self.phase.walk
+            && (walk.options.refuse_draws
+                || !self.phase.started.props.init_props.is_empty()
+                || !self.phase.started.props.action_props.is_empty())
+        {
+            return true;
+        }
         if self.phase.started.plan.is_some()
             || matches!(self.snapshot(), Err(CompileDecline::ActionSplit))
         {
@@ -1056,7 +1234,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
             self.output.notes.clone(),
             r,
         )?;
-        Ok(FinalReport { report, finalized })
+        Ok(FinalReport {
+            report,
+            finalized,
+            simulation: None,
+        })
     }
 }
 
@@ -1150,6 +1332,7 @@ mod tests {
         for supply in [false, true] {
             let result = startup_in(
                 LoadMode::Bfs,
+                None,
                 &spec,
                 &cfg,
                 RunConfig::recorded(Options::default(), Limits::default()),

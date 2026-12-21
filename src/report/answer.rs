@@ -43,6 +43,12 @@ pub(super) fn number_too_big(
 }
 
 impl Answer {
+    pub(crate) fn simulation(&self) -> Option<&warpspec_interp::Simulation> {
+        match self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => r.simulation.as_ref(),
+        }
+    }
     pub(crate) fn alias(&self) -> Option<&warpspec_interp::AliasedTrace> {
         match self {
             Self::Settled(_) => None,
@@ -539,6 +545,9 @@ impl Answer {
             } => (code, result, message),
             VerdictOutcome::Stopped(why) => return Err(why),
         };
+        if self.simulation().is_some() {
+            code = super::simulate::exit(self.verdict(), code);
+        }
         let mut disposition = Publication::Primary;
         match self.post() {
             Postconditions::NotRun | Postconditions::None => {}
@@ -565,6 +574,8 @@ impl Answer {
             Postconditions::Ran { outcomes } => {
                 if let Some(check) = outcomes.last() {
                     match &check.held {
+                        PostconditionHeld::Refused(_)
+                            if self.simulation().is_some() && code != 0 => {}
                         PostconditionHeld::Refused(why) => return Err(why.clone()),
                         PostconditionHeld::False | PostconditionHeld::Failed { .. }
                             if matches!(self.verdict(), Verdict::Passed) =>
@@ -582,6 +593,7 @@ impl Answer {
         }
         let (stats, messages) = match self {
             Answer::Settled(r) => (None, &r.messages),
+            Answer::Finished(r) if r.simulation.is_some() => (None, &r.report.messages),
             Answer::Finished(r) => (
                 closing_stats(
                     self.verdict(),
@@ -641,7 +653,13 @@ impl Answer {
         }
         let writes = match &mut self {
             Self::Settled(_) => None,
-            Self::Finished(r) => Some(std::mem::take(&mut r.report.pending_writes)),
+            Self::Finished(r) => Some((
+                std::mem::take(&mut r.report.pending_writes),
+                r.simulation
+                    .as_mut()
+                    .map(|s| std::mem::take(&mut s.files))
+                    .unwrap_or_default(),
+            )),
         };
         let resolved = match self.resolve(output.check_mode()) {
             Ok(a) => a,
@@ -666,7 +684,9 @@ impl Answer {
         let trace = if output.tlc.is_none()
             && !output.json
             && !output.no_trace
-            && (self.alias().is_some() || has_counterexample(self.verdict()))
+            && (self.alias().is_some()
+                || has_counterexample(self.verdict())
+                || self.simulation().is_some())
         {
             match crate::tlc::tool::check_trace(&resolved) {
                 Ok(emit) => Some(emit),
@@ -675,8 +695,8 @@ impl Answer {
         } else {
             None
         };
-        if let Some(writes) = writes
-            && let Err(error) = effects.commit(writes)
+        if let Some((writes, files)) = writes
+            && let Err(error) = effects.commit(writes, files)
         {
             return stop::fault(
                 output,
@@ -686,6 +706,11 @@ impl Answer {
         }
         if let Some(emit) = transcript {
             return emit();
+        }
+        if !output.json
+            && let Some(sim) = self.simulation()
+        {
+            super::simulate::text(output, sim, resolved.code);
         }
         if let Some(emit) = trace {
             output.emit_fallback_note();
@@ -721,6 +746,9 @@ impl Resolved<'_> {
                 json!({"mode":"unreduced", "sound":true, "tableau_properties":sym.tableau});
         }
         out["cache"] = output.cache_entry();
+        if let Some(sim) = a.simulation() {
+            super::simulate::attach(&mut out, sim);
+        }
         let setup = match a {
             Answer::Settled(r) => &r.notes,
             Answer::Finished(r) => &r.report.notes,

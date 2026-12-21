@@ -28,8 +28,16 @@ fn a_failed_check_stops_the_expansion_s_effects() {
         SPEC,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for b in BACKENDS {
+    for b in ["interp"].into_iter().chain(BACKENDS) {
         let (code, text) = tlc(d, b, &["-simulate", "num=1", "-depth", "2", "SimEffectOne"]);
+        if matches!(b, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{b}: {text}");
+            assert!(
+                text.contains("requires the interpreter") && !text.contains("LATER-NEXT"),
+                "{text}"
+            );
+            continue;
+        }
         assert_eq!(code, Some(12), "{b}: {text}");
         assert!(
             text.contains("Invariant Inv is violated")

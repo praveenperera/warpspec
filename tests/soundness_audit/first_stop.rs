@@ -868,7 +868,7 @@ P == x' = 0
 #[test]
 fn check_simulate_preserves_explicit_seed_provenance() {
     let spec = "tests/specs/tlc/SeedVerdict.tla";
-    for b in BACKENDS {
+    for b in ["interp", AUTO_COLD] {
         let out = run(&[
             "check",
             "--json",
@@ -933,7 +933,7 @@ IB == x # 1
         "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANTS IA IB\n",
     )
     .unwrap();
-    for b in BACKENDS {
+    for b in ["interp", AUTO_COLD] {
         let out = run(&[
             "check",
             "--json",
@@ -1001,7 +1001,7 @@ C == IF x = 1 THEN Assert(FALSE, \"constraint fails\") ELSE TRUE
     .unwrap();
     std::fs::write(&assert_cfg, "INIT Init\nNEXT Next\nCONSTRAINT C\n").unwrap();
 
-    for b in BACKENDS {
+    for b in ["interp", AUTO_COLD] {
         // ReviewOrder: Prop on x = 1 precedes Inv on x = 2 -> exit 13, 2 generated
         let out = run(&[
             "check",

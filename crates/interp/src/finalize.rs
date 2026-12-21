@@ -435,13 +435,17 @@ impl Finalizers {
 
     /// The cfg's finalizers, where the check runs them itself ([`Program::finalizes`])
     pub(crate) fn of(prog: &Program) -> Option<Self> {
-        prog.finalizes.then(|| Finalizers {
+        prog.finalizes.then(|| Self::configured(prog))
+    }
+
+    fn configured(prog: &Program) -> Self {
+        Finalizers {
             alias: prog.plan.alias.clone(),
             possible: prog.possible_checks.is_some(),
             postconditions: prog.plan.postconditions.clone(),
             folds: fold::Folds::default(),
             output: RefCell::default(),
-        })
+        }
     }
 
     /// All configured ALIAS, POSTCONDITION and possible-check bodies when all resolve,
@@ -642,6 +646,9 @@ impl Finalizers {
                 Err(f @ Fault::Internal(_)) => return Err(f),
                 Err(f) if f.is_refusal() && !m.expired() => {
                     out.push(outcome(PostconditionHeld::Refused(f.message().to_string())));
+                    if m.walk.get().is_some_and(|w| w.completed.is_none()) {
+                        self.emit(m, OutputEvent::Checked);
+                    }
                     break;
                 }
                 Err(f) => {
@@ -1444,4 +1451,65 @@ fn verdict_end(verdict: &Verdict) -> CheckEnd {
         // a continued search is refused before it finalizes
         Verdict::Continued(_) => CheckEnd::Unanswered,
     }
+}
+
+/// Simulation prints its retained path directly, with no recovery walk or BFS counters
+pub(crate) fn finish_walk(
+    m: &Machine<'_>,
+    walk: &crate::simulate::WalkResult,
+) -> Result<Finalized, Stop> {
+    let f = Finalizers::configured(m.prog);
+    let states = &walk.states;
+    let mut alias = None;
+    let counts = SearchCounts {
+        generated: walk.stats.states_generated,
+        initial: walk.stats.initial.map_or(0, |i| i.0),
+        distinct: 0,
+        diameter: 0,
+        queue: 0,
+        duration: walk.stats.seconds as u64,
+    };
+    f.begin(m);
+    if !matches!(walk.verdict, Verdict::Passed) {
+        f.emit(m, OutputEvent::Header);
+        if walk.stats.initial.is_some()
+            && !states.is_empty()
+            && !matches!(walk.verdict, Verdict::LivenessViolated { .. })
+        {
+            f.emit(m, OutputEvent::Behavior);
+        }
+        if let Some(cfg) = &f.alias
+            && walk.stats.initial.is_some()
+            && !states.is_empty()
+        {
+            alias = Some(AliasedTrace {
+                name: cfg.name.clone(),
+                rows: Vec::new(),
+            });
+        }
+        for k in 0..states.len() {
+            if let Some(a) = &mut alias {
+                let request = ShowRequest::simulation(k, states.len()).expect("row in trace");
+                a.rows
+                    .push(f.show(m, request, states, counts).map_err(stop)?);
+            }
+            f.emit(m, OutputEvent::Row);
+        }
+    }
+    let postconditions = if f.has_checks()
+        && fin::finalizers_follow(CheckMode::Simulate, verdict_end(&walk.verdict))
+        && walk.stats.initial.is_some()
+    {
+        let post = fin::Postconditions::after_success(tlc_workers(m), StopCounts::AtStop(counts));
+        f.postconditions(m, post, Counterexample::Empty)
+            .map_err(stop)?
+    } else {
+        f.not_run()
+    };
+    Ok(Finalized {
+        alias,
+        postconditions,
+        transcript: f.transcript(m),
+        witness: WitnessOutcome::NotScheduled,
+    })
 }

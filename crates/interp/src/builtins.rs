@@ -149,7 +149,27 @@ impl Machine<'_> {
         };
         if self.prog.simulate_mode {
             match name {
+                "mode"
+                    if self
+                        .walk
+                        .get()
+                        .is_some_and(|w| w.kind == crate::WalkKind::Generate) =>
+                {
+                    Ok(Value::Str(i.atom("generate")))
+                }
                 "mode" => Ok(Value::Str(i.atom("simulate"))),
+                "depth" if let Some(w) = self.walk.get() => {
+                    // TLC's Simulator reports Integer.MAX_VALUE (unbounded depth) as -1
+                    let depth = if w.depth >= i32::MAX as u64 {
+                        -1
+                    } else {
+                        narrow_stat_u64(w.depth)
+                    };
+                    Ok(Value::Int(depth))
+                }
+                "traces" if let Some(w) = self.walk.get() => {
+                    Ok(Value::Int(i64::from(w.traces as i32)))
+                }
                 "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
                 "worker" => Ok(Value::Int(self.prog.workers.into())),
                 "seed" => self
@@ -244,6 +264,22 @@ impl Machine<'_> {
                 "TLCGet(\"stats\").{name}, a field the interpreter does not report"
             )));
         };
+        if let Some(walk) = self.walk.get() {
+            if name == "traces"
+                && let Some(n) = walk.completed
+            {
+                return Ok(Value::Int(narrow_stat_u64(n)));
+            }
+            let why = if name == "traces" {
+                "TLC counts the behaviors it walked before one failed"
+            } else {
+                "TLC measures its own behaviors, which warpspec's walks do not reproduce"
+            };
+            return Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\").{name} in {}: {why}",
+                role.label()
+            )));
+        }
         let exact = totals.exact().map_err(|why| {
             Fault::unsupported(format!(
                 "TLCGet(\"stats\").{name} in {} after a search without TLC's totals ({why:?})",
@@ -271,6 +307,14 @@ impl Machine<'_> {
     /// TLC's `TLCGet("stats")` record in a finalizer, built unnormalized in TLC's
     /// `AbstractChecker.getStatistics` field order
     pub(crate) fn stats_record(&self) -> R<Value> {
+        if self.walk.get().is_some()
+            && let Some((_, role)) = self.context().finalizer_totals()
+        {
+            return Err(Fault::unsupported(format!(
+                "TLCGet(\"stats\") in {}: its field behavior is not known",
+                role.label()
+            )));
+        }
         let Some((totals, role)) = self.context().finalizer_totals() else {
             return Err(Fault::unsupported("TLCGet(\"stats\")"));
         };
@@ -1136,7 +1180,8 @@ impl<'p> Machine<'p> {
                 // once the search is done, a finalizer (ALIAS or POSTCONDITION) reads its
                 // totals through the schedule's Totals owner, refusing parallel stop races
                 Value::Str(s)
-                    if let Some((n, role)) = self.context().finalizer_total(s.as_str()) =>
+                    if !self.prog.simulate_mode
+                        && let Some((n, role)) = self.context().finalizer_total(s.as_str()) =>
                 {
                     let n = n.map_err(|why| {
                         Fault::unsupported(format!(

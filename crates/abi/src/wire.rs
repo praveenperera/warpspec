@@ -1529,7 +1529,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 5;
+    pub const VERSION: u64 = 6;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -2372,10 +2372,18 @@ pub mod claim {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct WalkRequest {
+        /// Behavior seed after applying the aril
+        pub seed: u64,
+        /// Maximum steps after Init
+        pub depth: NonZeroU64,
+        /// Workers that may execute independent behaviors
+        pub workers: core::num::NonZeroU32,
         /// Total requested
         pub requested: NonZeroU64,
         /// Zero-based replay selection
         pub selected_walk: Option<u64>,
+        /// Top-level TLC actions so compiled and interpreter walks share the action draw
+        pub actions: u32,
     }
     /// One unverified runner result
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3519,6 +3527,15 @@ pub mod claim {
                 w.requested.get()
             };
             let available = stats.successors().ok_or(ClaimError::Simulation)?;
+            counts(
+                stats.max_depth_reached <= w.depth.get()
+                    && stats.max_depth_reached <= stats.total_depth
+                    && stats.total_depth
+                        <= stats
+                            .completed_walks
+                            .saturating_mul(stats.max_depth_reached)
+                    && stats.total_depth <= available,
+            )?;
             let init = stats.initial;
             match &s.end {
                 WalkEnd::EmptyInit => {
@@ -3628,7 +3645,7 @@ pub mod claim {
                         | WalkEnd::EmptyInit
                         | WalkEnd::AllPrunedInit => return Err(ClaimError::Simulation),
                     };
-                    counts(needed <= available)?;
+                    counts(needed <= available - stats.total_depth)?;
                 }
             }
             Ok(ClosingTotals::Unavailable)
@@ -3905,8 +3922,12 @@ pub mod claim {
         fn simulation_registers_the_failed_successor_check() {
             let words = NonZeroU64::MIN;
             let walk = WalkRequest {
+                seed: 1,
+                depth: std::num::NonZeroU64::MIN,
+                workers: std::num::NonZeroU32::MIN,
                 requested: words,
                 selected_walk: None,
+                actions: 1,
             };
             let request = Request {
                 startup: crate::wire::claim::StartupId::fresh(),
@@ -3923,6 +3944,8 @@ pub mod claim {
                     initial: 1,
                     generated: 2,
                     completed_walks: 0,
+                    max_depth_reached: 0,
+                    total_depth: 0,
                 },
                 end: WalkEnd::Failure {
                     path: Path {

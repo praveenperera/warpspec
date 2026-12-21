@@ -22,11 +22,12 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal  -noGenerateSpecTE
   -noGenerateSpecTEBin  -noTE  -noTEBin
   -dfid N  (depth-first safety check on one worker)
+  -simulate|-generate [num=N,file=PREFIX,stats=off]
   -depth N  -aril N  (ignored outside simulation and generation)
   --cpu-backend auto|interp|jit|rustc
   --max-code-mb N  --max-temps N  (0 removes the limit)
 Recognized but not available:
-  -lncheck off  -continue  -simulate|-generate [num=N,file=PREFIX]
+  -lncheck off  -continue
   -checkpoint MIN  -recover DIR  -metadir DIR  -coverage MIN  -view  -difftrace
   -dump [dot] FILE  -dumpTrace json|tla FILE  -postCondition MOD!OP";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
@@ -594,26 +595,32 @@ fn walk(
                         why: if generate {
                             "warpspec's -generate takes only num=N, file=PREFIX, and stats=off"
                         } else {
-                            "warpspec's -simulate takes only num=N and file=PREFIX"
+                            "warpspec's -simulate takes only num=N, file=PREFIX, and stats=off"
                         },
                     });
                 }
             }
         }
     }
-    if sim_file.is_some() {
-        if traces.is_none_or(|n| n == i64::MAX) {
-            return Err(ArgError::Tlc(
-                "You need to specify a 'num' argument when using the 'file' argument.".into(),
-            ));
-        }
-        return Err(unsupported("simulation file output"));
+    let unbounded_traces = traces.is_none_or(|n| n == i64::MAX);
+    if sim_file.is_some() && unbounded_traces {
+        return Err(ArgError::Tlc(
+            "You need to specify a 'num' argument when using the 'file' argument.".into(),
+        ));
     }
+    let per_worker = traces.unwrap_or(i64::MAX);
     Ok(Mode::Walk(Walk {
         generate,
-        traces: (traces.unwrap_or(i64::MAX).max(1) as u64)
-            .checked_mul(u64::from(opts.workers))
-            .ok_or_else(|| unsupported("simulation trace count"))?,
+        file: sim_file,
+        // TLC's Simulator stores Long.MAX_VALUE * workers and narrows it to Java int in createConfig
+        configured_traces: Some(per_worker.wrapping_mul(i64::from(opts.workers))),
+        traces: if unbounded_traces {
+            u64::MAX
+        } else {
+            (per_worker.max(1) as u64)
+                .checked_mul(u64::from(opts.workers))
+                .ok_or_else(|| unsupported("simulation trace count"))?
+        },
         depth: depth.unwrap_or(Depth::Steps(100)),
         seed: opts
             .seed
@@ -830,7 +837,9 @@ pub(crate) mod tests {
                     seed: u64::MAX,
                     replay: None
                 },
-                aril: 3
+                aril: 3,
+                file: None,
+                configured_traces: Some(8),
             })
         );
         assert_eq!(r.options.seed, Some(u64::MAX));
@@ -867,5 +876,36 @@ pub(crate) mod tests {
             Some(Path::new("snapshot"))
         );
         assert_eq!(r.features.recover.as_deref(), Some(Path::new("old")));
+    }
+
+    #[test]
+    fn unbounded_simulation_traces_do_not_overflow_multi_worker_counts() {
+        for args in [
+            &["-workers", "3", "-simulate", "-depth", "5", "S"][..],
+            &[
+                "-workers",
+                "3",
+                "-simulate",
+                "num=9223372036854775807",
+                "-depth",
+                "5",
+                "S",
+            ][..],
+        ] {
+            let r = request(args);
+            assert_eq!(
+                r.mode,
+                Mode::Walk(Walk {
+                    generate: false,
+                    traces: u64::MAX,
+                    depth: Depth::Steps(5),
+                    seed: Seed::Random,
+                    aril: 0,
+                    file: None,
+                    configured_traces: Some(i64::MAX.wrapping_mul(3)),
+                })
+            );
+            assert_eq!(i64::MAX.wrapping_mul(3) as i32, -3);
+        }
     }
 }

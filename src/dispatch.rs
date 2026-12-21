@@ -31,6 +31,7 @@ use warpspec_interp::{
 };
 
 mod effects;
+mod simulate;
 pub(crate) use effects::CheckEffects;
 
 enum Refusal {
@@ -96,13 +97,10 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             ));
         }
         Mode::Dfid(n) => Some(*n),
-        Mode::Walk(w) => {
-            return Err(Refusal::Search(if w.generate {
-                "--generate"
-            } else {
-                "--simulate"
-            }));
+        Mode::Walk(_) if matches!(r.backend, Backend::Gpu { .. }) => {
+            return Err(Refusal::Search("GPU simulation"));
         }
+        Mode::Walk(_) => None,
     };
     let Features {
         install_nvrtc,
@@ -202,6 +200,11 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             "checkpoint recovery is not supported with --dfid".into(),
         ));
     }
+    if matches!(r.mode, Mode::Walk(_)) && checkpoint.active() {
+        return Err(Refusal::Storage(
+            "checkpoint recovery is not supported with simulation".into(),
+        ));
+    }
     let storage = storage::policy(
         Storage {
             table,
@@ -263,6 +266,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the check's effects: {e}"))),
     };
+    if matches!(r.mode, Mode::Walk(_)) {
+        return simulate::check(r, output, &effects, cache.as_ref());
+    }
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     let run = interp::startup(
