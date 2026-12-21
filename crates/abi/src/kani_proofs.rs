@@ -268,3 +268,188 @@ fn dfid_credit() {
     kani::cover!(inserted <= vector && generated > LIMIT && distinct <= LIMIT);
     kani::cover!(inserted <= vector && generated <= LIMIT && distinct > LIMIT);
 }
+
+#[kani::proof]
+fn init_tail_counts() {
+    use crate::check_order::CheckMode;
+    use crate::search_counts::{ClosingTotals, InitEnd, InitTail};
+
+    let modes = [
+        CheckMode::Bfs,
+        CheckMode::Continue,
+        CheckMode::Dfid,
+        CheckMode::Simulate,
+        CheckMode::Generate,
+        CheckMode::Conform,
+    ];
+    let ends = [InitEnd::Generation, InitEnd::Incomplete, InitEnd::Check];
+    let mode = modes[kani::any::<usize>() % modes.len()];
+    let end = ends[kani::any::<usize>() % ends.len()];
+    let checked: u64 = kani::any();
+    let inserted: u64 = kani::any();
+    let remaining: u64 = kani::any();
+    let batch: bool = kani::any();
+    let tail = if batch {
+        InitTail::Batch { remaining }
+    } else {
+        InitTail::Immediate
+    };
+    let result = tail.close(mode, checked, inserted, end);
+
+    let emitted = u128::from(checked) + u128::from(end == InitEnd::Incomplete);
+    let total = emitted + if batch { u128::from(remaining) } else { 0 };
+    let stream = !batch && matches!(mode, CheckMode::Bfs | CheckMode::Continue);
+    let vector = batch && mode == CheckMode::Dfid;
+    let partial = vector && end == InitEnd::Generation && total != 0;
+    let valid = (stream || vector) && !partial && inserted <= checked;
+    assert!(result.is_some() == (valid && total <= LIMIT));
+    match result {
+        Some(ClosingTotals::Bfs(stop)) => {
+            assert!(stream && u128::from(stop.initial) == total && stop.generated == stop.initial);
+            assert!(stop.distinct == inserted && stop.queue == inserted);
+            assert!(stop.diameter == u64::from(total != 0));
+        }
+        Some(ClosingTotals::Dfid(counts)) => {
+            assert!(vector && u128::from(counts.generated) == total && counts.distinct == inserted);
+        }
+        Some(ClosingTotals::Unavailable) => unreachable!(),
+        None => {}
+    }
+    kani::cover!(result.is_some() && stream && end == InitEnd::Incomplete && checked == 0);
+    kani::cover!(result.is_some() && vector && end == InitEnd::Check && remaining > 0);
+    kani::cover!(result.is_some() && vector && end == InitEnd::Generation);
+    kani::cover!(partial && remaining > 0 && checked == 0);
+    kani::cover!(valid && emitted > LIMIT);
+    kani::cover!(valid && emitted <= LIMIT && total > LIMIT);
+    kani::cover!(!stream && !vector && total == 0 && inserted == 0);
+    kani::cover!(stream && inserted > checked && total <= LIMIT);
+}
+
+#[kani::proof]
+fn visit_counts() {
+    use crate::search_counts::VisitEnd;
+
+    let ends = [VisitEnd::Settled, VisitEnd::Inserted, VisitEnd::Incomplete];
+    let end = ends[kani::any::<usize>() % ends.len()];
+    let complete: u64 = kani::any();
+    let unchecked: u64 = kani::any();
+    let inserted: u64 = kani::any();
+    let result = ExpansionDelta::from_visit(complete, unchecked, inserted, end);
+    let prefix = u128::from(complete) + u128::from(end == VisitEnd::Incomplete);
+    let total = prefix + u128::from(unchecked);
+    let unqueued = u128::from(end == VisitEnd::Inserted);
+    let valid = inserted <= complete && u128::from(inserted) >= unqueued;
+    assert!(result.is_some() == (valid && total <= LIMIT));
+    if let Some(delta) = result {
+        assert!(u128::from(delta.generated) == total && delta.inserted == inserted);
+        assert!(u128::from(delta.enqueued) + unqueued == u128::from(inserted));
+    }
+    kani::cover!(result.is_some() && end == VisitEnd::Settled && unchecked != 0);
+    kani::cover!(result.is_some() && end == VisitEnd::Incomplete && unchecked != 0);
+    kani::cover!(result.is_some() && end == VisitEnd::Inserted && inserted == 1);
+    kani::cover!(end == VisitEnd::Inserted && inserted == 0 && total <= LIMIT);
+    kani::cover!(inserted > complete && total <= LIMIT);
+    kani::cover!(valid && prefix > LIMIT);
+    kani::cover!(valid && prefix <= LIMIT && total > LIMIT);
+}
+
+// decode the four wire flag positions independently of the implementation masks
+fn check_pruned_code(code: u32) {
+    use crate::check_order::{PrunedCheck, PrunedRaise, is_fatal_invariant, is_violation};
+    use crate::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, PrunedCodes};
+
+    let number = code & 0x87ff_ffff;
+    let truncated = code & (1 << 27) != 0;
+    let property = code & (1 << 28) != 0;
+    let flags = (code >> 29) & 3;
+    let codes = PrunedCodes::CANONICAL;
+    let inv = codes.decode_inv(code);
+    let decoded = codes.decode_pruned(code);
+    let check = PrunedCheck::from_code(code);
+    assert!(is_fatal_invariant(code) == (flags != 0));
+    assert!(is_violation(code) == (!truncated && !property && number != 0 && flags == 0));
+    if code == 1 << 27 {
+        assert!(inv.is_none());
+        assert!(decoded == Some(DecodedPrunedCode::Truncated));
+        assert!(check == Some(PrunedCheck::Truncated));
+    } else if truncated || number == 0 {
+        assert!(inv.is_none() && decoded.is_none() && check.is_none());
+    } else {
+        let index = (number - 1) as usize;
+        if property {
+            let error = match flags {
+                0 => None,
+                1 => Some(PrunedRaise::Overflow),
+                2 => Some(PrunedRaise::Eval),
+                3 => Some(PrunedRaise::Assert),
+                _ => unreachable!(),
+            };
+            assert!(inv.is_none());
+            assert!(
+                decoded
+                    == Some(DecodedPrunedCode::Property {
+                        index,
+                        eval_error: flags >= 2,
+                        overflow: flags % 2 == 1,
+                    })
+            );
+            assert!(check == Some(PrunedCheck::Property { index, error }));
+        } else {
+            let kind = match flags {
+                0 => InvFailureKind::Violated,
+                2 => InvFailureKind::EvalError,
+                1 | 3 => InvFailureKind::Overflow,
+                _ => unreachable!(),
+            };
+            let expected = DecodedInvCode { index, kind };
+            assert!(inv == Some(expected));
+            assert!(decoded == Some(DecodedPrunedCode::Invariant(expected)));
+            assert!(
+                check
+                    == Some(PrunedCheck::Invariant {
+                        code,
+                        fatal: flags != 0
+                    })
+            );
+        }
+    }
+    if let Some(failure) = check {
+        assert!(failure.stops_simulation(true));
+        assert!(failure.stops_simulation(false) == !property);
+    }
+}
+
+#[kani::proof]
+fn pruned_payload() {
+    use crate::{
+        INV_EVAL_ERROR as EVAL, INV_OVERFLOW as OVER, PRUNED_PROPERTY as PROP,
+        PRUNED_TRUNCATED as CUT,
+    };
+
+    let code = kani::any::<u32>() >> 1;
+    check_pruned_code(code);
+    kani::cover!(code == 0);
+    kani::cover!(code == CUT);
+    kani::cover!(code == CUT | 1);
+    kani::cover!(code == CUT | PROP);
+    kani::cover!(code == CUT | EVAL);
+    kani::cover!(code == PROP);
+    kani::cover!(code == OVER);
+    kani::cover!(code == 1);
+    kani::cover!(code == OVER | 1);
+    kani::cover!(code == EVAL | 1);
+    kani::cover!(code == EVAL | OVER | 1);
+    kani::cover!(code == PROP | 1);
+    kani::cover!(code == PROP | OVER | 1);
+    kani::cover!(code == PROP | EVAL | 1);
+    kani::cover!(code == PROP | EVAL | OVER | 1);
+}
+
+#[kani::proof]
+fn pruned_host_bit() {
+    let code = kani::any::<u32>() | (1 << 31);
+    check_pruned_code(code);
+    kani::cover!(code == 1 << 31);
+    kani::cover!(code == (1 << 31) | (1 << 28));
+    kani::cover!(code == (1 << 31) | (1 << 27));
+}

@@ -69,6 +69,7 @@ export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=1
 cargo kani -p warpspec-abi --no-default-features
 cargo kani -p warpspec-trace
 cargo kani -p warpspec-gpu
+cargo kani -p warpspec-store
 ```
 
 The sequence proof compares each ordered record with the serial result for three
@@ -90,6 +91,53 @@ its allocation and its SIMD instructions.
 Kani checks Rust packing, offsets and host decoding. The ordered emission loop
 is a Rust reference for the shared trace walk. The proofs do not execute the
 generated walk, Cranelift machine code, CUDA, Metal or PTX.
+
+## Search counts and failure codes
+
+The ABI proofs compare Rust counts with 128-bit sums for all unsigned 64-bit
+inputs. Init covers six modes, immediate and batch tails, and generation,
+incomplete assignment and check stops. Only BFS and continuation accept an
+immediate tail. DFID requires a batch and credits its unchecked suffix. A
+generation error in DFID requires an empty vector. A visit can settle, stop
+after insertion but before queueing, or end with one incomplete assignment.
+The proofs check invalid counts and overflow at each stop, without advancing
+the search through multiple levels.
+
+The decoder proofs cover all 31-bit codes with the canonical flags and all
+host codes with bit 31 set. The host keeps that bit in the one-based index.
+The checks include empty indices, truncation alone or mixed with other bits,
+both error flags together, fatal errors, violations and simulation with
+property checks on and off. Custom flag masks are outside these bounds.
+
+## GPU batches and compact storage
+
+The optional [Kani workflow](../.github/workflows/kani.yml) runs both the GPU
+and store suites. On a 64-bit host they check these Rust operations.
+
+- CUDA search rounds any unsigned 64-bit thread count up to 256-thread
+  blocks and clamps the grid to 1 through `u32::MAX`. Buffer sizing rejects
+  word or byte overflow for any such count and 0 through 512 words per entry.
+  Ordered trace offsets use two unsaturated 32-bit counts, an unlimited
+  record budget and power-of-two widths from 1 through 2³² words. The byte
+  limit is `isize::MAX`.
+- Spill insertion partitions zero through six keys at any positive batch
+  limit, with optional states of one through three words. Each successful
+  device call can miss zero through all keys in its batch. The proof checks
+  slice boundaries, exact coverage in order and the total miss count.
+- Plain fingerprints round-trip through one or two nonzero 64-bit words.
+  Compact buckets use a count for occupancy. A zero entry can hold a key.
+  For 16 through 2³² buckets, both choices and distances 0 through 7, the
+  bucket and entry recover the home and remainder. This assumes a common
+  alternate displacement in 1 through `nb - 1` for equal remainders. The
+  actual alternate calculation and inverse run for all homes at 2²⁸ buckets
+  with zero and maximal remainders. At 16, 17, 2²⁷ and 2²⁸ buckets the lookup
+  proof packs two distinct nonzero keys with the same home into the first
+  two slots and checks arbitrary queries before and after the second insert.
+
+Seeded faults test whether the assertions detect incorrect results. They
+are removed before verification. TLA+ and Lean check separate models.
+Kani checks Rust host code, including compact geometry. It does not check
+the Metal slot-relative encoding, emitted MSL or PTX, or device execution.
 
 ## Checked integers and state layouts
 
@@ -126,6 +174,12 @@ A separate proof writes a field across either word boundary in a three-word
 state and checks the adjacent bits. The writes model the encoding. The reads
 use the Rust trace reader, including its signed integer decoder. The proofs
 exclude generated code and recursive collection destruction.
+
+The adjacent-field proof places a Boolean immediately before a signed
+offset and an unsigned byte immediately after it. The offset occupies the
+last 1 through 4 bits of one word and the first 0 through 4 bits of the next.
+The lower bound and value are arbitrary signed 64-bit integers whose
+difference fits the field. Each masked write must preserve both other fields.
 
 ## Memory checks
 

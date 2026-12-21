@@ -31,8 +31,8 @@ use crate::cset;
 use crate::driver::{Arg, Buffer, Device, Driver, DriverError, Function};
 use crate::{Model, ModelMeta, Stop};
 
-/// Threads a block
-const BLOCK: u32 = 256;
+use warpspec_gpu::launch::{BLOCK, buffer_words, grid};
+
 /// Blocks a multiprocessor gets in a grid-stride launch whose size the host does not know
 const BLOCKS_PER_SM: u32 = 16;
 
@@ -189,10 +189,6 @@ impl Visited {
     }
 }
 
-fn grid(n: u64) -> u32 {
-    n.div_ceil(u64::from(BLOCK)).clamp(1, u64::from(u32::MAX)) as u32
-}
-
 impl Gpu {
     fn open(kernels: &Kernels, opts: &Options) -> R<Self> {
         let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
@@ -276,15 +272,11 @@ impl Gpu {
     }
 
     pub(crate) fn alloc(&self, n: u64, words: usize) -> R<Buffer> {
-        let len = usize::try_from(n)
-            .ok()
-            .and_then(|n| n.checked_mul(words))
-            .filter(|len| len.checked_mul(8).is_some())
-            .ok_or_else(|| {
-                SearchError::Capacity(format!(
-                    "buffer of {n} entries of {words} words doesn't fit in memory"
-                ))
-            })?;
+        let len = buffer_words(n, words).ok_or_else(|| {
+            SearchError::Capacity(format!(
+                "buffer of {n} entries of {words} words doesn't fit in memory"
+            ))
+        })?;
         self.dev.alloc(len).map_err(drv_err)
     }
 

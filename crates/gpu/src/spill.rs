@@ -125,6 +125,29 @@ pub struct SpillAdapter<D> {
     used: bool,
 }
 
+fn insert_batches<E>(
+    words: &[u64],
+    fps: &[u64],
+    w: usize,
+    limit: usize,
+    mut insert: impl FnMut(&[u64], &[u64]) -> Result<u64, E>,
+) -> Result<u64, E> {
+    let limit = limit.max(1);
+    let mut lost = 0u64;
+    let mut i = 0;
+    while i < fps.len() {
+        let take = (fps.len() - i).min(limit);
+        let w_slice = if words.is_empty() {
+            &[]
+        } else {
+            &words[i * w..(i + take) * w]
+        };
+        lost += insert(w_slice, &fps[i..i + take])?;
+        i += take;
+    }
+    Ok(lost)
+}
+
 impl<D: SpillDevice> SpillAdapter<D> {
     pub fn new(dev: D) -> Self {
         Self {
@@ -342,23 +365,10 @@ impl<D: SpillDevice> SpillAdapter<D> {
     /// `insert_batch_limit()`; returns the number of keys that found no entry.
     pub(crate) fn insert_all(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
         let w = self.dev.words();
-        let limit = self.dev.insert_batch_limit().max(1);
-        let mut lost = 0u64;
-        let mut i = 0;
-        while i < fps.len() {
-            let take = (fps.len() - i).min(limit);
-            let w_slice = if words.is_empty() {
-                &[]
-            } else {
-                &words[i * w..(i + take) * w]
-            };
-            lost += self
-                .dev
-                .insert_batch(w_slice, &fps[i..i + take])
-                .map_err(Into::into)?;
-            i += take;
-        }
-        Ok(lost)
+        let limit = self.dev.insert_batch_limit();
+        insert_batches(words, fps, w, limit, |words, fps| {
+            self.dev.insert_batch(words, fps).map_err(Into::into)
+        })
     }
 
     /// Decodes every key in the hot tier in pieces of at most `piece` keys, passes each to
@@ -530,5 +540,53 @@ pub fn run_spill<D: SpillDevice>(
             }
             None => Err(e),
         },
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::insert_batches;
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn batch_partition() {
+        let total = usize::from(kani::any::<u8>() % 7);
+        let limit: usize = kani::any();
+        kani::assume(limit > 0);
+        let width = usize::from(kani::any::<u8>() % 3) + 1;
+        let with_words: bool = kani::any();
+        let words = [0; 18];
+        let fps = [0; 6];
+        let mut next = 0;
+        let mut misses = 0;
+        // exact slice addresses distinguish equal values at different state indices
+        let lost = insert_batches(
+            &words[..if with_words { total * width } else { 0 }],
+            &fps[..total],
+            width,
+            limit,
+            |states, keys| {
+                let count = keys.len();
+                assert!(count > 0 && count <= limit && next + count <= total);
+                assert!(keys.as_ptr() == fps[next..].as_ptr());
+                if with_words {
+                    assert!(states.len() == count * width);
+                    assert!(states.as_ptr() == words[next * width..].as_ptr());
+                } else {
+                    assert!(states.is_empty());
+                }
+                next += count;
+                let missed: u64 = kani::any();
+                kani::assume(missed <= count as u64);
+                misses += missed;
+                Ok::<_, ()>(missed)
+            },
+        )
+        .unwrap();
+        assert!(next == total && lost == misses && lost <= total as u64);
+        kani::cover!(total == 0);
+        kani::cover!(total == 5 && limit == 2 && width == 3 && with_words && lost == 5);
+        kani::cover!(total == 6 && limit == 1 && !with_words);
+        kani::cover!(total == 6 && limit == usize::MAX);
     }
 }
