@@ -20,3 +20,7 @@ The library entry point is `warpspec_gen::pipeline::compile`. It takes a
 verification and lowering share one input. Only verdict packages expose an
 executable verdict module through `lir()`. Check its layout identity before
 decoding states.
+
+Lowering accepts a `VerifiedCore` with the layout used during specialization.
+The `fixtures` feature lets tests check a damaged copy of that layout. The
+check returns no program or layout that a caller could pass to lowering.

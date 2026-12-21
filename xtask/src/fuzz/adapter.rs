@@ -463,10 +463,6 @@ pub fn parse_tag(diagnostic: &str) -> Option<Tagged> {
     if let Some(rest) = line.strip_prefix("refused ") {
         let (label, message) = rest.split_once(':').unwrap_or((rest, ""));
         let (reason, message) = (Refusal::parse(label.trim())?, message.trim().to_string());
-        // an earlier adapter filed this stop as a refusal
-        if reason == Refusal::Unsupported && init_outside_encoding(&message) {
-            return Some(Tagged::EncodingStop(message));
-        }
         return Some(Tagged::Refused(reason, message));
     }
     if let Some(rest) = line.strip_prefix("encoding:") {
@@ -503,7 +499,7 @@ struct ReportViolation {
 }
 
 #[derive(Default, Deserialize)]
-pub(super) struct ReportError {
+pub(crate) struct ReportError {
     reason: Option<warpspec_abi::wire::StopDisposition>,
     #[serde(default)]
     pub(super) kind: String,
@@ -513,13 +509,23 @@ pub(super) struct ReportError {
 /// The first line of the trace warpspec prints when an invariant left its encoding
 const OVERFLOW_TRACE_PREFIX: &str = "Error: Encoding overflow ";
 
-pub(super) enum Stopped {
+/// Classification of a reported stop with its process exit status
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stopped {
+    /// A specification or configuration error
     Rejected,
+    /// A value exceeded the compiled encoding
     Encoding,
+    /// The inferred layout cannot hold an initial value
     InitEncoding,
+    /// The requested backend cannot run this check
     Unsupported,
+    /// The checker could not establish a result
     Unsettled,
+    /// A resource or replay limit stopped the search
     Capacity,
+    /// A tool failure or invalid stop report
     Fault,
 }
 
@@ -560,7 +566,7 @@ impl ReportError {
 
     /// What the stop is, given the process's exit status. A stop exits with its kind's code
     /// so a stop line or report beside any other exit is a crash
-    pub(super) fn stopped(&self, exit: i32) -> Stopped {
+    pub(crate) fn stopped(&self, exit: i32) -> Stopped {
         use warpspec_abi::{StopKind, wire::StopDisposition};
         let Some(kind) = StopKind::from_wire(&self.kind) else {
             return Stopped::Fault;
@@ -589,30 +595,6 @@ impl ReportError {
 /// Whether warpspec's own stderr shows a Rust panic: a crash, whatever stop it printed
 pub(super) fn panicked(stderr: &str) -> bool {
     stderr.contains("panicked at")
-}
-
-/// A generation stop's message that is a Rust panic, signal termination, or silent exit:
-/// warpspec writes `"no error message"`, `"the generator was killed by a signal: ..."`, or
-/// `"the generator stopped with exit code ..."` when the generator dies without a typed refusal,
-/// and names `__gen` when it exits without the record of its run, or with one this warpspec
-/// cannot read
-pub(crate) fn generator_crashed(message: &str) -> bool {
-    message.is_empty()
-        || message == "no error message"
-        || message.contains("no error message")
-        || message.contains("panicked at")
-        || message.contains("the generator was killed by a signal")
-        || message.contains("the generator stopped with exit code")
-        || message.contains(" __gen exited without a valid contract ")
-        || message.contains(" __gen wrote a --meta-out record that does not parse")
-        || message.contains(" __gen wrote ABI schema hash ")
-}
-
-/// A generation stop on an initial value outside the range or shape warpspec inferred for its
-/// variable. Init itself produced the value, so the inferred encoding is wrong rather than the
-/// spec unsupported, and treating it as a refusal would hide that
-pub(crate) fn init_outside_encoding(message: &str) -> bool {
-    message.contains("initial value ") && message.contains(" does not fit ")
 }
 
 pub(crate) fn one_line(text: &str) -> String {
@@ -1125,12 +1107,13 @@ mod tests {
             "{init:?}"
         );
         assert_eq!(init.exit_code(), EXIT_ENCODING);
-        // as an earlier adapter tagged it
+        // a tagged refusal keeps its meaning even if the message resembles an encoding error
         assert_eq!(
             parse_tag(
                 "warpspec-fuzz: refused unsupported: initial value 7 does not fit Int { lo: Some(0), hi: Some(1) }"
             ),
-            Some(Tagged::EncodingStop(
+            Some(Tagged::Refused(
+                Refusal::Unsupported,
                 "initial value 7 does not fit Int { lo: Some(0), hi: Some(1) }".into()
             ))
         );

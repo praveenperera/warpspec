@@ -261,19 +261,6 @@ impl<'i, 's> VerifiedCore<'i, 's> {
     }
 }
 
-#[cfg(feature = "fixtures")]
-impl VerifiedCore<'_, '_> {
-    /// The check with its layout plan changed by `f` after verification, as a layout pass
-    /// that broke its contract would hand lowering a plan
-    pub fn reshaped(self, f: impl FnOnce(&mut crate::pipeline::LayoutPlan)) -> Self {
-        VerifiedCore {
-            budget: self.budget,
-            layout: self.layout.reshaped(f),
-            program: self.program,
-        }
-    }
-}
-
 impl std::fmt::Debug for VerifiedCore<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VerifiedCore")

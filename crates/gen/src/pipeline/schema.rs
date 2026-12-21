@@ -90,13 +90,6 @@ impl<'i, 's> Layout<'i, 's> {
             plan,
         })
     }
-
-    /// The layout with its plan changed by `f`, as a layout pass that broke its contract
-    /// would hand it on
-    pub fn reshaped(mut self, f: impl FnOnce(&mut LayoutPlan)) -> Self {
-        f(&mut self.plan);
-        self
-    }
 }
 
 impl std::fmt::Debug for Layout<'_, '_> {

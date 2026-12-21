@@ -14,7 +14,7 @@ use warpspec_gen::pipeline::analysis::analyze;
 use warpspec_gen::pipeline::core_ir::{
     Action, CoreProgram, VerifiedCore, verify_core, verify_program,
 };
-use warpspec_gen::pipeline::lower::{LowerError, lower};
+use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout, lower};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::specialize::specialize;
 use warpspec_gen::pipeline::{
@@ -48,8 +48,7 @@ struct Extra {
     integers: warpspec_sema::IntegerPolicy,
     view: Option<Vars>,
     adjust: Option<Adjust>,
-    /// A change to the plan lowering alone receives, as a layout pass that broke its contract
-    /// would hand it
+    /// Damage a copy for the layout contract check
     lower_adjust: Option<Adjust>,
     /// A text whose presence in the startup name table the case reads before and after
     /// lowering
@@ -311,10 +310,9 @@ fn run_with(
                     .map(|c| shape(c.program()))
                     .map_err(Clone::clone);
                 let compiled = core.ok().map(|core| {
-                    let core = match extra.lower_adjust {
-                        Some(adjust) => core.reshaped(adjust),
-                        None => core,
-                    };
+                    if let Some(adjust) = extra.lower_adjust {
+                        check_fixture_layout(&core, adjust).map_err(|d| Declined::from(&d))?;
+                    }
                     let package = lower(core).map_err(|d| Declined::from(&d))?;
                     assert_eq!(package.request(), request(purpose));
                     Ok(package.artifact().clone())

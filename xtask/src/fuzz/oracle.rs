@@ -879,21 +879,6 @@ impl Warpspec {
 }
 
 fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcMode) -> Run {
-    // the compatibility CLI rejects unknown options before it prints any TLC output
-    let flag = match mode {
-        TlcMode::Walk(walk) => Some(walk.flag()),
-        TlcMode::ContinueDeadlock | TlcMode::Continue => Some("-continue"),
-        TlcMode::Bfs | TlcMode::Dfid(_) => None,
-    };
-    if code == Some(1)
-        && stdout.is_empty()
-        && stderr
-            .trim()
-            .strip_prefix("unsupported TLC argument: ")
-            .is_some_and(|arg| Some(arg) == flag)
-    {
-        return Run::new(Outcome::Unanswered(Unanswered::Backend), stderr.trim());
-    }
     // only stderr is warpspec's own, and a panic there is a crash whatever else it printed
     if panicked(stderr) {
         return Run::new(Outcome::Fault, one_line(&util::tail_lines(stderr, 5)));
@@ -1208,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_argument_must_match_the_requested_mode() {
+    fn untagged_argument_errors_are_faults_even_for_the_requested_mode() {
         for (mode, flag) in [
             (TlcMode::Walk(Walk::Generate), "-generate"),
             (TlcMode::Walk(Walk::Simulate), "-simulate"),
@@ -1218,11 +1203,11 @@ mod tests {
             let stderr = format!("unsupported TLC argument: {flag}\n");
             assert_eq!(
                 parse_compatibility("", &stderr, Some(1), mode).outcome,
-                Outcome::Unanswered(Unanswered::Backend)
+                Outcome::Fault
             );
             assert_eq!(
-                parse_compatibility("", &stderr, Some(1), TlcMode::Bfs).outcome,
-                Outcome::Fault
+                parse_compatibility("", "unsupported: arbitrary detail", Some(1), mode).outcome,
+                Outcome::Unanswered(Unanswered::Backend)
             );
         }
     }

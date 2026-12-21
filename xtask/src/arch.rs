@@ -3,7 +3,7 @@
 //! The compiler's layering is a set of typed rules checked against a checkout, so a change
 //! that brings back a retired owner fails CI rather than waiting for a reviewer to notice:
 //!
-//! - crate edges ([`FORBIDDEN_EDGES`], [`REQUIRED_EDGES`]), read from `cargo metadata` for
+//! - crate edges ([`LAYERS`], [`FORBIDDEN_EDGES`], [`REQUIRED_EDGES`]), read from `cargo metadata` for
 //!   each of [`MANIFESTS`]. A forbidden edge counts direct and transitive production
 //!   dependencies (normal and build, on every target platform, optional or not); direct
 //!   dev-dependencies from `warpspec-gen` and `warpspec-intern` to `warpspec-tlc-value` are
@@ -294,6 +294,15 @@ pub const GEN_SRC: &str = "crates/gen/src";
 /// the retired warpspec-value journal; warpspec-tlc-value's order module keeps a crate-private
 /// one of that name, which the generator cannot name
 pub const HEAP_LATTICES: &[&str] = &[
+    "warpspec_tlc_value",
+    "DeepFingerprint",
+    "JavaSetCache",
+    "RetainedSetClass",
+    "CacheHistory",
+    "EvalHistory",
+    "HeapHistory",
+    "NormHistory",
+    "NormalizationHistory",
     "AssignedSet",
     "GlobalNorm",
     "LocalNorm",
@@ -363,6 +372,8 @@ pub enum Scope {
 /// A token shape a [`SingleOwner`] rule looks for in production code
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pattern {
+    /// A function or method definition, excluding calls
+    Function(&'static str),
     /// The identifier, as code rather than a literal or comment
     Ident(&'static str),
     /// `a::b`, including `a::{.., b, ..}` in a use tree
@@ -408,6 +419,17 @@ pub struct SingleOwner {
 
 /// The jobs one module owns
 pub const SINGLE_OWNERS: &[SingleOwner] = &[
+    SingleOwner {
+        job: "ordered-event",
+        scope: Scope::Workspace,
+        owners: &["crates/abi/src/trace_recovery.rs"],
+        patterns: &[
+            Pattern::Path("TracedBuild", "from_wire"),
+            Pattern::Function("of_event"),
+            Pattern::Function("decode_ordered_event"),
+        ],
+        why: "decode ordered builds through BuildOutcome::of_event",
+    },
     SingleOwner {
         job: "record-order",
         scope: Scope::Workspace,
@@ -591,6 +613,10 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
 /// Which rule a violation breaks, with the rule's subject
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleKind {
+    /// A workspace package has no dependency policy
+    UnclassifiedLayer,
+    /// A direct normal or build dependency is absent from the layer policy
+    UnlistedDependency,
     /// `from` reaches `to` through forbidden dependencies (production edges, plus direct
     /// dev-dependencies from `warpspec-gen` and `warpspec-intern` to `warpspec-tlc-value`)
     ForbiddenDependency {
@@ -645,6 +671,8 @@ impl RuleKind {
     /// A short stable name for the report
     pub fn slug(&self) -> &'static str {
         match self {
+            RuleKind::UnclassifiedLayer => "unclassified-layer",
+            RuleKind::UnlistedDependency => "unlisted-dependency",
             RuleKind::ForbiddenDependency { .. } => "forbidden-dependency",
             RuleKind::MissingDependency { .. } => "missing-dependency",
             RuleKind::UnknownCrate { .. } => "unknown-crate",
@@ -765,7 +793,14 @@ impl Found {
             .map(|((rule, at), mut hits)| {
                 // the reason shown is the first line's, which the report prints beside it
                 hits.sort_by_key(|(line, _)| *line);
-                let reason = hits[0].1.clone();
+                let reason = match at {
+                    Location::Crate(_) => hits
+                        .iter()
+                        .map(|(_, reason)| reason.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n    "),
+                    Location::Path(_) => hits[0].1.clone(),
+                };
                 let occurrences = hits.len();
                 let mut lines: Vec<usize> = hits.iter().filter_map(|(line, _)| *line).collect();
                 lines.dedup();
@@ -965,6 +1000,7 @@ impl WorkspaceDeps {
 /// Checks the checkout at `root`, whose dependency graph is `deps`, against every rule
 pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
     let mut found = Found::default();
+    check_layers(deps, &mut found);
     check_edges(deps, &mut found);
     check_retired(root, &mut found);
     check_backends(root, &mut found);
@@ -982,6 +1018,218 @@ pub fn run(root: &Path) -> Result<ExitCode> {
     }
     eprint!("{report}");
     Ok(ExitCode::FAILURE)
+}
+
+struct Layer {
+    name: &'static str,
+    normal: &'static [&'static str],
+    build: &'static [&'static str],
+}
+
+// list direct edges only, including target-specific and optional dependencies
+const LAYERS: &[Layer] = &[
+    Layer {
+        name: "warpspec",
+        normal: &[
+            "warpspec-abi",
+            "warpspec-cachefile",
+            "warpspec-cranelift",
+            "warpspec-cuda",
+            "warpspec-gen",
+            "warpspec-gpu",
+            "warpspec-host",
+            "warpspec-intern",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-metal",
+            "warpspec-modules",
+            "warpspec-pcal",
+            "warpspec-store",
+            "warpspec-syntax",
+            "warpspec-tableau",
+            "warpspec-trace",
+            "warpspec-value",
+        ],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-abi",
+        normal: &[],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-cachefile",
+        normal: &[],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-cranelift",
+        normal: &["warpspec-abi", "warpspec-intern", "warpspec-lir"],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-cuda",
+        normal: &[
+            "warpspec-cachefile",
+            "warpspec-gpu",
+            "warpspec-lir",
+            "warpspec-ptx",
+            "warpspec-store",
+            "warpspec-trace",
+        ],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-gen",
+        normal: &[
+            "warpspec-abi",
+            "warpspec-lir",
+            "warpspec-sema",
+            "warpspec-trace",
+            "warpspec-value",
+        ],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-gpu",
+        normal: &[
+            "warpspec-abi",
+            "warpspec-lir",
+            "warpspec-store",
+            "warpspec-trace",
+        ],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-host",
+        normal: &[
+            "warpspec-abi",
+            "warpspec-intern",
+            "warpspec-store",
+            "warpspec-tableau",
+            "warpspec-trace",
+        ],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-intern",
+        normal: &["warpspec-value"],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-interp",
+        normal: &[
+            "warpspec-abi",
+            "warpspec-modules",
+            "warpspec-sema",
+            "warpspec-syntax",
+            "warpspec-tableau",
+            "warpspec-tlc-value",
+            "warpspec-value",
+        ],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-lir",
+        normal: &["warpspec-abi", "warpspec-trace"],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-metal",
+        normal: &[
+            "warpspec-abi",
+            "warpspec-cachefile",
+            "warpspec-gpu",
+            "warpspec-lir",
+            "warpspec-store",
+            "warpspec-trace",
+        ],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-modules",
+        normal: &["warpspec-syntax"],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-pcal",
+        normal: &[],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-ptx",
+        normal: &["warpspec-abi", "warpspec-lir"],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-sema",
+        normal: &[
+            "warpspec-abi",
+            "warpspec-modules",
+            "warpspec-syntax",
+            "warpspec-value",
+        ],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-store",
+        normal: &[],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-syntax",
+        normal: &[],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-tableau",
+        normal: &["warpspec-sema"],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-tlc-value",
+        normal: &["warpspec-modules", "warpspec-sema", "warpspec-value"],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-trace",
+        normal: &["warpspec-abi"],
+        build: &[],
+    },
+    Layer {
+        name: "warpspec-value",
+        normal: &[],
+        build: &[],
+    },
+];
+
+fn check_layers(deps: &WorkspaceDeps, found: &mut Found) {
+    for (from, edges) in &deps.crates {
+        let Some(layer) = LAYERS.iter().find(|layer| layer.name == from) else {
+            found.add(
+                RuleKind::UnclassifiedLayer,
+                Location::Crate(from.clone()),
+                None,
+                format!("{from} has no workspace layer in LAYERS"),
+            );
+            continue;
+        };
+        for (to, kind) in edges {
+            let (label, allowed) = match kind {
+                DepKind::Normal => ("normal", layer.normal),
+                DepKind::Build => ("build", layer.build),
+                DepKind::Dev => continue,
+            };
+            if deps.contains(to) && !allowed.contains(&to.as_str()) {
+                found.add(
+                    RuleKind::UnlistedDependency,
+                    Location::Crate(from.clone()),
+                    None,
+                    format!("{from} has an unlisted {label} workspace dependency on {to}"),
+                );
+            }
+        }
+    }
 }
 
 fn check_edges(deps: &WorkspaceDeps, found: &mut Found) {
@@ -1866,10 +2114,11 @@ fn scan_gen_tokens(path: &Path, toks: &[Tok], found: &mut Found) {
             continue;
         };
         let line = *line;
+        let name = name.strip_prefix("r#").unwrap_or(name);
         if let Some(&lattice) = HEAP_LATTICES.iter().find(|l| **l == name) {
             add(Legacy::HeapLattice(lattice), line, &format!("`{lattice}`"));
         }
-        match name.as_str() {
+        match name {
             "StoredSets" => add(Legacy::StoredSets, line, "`StoredSets`"),
             "Feedback" => add(Legacy::FeedbackRetry, line, "`Feedback`"),
             "thread_local" if matches!(toks.get(i + 1), Some(Tok::Punct('!', _))) => {
@@ -2176,6 +2425,7 @@ fn scope_sources(root: &Path, rule: &SingleOwner, found: &mut Found) -> Vec<Path
 /// What `pattern` looks like, for the report
 fn shown(pattern: Pattern) -> String {
     match pattern {
+        Pattern::Function(name) => format!("fn {name}"),
         Pattern::Ident(name) => format!("`{name}`"),
         Pattern::Path(a, b) => format!("`{a}::{b}`"),
         Pattern::PathFrom(a) => format!("a path through `{a}::`"),
@@ -2201,6 +2451,12 @@ fn pattern_lines(toks: &[Tok], pattern: Pattern) -> Vec<usize> {
     let one_of =
         |i: usize, names: &[&str]| ident_at(toks, i).is_some_and(|(s, _)| names.contains(&s));
     match pattern {
+        Pattern::Function(name) => (0..toks.len())
+            .filter_map(|i| {
+                ident_is(i, "fn")?;
+                ident_is(i + 1, name).map(|(_, line)| line)
+            })
+            .collect(),
         Pattern::Path(a, b) => path_pairs(toks, a, b),
         Pattern::Ident(name) => (0..toks.len())
             .filter_map(|i| ident_is(i, name).map(|(_, line)| line))
@@ -2310,7 +2566,6 @@ mod tests {
     fn clean_deps() -> WorkspaceDeps {
         let mut deps = WorkspaceDeps::default();
         for (from, to) in [
-            ("warpspec-value", "warpspec-modules"),
             ("warpspec-intern", "warpspec-value"),
             ("warpspec-sema", "warpspec-syntax"),
             ("warpspec-interp", "warpspec-value"),
@@ -2331,6 +2586,7 @@ mod tests {
             deps.add_edge(from, to, DepKind::Normal);
         }
         for leaf in [
+            "warpspec-value",
             "warpspec-modules",
             "warpspec-syntax",
             "warpspec-abi",
@@ -2562,6 +2818,11 @@ mod tests {
                 "src/interp.rs",
                 "pub fn count(r: &crate::report::Report) -> usize { r.prints.len() }\n",
             );
+            f.write("crates/abi/src/lib.rs", "pub mod trace_recovery;");
+            f.write(
+                "crates/abi/src/trace_recovery.rs",
+                "pub enum BuildOutcome {}",
+            );
             f.write("src/dispatch.rs", "pub fn run() {}\n");
             f
         }
@@ -2653,7 +2914,14 @@ mod tests {
                 deps.add_edge(from, to, kind);
                 assert_eq!(
                     f.check(&deps).kinds(),
-                    only(RuleKind::ForbiddenDependency { from, to }),
+                    if kind.is_production() {
+                        BTreeSet::from([
+                            RuleKind::ForbiddenDependency { from, to },
+                            RuleKind::UnlistedDependency,
+                        ])
+                    } else {
+                        only(RuleKind::ForbiddenDependency { from, to })
+                    },
                     "{from} {kind:?}"
                 );
             }
@@ -2674,12 +2942,14 @@ mod tests {
                     to,
                 };
                 assert!(kinds.contains(&expected), "{} -> {to}: {report}", rule.from);
-                // crates above `rule.from` now reach `to` too, which are real violations, but
-                // the new edge breaks no other kind of rule
+                // the direct edge also violates its layer policy, while upstream crates
+                // can gain forbidden paths
+                assert!(kinds.contains(&RuleKind::UnlistedDependency));
                 assert!(
-                    kinds
-                        .iter()
-                        .all(|k| matches!(k, RuleKind::ForbiddenDependency { .. })),
+                    kinds.iter().all(|k| matches!(
+                        k,
+                        RuleKind::ForbiddenDependency { .. } | RuleKind::UnlistedDependency
+                    )),
                     "{} -> {to}: {report}",
                     rule.from
                 );
@@ -2697,6 +2967,7 @@ mod tests {
     fn transitive_and_build_edges_fail_and_dev_edges_do_not() {
         let f = Fixture::clean();
         let mut deps = clean_deps();
+        deps.add_edge("warpspec-value", "warpspec-modules", DepKind::Normal);
         deps.add_edge("warpspec-modules", "warpspec-cranelift", DepKind::Build);
         let report = f.check(&deps);
         // warpspec-interp and warpspec-tlc-value reach the backend through warpspec-value, and
@@ -2705,6 +2976,7 @@ mod tests {
         assert_eq!(
             report.kinds(),
             BTreeSet::from([
+                RuleKind::UnlistedDependency,
                 forbidden("warpspec-value", "warpspec-cranelift"),
                 forbidden("warpspec-value", "warpspec-lir"),
                 forbidden("warpspec-interp", "warpspec-cranelift"),
@@ -2746,7 +3018,14 @@ mod tests {
         assert_eq!(f.check(&deps).kinds(), expected);
         // nor does a build-dependency, which only the build script sees
         deps.add_edge("warpspec-intern", "warpspec-value", DepKind::Build);
-        assert_eq!(f.check(&deps).kinds(), expected);
+        assert_eq!(
+            f.check(&deps).kinds(),
+            expected
+                .into_iter()
+                .chain([RuleKind::UnlistedDependency])
+                .collect()
+        );
+        deps.remove_edge("warpspec-intern", "warpspec-value");
         deps.add_edge("warpspec-intern", "warpspec-value", DepKind::Normal);
         assert!(f.check(&deps).is_clean());
     }
@@ -2962,6 +3241,67 @@ mod tests {
 
     fn legacy(l: Legacy) -> BTreeSet<RuleKind> {
         only(RuleKind::LegacyMechanism(l))
+    }
+
+    #[test]
+    fn unknown_workspace_layer_fails() {
+        let mut deps = clean_deps();
+        deps.add_crate("new-package");
+        assert_eq!(
+            Fixture::clean().check(&deps).kinds(),
+            only(RuleKind::UnclassifiedLayer)
+        );
+    }
+
+    #[test]
+    fn unlisted_workspace_edges_fail_by_kind() {
+        let mut deps = clean_deps();
+        for (kind, label, to) in [
+            (DepKind::Normal, "normal", "warpspec-store"),
+            (DepKind::Build, "build", "warpspec-value"),
+        ] {
+            deps.add_edge("warpspec-gen", to, kind);
+            let report = Fixture::clean().check(&deps);
+            assert_eq!(report.kinds(), only(RuleKind::UnlistedDependency));
+            assert!(report.to_string().contains(&format!(
+                "warpspec-gen has an unlisted {label} workspace dependency on {to}"
+            )));
+        }
+    }
+
+    #[test]
+    fn duplicate_event_decoder_fails_but_consumers_pass() {
+        let f = Fixture::clean();
+        f.append(
+            "crates/intern/src/arena.rs",
+            "fn read() { BuildOutcome::of_event(tag, code, site); }",
+        );
+        assert!(f.check(&clean_deps()).is_clean());
+        f.append(
+            "crates/intern/src/arena.rs",
+            "fn local(tag: u32) { match TracedBuild::from_wire(tag) { _ => () } }",
+        );
+        assert_eq!(
+            f.kinds(),
+            only(RuleKind::SingleOwner {
+                job: "ordered-event"
+            })
+        );
+    }
+
+    #[test]
+    fn history_imports_fail_even_when_renamed() {
+        let f = Fixture::clean();
+        f.append(
+            "crates/gen/src/builder.rs",
+            "use warpspec_tlc_value::JavaSetCache as Sets; struct r#NormalizationHistory(Sets);",
+        );
+        assert_eq!(
+            f.kinds(),
+            ["warpspec_tlc_value", "JavaSetCache", "NormalizationHistory"]
+                .map(|name| RuleKind::LegacyMechanism(Legacy::HeapLattice(name)))
+                .into()
+        );
     }
 
     #[test]
@@ -3449,6 +3789,7 @@ mod tests {
     /// Code doing what `pattern` matches, which parses as an item
     fn doing(pattern: Pattern) -> String {
         let body = match pattern {
+            Pattern::Function(name) => format!("fn {name}() {{}}"),
             Pattern::Ident(name) => format!("let _ = {name};"),
             Pattern::Path(a, b) => format!("let _ = {a}::{b};"),
             Pattern::PathFrom(a) => format!("let _ = {a}::anything(1);"),
@@ -3758,12 +4099,20 @@ mod tests {
                 job: "runner-result",
             },
         ]);
-        // every lattice but OrderLog, which lived in warpspec-value rather than the stager
+        // the historical checkout predates the later cache and history types
+        expected.insert(RuleKind::UnlistedDependency);
         expected.extend(
-            HEAP_LATTICES
-                .iter()
-                .filter(|l| **l != "OrderLog")
-                .map(|&l| RuleKind::LegacyMechanism(Legacy::HeapLattice(l))),
+            [
+                "AssignedSet",
+                "GlobalNorm",
+                "LocalNorm",
+                "NormStatus",
+                "OriginTree",
+                "VarSetRep",
+                "ViewNorm",
+            ]
+            .into_iter()
+            .map(|l| RuleKind::LegacyMechanism(Legacy::HeapLattice(l))),
         );
         assert_eq!(report.kinds(), expected, "{report}");
 

@@ -24,7 +24,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::tlc_suite::{self, Model, Run};
-use crate::fuzz::adapter::{generator_crashed, init_outside_encoding};
+use crate::fuzz::adapter::{ReportError, Stopped};
 use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, Reads, TlcArg, TlcCache};
 use crate::util::{Waited, absolute, capture};
 
@@ -273,6 +273,9 @@ pub enum RunSummary {
         generated: Option<u64>,
         #[serde(skip_serializing_if = "String::is_empty", default)]
         result: String,
+        /// The stop classified from the report and process status
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        stop: Option<Stopped>,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         violation: Option<String>,
         /// The states of the violation's trace, where the run printed one
@@ -432,6 +435,7 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
                 distinct,
                 generated,
                 result,
+                stop: None,
                 violation,
                 trace: tlc_trace_len(output),
                 error,
@@ -497,18 +501,11 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
         exit,
         distinct: stats["distinct"].as_u64(),
         generated: stats["generated"].as_u64(),
-        result: match kind {
-            Some("runner")
-                if v["error"]["reason"]
-                    .as_str()
-                    .and_then(warpspec_abi::StopReason::from_wire)
-                    == Some(warpspec_abi::StopReason::Unsettled) =>
-            {
-                format!("{result}:unsettled")
-            }
-            Some(k) => format!("{result}:{k}"),
-            None => result.to_string(),
-        },
+        result: kind.map_or_else(|| result.to_string(), |k| format!("{result}:{k}")),
+        stop: (result == "stopped").then(|| {
+            serde_json::from_value::<ReportError>(v["error"].clone())
+                .map_or(Stopped::Fault, |error| error.stopped(exit))
+        }),
         violation,
         trace: v["trace"].as_array().map(Vec::len),
         error,
@@ -543,6 +540,7 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
             distinct: wd,
             generated: wg,
             result: wres,
+            stop,
             violation: wviol,
             trace: wtrace,
             error: werr,
@@ -571,6 +569,15 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
         };
     };
 
+    match stop {
+        Some(Stopped::Unsupported | Stopped::Encoding | Stopped::Capacity | Stopped::Unsettled) => {
+            return (Status::Refused, format!("{wres}: {werr}"));
+        }
+        Some(Stopped::Fault | Stopped::InitEncoding) => {
+            return (Status::Mismatch, format!("{wres}: {werr}"));
+        }
+        Some(Stopped::Rejected) | None => {}
+    }
     if te == we {
         if let Some(name) = &actual.unverified_post {
             return (
@@ -642,18 +649,6 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
             );
         }
         return (Status::Pass, String::new());
-    }
-
-    let refused = *we == 1
-        && ((wres == "stopped:generation"
-            && !generator_crashed(werr)
-            && !init_outside_encoding(werr))
-            || matches!(
-                wres.as_str(),
-                "stopped:encoding_overflow" | "stopped:capacity" | "stopped:unsettled"
-            ));
-    if refused {
-        return (Status::Refused, format!("{wres}: {werr}"));
     }
 
     let missed = match (te, we) {
@@ -1458,6 +1453,7 @@ mod tests {
             distinct,
             generated,
             result: result.into(),
+            stop: None,
             violation: violation.map(str::to_string),
             trace: None,
             error: error.into(),
@@ -1576,7 +1572,7 @@ mod tests {
             &bin,
             r#"#!/bin/sh
 case "$*" in
-    *--build-only*) echo '{"exit_code":1,"result":"stopped","error":{"kind":"generation","message":"unsupported: RandomElement"}}'; exit 1 ;;
+    *--build-only*) echo '{"exit_code":1,"result":"stopped","error":{"kind":"runner","reason":"unsupported","message":"RandomElement"}}'; exit 1 ;;
     *) exit 2 ;;
 esac
 "#,
@@ -1705,21 +1701,23 @@ echo 'Finished in 00s'
             .0,
             Status::Mismatch
         );
-        // Clean refusals stay Refused
-        for stop in [
-            "stopped:generation",
-            "stopped:encoding_overflow",
-            "stopped:capacity",
+        for (kind, reason, expected) in [
+            ("generation", Some("unsupported"), Status::Refused),
+            ("runner", Some("unsupported"), Status::Refused),
+            ("runner", Some("unsettled"), Status::Refused),
+            ("encoding_overflow", None, Status::Refused),
+            ("capacity", None, Status::Refused),
+            ("generation", Some("init_encoding"), Status::Mismatch),
+            ("generation", None, Status::Mismatch),
+            ("runner", Some("fault"), Status::Mismatch),
         ] {
-            assert_eq!(
-                classify(
-                    &done(0, Some(5), Some(10), "", None, ""),
-                    &done(1, None, None, stop, None, "unsupported: RandomElement")
-                )
-                .0,
-                Status::Refused,
-                "{stop}"
-            );
+            let report = serde_json::json!({"exit_code":1,"result":"stopped",
+                "error":{"kind":kind, "reason":reason, "message":"initial value 7 does not fit Int"}});
+            let ws = parse_warpspec_run(1, &report.to_string());
+            for exit in [0, 1] {
+                let tlc = done(exit, None, None, "", None, "");
+                assert_eq!(classify(&tlc, &ws).0, expected, "{report}");
+            }
         }
         // Out-of-encoding initial values indicate a wrong inferred encoding, not a refusal
         assert_eq!(
@@ -1953,7 +1951,7 @@ echo 'Finished in 00s'
         );
         let refused = parse_warpspec_run(
             1,
-            r#"{"exit_code":1,"result":"stopped","error":{"kind":"generation","message":"unsupported: RandomElement"}}"#,
+            r#"{"exit_code":1,"result":"stopped","error":{"kind":"runner","reason":"unsupported","message":"RandomElement"}}"#,
         );
         let status = Backend::Jit.compare(&tlc, &refused).0;
         assert_eq!(status, Status::Refused);
