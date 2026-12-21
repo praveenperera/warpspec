@@ -279,6 +279,16 @@ fn probe_device(target: Backend) -> Result<(), Blocker> {
             }
         }
         Backend::Cuda(_) => {
+            // checked before any kernel is built, so a bad value stops the check naming the
+            // variable rather than reading as a driver that refused the model's PTX
+            if let Err(reason) = warpspec_cuda::driver::ptx_opt_level() {
+                return Err(Blocker::new(
+                    Kind::Device,
+                    reason,
+                    "set WARPSPEC_PTX_OPT_LEVEL to a level from 0 to 4, or unset it for the driver's default (4)",
+                )
+                .about(SubjectKind::Env, "WARPSPEC_PTX_OPT_LEVEL"));
+            }
             let count = warpspec_cuda::driver::Driver::load()
                 .and_then(|driver| driver.device_count())
                 .map_err(|e| cpu_blocker(Kind::Device, e))?;
