@@ -27,6 +27,7 @@ pub mod init;
 mod rep;
 mod state;
 mod stop;
+mod view;
 mod walk;
 
 pub use self::stop::LowerError;
@@ -48,7 +49,7 @@ use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
 use self::rep::{Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
-use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
+use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, ViewShape, one, write_text};
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
     Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
@@ -191,6 +192,7 @@ fn prepare_layout(
     let program = core.program();
     if (layout.has_symmetry || input.plan.symmetry.is_some())
         && !(layout.has_symmetry
+            && input.plan.view.is_none()
             && layout.view.is_none()
             && layout.schema.vars.len() == 1
             && layout.schema.vars[0].sort.permuted_sequence()
@@ -292,8 +294,12 @@ fn build_raw(
         var_reps,
         words,
     } = prepare(core)?;
-    let view = view_key(program, input, layout, &u)?;
-    let init = init::states(core.verified(), &fields, &u, words as usize)?;
+    let mut init = init::states(core.verified(), &fields, &u, words as usize)?;
+    let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
+        None
+    } else {
+        view_key(program, input, layout, &u, core.layout().solved().view())?
+    };
     if let init::InitEnd::Fault(f) = &init.end {
         // no runner replays an Init that stops partway, so the interpreter checks it
         return Err(unsupported(format!(
@@ -311,7 +317,6 @@ fn build_raw(
         }
         .into());
     }
-    let rt = runtime_plan(program, input, &init, core.verified().effect_cuts())?;
     let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
     let unchecked = program.invariants.is_empty() || !any_pruned;
     let l = Lowering {
@@ -323,8 +328,9 @@ fn build_raw(
         view,
     };
     if l.view.is_some() {
-        initial_views(budget, &l, &init, words)?;
+        initial_views(budget, &l, &mut init, words)?;
     }
+    let rt = runtime_plan(program, input, &init, core.verified().effect_cuts())?;
     let pruned = if unchecked {
         PrunedChecks::None
     } else if request.purpose() == ModelPurpose::VerdictReady {
@@ -342,7 +348,7 @@ fn build_raw(
     // the one-word fingerprint below is a bijection of the packed state itself
     let plan = core.layout().plan();
     if !request.target().is_gpu()
-        && l.view.is_none()
+        && !m.meta.view
         && !plan.has_symmetry
         && words == 1
         && plan.schema.total_bits.bits() < 64
@@ -493,10 +499,14 @@ fn view_key<'m>(
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     u: &Universes,
+    cover: Option<&'m super::analysis::Cover>,
 ) -> Result<Option<ViewKey<'m>>, LowerError> {
     let (Some(body), Some(schema)) = (&program.view, &layout.view) else {
         return match (&program.view, &layout.view, &input.plan.view) {
             (None, None, None) => Ok(None),
+            (Some(body), None, Some(_)) if cover.is_none() => {
+                Ok(Some(ViewKey { body, shape: None }))
+            }
             _ => Err(unsupported("a VIEW the program and the layout do not both give").into()),
         };
     };
@@ -520,21 +530,31 @@ fn view_key<'m>(
         }
         .into());
     }
+    let alternatives = if schema.uses_intern {
+        let Some(super::analysis::Cover::Exact(values)) = cover else {
+            return Err(DeclineReason::InternedHandle { variable: None }.into());
+        };
+        Some(values.as_slice())
+    } else {
+        None
+    };
     Ok(Some(ViewKey {
         body,
-        field,
-        rep,
-        words: schema.state_words,
+        shape: Some(ViewShape {
+            alternatives,
+            field,
+            rep,
+        }),
     }))
 }
 
 /// Evaluates the VIEW of each initial state on the LIR interpreter, through the same lowering
-/// the search runs: TLC stops when one fails, which this module does not model, so that case
-/// is declined
+/// the search runs. Preserve the failed occurrence separately: earlier invariants take
+/// precedence and the row that raised must never be fingerprinted again by the runner
 fn initial_views(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
-    init: &init::InitStates,
+    init: &mut init::InitStates,
     words: u64,
 ) -> Result<(), LowerError> {
     let mut out = ModuleBuilder::with_budget(*budget);
@@ -550,12 +570,29 @@ fn initial_views(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the VIEW check", e))?;
-    for s in init.words.chunks_exact(words as usize) {
+    for (i, s) in init.words.chunks_exact(words as usize).enumerate() {
         let code = it
             .call("view_fault", &mut [packed(s)], None)
             .map_err(|e| ran("the VIEW check", e))?;
         if code.bits() != Some(0) {
-            return Err(unsupported("a VIEW that fails on an initial state").into());
+            let raised = code
+                .bits()
+                .and_then(|v| u32::try_from(v).ok())
+                .and_then(warpspec_abi::FaultKind::from_code)
+                .and_then(|f| f.raised())
+                .filter(|r| *r != warpspec_abi::RaisedKind::Unknown)
+                .ok_or_else(|| unsupported("an unclassified initial VIEW failure"))?;
+            let at = init.at[i];
+            init.end = init::InitEnd::View {
+                state: s.to_vec(),
+                raised,
+            };
+            init.generated = u64::from(at) + 1;
+            init.at.truncate(i);
+            init.words.truncate(i * init.state_words);
+            init.pruned.retain(|p| p.at < at);
+            init.start.retain(|(e, _)| e.place() <= u64::from(at));
+            break;
         }
     }
     Ok(())
@@ -732,7 +769,27 @@ fn module(
                 .chain(failing.iter().map(|p| p.at))
                 .collect();
         }
-        meta.view = l.view.is_some();
+        meta.view = input.plan.view.is_some();
+        if meta.view {
+            use warpspec_abi::wire::claim::{Fault, UnkeyedInit};
+            for p in &init.pruned {
+                let state = p.words.clone().ok_or_else(|| {
+                    unsupported("a pruned initial row outside the VIEW model's layout")
+                })?;
+                meta.unkeyed_init
+                    .push(UnkeyedInit::Pruned { at: p.at, state });
+            }
+            if let init::InitEnd::View { state, raised } = &init.end {
+                meta.init_stop = Some(warpspec_lir::ir::InitStop::View);
+                meta.unkeyed_init.push(UnkeyedInit::View {
+                    state: state.clone(),
+                    fault: Fault {
+                        site: 0,
+                        raised: *raised,
+                    },
+                });
+            }
+        }
         meta.symmetry = layout.has_symmetry;
         if let Some(rt) = rt {
             meta.runtime = true;
@@ -754,7 +811,7 @@ fn module(
     out.add_u64_const("FAM", 1)?;
     out.add_bool_const("CHECK_DEADLOCK", input.config.check_deadlock)?;
     out.add_bool_const("INV_ONE_CODE", false)?;
-    out.add_bool_const("VIEW", l.view.is_some())?;
+    out.add_bool_const("VIEW", input.plan.view.is_some())?;
     out.add_bool_const("HAS_PRUNED_CHECKS", pruned_checks)?;
     if let Some(rt) = rt {
         out.add_bool_const("RT_ONE_WORKER", rt.one_worker)?;
@@ -994,7 +1051,7 @@ fn fingerprints(
     permutations: usize,
 ) -> LR<()> {
     let (n, bits) = match (&l.view, &layout.view) {
-        (Some(v), Some(schema)) => (v.words, schema.total_bits.bits()),
+        (Some(_), Some(schema)) => (schema.state_words, schema.total_bits.bits()),
         _ => (words, layout.schema.total_bits.bits()),
     };
     if layout.has_symmetry {
@@ -1025,6 +1082,11 @@ fn fingerprints(
             out.func(name, Ty::Int(Int::U64), false, |f| {
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let mut b = f.body();
+                if !high && l.view.is_some() {
+                    let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
+                    held.hold(cx.view_hash(&mut b))?;
+                    return Ok(());
+                }
                 let key = if layout.has_symmetry {
                     b.let_val("key", b.call("canon", vec![StagedArg::local_ref(&s)])?)?
                 } else if l.view.is_some() {
@@ -1051,7 +1113,7 @@ fn fingerprints(
                         } else {
                             0x243f_6a88_85a3_08d3
                         },
-                        [(30, 0xbf58_476d_1ce4_e5b9), (27, 0x94d0_49bb_1331_11eb)],
+                        view::STEPS,
                         31,
                     )
                 };

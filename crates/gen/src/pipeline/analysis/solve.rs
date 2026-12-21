@@ -361,6 +361,13 @@ impl<'p> Solver<'_, 'p> {
         };
         let held = self.as_assigned(st);
         let f = self.rules.root().eval(view, Cx::state(held))?;
+        // the table can recompute either fingerprint, including during growth and recovery
+        if f.summary().effects.any() {
+            return Err(Halt::Effect {
+                expr: view.id(),
+                why: "a VIEW key must be independent of the run's effects".into(),
+            });
+        }
         for (v, _) in f.returns() {
             let one = Cover::of_val(&v).map_err(|l| lost(view, l))?;
             self.view = Some(match self.view.take() {
@@ -382,12 +389,12 @@ impl<'p> Solver<'_, 'p> {
 
     /// What TLC evaluates on a generated state, by its [`Fate`]
     fn settle(&mut self, st: &Made, fate: Fate) -> R<()> {
+        if fate.explored() {
+            self.kept(st)?;
+        }
         if fate.checks_invariants() {
             let held = self.checked(st, fate);
             self.invariants(held)?;
-        }
-        if fate.explored() {
-            self.kept(st)?;
         }
         Ok(())
     }
@@ -401,15 +408,15 @@ impl<'p> Solver<'_, 'p> {
         st: &Made,
         fate: Fate,
     ) -> R<()> {
+        if fate.explored() {
+            self.kept(st)?;
+        }
         if fate.checks_invariants() {
             let held = self.checked(st, fate);
             let facts = held.iter().map(|(_, f)| *f).collect();
             if checked.insert((key.to_vec(), facts)) {
                 self.invariants(held)?;
             }
-        }
-        if fate.explored() {
-            self.kept(st)?;
         }
         Ok(())
     }

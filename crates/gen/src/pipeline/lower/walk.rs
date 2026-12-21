@@ -69,9 +69,16 @@ pub struct Lowering<'m> {
 /// The VIEW's block and the packed key its value is stored in
 pub struct ViewKey<'m> {
     pub body: &'m Block,
+    /// Absent if no kept state yields a value
+    pub shape: Option<ViewShape<'m>>,
+}
+
+/// Register and storage forms of a successful projection
+pub struct ViewShape<'m> {
+    /// Exhaustive canonical values for a projection containing arena handles
+    pub alternatives: Option<&'m [CanonValue]>,
     pub field: Field,
     pub rep: Rep,
-    pub words: u64,
 }
 
 impl Lowering<'_> {
@@ -640,19 +647,37 @@ impl<'m> Ctx<'m> {
 
     /// The VIEW's checks on the successor, and that its value fits the key
     fn view_checks(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        let (Some(view), Some(t)) = (&self.l.view, &self.t) else {
+        let (Some(_), Some(t)) = (&self.l.view, &self.t) else {
             return Ok(());
         };
         let mut cx = self.clone();
         cx.s = t.clone();
         cx.generated = true;
         cx.temps.clear();
-        let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
-            let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
-            cx.guard_fail(b, ok, None)
+        carry(|k| b.block(|b| k.hold(cx.view_fault(b))))
+    }
+
+    /// The structural fingerprint of the projected value, never the concrete row
+    pub fn view_hash(&mut self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
+        let Some(view) = &self.l.view else {
+            return bug("missing VIEW projection");
         };
-        carry(|k| b.block(|b| k.hold(cx.block_then(b, view.body, &fits))))
+        self.block_then(b, view.body, &|cx, b, v| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
+            let x = cx.operand(v, &view.rep)?;
+            let h = match view.alternatives {
+                Some(values) => {
+                    let out = b.let_val("content_hash", u64v(0))?;
+                    view.match_value(b, &x, cx.u(), values, Some(&out))?;
+                    out.get()
+                }
+                None => cx.l.view_hash(b, x, &view.rep)?,
+            };
+            b.if_then(h.clone().eq(u64v(0))?, |b| b.ret(u64v(1)))?;
+            Ok(b.ret(h)?)
+        })
     }
 
     /// Writes the VIEW key of state `s` into `key`, whose checks the state passed already
@@ -661,6 +686,9 @@ impl<'m> Ctx<'m> {
             return bug("a VIEW key without a VIEW");
         };
         let store = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
             view.field
                 .store(b, &key.place(), x.get(), &view.rep, cx.u())
@@ -674,8 +702,14 @@ impl<'m> Ctx<'m> {
             return bug("a VIEW check without a VIEW");
         };
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            let mut ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            if let Some(values) = view.alternatives {
+                ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
+            }
             cx.guard_fail(b, ok, None)
         };
         self.block_then(b, view.body, &fits)

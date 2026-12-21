@@ -117,6 +117,10 @@ pub trait Spec: 'static {
     /// The model's names, counts and liveness tables
     fn meta() -> &'static SpecMeta;
     fn init() -> &'static [Self::St];
+    /// Initial occurrences with a concrete row but no VIEW key
+    fn unkeyed_init() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> {
+        Vec::new()
+    }
     /// The state packed in the first `W` words of `w`
     fn load(w: &[u64]) -> Self::St;
     /// Expands `s` into `sink`; returns the successors Next generated (0 is a deadlock)
@@ -249,6 +253,10 @@ impl<P: Spec> Spec for Wide<P> {
 
     fn init() -> &'static [Self::St] {
         P::init()
+    }
+
+    fn unkeyed_init() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> {
+        P::unkeyed_init()
     }
 
     fn load(w: &[u64]) -> Self::St {
@@ -2049,6 +2057,8 @@ pub trait WithModel {
     fn run<P: Spec>(self) -> Self::Out;
 }
 
+pub use warpspec_abi::wire::claim::UnkeyedInit;
+
 /// The generated models a runner compiles in, which [`models!`] lists
 pub trait Registry {
     /// The models' names, as `--model` takes them
@@ -2269,6 +2279,16 @@ macro_rules! models {
                 fn init() -> &'static [Self::St] {
                     static ONCE: std::sync::OnceLock<Vec<$name::State>> = std::sync::OnceLock::new();
                     $crate::generated::InitTable::states(&$name::INIT, &ONCE)
+                }
+
+                fn unkeyed_init() -> Vec<$crate::generated::UnkeyedInit> {
+                    #[allow(dead_code)]
+                    const UNKEYED_INIT: fn() -> Vec<$crate::generated::UnkeyedInit> = Vec::new;
+                    {
+                        #[allow(unused_imports)]
+                        use $name::*;
+                        UNKEYED_INIT()
+                    }
                 }
 
                 fn load(w: &[u64]) -> Self::St {

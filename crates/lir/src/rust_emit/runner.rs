@@ -350,6 +350,17 @@ fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
         slot_names: layout.slot_names(),
     };
     emit_meta_consts(m, &have, Some(&runner), o)?;
+    if !m.meta.unkeyed_init.is_empty() {
+        use warpspec_abi::wire::claim::UnkeyedInit;
+        o.push_str("pub const UNKEYED_INIT: fn() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> = || {\n    use warpspec_abi::{RaisedKind, wire::claim::{Fault, UnkeyedInit}};\n    vec![\n");
+        for row in &m.meta.unkeyed_init {
+            match row {
+                UnkeyedInit::Pruned { at, state } => writeln!(o, "        UnkeyedInit::Pruned {{ at: {at}, state: vec!{state:?} }},").unwrap(),
+                UnkeyedInit::View { state, fault } => writeln!(o, "        UnkeyedInit::View {{ state: vec!{state:?}, fault: Fault {{ site: {}, raised: RaisedKind::{:?} }} }},", fault.site, fault.raised).unwrap(),
+            }
+        }
+        o.push_str("    ]\n};\n");
+    }
     o.push('\n');
     Ok(())
 }

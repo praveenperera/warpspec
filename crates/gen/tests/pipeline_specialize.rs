@@ -1653,7 +1653,7 @@ fn a_view_keys_states_as_tlc() {
 }
 
 #[test]
-fn a_view_that_fails_on_a_successor_stops_and_on_an_initial_state_declines() {
+fn a_failed_view_stops_before_insertion_on_init_and_next() {
     // TLC evaluates the VIEW of the successor x = 2, whose \div by 0 stops the run
     let ran = run_with(
         "view_fails",
@@ -1685,8 +1685,16 @@ fn a_view_that_fails_on_a_successor_stops_and_on_an_initial_state_declines() {
         },
         ModelPurpose::VerdictReady,
     );
-    // the module models no stop among the initial states, so the interpreter checks it
-    assert!(matches!(ran.compiled, Some(Err(Declined::Feature))));
+    let m = &verdict(&ran).meta;
+    assert!(m.view_init_error());
+    assert_eq!(m.init_generated, 1);
+    assert!(m.init.is_empty());
+    let [warpspec_abi::wire::claim::UnkeyedInit::View { state, fault }] = m.unkeyed_init.as_slice()
+    else {
+        panic!("missing VIEW failure")
+    };
+    assert_eq!(state, &[2]);
+    assert_eq!(fault.raised, warpspec_abi::RaisedKind::Module);
 }
 
 const QUEUE: &str = r#"---- MODULE Queue ----

@@ -1486,6 +1486,8 @@ pub(crate) struct WireReplay {
     continued: Option<ContinueCursor>,
     emitted: usize,
     cursor: Cursor,
+    /// Only set at the actual failed key computation, never at a failed constraint
+    view_failure: Option<RaisedKind>,
     verified: Cell<bool>,
 }
 
@@ -1621,6 +1623,7 @@ impl WireReplay {
             lookups: Cell::new(None),
             emitted: 0,
             cursor: Cursor::default(),
+            view_failure: None,
             verified: Cell::new(false),
         };
         let terminal = w.terminal()?;
@@ -1813,6 +1816,33 @@ impl WireReplay {
         Ok(())
     }
 
+    fn failed_view(&mut self, state: State<'_>, split: Option<u64>, error: &Fault) -> R<()> {
+        let (fault, site) = match self.terminal()? {
+            Terminal::Init(i) => {
+                let claim::InitFault::Check(claim::InitialCheck::View { fault }) = &i.failure
+                else {
+                    return Err(mismatch());
+                };
+                (*fault, 0)
+            }
+            Terminal::Expansion(e) => {
+                let claim::ExpansionFault::Check(claim::SuccessorCheck::View { fault }) =
+                    &e.failure
+                else {
+                    return Err(mismatch());
+                };
+                (*fault, warpspec_abi::GENERATED_SITE)
+            }
+            _ => return Err(mismatch()),
+        };
+        require(
+            fault.site == site && Raised::of(error).and_then(Raised::kind) == Some(fault.raised),
+        )?;
+        self.candidate(state, split, claim::Admission::BeforeInsertion)?;
+        self.view_failure = Some(fault.raised);
+        Ok(())
+    }
+
     fn evidence(&self, s: &Search<'_, '_>) -> R<()> {
         self.evidence_at(s, crate::finalize::search_counts(s.m, &s.stats))
     }
@@ -1952,6 +1982,11 @@ impl WireReplay {
                     && b.successor.as_ref().is_some_and(|(values, _)| {
                         self.partial_matches(values, state).unwrap_or(false)
                     })
+            }
+            (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {
+                self.view_failure == Some(fault.raised)
+                    && b.successor.is_none()
+                    && b.raised() == fault.raised
             }
             (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
                 !b.cause.constraint()
@@ -4446,9 +4481,13 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Some((cause, claimed)) = replay_check {
             if let Some(a) = self.replay.as_deref() {
-                // a claim names an invariant or initial property that raised; no claim names
-                // which CONSTRAINT or VIEW an admission error came from
-                a.failure(self, &claimed.ok_or_else(mismatch)?)?;
+                if a.view_failure.is_some() {
+                    require(claimed.is_none())?;
+                    a.evidence(self)?;
+                    a.verified.set(true);
+                } else {
+                    a.failure(self, &claimed.ok_or_else(mismatch)?)?;
+                }
                 self.m.effects.set(Effects::Run);
             }
             let result = self.replay_init(cause, &mut level)?;
@@ -4721,7 +4760,9 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
-            if let Some(a) = self.replay.as_deref_mut() {
+            if let Some(a) = self.replay.as_deref_mut()
+                && a.view_failure.is_none()
+            {
                 a.generation(f.split)?;
             }
             let (message, cause) =
@@ -6001,7 +6042,14 @@ impl<'m, 'p> Search<'m, 'p> {
                     {
                         return Ok(Initial::Unprintable(f.to_string()));
                     }
-                    Err(f) => return Err(f),
+                    Err(f) => {
+                        if self.prog.plan.view.is_some()
+                            && let Some(a) = self.replay.as_deref_mut()
+                        {
+                            a.failed_view(State::Built(&t), None, &f)?;
+                        }
+                        return Err(f);
+                    }
                 }
             }
             InModel::Pruned => None,
@@ -6867,7 +6915,17 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut norm_t: Option<List<Value>> = None;
         let went = if kept {
             self.room(Some(next_level))?;
-            let derived = self.derived_key(State::Held(t), depth)?;
+            let derived = match self.derived_key(State::Held(t), depth) {
+                Ok(d) => d,
+                Err(f) => {
+                    if self.prog.plan.view.is_some()
+                        && let Some(a) = self.replay.as_deref_mut()
+                    {
+                        a.failed_view(State::Held(t), Some(act.split()), &f)?;
+                    }
+                    return Err(f);
+                }
+            };
             norm_t = derived.state.clone();
             // a repeat can name a discovery outside the witness. Check its original
             // representative with the same key policy as the running search

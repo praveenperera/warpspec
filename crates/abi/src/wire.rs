@@ -1765,6 +1765,16 @@ pub mod claim {
         pub raised: RaisedKind,
     }
 
+    /// Concrete initial rows that have no VIEW key, in generation order
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum UnkeyedInit {
+        /// The constraint discarded this row before the projection
+        Pruned { at: u32, state: Vec<u64> },
+        /// The last generated row, where projection stopped Init
+        View { state: Vec<u64>, fault: Fault },
+    }
+
     /// How a predicate failed
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]

@@ -2872,14 +2872,10 @@ fn search_indexed<P: Spec>(
     };
     let mut events = Vec::new();
     let walk = matches!(request.search, Search::Generate(_) | Search::Simulate(_));
-    for (position, (at, item)) in replay_init::<P>(mode).enumerate() {
+    use crate::init_order::ClaimRoot;
+    use warpspec_abi::wire::claim::UnkeyedInit;
+    for (position, (at, item)) in crate::init_order::claim_roots::<P>(mode).enumerate() {
         let ordinal = u64::from(at);
-        let Item::Kept(index) = item else {
-            return Ok(refusal(
-                "missing pruned Init state",
-                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
-            ));
-        };
         // histories require every root, but a walk names the failing state by its
         // original place in the batch, including any passing pruned states before it
         if !walk && ordinal != position as u64 {
@@ -2888,8 +2884,37 @@ fn search_indexed<P: Spec>(
                 crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
             ));
         }
-        let state = P::init()[index];
-        if !walk {
+        let (state, fate) = match item {
+            ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Fate::Kept),
+            ClaimRoot::Listed(Item::Pruned(_)) => return Ok(refusal(
+                "missing pruned Init state",
+                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
+            )),
+            ClaimRoot::Unkeyed(UnkeyedInit::Pruned { state, .. }) => {
+                if !meta.view || state.len() != P::words() {
+                    return Ok(damaged("invalid pruned initial row"));
+                }
+                let mut padded = vec![0; P::W];
+                padded[..P::words()].copy_from_slice(&state);
+                history.roots.push(Candidate { state, admission: Admission::Pruned });
+                (P::load(&padded), Fate::Pruned)
+            }
+            ClaimRoot::Unkeyed(UnkeyedInit::View { state, fault }) => {
+                if !meta.view || meta.init_error != Some(InitStop::View) || ordinal + 1 != meta.init_generated {
+                    return Ok(damaged("invalid initial VIEW failure"));
+                }
+                if mode != CheckMode::Bfs {
+                    return Ok(refusal("unsupported initial VIEW failure", Progress::Unavailable));
+                }
+                history.roots.push(Candidate { state, admission: Admission::BeforeInsertion });
+                return Ok(SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+                    checked: history.roots,
+                    tail: InitTail::Immediate,
+                    failure: InitFault::Check(InitialCheck::View { fault }),
+                })));
+            }
+        };
+        if !walk && fate == Fate::Kept {
             let root = match seen.admit(table, state) {
                 Ok(root) => root,
                 Err(stop) => return capacity(stop),
@@ -2907,7 +2932,7 @@ fn search_indexed<P: Spec>(
             let overflow = predicate == (Predicate::EncodingOverflow {});
             let failure = InitialCheck::Invariant {
                 which,
-                fate: Fate::Kept,
+                fate,
                 predicate,
             };
             match request.search {
@@ -3309,7 +3334,28 @@ fn search_indexed<P: Spec>(
                 }
                 BuildOutcome::Failed { fault, site } => {
                     stop = Some(match replay.next(action, b.slot, b.cursor, 0) {
-                        Some(occurrence) => failed_build(fault, site, occurrence),
+                        Some(occurrence) => {
+                            let raised = warpspec_abi::FaultKind::from_code(fault)
+                                .filter(|kind| !kind.is_pruning())
+                                .and_then(|kind| kind.raised())
+                                .filter(|r| *r != RaisedKind::Unknown);
+                            if meta.view && site == warpspec_abi::GENERATED_SITE
+                                && let Some(raised) = raised
+                            {
+                                row.emissions.push(Emission {
+                                    occurrence,
+                                    candidate: Candidate {
+                                        state: b.state.as_ref()[..P::words()].to_vec(),
+                                        admission: Admission::BeforeInsertion,
+                                    },
+                                });
+                                RowStop::Fault(ExpansionFault::Check(SuccessorCheck::View {
+                                    fault: warpspec_abi::wire::claim::Fault { site, raised },
+                                }))
+                            } else {
+                                failed_build(fault, site, occurrence)
+                            }
+                        }
                         None => RowStop::Damaged(ACTIONS_OUT_OF_ORDER),
                     });
                     true

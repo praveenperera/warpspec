@@ -53,6 +53,11 @@ pub enum InitEnd {
     Complete,
     /// Init stopped with an error, which TLC reports after the states generated before it
     Fault(InitFault),
+    /// The last generated state failed before insertion into the visited table
+    View {
+        state: Vec<u64>,
+        raised: warpspec_abi::RaisedKind,
+    },
 }
 
 /// Where Init stopped with an error
