@@ -78,6 +78,7 @@ fn check(dir: &Path, backend: &str) -> (Option<i32>, Value) {
     (out.status.code(), v)
 }
 
+#[cfg(unix)]
 fn read(dir: &Path, f: &str) -> String {
     std::fs::read_to_string(dir.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"))
 }
@@ -85,6 +86,7 @@ fn read(dir: &Path, f: &str) -> String {
 /// Writes a CSV row, starts a process that counts the rows, logs that it ran and empties the
 /// file, then counts the rows again: run once, the process sees 1 row and the last count 0,
 /// as TLC's do (exit 0, 1 distinct state, 2 generated)
+#[cfg(unix)]
 const ONCE: &str = r#"---- MODULE Rp ----
 EXTENDS TLC, IOUtils, CSV
 VARIABLE x
@@ -96,6 +98,8 @@ Next == UNCHANGED x
 ====
 "#;
 
+// IOExec is refused on non-Unix systems because Java's process launcher differs there
+#[cfg(unix)]
 #[test]
 fn startup_effects_happen_once_whichever_engine_searches() {
     for b in BACKENDS {
@@ -156,6 +160,7 @@ fn reads_before_a_process_see_the_files_it_replaces() {
 /// the process 8 times (exit 12); warpspec evaluates the ALIAS on the machine that ran
 /// startup, which refuses a process outside startup rather than run it again, so every
 /// backend stops after startup's one run with no trace or print
+#[cfg(unix)]
 const AFTER: &str = r#"---- MODULE Rp ----
 EXTENDS Naturals, TLC, IOUtils
 VARIABLE x
@@ -169,6 +174,8 @@ Post == PrintT(Run)
 ====
 "#;
 
+// IOExec is refused on non-Unix systems because Java's process launcher differs there
+#[cfg(unix)]
 #[test]
 fn a_finalizer_never_runs_a_startup_process_again() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\nPOSTCONDITION Post\n";
