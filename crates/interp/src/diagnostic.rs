@@ -1,7 +1,7 @@
 //! Expression frames belong to one diagnostic evaluation on one machine
 
 use std::cell::{Cell, RefCell};
-use warpspec_sema::hir::{Expr, ExprId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 
 use crate::{
     CheckError,
@@ -242,9 +242,10 @@ impl Machine<'_> {
         match &result {
             Err(f) if self.calls.failure.borrow().is_none() => {
                 if let Ok(fault) = CheckError::raised(f.clone()) {
+                    let unknown = raises_through_values(&e.kind);
                     self.calls
                         .failure
-                        .replace(Some(self.capture(fault, None, true)));
+                        .replace(Some(self.capture(fault, None, unknown)));
                 }
             }
             // a speculative evaluation may catch a fault and return a value
@@ -310,16 +311,29 @@ impl Machine<'_> {
         Fault::eval(reason)
     }
 
-    /// Holds `fault`, raised by an operation on `receiver`, as raised where it is when
-    /// `receiver` is a scalar, which TLC's call-stack tool never gives a source; any other
-    /// receiver's source is left unknown
-    pub(crate) fn raised_on(&self, receiver: &Value, fault: &Fault) {
-        if matches!(
-            receiver,
-            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
-        ) && let Ok(fault) = CheckError::raised(fault.clone())
-        {
+    /// Holds `fault`, which TLC's `Tool` raises itself where it is, outside any value's source
+    pub(crate) fn raised_here(&self, fault: &Fault) {
+        if let Ok(fault) = CheckError::raised(fault.clone()) {
             self.freeze(fault, None);
+        }
+    }
+
+    /// Holds `fault`, raised by an operation on `receiver`, unless a frame inside the
+    /// operation already holds it: as raised where it is when `receiver` is a scalar, which
+    /// TLC's call-stack tool never gives a source, and as of unknown source otherwise, since
+    /// the value TLC holds may carry the source of the expression that built it
+    pub(crate) fn raised_on(&self, receiver: &Value, fault: &Fault) {
+        if self.calls.pass.get().is_none() || self.calls.failure.borrow().is_some() {
+            return;
+        }
+        if let Ok(fault) = CheckError::raised(fault.clone()) {
+            let unknown = !matches!(
+                receiver,
+                Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+            );
+            self.calls
+                .failure
+                .replace(Some(self.capture(fault, None, unknown)));
         }
     }
 
@@ -372,5 +386,62 @@ impl Machine<'_> {
         }
         self.freeze(CheckError::NoChoice(reason.clone()), None);
         Fault::eval(reason)
+    }
+}
+
+/// Whether a failure an expression of `kind` raises itself, past the frames of its operands,
+/// can come from an operation on one of their values, which TLC raises through the value's
+/// source when its replay built it. The rest are `Tool`'s own checks, such as a condition
+/// that is not a Boolean or a CASE with no arm true, which TLC raises where they are. A site
+/// that knows the receiver places its failure first ([`Machine::raised_on`])
+fn raises_through_values(kind: &ExprKind) -> bool {
+    match kind {
+        ExprKind::Lit(_)
+        | ExprKind::Const(_)
+        | ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Label(_)
+        | ExprKind::Var(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::Lambda(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::Not(_)
+        | ExprKind::Implies(_, _)
+        | ExprKind::Equiv(_, _)
+        | ExprKind::If(_, _, _)
+        | ExprKind::Case(_, _)
+        | ExprKind::Let(_, _)
+        | ExprKind::Record(_)
+        | ExprKind::Tuple(_)
+        | ExprKind::Temporal(_, _) => false,
+        ExprKind::Local(_)
+        | ExprKind::Call(_, _)
+        | ExprKind::CallLocal(_, _)
+        | ExprKind::Builtin(_, _)
+        | ExprKind::Eq(_, _)
+        | ExprKind::Neq(_, _)
+        | ExprKind::In(_, _)
+        | ExprKind::NotIn(_, _)
+        | ExprKind::Quant(_, _, _)
+        | ExprKind::Choose(_, _)
+        | ExprKind::SetEnum(_)
+        | ExprKind::SetFilter(_, _)
+        | ExprKind::SetMap(_, _)
+        | ExprKind::FuncCons(_, _)
+        | ExprKind::FuncSet(_, _)
+        | ExprKind::RecordSet(_)
+        | ExprKind::Except(_, _)
+        | ExprKind::App(_, _)
+        | ExprKind::Field(_, _)
+        | ExprKind::Product(_)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(_, _)
+        | ExprKind::AngleAct(_, _)
+        | ExprKind::Compose(_, _)
+        | ExprKind::Enabled(_) => true,
     }
 }

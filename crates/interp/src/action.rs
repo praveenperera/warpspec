@@ -1184,8 +1184,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
                 match other {
                     Some(o) => self.go(o, env, k, act),
-                    None => Err(Fault::eval(
-                        "Attempted to evaluate a CASE with no conditions true",
+                    None => Err(self.m.evaluator_fault(
+                        "Attempted to evaluate a CASE with no conditions true".into(),
                     )),
                 }
             }

@@ -1956,6 +1956,76 @@ fn evaluation_errors_answer_with_tlcs_exit_and_counts() {
 }
 
 #[test]
+fn tools_own_errors_checking_an_initial_state_stop_before_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    // TLC's `Tool` raises these itself, outside any value's source, so its second pass over
+    // Init stops at the first initial state and never counts the second
+    let failures = [
+        "IF 1 THEN TRUE ELSE FALSE",
+        "~1",
+        "CASE FALSE -> TRUE",
+        r"[i \in {1} |-> i][2] = 1",
+        "<<1>>.a = 1",
+        // a scalar never has a source, whatever it is compared with or bound over
+        "1 = {1}",
+        r"\A y \in 1 : TRUE",
+    ];
+    // a state the check fails is neither distinct nor queued under a CONSTRAINT or VIEW
+    let checks = [
+        ("INVARIANT Inv", "Inv", (1, 1)),
+        ("CONSTRAINT Inv", "Inv", (0, 0)),
+        ("PROPERTY Prop", "Inv", (1, 1)),
+        ("VIEW V", "<<x, Inv>>", (0, 0)),
+    ];
+    for failure in failures {
+        for (cfg, view, (distinct, queued)) in checks {
+            let spec = fixture(
+                dir.path(),
+                &format!(
+                    "VARIABLE x\nInit == x \\in {{0, 1}}\nNext == x' = x\nInv == {failure}\nProp == Inv\nV == {view}"
+                ),
+                &format!("INIT Init NEXT Next {cfg}"),
+            );
+            let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(75), "{cfg} {failure}: {text}");
+            let ids = events(&text);
+            let at = ids.iter().position(|&id| id == "2102:1");
+            let at = at.unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(ids[at + 1], "2103:1", "{cfg} {failure}: {text}");
+            assert!(!ids.contains(&"2147:1"), "{text}");
+            assert!(
+                text.contains("While working on the initial state:\nx = 0\n"),
+                "{text}"
+            );
+            assert_totals(&text, 1, distinct, queued, 1);
+            let report = json_check(&spec, 75);
+            assert_eq!(report["result"], "error", "{report}");
+            let stats = &report["stats"];
+            assert_eq!(
+                (&stats["generated"], &stats["distinct"], &stats["queue"]),
+                (&1.into(), &distinct.into(), &queued.into()),
+                "{cfg} {failure}: {report}"
+            );
+            if jar.is_file() {
+                let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+                    .output()
+                    .unwrap();
+                let expected = String::from_utf8(oracle.stdout).unwrap();
+                assert_eq!(oracle.status.code(), Some(75), "{expected}");
+                let ids = events(&expected);
+                let at = ids.iter().position(|&id| id == "2102:1").unwrap();
+                assert_eq!(ids[at + 1], "2103:1", "{expected}");
+                assert_totals(&expected, 1, distinct, queued, 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on_it() {
     let dir = tempfile::tempdir().unwrap();
     let jar = std::env::var_os("TLA2TOOLS_JAR")
@@ -1972,6 +2042,11 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
         // (1 generated); the interpreter tracks neither member's source
         (members(r"x \in {<<1>>, <<2>>}"), 2),
         (members(r"x \in S"), 1),
+        // TLC compares through the left value, a tuple its pass built
+        (
+            "VARIABLE x\nInit == x \\in {0, 1}\nNext == x' = x\nInv == <<1>> = {1}".to_owned(),
+            2,
+        ),
         // SpecProcessor fails to compute the definition, so the pass builds the tuple whose
         // EXCEPT fails, where the interpreter does not place the failure
         (

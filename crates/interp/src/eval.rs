@@ -1557,7 +1557,10 @@ impl<'p> Machine<'p> {
     }
 
     pub fn bool(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
-        self.eval(e, env, cx)?.as_bool()
+        // `Tool` tests a condition is a Boolean itself, whatever value it reads
+        self.eval(e, env, cx)?
+            .as_bool()
+            .inspect_err(|f| self.raised_here(f))
     }
 
     /// The value of `e`
@@ -1678,20 +1681,23 @@ impl<'p> Machine<'p> {
                 let (x, y) = (self.eval(a, env, cx)?, self.eval(b, env, cx)?);
                 match (x, y) {
                     (Value::Bool(x), Value::Bool(y)) => Ok(Value::Bool(x == y)),
-                    _ => Err(Fault::eval(
-                        "Attempted to evaluate an expression of form P <=> Q when P or Q was not a boolean.",
+                    _ => Err(self.evaluator_fault(
+                        "Attempted to evaluate an expression of form P <=> Q when P or Q was not a boolean.".into(),
                     )),
                 }
             }
             ExprKind::Eq(a, b) => {
                 let x = self.eval(a, env, cx)?;
                 let y = self.eval(b, env, cx)?;
-                Ok(Value::Bool(value::eq(&x, &y, self.budget())?))
+                // TLC compares through the left value, `x.equals(y)`
+                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| self.raised_on(&x, f))?;
+                Ok(Value::Bool(eq))
             }
             ExprKind::Neq(a, b) => {
                 let x = self.eval(a, env, cx)?;
                 let y = self.eval(b, env, cx)?;
-                Ok(Value::Bool(!value::eq(&x, &y, self.budget())?))
+                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| self.raised_on(&x, f))?;
+                Ok(Value::Bool(!eq))
             }
             ExprKind::In(a, b) => {
                 let x = self.eval(a, env, cx)?;
@@ -1716,8 +1722,8 @@ impl<'p> Machine<'p> {
                 }
                 match other {
                     Some(o) => self.eval(o, env, cx),
-                    None => Err(Fault::eval(
-                        "Attempted to evaluate a CASE with no conditions true",
+                    None => Err(self.evaluator_fault(
+                        "Attempted to evaluate a CASE with no conditions true".into(),
                     )),
                 }
             }
@@ -1744,7 +1750,8 @@ impl<'p> Machine<'p> {
             ExprKind::Choose(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
                 let budget = self.budget();
-                let members = Members::normalized(&set, budget)?;
+                let members =
+                    Members::normalized(&set, budget).inspect_err(|f| self.raised_on(&set, f))?;
                 for i in 0..members.len() {
                     budget.tick()?;
                     let x = members.get(i, budget)?;
@@ -1856,7 +1863,16 @@ impl<'p> Machine<'p> {
                 // `toFcnRcd()` before field lookup
                 let rv = concrete_function(&rv, self.budget())?;
                 if rv.is_fcn() {
-                    match rv.apply(&Value::Str(a.clone()), self.budget())? {
+                    let field = rv.apply(&Value::Str(a.clone()), self.budget());
+                    // `OPCODE_rs` selects from a tuple or record by a name, which it compares
+                    // with no value of the expression's own
+                    let selected = field.inspect_err(|f| {
+                        if matches!(rv.runtime_class(), RuntimeClass::Tuple | RuntimeClass::Record)
+                        {
+                            self.raised_here(f);
+                        }
+                    })?;
+                    match selected {
                         Some(v) => Ok(v),
                         // `Tool`'s `OPCODE_rs` raises these itself, never through a value's source
                         None => Err(self.evaluator_fault(format!(
@@ -2918,8 +2934,8 @@ impl<'p> Machine<'p> {
                 }
                 match other {
                     Some(o) => self.eval_lazy_mode(o, env, cx, mode),
-                    None => Err(Fault::eval(
-                        "Attempted to evaluate a CASE with no conditions true",
+                    None => Err(self.evaluator_fault(
+                        "Attempted to evaluate a CASE with no conditions true".into(),
                     )),
                 }
             }
@@ -3429,9 +3445,17 @@ impl<'p> Machine<'p> {
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
                                 None,
                             ),
-                            // left for the expression's frame, which holds it as of unknown
-                            // source
-                            ValueSource::Unknown => {}
+                            // TLC raises a function's miss where it is, even for a function its
+                            // replay built; a tuple or record of unknown source is left for
+                            // the expression's frame, which holds it as of unknown source
+                            ValueSource::Unknown => {
+                                if matches!(
+                                    fv.runtime_class(),
+                                    RuntimeClass::FcnRcd | RuntimeClass::FcnLambda
+                                ) {
+                                    self.raised_here(&Fault::eval(reason.clone()));
+                                }
+                            }
                         }
                         Fault::eval(reason)
                     })
@@ -3446,7 +3470,7 @@ impl<'p> Machine<'p> {
         };
         let key = self.function_key(args, env, cx)?;
         let _domain = self.early_domain(body, &sets);
-        let domain_miss = |key: &Value| -> Fault {
+        let lambda_miss = |key: &Value| -> Fault {
             let mut ks = String::new();
             key.write_tla(&mut ks);
             let ppr_k = crate::formats::ppr(&ks);
@@ -3464,6 +3488,12 @@ impl<'p> Machine<'p> {
                     "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
                 ))
             }
+        };
+        // TLC raises a function's miss where it is, even for one its replay built
+        let domain_miss = |key: &Value| -> Fault {
+            let fault = lambda_miss(key);
+            self.raised_here(&fault);
+            fault
         };
         let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
@@ -3911,7 +3941,8 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let dims: Vec<Members> = sets
             .iter()
-            .map(|s| Members::normalized(s, budget))
+            // a set lists its own members, `elements()`, so its failure is raised through it
+            .map(|s| Members::normalized(s, budget).inspect_err(|f| self.raised_on(s, f)))
             .collect::<R<_>>()?;
         if dims.iter().any(|d| d.len() == 0) {
             return Ok(true);
@@ -4042,7 +4073,10 @@ impl<'p> Machine<'p> {
                     }
                 })
                 .collect::<R<Vec<_>>>()?;
-            v = self.except(&v, &keys, x, env, cx)?;
+            // TLC applies the update through the function it changes, `takeExcept`
+            v = self
+                .except(&v, &keys, x, env, cx)
+                .inspect_err(|f| self.raised_on(&v, f))?;
         }
         Ok(v)
     }
@@ -4400,7 +4434,8 @@ impl<'p> Machine<'p> {
                     let mut ks = String::new();
                     k.write_tla(&mut ks);
                     let ppr_k = crate::formats::ppr(&ks);
-                    return Err(Fault::eval(format!(
+                    // TLC raises a function's miss where it is, even for one its replay built
+                    return Err(self.evaluator_fault(format!(
                         "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
                     )));
                 }
