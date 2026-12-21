@@ -23,6 +23,33 @@ fn shapes(alias: &str) -> String {
 
 const CFG_SPEC: &str = "tests/specs/AliasCfg.tla";
 
+/// The counterexample from each CPU backend. The compilers cannot encode the empty function
+/// `CFG_SPEC` holds, so both must refuse it without an answer
+fn answers(spec: &str, cfg: &str) -> Vec<(&'static str, std::process::Output)> {
+    let mut answers = Vec::new();
+    for backend in ["interp", harness::AUTO_COLD, "jit", "rustc"] {
+        let args = ["check", spec, cfg, "--cpu", "--cpu-backend", backend];
+        if spec == CFG_SPEC && matches!(backend, "jit" | "rustc") {
+            unanswered(&[&args[..], &["--json"]].concat());
+        } else {
+            answers.push((backend, check(&args)));
+        }
+    }
+    answers
+}
+
+/// Checks that `args` is refused with no part of an answer
+fn unanswered(args: &[&str]) {
+    let out = run(args);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    for k in ["trace", "alias", "stats", "violation", "simulation"] {
+        assert!(v[k].is_null(), "{v}");
+    }
+}
+
 /// The counterexample a TLC log prints, without TLC's location suffix on action names
 fn tlc(log: &str) -> String {
     let path = repo().join("results/tlc/regress").join(log);
@@ -196,34 +223,48 @@ fn a_lasso_is_aliased_as_tlc_aliases_it() {
     assert_eq!(cycle[2]["unaliased"]["vars"]["hidden"], 0);
 }
 
-/// Modes without a display schedule stop before publishing any part of the failure
+/// `--continue` has no display schedule, so it stops before publishing any part of a failure
 #[test]
 fn inactive_trace_modes_publish_no_alias() {
-    for args in [
-        &[
-            "check",
-            "tests/specs/AliasContinue.tla",
-            "--cpu",
-            "--continue",
-            "--json",
-        ][..],
-        &[
-            "check",
-            SPEC,
-            &cfg("Derived"),
-            "--simulate",
-            "--seed",
-            "1",
-            "--json",
-        ],
+    unanswered(&[
+        "check",
+        "tests/specs/AliasContinue.tla",
+        "--cpu",
+        "--continue",
+        "--json",
+    ]);
+}
+
+/// A random walk through a model with one successor per state is the shortest counterexample, so
+/// simulation prints the rows and fallbacks TLC prints
+#[test]
+fn simulated_traces_are_aliased() {
+    for (alias, log) in [
+        ("Cond", "cond"),
+        ("Nested", "nested"),
+        ("Missing", "missing"),
+        ("Asserted", "asserted"),
     ] {
-        let out = run(args);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{v}");
-        assert_eq!(v["result"], "stopped");
-        assert_eq!(v["error"]["reason"], "unsupported");
-        for k in ["trace", "alias", "stats", "violation", "simulation"] {
-            assert!(v[k].is_null(), "{v}");
+        let cfg = shapes(alias);
+        let want = states(&tlc(&format!("alias_shapes_{log}-w1.log")));
+        assert_eq!(want.len(), 3, "{want:?}");
+        for backend in ["interp", harness::AUTO_COLD, "jit", "rustc"] {
+            let args = [
+                "check",
+                SHAPES,
+                &cfg,
+                "--simulate",
+                "--seed",
+                "1",
+                "--cpu-backend",
+                backend,
+            ];
+            let out = check(&args);
+            assert_eq!(
+                states(&ours(&out)),
+                want,
+                "{cfg} with --cpu-backend {backend}"
+            );
         }
     }
 }
@@ -267,8 +308,9 @@ fn shaped_aliases_match_tlc() {
             }),
         );
     for (spec, cfg, log) in cases {
-        let out = check(&["check", spec, &cfg, "--cpu"]);
-        assert_eq!(ours(&out), tlc(&log), "{cfg}");
+        for (backend, out) in answers(spec, &cfg) {
+            assert_eq!(ours(&out), tlc(&log), "{cfg} with --cpu-backend {backend}");
+        }
     }
     let v = json(&check(&[
         "check",
@@ -310,9 +352,14 @@ fn an_error_on_one_state_leaves_the_rest_aliased() {
     );
     for (spec, cfg, log) in cases {
         let want = states(&tlc(&log));
-        let out = check(&["check", spec, &cfg, "--cpu"]);
         assert_eq!(want.len(), 3, "{want:?}");
-        assert_eq!(states(&ours(&out)), want, "{cfg}");
+        for (backend, out) in answers(spec, &cfg) {
+            assert_eq!(
+                states(&ours(&out)),
+                want,
+                "{cfg} with --cpu-backend {backend}"
+            );
+        }
     }
 }
 

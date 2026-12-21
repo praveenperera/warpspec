@@ -54,6 +54,32 @@ fn oracle(dir: &Path, flags: &[&str], code: i32) -> Option<String> {
     Some(stdout(&out))
 }
 
+/// What `warpspec tlc` prints for a violated invariant
+fn check_tlc(dir: &Path, flags: &[&str]) -> String {
+    let out = warpspec(&["tlc"])
+        .args(flags)
+        .arg("M.tla")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+    stdout(&out)
+}
+
+/// The states in TLC's message frames
+fn frames(text: &str) -> Vec<String> {
+    text.split("@!@!@STARTMSG 2217:4 @!@!@\n")
+        .skip(1)
+        .map(|frame| {
+            frame
+                .split_once("\n@!@!@ENDMSG 2217 @!@!@")
+                .unwrap()
+                .0
+                .to_owned()
+        })
+        .collect()
+}
+
 fn stopped(out: &Output) {
     let v = harness::json(out);
     assert_eq!(out.status.code(), Some(1), "{v}");
@@ -79,7 +105,7 @@ fn model(dir: &Path, body: &str, cfg: &str) {
     fs::write(
         dir.join("M.tla"),
         format!(
-            "---- MODULE M ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLES x, y\n{body}\n====\n"
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences, TLC, TLCExt\nVARIABLES x, y\n{body}\n====\n"
         ),
     )
     .unwrap();
@@ -321,6 +347,36 @@ fn interval_and_enumeration_matrix() {
                     );
                     assert_eq!(trace(&log), want, "{body}");
                 }
+                let tool = check_tlc(dir, &[]);
+                assert_eq!(trace(&tool), want, "{body}");
+                let framed = check_tlc(dir, &["-tool"]);
+                let rows = frames(&framed);
+                assert_eq!(rows.len(), 2, "{framed}");
+                // without an ALIAS, a frame names the action but not its location
+                let at = |rows: Vec<String>| {
+                    let split = rows.into_iter().map(|r| {
+                        let (head, shown) = r.split_once('\n').unwrap();
+                        let head = if alias {
+                            head
+                        } else {
+                            head.split(" line ").next().unwrap()
+                        };
+                        (head.trim_end_matches('>').to_owned(), shown.to_owned())
+                    });
+                    split.collect::<Vec<_>>()
+                };
+                let rows = at(rows);
+                assert_eq!(
+                    rows[0],
+                    ("1: <Initial predicate".to_owned(), row(0)),
+                    "{body}"
+                );
+                assert!(rows[1].0.starts_with("2: <Next"), "{framed}");
+                assert_eq!(rows[1].0.contains(" line "), alias, "{framed}");
+                assert_eq!(rows[1].1, row(1), "{body}");
+                if let Some(log) = oracle(dir, &["-tool"], 12) {
+                    assert_eq!(rows, at(frames(&log)), "{body}");
+                }
                 let human = check(dir, "interp", &[]);
                 assert_eq!(human.status.code(), Some(12), "{body}");
                 assert_eq!(
@@ -445,18 +501,6 @@ Show == IF x = 1 THEN [r |-> 1 \div (1-x)] ELSE IF x = 2 THEN <<x>> ELSE [z |-> 
         .unwrap();
     assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     let text = stdout(&out);
-    let frames = |s: &str| {
-        s.split("@!@!@STARTMSG 2217:4 @!@!@\n")
-            .skip(1)
-            .map(|frame| {
-                frame
-                    .split_once("\n@!@!@ENDMSG 2217 @!@!@")
-                    .unwrap()
-                    .0
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
-    };
     let got = frames(&text);
     assert_eq!(
         got,
@@ -531,14 +575,23 @@ fn compare_control(
     code: i32,
     totals: Option<(u64, u64)>,
     verify: impl Fn(&Value, bool),
-) {
+) -> usize {
+    let mut compiled = 0;
     let tmp = tempfile::tempdir().unwrap();
     for alias in [false, true] {
         let cfg = format!("{config}\n{}", if alias { "ALIAS Show" } else { "" });
         model(tmp.path(), body, &cfg);
         let log = oracle(tmp.path(), &[], code);
-        for backend in ["interp", AUTO_COLD] {
+        for backend in BACKENDS {
             let out = check(tmp.path(), backend, &["--json"]);
+            // a forced compiler gives TLC's answer or none at all
+            if matches!(backend, "jit" | "rustc") {
+                if out.status.code() == Some(1) {
+                    stopped(&out);
+                    continue;
+                }
+                compiled += 1;
+            }
             let v = harness::json(&out);
             assert_eq!(
                 out.status.code(),
@@ -590,6 +643,37 @@ fn compare_control(
             verify(&v, alias);
         }
     }
+    compiled
+}
+
+/// [`compare_control`] on a model both compilers can check, with and without ALIAS
+fn compare_compiled(
+    body: &str,
+    config: &str,
+    code: i32,
+    totals: Option<(u64, u64)>,
+    verify: impl Fn(&Value, bool),
+) {
+    assert_eq!(
+        compare_control(body, config, code, totals, verify),
+        4,
+        "{body}"
+    );
+}
+
+/// [`compare_control`] on a model whose prints or `ToString` leave it to the interpreter
+fn compare_effects(
+    body: &str,
+    config: &str,
+    code: i32,
+    totals: Option<(u64, u64)>,
+    verify: impl Fn(&Value, bool),
+) {
+    assert_eq!(
+        compare_control(body, config, code, totals, verify),
+        0,
+        "{body}"
+    );
 }
 
 fn x_rows(v: &Value, alias: bool, want: &[&str]) {
@@ -617,7 +701,7 @@ fn direct_assignments_and_stored_forms() {
         let body = format!(
             "Init == x = {{}} /\\ y = 0\nNext == x' = {expr} /\\ y' = y\nInv == x = {{}}\n{SHOW}"
         );
-        compare_control(&body, "CHECK_DEADLOCK FALSE", 12, Some((2, 2)), |v, a| {
+        compare_compiled(&body, "CHECK_DEADLOCK FALSE", 12, Some((2, 2)), |v, a| {
             x_rows(v, a, &["{}", expected])
         });
     }
@@ -651,7 +735,8 @@ fn direct_assignments_and_stored_forms() {
         let body = format!(
             "Init == x = {{}} /\\ y = 0\nNext == \\/ y = 0 /\\ {first} /\\ y' = 1\n        \\/ y = 1 /\\ {last} /\\ y' = 2\nInv == y < 2\n{SHOW}"
         );
-        compare_control(
+        let pure = prints.is_empty();
+        let compiled = compare_control(
             &body,
             "CHECK_DEADLOCK FALSE",
             12,
@@ -661,11 +746,12 @@ fn direct_assignments_and_stored_forms() {
                 assert_eq!(v["prints"], json!(prints));
             },
         );
+        assert_eq!(compiled, if pure { 4 } else { 0 }, "{body}");
     }
     let body = format!(
         "Init == x = {{}} /\\ y = 0\nNext == x' = Print({{1,2}}, DOMAIN <<y,2>>) /\\ y' = y\nInv == x = {{}}\n{SHOW}"
     );
-    compare_control(&body, "CHECK_DEADLOCK FALSE", 12, Some((2, 2)), |v, a| {
+    compare_effects(&body, "CHECK_DEADLOCK FALSE", 12, Some((2, 2)), |v, a| {
         x_rows(v, a, &["{}", "1..2"]);
         assert_eq!(v["prints"], json!(["{1, 2}  1..2"].repeat(3)));
     });
@@ -677,14 +763,14 @@ fn text_can_determine_the_verdict_and_endpoints() {
         let body = format!(
             "Init == x = {{}} /\\ y = 0\nNext == y = 0 /\\ x' = {expr} /\\ y' = 1\nInv == y = 0 \\/ ToString(x) = \"{{1, 2}}\"\n{SHOW}"
         );
-        compare_control(&body, "CHECK_DEADLOCK FALSE", code, Some((2, 2)), |v, a| {
+        compare_effects(&body, "CHECK_DEADLOCK FALSE", code, Some((2, 2)), |v, a| {
             if code == 12 {
                 x_rows(v, a, &["{}", "1..2"]);
             }
         });
     }
     let body = format!("Next == x' = DOMAIN <<y, 2>> /\\ y' = y\nInv == x = {{}}\n{SHOW}");
-    compare_control(
+    compare_compiled(
         &format!("{body}\nInit == x = {{}} /\\ y = 0\nKeep == x = {{}}"),
         "CONSTRAINT Keep",
         12,
@@ -695,7 +781,7 @@ fn text_can_determine_the_verdict_and_endpoints() {
             assert_eq!(v["trace"][1]["pruned"], true);
         },
     );
-    compare_control(
+    compare_compiled(
         &format!("{body}\nInit == x = 1..2 /\\ y = 0"),
         "",
         12,
@@ -711,7 +797,7 @@ fn postcondition_reads_the_witness_record() {
         let body = format!(
             "E == [i \\in {domain} |-> y]\nInit == x = {tuple} /\\ y = 0\nNext == {EFFECTS} /\\ y' = 1\nInv == y = 0\nShow == [x |-> DOMAIN x, text |-> ToString(DOMAIN x)]\n{POST}"
         );
-        compare_control(&body, "POSTCONDITION Post", 12, Some((2, 2)), |v, a| {
+        compare_effects(&body, "POSTCONDITION Post", 12, Some((2, 2)), |v, a| {
             let end = if a { domain } else { tuple };
             let rows = v["trace"].as_array().unwrap();
             assert_eq!(rows.len(), 2);
@@ -735,7 +821,7 @@ fn postcondition_reads_the_witness_record() {
     let body = format!(
         "Init == x = {{}} /\\ y = 0\nNext == x' = DOMAIN <<y,2>> /\\ y' = y\nInv == x = {{}}\nShow == [shown |-> x, text |-> ToString(x)]\n{POST}"
     );
-    compare_control(&body, "POSTCONDITION Post", 12, Some((2, 2)), |v, a| {
+    compare_compiled(&body, "POSTCONDITION Post", 12, Some((2, 2)), |v, a| {
         let post = &v["postcondition"];
         if a {
             assert_eq!(post["checked"][0]["outcome"], "failed");
@@ -839,5 +925,95 @@ Show == [n |-> x]"#,
         assert_eq!(log.matches("@!@!@STARTMSG 2217:4").count(), 1, "{log}");
         assert!(log.contains("1: <Initial predicate>\nn = 0\n"), "{log}");
         assert!(log.contains("@!@!@STARTMSG 2132:0"), "{log}");
+    }
+}
+
+/// Each way to build a set keeps the form TLC gives it, in the trace and in `ToString`
+#[test]
+fn every_constructor_shows_tlc_form() {
+    for (expr, shown, compiled) in [
+        (r"(1..2) \cup {}", "{1, 2}", true),
+        (r"(1..2) \cup (2..3)", "{1, 2, 3}", true),
+        (r"(1..3) \cap (1..2)", "{1, 2}", true),
+        (r"(1..3) \ {3}", "{1, 2}", true),
+        (r"{i \in 1..2 : TRUE}", "{1, 2}", true),
+        (r"{i : i \in 1..2}", "{1, 2}", true),
+        ("IF y = 0 THEN 1..2 ELSE {1, 2}", "1..2", true),
+        ("CASE y = 0 -> 1..2 [] OTHER -> {1, 2}", "1..2", true),
+        (
+            "LET s == {1, 2} IN <<s, 1..2, s>>",
+            "<<{1, 2}, 1..2, {1, 2}>>",
+            true,
+        ),
+        (r"CHOOSE s \in {1..2} : TRUE", "1..2", true),
+        ("UNION {1..2}", "{1, 2}", true),
+        ("DOMAIN Append(<<1>>, y)", "1..2", true),
+        (r#"DOMAIN [a |-> 1, b |-> y]"#, r#"{"a", "b"}"#, true),
+        (r"DOMAIN [[i \in 1..2 |-> 0] EXCEPT ![1] = y]", "1..2", true),
+        ("DOMAIN (1 :> y @@ 2 :> 3)", "{1, 2}", false),
+        (r"DOMAIN [i \in 2..3 |-> y]", "2..3", false),
+        (
+            r"[[i \in 1..2 |-> {1, 2}] EXCEPT ![1] = 1..2]",
+            "<<1..2, {1, 2}>>",
+            true,
+        ),
+        ("(y + 1)..(y + 2)", "1..2", false),
+        ("(0 - 1)..1", "-1..1", true),
+        ("<<1..0, {}, 5..3>>", "<<{}, {}, {}>>", true),
+    ] {
+        let body = format!(
+            "Init == x = {{}} /\\ y = 0\nNext == y = 0 /\\ x' = ({expr}) /\\ y' = 1\nInv == y = 0\n{SHOW}"
+        );
+        let answers = compare_control(
+            &body,
+            "CHECK_DEADLOCK FALSE",
+            12,
+            Some((2, 2)),
+            |v, alias| {
+                let rows = v["trace"].as_array().unwrap();
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1]["tla"]["x"], shown, "{expr}");
+                if alias {
+                    assert_eq!(rows[1]["vars"]["text"], shown, "{expr}");
+                }
+            },
+        );
+        assert_eq!(answers, if compiled { 4 } else { 0 }, "{expr}");
+    }
+}
+
+/// TLC compares a key with each listed one, so an untyped model value leaves a function on
+/// `{1, 2}` unchanged, where a tuple and a function built on `1..2` reject the key
+#[test]
+fn except_compares_every_listed_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (f, code) in [
+        (r"[i \in {1, 2} |-> 0]", 0),
+        (r"[i \in (1..2) \cup {} |-> 0]", 0),
+        (r"[i \in {y, 1} |-> 0]", 0),
+        (r#"[i \in {"a", "b"} |-> 0]"#, 0),
+        (r#"("a" :> 0 @@ "b" :> 1)"#, 0),
+        ("(1 :> 0 @@ 2 :> 1)", 0),
+        ("<<0, 0>>", 75),
+        ("[a |-> 0]", 75),
+    ] {
+        model(
+            tmp.path(),
+            &format!(
+                "CONSTANT mv\nInit == y = 0 /\\ x = {f}\nNext == x' = [x EXCEPT ![mv] = 1] /\\ y' = y\nInv == y = 0"
+            ),
+            "CONSTANT mv = mv",
+        );
+        oracle(tmp.path(), &[], code);
+        for backend in ["interp", AUTO_COLD] {
+            let out = check(tmp.path(), backend, &["--json"]);
+            let v = harness::json(&out);
+            assert_eq!(out.status.code(), Some(code), "{backend} {f}: {v}");
+            if code == 0 {
+                assert_eq!(harness::counts(&v), (1, 2, 1), "{backend} {f}: {v}");
+            } else {
+                assert_eq!(v["result"], "error", "{backend} {f}: {v}");
+            }
+        }
     }
 }

@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 pub(crate) use warpspec_sema::evaluation::Defer;
 use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
-use warpspec_tlc_value::RuntimeClass;
 use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 use warpspec_tlc_value::order::OrderStamp;
+use warpspec_tlc_value::{FcnKind, RuntimeClass};
 
 use crate::check::MemoryLimit;
 use crate::diagnostic::ValueSource;
@@ -4194,8 +4194,9 @@ impl<'p> Machine<'p> {
         let Some(old) = found? else {
             return match (v, k) {
                 (v, k) if v.unbuilt() => Err(v.select_fault(k, Fault::eval(""))),
-                // a listed empty function has no key to compare, unlike a tuple
-                (Value::Seq(xs, Dom::Listed), _) if xs.is_empty() => Ok(v.clone()),
+                // the lookup compared every listed key and none matched, whatever the key's
+                // kind; only a tuple, a record or an interval tests the kind itself
+                (v, _) if keys_listed(v) => Ok(v.clone()),
                 (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
                     format!("EXCEPT at the key {k}, which is not an integer, of {v}"),
                 )),
@@ -4269,7 +4270,7 @@ impl<'p> Machine<'p> {
         }
         match (v, k) {
             (v, k) if v.unbuilt() => Err(v.select_fault(k, Fault::eval(""))),
-            (Value::Seq(xs, Dom::Listed), _) if xs.is_empty() => Ok(None),
+            (v, _) if keys_listed(v) => Ok(None),
             (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, which is not an integer, of {v}"
             ))),
@@ -4649,6 +4650,15 @@ impl<'p> value::LazyEval for Machine<'p> {
             Ok(built)
         })
     }
+}
+
+/// Whether `v`, stored as a tuple or a record, is a function TLC built on listed keys: its lookup
+/// compares a key with each of them, where a tuple, a record or a function on an interval first
+/// tests the key's kind
+fn keys_listed(v: &Value) -> bool {
+    matches!(v, Value::Seq(..) | Value::Rec(..))
+        && v.fcn_spec()
+            .is_some_and(|spec| spec.kind == FcnKind::DomainFcn)
 }
 
 /// `r`, computed eagerly for `what`, which TLC computes only where it is used: an error

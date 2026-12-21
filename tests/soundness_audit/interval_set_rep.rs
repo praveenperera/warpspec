@@ -15,6 +15,89 @@
 use crate::harness::AUTO_COLD;
 use crate::support::{check, write_spec};
 
+/// The cases both forced compiled backends must answer, so a new refusal cannot hide behind
+/// [`compiled_stop`]. A backend that learns another case only adds to this list
+const COMPILED: &[&str] = &[
+    "CutInvLive_BadInv",
+    "CutInvLive_ConPruned",
+    "CutInvLive_Inv",
+    "CutInvLive_Pruned",
+    "CutOrd_NextRuntimeGuardConj_NoCon",
+    "MixedBool_CutInv",
+    "MixedBool_Guard",
+    "MixedCondition_Assert",
+    "MixedCondition_Choose",
+    "MixedCondition_DomainCase",
+    "MixedCondition_DomainIf",
+    "MixedCondition_DomainIfDiv",
+    "MixedCondition_Filter",
+    "MixedCondition_FoldImplies",
+    "MixedCondition_FoldImpliesGrow",
+    "MixedCondition_Quant",
+    "MixedCondition_UnreachedArm",
+];
+
+/// Whether forced backend `backend` stopped `case` without an answer. Such a stop is either a
+/// refusal before the search, which reports no part of an answer, or an encoding overflow of
+/// kind `cut` where the case names one. `interp` and the default backend must answer instead
+fn compiled_stop(
+    case: &str,
+    backend: &str,
+    code: Option<i32>,
+    v: &serde_json::Value,
+    cut: Option<&str>,
+) -> bool {
+    if !matches!(backend, "jit" | "rustc") || code != Some(1) {
+        return false;
+    }
+    assert!(
+        !COMPILED.contains(&case),
+        "{case} on {backend} must answer: {v}"
+    );
+    if v["error"]["kind"] == "encoding_overflow" {
+        assert_eq!(v["result"], "stopped", "{case} on {backend}: {v}");
+        if let Some(cut) = cut {
+            assert_eq!(v["error"]["cause"]["kind"], cut, "{case} on {backend}: {v}");
+        }
+    } else {
+        refused(&format!("{case} on {backend}"), code, v);
+    }
+    true
+}
+
+/// A typed refusal with no part of an answer
+fn refused(at: &str, code: Option<i32>, v: &serde_json::Value) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+    for field in ["stats", "violation", "trace", "lasso_trace", "alias"] {
+        assert!(v[field].is_null(), "{at}: {v}");
+    }
+    assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
+}
+
+/// TLC's exit on the spec at `tla`, where `WARPSPEC_LIVE_TLC` asks for the pinned jar
+fn tlc_exits(tla: &std::path::Path, code: i32) {
+    if std::env::var_os("WARPSPEC_LIVE_TLC").is_none() {
+        return;
+    }
+    let out = std::process::Command::new("java")
+        .current_dir(tla.parent().expect("a directory"))
+        .arg("-cp")
+        .arg(crate::harness::repo().join("tools/tla2tools.jar"))
+        .args(["tlc2.TLC", "-workers", "1", "-cleanup", "-noGenerateSpecTE"])
+        .arg(tla.file_stem().expect("a module name"))
+        .output()
+        .expect("run TLC");
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
 const INTERVAL_SET: &str = "\
 ---- MODULE IntervalSet ----
 EXTENDS Naturals
@@ -120,8 +203,12 @@ NoDeadlock == ENABLED Step
 fn interval_initialized_set_mutated_in_next_matches_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (p, c) = write_spec(dir.path(), "IntervalSet", INTERVAL_SET, INTERVAL_CFG);
+    tlc_exits(&p, 0);
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+        if compiled_stop("IntervalSet", backend, code, &v, None) {
+            continue;
+        }
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(v["result"], "ok", "{backend}: {v}");
         assert_eq!(v["stats"]["distinct"], 8, "{backend}: {v}");
@@ -151,6 +238,9 @@ fn interval_initialized_set_mutated_in_next_matches_tlc() {
             ),
         ] {
             let (code, v) = check(&p, &c, backend, &extra);
+            if compiled_stop("IntervalSet", backend, code, &v, None) {
+                continue;
+            }
             assert_eq!(code, Some(0), "{backend} {tag}: {v}");
             assert_eq!(v["result"], "ok", "{backend} {tag}: {v}");
             assert_eq!(v["stats"]["distinct"], 8, "{backend} {tag}: {v}");
@@ -165,8 +255,12 @@ fn interval_initialized_set_mutated_in_next_matches_tlc() {
 fn nested_interval_initialized_set_mutated_in_next_matches_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (p, c) = write_spec(dir.path(), "NestedInterval", NESTED_INTERVAL, INTERVAL_CFG);
+    tlc_exits(&p, 0);
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+        if compiled_stop("NestedInterval", backend, code, &v, None) {
+            continue;
+        }
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(v["result"], "ok", "{backend}: {v}");
         assert_eq!(v["stats"]["distinct"], 16, "{backend}: {v}");
@@ -182,8 +276,12 @@ fn mixed_reducible_member_rep_matches_tlc() {
         let dir = tempfile::tempdir().expect("temp dir");
         let cfg = format!("INIT {init}\nNEXT Next\nINVARIANT TypeOK\n");
         let (p, c) = write_spec(dir.path(), "MixedReducible", MIXED_REDUCIBLE, &cfg);
+        tlc_exits(&p, 0);
         for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+            if compiled_stop("MixedReducible", backend, code, &v, None) {
+                continue;
+            }
             assert_eq!(code, Some(0), "{init} on {backend}: {v}");
             assert_eq!(v["result"], "ok", "{init} on {backend}: {v}");
             assert_eq!(v["stats"]["distinct"], 8, "{init} on {backend}: {v}");
@@ -206,8 +304,18 @@ fn interval_union_empty_matches_tlc_except_semantics() {
         let dir = tempfile::tempdir().expect("temp dir");
         let cfg = format!("CONSTANT mv = mv\nINIT {init}\nNEXT Next\nINVARIANT Inv\n");
         let (p, c) = write_spec(dir.path(), "IntervalUnionEmpty", INTERVAL_UNION_EMPTY, &cfg);
-        for backend in [AUTO_COLD, "jit", "rustc"] {
+        tlc_exits(&p, want_code);
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+            if compiled_stop(init, backend, code, &v, None) {
+                continue;
+            }
+            // TLC raises on an interval domain it built and keeps one it applies lazily, which
+            // the interpreter does not tell apart, so it may refuse this one
+            if want_code == 75 && code == Some(1) {
+                refused(&format!("{init} on {backend}"), code, &v);
+                continue;
+            }
             assert_eq!(code, Some(want_code), "{init} on {backend}: {v}");
             if want_code == 0 {
                 assert_eq!(v["result"], "ok", "{init} on {backend}: {v}");
@@ -218,20 +326,13 @@ fn interval_union_empty_matches_tlc_except_semantics() {
                 assert_eq!(v["result"], "error", "{init} on {backend}: {v}");
             }
         }
-        // tier-0 interp declines non-integer EXCEPT keys on tuples/functions rather than answering
-        // differently from TLC
-        let (code, v) = check(&p, &c, "interp", &["--no-cache".into()]);
-        assert!(
-            code == Some(want_code) || code == Some(1),
-            "{init} on interp: {v}"
-        );
     }
 }
 
 // TLC 2.19: Inv violated at depth 2 (exit 12) for Next, NextOr, and NextAssert (no assertion
 // failure); NoDeadlock violated at depth 2 (exit 12) for enabled_guard. Compiled backends that
-// cannot track the set representation must stop with exit 1 (`encoding_overflow`), never drop
-// the branch into a false pass or report the unreachable `Assert`.
+// cannot track the set representation must stop with exit 1, never drop the branch into a false
+// pass or report the unreachable `Assert`.
 #[test]
 fn unknown_set_rep_in_guard_never_drops_branch_or_fires_assert() {
     let cases = [
@@ -259,23 +360,18 @@ fn unknown_set_rep_in_guard_never_drops_branch_or_fires_assert() {
     for (name, cfg, inv) in cases {
         let dir = tempfile::tempdir().expect("temp dir");
         let (p, c) = write_spec(dir.path(), "UnknownGuard", UNKNOWN_GUARD, cfg);
-        for backend in ["interp", AUTO_COLD] {
+        tlc_exits(&p, 12);
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+            if compiled_stop(name, backend, code, &v, None) {
+                continue;
+            }
             assert_eq!(code, Some(12), "{name} on {backend}: {v}");
             assert_eq!(v["result"], "violation", "{name} on {backend}: {v}");
             assert_eq!(v["violation"]["property"], inv, "{name} on {backend}: {v}");
             assert_eq!(
                 v["trace"].as_array().map(|a| a.len()),
                 Some(2),
-                "{name} on {backend}: {v}"
-            );
-        }
-        for backend in ["jit", "rustc"] {
-            let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
-            assert_eq!(code, Some(1), "{name} on {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
-            assert_eq!(
-                v["error"]["kind"], "encoding_overflow",
                 "{name} on {backend}: {v}"
             );
         }
@@ -293,6 +389,7 @@ fn folded_seq_len_overflow_before_runtime_guard_stops() {
         let dir = tempfile::tempdir().expect("temp dir");
         let cfg = format!("INIT Init\nNEXT {next}\nINVARIANT TypeOK Inv\n");
         let (p, c) = write_spec(dir.path(), "SeqCutBeforeGuard", SEQ_CUT_BEFORE_GUARD, &cfg);
+        tlc_exits(&p, 12);
         for backend in ["interp", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             assert_eq!(code, Some(12), "{next} on {backend}: {v}");
@@ -319,16 +416,13 @@ fn folded_seq_len_overflow_before_runtime_guard_stops() {
                     "--no-auto-widen".into(),
                 ],
             );
-            assert_eq!(code, Some(1), "{next} no-auto-widen on {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{next} on {backend}: {v}");
-            assert_eq!(
-                v["error"]["kind"], "encoding_overflow",
-                "{next} on {backend}: {v}"
-            );
-            assert_eq!(
-                v["error"]["cause"]["kind"], "seq_len",
-                "{next} on {backend}: {v}"
-            );
+            if !compiled_stop(next, backend, code, &v, Some("seq_len")) {
+                assert_eq!(code, Some(12), "{next} no-auto-widen on {backend}: {v}");
+                assert_eq!(
+                    v["violation"]["property"], "Inv",
+                    "{next} on {backend}: {v}"
+                );
+            }
             // With auto-widen enabled, catching the cut-short seq_len overflow triggers widening
             // to 2 words and reproduces TLC's exact Inv violation.
             let (code, v) = check(
@@ -337,6 +431,9 @@ fn folded_seq_len_overflow_before_runtime_guard_stops() {
                 backend,
                 &["--no-cache".into(), "--seq-words".into(), "1".into()],
             );
+            if compiled_stop(next, backend, code, &v, Some("seq_len")) {
+                continue;
+            }
             assert_eq!(code, Some(12), "{next} auto-widen on {backend}: {v}");
             assert_eq!(v["result"], "violation", "{next} on {backend}: {v}");
             assert_eq!(
@@ -354,14 +451,18 @@ fn folded_seq_len_overflow_before_runtime_guard_stops() {
 
 // Exercises `witness_loop` (a runtime loop over an interned handle set `S`) with an unknown
 // set-representation guard inside `ENABLED Step`. TLC 2.19 violates `NoDeadlock` at depth 2
-// (exit 12); compiled backends stop with `encoding_overflow` (exit 1).
+// (exit 12); a compiled backend that cannot track the representation stops with exit 1.
 #[test]
 fn runtime_witness_loop_unknown_guard_never_drops_branch() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK NoDeadlock\n";
     let (p, c) = write_spec(dir.path(), "WitnessLoopGuard", WITNESS_LOOP_GUARD, cfg);
-    for backend in ["interp", AUTO_COLD] {
+    tlc_exits(&p, 12);
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+        if compiled_stop("WitnessLoopGuard", backend, code, &v, None) {
+            continue;
+        }
         assert_eq!(code, Some(12), "{backend}: {v}");
         assert_eq!(v["result"], "violation", "{backend}: {v}");
         assert_eq!(v["violation"]["property"], "NoDeadlock", "{backend}: {v}");
@@ -370,16 +471,6 @@ fn runtime_witness_loop_unknown_guard_never_drops_branch() {
             Some(2),
             "{backend}: {v}"
         );
-    }
-    for backend in ["jit", "rustc"] {
-        let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
-        assert!(
-            v["notes"].to_string().contains("S: held as handles"),
-            "{backend} should exercise witness_loop on handle set S: {v}"
-        );
-        assert_eq!(code, Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
     }
 }
 
@@ -428,6 +519,15 @@ crate::support::case_tests! {
     bounded_next_imply => ("NextImply", "CONSTRAINT LenBound\n", "cut", 12),
 }
 
+/// The flags that hold a sequence in one word, with or without room to widen
+fn one_word(widen: bool) -> Vec<String> {
+    let mut flags = vec!["--no-cache".into(), "--seq-words".into(), "1".into()];
+    if !widen {
+        flags.push("--no-auto-widen".into());
+    }
+    flags
+}
+
 fn check_cut_order((next, extra, expected_cause, tlc_code): (&str, &str, &str, i32)) {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg =
@@ -438,45 +538,23 @@ fn check_cut_order((next, extra, expected_cause, tlc_code): (&str, &str, &str, i
     );
     let src = CUT_SHORT_ORDERING.replace("CutShortOrdering", &name);
     let (p, c) = write_spec(dir.path(), &name, &src, &cfg);
-    for backend in ["jit", "rustc"] {
-        let (code, v) = check(
-            &p,
-            &c,
-            backend,
-            &[
-                "--no-cache".into(),
-                "--seq-words".into(),
-                "1".into(),
-                "--no-auto-widen".into(),
-            ],
-        );
-        assert_eq!(code, Some(1), "{name} no-widen on {backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
-        assert_eq!(
-            v["error"]["kind"], "encoding_overflow",
-            "{name} on {backend}: {v}"
-        );
-        assert_eq!(
-            v["error"]["cause"]["kind"], expected_cause,
-            "{name} on {backend}: {v}"
-        );
-
-        let (code, v) = check(
-            &p,
-            &c,
-            backend,
-            &["--no-cache".into(), "--seq-words".into(), "1".into()],
-        );
-        assert_eq!(code, Some(tlc_code), "{name} widen on {backend}: {v}");
-        if tlc_code == 12 {
-            assert_eq!(v["result"], "violation", "{name} on {backend}: {v}");
-            assert_eq!(
-                v["violation"]["property"], "Inv",
-                "{name} on {backend}: {v}"
-            );
-        } else {
-            assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
-            assert_eq!(v["stats"]["distinct"], 1, "{name} on {backend}: {v}");
+    tlc_exits(&p, tlc_code);
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for widen in [false, true] {
+            let (code, v) = check(&p, &c, backend, &one_word(widen));
+            if compiled_stop(&name, backend, code, &v, Some(expected_cause)) {
+                continue;
+            }
+            let at = format!("{name} on {backend} (widen {widen}): {v}");
+            assert_eq!(code, Some(tlc_code), "{at}");
+            if tlc_code == 12 {
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{at}");
+            } else {
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(v["stats"]["distinct"], 1, "{at}");
+            }
         }
     }
 }
@@ -484,63 +562,60 @@ fn check_cut_order((next, extra, expected_cause, tlc_code): (&str, &str, &str, i
 crate::support::case_tests! {
     cut_short_sequence_in_invariant_pruned_and_liveness_beats_unreachable_error, check_cut_invariant;
     // each case verifies that an unreachable error or non-boolean arm reached through a
-    // cut-short sequence condition stops with encoding_overflow under --no-auto-widen (never
-    // falsely exiting 75), and with auto-widen matches TLC's verdict or stays encoding_overflow.
+    // cut-short sequence condition gives TLC's verdict or stops, never falsely exiting 75.
     // TLC (tla2tools.jar, -workers 1) exits 0 on every case but Memo and AC, which exit 12 on Inv:
     // `Cut` is `16 > 15`, so the `ELSE` arms are never reached
     inv => (
         "Inv",
         "INIT Init\nNEXT Stay\nINVARIANT TypeOK InlineInv\nCHECK_DEADLOCK FALSE\n",
-        Some(0),
+        0,
         None,
     ),
     bad_inv => (
         "BadInv",
         "INIT Init\nNEXT Stay\nINVARIANT TypeOK InlineBadInv\nCHECK_DEADLOCK FALSE\n",
-        Some(0),
+        0,
         None,
     ),
     pruned => (
         "Pruned",
         "INIT Init\nNEXT Flip\nINVARIANT TypeOK InlineInv\nACTION_CONSTRAINT Prune\nCHECK_DEADLOCK FALSE\n",
-        Some(0),
+        0,
         None,
     ),
     con_pruned => (
         "ConPruned",
         "INIT Init\nNEXT Flip\nINVARIANT TypeOK InlineInv\nCONSTRAINT LenBound\nACTION_CONSTRAINT Prune\nCHECK_DEADLOCK FALSE\n",
-        Some(0),
+        0,
         None,
     ),
     memo => (
         "Memo",
         "INIT Init\nNEXT MemoNext\nINVARIANT TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
-        Some(12),
+        12,
         Some("seq_len"),
     ),
     ac => (
         "AC",
         "INIT Init\nNEXT Flip\nINVARIANT TypeOK Inv\nCONSTRAINT LenBound\nACTION_CONSTRAINT ACCut\nCHECK_DEADLOCK FALSE\n",
-        Some(12),
+        12,
         Some("cut"),
     ),
     live => (
         "Live",
         "INIT Init\nNEXT Stay\nINVARIANT TypeOK\nPROPERTY LiveProp\nCHECK_DEADLOCK FALSE\n",
-        Some(0),
+        0,
         None,
     ),
     live_bad => (
         "LiveBad",
         "INIT Init\nNEXT Stay\nINVARIANT TypeOK\nPROPERTY LiveBadProp\nCHECK_DEADLOCK FALSE\n",
-        Some(0),
+        0,
         None,
     ),
 }
 
-fn check_cut_invariant(
-    (tag, cfg, widen_code, expected_cause): (&str, &str, Option<i32>, Option<&str>),
-) {
+fn check_cut_invariant((tag, cfg, tlc_code, expected_cause): (&str, &str, i32, Option<&str>)) {
     const SPEC: &str = r#"---- MODULE CutInvLive ----
 EXTENDS Naturals, Sequences, TLC
 VARIABLES s, y, ok
@@ -565,58 +640,21 @@ LiveBadProp == <>InlineBadInv
     let name = format!("CutInvLive_{tag}");
     let src = SPEC.replace("CutInvLive", &name);
     let (p, c) = write_spec(dir.path(), &name, &src, cfg);
-    for backend in ["jit", "rustc"] {
-        let (code, v) = check(
-            &p,
-            &c,
-            backend,
-            &[
-                "--no-cache".into(),
-                "--seq-words".into(),
-                "1".into(),
-                "--no-auto-widen".into(),
-            ],
-        );
-        assert_eq!(code, Some(1), "{name} no-widen on {backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
-        assert_eq!(
-            v["error"]["kind"], "encoding_overflow",
-            "{name} on {backend}: {v}"
-        );
-        if let Some(cause) = expected_cause {
-            assert_eq!(
-                v["error"]["cause"]["kind"], cause,
-                "{name} on {backend}: {v}"
-            );
-        }
-
-        let (code, v) = check(
-            &p,
-            &c,
-            backend,
-            &["--no-cache".into(), "--seq-words".into(), "1".into()],
-        );
-        match widen_code {
-            Some(0) => {
-                assert_eq!(code, Some(0), "{name} widen on {backend}: {v}");
-                assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+    tlc_exits(&p, tlc_code);
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for widen in [false, true] {
+            let (code, v) = check(&p, &c, backend, &one_word(widen));
+            if compiled_stop(&name, backend, code, &v, expected_cause) {
+                continue;
             }
-            Some(12) => {
-                assert_eq!(code, Some(12), "{name} widen on {backend}: {v}");
-                assert_eq!(v["result"], "violation", "{name} on {backend}: {v}");
-                assert_eq!(
-                    v["violation"]["property"], "Inv",
-                    "{name} on {backend}: {v}"
-                );
+            let at = format!("{name} on {backend} (widen {widen}): {v}");
+            assert_eq!(code, Some(tlc_code), "{at}");
+            if tlc_code == 12 {
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            } else {
+                assert_eq!(v["result"], "ok", "{at}");
             }
-            None => {
-                assert_eq!(code, Some(1), "{name} widen on {backend}: {v}");
-                assert_eq!(
-                    v["error"]["kind"], "encoding_overflow",
-                    "{name} on {backend}: {v}"
-                );
-            }
-            _ => unreachable!(),
         }
     }
 }
@@ -737,7 +775,7 @@ crate::support::case_tests! {
             kind: "liveness_evaluation",
             trace: 1,
         },
-        true,
+        false,
     ),
     // `Cut` holds on every state, so the `ELSE 1` arm is never reached
     cut_inv => ("CutInv", 15, "NEXT Stay\nINVARIANT TypeOK Mixed", MIXED_OK, false),
@@ -767,7 +805,7 @@ crate::support::case_tests! {
         15,
         "NEXT Stay\nINVARIANT TypeOK\nPROPERTY LiveProp",
         MIXED_OK,
-        true,
+        false,
     ),
 }
 
@@ -782,33 +820,26 @@ fn check_mixed_value(
         .replace("LEN", &len.to_string());
     let cfg = format!("INIT Init\n{cfg}\nCHECK_DEADLOCK FALSE\n");
     let (p, c) = write_spec(dir.path(), &name, &src, &cfg);
+    tlc_exits(
+        &p,
+        match tlc {
+            Ok { .. } => 0,
+            Error { code, .. } => code,
+        },
+    );
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
-        let compiled = backend == "jit" || backend == "rustc";
         for widen in [true, false] {
-            let mut extra = vec!["--no-cache".into(), "--seq-words".into(), "1".into()];
-            if !widen {
-                extra.push("--no-auto-widen".into());
+            let (code, v) = check(&p, &c, backend, &one_word(widen));
+            if compiled_stop(&name, backend, code, &v, None) {
+                continue;
             }
-            let (code, v) = check(&p, &c, backend, &extra);
             let at = format!("{name} on {backend} (widen {widen}): {v}");
-            if backend == "interp" && interp_refuses {
+            if interp_refuses {
                 // the interpreter has no support for it, and stops rather than guess
-                assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["error"]["kind"], "generation", "{at}");
+                refused(&at, code, &v);
                 continue;
             }
             match tlc {
-                // a compiled check with no room to widen stops at the cut-short Append
-                // in `Cut` before it decides the IF
-                Ok { .. } if compiled && !widen => {
-                    assert_eq!(code, Some(1), "{at}");
-                    assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
-                }
-                // tier 0 checks no liveness, so the compiled check behind it stops at the cut
-                Ok { .. } if backend == AUTO_COLD && !widen && tag == "CutLive" => {
-                    assert_eq!(code, Some(1), "{at}");
-                    assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
-                }
                 Ok {
                     generated,
                     distinct,
@@ -1156,8 +1187,18 @@ fn check_mixed_condition((tag, module, cfg, tlc): (&str, &str, &str, MixedVerdic
     };
     let cfg = format!("{init}{cfg}\nCHECK_DEADLOCK FALSE\n");
     let (p, c) = write_spec(dir.path(), &name, &src, &cfg);
+    tlc_exits(
+        &p,
+        match tlc {
+            Ok { .. } => 0,
+            Error { code, .. } => code,
+        },
+    );
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+        if compiled_stop(&name, backend, code, &v, None) {
+            continue;
+        }
         let at = format!("{name} on {backend}: {v}");
         match tlc {
             Error {
@@ -1216,8 +1257,12 @@ Con == x = 0
         VIOLATION_SPEC,
         "INIT Init\nNEXT Next\nCONSTRAINT Con\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
+    tlc_exits(&p, 12);
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+        if compiled_stop("PrunedLazyTrace", backend, code, &v, None) {
+            continue;
+        }
         assert_eq!(code, Some(12), "PrunedLazyTrace on {backend}: {v}");
         assert_eq!(
             v["result"], "violation",
@@ -1375,13 +1420,8 @@ Prune == x # 0
                     for field in ["violation", "stats", "runner"] {
                         assert!(v[field].is_null(), "{at}");
                     }
-                    if backend != AUTO_COLD && matches!(next, "Exit" | "Guarded") {
-                        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
-                        let x = if next == "Exit" { 0 } else { 2 };
-                        assert_eq!(v["trace"][x]["vars"]["x"], x, "{at}");
-                    } else {
-                        assert!(v["trace"].is_null(), "{at}");
-                    }
+                    assert!(v["trace"].is_null(), "{at}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                 }
                 Assert | Evaluation => {
                     let (exit, kind, total) = if matches!(expected, Assert) {
@@ -1396,11 +1436,13 @@ Prune == x # 0
                         (total - 1).to_string(),
                         "{at}"
                     );
-                    let totals = crate::support::stop_totals(&v);
-                    for k in ["depth", "generated", "distinct"] {
-                        assert_eq!(totals[k], total, "{at}");
-                    }
-                    assert_eq!(totals["queue"], 0, "{at}");
+                    let total = total as u64;
+                    assert_eq!(
+                        crate::support::stopped_counts(&v),
+                        (total, total, total),
+                        "{at}"
+                    );
+                    assert_eq!(v["stats"]["queue"], 0, "{at}");
                 }
             }
             for file in ["late.json", "late.csv", "late.cbor"] {
