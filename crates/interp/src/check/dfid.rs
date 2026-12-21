@@ -172,6 +172,15 @@ impl Search<'_, '_> {
                     &mut fresh,
                 )?;
                 if let Some(f) = fault {
+                    if replay && matches!(f, Failure::Invariant(_, _, Breach::Error { .. })) {
+                        // the next iteration starts by diagnosing this parent, with a fresh error latch
+                        if self.replay.is_some() {
+                            return Err(mismatch());
+                        }
+                        let decision = self.recover_failure(&f, false)?;
+                        let result = self.replay_actions(id, 0, &source, depth, &mut buf)?;
+                        return self.failed_after(f, result, decision).map(Some);
+                    }
                     return self.dfid_failure(f);
                 }
                 emitted += 1;
@@ -184,7 +193,7 @@ impl Search<'_, '_> {
         Ok(None)
     }
 
-    fn credit(&mut self, count: u64) -> R<()> {
+    pub(super) fn credit(&mut self, count: u64) -> R<()> {
         self.stats.generated = self
             .stats
             .generated

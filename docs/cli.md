@@ -100,6 +100,8 @@ The spill budget applies to the visited index. The states and search history use
 
 `--dfid N` and `warpspec tlc -dfid N` check safety on one CPU worker, including the initial state in the bound. Use N of at least 2. A deadlock is visible only when the search expands the state. `stats.dfid.complete` is true after a passing iteration with no new states. Use `--skip-liveness` to request safety alone. DFID refuses a `VIEW` because TLC randomizes which state represents each view. It does not accept fixed slots, a fixed frontier, compact storage or a spill budget.
 
+With DFID, `TLCGet("distinct")`, `TLCGet("generated")`, `TLCGet("queue")` and `TLCGet("diameter")` return `-1` from the first assumption through the search. The report gives the actual counts. TLC and WarpSpec skip postconditions during DFID. If an invariant raises an error and another iteration remains, TLC replays the parent. The first failed check in that replay sets the exit code. The trace still ends at the original error.
+
 ### What runs where
 
 - Each variable needs a finite type, from a `TypeOK`-style `x \in S` invariant or inferred from its `Init` values and widened by `Next`. A function that starts as a tuple can lose a key and keep later keys. For example, removing key 1 from `<<7, 8>>` leaves `(2 :> 8)`. If updates preserve the sequence domain, sequence operations such as `Len` and `Append` still work. A value outside its type stops the run as an encoding overflow rather than being checked wrongly. When that value is an integer or an unbounded sequence, `warpspec check` widens its encoding and checks again from scratch, and `--json` lists each step under `auto_widen`; on the CPU, an overflow no widening settles has the default backend check the spec on the interpreter.

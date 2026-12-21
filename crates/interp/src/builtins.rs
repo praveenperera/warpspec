@@ -1122,6 +1122,17 @@ impl<'p> Machine<'p> {
                         }
                     }
                 }
+                // DFIDModelChecker inherits AbstractChecker's counter sentinels, even in ASSUME
+                Value::Str(s)
+                    if self.prog.dfid.is_some()
+                        && self.diameter.get().is_some()
+                        && matches!(
+                            s.as_str(),
+                            "distinct" | "generated" | "queue" | "diameter"
+                        ) =>
+                {
+                    Ok(Value::Int(-1))
+                }
                 // once the search is done, a finalizer (ALIAS or POSTCONDITION) reads its
                 // totals through the schedule's Totals owner, refusing parallel stop races
                 Value::Str(s)
@@ -1148,6 +1159,14 @@ impl<'p> Machine<'p> {
                         "TLCGet({}) was undefined.",
                         s.as_str()
                     )))
+                }
+                // BFS has a checker during ASSUME, before Init generates or queues any states
+                Value::Str(s)
+                    if self.stage.get() == crate::eval::Stage::Startup
+                        && self.diameter.get().is_some()
+                        && matches!(s.as_str(), "generated" | "queue") =>
+                {
+                    Ok(Value::Int(0))
                 }
                 // TLC's `TLCGet("distinct")` reads `TLCGlobals.mainChecker.getDistinctStatesGenerated()`
                 // (`theFPSet.size()`), which is only available during a BFS model check

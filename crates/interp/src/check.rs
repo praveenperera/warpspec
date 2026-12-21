@@ -6870,6 +6870,39 @@ impl<'m, 'p> Search<'m, 'p> {
         let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(stack)) else {
             return Ok((stack, None));
         };
+        let (met, caught) = self.replay_actions(i, parent_at, s, depth, buf)?;
+        // only invariant errors carry a separate diagnostic exit in the report
+        let expected = match failure {
+            Failure::Next(b) => Some(b.cause.raised()),
+            Failure::ActionPropertyError { raised, .. } => raised.kind(),
+            _ => None,
+        };
+        if let Some(kind) = expected
+            && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
+        {
+            return Err(recovery("a different failure during the call-stack replay"));
+        }
+        if matches!(
+            origin,
+            tr::ReplayOrigin::BeforeAdmission {
+                recover_again: true
+            }
+        ) && self.recover_failure(failure, false)?.decided.outcome() != decision.outcome()
+        {
+            return Err(recovery("a different trace during the call-stack replay"));
+        }
+        Ok((met, caught))
+    }
+
+    // both checkers replay against the states admitted before the original error
+    fn replay_actions(
+        &mut self,
+        i: u32,
+        parent_at: u64,
+        s: &List<Value>,
+        depth: u64,
+        buf: &mut Vec<Option<Value>>,
+    ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
         let before = m.prints.borrow().len();
         let rng = m.rng_state();
@@ -6918,6 +6951,9 @@ impl<'m, 'p> Search<'m, 'p> {
                         kind: Some(kind),
                     };
                 }
+                if self.prog.dfid.is_some() {
+                    self.credit(states.len() as u64)?;
+                }
                 for (state, label, sources) in states {
                     let t = state.ok_or_else(|| recovery("an incomplete diagnostic successor"))?;
                     step += 1;
@@ -6957,26 +6993,8 @@ impl<'m, 'p> Search<'m, 'p> {
         };
         let caught = m.finish_diagnostic();
         m.set_rng_state(rng);
-        self.stats.queue += queued;
-        // only invariant errors carry a separate diagnostic exit in the report
-        let expected = match failure {
-            Failure::Next(b) => Some(b.cause.raised()),
-            Failure::ActionPropertyError { raised, .. } => raised.kind(),
-            _ => None,
-        };
-        if let Some(kind) = expected
-            && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
-        {
-            return Err(recovery("a different failure during the call-stack replay"));
-        }
-        if matches!(
-            origin,
-            tr::ReplayOrigin::BeforeAdmission {
-                recover_again: true
-            }
-        ) && self.recover_failure(failure, false)?.decided.outcome() != decision.outcome()
-        {
-            return Err(recovery("a different trace during the call-stack replay"));
+        if self.prog.dfid.is_none() {
+            self.stats.queue += queued;
         }
         // TLC prints these again only while it rebuilds the call stack, so they are diagnostic
         // and no report publishes them
@@ -7437,8 +7455,13 @@ impl<'m, 'p> Search<'m, 'p> {
             .as_ref()
             .filter(|f| f.done.borrow().is_none());
         let fin = finalizing.map(|f| &f.finalizers);
-        let follow = fin.is_some_and(Finalizers::has_checks)
-            && finalization::finalizers_follow(CheckMode::Bfs, end);
+        let mode = if self.prog.dfid.is_some() {
+            CheckMode::Dfid
+        } else {
+            CheckMode::Bfs
+        };
+        let follow =
+            fin.is_some_and(Finalizers::has_checks) && finalization::finalizers_follow(mode, end);
         let states: Vec<List<Value>> = path.iter().map(|step| step.0.clone()).collect();
         let actions: Vec<Option<Label>> = path.iter().skip(1).map(|step| step.1.clone()).collect();
         let steps = TraceSteps {
@@ -7496,7 +7519,7 @@ impl<'m, 'p> Search<'m, 'p> {
             mode: if self.cont.is_some() {
                 CheckMode::Continue
             } else {
-                CheckMode::Bfs
+                mode
             },
             storage: tr::StorageMode::Exact,
             engine_states: tr::StateSource::HeldState,

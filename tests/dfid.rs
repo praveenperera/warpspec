@@ -249,6 +249,72 @@ fn shortcut_reexpands_a_state_reached_the_long_way_first() {
 }
 
 #[test]
+fn startup_reads_the_selected_checkers_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("DfidStartup.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE DfidStartup ----
+EXTENDS Integers, TLC
+VARIABLE x
+ASSUME TLCGet("generated") = -1 /\ TLCGet("distinct") = -1 /\ TLCGet("queue") = -1 /\ TLCGet("diameter") = -1 /\ TLCGet("level") = 0
+Init == x = 0
+Next == x' = x
+Post == FALSE
+===="#,
+    ).unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    for cpu in ["interp", "jit", "rustc", "auto"] {
+        let args = [spec.to_str().unwrap(), "--cpu", "--cpu-backend", cpu];
+        assert_eq!(passed(&args, 3), (2, 1, 1, true));
+        let bfs = run(&[&["check", "--json"][..], &args].concat());
+        assert_eq!(bfs.status.code(), Some(10), "{cpu}: {}", stdout(&bfs));
+    }
+}
+
+#[test]
+fn a_deeper_iteration_records_the_first_failed_check_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("DfidReplay.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE DfidReplay ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' \in 1..2
+Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2
+===="#,
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for cpu in ["interp", "auto"] {
+        for (depth, exit, generated, distinct) in [(2, 76, 3, 2), (3, 12, 5, 3)] {
+            let (out, v) = dfid(
+                &[spec.to_str().unwrap(), "--cpu", "--cpu-backend", cpu],
+                depth,
+            );
+            assert_eq!(out.status.code(), Some(exit), "{cpu}: {v}");
+            assert_eq!(v["stats"]["generated"], generated, "{v}");
+            assert_eq!(v["stats"]["distinct"], distinct, "{v}");
+            assert_eq!(v["error"]["invariant"], "Inv");
+            let trace = steps(&v);
+            assert_eq!(trace.len(), 2);
+            assert_eq!(trace[0].1["x"], 0);
+            assert_eq!(trace[1].1["x"], 1);
+        }
+    }
+}
+
+#[test]
 fn tlc_dfid_reports_the_deadlocked_path_and_whole_initial_batch() {
     for cpu in ["interp", "jit", "rustc"] {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))

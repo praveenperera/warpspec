@@ -251,6 +251,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         return code;
     }
     r.options.slots = plan.storage.slots.map(NonZeroU64::get);
+    r.options.dfid = plan.depth;
     if plan.depth.is_some() {
         r.options.workers = 1;
     }
@@ -292,12 +293,12 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     deadlock: ready.checks_deadlock(),
                 });
                 if !matches!(r.backend, Backend::Gpu { .. }) {
-                    if let Some(depth) = plan.depth {
+                    if plan.depth.is_some() {
                         if ready.has_liveness() {
                             output.hint =
                                 Some("Use --skip-liveness to check only safety properties");
                         }
-                        ready.admit_dfid(depth)?;
+                        ready.admit_dfid()?;
                     }
                     if ready.has_liveness() && plan.live_spill_ram.is_some() {
                         return Err(Stop::Unsupported(
@@ -378,10 +379,7 @@ fn interpret(
     }
     plan.interpreter(why.as_deref())?;
     output.start(why.map_or(Path::Interpreter, Path::Fallback));
-    let (run, exit) = match plan.depth {
-        Some(depth) => ready.search_dfid(depth)?,
-        None => ready.search()?,
-    };
+    let (run, exit) = ready.search()?;
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
@@ -511,12 +509,11 @@ fn execute(
         .bind_input(&input)
         .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
     let request = ready.packed_request(&bound, &package)?;
-    let (bound, request) = match plan.depth {
-        Some(depth) => (
-            bound.with_dfid(depth),
-            dfid::request(request, depth).map_err(|e| Stop::Unsupported(e.to_string()))?,
-        ),
-        None => (bound, request),
+    let request = match plan.depth {
+        Some(depth) => {
+            dfid::request(request, depth).map_err(|e| Stop::Unsupported(e.to_string()))?
+        }
+        None => request,
     };
     let engine = match policy {
         Policy::PreferJit => Engine::Jit,
