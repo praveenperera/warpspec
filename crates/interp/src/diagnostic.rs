@@ -8,7 +8,7 @@ use crate::{
     error::{Fault, R, TlcError},
     eval::{Ctx, Machine, St},
     load::SpecLoc,
-    value::Value,
+    value::{Lazy, Value},
 };
 
 /// A failure together with the frames active when it was raised
@@ -125,6 +125,23 @@ pub(crate) struct CallStack {
     built: RefCell<Vec<ValueSource>>,
     /// The frozen stack of a pass going past its failure
     gone_on: RefCell<Option<GoneOn>>,
+}
+
+/// Whether TLC can print the value without normalizing a set or materializing a lazy value
+fn formats_without_source(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(formats_without_source),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| formats_without_source(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .all(|(k, x)| formats_without_source(k) && formats_without_source(x)),
+        Value::Lazy(l) => matches!(
+            &**l,
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings
+        ),
+        Value::LazyFun(_) => false,
+    }
 }
 
 impl Machine<'_> {
@@ -297,24 +314,47 @@ impl Machine<'_> {
     /// Holds `fault` as raised here, by an operation on a value built at `source`, or outside
     /// any value's source when `source` is none
     pub(crate) fn freeze(&self, fault: CheckError, source: Option<ExprId>) {
+        self.freeze_formatting(fault, source, &[]);
+    }
+
+    /// Printing an operand can itself raise through a value's source
+    pub(crate) fn freeze_formatting(
+        &self,
+        fault: CheckError,
+        source: Option<ExprId>,
+        formatted: &[&Value],
+    ) {
         if self.calls.pass.get().is_some() {
+            let unknown = source.is_none() && !formatted.iter().all(|v| formats_without_source(v));
             self.calls
                 .failure
-                .replace(Some(self.capture(fault, source, false)));
+                .replace(Some(self.capture(fault, source, unknown)));
         }
     }
 
     /// The evaluator's own error `reason`, which TLC's `Tool` raises where it is, outside any
     /// value's source
     pub(crate) fn evaluator_fault(&self, reason: String) -> Fault {
-        self.freeze(CheckError::Raised(TlcError::Eval(reason.clone())), None);
+        self.evaluator_fault_formatting(&[], reason)
+    }
+
+    pub(crate) fn evaluator_fault_formatting(&self, formatted: &[&Value], reason: String) -> Fault {
+        self.freeze_formatting(
+            CheckError::Raised(TlcError::Eval(reason.clone())),
+            None,
+            formatted,
+        );
         Fault::eval(reason)
     }
 
     /// Holds `fault`, which TLC's `Tool` raises itself where it is, outside any value's source
     pub(crate) fn raised_here(&self, fault: &Fault) {
+        self.raised_here_formatting(&[], fault);
+    }
+
+    pub(crate) fn raised_here_formatting(&self, formatted: &[&Value], fault: &Fault) {
         if let Ok(fault) = CheckError::raised(fault.clone()) {
-            self.freeze(fault, None);
+            self.freeze_formatting(fault, None, formatted);
         }
     }
 
@@ -323,6 +363,10 @@ impl Machine<'_> {
     /// TLC's call-stack tool never gives a source, and as of unknown source otherwise, since
     /// the value TLC holds may carry the source of the expression that built it
     pub(crate) fn raised_on(&self, receiver: &Value, fault: &Fault) {
+        self.raised_on_with(receiver, &[], fault);
+    }
+
+    pub(crate) fn raised_on_with(&self, receiver: &Value, formatted: &[&Value], fault: &Fault) {
         if self.calls.pass.get().is_none() || self.calls.failure.borrow().is_some() {
             return;
         }
@@ -330,7 +374,7 @@ impl Machine<'_> {
             let unknown = !matches!(
                 receiver,
                 Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
-            );
+            ) || !formatted.iter().all(|v| formats_without_source(v));
             self.calls
                 .failure
                 .replace(Some(self.capture(fault, None, unknown)));

@@ -2025,6 +2025,93 @@ fn tools_own_errors_checking_an_initial_state_stop_before_the_next() {
     }
 }
 
+fn initial_formatting_case(dir: &Path, definitions: &str, expr: &str) -> String {
+    fixture(
+        dir,
+        &format!(
+            "VARIABLE x\n{definitions}\nInit == x \\in {{0, 1}}\nNext == x' = x\nInv == {expr}"
+        ),
+        "INIT Init NEXT Next INVARIANT Inv",
+    )
+}
+
+#[test]
+fn formatting_an_operand_can_change_the_initial_state_count() {
+    let dir = tempfile::tempdir().unwrap();
+    for (definitions, expr) in [
+        ("", r#"1 = {1, "a"}"#),
+        ("", r#"1 # {1, "a"}"#),
+        ("", "1 = UNION {1}"),
+        ("", r#"1 = <<{1, "a"}>>"#),
+        ("", r#"1 = [a |-> {1, "a"}]"#),
+        ("", r#"1 = SUBSET {1, "a"}"#),
+        ("", r#"1 = ({1} \cup {"a"})"#),
+        ("", r#"1 = (1 :> {1, "a"})"#),
+        ("", r#"{1, "a"} \in 2"#),
+        ("", r"(UNION {1}) \in 2"),
+        ("", r#"<<{1, "a"}>> \in 2"#),
+        ("", r#"{1, "a"}.a = 1"#),
+        ("", "(UNION {1}).a = 1"),
+        ("", r#"[a |-> {1, "a"}].b = 1"#),
+        ("", r#"[i \in {1}, j \in {1} |-> i][{1, "a"}] = 1"#),
+        (
+            r"F == [i \in SUBSET {1}, j \in SUBSET {1} |-> i]",
+            r#"F[{1, "a"}] = 1"#,
+        ),
+        ("R == [a |-> 1]", r#"R[{1, "a"}] = 1"#),
+        ("T == <<1>>", r#"T[{1, "a"}] = 1"#),
+        (r#"R == [a |-> {1, "a"}]"#, r#"R["b"] = 1"#),
+        (r#"T == <<{1, "a"}>>"#, "T[2] = 1"),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{definitions} {expr}: {text}");
+        assert!(!events(&text).contains(&"2103:1"), "{text}");
+        assert!(!text.contains("states generated"), "{text}");
+        let report = json_check(&spec, 1);
+        assert_eq!(report["result"], "stopped", "{report}");
+        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
+        for field in ["stats", "verdict", "trace", "violation"] {
+            assert!(report[field].is_null(), "{expr}: {report}");
+        }
+    }
+}
+
+#[test]
+fn printable_operands_stop_at_the_first_initial_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for (definitions, expr) in [
+        ("", "1 = {1, 2}"),
+        ("", "1 = 1..2"),
+        ("", "1 = Nat"),
+        ("", r"1 \in 2"),
+        ("", "1.a = 1"),
+        ("R == [a |-> 1]", "R[2] = 1"),
+        ("R == [a |-> 1]", r#"R["b"] = 1"#),
+        ("T == <<1>>", "T[2] = 1"),
+        ("", r"[i \in {1}, j \in {1} |-> i][2] = 1"),
+        ("", r#"1 = (1 :> 0 @@ "a" :> 0)"#),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(75), "{definitions} {expr}: {text}");
+        assert!(
+            events(&text)
+                .windows(2)
+                .any(|pair| pair == ["2102:1", "2103:1"]),
+            "{text}"
+        );
+        assert_totals(&text, 1, 1, 1, 1);
+        let report = json_check(&spec, 75);
+        assert_eq!(report["result"], "error", "{report}");
+        for field in ["generated", "distinct", "queue"] {
+            assert_eq!(report["stats"][field], 1, "{expr}: {report}");
+        }
+    }
+}
+
 #[test]
 fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on_it() {
     let dir = tempfile::tempdir().unwrap();

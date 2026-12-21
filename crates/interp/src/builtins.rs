@@ -1250,7 +1250,9 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
+                // MethodValue wraps errors inside CombineFcn, not errors evaluating its arguments
                 warpspec_tlc_value::stdlib::override_function(&f, &g, self.budget())
+                    .inspect_err(|fault| self.raised_here(fault))
             }
             BuiltinId::Permutations => {
                 let set = ev(0)?;

@@ -1690,13 +1690,13 @@ impl<'p> Machine<'p> {
                 let x = self.eval(a, env, cx)?;
                 let y = self.eval(b, env, cx)?;
                 // TLC compares through the left value, `x.equals(y)`
-                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| self.raised_on(&x, f))?;
+                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| self.raised_on_with(&x, &[&y], f))?;
                 Ok(Value::Bool(eq))
             }
             ExprKind::Neq(a, b) => {
                 let x = self.eval(a, env, cx)?;
                 let y = self.eval(b, env, cx)?;
-                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| self.raised_on(&x, f))?;
+                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| self.raised_on_with(&x, &[&y], f))?;
                 Ok(Value::Bool(!eq))
             }
             ExprKind::In(a, b) => {
@@ -1874,14 +1874,14 @@ impl<'p> Machine<'p> {
                     })?;
                     match selected {
                         Some(v) => Ok(v),
-                        // `Tool`'s `OPCODE_rs` raises these itself, never through a value's source
-                        None => Err(self.evaluator_fault(format!(
+                        // printing the record can fail before Tool raises the field error
+                        None => Err(self.evaluator_fault_formatting(&[&rv], format!(
                             "Attempted to access nonexistent field '{}' of record\n{rv}",
                             a.as_str()
                         ))),
                     }
                 } else {
-                    Err(self.evaluator_fault(format!(
+                    Err(self.evaluator_fault_formatting(&[&rv], format!(
                         "Attempted to access field '{}' of {} {rv}, which is not a record",
                         a.as_str(),
                         rv.describe()
@@ -2439,7 +2439,7 @@ impl<'p> Machine<'p> {
         }
         let Some(written) = self.written_set(set, env, cx, budget) else {
             let s = self.eval(set, env, cx)?;
-            return value::member(x, &s, budget).inspect_err(|f| self.raised_on(&s, f));
+            return value::member(x, &s, budget).inspect_err(|f| self.raised_on_with(&s, &[x], f));
         };
         let (xs, xenv, xcx, keeps) = match written {
             Written::Kept(v) => return value::member(x, &v, budget),
@@ -3441,21 +3441,14 @@ impl<'p> Machine<'p> {
                                 crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
                                 Some(at),
                             ),
-                            ValueSource::Unsourced => self.freeze(
+                            ValueSource::Unsourced => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
                                 None,
+                                &[&fv, &k],
                             ),
-                            // TLC raises a function's miss where it is, even for a function its
-                            // replay built; a tuple or record of unknown source is left for
-                            // the expression's frame, which holds it as of unknown source
-                            ValueSource::Unknown => {
-                                if matches!(
-                                    fv.runtime_class(),
-                                    RuntimeClass::FcnRcd | RuntimeClass::FcnLambda
-                                ) {
-                                    self.raised_here(&Fault::eval(reason.clone()));
-                                }
-                            }
+                            // only tuple and record misses reach this callback; the expression
+                            // frame keeps their source unknown unless we can place it above
+                            ValueSource::Unknown => {}
                         }
                         Fault::eval(reason)
                     })
@@ -3470,7 +3463,7 @@ impl<'p> Machine<'p> {
         };
         let key = self.function_key(args, env, cx)?;
         let _domain = self.early_domain(body, &sets);
-        let lambda_miss = |key: &Value| -> Fault {
+        let domain_miss = |key: &Value| -> Fault {
             let mut ks = String::new();
             key.write_tla(&mut ks);
             let ppr_k = crate::formats::ppr(&ks);
@@ -3478,22 +3471,20 @@ impl<'p> Machine<'p> {
                 let mut fs = String::new();
                 fv.write_tla(&mut fs);
                 let ppr_f = crate::formats::ppr(&fs);
-                fv.select_fault(key,
+                let fault = fv.select_fault(key,
                     Fault::eval(format!(
                         "In applying the function\n{ppr_f},\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
                     )),
-                )
+                );
+                self.raised_here_formatting(&[key, &fv], &fault);
+                fault
             } else {
-                Fault::eval(format!(
+                let fault = Fault::eval(format!(
                     "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-                ))
+                ));
+                self.raised_here_formatting(&[key], &fault);
+                fault
             }
-        };
-        // TLC raises a function's miss where it is, even for one its replay built
-        let domain_miss = |key: &Value| -> Fault {
-            let fault = lambda_miss(key);
-            self.raised_here(&fault);
-            fault
         };
         let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
@@ -4435,7 +4426,7 @@ impl<'p> Machine<'p> {
                     k.write_tla(&mut ks);
                     let ppr_k = crate::formats::ppr(&ks);
                     // TLC raises a function's miss where it is, even for one its replay built
-                    return Err(self.evaluator_fault(format!(
+                    return Err(self.evaluator_fault_formatting(&[k], format!(
                         "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
                     )));
                 }
