@@ -20,8 +20,8 @@ use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
     Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, EffectPhase,
-    EffectSite, End, FaultSiteId, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
-    each_operand,
+    EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource,
+    Sort, Stmt, TempId, each_operand,
 };
 use crate::pipeline::analysis::uncompiled_checks;
 use crate::pipeline::schema::Layout;
@@ -526,17 +526,44 @@ impl Verifier<'_> {
                     self.scoped(|v| v.block(els, sort, r))?;
                     self.define(*join, sort)?;
                 }
-                Stmt::Fold {
-                    acc, plan, body, ..
-                } => {
-                    self.scoped(|v| {
-                        v.plan(plan)?;
+                Stmt::Fold { acc, plan, body } => {
+                    let sort = self.scoped(|v| {
+                        let sort = match plan {
+                            FoldPlan::Quantifier { plan, .. } => {
+                                v.plan(plan)?;
+                                &Sort::Bool
+                            }
+                            FoldPlan::Value { sort, seed, source } => {
+                                let found = v.operand(seed)?;
+                                if sorts::join(&found, sort) != *sort {
+                                    return Err(CoreVerifyError::YieldSort {
+                                        want: sort.clone(),
+                                        found,
+                                    });
+                                }
+                                match source {
+                                    FoldSource::Members(plan) => v.plan(plan)?,
+                                    FoldSource::Copies { count, invalid } => {
+                                        if v.operand(count)? != Sort::Int {
+                                            return Err(CoreVerifyError::Plan(
+                                                "non-integer multiplicity".into(),
+                                            ));
+                                        }
+                                        v.site(*invalid, r)?;
+                                    }
+                                }
+                                // only the body can read the current value before the fold
+                                // defines the final result in the enclosing scope
+                                v.scopes.last_mut().expect("fold scope").insert(*acc);
+                                sort
+                            }
+                        };
                         v.loops += 1;
-                        let res = v.block(body, &Sort::Bool, r);
+                        let res = v.block(body, sort, r);
                         v.loops -= 1;
-                        res
+                        res.map(|()| sort)
                     })?;
-                    self.define(*acc, &Sort::Bool)?;
+                    self.define(*acc, sort)?;
                 }
             }
         }

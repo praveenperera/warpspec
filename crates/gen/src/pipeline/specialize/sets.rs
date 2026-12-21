@@ -976,12 +976,7 @@ impl<'a> Spec<'a> {
                 self.loops += 1;
                 let body = self.block(|s| s.member(x, target, st, id));
                 self.loops -= 1;
-                self.b.push(Stmt::Fold {
-                    acc,
-                    forall: true,
-                    plan,
-                    body: body?,
-                });
+                self.b.push(Stmt::quantifier(acc, true, plan, body?));
                 Ok(CoreVal::Dynamic(acc, Sort::Bool))
             }
         }
@@ -1394,12 +1389,7 @@ impl<'a> Spec<'a> {
                     s.member(v, base, st, id)
                 });
                 self.loops -= 1;
-                self.b.push(Stmt::Fold {
-                    acc,
-                    forall: true,
-                    plan,
-                    body: body?,
-                });
+                self.b.push(Stmt::quantifier(acc, true, plan, body?));
                 Ok(CoreVal::Dynamic(acc, Sort::Bool))
             }
             SetVal::Subset(base) => match (&x, sorts::of(&x)) {

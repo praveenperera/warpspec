@@ -540,6 +540,195 @@ fn assert_counts(report: &Value, generated: u64, distinct: u64, depth: u64) {
     assert_eq!(stats["depth"], depth);
 }
 
+fn fold_report(spec: &str, cfg: &str, backend: &str, exit: i32) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let module = spec.split_whitespace().nth(2).unwrap();
+    let path = dir.path().join(format!("{module}.tla"));
+    std::fs::write(&path, spec).unwrap();
+    std::fs::write(
+        path.with_extension("cfg"),
+        format!("INIT Init\nNEXT Next\n{cfg}\n"),
+    )
+    .unwrap();
+    let mut command = Command::new(binary());
+    command.arg("check").arg(path).args([
+        "--json",
+        "--cpu",
+        "--tlc-ints",
+        "--cpu-backend",
+        backend,
+    ]);
+    if backend == "auto" {
+        command.arg("--cache-dir").arg(dir.path().join("cache"));
+    }
+    let out = command.output().unwrap();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(exit), "{backend}: {r}");
+    if exit != 1 && backend != "auto" {
+        assert_eq!(r["cpu_backend"], backend, "{r}");
+    }
+    r
+}
+
+#[test]
+fn ordered_folds_match_java_argument_order_and_captures() {
+    let spec = r"---- MODULE Both ----
+EXTENDS Integers, TLC, Sequences, SequencesExt, Functions, FiniteSetsExt, BagsExt
+VARIABLE x
+Init == x = 1
+Next == x' = 3 - x
+Op(e,a) == a * 10 + e
+Apply(Op2(_,_), s) == FoldRight(Op2,s,0)
+Add(s, acc) == acc \cup s
+Never(i,j) == 1 \div (x - x)
+Inv == /\ FoldSet(Op, 0, {2, 1, x}) = 12
+       /\ FoldFunction(Op, 0, <<3,x>>) = 30 + x
+       /\ FoldFunctionOnSet(Op, 0, <<x,2,3>>, {3,1}) = x*10 + 3
+       /\ FoldSeq(Op, 0, <<x,2>>) = x*10 + 2
+       /\ FoldLeft(LAMBDA a,b : 10*a+b, 0, <<3,x>>) = 30 + x
+       /\ Apply(Op,<<3,x>>) = x*10 + 3
+       /\ FoldLeftDomain(LAMBDA a,b : 10*a+b, 0, <<x,5,6>>) = 123
+       /\ FoldRightDomain(Op, <<x,5,6>>, 0) = 321
+       /\ FoldBag(LAMBDA a,b : 10*a+b, 0, <<x,2>>) = (IF x = 1 THEN 122 ELSE 1122)
+       /\ FoldSet(+, 0, {1, x, 3}) = (IF x = 1 THEN 4 ELSE 6)
+       /\ FoldSet(Add, {}, {{1}, {x}, {3}}) = {1, x, 3}
+       /\ LET Cat(a,b) == Append(a,b+x) IN FoldLeft(Cat, <<>>, <<x, 2>>) = (IF x = 1 THEN <<2,3>> ELSE <<4,4>>)
+       /\ FoldFunction(+, 0, [z |-> 1, a |-> x]) = 1+x
+       /\ FoldBag(+, 10, (1 :> 2) @@ (2 :> 1)) = 14
+       /\ FoldRight(Never, <<>>, x) = x
+       /\ FoldFunction(Never, x, <<>>) = x
+       /\ FoldSet(Never, x, {}) = x
+       /\ FoldBag(Never, x, <<>>) = x
+       /\ FoldFunctionOnSet(Never, x, <<1>>, {}) = x
+====";
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let r = fold_report(spec, "INVARIANT Inv", backend, 0);
+        assert_counts(&r, 3, 2, 2);
+    }
+}
+
+#[test]
+fn ordered_folds_grow_packed_and_interned_sequences() {
+    let packed = r"---- MODULE W ----
+EXTENDS Integers, Sequences, SequencesExt, TLC
+VARIABLE q
+Init == q = << >>
+Next == Len(q) < 3 /\ q' = Append(q, Len(q)+1)
+Inv == /\ FoldLeft(LAMBDA a,e: Append(a,e), <<>>, q) = q
+       /\ FoldRight(LAMBDA e,a: <<e>> \o a, q, <<>>) = q
+       /\ FoldRightDomain(LAMBDA e,a: <<e>> \o a, q, <<>>) = q
+       /\ FoldSeq(LAMBDA e,a: Append(a,e), <<>>, q) = q
+       /\ FoldLeftDomain(LAMBDA a,e: Append(a,e), <<>>, q) = q
+====";
+    let interned = r"---- MODULE I ----
+EXTENDS Naturals, Sequences, SequencesExt, TLC
+CONSTANT P
+VARIABLE q
+Init == q = << >>
+Next == Len(q) < 2 /\ \E p \in P: q' = Append(q, <<p>>)
+Perms == Permutations(P)
+TypeOK == FoldLeft(LAMBDA acc,e: Append(acc,e), <<>>, q) = q
+====";
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let r = fold_report(packed, "INVARIANT Inv\nCHECK_DEADLOCK FALSE", backend, 0);
+        assert_counts(&r, 4, 4, 4);
+        let r = fold_report(
+            interned,
+            "CONSTANT P = {p1, p2}\nINVARIANT TypeOK\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE",
+            backend,
+            0,
+        );
+        assert_counts(&r, 5, 4, 3);
+    }
+}
+
+#[test]
+fn ordered_folds_walk_sparse_sets_masks_and_function_domains() {
+    let sparse = r"---- MODULE Spread ----
+EXTENDS Naturals, FiniteSetsExt
+VARIABLE s
+Init == \E i \in 1..65 : s = {i, 100}
+Next == UNCHANGED s
+Keep(e,a) == a \cup {e}
+Inv == FoldSet(Keep, {}, s) = s
+====";
+    let function = r"---- MODULE FoldGraphs ----
+EXTENDS Naturals, Functions, SequencesExt, TLC
+VARIABLE f
+Init == f \in [{5,2} -> {1,2}]
+Next == UNCHANGED f
+Op(e,a) == a*10+e
+Inv == /\ FoldFunction(Op, 0, f) = f[2]*10+f[5]
+       /\ FoldSeq(Op, 0, f) = f[2]*10+f[5]
+       /\ FoldFunctionOnSet(Op, 0, f, {5}) = f[5]
+====";
+    let fields = r"---- MODULE Fields ----
+EXTENDS Naturals, TLC, Functions, FiniteSetsExt
+VARIABLE x
+Init == x = 1
+Next == x' = 3-x
+Op(e,a) == a*10+e
+Inv == /\ FoldFunction(Op, 0, [z |-> 1, a |-> x]) = 10*x+1
+       /\ FoldSet(LAMBDA e,a: 10*a+(IF e THEN x ELSE 3), 0, BOOLEAN) = 30+x
+====";
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        for (spec, generated, distinct, depth) in
+            [(sparse, 130, 65, 1), (function, 8, 4, 1), (fields, 3, 2, 2)]
+        {
+            let r = fold_report(spec, "INVARIANT Inv", backend, 0);
+            assert_counts(&r, generated, distinct, depth);
+        }
+    }
+}
+
+#[test]
+fn ordered_folds_stop_on_the_first_failing_key_or_copy() {
+    for (expr, exit, kind) in [
+        (
+            "FoldFunctionOnSet(LAMBDA e,a: e+a, 0, <<1,2>>, {x+1,3})",
+            75,
+            "next_evaluation",
+        ),
+        ("FoldBag(+, 0, <<2,x>>)", 255, "next_evaluation"),
+        ("FoldBag(+, 0, <<TRUE>>)", 255, "next_evaluation"),
+        ("FoldFunctionOnSet(+, 0, <<2>>, x)", 255, "next_evaluation"),
+        ("FoldSeq(+, 0, x)", 255, "next_evaluation"),
+        ("FoldRight(+, x, 0)", 255, "next_evaluation"),
+        ("FoldLeft(+, 2147483646, <<1,1,x>>)", 255, "int_overflow"),
+    ] {
+        let spec = format!(
+            "---- MODULE Fault ----\nEXTENDS Integers, Sequences, SequencesExt, Functions, TLC, BagsExt\nVARIABLE x\nInit == x = 0\nNext == x' = {expr}\n===="
+        );
+        for backend in ["auto", "interp", "jit", "rustc"] {
+            let r = fold_report(&spec, "", backend, exit);
+            assert_eq!(r["error"]["kind"], kind, "{r}");
+            assert_eq!(r["error"]["action"], "Next");
+            assert_counts(&r, 1, 1, 1);
+            let steps = r["trace"].as_array().unwrap();
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0]["vars"], json!({"x":0}));
+        }
+    }
+}
+
+#[test]
+fn ordered_folds_decline_ambiguous_bag_order_and_intermediate_overflow() {
+    for expr in [
+        "FoldBag(LAMBDA a,k: 10*a+k, 0, (2 :> 1) @@ (1 :> 2))",
+        "FoldBag(+, 2147483647, ((-1) :> 1) @@ (1 :> 1))",
+    ] {
+        let spec = format!(
+            "---- MODULE Ambiguous ----\nEXTENDS Integers, TLC, BagsExt\nVARIABLE x\nInit == x = 0\nNext == x' = {expr}\n===="
+        );
+        for backend in ["auto", "interp", "jit", "rustc"] {
+            let r = fold_report(&spec, "", backend, 1);
+            assert_eq!(r["result"], "stopped");
+            assert_eq!(r["error"]["reason"], "unsupported");
+            assert!(r["stats"].is_null() && r["trace"].is_null());
+        }
+    }
+}
+
 #[test]
 fn cut_before_and_after_optimization() {
     use warpspec_gen::pipeline::{

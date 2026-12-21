@@ -112,13 +112,47 @@ pub enum Stmt {
         then: Block,
         els: Block,
     },
-    /// A value quantifier over sets known only at run time, `acc` its Boolean: the body runs
-    /// for each context of `plan` until one decides it, and may raise
+    /// An ordered loop whose yielding iterations update `acc` and whose faults stop the walk
     Fold {
         acc: TempId,
-        forall: bool,
-        plan: IterPlan,
+        plan: FoldPlan,
         body: Block,
+    },
+}
+
+impl Stmt {
+    /// A Boolean fold over run-time domains, stopping on the first decisive result
+    pub(crate) fn quantifier(acc: TempId, forall: bool, plan: IterPlan, body: Block) -> Self {
+        Self::Fold {
+            acc,
+            plan: FoldPlan::Quantifier { forall, plan },
+            body,
+        }
+    }
+}
+
+/// How the accumulator starts, when it is visible and what stops iteration
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoldPlan {
+    /// The initial Boolean is also the only result that permits another iteration
+    Quantifier { forall: bool, plan: IterPlan },
+    /// The body reads the seed on the first iteration and the previous yield thereafter
+    Value {
+        sort: Sort,
+        seed: CoreVal,
+        source: FoldSource,
+    },
+}
+
+/// A value fold visits a domain or repeats the body for each copy of one bag key
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoldSource {
+    /// The members in the order of a proven listing
+    Members(IterPlan),
+    /// Raise at this key if its multiplicity is not positive
+    Copies {
+        count: CoreVal,
+        invalid: FaultSiteId,
     },
 }
 

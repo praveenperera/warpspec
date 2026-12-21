@@ -43,7 +43,7 @@ use super::state::{Field, eq, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use crate::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite,
-    FaultSiteId, Generated, Judge, SetOp, SetSource, Stmt, TempId,
+    FaultSiteId, FoldPlan, FoldSource, Generated, Judge, SetOp, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::DeclineReason;
@@ -259,28 +259,56 @@ impl<'m> Ctx<'m> {
                 })?;
                 self.bind(*join, local, rep)
             }
-            Stmt::Fold {
-                acc,
-                forall,
-                plan,
-                body,
-            } => {
-                let local = b.let_val(&format!("v{}", acc.0), StagedVal::bool(*forall))?;
-                let undecided = StagedVal::bool(*forall);
-                let assign = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
-                    let x = cx.boolean(v)?;
-                    Ok(b.assign_local(&local, x)?)
+            Stmt::Fold { acc, plan, body } => {
+                let (rep, seed) = match plan {
+                    FoldPlan::Quantifier { forall, .. } => (Rep::Bool, StagedVal::bool(*forall)),
+                    FoldPlan::Value { sort, seed, .. } => {
+                        let rep = Rep::of(sort, self.u())?;
+                        let init = self.operand(seed, &rep)?;
+                        (rep, init)
+                    }
                 };
-                // each context runs the body until one decides the quantifier
-                let each = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>| {
-                    let open = local.get().eq(undecided.clone())?;
-                    let mut x = cx.clone();
-                    carry(|k| b.if_then(open, |b| k.hold(x.block_then(b, body, &assign))))
-                };
-                self.plan(b, &plan.bounds, &each)?;
-                self.bind(*acc, local, Rep::Bool)
+                let local = b.let_val(&format!("v{}", acc.0), seed)?;
+                self.bind(*acc, local.clone(), rep.clone())?;
+                match plan {
+                    FoldPlan::Quantifier { forall, plan } => {
+                        self.plan(b, &plan.bounds, &|cx, b| {
+                            let open = local.get().eq(StagedVal::bool(*forall))?;
+                            carry(|k| {
+                                b.if_then(open, |b| k.hold(cx.fold_step(b, body, &local, &rep)))
+                            })
+                        })
+                    }
+                    FoldPlan::Value { source, .. } => match source {
+                        FoldSource::Members(plan) => self.plan(b, &plan.bounds, &|cx, b| {
+                            cx.fold_step(b, body, &local, &rep)
+                        }),
+                        FoldSource::Copies { count, invalid } => {
+                            let n = self.int(count)?;
+                            self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;
+                            carry(|k| {
+                                b.for_range_val("copy", u64v(0), n.cast(Int::U64)?, |b, _| {
+                                    k.hold(self.fold_step(b, body, &local, &rep))
+                                })
+                            })
+                        }
+                    },
+                }
             }
         }
+    }
+
+    /// Only a yielding edge can overwrite the accumulator for the next iteration
+    fn fold_step(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        body: &Block,
+        local: &StagedLocal,
+        rep: &Rep,
+    ) -> LR<()> {
+        self.clone().block_then(b, body, &|cx, b, v| {
+            Ok(b.assign_local(local, cx.operand(v, rep)?)?)
+        })
     }
 
     /// Records the local holding temporary `dst`, which no statement bound before
@@ -952,10 +980,10 @@ impl<'m> Ctx<'m> {
                         let (cap, n) = if let Rep::Seq(_, cap) = r {
                             (cap, b.share("len", val.field(0)?)?)
                         } else {
-                            (
-                                u.seq_cap,
-                                self.arena(b, ArenaFn::Len, vec![val])?.cast(Int::U64)?,
-                            )
+                            let n = self.arena(b, ArenaFn::Len, vec![val])?.cast(Int::U64)?;
+                            // a handle has no inline bound to protect the domain buffer
+                            self.guard_fail(b, n.clone().le(u64v(u64::from(u.seq_cap)))?, None)?;
+                            (u.seq_cap, n)
                         };
                         if let Rep::Members(e, size) = rep {
                             let out = b.let_val("domain", rep.zero(u)?)?;
@@ -1647,20 +1675,45 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(result)
             }
-            Rep::Record(fs) => match k {
-                CoreVal::Static(c) => match (c.node(), field_index(fs, c)) {
-                    (_, Some(j)) => {
-                        if fs[j].1 != *rep {
-                            return self.l.no("a record field in another form");
+            Rep::Record(fs) => {
+                match k {
+                    CoreVal::Static(c) => match (c.node(), field_index(fs, c)) {
+                        (_, Some(j)) => {
+                            if fs[j].1 != *rep {
+                                return self.l.no("a record field in another form");
+                            }
+                            Ok(fv.field(j as u32)?)
                         }
-                        Ok(fv.field(j as u32)?)
+                        _ => self
+                            .l
+                            .no(format!("the record applied to {c}, outside its domain")),
+                    },
+                    CoreVal::Dynamic(..) => {
+                        // the domain check dominates this lookup. Match string ranks,
+                        // not the lexical positions of the record's fields
+                        let key = self.operand(k, &Rep::Atom(Kind::Str))?;
+                        let mut result = rep.zero(u)?;
+                        for (i, (name, field)) in fs.iter().enumerate() {
+                            if field != rep {
+                                return self
+                                    .l
+                                    .no("a dynamic record lookup with differing field forms");
+                            }
+                            let Some(rank) = u.values(Kind::Str).iter().position(
+                                |x| matches!(x.node(), Node::Str(s) if s.as_str() == name),
+                            ) else {
+                                return self.l.no("a record field without a string rank");
+                            };
+                            result = StagedVal::select(
+                                key.clone().eq(StagedVal::u32(super::rep::index(rank)?))?,
+                                fv.clone().field(super::rep::index(i)?)?,
+                                result,
+                            )?;
+                        }
+                        Ok(result)
                     }
-                    _ => self
-                        .l
-                        .no(format!("the record applied to {c}, outside its domain")),
-                },
-                CoreVal::Dynamic(..) => self.l.no("a record field chosen at run time"),
-            },
+                }
+            }
             Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => self
                 .l
                 .no("an application of a value that is no represented function"),

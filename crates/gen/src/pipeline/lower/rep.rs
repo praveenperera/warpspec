@@ -15,8 +15,8 @@ use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use crate::pipeline::core_ir::{
-    Action, Block, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Effect, End, Generated, IterPlan,
-    Judge, SetSource, Sort, Stmt,
+    Action, Block, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Effect, End, FoldPlan,
+    FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
@@ -595,7 +595,16 @@ fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
                 visit_block(els, f);
             }
             Stmt::Fold { plan, body, .. } => {
-                visit_plan(plan, f);
+                match plan {
+                    FoldPlan::Quantifier { plan, .. } => visit_plan(plan, f),
+                    FoldPlan::Value { seed, source, .. } => {
+                        f(Seen::Val(seed, false));
+                        match source {
+                            FoldSource::Members(plan) => visit_plan(plan, f),
+                            FoldSource::Copies { count, .. } => f(Seen::Val(count, false)),
+                        }
+                    }
+                }
                 visit_block(body, f);
             }
         }
