@@ -114,7 +114,7 @@ fn bag_addition_preserves_evaluation_order_and_lazy_refusal() {
 }
 
 #[test]
-fn bag_count_overflow_matches_tlc_with_tlc_integers() {
+fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let trace = [json!({"x": 0})];

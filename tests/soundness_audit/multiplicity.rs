@@ -352,7 +352,7 @@ C == PrintT(_Counts)
 }
 
 #[test]
-fn tlc_successor_overflow_keeps_the_module_exit_and_trace() {
+fn default_successor_overflow_keeps_the_module_exit_and_trace() {
     for (cfg, states, computing) in [
         ("Add", &[2147483647][..], "2147483647+1"),
         ("Pow63", &[0], "2^63"),

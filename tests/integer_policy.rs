@@ -59,6 +59,17 @@ fn model(site: Site, expr: &str, expected: i64) -> (String, String) {
 }
 
 fn run(tla: &str, cfg: &str, math: i32, tlc: i32, verify: impl Fn(&Value)) {
+    check_modes(tla, cfg, math, tlc, None, verify);
+}
+
+fn check_modes(
+    tla: &str,
+    cfg: &str,
+    math: i32,
+    tlc: i32,
+    forced: Option<(i32, i32)>,
+    verify: impl Fn(&Value),
+) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("Policy.tla"), tla).unwrap();
     fs::write(dir.path().join("Policy.cfg"), cfg).unwrap();
@@ -79,19 +90,26 @@ fn run(tla: &str, cfg: &str, math: i32, tlc: i32, verify: impl Fn(&Value)) {
             let out = cmd.output().unwrap();
             let v: Value = serde_json::from_slice(&out.stdout)
                 .unwrap_or_else(|_| panic!("{cmd:?}: {}", String::from_utf8_lossy(&out.stderr)));
+            let required = matches!(backend, "jit" | "rustc");
+            let (math, tlc) = if required {
+                forced.unwrap_or((math, tlc))
+            } else {
+                (math, tlc)
+            };
             let code = if compat { tlc } else { math };
             assert_eq!(out.status.code(), Some(code), "{cmd:?}: {tla} {cfg} {v}");
             assert_eq!(v["exit_code"], code);
-            if !compat {
-                if code == 1 {
-                    assert_eq!(v["result"], "stopped", "{v}");
-                    for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
-                        assert!(v[field].is_null(), "{v}");
-                    }
-                    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-                } else {
-                    verify(&v);
+            if code == 1 {
+                assert_eq!(v["result"], "stopped", "{v}");
+                for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
+                    assert!(v[field].is_null(), "{v}");
                 }
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+            } else if !compat {
+                if required && code == 0 {
+                    assert_eq!(v["cpu_backend"], backend, "{v}");
+                }
+                verify(&v);
             }
         }
     }
@@ -146,7 +164,12 @@ fn wide_values_and_machine_limits() {
                     Site::Next => 255,
                 }
             };
-            run(&tla, &cfg, math, tlc, |v| {
+            let forced = match site {
+                Site::Init | Site::Next => Some((1, tlc)),
+                Site::Invariant => Some((1, if tlc == 75 { 1 } else { tlc })),
+                Site::Assume | Site::Post | Site::Alias => None,
+            };
+            check_modes(&tla, &cfg, math, tlc, forced, |v| {
                 if alias {
                     assert_eq!(v["trace"][0]["vars"]["value"], expected.unwrap(), "{v}");
                 } else {
@@ -167,11 +190,12 @@ fn configuration_and_unused_module_literals() {
         "9223372036854775808",
         "-9223372036854775809",
     ] {
-        run(
+        check_modes(
             "---- MODULE Policy ----\nCONSTANT K\nVARIABLE x\nInit == x = K\nNext == UNCHANGED x\n====\n",
             &format!("INIT Init\nNEXT Next\nCONSTANT K = {n}\n"),
             if n.parse::<i64>().is_ok() { 0 } else { 1 },
             255,
+            Some((1, 255)),
             |v| counts(v, 1),
         );
     }
@@ -189,6 +213,18 @@ fn configuration_and_unused_module_literals() {
 }
 
 #[test]
+fn dynamic_next_respects_the_requested_backend() {
+    check_modes(
+        "---- MODULE Policy ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 2147483647\nNext == x' = IF x = 2147483647 THEN x + 1 ELSE x\nInv == x >= 2147483647\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        0,
+        255,
+        Some((1, 255)),
+        |v| counts(v, 2),
+    );
+}
+
+#[test]
 fn wide_operands_do_not_wrap() {
     for expr in ["-K", "K - 1", "K * (-1)", "K \\div (-1)", "2^63"] {
         run(
@@ -201,7 +237,7 @@ fn wide_operands_do_not_wrap() {
             |_| panic!("overflow produced an answer"),
         );
     }
-    run(
+    check_modes(
         r"---- MODULE Policy ----
 EXTENDS Integers, FiniteSets
 CONSTANT K
@@ -217,6 +253,7 @@ Next == UNCHANGED x
         "INIT Init\nNEXT Next\nCONSTANT K = -9223372036854775808\n",
         0,
         255,
+        Some((1, 255)),
         |v| counts(v, 1),
     );
 }

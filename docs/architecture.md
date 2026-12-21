@@ -769,7 +769,7 @@ The checker selects one integer policy before it reads the configuration and mod
 
 `warpspec check --tlc-ints` and `warpspec tlc` select TLC’s signed 32-bit range. The loader rejects oversized numerals even in unused definitions. The arithmetic error names the operation, for example `Overflow when computing 2147483647+1`. The exit code depends on where TLC evaluates it. See [CLI reference](cli.md).
 
-Compiled state values have signed 32-bit integer leaves. A wider constant requires the interpreter. The compiler evaluates arithmetic on those leaves in 64 bits and checks each intermediate before another operation can use it. Even the product of two such leaves fits. The shared check reports an encoding limit in mathematical mode and a module error in TLC mode. The same checks apply to the LIR interpreter, JIT, Rust, Metal and CUDA. A backend that cannot encode a result must fall back or stop without a verdict.
+Compiled state values have signed 32-bit integer leaves. A wider constant requires the interpreter. Automatic selection can fall back to it. An explicit JIT or rustc request stops without a verdict instead. The compiler evaluates arithmetic on those leaves in 64 bits and checks each intermediate before another operation can use it. Even the product of two such leaves fits. The shared check reports an encoding limit in mathematical mode and a module error in TLC mode. The same checks apply to the LIR interpreter, JIT, Rust, Metal and CUDA. A backend that cannot encode a result must fall back or stop without a verdict.
 
 ## Trace conformance
 
