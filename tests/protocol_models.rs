@@ -189,3 +189,17 @@ fn gpu_init_evidence_fallback() {
     model.fault("KeptAsGenerated", "Counts", 5);
     model.fault("MinimumCode", "FirstFailure", 4);
 }
+
+#[test]
+fn spill_and_speculative_cancellation() {
+    const DIR: &str = "formal/tla/cpu-spill-cancel";
+    let spill = Model(DIR, "CpuSpillAdmission");
+    spill.baseline((173, 96, 13));
+    spill.check("ClearBeforePublish", Some("Retained"), (28, 17, 5));
+    spill.check("IgnoreFlushError", Some("FailClosed"), (270, 137, 15));
+
+    let probe = Model(DIR, "Tier0SpeculativeGate");
+    probe.baseline((134, 78, 8));
+    probe.check("ReuseSkippedEffect", Some("CleanReuse"), (62, 40, 5));
+    probe.check("LeakProbePrint", Some("Private"), (2, 2, 2));
+}
