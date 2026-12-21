@@ -1473,7 +1473,7 @@ mod compiled {
                 })
             },
         );
-        assert!(matches!(result, Err(Stop::Unsupported(_))));
+        assert!(matches!(result, Err(Stop::Fault(_))));
     }
 
     fn expansion(parent: u64, states: Vec<Candidate>) -> Expansion {
@@ -1539,7 +1539,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                 },
             );
             if wrong_cursor {
-                assert!(matches!(r, Err(Stop::Unsupported(_))));
+                assert!(matches!(r, Err(Stop::Fault(_))));
                 continue;
             }
             let r = r.unwrap();
@@ -1640,7 +1640,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                 },
             );
             if bad {
-                assert!(matches!(r, Err(Stop::Unsupported(_))));
+                assert!(matches!(r, Err(Stop::Fault(_))));
                 continue;
             }
             let report = r.unwrap().report;
@@ -1683,7 +1683,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                     (2, 1, 0)
                 );
             } else {
-                assert!(matches!(result, Err(Stop::Unsupported(_))));
+                assert!(matches!(result, Err(Stop::Fault(_))));
             }
         }
     }
@@ -1721,9 +1721,7 @@ Show == [n |-> x]"#,
                 },
             );
             if omit_first {
-                assert!(
-                    matches!(r,Err(Stop::UnsupportedAfterStartup{startup,..}) if startup==[["17"]])
-                );
+                assert!(matches!(r,Err(Stop::FaultAfterStartup{startup,..}) if startup==[["17"]]));
             } else {
                 let r = r.unwrap();
                 assert_eq!(
@@ -1792,7 +1790,7 @@ Show == [n |-> x]"#,
                 );
                 assert_eq!(rows(&r), ["n = 0"]);
             } else {
-                assert!(matches!(r, Err(Stop::Unsupported(_))), "{change}: {r:?}");
+                assert!(matches!(r, Err(Stop::Fault(_))), "{change}: {r:?}");
             }
         }
     }
@@ -1844,7 +1842,7 @@ Show == [n |-> x]"#,
                 assert_eq!((r.report.stats.generated, r.report.stats.distinct), (2, 1));
                 assert_eq!(rows(&r), ["n = 0", "n = 1"]);
             } else {
-                assert!(matches!(result, Err(Stop::Unsupported(_))));
+                assert!(matches!(result, Err(Stop::Fault(_))));
             }
         }
     }
@@ -1887,7 +1885,7 @@ Show == [n |-> x]"#,
                 assert_eq!((report.stats.generated, report.stats.distinct), (1, 1));
                 assert!(report.init_diagnostic.is_some());
             } else {
-                assert!(matches!(result, Err(Stop::Unsupported(_))));
+                assert!(matches!(result, Err(Stop::Fault(_))));
             }
         }
     }
@@ -1982,7 +1980,7 @@ Show == [n |-> x]"#,
         let r = run("RaisedReplay", body, cfg, false, |_| {
             claim(vec![root(0), root(1)])
         });
-        assert!(matches!(r, Err(Stop::Unsupported(_))));
+        assert!(matches!(r, Err(Stop::Fault(_))));
     }
 
     #[test]
@@ -2025,7 +2023,7 @@ Show == [n |-> x]"#,
                 ));
                 assert_eq!((report.stats.generated, report.stats.distinct), (2, 1));
             } else {
-                assert!(matches!(result, Err(Stop::Unsupported(_))));
+                assert!(matches!(result, Err(Stop::Fault(_))));
             }
         }
     }
@@ -2069,7 +2067,7 @@ Show == [n |-> x]"#,
                 },
             );
             if swap {
-                assert!(matches!(result, Err(Stop::Unsupported(_))));
+                assert!(matches!(result, Err(Stop::Fault(_))));
             } else {
                 let r = result.unwrap();
                 assert_eq!(r.report.verdict, Verdict::Deadlock);

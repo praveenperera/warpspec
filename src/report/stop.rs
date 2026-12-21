@@ -65,6 +65,9 @@ fn shown(
             startup,
         ),
         Stop::Fault(_) => (StopKind::Runner, Some(StopDisposition::Fault), startup),
+        Stop::FaultAfterStartup { startup, .. } => {
+            (StopKind::Runner, Some(StopDisposition::Fault), startup)
+        }
         Stop::Unsupported(_) => (
             StopKind::Runner,
             Some(StopDisposition::Unsupported),

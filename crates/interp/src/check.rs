@@ -986,6 +986,11 @@ pub enum Stop {
     Unsupported(String),
     /// A compiler, engine, evidence or output failure, never a fallback request
     Fault(String),
+    /// A fault after startup printed one or more lines, before any answer was committed
+    FaultAfterStartup {
+        why: String,
+        startup: Vec<Vec<String>>,
+    },
     /// The search, its finalizers or their writes need what the interpreter does not
     /// evaluate, for `why`, once startup printed `startup`, which the stop keeps as TLC
     /// printed it and which is never empty: a refusal after a silent startup is
@@ -1042,7 +1047,9 @@ impl Stop {
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
             | Stop::Memory(m) => m.as_str().into(),
-            Stop::UnsupportedAfterStartup { why, .. } => why.as_str().into(),
+            Stop::UnsupportedAfterStartup { why, .. } | Stop::FaultAfterStartup { why, .. } => {
+                why.as_str().into()
+            }
             Stop::TableFull(_) => "table full".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
@@ -2325,42 +2332,54 @@ pub(crate) fn conclude<T>(
     Ok((report, after))
 }
 
-/// The stop for `e`, met once `m`'s startup was done, where a refusal keeps what startup
-/// printed
+/// Keep only startup's prints on a later refusal or fault
 pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
+    let count = m.startup_prints();
+    if count == 0 {
+        return e;
+    }
+    let startup = || m.prints.borrow()[..count].to_vec();
     match e {
-        Stop::Unsupported(why) => {
-            let startup = m.prints.borrow()[..m.startup_prints()].to_vec();
-            // a startup that printed nothing leaves nothing to keep, so the refusal stays
-            // the one shape every caller already reads
-            if startup.is_empty() {
-                return Stop::Unsupported(why);
-            }
-            Stop::UnsupportedAfterStartup { why, startup }
-        }
+        Stop::Unsupported(why) => Stop::UnsupportedAfterStartup {
+            why,
+            startup: startup(),
+        },
+        Stop::Fault(why) => Stop::FaultAfterStartup {
+            why,
+            startup: startup(),
+        },
         e => e,
     }
 }
 
 /// The stop a check on `m` under `limits` reports for `e`, whatever caught it
 pub(crate) fn settle(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
+    // an unseeded draw can steer the compiled pipeline onto another branch, so
+    // do not record a cross-backend dispute for this evaluation
+    match settle_limits(m, limits, e) {
+        Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
+        e => e,
+    }
+}
+
+/// Apply search and simulation limits without disguising faults as resource stops
+pub(crate) fn settle_limits(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
     // was evaluating and whatever caught the fault on the way out
     if let Some(why) = m.memory.stopped()
-        && !matches!(e, Stop::TableFull(_) | Stop::Fault(_))
+        && !matches!(
+            e,
+            Stop::TableFull(_) | Stop::Fault(_) | Stop::FaultAfterStartup { .. }
+        )
     {
         return Stop::Memory(why);
     }
-    // evaluation that gives up at the deadline passed the limit, whatever it was evaluating;
-    // an unseeded RandomElement draw can steer execution onto a branch the compiled pipeline's
-    // own independent draw does not take, so do not record a cross-backend dispute there
     match e {
         Stop::Unsupported(_) | Stop::MaybeEval(_) | Stop::UnsupportedAfterStartup { .. }
             if m.expired() =>
         {
             Stop::Limit(limits.passed())
         }
-        Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
         e => e,
     }
 }

@@ -5649,6 +5649,16 @@ fn simulation_output_distinguishes_denial_from_write_failure() {
     let denied = run(dir.join("Denied"), effects::startup_denying_output());
     assert!(matches!(denied, Err(Stop::Unsupported(_))), "{denied:?}");
     assert!(!dir.join("Denied_0_0").exists());
+    std::fs::write(
+        &spec,
+        "---- MODULE SimWrite ----\nEXTENDS TLC\nVARIABLE x\nASSUME PrintT(17)\nInit == x = 0\nNext == PrintT(23) /\\ x' = 1\n====\n",
+    )
+    .unwrap();
+    let printed = run("/dev/null/SimWrite".into(), effects::startup());
+    assert!(
+        matches!(&printed, Err(Stop::FaultAfterStartup { startup, .. }) if *startup == [["17"]]),
+        "{printed:?}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

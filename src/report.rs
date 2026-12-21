@@ -206,6 +206,58 @@ mod tests {
     use super::*;
     use crate::cache::{CodeUse, key::Key};
 
+    #[test]
+    fn a_fault_keeps_only_its_startup_output() {
+        // use the real stdout publisher with a copy of the caller's startup buffer
+        const CHILD: &str = "WARPSPEC_TEST_FAULT_REPORT";
+        if std::env::var_os(CHILD).is_some() {
+            let startup = vec![vec!["17".into()]];
+            let fault = Stop::FaultAfterStartup {
+                why: "damaged evidence".into(),
+                startup: startup.clone(),
+            };
+            let output = Output {
+                json: true,
+                ..Default::default()
+            };
+            assert_eq!(output.show(Err(fault), startup), ExitCode::FAILURE);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "report::tests::a_fault_keeps_only_its_startup_output",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let start = text.find('{').expect("a stopped report");
+        let report = serde_json::Deserializer::from_str(&text[start..])
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(report["result"], "stopped");
+        assert_eq!(report["exit_code"], 1);
+        assert_eq!(report["error"]["kind"], "runner");
+        assert_eq!(report["error"]["reason"], "fault");
+        assert_eq!(report["error"]["message"], "damaged evidence");
+        assert_eq!(report["prints"], json!(["17"]));
+        for key in [
+            "stats",
+            "violation",
+            "trace",
+            "lasso_trace",
+            "simulation",
+            "postcondition",
+        ] {
+            assert!(report[key].is_null(), "{report}");
+        }
+    }
+
     /// Every interpreter fallback starts a new path, which drops the entry the JIT recorded,
     /// and a stopped report names no entry even while the compiled path holds one
     #[test]

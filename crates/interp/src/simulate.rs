@@ -137,13 +137,18 @@ pub(crate) fn run<'p>(
     };
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let r = run_inner(&m, prog, sim, start);
-    if let Some(why) = m.memory.stopped() {
+    if let Some(why) = m.memory.stopped()
+        && r.is_ok()
+    {
         return Err(Stop::Memory(why));
     }
-    r.map_err(|e| match e {
-        Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(limits.passed()),
-        other if m.stage.get() != Stage::Startup => crate::check::after_startup(&m, other),
-        other => other,
+    r.map_err(|e| {
+        let e = crate::check::settle_limits(&m, &limits, e);
+        if m.stage.get() == Stage::Startup {
+            e
+        } else {
+            crate::check::after_startup(&m, e)
+        }
     })
 }
 
