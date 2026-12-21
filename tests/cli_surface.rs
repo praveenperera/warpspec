@@ -78,12 +78,7 @@ fn backend_selection() {
 fn unsupported_requests_stop_without_search_results() {
     let dir = model();
     for flags in [
-        &["--compact", "2^10"][..],
-        &["--compact", "2^10", "--slots", "2^16"],
-        &["--spill", "spill"],
-        &["--spill", "spill", "--spill-ram", "1GiB"],
-        &["--dfid", "3"],
-        &["--simulate"],
+        &["--simulate"][..],
         &["--continue"],
         &[
             "--generate",
@@ -96,9 +91,6 @@ fn unsupported_requests_stop_without_search_results() {
             "--replay",
             "0",
         ],
-        &["--no-cache"],
-        &["--cache-dir", "cache"],
-        &["--cache-max", "unlimited"],
         &["--checkpoint", "save", "--checkpoint-interval", "0"],
         &["--dump-dot", "x.dot"],
         &["--dump-trace-tla", "Trace.tla"],
@@ -144,6 +136,13 @@ fn usage_errors_exit_1_and_report_json_when_requested() {
         &["--seed", "5"],
         &["--generate", "--replay", "0"],
         &["--compact", "0"],
+        &["--compact", "16", "--fp128"],
+        &["--compact", "16", "--no-dense-bitmap"],
+        &["--compact", "16", "--auto-ram", "1K"],
+        &["--spill", "disk", "--auto-ram", "1K"],
+        &["--slots", "16", "--auto-ram", "1K"],
+        &["--frontier", "0"],
+        &["--fp128", "--no-dense-bitmap"],
         &["--spill-ram", "512M"],
         &["--checkpoint", "x", "--gpu"],
         &["--checkpoint-interval", "10"],
@@ -231,22 +230,140 @@ fn backend_environment_and_precedence() {
 }
 
 #[test]
-fn only_auto_can_fall_back_from_compiled_execution() {
+fn cpu_storage_and_depth_are_resolved_before_device_selection() {
     let dir = model();
-    for flags in [&["--slots", "2^6"][..], &["--threads", "2"]] {
-        let r = run(check(&dir).args(flags), 0);
-        assert_eq!(r["cpu_backend"], "interp");
-        assert_eq!(r["backend"], "cpu");
-        assert!(r.get("decline").is_none());
-        assert_eq!(r["stats"]["generated"], 4);
-        assert_eq!(r["stats"]["distinct"], 3);
-        for cpu in ["jit", "rustc"] {
-            let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 1);
-            assert_eq!(r["result"], "stopped");
-            assert_eq!(r["error"]["reason"], "unsupported");
-            assert_eq!(r.get("stats"), Some(&Value::Null));
+    for flags in [
+        &["--compact", "2^10"][..],
+        &["--compact", "2^10", "--slots", "1"],
+        &["--spill", "spill"],
+        &["--spill", "spill", "--spill-ram", "0"],
+        &["--auto-ram", "0"],
+        &["--fp128"],
+        &["--no-dense-bitmap"],
+        &["--dfid", "4"],
+        &["--slots", "2^6"],
+        &["--frontier", "1"],
+        &["--threads", "2"],
+    ] {
+        let refused = run(check(&dir).args(flags).arg("--gpu"), 1);
+        assert_eq!(refused["gpu_ineligible"]["outcome"], "refused", "{refused}");
+        assert_eq!(refused["gpu_ineligible"]["blockers"][0]["kind"], "mode");
+        assert_eq!(
+            refused["gpu_ineligible"]["blockers"][0]["subject"]["name"],
+            flags[0]
+        );
+        assert_eq!(refused["error"]["reason"], "unsupported");
+        assert!(refused["stats"].is_null());
+        for cpu in ["auto", "jit", "rustc"] {
+            let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 0);
+            assert_eq!(
+                r["cpu_backend"],
+                if cpu == "rustc" { cpu } else { "jit" },
+                "{flags:?}: {r}"
+            );
+            if cpu == "auto" {
+                assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback");
+            } else {
+                assert!(r["gpu_ineligible"].is_null());
+            }
+            assert_eq!(r["result"], "ok");
+            let kind = &r["runner"]["index"]["kind"];
+            match flags {
+                ["--compact", ..] => assert_eq!(kind, "compact", "{r}"),
+                ["--fp128"] => assert_eq!(kind, "wide", "{r}"),
+                ["--threads", ..] => assert_eq!(kind, "bitmap", "{r}"),
+                ["--slots", ..] | ["--no-dense-bitmap"] => assert_eq!(kind, "narrow", "{r}"),
+                ["--auto-ram", "0"] | ["--spill", _, "--spill-ram", "0"] => {
+                    assert_eq!(kind, "spill", "{r}")
+                }
+                _ => {}
+            }
+            assert_eq!(
+                r["stats"]["generated"],
+                if flags[0] == "--dfid" { 7 } else { 4 }
+            );
+            assert_eq!(r["stats"]["distinct"], 3);
+            assert_eq!(r["stats"]["depth"], 3);
         }
     }
+}
+
+#[test]
+fn exhausted_storage_and_failed_writes_never_retry_with_defaults() {
+    let dir = model();
+    for cpu in ["auto", "jit", "rustc"] {
+        let cmd = || {
+            let mut c = check(&dir);
+            c.args(["--cpu-backend", cpu]);
+            c
+        };
+        let full = run(cmd().args(["--slots", "1"]), 1);
+        assert_eq!(full["error"]["kind"], "capacity", "{full}");
+        assert!(full["stats"].is_null());
+        let broken = run(cmd().args(["--spill", "Ring.tla", "--spill-ram", "0"]), 1);
+        assert_eq!(broken["error"]["reason"], "fault", "{broken}");
+        assert!(broken["stats"].is_null());
+        assert!(broken["trace"].is_null());
+    }
+}
+
+#[test]
+fn storage_preserves_a_violation_on_a_pruned_successor() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        include_str!("../specs/regress/SpillFullPruned.tla").replace("SpillFullPruned", "Ring"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        include_str!("../specs/regress/SpillFullPruned.cfg"),
+    )
+    .unwrap();
+    for cpu in ["interp", "jit", "rustc"] {
+        for flags in [
+            &[][..],
+            &["--compact", "16"],
+            &["--dfid", "3"],
+            &["--no-dense-bitmap"],
+            &["--fp128"],
+            &["--auto-ram", "0"],
+            &["--spill", "disk", "--spill-ram", "0"],
+            &["--threads", "4"],
+        ] {
+            let mut cmd = check(&dir);
+            cmd.args(["--cpu", "--cpu-backend", cpu]).args(flags);
+            if cpu == "interp"
+                && matches!(
+                    flags.first(),
+                    Some(&("--compact" | "--auto-ram" | "--spill"))
+                )
+            {
+                let r = run(&mut cmd, 1);
+                assert_eq!(r["error"]["reason"], "unsupported");
+                assert!(r["stats"].is_null());
+                continue;
+            }
+            let r = run(&mut cmd, 12);
+            assert_eq!(r["cpu_backend"], cpu);
+            assert_eq!(r["stats"]["generated"], 66, "{r}");
+            assert_eq!(r["stats"]["distinct"], 64);
+            assert_eq!(r["stats"]["depth"], 2);
+            assert_eq!(r["violation"]["property"], "Inv");
+            assert_eq!(
+                r["trace"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|step| step["vars"]["x"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                [0, 64]
+            );
+        }
+    }
+    let full = run(check(&dir).args(["--frontier", "1"]), 1);
+    assert_eq!(full["error"]["kind"], "capacity", "{full}");
+    assert!(full["stats"].is_null());
 }
 
 #[test]
@@ -388,7 +505,7 @@ Next == PrintT("search") /\ x' = (x + 1) % 3
     assert_eq!(forced_jit["result"], "stopped");
     assert_eq!(forced_jit["prints"], json!(["\"startup\""]));
     let spill = run(check(&dir).args(["--spill", "disk"]), 1);
-    assert_eq!(spill["prints"], json!([]));
+    assert_eq!(spill["prints"], json!(["\"startup\""]));
 
     // --gpu still preserves startup prints when startup settles on a false ASSUME
     fs::write(
@@ -421,14 +538,23 @@ fn environment_policies_cannot_be_silently_ignored() {
         ("WARPSPEC_CODE_CACHE_MAX", "0"),
         ("WARPSPEC_LIVE_SPILL_RAM", "512M"),
     ] {
-        let r = run(check(&dir).env(key, value), 1);
-        assert_eq!(r["result"], "stopped", "{key}={value}: {r}");
-        assert_eq!(r["error"]["reason"], "unsupported", "{key}={value}: {r}");
-        assert!(
-            r["error"]["message"].as_str().unwrap().contains(key),
-            "{key}={value}: {r}"
+        let r = run(check(&dir).env(key, value), 0);
+        assert_eq!(r["result"], "ok", "{key}={value}: {r}");
+        assert_eq!(r["stats"]["distinct"], 3);
+    }
+    for flag in [
+        &["--cache-dir", "cache"][..],
+        &["--cache-max", "unlimited"],
+        &["--no-cache"],
+    ] {
+        let r = run(
+            check(&dir)
+                .args(flag)
+                .args(["--cpu-backend", "jit", "--fp128"]),
+            0,
         );
-        assert_eq!(r.get("stats"), Some(&Value::Null));
+        assert_eq!(r["runner"]["index"]["kind"], "wide", "{r}");
+        assert_eq!(r["stats"]["distinct"], 3);
     }
     // whitespace-only values are treated as unset
     for key in [

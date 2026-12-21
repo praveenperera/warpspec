@@ -83,26 +83,45 @@ fn spill_to_files_keeps_tlc_counts() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(counts(&v), (1_520_618, 11_238_019, 59));
-    let spill = &v["runner"]["extra"]["spill"];
+    let spill = &v["runner"]["index"];
     assert!(spill["flushes"].as_u64().expect("flushes") > 100, "{v}");
     assert!(spill["file_runs"].as_u64().expect("file runs") > 0, "{v}");
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
 
-    // without --compact, --spill spills the liveness pass, which a safety-only cfg lacks
-    let usage = run(&[
-        "check",
-        "specs/ewd998/EWD998.tla",
-        "specs/ewd998/EWD998_N3_safety.cfg",
-        "--cpu",
-        "--spill",
-        dir.to_str().expect("utf-8"),
-    ]);
-    assert_eq!(usage.status.code(), Some(1));
-    assert!(
-        stdout(&usage)
-            .contains("this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
-        "{usage:?}"
-    );
+#[test]
+fn fan_fill_spill_to_files_keeps_tlc_counts() {
+    // TLC generates 1,024 initial states, then 300 successors per root and one self-loop per leaf
+    let dir = tempfile::tempdir().unwrap();
+    for (cpu, table) in [
+        ("jit", &["--compact", "1024"][..]),
+        ("rustc", &["--fp128"]),
+        ("jit", &["--no-dense-bitmap"]),
+    ] {
+        let args = [
+            "check",
+            "tests/specs/FanFill.tla",
+            "--cpu-backend",
+            cpu,
+            "--threads",
+            "4",
+            "--json",
+            "--spill",
+            dir.path().to_str().unwrap(),
+            "--spill-ram",
+            "64K",
+        ];
+        let out = run(&[&args[..], table].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(v["cpu_backend"], cpu);
+        assert_eq!(counts(&v), (308_224, 615_424, 2));
+        let index = &v["runner"]["index"];
+        assert_eq!(index["kind"], "spill");
+        assert!(index["flushes"].as_u64().unwrap() > 100, "{v}");
+        assert!(index["file_runs"].as_u64().unwrap() > 0, "{v}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }
 
 /// A frontier of wide states spills in chunks and batches a byte budget sizes, not a count of

@@ -3,6 +3,7 @@
 //! CONSTRAINT prunes included, and a level's failures reported once the level is expanded,
 //! a deadlock before a failed invariant before an error computing a successor
 
+mod dfid;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -22,10 +23,7 @@ use warpspec_abi::trace_recovery::{
     RecoveryPhase, StepEvidence, TraceFailure, TraceRecoveryOutcome,
 };
 use warpspec_abi::{RaisedKind, ViolationKind};
-use warpspec_abi::{
-    search_counts::{ClosingTotals, WorkerStop},
-    wire::claim,
-};
+use warpspec_abi::{search_counts::ClosingTotals, wire::claim};
 use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
@@ -1350,11 +1348,14 @@ enum Terminal<'a> {
 
 impl<'a> Terminal<'a> {
     fn of(exit: &'a claim::SearchExit) -> R<Self> {
-        use claim::{BfsExit, ContinueExit, FatalEvent, FinishedCounts, SearchExit};
+        use claim::{BfsExit, ContinueExit, DfidExit, FatalEvent, FinishedCounts, SearchExit};
         match exit {
-            SearchExit::Bfs(BfsExit::Finished { .. }) => Ok(Self::Pass(None)),
-            SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
-            SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Ok(Self::Expansion(e)),
+            SearchExit::Dfid(DfidExit::Finished { .. })
+            | SearchExit::Bfs(BfsExit::Finished { .. }) => Ok(Self::Pass(None)),
+            SearchExit::Dfid(DfidExit::InitFailure(e))
+            | SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
+            SearchExit::Dfid(DfidExit::ExpansionFailure(e))
+            | SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Ok(Self::Expansion(e)),
             SearchExit::Bfs(BfsExit::Lasso(e)) => Ok(Self::Cycle(e)),
             SearchExit::Continue(ContinueExit::Finished {
                 violations,
@@ -1462,7 +1463,7 @@ fn word_value(atoms: &[Atom], word: u64) -> R<Value> {
 pub(crate) struct WireReplay {
     integers: crate::IntegerPolicy,
     claim: Box<claim::ExitClaim>,
-    expected: WorkerStop,
+    expected: Stats,
     states: StateWords,
     lookups: Cell<Option<Lookups>>,
     emitted: usize,
@@ -1575,8 +1576,22 @@ impl WireReplay {
         integers: crate::IntegerPolicy,
         lookups: Lookups,
     ) -> R<BoundEvidence> {
-        let ClosingTotals::Bfs(expected) = claim.unverified_totals() else {
-            return Err(mismatch());
+        let (roots, widest_level) = claim.history_widths();
+        let expected = match claim.unverified_totals() {
+            ClosingTotals::Bfs(t) => Stats {
+                init: Some(InitCount {
+                    generated: t.initial,
+                    distinct: roots,
+                }),
+                generated: t.generated,
+                distinct: t.distinct,
+                depth: t.diameter,
+                queue: t.queue,
+                widest_level,
+                seconds: 0.,
+            },
+            ClosingTotals::Dfid(t) => dfid::stats(&claim, t)?,
+            ClosingTotals::Unavailable => return Err(mismatch()),
         };
         let w = Self {
             integers,
@@ -1596,7 +1611,7 @@ impl WireReplay {
             Terminal::Init(_) => None,
         };
         if let SeenInput::Supplied(seen) = &lookups.seen {
-            require(seen.len() as u64 == expected.distinct)?;
+            require(seen.len() as u64 == w.expected.distinct)?;
             if let Some(h) = history {
                 for id in 0..seen.len() {
                     let candidate = match w.claim.discovery(id).ok_or_else(mismatch)? {
@@ -1610,10 +1625,12 @@ impl WireReplay {
             }
         }
         if matches!(terminal, Terminal::Pass(_)) {
-            require(expected.finished())?;
+            if let ClosingTotals::Bfs(t) = w.claim.unverified_totals() {
+                require(t.finished())?;
+            }
             return Ok(BoundEvidence::Passed {
                 stats: w.stats(),
-                initial: expected.initial,
+                initial: w.expected.init.ok_or_else(mismatch)?.generated,
                 lookups,
             });
         }
@@ -1626,20 +1643,7 @@ impl WireReplay {
     }
 
     fn stats(&self) -> Stats {
-        let t = self.expected;
-        let (initial, widest) = self.claim.history_widths();
-        Stats {
-            init: Some(InitCount {
-                generated: t.initial,
-                distinct: initial,
-            }),
-            generated: t.generated,
-            distinct: t.distinct,
-            depth: t.diameter,
-            queue: t.queue,
-            widest_level: widest,
-            seconds: 0.0,
-        }
+        self.expected.clone()
     }
 
     fn decode(&self, words: &[u64]) -> R<Vec<Value>> {
@@ -1710,11 +1714,16 @@ impl WireReplay {
             Terminal::Expansion(e) => e.history.rows.last().ok_or_else(mismatch)?.emissions.len(),
             _ => return Err(mismatch()),
         };
-        let t = self.expected;
+        let t = &self.expected;
         require(
             self.emitted == len
-                && (t.initial, t.generated, t.distinct, t.queue, t.diameter)
-                    == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
+                && (
+                    t.init.ok_or_else(mismatch)?.generated,
+                    t.generated,
+                    t.distinct,
+                    t.queue,
+                    t.depth,
+                ) == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
         )?;
         self.lookups.take().ok_or_else(mismatch)?.verify(s)
     }
@@ -1905,8 +1914,10 @@ impl WireReplay {
         let mut states = Vec::new();
         let mut edges = Vec::new();
         let ordinal = loop {
-            // the ABI admitted exactly one dequeue per discovery, in insertion order
-            match self.claim.discovery(row).ok_or_else(mismatch)? {
+            // iterative deepening can expand a discovery in several rows
+            let id = usize::try_from(h.rows.get(row).ok_or_else(mismatch)?.parent)
+                .map_err(|_| mismatch())?;
+            match self.claim.discovery(id).ok_or_else(mismatch)? {
                 claim::Discovery::Root(i) => {
                     states.push(self.decode(&h.roots[i].state)?);
                     break i;
@@ -1946,7 +1957,7 @@ impl WireReplay {
         let t = &check.tableau;
         require(
             exit.status == claim::TemporalStatus::Complete
-                && self.expected.finished()
+                && matches!(self.claim.unverified_totals(),ClosingTotals::Bfs(t) if t.finished())
                 && l.property.name.as_str() == check.property
                 && exit.history.roots[l.initial as usize].admission == claim::Admission::New,
         )?;
@@ -2155,6 +2166,13 @@ impl Search<'_, '_> {
         let depth = self.nodes[id as usize].level;
         self.stats.generated = depth;
         *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+        if let Some(w) = self.replay.as_deref()
+            && let claim::Search::Dfid { bound } = w.claim.request().search
+        {
+            return self
+                .dfid_parent(id, depth, depth + 1 < bound.get())?
+                .ok_or_else(mismatch);
+        }
         self.expand_parent_seq(
             0,
             1,
@@ -2213,11 +2231,13 @@ struct Search<'m, 'p> {
     /// What a run that finalizes in the interpreter keeps of the trace
     finalizing: Option<Finalizing>,
     replay: Option<Box<WireReplay>>,
+    dfid: Option<warpspec_abi::dfid::Traversal<()>>,
 }
 
 /// How far the original machine may search
 pub(crate) enum SearchInput<T> {
     Full,
+    Dfid(std::num::NonZeroU32),
     /// Check Init in order, then stop at the boundary the selected backend cannot cross
     InitialOnly(String),
     Compiled(T),
@@ -2576,10 +2596,15 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
 ) -> Result<(Found, Option<Ending>), Stop> {
     // the interpreter cannot merge a continued violation list and a temporal verdict
     // a bound temporal witness has already excluded earlier violations
-    let (replay, decline) = match request.input {
-        SearchInput::Full => (None, None),
-        SearchInput::InitialOnly(why) => (None, Some(why)),
-        SearchInput::Compiled(w) => (Some(w), None),
+    let (replay, decline, dfid) = match request.input {
+        SearchInput::Full => (None, None, None),
+        SearchInput::Dfid(n) => (
+            None,
+            None,
+            Some(warpspec_abi::dfid::Traversal::new(n.get().into())),
+        ),
+        SearchInput::InitialOnly(why) => (None, Some(why), None),
+        SearchInput::Compiled(w) => (Some(w), None, None),
     };
     if replay.is_none() && prog.continue_search && started.plan.is_some() {
         return Err(Stop::Unsupported(
@@ -2656,6 +2681,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         cont,
         finalizing: request.finalizing,
         replay,
+        dfid,
     };
     if s.replay.is_some() {
         // verification cannot publish a search effect
@@ -2858,6 +2884,7 @@ fn unreduced_liveness<'p>(
         cont: None,
         finalizing: None,
         replay: None,
+        dfid: None,
     };
     let was = m.effects.replace(crate::eval::Effects::Deferred(
         crate::eval::Deferral::Unreduced,
@@ -3958,7 +3985,11 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// The search, its counts left where it stopped
     fn search(&mut self, progress: &mut dyn FnMut(Progress)) -> R<(Verdict, Option<Trace>)> {
-        let r = self.levels(progress);
+        let r = if self.dfid.is_some() {
+            self.initial_then(progress, Self::deepen)
+        } else {
+            self.levels(progress)
+        };
         // an initial invariant violation has no totals and keeps depth zero, as
         // the compiled pipeline reports it
         let at_init = matches!(&r, Ok((Verdict::Violated { .. }, Some(t)))
@@ -4022,7 +4053,13 @@ impl<'m, 'p> Search<'m, 'p> {
         // the pool it starts searches Next too unless a worker gave a member up
         let mut init_pool: Option<ParPool> = None;
         let invariants_hold = Cell::new(false);
-        let mut fan = (self.replay.is_none()
+        let batch = self.dfid.is_some()
+            || self
+                .replay
+                .as_ref()
+                .is_some_and(|w| matches!(w.claim.request().search, claim::Search::Dfid { .. }));
+        let mut fan = (!batch
+            && self.replay.is_none()
             && self.checks == Checks::All
             && self.prog.plan.view.is_none()
             && self.perms.is_empty()
@@ -4052,6 +4089,36 @@ impl<'m, 'p> Search<'m, 'p> {
         // past an error checking an initial state whose totals may count every initial
         // state, Init's states counted so far, which are only counted from there
         let mut past: Option<u64> = None;
+        // DFID finishes Init before the first constraint or invariant can fail
+        let initial = if batch {
+            let mut all = dfid::Batch::default();
+            m.enter_stage(crate::eval::Stage::Ordered);
+            let built = enumerate_init(
+                m,
+                init,
+                &mut next,
+                &mut Sink::new(&mut |t, act, _| all.collect(m, t, act)),
+                None,
+            );
+            m.enter_stage(crate::eval::Stage::Search);
+            if let Err(f) = built {
+                if self.replay.is_some() {
+                    return Err(mismatch());
+                }
+                return Ok((
+                    Verdict::InitError {
+                        message: CheckError::raised(f.fault)?,
+                        at: InitStep::State(InitTotals::SoFar),
+                    },
+                    None,
+                ));
+            }
+            let all = all.states();
+            self.stats.generated = all.len() as u64;
+            Some(all)
+        } else {
+            None
+        };
         let res = {
             let this = &mut *self;
             let (found, level, checking, unprintable, live_init_err, past) = (
@@ -4066,6 +4133,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 // what a worker found of this state's invariants, and of no later one
                 let hold = invariants_hold.replace(false);
                 if let Some(n) = past {
+                    if batch {
+                        return Ok(false);
+                    }
                     *n += 1;
                     // a count that would hold tier 0 past its time is not one it knows
                     let late = this.out_of_time();
@@ -4074,7 +4144,9 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     return Ok(!late);
                 }
-                this.stats.generated += 1;
+                if !batch {
+                    this.stats.generated += 1;
+                }
                 let checked = match this.initial(t.to_list(), level, hold, &mut tableau_prints) {
                     Ok(c) => c,
                     Err(f) => match Raised::of(&f) {
@@ -4151,18 +4223,31 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 Ok(found.is_none())
             };
-            let mut sink = Sink::new(&mut emit);
-            let fork = fan
-                .as_mut()
-                .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
-            m.enter_stage(crate::eval::Stage::Ordered);
-            let out = enumerate_init(m, init, &mut next, &mut sink, fork);
-            m.enter_stage(crate::eval::Stage::Search);
-            out
+            if let Some(states) = initial {
+                for (values, act) in states {
+                    if !emit(
+                        Succ::complete(&values).ok_or_else(mismatch)?,
+                        &act,
+                        &Known::NONE,
+                    )? {
+                        break;
+                    }
+                }
+                Ok(())
+            } else {
+                let mut sink = Sink::new(&mut emit);
+                let fork = fan
+                    .as_mut()
+                    .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
+                m.enter_stage(crate::eval::Stage::Ordered);
+                let out = enumerate_init(m, init, &mut next, &mut sink, fork);
+                m.enter_stage(crate::eval::Stage::Search);
+                out
+            }
         };
         let reuse = fan.is_some_and(|f| !f.gave_up);
         // TLC queues each initial state it keeps as it keeps it, before checking it
-        self.stats.queue = level.len() as u64;
+        self.stats.queue = if batch { 0 } else { level.len() as u64 };
         let res = match past {
             // past the error TLC reports, one evaluating Init changes only how many initial
             // states there are, which the interpreter then does not know
@@ -6607,6 +6692,17 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Went::Pruned
         };
+        if let Some(walk) = &mut self.dfid {
+            match went {
+                Went::Seen(id) => walk.successor(id as usize, ()),
+                Went::Kept(id) => {
+                    require(walk.discover() == id as usize)?;
+                    walk.successor(id as usize, ());
+                }
+                Went::Pruned => {}
+                Went::VerifiedRepeat(_) => return Err(mismatch()),
+            }
+        }
         if let Some(a) = self.replay.as_deref_mut() {
             a.candidate(
                 State::Held(t),

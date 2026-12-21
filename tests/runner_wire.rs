@@ -98,6 +98,11 @@ fn exact_counts_preserve_discoveries_or_verification_obligation() {
         SearchExit::Dfid(DfidExit::Finished {
             bound,
             completion: Completion::Exhausted,
+            depth: 2,
+            initial: warpspec_abi::search_counts::InitBatch {
+                size: 1,
+                inserted: 1,
+            },
             counts,
         }),
     )

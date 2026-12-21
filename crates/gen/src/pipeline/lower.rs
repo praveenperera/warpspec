@@ -322,6 +322,22 @@ fn build_raw(
         &decoder,
         m.intern.as_ref(),
     ));
+    // the one-word fingerprint below is a bijection of the packed state itself
+    let plan = core.layout().plan();
+    if !request.target().is_gpu()
+        && l.view.is_none()
+        && !plan.has_symmetry
+        && words == 1
+        && plan.schema.total_bits.bits() < 64
+        && plan.schema.vars.iter().all(|v| {
+            matches!(
+                v.repr,
+                VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Enum { .. } | VarRepr::BitSet { .. }
+            )
+        })
+    {
+        m.meta.dense_key_bits = plan.schema.total_bits.bits();
+    }
     // a probe may leave out an active check, which its module records so that no verdict
     // reader takes it; the analysis declined a verdict's compile of such a check already
     m.meta.dropped_checks = match uncompiled_checks(input) {

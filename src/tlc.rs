@@ -21,11 +21,12 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -config FILE  -workers N|auto  -deadlock  -fp N  -seed N  -maxSetSize N
   -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal  -noGenerateSpecTE
   -noGenerateSpecTEBin  -noTE  -noTEBin
+  -dfid N  (depth-first safety check on one worker)
   -depth N  -aril N  (ignored outside simulation and generation)
   --cpu-backend auto|interp|jit|rustc
   --max-code-mb N  --max-temps N  (0 removes the limit)
 Recognized but not available:
-  -lncheck off  -continue  -dfid N  -simulate|-generate [num=N,file=PREFIX]
+  -lncheck off  -continue  -simulate|-generate [num=N,file=PREFIX]
   -checkpoint MIN  -recover DIR  -metadir DIR  -coverage MIN  -view  -difftrace
   -dump [dot] FILE  -dumpTrace json|tla FILE  -postCondition MOD!OP";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line

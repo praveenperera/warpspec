@@ -1585,6 +1585,12 @@ mod tests {
             }), end);
             assert_eq!(actual, expected);
         }
+        rows.prepare::<Params>(&[state, state]);
+        for row in &mut rows.ready {
+            row.end = OrderedWalk::Malformed;
+        }
+        assert_eq!(rows.walk::<Params>(&state, &mut |_| true), OrderedWalk::Walked(1));
+        assert_eq!(rows.walk::<Params>(&state, &mut |_| false), OrderedWalk::Malformed);
     }
 
     #[test]
@@ -2120,6 +2126,20 @@ impl ClaimIndex {
         Ok(Self { policy: policy.clone(), index, level_start: 0, representatives: Vec::new() })
     }
 
+    pub(crate) fn summary(&self) -> warpspec_abi::wire::VisitedIndex {
+        use warpspec_abi::wire::VisitedIndex;
+        match &self.index {
+            Index::Bitmap(_) => VisitedIndex::Bitmap,
+            Index::Compact(_) => VisitedIndex::Compact,
+            Index::Narrow(_) => VisitedIndex::Narrow,
+            Index::Wide(_) => VisitedIndex::Wide,
+            Index::Disk(runs) => {
+                let (flushes, file_runs) = runs.run_counts();
+                VisitedIndex::Spill { flushes, file_runs }
+            }
+        }
+    }
+
     pub(crate) fn start_level(&mut self, start: usize) { self.level_start = start as u64; }
 
     fn key<P: Spec>(table: Table, state: &P::St) -> Fp128 {
@@ -2264,21 +2284,18 @@ impl<St: Copy + Sync + Send> OrderedRows<St> {
         let Some(row) = self.ready.pop_front() else {
             return P::ordered_builds(parent, visit);
         };
-        if !matches!(row.end, OrderedWalk::Walked(_)) {
-            return row.end;
-        }
-        let count = row.builds.iter().fold(0u32, |n, b| n.saturating_add(b.1));
-        if row.end != OrderedWalk::Walked(count) || count == u32::MAX {
-            return OrderedWalk::Malformed;
-        }
         let mut visited = 0u32;
         for (slot, copies, outcome, state, cursor) in row.builds {
-            visited += copies;
+            visited = visited.saturating_add(copies);
             // the claim owner assigns replay coordinates from TLC action order
             if visit(OrderedBuild { slot, copies, outcome, state: &state, cursor: &cursor }) {
-                break;
+                // a sequential walk stops here, before any later malformed build
+                return OrderedWalk::Walked(visited);
             }
         }
-        OrderedWalk::Walked(visited)
+        match row.end {
+            OrderedWalk::Walked(n) if n != visited || n == u32::MAX => OrderedWalk::Malformed,
+            end => end,
+        }
     }
 }

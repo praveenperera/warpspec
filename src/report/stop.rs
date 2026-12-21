@@ -9,10 +9,11 @@ use warpspec_abi::{
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::Stop;
 
-pub(crate) fn usage(message: &str) {
+pub(crate) fn usage(message: &str, dfid: bool) {
     let _ = publish(
         &Output {
             json: true,
+            dfid_usage: dfid,
             ..Default::default()
         },
         StopTag::Kind(StopKind::Usage),
@@ -116,7 +117,7 @@ fn shown(
         Stop::TableFull(p) => (StopTag::Kind(StopKind::Capacity), p.prints),
         Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), startup),
     };
-    let mut hint = None;
+    let mut hint = output.hint;
     if tag == StopTag::Reason(StopDisposition::Unsupported)
         && let Some(decline) = output.decline.as_ref().filter(|d| d.is_refused())
     {

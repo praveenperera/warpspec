@@ -249,6 +249,50 @@ fn shortcut_reexpands_a_state_reached_the_long_way_first() {
 }
 
 #[test]
+fn tlc_dfid_reports_the_deadlocked_path_and_whole_initial_batch() {
+    for cpu in ["interp", "jit", "rustc"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(repo())
+            .args([
+                "tlc",
+                "-tool",
+                "-dfid",
+                "6",
+                "--cpu-backend",
+                cpu,
+                "-config",
+                "CounterDeadlock.cfg",
+                "tests/specs/tlc/Counter",
+            ])
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(11), "{cpu}: {text}");
+        assert!(
+            text.contains("6 states generated, 3 distinct states found."),
+            "{text}"
+        );
+        for (step, x) in [(1, 0), (2, 1), (3, 2)] {
+            assert!(
+                text.contains(&format!("STARTMSG 2216:4 @!@!@\n{step}:\nx = {x}\n")),
+                "{text}"
+            );
+        }
+    }
+    let (out, v) = dfid(
+        &[
+            "tests/specs/tlc/InitFaultOrder.tla",
+            "--cpu-backend",
+            "interp",
+        ],
+        3,
+    );
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(v["stats"]["generated"], 0);
+    assert_eq!(v["stats"]["distinct"], 0);
+}
+
+#[test]
 fn dfid_refuses_what_it_cannot_run() {
     let usage = |args: &[&str], want: &str| {
         let out = run(&[&["check", "tests/specs/Jugs.tla"], args, &["--json"]].concat());
@@ -260,13 +304,27 @@ fn dfid_refuses_what_it_cannot_run() {
         assert!(msg.contains(want), "{args:?}: {msg}");
     };
     usage(&["--dfid", "0"], "1 or more");
-    usage(&["--dfid", "3", "--gpu"], "--gpu");
     usage(&["--dfid", "3", "--compact", "1024"], "--compact");
     usage(&["--dfid=3", "--compact", "1024"], "--compact");
     usage(&["--dfid", "3", "--slots", "2^10"], "--slots");
     usage(&["--dfid", "3", "--trace-limit", "100"], "--trace-limit");
     usage(&["--dfid", "3", "--spill-ram", "64M"], "--spill-ram");
     usage(&["--dfid", "3", "--continue"], "--continue");
+
+    for cpu in ["auto", "interp", "jit", "rustc"] {
+        let (out, result) = dfid(
+            &[
+                "tests/specs/Countdown.tla",
+                "tests/specs/CountdownView.cfg",
+                "--cpu-backend",
+                cpu,
+            ],
+            5,
+        );
+        assert_eq!(out.status.code(), Some(1), "{cpu}: {result}");
+        assert_eq!(result["error"]["reason"], "unsupported");
+        assert!(result["stats"].is_null());
+    }
 
     // TLC's -dfid checks no liveness either
     let live = [
@@ -318,7 +376,7 @@ fn an_error_computing_a_successor_keeps_tlc_counts() {
         ("NoAfter", 3, 5, 3, &[0]),
         ("NoAfter", 5, 5, 3, &[0]),
     ];
-    for backend in ["jit", "rustc"] {
+    for backend in ["jit", "rustc", "interp"] {
         for (name, depth, generated, distinct, xs) in cases {
             let spec = format!("tests/specs/DfidFault/{name}.tla");
             let cfg = format!("tests/specs/DfidFault/{name}.cfg");
@@ -337,9 +395,9 @@ fn an_error_computing_a_successor_keeps_tlc_counts() {
             let at = format!("{name} --dfid {depth} on {backend}: {v}");
             assert_eq!(out.status.code(), Some(255), "{at}");
             assert_eq!(v["error"]["kind"], "assert", "{at}");
-            assert_eq!(v["runner"]["generated_all"], generated, "{at}");
-            assert_eq!(v["runner"]["distinct"], distinct, "{at}");
-            let got: Vec<i64> = v["runner"]["trace"]
+            assert_eq!(v["stats"]["generated"], generated, "{at}");
+            assert_eq!(v["stats"]["distinct"], distinct, "{at}");
+            let got: Vec<i64> = v["trace"]
                 .as_array()
                 .expect("a trace")
                 .iter()
@@ -406,7 +464,10 @@ Inv == x < 2
         };
         assert!(dfid::request(request.clone(), 1.try_into().unwrap()).is_err());
         let request = dfid::request(request, depth.try_into().unwrap()).unwrap();
-        let exit = JitRun::new(&package, &request).unwrap().search().unwrap();
+        let exit = JitRun::new(&package, &request)
+            .unwrap()
+            .search_with(&Default::default())
+            .unwrap();
         let claim = exit.claim();
         assert_eq!(
             claim.unverified_totals(),

@@ -189,6 +189,15 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
     for completion in [Completion::BoundReached, Completion::Exhausted] {
         let end = SearchExit::Dfid(DfidExit::Finished {
             bound: nz(3),
+            depth: if completion == Completion::Exhausted {
+                2
+            } else {
+                3
+            },
+            initial: warpspec_abi::search_counts::InitBatch {
+                size: 1,
+                inserted: 1,
+            },
             completion,
             counts: DfidCounts {
                 generated: 5,
@@ -1335,6 +1344,11 @@ fn dfid_exhaustion_requires_an_iteration_even_without_roots() {
             SearchExit::Dfid(DfidExit::Finished {
                 bound: nz(bound),
                 completion: Completion::Exhausted,
+                depth: distinct,
+                initial: warpspec_abi::search_counts::InitBatch {
+                    size: distinct,
+                    inserted: distinct,
+                },
                 counts: DfidCounts {
                     generated: distinct * bound,
                     distinct,
@@ -1355,6 +1369,11 @@ fn dfid_cannot_start_with_liveness_or_reach_a_bound_without_an_iteration() {
         SearchExit::Dfid(DfidExit::Finished {
             bound: nz(bound),
             completion: Completion::BoundReached,
+            depth: bound,
+            initial: warpspec_abi::search_counts::InitBatch {
+                size: distinct,
+                inserted: distinct,
+            },
             counts: DfidCounts {
                 generated: 1,
                 distinct,

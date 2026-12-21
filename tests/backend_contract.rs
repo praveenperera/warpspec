@@ -357,7 +357,7 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
     assert_eq!(fallback_stop.status.code(), Some(1));
     let stop_stderr = String::from_utf8_lossy(&fallback_stop.stderr);
     assert!(
-        stop_stderr.contains("GPU ineligible") && stop_stderr.contains("oxide"),
+        stop_stderr.contains("GPU ineligible") && stop_stderr.contains("--slots"),
         "expected GPU fallback note on stopped CPU fallback stderr: {stop_stderr:?}"
     );
     let quiet = run_text(&["--quiet"]);
@@ -509,7 +509,7 @@ fn damaged_evidence_never_settles() {
             let request = ready.packed_request(&bound, &package)?;
             let (claim, _, _) = runner::jit::JitRun::new(&package, &request)
                 .unwrap()
-                .search()
+                .search_with(&Default::default())
                 .unwrap()
                 .into_parts();
             assert!(matches!(
@@ -549,10 +549,9 @@ fn damaged_evidence_never_settles() {
                 )
             };
             bind(claim)?;
-            let Err(Stop::Unsupported(msg)) =
-                bind(swapped).and_then(|bound| ready.accept_claim(bound))
+            let Err(Stop::Fault(msg)) = bind(swapped).and_then(|bound| ready.accept_claim(bound))
             else {
-                panic!("expected swapped check claim to stop with Stop::Unsupported");
+                panic!("expected swapped check claim to stop with Stop::Fault");
             };
             assert_eq!(
                 msg, "compiled evidence differs from the started interpreter",
@@ -592,7 +591,7 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
         let request = ready.packed_request(&bound, &package)?;
         let (claim, _, _) = runner::jit::JitRun::new(&package, &request)
             .unwrap()
-            .search()
+            .search_with(&Default::default())
             .unwrap()
             .into_parts();
         let SearchExit::Bfs(BfsExit::Finished { totals, .. }) = claim.outcome() else {
@@ -646,7 +645,7 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
             Err(runner::jit::JitError::Refused(_))));
         assert!(matches!(runner::rustc::prepare(&passing, &request),
             Err(runner::rustc::Refused::Request(_))));
-        let exit = runner::jit::JitRun::new(&failing, &request).unwrap().search().unwrap();
+        let exit = runner::jit::JitRun::new(&failing, &request).unwrap().search_with(&Default::default()).unwrap();
         assert!(matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::ExpansionFailure(e))
             if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")));
         let reject = |claim| ready.bind_packed_claim(&bound, &failing, claim,

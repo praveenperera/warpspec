@@ -136,11 +136,17 @@ impl RunIdentity<'_> {
 /// A compiler projection checked against the ready machine's own startup
 pub struct BoundInput<'run, 's> {
     execution: claim::ExecutionId,
+    depth: Option<std::num::NonZeroU32>,
     brand: PhantomData<RunIdentity<'run>>,
     input: &'s CompilerInput<'s>,
 }
 
 impl<'run, 's> BoundInput<'run, 's> {
+    /// Bind the depth independently of the runner's returned claim
+    pub fn with_dfid(mut self, depth: std::num::NonZeroU32) -> Self {
+        self.depth = Some(depth);
+        self
+    }
     /// Read the projection with the identity of the run it was bound to
     pub fn input(&self, _: &RunIdentity<'run>) -> &'s CompilerInput<'s> {
         self.input
@@ -500,6 +506,16 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.startup_output().prints.clone()
     }
 
+    /// Whether the configured search checks deadlocks
+    pub fn checks_deadlock(&self) -> bool {
+        self.prog.check_deadlock
+    }
+
+    /// Whether startup selected a temporal graph
+    pub fn has_liveness(&self) -> bool {
+        self.phase.started.plan.is_some()
+    }
+
     /// Whether TLC's message stream needs the original runtime during search
     ///
     /// A compiled claim has no temporal transcript or ordered effects. The JVM property
@@ -527,6 +543,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     pub fn bind_input<'s>(&self, input: &'s CompilerInput<'s>) -> Option<BoundInput<'run, 's>> {
         input.belongs_to(self.startup_output()).then(|| BoundInput {
             execution: claim::ExecutionId::fresh(),
+            depth: None,
             brand: PhantomData,
             input,
         })
@@ -570,6 +587,35 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// TLC's search from where startup ended, on the run's own machine
     pub fn search(self) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         self.complete(SearchInput::Full)
+    }
+
+    /// Reject searches whose result can depend on TLC's random choice of a VIEW representative
+    pub fn admit_dfid(&self, depth: std::num::NonZeroU32) -> Result<(), Stop> {
+        if self.has_liveness() {
+            return Err(Stop::Unsupported(
+                "--dfid does not check temporal properties; rerun with --skip-liveness".into(),
+            ));
+        }
+        if self.prog.plan.view.is_some() {
+            return Err(Stop::Unsupported(
+                "--dfid under the cfg's VIEW is not supported because TLC randomizes the discovery order".into(),
+            ));
+        }
+        if depth.get() < 2 {
+            return Err(Stop::Unsupported(
+                "DFID needs a depth of at least two states".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run iterative deepening with the original interpreter and its startup state
+    pub fn search_dfid(
+        self,
+        depth: std::num::NonZeroU32,
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.admit_dfid(depth)?;
+        self.complete(SearchInput::Dfid(depth))
     }
 
     /// Check initial states whose invariants depend on Init's register writes in order
@@ -645,6 +691,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }
             SearchInput::Compiled(BoundEvidence::Witness(w)) => {
                 run(*self.phase.started, finalizing, SearchInput::Compiled(w))
+            }
+            SearchInput::Dfid(depth) => {
+                run(*self.phase.started, finalizing, SearchInput::Dfid(depth))
             }
             SearchInput::Full => run(*self.phase.started, finalizing, SearchInput::Full),
             SearchInput::InitialOnly(why) => run(
@@ -748,7 +797,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             words: NonZeroU64::new(words).ok_or_else(|| self.rejected())?,
             deadlock: self.prog.check_deadlock,
             liveness: self.phase.started.plan.is_some(),
-            search: if self.prog.continue_search {
+            search: if let Some(depth) = input.depth {
+                claim::Search::Dfid {
+                    bound: depth.into(),
+                }
+            } else if self.prog.continue_search {
                 claim::Search::Continue
             } else {
                 claim::Search::Bfs

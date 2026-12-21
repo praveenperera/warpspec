@@ -16,6 +16,8 @@ extern crate std;
 
 pub mod check_order;
 pub mod codegen;
+#[cfg(feature = "wire")]
+pub mod dfid;
 pub mod effect;
 pub mod effect_gate;
 pub mod fault;

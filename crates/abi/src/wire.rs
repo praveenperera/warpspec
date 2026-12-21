@@ -9,6 +9,27 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use serde_json::{Map, Value};
 use std::{string::String, vec::Vec};
 
+/// Visited index used at the end of a CPU search
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VisitedIndex {
+    /// Exact bitmap of dense states
+    Bitmap,
+    /// One fingerprint word
+    Narrow,
+    /// Two fingerprint words
+    Wide,
+    /// Fixed compact buckets
+    Compact,
+    /// Sorted discovery runs after the in-memory index filled
+    Spill {
+        /// Buffered batches written to runs
+        flushes: u64,
+        /// Runs written to files, including merged runs
+        file_runs: u64,
+    },
+}
+
 // keep one spelling for the no_std tags and the JSON protocol
 macro_rules! tags {
     ($($ty:ty),*) => {$(
@@ -1508,7 +1529,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 4;
+    pub const VERSION: u64 = 5;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -2432,6 +2453,8 @@ pub mod claim {
         Finished {
             bound: NonZeroU64,
             completion: Completion,
+            depth: u64,
+            initial: InitBatch,
             counts: DfidCounts,
         },
         /// During Init
@@ -3172,7 +3195,7 @@ pub mod claim {
                             && matches!(end, Some(ExpansionFault::Check(_)))),
                 )?;
                 self.graph.insert(c)?;
-                if self.mode != CheckMode::Dfid && c.admission == Admission::New {
+                if c.admission == Admission::New {
                     self.index.origins.push(Discovery::Successor {
                         row: usize::try_from(row).map_err(|_| ClaimError::Evidence)?,
                         emission: i,
@@ -3313,10 +3336,20 @@ pub mod claim {
                         self.index.widest = self.index.widest.max(bfs.width());
                         ClosingTotals::Bfs(counts)
                     }
-                    ClosingTotals::Dfid(t) => ClosingTotals::Dfid(
-                        t.credit(delta.generated, delta.inserted)
-                            .ok_or(ClaimError::Counts)?,
-                    ),
+                    ClosingTotals::Dfid(t) => {
+                        // TLC replays earlier action vectors only when a deeper iteration remains
+                        let replay = matches!((stop, &row.visit, &self.request.search),
+                            (Some(ExpansionFault::Next { .. }), Visit::Iteration { limit, .. }, Search::Dfid { bound }) if limit < bound);
+                        let generated = if replay {
+                            delta.generated.checked_mul(2).ok_or(ClaimError::Counts)?
+                        } else {
+                            delta.generated
+                        };
+                        ClosingTotals::Dfid(
+                            t.credit(generated, delta.inserted)
+                                .ok_or(ClaimError::Counts)?,
+                        )
+                    }
                     ClosingTotals::Unavailable => return Err(ClaimError::Counts),
                 };
             }
@@ -3666,12 +3699,25 @@ pub mod claim {
                         DfidExit::Finished {
                             bound: b,
                             counts: t,
+                            depth,
+                            initial,
                             completion,
                         } => {
                             counts(*b == bound && bound.get() >= 2 && t.distinct <= t.generated)?;
+                            counts(
+                                initial.close().is_some()
+                                    && initial.inserted <= t.distinct
+                                    && initial.size <= t.generated
+                                    && t.distinct - initial.inserted <= t.generated - initial.size
+                                    && (*depth == 0) == (t.distinct == 0)
+                                    && (initial.inserted == 0) == (t.distinct == 0)
+                                    && *depth
+                                        <= t.distinct - initial.inserted
+                                            + u64::from(initial.inserted > 0),
+                            )?;
                             match completion {
-                                Completion::Exhausted => {}
-                                Completion::BoundReached => counts(t.distinct > 0)?,
+                                Completion::Exhausted => counts(*depth < bound.get())?,
+                                Completion::BoundReached => counts(*depth == bound.get())?,
                             }
                             Ok(ClosingTotals::Dfid(*t))
                         }

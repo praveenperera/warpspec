@@ -1,5 +1,7 @@
 //! Publish a check only after all finalizers have run
 mod answer;
+mod dfid;
+pub(crate) use dfid::Dfid;
 mod stop;
 use crate::dispatch::{CheckEffects, Engine, Path};
 
@@ -43,6 +45,10 @@ pub(crate) struct Output {
     cache: Option<crate::cache::CodeUse>,
     request: Option<Invocation>,
     json: bool,
+    dfid_usage: bool,
+    pub(crate) dfid: Option<Dfid>,
+    pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
+    pub(crate) hint: Option<&'static str>,
     quiet: bool,
     no_trace: bool,
 }
@@ -110,6 +116,10 @@ impl Output {
                 started: Instant::now(),
             }),
             json,
+            dfid_usage: false,
+            dfid: None,
+            index: None,
+            hint: None,
             quiet,
             no_trace: r.effects.no_trace,
         }
@@ -181,6 +191,12 @@ impl Output {
         });
         if result != "stopped" {
             out["checkpoint"] = json!(self.checkpoint);
+            if let Some(index) = self.index {
+                out["runner"] = json!({"index":index});
+            }
+        }
+        if self.dfid_usage {
+            out["mode"] = json!("dfid");
         }
         if let Some(r) = &self.request {
             out["spec"] = json!(r.spec);
@@ -220,7 +236,16 @@ impl Output {
                 };
                 out["backend"] = json!("cpu");
                 out["cpu_backend"] = json!(cpu);
-                out["threads"] = json!(r.workers);
+                if self.dfid.is_some() {
+                    out["threads"] = json!(1);
+                    if r.workers > 1 {
+                        out["notes"].as_array_mut().unwrap().push(json!(
+                            "--threads is ignored for DFID, which uses one worker"
+                        ));
+                    }
+                } else {
+                    out["threads"] = json!(r.workers);
+                }
             }
         }
         out

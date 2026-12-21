@@ -452,8 +452,14 @@ impl<K: Copy + Ord> DiscoveryRuns<K> {
             }
             let run = self.store.finish(writer)?;
             self.store.push_run(run, key)?;
+            self.store.stats.flushes = self.store.stats.flushes.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// Buffered batches flushed and runs written to files, including merges
+    pub fn run_counts(&self) -> (u64, u64) {
+        (self.store.stats.flushes, self.store.stats.file_runs)
     }
 
     /// Return the original discovery, or buffer the next number for a new

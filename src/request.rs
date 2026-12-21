@@ -60,6 +60,7 @@ pub(crate) enum CudaBackend {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UsageError {
+    dfid: bool,
     pub message: String,
     pub json: bool,
 }
@@ -84,7 +85,7 @@ fn pcal_usage_message(err: &clap::Error) -> String {
 pub(crate) fn show_usage_error(err: &UsageError) -> ExitCode {
     eprintln!("error: {}", err.message);
     if err.json {
-        crate::report::usage(&err.message);
+        crate::report::usage(&err.message, err.dfid);
     }
     ExitCode::from(StopKind::Usage.exit_code())
 }
@@ -106,7 +107,10 @@ pub(crate) fn parse() -> Result<Cmd, ExitCode> {
                 } else if is_pcal {
                     println!("{}", pcal::usage_error_json(&pcal_usage_message(&e)));
                 } else {
-                    crate::report::usage(&e.render().to_string());
+                    let dfid = args.iter().take_while(|a| *a != "--").any(|a| {
+                        a == "--dfid" || a.to_str().is_some_and(|a| a.starts_with("--dfid="))
+                    });
+                    crate::report::usage(&e.render().to_string(), dfid);
                 }
             }
             Err(ExitCode::from(StopKind::Usage.exit_code()))
@@ -253,7 +257,8 @@ pub(crate) struct Check {
     #[arg(
         long,
         value_name = "MAX_DEPTH",
-        conflicts_with_all = ["gpu", "compact", "spill", "spill_ram", "frontier", "slots", "trace_limit", "continue_search"]
+        value_parser = parse_dfid,
+        conflicts_with_all = ["compact", "spill", "spill_ram", "frontier", "slots", "trace_limit", "continue_search"]
     )]
     dfid: Option<NonZeroU32>,
     /// Explore random behaviors instead of exhaustive BFS
@@ -345,6 +350,12 @@ fn parse_count(s: &str) -> Result<u64, String> {
 
 fn parse_buckets(s: &str) -> Result<BucketCount, String> {
     BucketCount::try_from(parse_count(s)?).map_err(|e| e.to_string())
+}
+
+fn parse_dfid(value: &str) -> Result<NonZeroU32, String> {
+    value
+        .parse()
+        .map_err(|_| "expected a depth of 1 or more states".into())
 }
 
 fn parse_slots(s: &str) -> Result<u64, String> {
@@ -605,7 +616,11 @@ impl Check {
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Request, UsageError> {
         let json = self.json;
-        let err = |message: String| UsageError { message, json };
+        let err = |message: String| UsageError {
+            message,
+            json,
+            dfid: self.dfid.is_some(),
+        };
         let backend = if self.gpu {
             Backend::Gpu {
                 cuda: cuda_backend(&env).map_err(&err)?,
@@ -693,14 +708,14 @@ pub(crate) struct Features {
     #[arg(long, conflicts_with = "cpu")]
     pub install_nvrtc: bool,
     /// Key the visited set on 128-bit fingerprints instead of 64-bit ones
-    #[arg(long, conflicts_with_all = ["gpu", "compact", "random_walk"])]
+    #[arg(long, conflicts_with_all = ["compact", "no_dense_bitmap", "random_walk"])]
     pub fp128: bool,
     /// Keep the fingerprint table for a model whose state packs into one word of at most 28
     /// used bits, which otherwise searches with a bitmap of one bit per possible state
-    #[arg(long)]
+    #[arg(long, conflicts_with = "compact")]
     pub no_dense_bitmap: bool,
-    /// Fixed GPU frontier capacity in states, e.g. 2^24
-    #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "cpu")]
+    /// Fixed frontier capacity in states, e.g. 2^24
+    #[arg(long, value_name = "N", value_parser = parse_count)]
     pub frontier: Option<u64>,
     /// CUDA device index [default: 0]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16), conflicts_with = "cpu")]
@@ -710,7 +725,7 @@ pub(crate) struct Features {
         long,
         value_name = "BYTES",
         value_parser = parse_bytes,
-        conflicts_with_all = ["gpu", "gpu_report", "slots", "compact", "dfid", "simulate", "generate", "dump_dot", "dump_states", "coverage"]
+        conflicts_with_all = ["spill", "gpu_report", "slots", "compact", "dfid", "simulate", "generate", "dump_dot", "dump_states", "coverage"]
     )]
     pub auto_ram: Option<u64>,
     /// Save CPU BFS checkpoints to DIR; resume with --recover DIR

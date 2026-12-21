@@ -2582,13 +2582,18 @@ where
 
 /// Record admissions in generation order, not in fingerprint table order
 pub(crate) struct Discoveries<P: Spec> {
+    pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
     states: Vec<P::St>,
     pub(crate) checkpoint: Option<crate::checkpoint::Session>,
 }
 
 impl<P: Spec> Discoveries<P> {
     pub(crate) fn new() -> Self {
-        Self { states: vec![], checkpoint: None }
+        Self {
+            states: vec![],
+            index: None,
+            checkpoint: None,
+        }
     }
 
     pub(crate) fn into_words(self) -> Vec<Vec<u64>> {
@@ -2791,6 +2796,18 @@ pub(crate) fn original_search<P: Spec>(
     request: &warpspec_abi::wire::claim::Request,
     storage: &crate::Storage,
 ) -> Result<warpspec_abi::wire::claim::SearchExit> {
+    let mut table = crate::explore::ClaimIndex::new::<P>(storage)?;
+    let result = search_indexed(seen, request, storage, &mut table)?;
+    seen.index = Some(table.summary());
+    Ok(result)
+}
+
+fn search_indexed<P: Spec>(
+    seen: &mut Discoveries<P>,
+    request: &warpspec_abi::wire::claim::Request,
+    storage: &crate::Storage,
+    table: &mut crate::explore::ClaimIndex,
+) -> Result<warpspec_abi::wire::claim::SearchExit> {
     use crate::generated::{InitEffects, rt_begin};
     use color_eyre::eyre::eyre;
     use warpspec_abi::check_order::{Fate, InitBatch};
@@ -2812,7 +2829,6 @@ pub(crate) fn original_search<P: Spec>(
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
         return Err(eyre!("cannot initialize the model arena: {why}"));
     }
-    let mut table = crate::explore::ClaimIndex::new::<P>(storage)?;
     let capacity = |stop| match stop {
         crate::explore::IndexStop::Error(e) => Err(e),
         crate::explore::IndexStop::Full(limit) => Ok(SearchExit::Stopped(EngineStop {
@@ -2860,7 +2876,7 @@ pub(crate) fn original_search<P: Spec>(
         }
         let state = P::init()[index];
         if !walk {
-            let root = match seen.admit(&mut table, state) {
+            let root = match seen.admit(table, state) {
                 Ok(root) => root,
                 Err(stop) => return capacity(stop),
             };
@@ -3152,7 +3168,7 @@ pub(crate) fn original_search<P: Spec>(
                             stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
-                        let candidate = match seen.admit(&mut table, *b.state) {
+                        let candidate = match seen.admit(table, *b.state) {
                             Ok(c) => c,
                             Err(error) => {
                                 stop = Some(RowStop::Storage(error));
@@ -3267,10 +3283,9 @@ pub(crate) fn original_search<P: Spec>(
             None => {}
             Some(RowStop::Storage(error)) => return capacity(error),
             Some(RowStop::Fault(failure)) => {
-                if let (Search::Dfid { bound }, ExpansionFault::Next { occurrence, .. }) = (&request.search, &failure) {
+                if let (Search::Dfid { .. }, ExpansionFault::Next { occurrence, .. }) = (&request.search, &failure) {
                     let last = history.rows.last().expect("failed row");
                     if last.emissions.last().is_some_and(|e| e.occurrence.action == occurrence.action)
-                        || emitted > 0 && matches!(last.visit, Visit::Iteration { limit, .. } if limit < *bound)
                     {
                         return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
                     }

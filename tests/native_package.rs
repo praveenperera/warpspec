@@ -122,7 +122,9 @@ fn settle(name: &str, tla: &str, cfg: &str) -> Result<Settled, Unsettled> {
             let bound = ready.bind_input(&input).unwrap();
 
             let request = ready.packed_request(&bound, &package)?;
-            let exit = match JitRun::new(&package, &request).and_then(|run| run.search()) {
+            let exit = match JitRun::new(&package, &request)
+                .and_then(|run| run.search_with(&Default::default()))
+            {
                 Ok(exit) => exit,
                 Err(JitError::Refused(refusal)) => return Ok(Err(Unsettled::Refused(refusal))),
                 Err(e) => panic!("{name}: {e}"),

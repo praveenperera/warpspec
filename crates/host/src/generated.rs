@@ -6832,6 +6832,7 @@ impl WithModel for ClaimSearch<'_> {
         } else {
             Registers::Unchanged {}
         };
+        let index = seen.index;
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
             SeenStates::NotTracked {}
         } else {
@@ -6843,7 +6844,9 @@ impl WithModel for ClaimSearch<'_> {
         if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
             bail!("unanswered arena operation: {why}");
         }
-        Ok(HostExit::admit(claim, registers, states)?.with_state(arena, checkpoint))
+        Ok(HostExit::admit(claim, registers, states)?
+            .with_state(arena, checkpoint)
+            .with_index(index))
     }
 }
 

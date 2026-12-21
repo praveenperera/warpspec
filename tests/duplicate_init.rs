@@ -149,7 +149,7 @@ Keep == {keep}
             Some(register_image(package.lir().unwrap(), expected))
         }),
     };
-    let exit = run.unwrap().search().unwrap();
+    let exit = run.unwrap().search_with(&Default::default()).unwrap();
     if let SearchExit::Simulate(walk) = exit.claim().outcome() {
         assert_eq!(walk.stats.initial, generated);
     }
