@@ -134,7 +134,7 @@ Every variable needs a finite type, either from a `TypeOK`-style invariant or in
 
 ## Docs
 
-[CLI reference](docs/cli.md) · [Benchmarks and TLC parity](docs/benchmarks.md) · [TLC compatibility](docs/tlc-compatibility.md) · [Architecture](docs/architecture.md) · [TLA+ syntax](docs/syntax.md) · [PlusCal](docs/pcal.md) · [Trace conformance](docs/conform.md) · [GitHub Action](docs/github-action.md) · [Releasing](docs/releasing.md)
+[CLI reference](docs/cli.md) · [Benchmarks and TLC parity](docs/benchmarks.md) · [TLC compatibility](docs/tlc-compatibility.md) · [Architecture](docs/architecture.md) · [Formal models and proofs](formal/README.md) · [TLA+ syntax](docs/syntax.md) · [PlusCal](docs/pcal.md) · [Trace conformance](docs/conform.md) · [GitHub Action](docs/github-action.md) · [Releasing](docs/releasing.md)
 
 ## License
 
