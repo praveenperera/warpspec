@@ -563,6 +563,12 @@ impl Resolved<'_> {
     fn json(&self, output: &Output) -> Value {
         let a = self.answer;
         let mut out = output.envelope(self.result, self.code, a.prints());
+        if let Answer::Finished(r) = a
+            && let Some(sym) = &r.report.under_symmetry
+        {
+            out["symmetry_liveness"] =
+                json!({"mode":"unreduced", "sound":true, "tableau_properties":sym.tableau});
+        }
         out["cache"] = output.cache_entry();
         let setup = match a {
             Answer::Settled(r) => &r.notes,

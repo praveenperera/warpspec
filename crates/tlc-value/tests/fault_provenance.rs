@@ -17,6 +17,7 @@ fn every_fault() -> Vec<Fault> {
         Fault::assert("assert"),
         Fault::maybe_eval("maybe"),
         Fault::unsupported("unsupported"),
+        Fault::Internal("fault".into()),
     ]
 }
 
@@ -64,6 +65,7 @@ fn every_variant_maps_to_its_tlc_exception_class() {
             ),
             (FaultClass::MaybeEval, None, None),
             (FaultClass::Unsupported, None, None),
+            (FaultClass::Internal, None, None),
         ]
     );
     // the fixture covers each class exactly once, in declaration order
@@ -79,7 +81,8 @@ fn every_variant_maps_to_its_tlc_exception_class() {
             "overflow",
             "assert",
             "maybe-eval",
-            "unsupported"
+            "unsupported",
+            "fault"
         ]
     );
     assert_eq!(
@@ -110,7 +113,7 @@ fn tlc_errors_and_refusals_partition_every_fault() {
     );
     assert_eq!(
         refusals.iter().map(Fault::message).collect::<Vec<_>>(),
-        ["maybe", "unsupported"]
+        ["maybe", "unsupported", "fault"]
     );
     for f in every_fault() {
         assert_ne!(f.is_tlc_error(), f.is_refusal(), "{f:?}");
@@ -172,6 +175,7 @@ fn demote_module_and_sourced_keep_the_message() {
             FaultClass::Assert,
             FaultClass::MaybeEval,
             FaultClass::Unsupported,
+            FaultClass::Internal,
         ]
     );
     let sourced: Vec<FaultClass> = every_fault()
@@ -189,6 +193,7 @@ fn demote_module_and_sourced_keep_the_message() {
             FaultClass::Assert,
             FaultClass::MaybeEval,
             FaultClass::Unsupported,
+            FaultClass::Internal,
         ]
     );
 }
@@ -282,7 +287,7 @@ fn into_marked_is_lossless_or_refuses() {
     // they would parse back as core and module errors
     assert_eq!(
         encoded,
-        [true, false, false, true, false, false, false, true]
+        [true, false, false, true, false, false, false, true, false]
     );
     assert_eq!(
         Fault::integer_overflow("x * y").into_marked(),

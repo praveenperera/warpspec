@@ -68,9 +68,9 @@ impl StartupFail {
         match self {
             Self::Stop(s) => Err(s),
             Self::ActionSplit(message) => Ok(Verdict::SpecError { message }),
-            Self::SubscriptCycle => Ok(Verdict::SpecError {
-                message: TableauError::STACK_OVERFLOW.into(),
-            }),
+            Self::SubscriptCycle => Err(Stop::Unsupported(
+                "cyclic action subscript in the specification".into(),
+            )),
             Self::Temporal { property, error } => Ok(Verdict::TemporalError {
                 property,
                 failure: error,
@@ -381,7 +381,6 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
         Some(e) => permutations(m, e).map_err(stop)?,
         None => Vec::new(),
     };
-    // under a SYMMETRY without VIEW a cycle of orbits need not be one of any behavior, so
     let exec = crate::uses::ExecutionPlan::new(prog, &props);
     Ok(Begun::Searching(Box::new(Started {
         init,

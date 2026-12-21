@@ -1031,7 +1031,6 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
             !args.trace.no_trace,
             args.deadlock::<P>(),
             &spill,
-            args.symmetry_liveness,
             &mut tot,
         );
         bound = Bound {
@@ -1648,7 +1647,6 @@ mod tests {
             no_deadlock: false,
             fp128: false,
             liveness_engine: Default::default(),
-            symmetry_liveness: Default::default(),
             live_caps: Default::default(),
             trace: TraceArgs {
                 trace: false,

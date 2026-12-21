@@ -235,19 +235,14 @@ fn every_kind_of_report_matches_the_schema() {
     );
     assert_eq!(aliased["alias"]["name"], "Derived");
 
-    // temporal PROPERTIES under SYMMETRY, over every state and over the orbits
-    for (flags, mode) in [
-        (&[][..], "unreduced"),
-        (&["--unsafe-symmetry-liveness"][..], "orbits"),
-    ] {
-        let sym = check(
-            &v,
-            &[&["specs/regress/SymEdges.tla", "--cpu"][..], flags].concat(),
-            if mode == "orbits" { 0 } else { 13 },
-            if mode == "orbits" { "ok" } else { "violation" },
-        );
-        assert_eq!(sym["symmetry_liveness"]["mode"], mode, "{sym:#}");
-    }
+    let sym = check(
+        &v,
+        &["specs/regress/SymEdges.tla", "--cpu"],
+        13,
+        "violation",
+    );
+    assert_eq!(sym["symmetry_liveness"]["mode"], "unreduced");
+    assert_eq!(sym["violation"]["property"], "Prop");
 
     let post = "tests/specs/tlc/Post.tla";
     let held = check(&v, &[post, "tests/specs/tlc/Post.cfg", "--cpu"], 0, "ok");
@@ -924,7 +919,6 @@ fn liveness_assert_and_spec_evaluation_match_the_schema() {
     assert_eq!(live_assert["error"]["kind"], "liveness_assert");
     assert!(live_assert["error"]["atom"].is_string(), "{live_assert:#}");
 
-    // a cyclic `[][Next]_vars` subscript emits `spec_evaluation`
     let spec_tla = dir.path().join("CyclicSubSchema.tla");
     let spec_cfg = dir.path().join("CyclicSubSchema.cfg");
     std::fs::write(
@@ -947,10 +941,10 @@ fn liveness_assert_and_spec_evaluation_match_the_schema() {
             "interp",
         ],
         &[],
-        255,
-        "error",
+        1,
+        "stopped",
     );
-    assert_eq!(spec_eval["error"]["kind"], "spec_evaluation");
+    assert_eq!(spec_eval["error"]["reason"], "unsupported");
 }
 
 #[test]

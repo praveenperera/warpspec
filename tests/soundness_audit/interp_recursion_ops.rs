@@ -45,7 +45,7 @@ CONSTANT
         cfg,
         &[("Base", base)],
         Verdict::Refused,
-        Verdict::Error(255),
+        Verdict::Refused,
     );
 }
 

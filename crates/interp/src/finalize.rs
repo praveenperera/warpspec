@@ -600,6 +600,7 @@ impl Finalizers {
                 },
                 // what follows is TLC's only if this one held, which is not known; a deadline
                 // that passed stops the check for its limit instead
+                Err(f @ Fault::Internal(_)) => return Err(f),
                 Err(f) if f.is_refusal() && !m.expired() => {
                     out.push(outcome(PostconditionHeld::Refused(f.message().to_string())));
                     break;

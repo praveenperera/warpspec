@@ -167,22 +167,15 @@ impl TraceExpandError for String {}
 impl TraceExpandError for &str {}
 
 impl DeviceStop {
-    /// The stop as the canonical claim of a run with no answer: an internal stop for a device
-    /// or driver failure, and a refusal for evidence the run cannot establish
+    /// A damaged search cannot produce a retryable claim
     pub fn claim(&self, request: &DeviceRequest<'_>) -> Result<ExitClaim, ClaimError> {
         let text = self
             .to_string()
             .try_into()
             .map_err(|_| ClaimError::Evidence)?;
-        let reason = match self {
-            Self::Device(_) | Self::Load(_) | Self::Memory(_) | Self::Driver(_) => {
-                ClaimStop::Internal { message: text }
-            }
-            Self::Lowering(_)
-            | Self::Metadata(_)
-            | Self::Request(_)
-            | Self::Evidence(_)
-            | Self::Claim(_) => ClaimStop::Refusal { reason: text },
+        let reason = match self.decline_blocker() {
+            Some(_) => ClaimStop::Refusal { reason: text },
+            None => ClaimStop::Internal { message: text },
         };
         ExitClaim::new(
             request.claim().clone(),
@@ -197,28 +190,28 @@ impl DeviceStop {
     /// automatic mode may retry on the CPU because GPU runs have no effects) from mid-run
     /// driver failures, metadata corruption, request mismatches, or contradictory evidence
     /// (which must stop in both forced and automatic modes)
-    pub fn into_decline_blocker(self) -> Result<warpspec_lir::Blocker, Self> {
+    pub fn decline_blocker(&self) -> Option<warpspec_lir::Blocker> {
         use warpspec_lir::gpu::Kind;
         match self {
-            Self::Lowering(b) => Ok(*b),
-            Self::Device(m) => Ok(cpu_blocker(Kind::Device, m)),
-            Self::Load(m) => Ok(cpu_blocker(Kind::KernelCompile, m)),
-            Self::Memory(m) => Ok(cpu_blocker(Kind::Capacity, m)),
+            Self::Lowering(b) => Some((**b).clone()),
+            Self::Device(m) => Some(cpu_blocker(Kind::Device, m)),
+            Self::Load(m) => Some(cpu_blocker(Kind::KernelCompile, m)),
+            Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
             Self::Request(Mismatch::Liveness) => {
-                Ok(cpu_blocker(Kind::Liveness, Mismatch::Liveness))
+                Some(cpu_blocker(Kind::Liveness, Mismatch::Liveness))
             }
-            Self::Metadata(Metadata::Checks(checks)) => Ok(checks.into_blocker("GPU")),
+            Self::Metadata(Metadata::Checks(checks)) => Some(checks.blocker("GPU")),
             // known outcomes the GPU's evidence format does not carry: the GPU model has no
             // effects, so automatic mode can fall back to the CPU safely
             Self::Evidence(
                 e @ (Evidence::InitView
                 | Evidence::UnraisedInvariant(_)
                 | Evidence::PrunedProperty(_)),
-            ) => Ok(cpu_blocker(Kind::UnsupportedConstruct, e)),
+            ) => Some(cpu_blocker(Kind::UnsupportedConstruct, e)),
             Self::Evidence(e @ Evidence::OrderedRecord(err)) if err.is_unsupported() => {
-                Ok(cpu_blocker(Kind::UnsupportedConstruct, e))
+                Some(cpu_blocker(Kind::UnsupportedConstruct, e))
             }
-            other @ (Self::Driver(_)
+            Self::Driver(_)
             | Self::Claim(_)
             | Self::Evidence(
                 Evidence::DisplayOnly
@@ -250,7 +243,7 @@ impl DeviceStop {
                 | Mismatch::Package
                 | Mismatch::Model
                 | Mismatch::Unbound,
-            )) => Err(other),
+            ) => None,
         }
     }
 

@@ -1266,10 +1266,16 @@ P == (p = b) /\\ []<>(p = b)
     let cfg = "CONSTANTS a = a\n          b = b\nINIT Init\nNEXT Next\nSYMMETRY Sym\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
     let spill_dir = tempfile::tempdir().expect("spill dir");
     let spill = arg(spill_dir.path());
-    for b in BACKENDS {
-        // the liveness pass keeps its own graph, so it takes --spill but refuses --compact
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        // the forced compilers and spill storage cannot run this temporal check
         for extra in [&[][..], &["--spill", spill]] {
             let (code, v) = check(dir.path(), "LivenessTrace", tla, cfg, b, extra);
+            if !extra.is_empty() || matches!(b, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{b} {extra:?}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+                assert!(v["stats"].is_null() && v["trace"].is_null());
+                continue;
+            }
             assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
             assert_eq!(
                 v["violation"]["property"],

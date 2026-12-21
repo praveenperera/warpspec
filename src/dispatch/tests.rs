@@ -99,3 +99,38 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
     )
     .unwrap();
 }
+
+#[test]
+fn internal_failures_cannot_enter_the_retry_policy() {
+    assert!(matches!(
+        lower_decline(LowerError::Internal("invalid layout".into())),
+        Err(Stop::Fault(m)) if m.contains("invalid layout")
+    ));
+    for engine in [Engine::Jit, Engine::Rustc] {
+        let internal = ClaimStop::Internal {
+            message: "missing walk".to_owned().try_into().unwrap(),
+        };
+        assert!(
+            matches!(claim_decline(engine, &internal), Err(Stop::Fault(m)) if m == "missing walk")
+        );
+        let unsupported = ClaimStop::Refusal {
+            reason: "no temporal support".to_owned().try_into().unwrap(),
+        };
+        assert!(matches!(
+            claim_decline(engine, &unsupported),
+            Ok(Retry::Unsupported(_))
+        ));
+        let capacity = ClaimStop::Capacity {
+            limit: warpspec_abi::CapacityKind::TableFull,
+        };
+        assert!(matches!(
+            claim_decline(engine, &capacity),
+            Ok(Retry::Limit(_))
+        ));
+    }
+    assert!(matches!(Run::from(JitError::Probe), Run::Failed(_)));
+    assert!(matches!(
+        Run::from(rustc::Refused::Request("model name")),
+        Run::Failed(_)
+    ));
+}

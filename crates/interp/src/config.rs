@@ -73,7 +73,7 @@ impl AdmittedStack {
                 .spawn_scoped(scope, move || work(bytes));
             match worker {
                 Ok(h) => h.join().unwrap_or_else(|_| {
-                    Err(stop(Stop::Unsupported(format!(
+                    Err(stop(Stop::Fault(format!(
                         "the interpreter panicked on {name}, which is a bug in it"
                     ))))
                 }),

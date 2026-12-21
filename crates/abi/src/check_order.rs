@@ -32,6 +32,28 @@ use crate::packed::{
     decode_pruned_code,
 };
 
+/// Which graph can establish a temporal verdict
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemporalGraph {
+    /// Record the safety graph directly, including a configured VIEW
+    Direct,
+    /// Keep reduced safety counts but record a separate graph of concrete states
+    FullStates,
+}
+
+impl TemporalGraph {
+    /// Dropping symmetry while keeping a VIEW does not recover the concrete graph
+    pub fn select(symmetry: bool, view: bool) -> Result<Self, &'static str> {
+        match (symmetry, view) {
+            (false, _) => Ok(Self::Direct),
+            (true, false) => Ok(Self::FullStates),
+            (true, true) => Err(
+                "temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked unreduced while keeping VIEW; use --skip-liveness for safety only",
+            ),
+        }
+    }
+}
+
 /// One kind of failure accumulated under `--continue`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ContinueFailure {

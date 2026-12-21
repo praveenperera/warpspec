@@ -51,6 +51,11 @@ impl ChecksRefusal {
 
     /// Convert this refusal into its typed GPU blocker with no wildcard fallback
     pub fn into_blocker(self, backend: &str) -> crate::gpu::Blocker {
+        self.blocker(backend)
+    }
+
+    /// Describe the blocker without consuming the reported device failure
+    pub fn blocker(&self, backend: &str) -> crate::gpu::Blocker {
         let reason = self.reason(backend);
         match self {
             Self::Init(_) | Self::DroppedChecks => crate::gpu::Blocker::construct(backend, reason),

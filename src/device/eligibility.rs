@@ -14,7 +14,6 @@ use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{SearchExit, Stop as ClaimStop};
 use warpspec_gen::pipeline::{
     self, CheckKind, CompileOptions, CompileRequest, CompileTarget, DeclineReason,
-    lower::LowerError,
 };
 use warpspec_interp::{
     BoundClaim, CompiledRegisters, CompiledSeenStates, ReadyRun, Recorded, Stop,
@@ -362,9 +361,11 @@ fn attempt<'a>(
     }
     let package = match pipeline::compile(&input, opts) {
         Ok(package) => package,
-        Err(LowerError::Declined(reason)) => return Attempt::Declined(compile_error(reason)),
-        Err(LowerError::Internal(error)) => {
-            return Attempt::Damaged(format!("compiler defect: {error}"));
+        Err(error) => {
+            return match super::lower_decline(error) {
+                Ok(reason) => Attempt::Declined(compile_error(reason)),
+                Err(stop) => Attempt::Damaged(stop.message().into_owned()),
+            };
         }
     };
     let Some(model) = package.lir() else {
@@ -379,7 +380,7 @@ fn attempt<'a>(
 
     let request = match ready.packed_request(&bound, &package) {
         Ok(req) => req,
-        Err(e) => return Attempt::Declined(unsupported(e.message())),
+        Err(e) => return Attempt::Damaged(e.message().into_owned()),
     };
     let started = Instant::now();
     let session = match target {
@@ -429,9 +430,9 @@ fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
 }
 
 fn classify_device_stop<T>(error: DeviceStop) -> Attempt<T> {
-    match error.into_decline_blocker() {
-        Ok(b) => Attempt::Declined(b),
-        Err(damaged) => Attempt::Damaged(damaged.to_string()),
+    match error.decline_blocker() {
+        Some(b) => Attempt::Declined(b),
+        None => Attempt::Damaged(error.to_string()),
     }
 }
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Temporal checks under `SYMMETRY` use the full graph and keep reduced safety counts. The former orbit-check option is a usage error. With `VIEW` as well, use `--skip-liveness` for safety alone. The JSON `symmetry_liveness` object no longer lists unsafe alternatives.
+- Internal failures stop with `error.reason: "fault"` and exit 1 without retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.
+
 ## [0.5.0] - 2026-12-13
 
 ### Model support
@@ -107,7 +112,7 @@ warpspec now ships as a single `warpspec` binary with the `tla-gpu-gen` generato
 - `warpspec doctor` reports whether this machine can check specs, and `warpspec cache status|clean|prune` manages the cache.
 - `warpspec check` shows a long search's progress on stderr (`--quiet` turns it off). `--json` reports carry a `schema_version`, with a JSON Schema in [docs/schema/check-v1.json](docs/schema/check-v1.json).
 - `warpspec check --dump-states`, `--dump-trace-json`, `--dump-trace-tla` and `--diff-trace`, and `warpspec tlc -dump`, `-dumpTrace`, `-coverage` and `-difftrace`, write TLC's formats. `warpspec tlc` also takes `-postCondition`, `-userFile`, `-view`, `-fp` and `-maxSetSize`.
-- `--tlc-ints` uses TLC's 32-bit integers and reports overflow as TLC does. `--unsafe-symmetry-liveness` checks liveness over the symmetry-reduced graph, as TLC does. `--simulate` checks the cfg's `PROPERTIES` on each behavior, and `--replay N` walks only behavior `N` of a seeded run.
+- `--tlc-ints` uses TLC's 32-bit integers and reports overflow as TLC does. `--simulate` checks the cfg's `PROPERTIES` on each behavior, and `--replay N` walks only behavior `N` of a seeded run.
 - `warpspec check` widens the state layout and checks again when a value outgrows its encoding: integers up to 32 bits (`--int-bits`), sequences past 128 bits (`--seq-words`, [#26](https://github.com/praveenperera/warpspec/issues/26)) and one element past a CONSTRAINT's length cap (`--seq-cap-room`). `--no-auto-widen` turns it off.
 - A GitHub Action installs warpspec and can run it. See [docs/github-action.md](docs/github-action.md). A Homebrew formula template is in `packaging/homebrew/`; the tap is not published yet.
 - `cargo xtask verify tlc-suite` runs TLC's own test models against warpspec, and `cargo xtask fuzz` plugs warpspec into [FuzzTLA](https://github.com/tlaplus/model-checker-hardening).

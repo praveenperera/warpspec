@@ -142,36 +142,12 @@
     },
     "symmetry_liveness": {
       "type": "object",
-      "description": "How the liveness pass decides the temporal PROPERTIES of a cfg with a SYMMETRY; present only for such a check",
-      "required": ["mode", "requested", "sound", "tableau_properties", "reason", "alternatives"],
+      "description": "Temporal checks use the full state graph. Safety checks and counts use the reduced graph.",
+      "required": ["mode", "sound", "tableau_properties"],
       "properties": {
-        "mode": {
-          "enum": ["unreduced", "orbits"],
-          "description": "unreduced: over every state, after a search by orbits that gives the counts and safety verdicts, so the verdict and counterexample are the spec's without SYMMETRY; orbits: over the symmetry-reduced graph, as TLC checks them (--unsafe-symmetry-liveness), which can miss a violation or report a behavior the spec does not have"
-        },
-        "requested": {
-          "enum": ["unreduced", "orbits"],
-          "description": "The mode the command line asked for; orbits runs as unreduced when a PROPERTY needs a tableau"
-        },
-        "sound": { "type": "boolean", "description": "Whether the verdict is the spec's without SYMMETRY (mode unreduced)" },
-        "tableau_properties": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "The PROPERTIES that need a tableau, which TLC checks over the concrete states of each orbit in its own search order, so they keep the check over every state"
-        },
-        "reason": { "type": "string", "description": "Why the pass runs in this mode, the note printed on stderr" },
-        "alternatives": {
-          "type": "array",
-          "description": "The flags that change how these PROPERTIES are checked",
-          "items": {
-            "type": "object",
-            "required": ["flag", "effect"],
-            "properties": {
-              "flag": { "type": "string" },
-              "effect": { "type": "string" }
-            }
-          }
-        }
+        "mode": { "const": "unreduced" },
+        "sound": { "const": true },
+        "tableau_properties": { "type": "array", "items": { "type": "string" } }
       }
     },
     "postcondition": {

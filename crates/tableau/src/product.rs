@@ -483,35 +483,6 @@ impl Best {
     }
 }
 
-/// The shortest-stem search includes the entire last distance group
-pub struct StemLimit {
-    remaining: usize,
-    farthest: u32,
-}
-impl StemLimit {
-    /// Starts with every target outstanding
-    pub fn new(targets: usize) -> Self {
-        Self {
-            remaining: targets,
-            farthest: 0,
-        }
-    }
-    /// Records the distance of a newly settled target
-    pub fn settle(&mut self, distance: u32) {
-        self.remaining -= 1;
-        self.farthest = distance
-    }
-    /// Stops only beyond the farthest settled target
-    pub fn past(&self, distance: u32) -> bool {
-        self.remaining == 0 && distance > self.farthest
-    }
-}
-
-/// Whether a settled edge can extend a shortest stem
-pub fn tight(from: u32, to: u32, s: u32, t: u32) -> bool {
-    to == from + cost(s, t)
-}
-
 /// Ordered obligations that the walk has not yet witnessed
 pub struct Cycle<'a> {
     outstanding: Vec<Option<Need<'a>>>,
@@ -736,11 +707,6 @@ mod tests {
         best.offer(3, 0, 6, None);
         assert!(best.done(3));
         assert_eq!(best.finish(), Some((4, Some((5, 7)))));
-        let mut limit = StemLimit::new(1);
-        limit.settle(3);
-        assert!(!limit.past(3));
-        assert!(limit.past(4));
-        assert!(tight(2, 2, 1, 1));
         assert!(!improves(2, 2));
     }
 

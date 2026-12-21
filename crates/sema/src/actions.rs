@@ -319,19 +319,6 @@ pub enum Thrown<F> {
     NotBoolean,
 }
 
-impl<F> Thrown<F> {
-    /// Diagnostic for an uncaught failure while TLC constructs the next-state actions
-    pub fn message(&self, eval: impl FnOnce(&F) -> String) -> String {
-        match self {
-            Self::NotDefinition { name } => {
-                format!("java.lang.ClassCastException: {name} is not an operator definition")
-            }
-            Self::NotBoolean => "The next state relation is not a boolean expression".into(),
-            Self::Eval(f) => eval(f),
-        }
-    }
-}
-
 /// One action of the split (TLC's `Action`)
 #[derive(Clone, Debug)]
 pub struct Action<'a, E, V, O, F> {

@@ -3846,7 +3846,7 @@ Next == y < 3 /\ x' \in {s1, s2} /\ y' = y + 1
     );
 
     // 5. Liveness under VIEW + SYMMETRY:
-    // Unreduced mode refuses cleanly; Orbits mode checks TLC's exact VIEW(min_orbit(s)) graph
+    // neither a passing nor a failing property can use the projected orbit graph
     let live_tla = r#"---- MODULE ViewSymLive ----
 EXTENDS Naturals, TLC
 CONSTANTS s1, s2
@@ -3864,45 +3864,12 @@ PropFail == <>(step = 3)
 "#;
     let live_pass_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropPass\n";
     let live_fail_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropFail\n";
-    let o_orbits = Options {
-        workers: 1,
-        symmetry_liveness: warpspec_interp::SymmetryLiveness::Orbits,
-        ..Options::default()
-    };
-    assert!(matches!(
-        check_temp("ViewSymLive", live_tla, live_pass_cfg, &o1, Limits::default()),
-        Err(Stop::Unsupported(ref m)) if m.contains("VIEW and SYMMETRY")
-    ));
-    let rp = check_temp(
-        "ViewSymLive",
-        live_tla,
-        live_pass_cfg,
-        &o_orbits,
-        Limits::default(),
-    )
-    .expect("live pass");
-    assert_eq!(rp.verdict, Verdict::Passed);
-    assert_eq!(
-        (rp.stats.distinct, rp.stats.generated, rp.stats.depth),
-        (3, 4, 3)
-    );
-    let rf = check_temp(
-        "ViewSymLive",
-        live_tla,
-        live_fail_cfg,
-        &o_orbits,
-        Limits::default(),
-    )
-    .expect("live fail");
-    assert!(
-        matches!(&rf.verdict, Verdict::LivenessViolated { property, .. } if property == "PropFail"),
-        "expected PropFail violation, got {:?}",
-        rf.verdict
-    );
-    assert_eq!(
-        (rf.stats.distinct, rf.stats.generated, rf.stats.depth),
-        (3, 4, 3)
-    );
+    for cfg in [live_pass_cfg, live_fail_cfg] {
+        assert!(matches!(
+            check_temp("ViewSymLive", live_tla, cfg, &o1, Limits::default()),
+            Err(Stop::Unsupported(_))
+        ));
+    }
 
     // 5b. Asymmetric Next where TLC's VIEW+SYMMETRY graph aliases (s2, 0) to (s1, 0) and passes:
     let f5_tla = r#"---- MODULE ViewSymLiveAlias ----
@@ -3920,16 +3887,10 @@ Prop == <>[](phase = 0)
 ====
 "#;
     let f5_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES Prop\n";
-    let r_f5 = check_temp(
-        "ViewSymLiveAlias",
-        f5_tla,
-        f5_cfg,
-        &o_orbits,
-        Limits::default(),
-    )
-    .expect("f5 orbits");
-    assert_eq!(r_f5.verdict, Verdict::Passed);
-    assert_eq!((r_f5.stats.distinct, r_f5.stats.generated), (1, 2));
+    assert!(matches!(
+        check_temp("ViewSymLiveAlias", f5_tla, f5_cfg, &o1, Limits::default()),
+        Err(Stop::Unsupported(_))
+    ));
 
     // 6. Parallel >32 initial states under VIEW + SYMMETRY (single moving tuple variable `st`)
     let par_tla = r#"---- MODULE ViewSymPar ----

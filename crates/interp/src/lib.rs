@@ -95,10 +95,7 @@ pub use finalize::{
 };
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
 pub use load::SpecLoc;
-pub use load::{
-    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, FingerprintSource, Options,
-    SymmetryLiveness,
-};
+pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, FingerprintSource, Options};
 pub use render::ShownState;
 pub use run::{
     BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind, Phase,

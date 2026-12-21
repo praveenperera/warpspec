@@ -25,7 +25,7 @@ use crate::eval::{
     Binding, Closure, Ctx, Defer, Deferral, Effects, Env, LetFrom, Machine, let_frame, lookup, push,
 };
 use crate::level::{Level, Outer};
-use crate::load::{PropPart, SymmetryLiveness};
+use crate::load::PropPart;
 use crate::startup::StartupFail;
 use crate::value::Value;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, Temporal};
@@ -772,7 +772,6 @@ impl<'p> Plan<'p> {
         m: &Machine<'p>,
         temporal: &[ScopedTemporal<'p>],
     ) -> Result<Option<Self>, PlanError> {
-        let prog = m.prog;
         let Some(plan) = Self::build(m, temporal)? else {
             // ModelChecker alone rejects zero solutions when liveness was enabled
             return if temporal.is_empty() {
@@ -781,21 +780,6 @@ impl<'p> Plan<'p> {
                 Err(PlanError::Fault(tautology()))
             };
         };
-        // over every state the checks are the spec's without SYMMETRY, which the search makes
-        // once a search by orbits has given the counts and the safety verdicts; over the
-        // orbits without a VIEW, only a check needing no tableau is, and only the compiled
-        // pipeline checks that graph (with a VIEW, tier 0 checks TLC's VIEW(min_orbit(s))
-        // graph directly under `SymmetryLiveness::Orbits`)
-        if prog.plan.view.is_none()
-            && prog.plan.symmetry.is_some()
-            && prog.symmetry_liveness == SymmetryLiveness::Orbits
-            && plan.tableau_props.is_empty()
-        {
-            return Err(PlanError::Fault(refuse(
-                "temporal PROPERTIES under a SYMMETRY checked over its orbits, as TLC \
-                 checks them, which the compiled pipeline does",
-            )));
-        }
         Ok(Some(plan))
     }
 }

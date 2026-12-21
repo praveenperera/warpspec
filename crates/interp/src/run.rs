@@ -394,9 +394,9 @@ where
         move |stack| {
             let prog = load(spec, cfg, &options, mode)?;
             let host = host_of(grant);
-            let out = begin(&prog, &host, limits, stack, run);
+            let out = begin(&prog, &host, limits, stack, run)?;
             prog.interner.check_order().map_err(Stop::Unsupported)?;
-            out
+            Ok(out)
         },
         |stop| stop,
     )
@@ -666,7 +666,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     fn rejected(&self) -> Stop {
         after_startup(
             &self.m,
-            Stop::Unsupported("compiled search lacks matching run evidence".into()),
+            Stop::Fault("compiled search lacks matching run evidence".into()),
         )
     }
 
@@ -1119,7 +1119,7 @@ mod tests {
                 assert_eq!(outcomes.len(), 1);
                 assert_eq!(outcomes[0].held, PostconditionHeld::True);
             } else {
-                assert!(matches!(result, Err(Stop::Unsupported(_))));
+                assert!(matches!(result, Err(Stop::Fault(_))));
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -1265,7 +1265,8 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                     } else {
                         BfsExit::ExpansionFailure(ExpansionExit { history, failure })
                     };
-                    let claim = ExitClaim::new(request, SearchExit::Bfs(outcome)).unwrap();
+                    let claim = ExitClaim::new(request, SearchExit::Bfs(outcome))
+                        .map_err(|e| Stop::Fault(e.to_string()))?;
                     let tree = &input.startup.tree;
                     // a second projection's values live in a store of their own
                     let other = snapshot
@@ -1310,7 +1311,7 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                 );
             } else {
                 assert!(
-                    matches!(result, Err(Stop::Unsupported(_))),
+                    matches!(result, Err(Stop::Fault(_))),
                     "{change}: {result:?}"
                 );
             }

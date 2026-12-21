@@ -93,7 +93,8 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
             // error it cannot place yet: it is asked again later, where TLC asks it
             Err(Fault::EffectRequired | Fault::Unsupported(_) | Fault::MaybeEval(_)) => return,
             Err(
-                f @ (Fault::Eval(_)
+                f @ (Fault::Internal(_)
+                | Fault::Eval(_)
                 | Fault::Method(_)
                 | Fault::Sourced(_)
                 | Fault::Undefined(_)

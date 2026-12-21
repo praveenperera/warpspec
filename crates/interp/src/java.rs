@@ -842,7 +842,8 @@ impl<'p> Machine<'p> {
                 .map_err(|why| {
                     Fault::unsupported(format!("{} writes {shown}, {why}", op.name()))
                 })?;
-                return result.ok_or_else(|| Fault::unsupported("missing startup write permit"))?;
+                return result
+                    .ok_or_else(|| Fault::Internal("missing startup write permit".into()))?;
             }
             WriteGrant::Held(by) => by,
         };
@@ -1365,7 +1366,7 @@ impl<'p> Machine<'p> {
                 return Err(Fault::eval(writer.unopened(path, Unopened::NoParent)));
             }
             let r = granted.write_bytes(&p, data, write_mode(writer), writer.creates_parents());
-            r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
+            r.map_err(|e| Fault::Internal(format!("{short}: {}: {e}", p.display())))
         })
     }
 }

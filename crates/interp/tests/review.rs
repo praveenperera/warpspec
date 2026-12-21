@@ -2054,21 +2054,15 @@ fn run_inline(
 
 #[test]
 fn cyclic_subscript_lazy_rec_fn_temporal_next_prefix_ops_and_let_instance() {
-    // 1. Cyclic [][Next]_vars subscript -> SpecError (TLC exit 255, no states)
+    // 1. Cyclic [][Next]_vars subscript -> refusal (TLC exit 255, no states)
     let r = run_inline(
         "cyclic-sub",
         "CyclicSub",
         "---- MODULE CyclicSub ----\nVARIABLE x, z\nvars == <<x>>\nReDefVars == <<vars, z>>\nInit == x = 0 /\\ z = 0\nNext == x' = x /\\ z' = z\nSpec == Init /\\ [][Next]_vars\n====\n",
         "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
         &[],
-    )
-    .expect("cyclic subscript returns SpecError");
-    assert!(
-        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
-        "{:?}",
-        r.verdict
     );
-    assert_eq!((r.stats.distinct, r.stats.generated), (0, 0));
+    assert!(matches!(r, Err(Stop::Unsupported(_))));
 
     // 2. Recursive function with a divergent unused entry: DOMAIN and applied terminating key
     // both succeed lazily without forcing the divergent entry (matching TLC OPCODE_rfs)
@@ -2187,13 +2181,8 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         "---- MODULE SubBeforeFalse ----\nVARIABLE x\nvars == <<x>>\nReDefVars == vars\nFlag == FALSE\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_vars /\\ Flag\n====\n",
         "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
         &[],
-    )
-    .expect("box before FALSE hits cyclic subscript first");
-    assert!(
-        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
-        "expected StackOverflowError, got {:?}",
-        r.verdict
     );
+    assert!(matches!(r, Err(Stop::Unsupported(_))));
 
     let r = run_inline(
         "false-before-sub",
@@ -2214,13 +2203,8 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         "---- MODULE HoSubCycle ----\nVARIABLE x\nApply(Op(_), v) == Op(v)\nRECURSIVE Rec(_)\nRec(v) == Rec(v)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(Apply(Rec, x))\n====\n",
         "SPECIFICATION Spec\n",
         &[],
-    )
-    .expect("higher-order operator argument cycle hits SpecError");
-    assert!(
-        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
-        "expected StackOverflowError, got {:?}",
-        r.verdict
     );
+    assert!(matches!(r, Err(Stop::Unsupported(_))));
 
     // Effectful WITH substitution in a LET INSTANCE is refused rather than sharing one LET cache
     // across separate instantiated definitions (where TLC runs one SubstInNode per definition)
@@ -2299,13 +2283,8 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         "---- MODULE HoLoopSub ----\nVARIABLE x\nId(t) == t\nRECURSIVE Loop(_, _)\nLoop(Op(_), t) == Loop(Op, t)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(Loop(Id, x))\n====\n",
         "SPECIFICATION Spec\n",
         &[],
-    )
-    .expect("cyclic higher-order subscript with identical op arg hits SpecError");
-    assert!(
-        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
-        "expected StackOverflowError, got {:?}",
-        r.verdict
     );
+    assert!(matches!(r, Err(Stop::Unsupported(_))));
 }
 
 fn check_inline(name: &str, tla: &str, cfg_src: &str, opts: &Options) -> Result<Report, Stop> {

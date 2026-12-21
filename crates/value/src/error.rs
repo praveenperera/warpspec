@@ -142,11 +142,13 @@ pub enum FaultClass {
     MaybeEval,
     /// [`Fault::Unsupported`]: a construct the engine does not decide.
     Unsupported,
+    /// An internal failure that cannot be retried as a model refusal
+    Internal,
 }
 
 impl FaultClass {
     /// Every class, in declaration order.
-    pub const ALL: [FaultClass; 8] = [
+    pub const ALL: [FaultClass; 9] = [
         Self::Core,
         Self::Sourced,
         Self::Undefined,
@@ -155,6 +157,7 @@ impl FaultClass {
         Self::Assert,
         Self::MaybeEval,
         Self::Unsupported,
+        Self::Internal,
     ];
 
     /// The class's name, as reports and tests spell it.
@@ -167,6 +170,7 @@ impl FaultClass {
             Self::Overflow => "overflow",
             Self::Assert => "assert",
             Self::MaybeEval => "maybe-eval",
+            Self::Internal => "fault",
             Self::Unsupported => "unsupported",
         }
     }
@@ -191,7 +195,7 @@ impl FaultClass {
             // `TLC.Assert` throws `EvalException(2132)`; `Integers` throws its overflow as
             // `EvalException(2178)`
             Self::Module | Self::Overflow | Self::Assert => Some(TlcException::Eval),
-            Self::MaybeEval | Self::Unsupported => None,
+            Self::MaybeEval | Self::Unsupported | Self::Internal => None,
         }
     }
 
@@ -201,7 +205,7 @@ impl FaultClass {
             Self::Core | Self::Sourced | Self::Undefined => Some(EvalErrorKind::Core),
             Self::Module | Self::Overflow => Some(EvalErrorKind::Module),
             Self::Assert => Some(EvalErrorKind::Assert),
-            Self::MaybeEval | Self::Unsupported => None,
+            Self::MaybeEval | Self::Unsupported | Self::Internal => None,
         }
     }
 }
@@ -264,6 +268,8 @@ pub enum Fault {
     MaybeEval(String),
     /// The evaluator does not decide this, so it gives no answer rather than a guess.
     Unsupported(String),
+    /// An internal failure that cannot be retried as a model refusal
+    Internal(String),
     /// A pure probe cannot perform the requested effect
     EffectRequired,
 }
@@ -372,6 +378,8 @@ pub enum Refusal {
     MaybeEval(String),
     /// A held [`Fault::Unsupported`].
     Unsupported(String),
+    /// An internal failure that cannot be retried as a model refusal
+    Internal(String),
     /// A pure probe cannot perform the requested effect
     EffectRequired,
 }
@@ -380,6 +388,7 @@ impl Refusal {
     /// The class of the refusal held, which is never a TLC error.
     pub fn class(&self) -> FaultClass {
         match self {
+            Self::Internal(_) => FaultClass::Internal,
             Self::MaybeEval(_) => FaultClass::MaybeEval,
             Self::EffectRequired | Self::Unsupported(_) => FaultClass::Unsupported,
         }
@@ -389,13 +398,14 @@ impl Refusal {
     pub fn message(&self) -> &str {
         match self {
             Self::EffectRequired => EFFECT_REQUIRED,
-            Self::MaybeEval(m) | Self::Unsupported(m) => m,
+            Self::Internal(m) | Self::MaybeEval(m) | Self::Unsupported(m) => m,
         }
     }
 
     /// The underlying [`Fault`], without copying its message.
     pub fn into_fault(self) -> Fault {
         match self {
+            Self::Internal(m) => Fault::Internal(m),
             Self::MaybeEval(m) => Fault::MaybeEval(m),
             Self::EffectRequired => Fault::EffectRequired,
             Self::Unsupported(m) => Fault::Unsupported(m),
@@ -503,6 +513,7 @@ impl Fault {
             }
             Fault::Overflow(_) => FaultClass::Overflow,
             Fault::Assert(_) => FaultClass::Assert,
+            Fault::Internal(_) => FaultClass::Internal,
             Fault::MaybeEval(_) => FaultClass::MaybeEval,
             Fault::EffectRequired | Fault::Unsupported(_) => FaultClass::Unsupported,
         }
@@ -547,6 +558,7 @@ impl Fault {
             Fault::EmptySequence(m) => Ok(TlcError::EmptySequence(m)),
             Fault::Overflow(m) => Ok(TlcError::Overflow(m)),
             Fault::Assert(m) => Ok(TlcError::Assert(m)),
+            Fault::Internal(m) => Err(Refusal::Internal(m)),
             Fault::MaybeEval(m) => Err(Refusal::MaybeEval(m)),
             Fault::EffectRequired => Err(Refusal::EffectRequired),
             Fault::Unsupported(m) => Err(Refusal::Unsupported(m)),
@@ -586,7 +598,7 @@ impl Fault {
         let s = match &self {
             Fault::Eval(m) | Fault::Method(m) | Fault::Undefined(m) => eval_error(m.clone()),
             Fault::Module(m) | Fault::Overflow(m) => module_error(m.clone()),
-            Fault::EffectRequired => return Err(self),
+            Fault::Internal(_) | Fault::EffectRequired => return Err(self),
             Fault::Unsupported(m) => m.clone(),
             Fault::Arithmetic(..)
             | Fault::EmptySequence(_)
@@ -616,6 +628,7 @@ impl Fault {
             | Fault::Overflow(m)
             | Fault::Assert(m)
             | Fault::MaybeEval(m)
+            | Fault::Internal(m)
             | Fault::Unsupported(m) => m,
             Fault::EffectRequired => EFFECT_REQUIRED,
         }
@@ -635,6 +648,7 @@ impl fmt::Display for Fault {
             | Fault::Overflow(m)
             | Fault::Assert(m) => f.write_str(m),
             Fault::EffectRequired => f.write_str(EFFECT_REQUIRED),
+            Fault::Internal(m) => write!(f, "internal error: {m}"),
             Fault::MaybeEval(m) | Fault::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
@@ -679,6 +693,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EffectRequired => f.write_str(EFFECT_REQUIRED),
+            Self::Internal(m) => write!(f, "internal error: {m}"),
             Self::MaybeEval(m) | Self::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }

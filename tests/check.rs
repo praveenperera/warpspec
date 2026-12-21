@@ -6674,8 +6674,6 @@ fn action_trace(v: &serde_json::Value) -> Vec<&str> {
 /// checked over every state, reaching the verdict and lasso the spec has without SYMMETRY
 #[test]
 fn symmetry_nested_values_and_liveness_match_tlc() {
-    const NOTE: &str = "the liveness check searches every state, not one per symmetry class";
-    let notes = |v: &Value| v["notes"].to_string();
     let check = |spec: &str, cfg: &str| {
         run(&[
             "check",
@@ -6696,7 +6694,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             "--json",
         ])
     };
-    // TLC's counts, on each CPU backend, the zero-rustc ones lowering `canon`'s tables
+    // TLC counts under automatic and explicit interpreter selection
     for (spec, want) in [
         ("SymSeqRec", (62, 131, 10)),
         ("SymNested", (1648, 4074, 18)),
@@ -6708,7 +6706,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         ("SymSingleton", (3, 5, 2)),
         ("SymEmptySeq", (1, 4, 1)),
     ] {
-        for backend in ["jit", "rustc"] {
+        for backend in ["interp", "auto"] {
             let o = run(&[
                 "check",
                 &format!("specs/regress/{spec}.tla"),
@@ -6720,7 +6718,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             ]);
             let v = json(&o);
             assert_eq!(o.status.code(), Some(0), "{spec} {backend}: {v}");
-            assert_eq!(v["cpu_backend"], backend, "{spec}: {v}");
+            assert_eq!(v["cpu_backend"], "interp", "{spec}: {v}");
             assert_eq!(counts(&v), want, "{spec} {backend}");
         }
     }
@@ -6730,7 +6728,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     assert_eq!(safety.status.code(), Some(0), "{}", stdout(&safety));
     let v = json(&safety);
     assert_eq!(counts(&v), (9, 17, 6));
-    assert!(!notes(&v).contains(NOTE), "{v}");
+    assert!(v["symmetry_liveness"].is_null(), "{v}");
 
     // temporal PROPERTIES are checked over every state: the verdict and the lasso are the
     // spec's without SYMMETRY (TLC's under SYMMETRY differ for SymEdges, SymFairExit and
@@ -6770,11 +6768,10 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             "--json",
         ]);
         let vc = json(&concrete);
-        for backend in ["jit", "rustc"] {
+        for backend in ["interp", "auto"] {
             let sym = check_on(spec, cfg, backend);
             let vs = json(&sym);
-            assert_eq!(vs["cpu_backend"], backend, "{cfg}: {vs}");
-            assert!(notes(&vs).contains(NOTE), "{cfg} {backend}: {vs}");
+            assert_eq!(vs["cpu_backend"], "interp", "{cfg}: {vs}");
             assert_eq!(vs["symmetry_liveness"]["mode"], "unreduced", "{cfg}: {vs}");
             assert_eq!(vs["symmetry_liveness"]["sound"], true, "{cfg}: {vs}");
             match want {
@@ -6808,7 +6805,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     // In SymInitError and SymActError the initial and [][A]_v properties raise an error there,
     // so that search must not evaluate them at all
     for spec in ["SymMixed", "SymInitError", "SymActError"] {
-        for backend in ["jit", "rustc"] {
+        for backend in ["interp", "auto"] {
             let o = check_on(spec, spec, backend);
             let v = json(&o);
             assert_eq!(o.status.code(), Some(13), "{spec} {backend}: {v}");
@@ -6843,272 +6840,15 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     assert_eq!(v["lasso_trace"]["back_to"]["action"], "Flip", "{v}");
 }
 
-/// `--unsafe-symmetry-liveness` checks temporal PROPERTIES over the symmetry-reduced graph, as
-/// TLC does: each fixture whose PROPERTIES need no tableau gets TLC's verdict, TLC's unsound
-/// ones included, from a graph of the orbits alone, on each CPU backend. One that needs a
-/// tableau is still checked over every state. The default check says on stderr why it searches
-/// every state and which flags change that, and the JSON report carries the same
 #[test]
-fn unsafe_symmetry_liveness_checks_orbits_as_tlc_does() {
-    let manifest: Value = serde_json::from_str(
-        &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),
-    )
-    .expect("manifest JSON");
-    // TLC's verdict and counts for a cfg, as the manifest records them
-    let tlc = |cfg: &str| -> (String, Option<(u64, u64, u64)>) {
-        let path = format!("specs/regress/{cfg}.cfg");
-        let m = manifest["modules"]
-            .as_array()
-            .expect("the manifest's modules")
-            .iter()
-            .flat_map(|s| s["models"].as_array().into_iter().flatten())
-            .find(|m| m["path"] == path.as_str())
-            .unwrap_or_else(|| panic!("{cfg} in the manifest"));
-        let n = |k: &str| m[k].as_u64();
-        let counts = match (n("distinctStates"), n("totalStates"), n("stateDepth")) {
-            (Some(d), Some(t), Some(s)) => Some((d, t, s)),
-            _ => None,
-        };
-        (m["result"].as_str().expect("a result").to_string(), counts)
-    };
-    let check = |spec: &str, cfg: &str, backend: &str, extra: &[&str]| {
-        run(&[
-            &[
-                "check",
-                &format!("specs/regress/{spec}.tla"),
-                &format!("specs/regress/{cfg}.cfg"),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ][..],
-            extra,
-        ]
-        .concat())
-    };
-
-    // the PROPERTIES of these need no tableau, so TLC checks them over the orbits' graph
-    for (spec, cfg) in [
-        ("SymEdges", "SymEdges"),
-        ("SymFairExit", "SymFairExit"),
-        ("SymReplay", "SymReplay"),
-        ("SymTwist", "SymTwist"),
-        ("SymLive", "SymLiveFail"),
-        ("SymMutex", "SymMutexWFFreed"),
-        ("SymMutex", "SymMutexSFServed"),
-    ] {
-        let (result, want) = tlc(cfg);
-        for backend in ["jit", "rustc"] {
-            let o = check(spec, cfg, backend, &["--unsafe-symmetry-liveness"]);
-            let v = json(&o);
-            assert_eq!(v["cpu_backend"], backend, "{cfg}: {v}");
-            let sym = &v["symmetry_liveness"];
-            assert_eq!(sym["mode"], "orbits", "{cfg} {backend}: {v}");
-            assert_eq!(sym["sound"], false, "{cfg} {backend}: {v}");
-            assert_eq!(sym["tableau_properties"], serde_json::json!([]), "{cfg}");
-            assert!(
-                sym["reason"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("unsound")),
-                "{cfg}: {sym}"
-            );
-            let live = &v["runner"]["extra"]["liveness"];
-            assert_eq!(live["symmetry"], "orbits", "{cfg} {backend}: {v}");
-            // the pass's graph holds the orbits alone, no state outside the reduced search's
-            assert_eq!(
-                live["states"], v["stats"]["distinct"],
-                "{cfg} {backend}: {v}"
-            );
-            match result.strip_prefix("liveness failure") {
-                Some(_) => {
-                    assert_eq!(o.status.code(), Some(13), "{cfg} {backend}: {v}");
-                    assert_eq!(v["violation"]["kind"], "temporal", "{cfg} {backend}: {v}");
-                    assert!(
-                        v["lasso_trace"]["cycle"]
-                            .as_array()
-                            .is_some_and(|c| !c.is_empty()),
-                        "{cfg} {backend}: {v}"
-                    );
-                }
-                None => {
-                    assert_eq!(result, "success", "{cfg}");
-                    assert_eq!(o.status.code(), Some(0), "{cfg} {backend}: {v}");
-                    assert_eq!(Some(counts(&v)), want, "{cfg} {backend}");
-                }
-            }
-        }
-    }
-
-    // a PROPERTY that needs a tableau keeps the check over every state, whose verdict is the
-    // spec's without SYMMETRY: SymMutexSFStarve holds, where TLC reports a violation
-    for (spec, cfg, prop, code) in [
-        ("SymMutex", "SymMutexSFStarve", "Starve", 0),
-        ("SymTableau", "SymTableau", "Prop", 13),
-    ] {
-        for backend in ["jit", "rustc"] {
-            let o = check(spec, cfg, backend, &["--unsafe-symmetry-liveness"]);
-            let v = json(&o);
-            assert_eq!(o.status.code(), Some(code), "{cfg} {backend}: {v}");
-            let sym = &v["symmetry_liveness"];
-            assert_eq!(sym["mode"], "unreduced", "{cfg} {backend}: {v}");
-            assert_eq!(sym["requested"], "orbits", "{cfg}: {v}");
-            assert_eq!(
-                sym["tableau_properties"],
-                serde_json::json!([prop]),
-                "{cfg}"
-            );
-            assert_eq!(
-                v["runner"]["extra"]["liveness"]["symmetry"], "unreduced",
-                "{cfg}"
-            );
-        }
-        // so the default names only the flag that changes something
-        let o = check(spec, cfg, "jit", &[]);
-        let v = json(&o);
-        let sym = &v["symmetry_liveness"];
-        assert_eq!(
-            sym["alternatives"],
-            serde_json::json!([{
-                "flag": "--skip-liveness",
-                "effect": "check safety only, leaving the liveness PROPERTIES unchecked",
-            }]),
-            "{cfg}: {v}"
-        );
-        let reason = sym["reason"].as_str().expect("a reason");
-        assert!(
-            reason.contains("need a tableau") || reason.contains("needs a tableau"),
-            "{reason}"
-        );
-        assert!(!reason.contains("--unsafe-symmetry-liveness"), "{reason}");
-    }
-
-    // the default check is sound; the note goes to stderr only for a human, and the flags it
-    // names are in the report either way
-    let human = warpspec(&["check", "specs/regress/SymFairExit.tla", "--cpu"])
-        .output()
-        .expect("run warpspec");
-    let err = String::from_utf8_lossy(&human.stderr);
-    assert_eq!(human.status.code(), Some(0), "{err}");
-    for flag in ["--unsafe-symmetry-liveness", "--skip-liveness"] {
-        assert!(
-            err.lines().any(
-                |l| l.starts_with("warpspec: note: SYMMETRY with temporal PROPERTIES")
-                    && l.contains(flag)
-            ),
-            "{err}"
-        );
-    }
-    let o = run(&["check", "specs/regress/SymFairExit.tla", "--cpu", "--json"]);
-    let v = json(&o);
-    assert!(
-        !String::from_utf8_lossy(&o.stderr).contains("note:"),
-        "{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    let flags: Vec<&str> = v["symmetry_liveness"]["alternatives"]
-        .as_array()
-        .expect("alternatives")
-        .iter()
-        .map(|a| a["flag"].as_str().expect("a flag"))
-        .collect();
-    assert_eq!(
-        flags,
-        ["--unsafe-symmetry-liveness", "--skip-liveness"],
-        "{v}"
-    );
-    // the search by states holds more than the reduced search counts
-    let live = &v["runner"]["extra"]["liveness"];
-    assert_eq!(live["symmetry"], "unreduced", "{v}");
-    assert!(
-        live["states"].as_u64() > v["stats"]["distinct"].as_u64(),
-        "{v}"
-    );
-
-    // a cfg with no temporal PROPERTY has nothing to say about it
-    let safety = run(&[
+fn orbit_liveness_flag_is_unknown() {
+    let out = run(&[
         "check",
-        "specs/regress/SymLive.tla",
-        "specs/regress/SymLiveSafety.cfg",
-        "--cpu",
-        "--json",
+        "specs/regress/SymEdges.tla",
         "--unsafe-symmetry-liveness",
     ]);
-    assert_eq!(
-        json(&safety)["symmetry_liveness"],
-        Value::Null,
-        "{}",
-        stdout(&safety)
-    );
-
-    // nor does a check that runs no liveness pass
-    for flags in [&["--build-only"][..], &["--skip-liveness"]] {
-        let args = [
-            &["check", "specs/regress/SymFairExit.tla", "--cpu", "--json"][..],
-            flags,
-        ]
-        .concat();
-        let o = run(&args);
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert_eq!(
-            json(&o)["symmetry_liveness"],
-            Value::Null,
-            "{flags:?}: {}",
-            stdout(&o)
-        );
-        assert!(!err.contains("SYMMETRY with temporal"), "{flags:?}: {err}");
-        let human = warpspec(
-            &[
-                &["check", "specs/regress/SymFairExit.tla", "--cpu"][..],
-                flags,
-            ]
-            .concat(),
-        )
-        .output()
-        .expect("run warpspec");
-        let err = String::from_utf8_lossy(&human.stderr);
-        assert!(!err.contains("SYMMETRY with temporal"), "{flags:?}: {err}");
-    }
-    // nor one whose runner refuses the run before the pass
-    let refused = run(&[
-        "check",
-        "specs/regress/SymTwist.tla",
-        "--cpu",
-        "--compact",
-        "64",
-        "--json",
-    ]);
-    let v = json(&refused);
-    assert_eq!(refused.status.code(), Some(1), "{v}");
-    assert_eq!(v["symmetry_liveness"], Value::Null, "{v}");
-
-    // a lasso through orbits whose rebuild as a behavior meets an ACTION_CONSTRAINT that is
-    // not symmetric (which TLC's rebuild ignores) still reports the violation, without a trace
-    for backend in ["jit", "rustc"] {
-        for extra in [&[][..], &["--no-trace"]] {
-            let o = run(&[
-                &[
-                    "check",
-                    "tests/specs/OrbitConstraint.tla",
-                    "--cpu",
-                    "--cpu-backend",
-                    backend,
-                    "--json",
-                    "--unsafe-symmetry-liveness",
-                ][..],
-                extra,
-            ]
-            .concat());
-            let v = json(&o);
-            assert_eq!(o.status.code(), Some(13), "{backend} {extra:?}: {v}");
-            assert_eq!(v["result"], "violation", "{backend} {extra:?}: {v}");
-            assert_eq!(
-                v["violation"]["property"], "Prop",
-                "{backend} {extra:?}: {v}"
-            );
-            assert_eq!(v["lasso_trace"], Value::Null, "{backend} {extra:?}: {v}");
-            assert_eq!(v["symmetry_liveness"]["mode"], "orbits", "{backend}: {v}");
-        }
-    }
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument"));
 }
 
 /// SYMMETRY over a sparse set, whose permuted members' keys the image sorts again, and over

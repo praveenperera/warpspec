@@ -346,8 +346,6 @@ pub struct FrozenProgram {
     /// What each operator may do beyond computing a value, which every decision that depends
     /// on it reads
     pub(crate) uses: crate::uses::Analysis,
-    /// How the temporal PROPERTIES are checked under `symmetry`
-    pub(crate) symmetry_liveness: SymmetryLiveness,
     /// TLC's `-fp` ([`Options::fp`])
     pub(crate) fp: Option<u8>,
     /// TLC's `-seed` ([`Options::seed`])
@@ -637,8 +635,6 @@ pub struct Options {
     pub counterexample: bool,
     /// Who runs the cfg's ALIAS and POSTCONDITIONs once a breadth-first check ends
     pub finalizers: FinalizerOwner,
-    /// How the temporal PROPERTIES are checked under the cfg's SYMMETRY
-    pub symmetry_liveness: SymmetryLiveness,
     /// TLC's `-fp`, the fingerprint polynomial whose hash codes order TLC's Java hash maps
     /// and `TLCGet("config").fingerprint` reports, at random where it is not given
     pub fp: Option<u8>,
@@ -664,19 +660,6 @@ pub struct Options {
     pub generate_spec_te: bool,
 }
 
-/// How the temporal PROPERTIES are checked under a SYMMETRY
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SymmetryLiveness {
-    /// Over every state, after a search by orbits that gives the counts and the safety
-    /// verdicts, so the verdict and counterexample are those of the spec without SYMMETRY, as
-    /// `warpspec check` checks them
-    #[default]
-    Unreduced,
-    /// Over the symmetry-reduced graph, as TLC checks them, where no check needs a tableau,
-    /// which the interpreter refuses; a check that needs one is still checked over every state
-    Orbits,
-}
-
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -690,7 +673,6 @@ impl Default for Options {
             max_set_size: DEFAULT_MAX_SET_SIZE,
             counterexample: false,
             finalizers: FinalizerOwner::Interpreter,
-            symmetry_liveness: SymmetryLiveness::default(),
             fp: None,
             seed: None,
             workers: 1,
@@ -4361,7 +4343,6 @@ impl<'a> Loader<'a> {
                 || !cfg.postconditions.is_empty()
                 || !cfg.possible.is_empty(),
             uses,
-            symmetry_liveness: opts.symmetry_liveness,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,
             after_assigned: opts.after_assigned,

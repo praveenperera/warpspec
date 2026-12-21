@@ -12,7 +12,7 @@ use std::{path::PathBuf, process::ExitCode, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
-    lower::LowerError, types::GenerationLimit,
+    types::GenerationLimit,
 };
 use warpspec_host::conform::{
     Match, MatchOptions,
@@ -236,6 +236,15 @@ impl Failure {
     }
 }
 
+impl From<crate::dispatch::Run> for Failure {
+    fn from(error: crate::dispatch::Run) -> Self {
+        match error {
+            crate::dispatch::Run::Declined(why) => Self::declined(why),
+            crate::dispatch::Run::Failed(why) => Self::from(Stop::Fault(why)),
+        }
+    }
+}
+
 impl From<ConformStop> for Failure {
     fn from(stop: ConformStop) -> Self {
         match stop {
@@ -253,6 +262,7 @@ impl From<Stop> for Failure {
         let kind = match s {
             // what startup printed is no part of a conformance failure
             Stop::Startup { stop, .. } => return Self::from(*stop),
+            Stop::Fault(_) => StopKind::Runner,
             Stop::Spec(_) => StopKind::Spec,
             Stop::NumberTooBig { site, .. } => match site {
                 warpspec_interp::NumeralSite::Cfg => StopKind::Config,
@@ -342,6 +352,9 @@ pub(crate) fn run(
                 out["notes"] = json!(execution.notes);
                 out["error"] =
                     json!({"kind": e.kind.as_wire(), "message": e.message, "hint": null});
+                if e.kind == StopKind::Runner {
+                    out["error"]["reason"] = json!(warpspec_abi::wire::StopDisposition::Fault);
+                }
             }
         }
         println!("{out}");
@@ -623,18 +636,20 @@ impl Execution {
         let snap = ready.snapshot().map_err(Failure::declined)?;
         let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
         let input = snap.compiler_input(request).map_err(Failure::declined)?;
-        let package = pipeline::compile(&input, flags).map_err(|e| match e {
-            LowerError::Internal(e) => Failure::runner(e),
-            LowerError::Declined(
-                d @ DeclineReason::Budget {
-                    limit: GenerationLimit::Requested(_),
-                    ..
-                },
-            ) => Stop::Limit(d.to_string()).into(),
-            LowerError::Declined(DeclineReason::ResourceLimit { stop, .. }) if cpu != Cpu::Auto => {
-                Stop::Limit(stop.to_string()).into()
+        let package = pipeline::compile(&input, flags).map_err(|e| {
+            match crate::dispatch::lower_decline(e) {
+                Err(stop) => Failure::from(stop),
+                Ok(
+                    d @ DeclineReason::Budget {
+                        limit: GenerationLimit::Requested(_),
+                        ..
+                    },
+                ) => Stop::Limit(d.to_string()).into(),
+                Ok(DeclineReason::ResourceLimit { stop, .. }) if cpu != Cpu::Auto => {
+                    Stop::Limit(stop.to_string()).into()
+                }
+                Ok(d) => Failure::declined(d),
             }
-            LowerError::Declined(d) => Failure::declined(d),
         })?;
         let model = package
             .lir()
@@ -652,12 +667,10 @@ impl Execution {
         let build = Instant::now();
         let keyed = store.and_then(|s| s.keyed(&input, flags, &package));
         if cpu == Cpu::Rustc {
-            let source = rustc::prepare(&package, &request).map_err(Failure::declined)?;
+            let source = rustc::prepare(&package, &request)
+                .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;
             self.backend = Some("rustc");
-            let built = |e: color_eyre::Report| Failure {
-                kind: StopKind::Build,
-                message: format!("{e:#}"),
-            };
+            let built = |e: color_eyre::Report| Failure::runner(format!("{e:#}"));
             let finish = |runner: &rustc::Runner| {
                 conform_child(runner, job, text)
                     .map_err(Failure::runner)
@@ -687,7 +700,7 @@ impl Execution {
             let jit = JitRun::with_image(&package, &request, || {
                 keyed.as_ref()?.image().map(|(artifact, _)| artifact)
             })
-            .map_err(Failure::declined)?;
+            .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;
             self.backend = Some("jit");
             self.build_s = build.elapsed().as_secs_f64();
             let value = jit.conform(job).map_err(Failure::runner)?;

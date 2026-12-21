@@ -1949,11 +1949,6 @@ fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
     }
 }
 
-/// Under VIEW, the first successor of `from` in `to`'s view, as TLC recovers a trace step
-pub(crate) fn first_of_view_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
-    successor_with::<P>(from, P::fp(to))
-}
-
 /// Kept state `s` as TLC prints a state
 pub(crate) fn state_text<P: Spec>(s: &P::St) -> Result<String> {
     Shown::Kept(s).text::<P>()
@@ -2301,18 +2296,6 @@ pub struct Lasso<St> {
     pub stem: Vec<St>,
     /// The states of the cycle, never empty: the last steps back to the first
     pub cycle: Vec<St>,
-    /// What the cycle's last step reaches
-    pub back: Back,
-}
-
-/// The state a lasso's cycle closes on
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Back {
-    /// Its first state
-    First,
-    /// A state with its first state's fingerprint: under SYMMETRY, one of its orbit, which TLC
-    /// still prints as going back to it
-    Orbit,
 }
 
 impl<St: AsRef<[u64]>> Lasso<St> {
@@ -2334,29 +2317,7 @@ impl<St: AsRef<[u64]>> Lasso<St> {
             stem.pop();
         }
 
-        Ok(Self { stem, cycle, back: Back::First })
-    }
-
-    /// The behavior this lasso of graph states stands for, when the graph keeps one state per
-    /// orbit, so consecutive states need not be steps of Next. As TLC rebuilds its trace, each
-    /// state after the initial one becomes the first successor of the state before it with its
-    /// fingerprint, and the cycle closes on a state of its first state's orbit
-    pub fn behavior<P: Spec<St = St>>(&self) -> Result<Self>
-    where
-        St: Copy,
-    {
-        let all: Vec<St> = self.stem.iter().chain(&self.cycle).copied().collect();
-        let mut out = Vec::with_capacity(all.len());
-        let mut cur = all[0];
-        out.push(cur);
-        for (i, next) in all.iter().enumerate().skip(1) {
-            let (_, t) = successor_with::<P>(&cur, P::fp(next)).ok_or_else(|| eyre!("no successor of lasso state {i} has the fingerprint of state {}", i + 1))?;
-            cur = t;
-            out.push(cur);
-        }
-
-        let cycle = out.split_off(self.stem.len());
-        Ok(Self { stem: out, cycle, back: Back::Orbit })
+        Ok(Self { stem, cycle })
     }
 
     /// Steps from an initial state to the first state of the cycle
@@ -2450,11 +2411,7 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
     let (first, last) = (lasso.stem.len() + 1, all.len());
     // a one-state cycle repeats that state, which TLC prints as stuttering even when an
     // action of Next leaves it unchanged
-    let back = match lasso.back {
-        // the closing step only returns to the first state's view, as TLC's `Back to state`
-        Back::First => lasso_step::<P>(&shown_states[last - 1], &lasso.cycle[0]).map(|(k, _)| k),
-        Back::Orbit => successor_with::<P>(&shown_states[last - 1], P::fp(&lasso.cycle[0])).map(|(k, _)| k),
-    };
+    let back = lasso_step::<P>(&shown_states[last - 1], &lasso.cycle[0]).map(|(k, _)| k);
     let back_to = match (lasso.cycle.len(), back) {
         (1, _) => {
             text.push_str(&format!("State {}: Stuttering\n", last + 1));

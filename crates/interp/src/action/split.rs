@@ -324,9 +324,15 @@ impl<'p> Machine<'p> {
         let actions = self.with_levels(1, None, || actions::split(&mut host, root, &None, name));
         self.splitting_actions.set(false);
         let actions = actions.map_err(|e| match e {
-            actions::SplitError::Throws(t) => {
-                SplitFailure::Startup(t.message(|f| f.message().to_string()))
-            }
+            actions::SplitError::Throws(t) => match t {
+                actions::Thrown::NotDefinition { name } => SplitFailure::Refused(
+                    Fault::unsupported(format!("action {name} is not an operator definition")),
+                ),
+                actions::Thrown::NotBoolean => SplitFailure::Startup(
+                    "The next state relation is not a boolean expression".into(),
+                ),
+                actions::Thrown::Eval(f) => SplitFailure::Startup(f.message().to_string()),
+            },
             actions::SplitError::Refused(actions::Refusal::Host(f)) => SplitFailure::Refused(f),
             _ => SplitFailure::Refused(Fault::unsupported(format!(
                 "splitting Next into TLC actions: {e:?}"
