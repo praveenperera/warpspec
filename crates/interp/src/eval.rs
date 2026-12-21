@@ -1465,6 +1465,7 @@ impl<'p> Machine<'p> {
     /// Builds a state record `[v1 |-> s[0], ...]` for `TLCExt!Trace`, unnormalized in the
     /// variables' order as TLC's `RecordValue(TLCState)` builds it
     pub(crate) fn state_record(&self, vals: &[Value]) -> R<Value> {
+        crate::render::check_width(self.prog, vals.len())?;
         let i = &self.prog.interner;
         let fields: Vec<(Atom, Value)> = self
             .prog
@@ -1631,6 +1632,14 @@ impl<'p> Machine<'p> {
         result
     }
 
+    fn located_error(&self, e: &Expr, mut reason: String) -> String {
+        if let Some(at) = self.prog.locations.get(&e.id()) {
+            reason.push('\n');
+            reason.push_str(&at.location());
+        }
+        reason
+    }
+
     fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if let Some((result, inner)) = self.recursive_entry(e, env, cx)? {
             return self.eval(result, &inner, cx);
@@ -1772,7 +1781,7 @@ impl<'p> Machine<'p> {
                 match other {
                     Some(o) => self.eval(o, env, cx),
                     None => Err(self.evaluator_fault(
-                        "Attempted to evaluate a CASE with no conditions true".into(),
+                        self.located_error(e, "Attempted to evaluate a CASE with no conditions true.".into()),
                     )),
                 }
             }
@@ -1924,10 +1933,10 @@ impl<'p> Machine<'p> {
                     match selected {
                         Some(v) => Ok(v),
                         // printing the record can fail before Tool raises the field error
-                        None => Err(self.evaluator_fault_formatting(&[&rv], format!(
-                            "Attempted to access nonexistent field '{}' of record\n{rv}",
+                        None => Err(self.evaluator_fault_formatting(&[&rv], self.located_error(e,format!(
+                            "Attempted to select nonexistent field \"{}\" from the record\n{rv}",
                             a.as_str()
-                        ))),
+                        )))),
                     }
                 } else {
                     Err(self.evaluator_fault_formatting(&[&rv], format!(
@@ -2983,9 +2992,10 @@ impl<'p> Machine<'p> {
                 }
                 match other {
                     Some(o) => self.eval_lazy_mode(o, env, cx, mode),
-                    None => Err(self.evaluator_fault(
-                        "Attempted to evaluate a CASE with no conditions true".into(),
-                    )),
+                    None => Err(self.evaluator_fault(self.located_error(
+                        e,
+                        "Attempted to evaluate a CASE with no conditions true.".into(),
+                    ))),
                 }
             }
             ExprKind::Let(g, body) => {

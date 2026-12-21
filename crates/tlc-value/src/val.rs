@@ -1807,7 +1807,7 @@ impl Value {
                 Json::Array(xs.iter().map(Value::to_json).collect())
             }
             Value::Rec(fs, _) => Json::Object(
-                fs.iter()
+                crate::order::fields_in_tlc_order(fs)
                     .map(|(n, v)| (n.as_str().to_string(), v.to_json()))
                     .collect(),
             ),

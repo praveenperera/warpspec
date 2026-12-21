@@ -820,16 +820,13 @@ K_ref_num == K_num";
     }
     // bare literal ALIAS is not folded as a constant (so it does not produce `_ALIASEvalError =
     // "The alias ... cannot be a constant."`), while a folded constant ALIAS does
-    let err = check(
+    let r = check(
         "LitAlias_K_num",
         body,
         "INIT Init\nNEXT DeadNext\nALIAS K_num\n",
     )
-    .expect_err("non-record literal ALIAS refuses rather than fabricating constant error");
-    assert!(
-        matches!(err, Stop::Unsupported(ref m) if m.contains("not a record")),
-        "{err:?}"
-    );
+    .expect("a non-record ALIAS shows the state");
+    assert_eq!(rows(&r), ["x = 0", "x = 1"]);
     let r = check(
         "FoldedAlias_K_neg",
         body,

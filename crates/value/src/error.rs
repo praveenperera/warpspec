@@ -300,6 +300,20 @@ pub enum TlcError {
 }
 
 impl TlcError {
+    /// The nested message number TLC embeds in tool output, if the error has one
+    pub fn message_code(&self) -> Option<u16> {
+        Some(match self {
+            Self::Assert(_) => 2132,
+            Self::Arithmetic(ArithmeticFault::DivisionByZero, _) => 2179,
+            Self::Arithmetic(ArithmeticFault::InvalidModulo, _) => 2169,
+            Self::Arithmetic(ArithmeticFault::InvalidPower, _) => 2180,
+            Self::EmptySequence(_) => 2184,
+            Self::Overflow(_) => 2178,
+            Self::Undefined(_) => 2280,
+            Self::Eval(_) | Self::Method(_) | Self::Sourced(_) | Self::Module(_) => return None,
+        })
+    }
+
     /// The TLC error `f` is, or `None` for a refusal (`MaybeEval`, `Unsupported`,
     /// `EffectRequired`)
     pub fn of(f: &Fault) -> Option<Self> {

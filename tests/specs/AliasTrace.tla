@@ -5,7 +5,7 @@ EXTENDS Naturals, Sequences, TLC
 VARIABLES pc, count, log, secret
 
 Init == pc = "start" /\ count = 0 /\ log = <<>> /\ secret = 7
-Bump == pc' = "busy" /\ count' = count + 1 /\ log' = Append(log, count) /\ UNCHANGED secret
+Bump == Len(log) < 3 /\ pc' = "busy" /\ count' = count + 1 /\ log' = Append(log, count) /\ UNCHANGED secret
 Drop == count > 0 /\ pc' = "idle" /\ count' = count - 1 /\ log' = log /\ secret' = secret - 1
 Next == Bump \/ Drop
 Small == count < 3
@@ -23,6 +23,6 @@ NotRecord == <<count, pc>>
 Constant == [k |-> 1]
 \* ENABLED on each state of the trace
 Enabled == [count |-> count, canDrop |-> ENABLED Drop]
-\* what the generator cannot fold is refused before the search
+\* what the display reads from the completed search
 Distinct == [count |-> count, distinct |-> TLCGet("distinct")]
 ====

@@ -127,6 +127,12 @@ pub fn render(
     pruned: Option<&[Val]>,
 ) -> Result<Rendered, String> {
     let n = path.states.len();
+    if path.slots.len() != n.saturating_sub(1)
+        || (n == 0) != matches!(path.end, End::Pruned(PrunedEnd::Init(_)))
+        || pruned.is_some() != matches!(path.end, End::Pruned(_))
+    {
+        return Err("trace states, actions and endpoint disagree".into());
+    }
     let mut site = None;
     use warpspec_abi::ViolationKind;
     let (kind, name, head) = match failure {
@@ -392,6 +398,21 @@ mod tests {
             vec![],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn requires_one_action_between_consecutive_states() {
+        for slots in [vec![], vec![1, 1]] {
+            let path = Path {
+                states: vec![vec![0], vec![5]],
+                slots,
+                end: End::Last,
+            };
+            assert_eq!(
+                render(&jugs(), &path, &Failure::Deadlock, None),
+                Err("trace states, actions and endpoint disagree".into())
+            );
+        }
     }
 
     #[test]

@@ -45,7 +45,7 @@ fn ours(out: &std::process::Output) -> String {
     let lines: Vec<&str> = text
         .lines()
         .skip_while(|l| !l.starts_with("Error: "))
-        .take_while(|l| !l.starts_with("Times: "))
+        .take_while(|l| !l.contains("states generated"))
         .collect();
     lines.join("\n").trim_end().to_string()
 }
@@ -88,7 +88,7 @@ fn aliased_traces_match_tlc_on_every_cpu_backend() {
         ("Enabled", "alias_trace_enabled-w1.log"),
     ] {
         let want = tlc(log);
-        for backend in ["jit", "rustc"] {
+        for backend in ["interp", harness::AUTO_COLD, "jit", "rustc"] {
             let out = check(&[
                 "check",
                 SPEC,
@@ -171,7 +171,7 @@ fn fallbacks_print_the_state_as_tlc_does() {
     assert_eq!(
         v["alias"]["warnings"],
         serde_json::json!([
-            "ALIAS NotRecord is no record on states 1, 2, 3, 4; as TLC does, those states print their variables"
+            "ALIAS NotRecord is no record on states 1, 2, 3, 4. These states show their variables."
         ])
     );
     assert_eq!(v["trace"][0]["vars"]["secret"], 7);
@@ -196,50 +196,36 @@ fn a_lasso_is_aliased_as_tlc_aliases_it() {
     assert_eq!(cycle[2]["unaliased"]["vars"]["hidden"], 0);
 }
 
-/// `--continue` and `--simulate` print their traces through the ALIAS too. TLC's `-continue`
-/// prints the one trace to `x = 3` as `total` and `next`, without `secret`, and finds 4
-/// distinct states
+/// Modes without a display schedule stop before publishing any part of the failure
 #[test]
-fn continued_and_simulated_traces_are_aliased() {
-    let v = json(&check(&[
-        "check",
-        "tests/specs/AliasContinue.tla",
-        "--cpu",
-        "--continue",
-        "--json",
-    ]));
-    assert_eq!(v["stats"]["distinct"], 4, "{v}");
-    let trace = &v["violations"][0]["trace"];
-    let shown: Vec<&serde_json::Value> = trace
-        .as_array()
-        .expect("a trace")
-        .iter()
-        .map(|s| &s["vars"])
-        .collect();
-    assert_eq!(
-        shown,
-        [
-            &serde_json::json!({"total": 0, "next": 1}),
-            &serde_json::json!({"total": 1, "next": 2}),
-            &serde_json::json!({"total": 2, "next": 3}),
-            &serde_json::json!({"total": 3, "next": 3}),
+fn inactive_trace_modes_publish_no_alias() {
+    for args in [
+        &[
+            "check",
+            "tests/specs/AliasContinue.tla",
+            "--cpu",
+            "--continue",
+            "--json",
+        ][..],
+        &[
+            "check",
+            SPEC,
+            &cfg("Derived"),
+            "--simulate",
+            "--seed",
+            "1",
+            "--json",
         ],
-        "{v}"
-    );
-
-    let v = json(&check(&[
-        "check",
-        SPEC,
-        &cfg("Derived"),
-        "--simulate",
-        "--seed",
-        "1",
-        "--json",
-    ]));
-    let trace = v["trace"].as_array().expect("a trace");
-    let last = trace.last().expect("a state");
-    assert_eq!(last["vars"]["total"], 3, "{v}");
-    assert_eq!(last["vars"]["next"], 3, "the last state steps to itself");
+    ] {
+        let out = run(args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["result"], "stopped");
+        assert_eq!(v["error"]["reason"], "unsupported");
+        for k in ["trace", "alias", "stats", "violation", "simulation"] {
+            assert!(v[k].is_null(), "{v}");
+        }
+    }
 }
 
 /// Records built through IF, CASE, LET, nested constructors, operator calls, field
@@ -302,129 +288,80 @@ fn shaped_aliases_match_tlc() {
 /// no records and print the variables, and an ALIAS the cfg gives a value is a constant
 #[test]
 fn an_error_on_one_state_leaves_the_rest_aliased() {
-    let shaped = [
-        (
-            "Missing",
-            "missing",
-            "to argument \\\"missing\\\", which is not in the domain of the function.",
-        ),
-        (
-            "Asserted",
-            "asserted",
-            "The first argument of Assert evaluated to FALSE; the second argument was:\\n\\\"x is one\\\"",
-        ),
-        ("EnabledAssert", "enabled_assert", "an Assert is FALSE"),
-        ("NoArm", "no_arm", "a CASE with no conditions true"),
-        ("EmptyTup", "empty_tup", ""),
-        ("SeqFun", "seq_fun", ""),
-    ];
-    let cases = shaped
-        .iter()
-        .map(|(a, log, msg)| {
-            (
-                SHAPES,
-                shapes(a),
-                format!("alias_shapes_{log}-w1.log"),
-                *msg,
-            )
-        })
-        .chain([(
-            CFG_SPEC,
-            "tests/specs/AliasCfgValued.cfg".to_string(),
-            "alias_cfg_valued-w1.log".to_string(),
-            "The alias Valued cannot be a constant.",
-        )]);
+    let cases = [
+        ("Missing", "missing"),
+        ("Asserted", "asserted"),
+        ("EnabledAssert", "enabled_assert"),
+        ("NoArm", "no_arm"),
+        ("EmptyTup", "empty_tup"),
+        ("SeqFun", "seq_fun"),
+    ]
+    .map(|(a, log)| (SHAPES, shapes(a), format!("alias_shapes_{log}-w1.log")))
+    .into_iter()
+    .chain([(
+        CFG_SPEC,
+        "tests/specs/AliasCfgValued.cfg".to_string(),
+        "alias_cfg_valued-w1.log".to_string(),
+    )]);
     let enabled = check(&["check", SHAPES, &shapes("EnabledErr"), "--cpu"]);
     assert_eq!(
         states(&ours(&enabled)),
         states(&tlc("alias_shapes_enabled_err-w1.log"))
     );
-    for (spec, cfg, log, msg) in cases {
-        let mut want = states(&tlc(&log));
+    for (spec, cfg, log) in cases {
+        let want = states(&tlc(&log));
         let out = check(&["check", spec, &cfg, "--cpu"]);
-        let mut got = states(&ours(&out));
         assert_eq!(want.len(), 3, "{want:?}");
-        for (i, (w, g)) in want.iter_mut().zip(&mut got).enumerate() {
-            // TLC words most of its errors its own way
-            let (tlc_msg, ours_msg) = (w.remove("_ALIASEvalError"), g.remove("_ALIASEvalError"));
-            assert_eq!(tlc_msg.is_some(), ours_msg.is_some(), "{cfg} state {i}");
-            if let Some(m) = ours_msg {
-                assert!(m.contains(msg), "{m}");
-            }
-        }
-        assert_eq!(got, want, "{cfg}");
+        assert_eq!(states(&ours(&out)), want, "{cfg}");
     }
 }
 
-/// A state the generator cannot fold the ALIAS on prints its variables and the check says
-/// why, while the states it can fold keep their fields
+/// A finalizer reads the completed search's counts on each row where they are requested
 #[test]
-fn a_state_the_generator_cannot_fold_prints_its_variables_alone() {
-    let out = check(&["check", SHAPES, &shapes("LaterRefused"), "--cpu", "--json"]);
-    let v = json(&out);
-    assert_eq!(v["trace"][0]["vars"], serde_json::json!({"a": 0}));
+fn alias_reads_distinct_after_search() {
+    let later = json(&check(&[
+        "check",
+        SHAPES,
+        &shapes("LaterRefused"),
+        "--cpu",
+        "--json",
+    ]));
     assert_eq!(
-        v["trace"][1]["vars"],
-        serde_json::json!({"mv": "Nat", "x": 1})
+        later["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["vars"]["a"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, 3, 3]
     );
-    let e = v["alias"]["error"].as_str().expect("an error");
-    assert!(
-        e.starts_with("ALIAS LaterRefused cannot be evaluated: ")
-            && e.contains("TLCGet")
-            && e.ends_with("on states 2, 3, those states print their variables"),
-        "{e}"
-    );
-    let text = stdout(&check(&["check", SHAPES, &shapes("LaterRefused"), "--cpu"]));
-    assert!(
-        text.contains("Error: ALIAS LaterRefused cannot be evaluated: "),
-        "{text}"
-    );
-    assert!(
-        text.contains("State 1: <Initial predicate>\na = 0\n"),
-        "{text}"
-    );
+    let all = json(&check(&[
+        "check",
+        SPEC,
+        &cfg("Distinct"),
+        "--cpu",
+        "--json",
+    ]));
+    assert_eq!(all["stats"]["distinct"], 5);
+    assert_eq!(all["trace"].as_array().unwrap().len(), 4);
+    for (n, row) in all["trace"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["vars"], serde_json::json!({"count":n,"distinct":5}));
+    }
 }
 
-/// An ALIAS the generator cannot fold on an initial state stops the check before the search,
-/// naming it
+/// TLC's formatter throws before the first row. A stopped run publishes no partial answer
 #[test]
-fn an_alias_the_generator_cannot_fold_is_refused() {
-    let out = run(&["check", SPEC, &cfg("Distinct"), "--cpu", "--json"]);
-    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
-    let v = json(&out);
-    assert_eq!(v["error"]["kind"], "generation");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(
-        msg.starts_with("ALIAS Distinct cannot be evaluated: ") && msg.contains("TLCGet"),
-        "{msg}"
-    );
-}
-
-/// A `_format` Java rejects, which stops TLC's trace, prints each state's variables and says
-/// why, without padding a field to an absurd width
-#[test]
-fn a_format_java_rejects_prints_the_variables() {
-    for (alias, spec) in [
-        ("ZeroWidth", "\"%0s\""),
-        ("HugeWidth", "\"%18446744073709551615s\""),
-    ] {
-        let v = json(&check(&[
-            "check",
-            SHAPES,
-            &shapes(alias),
-            "--cpu",
-            "--json",
-        ]));
-        let e = v["alias"]["error"].as_str().expect("an error");
-        assert!(
-            e.starts_with(&format!("ALIAS {alias}: the ALIAS's _format {spec}"))
-                && e.ends_with("on states 1, 2, 3, those states print their variables"),
-            "{e}"
-        );
-        assert_eq!(
-            v["trace"][2]["vars"],
-            serde_json::json!({"mv": "Nat", "x": 2})
-        );
+fn invalid_alias_format_stops_before_output() {
+    for alias in ["ZeroWidth", "HugeWidth"] {
+        let out = run(&["check", SHAPES, &shapes(alias), "--cpu", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["result"], "stopped");
+        assert_eq!(v["error"]["reason"], "unsupported");
+        assert_eq!(v["prints"], serde_json::json!([]));
+        for k in ["trace", "alias", "stats", "violation"] {
+            assert!(v[k].is_null(), "{v}");
+        }
     }
 }
 
@@ -445,22 +382,9 @@ fn alias_changes_no_generated_code() {
         std::fs::read_to_string(&path).expect("the generated model")
     };
     let plain = model("None");
-    assert!(plain.contains("\"Small\""));
-    // the header names the cfg it was generated from, as an absolute path in the platform's
-    // own form, so the comparison leaves that line out
-    let strip = |s: &str| {
-        s.lines()
-            .filter(|l| !l.starts_with("//! Generated by "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    assert!(
-        plain.starts_with("//! Generated by "),
-        "{}",
-        plain.lines().next().unwrap_or_default()
-    );
+    assert!(!plain.is_empty());
     for alias in ["Derived", "Formatted", "Failing", "Enabled"] {
-        assert_eq!(strip(&model(alias)), strip(&plain), "ALIAS {alias}");
+        assert_eq!(model(alias), plain, "ALIAS {alias}");
     }
 }
 

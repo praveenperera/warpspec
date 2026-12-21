@@ -15,6 +15,14 @@ A compiler defect, damaged search evidence, failed output write or inconsistent 
 3. **Known TLC soundness bugs and artificial implementation limits.** Where TLC itself produces an unsound verdict or hits an artificial JVM or implementation ceiling—such as TLC's integer overflow when sizing temporal formulas in upstream `Github742`, or TLC's 32-bit numeral limit when `--tlc-ints` is off—WarpSpec computes the mathematically sound result when supported, or refuses narrowly rather than copying TLC's wrong answer.
 4. **Non-semantic differences.** Arbitrary choices between equally valid counterexamples, JVM exception class names in diagnostic text, and formatting details outside the supported CLI contract are not treated as compatibility defects. Selected counterexamples and observable model effects are still validated.
 
+## Set display and counterexamples
+
+TLC compares `1..2` and `{1, 2}` as equal. It can still show different text for each occurrence. This distinction affects `ToString`, prints, counterexamples, `ALIAS` and postconditions. WarpSpec keeps the form of the first state admitted when successors compare equal. A pruned successor that violates an invariant can appear in the trace without increasing the distinct count.
+
+A compiled search must establish that its operations preserve observable results. Automatic selection can use the interpreter for operations such as printing a set during a transition or building a runtime function with set keys. A forced backend that cannot support the operation stops before search with exit 1 and no answer.
+
+An ALIAS evaluation error caught by TLC is part of the displayed state. An invalid format that would cause a Java formatting exception stops WarpSpec without an answer. A discrepancy in the number of recovered and displayed rows is an internal fault.
+
 ## Confirmed TLC soundness bugs
 
 This table lists confirmed TLC soundness bugs where differential testing or a user report may observe a divergence against TLC. In each case, WarpSpec's sound result is intentional and TLC's verdict must fail verification. The `Github1515*`, `Unicode*Fingerprint`, and `symmetry/NQ/MC` models come from TLC's upstream `tlaplus/tlaplus` `test-model` suite (see [`results/tlc-suite/README.md`](../results/tlc-suite/README.md), which also tracks unconfirmed `SYMMETRY` liveness divergences such as `April22MC` and `UnsymmetricMCB`).

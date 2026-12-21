@@ -396,6 +396,8 @@ pub struct FrozenProgram {
     /// non-empty `CounterExample` records and interns `"state"` before `"action"`; `false`
     /// under `-noGenerateSpecTE` / `-noTE` / `-tool` / `-continue` and `*_TTrace*` specs)
     pub(crate) generate_spec_te: bool,
+    /// Whether caught messages are framed inside ALIAS values
+    pub(crate) tool_messages: bool,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
 }
@@ -658,6 +660,8 @@ pub struct Options {
     /// (`false` under `-noGenerateSpecTE` / `-noTE` / `-noGenerateSpecTEBin` / `-noTEBin` /
     /// `-tool` / `-continue` or for `*_TTrace*` spec files)
     pub generate_spec_te: bool,
+    /// TLC's `-tool` framing for error messages held as ALIAS values
+    pub tool_messages: bool,
 }
 
 impl Default for Options {
@@ -682,6 +686,7 @@ impl Default for Options {
             simulate_mode: false,
             jvm: warpspec_sema::JvmProperties::default(),
             generate_spec_te: true,
+            tool_messages: false,
         }
     }
 }
@@ -2469,11 +2474,20 @@ impl<'a> Loader<'a> {
                 false => CfgTarget::Parameterized,
             };
         }
+        if self.consts.contains_key(n)
+            && (self.index.contains_key(n)
+                || self
+                    .modules
+                    .iter()
+                    .any(|m| m.constants.iter().any(|k| k == n)))
+            && !self.hidden.contains(n)
+            && !self.ambiguous.contains_key(n)
+        {
+            return CfgTarget::Assigned;
+        }
         let known = self.hidden.contains(n)
-            || self.consts.contains_key(n)
             || self.ambiguous.contains_key(n)
-            || self.replace.contains_key(n)
-            || self.var_names.iter().any(|v| v == n);
+            || self.replace.contains_key(n);
         match known {
             true => CfgTarget::Unclassified,
             false => CfgTarget::Undefined,
@@ -4358,6 +4372,7 @@ impl<'a> Loader<'a> {
             simulate_mode: opts.simulate_mode,
             jvm: opts.jvm.clone(),
             generate_spec_te: opts.generate_spec_te,
+            tool_messages: opts.tool_messages,
             notes,
         };
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();

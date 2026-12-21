@@ -148,7 +148,7 @@ impl Behavior {
     /// reads it is the one that reported the failure (TLC's `console`)
     pub(crate) fn new(states: Vec<Value>, steps: Vec<Option<Label>>, reported: bool) -> R<Self> {
         if states.is_empty() || steps.len() + 1 != states.len() {
-            return Err(Fault::unsupported(format!(
+            return Err(Fault::Internal(format!(
                 "a counterexample of {} states with {} steps",
                 states.len(),
                 steps.len()

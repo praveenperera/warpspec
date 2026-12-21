@@ -36,14 +36,31 @@ use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBin
 use crate::list::List;
 use crate::load::Program;
 use crate::render::{ShownState, show_record, show_state};
-use crate::value::{Atom, Value};
+use crate::value::{Atom, Dom, Items, Value};
 
 /// One state of a printed trace as TLC shows it
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayRow {
+    /// Why this row has its displayed fields
+    pub kind: DisplayKind,
     /// The ALIAS's record printed in place of the state, or the state itself where TLC
     /// prints it raw
     pub shown: ShownState,
+}
+
+/// How TLC obtained a displayed row
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayKind {
+    /// A state the printer shows without evaluating ALIAS
+    Raw,
+    /// The ALIAS returned a value that does not convert to a record
+    NonRecord,
+    /// The ALIAS raised an evaluation error caught by TLC
+    EvalError,
+    /// A record with the default field layout
+    Record,
+    /// A record whose format controls line endings
+    Formatted,
 }
 
 /// The cfg's ALIAS and the row it gave each state of the printed trace
@@ -53,6 +70,19 @@ pub struct AliasedTrace {
     pub name: String,
     /// One row per printed state, in the trace's order
     pub rows: Vec<DisplayRow>,
+}
+
+impl AliasedTrace {
+    /// Match every displayed row to its original state before publishing any of them
+    pub fn checked_rows(&self, states: usize) -> Result<&[DisplayRow], Stop> {
+        if self.rows.len() != states {
+            return Err(Stop::Fault(format!(
+                "ALIAS supplied {} rows for {states} states",
+                self.rows.len()
+            )));
+        }
+        Ok(&self.rows)
+    }
 }
 
 /// The rows of a printed trace, which only the printer's schedule pushes
@@ -68,7 +98,9 @@ impl RowSink for Rows {
 
 /// The witness ALIAS on one state of the counterexample
 pub(crate) enum WitnessValue {
-    Row(AliasRow<Value, String>),
+    Row(AliasRow<Items<(Atom, Value)>, String>),
+    /// TLC's toState returned null, so both passes use the original state
+    NonRecord,
     /// TLC's own lookup of `Trace` raised an error it catches, whose message the interpreter
     /// does not know, so neither is the `_ALIASEvalError` record TLC keeps
     LookupRaised,
@@ -331,10 +363,11 @@ mod fold {
                         FinalizerDef::Definition(id)
                     }
                 }),
+                CfgTarget::Assigned => Ok(FinalizerDef::Failure(ResolutionFailure::Constant)),
                 CfgTarget::Undefined => Ok(FinalizerDef::Failure(ResolutionFailure::Undefined)),
                 CfgTarget::Parameterized => Ok(FinalizerDef::Failure(ResolutionFailure::Arity)),
                 CfgTarget::Unclassified => Err(Fault::unsupported(format!(
-                    "the cfg finalizer {}, which names a constant, a variable or a name TLC \
+                    "the cfg finalizer {}, which names a target TLC \
                      looks up in a way the loader does not model",
                     cfg.name
                 ))),
@@ -447,7 +480,11 @@ impl Finalizers {
             .ok_or_else(|| Fault::unsupported("an ALIAS row with no ALIAS"))?;
         let unresolved = |f: ResolutionFailure| {
             let (before, after) = f.message_parts(FinalizerField::Alias);
-            WitnessValue::Row(AliasRow::EvalError(format!("{before}{}{after}", cfg.name)))
+            WitnessValue::Row(AliasRow::EvalError(alias_message(
+                m.prog,
+                Some(f.code()),
+                format!("{before}{}{after}", cfg.name),
+            )))
         };
         let op = match self.folds.resolve(m, cfg)? {
             FinalizerDef::Definition(op) => op,
@@ -459,7 +496,12 @@ impl Finalizers {
             }
         };
         Ok(match alias_on(m, op, request, states, counts)? {
-            AliasValue::Value(v) => WitnessValue::Row(AliasRow::Shown(v)),
+            AliasValue::Value(Value::Rec(fields, _)) => WitnessValue::Row(AliasRow::Shown(fields)),
+            // a listed function with no keys converts to a record, unlike a tuple or interval function
+            AliasValue::Value(Value::Seq(xs, Dom::Listed)) if xs.is_empty() => {
+                WitnessValue::Row(AliasRow::Shown(Items::empty()))
+            }
+            AliasValue::Value(_) => WitnessValue::NonRecord,
             AliasValue::Raised(message) => WitnessValue::Row(AliasRow::EvalError(message)),
             AliasValue::LookupRaised => WitnessValue::LookupRaised,
         })
@@ -479,27 +521,24 @@ impl Finalizers {
     }
 
     fn shown_alias(m: &Machine<'_>, state: &List<Value>, value: &WitnessValue) -> R<DisplayRow> {
-        let shown = match value {
-            WitnessValue::Row(AliasRow::Shown(Value::Rec(fields, _))) => show_record(
-                m.prog,
-                &fields_in_tlc_order(fields).cloned().collect::<Vec<_>>(),
-            )?,
-            // TLC shows any other value as the state itself (`IValue.toState` gives none),
-            // which is refused rather than guessed
-            WitnessValue::Row(AliasRow::Shown(_)) => {
-                return Err(Fault::unsupported("an ALIAS whose value is not a record"));
+        match value {
+            WitnessValue::Row(AliasRow::Shown(fields)) => {
+                let fields = fields_in_tlc_order(fields).cloned().collect::<Vec<_>>();
+                show_record(m.prog, &fields)
             }
-            WitnessValue::Row(AliasRow::EvalError(message)) => {
-                show_record(m.prog, &eval_error_fields(m, state, message))?
-            }
-            WitnessValue::LookupRaised => {
-                return Err(Fault::unsupported(
-                    "an ALIAS whose Trace TLC's own lookup fails on a shown state, with a \
-                     message the interpreter does not know",
-                ));
-            }
-        };
-        Ok(DisplayRow { shown })
+            WitnessValue::NonRecord => Ok(DisplayRow {
+                kind: DisplayKind::NonRecord,
+                ..raw_row(m, state)?
+            }),
+            WitnessValue::Row(AliasRow::EvalError(message)) => Ok(DisplayRow {
+                kind: DisplayKind::EvalError,
+                ..show_record(m.prog, &eval_error_fields(m, state, message)?)?
+            }),
+            WitnessValue::LookupRaised => Err(Fault::unsupported(
+                "an ALIAS whose Trace TLC's own lookup fails on a shown state, with a \
+                 message the interpreter does not know",
+            )),
+        }
     }
 
     /// TLC's `Tool.checkPostCondition` over `post`: every POSTCONDITION resolved, then each
@@ -626,6 +665,7 @@ impl Finalizers {
 pub(crate) fn raw_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
     let (text, vars, tla) = show_state(m.prog, state.iter().map(Some))?;
     Ok(DisplayRow {
+        kind: DisplayKind::Raw,
         shown: ShownState { text, vars, tla },
     })
 }
@@ -641,9 +681,10 @@ enum AliasValue {
 
 /// The fields TLC's `Tool.evalAlias` shows and keeps for a state whose ALIAS failed with
 /// `message`: the state's variables, then `_ALIASEvalError`
-fn eval_error_fields(m: &Machine<'_>, state: &List<Value>, message: &str) -> Vec<(Atom, Value)> {
+fn eval_error_fields(m: &Machine<'_>, state: &List<Value>, message: &str) -> R<Vec<(Atom, Value)>> {
+    crate::render::check_width(m.prog, state.len())?;
     let i = &m.prog.interner;
-    m.prog
+    Ok(m.prog
         .hir
         .vars
         .iter()
@@ -653,11 +694,21 @@ fn eval_error_fields(m: &Machine<'_>, state: &List<Value>, message: &str) -> Vec
             i.atom(ALIAS_EVAL_ERROR),
             Value::Str(i.atom(message)),
         )))
-        .collect()
+        .collect())
 }
 
 /// The field TLC adds to a state whose ALIAS failed
 const ALIAS_EVAL_ERROR: &str = "_ALIASEvalError";
+
+// the witness can read this string before the CLI prints any frames
+fn alias_message(prog: &Program, code: Option<u16>, message: String) -> String {
+    match code {
+        Some(id) if prog.tool_messages => {
+            format!("@!@!@STARTMSG {id}:0 @!@!@\n{message}\n@!@!@ENDMSG {id} @!@!@")
+        }
+        _ => message,
+    }
+}
 
 /// The ALIAS `op` for `request` over `states`, in the frame the request describes
 fn alias_on(
@@ -670,12 +721,14 @@ fn alias_on(
     let k = request.state();
     let paired = request.paired();
     let (Some(state), Some(next)) = (states.get(k), states.get(paired)) else {
-        return Err(Fault::unsupported(
-            "an ALIAS request past the trace it shows",
+        return Err(Fault::Internal(
+            "an ALIAS request past the trace it shows".into(),
         ));
     };
     let records = |len: usize| -> R<Vec<Value>> {
-        states[..len.min(states.len())]
+        states
+            .get(..len)
+            .ok_or_else(|| Fault::Internal("short ALIAS trace prefix".into()))?
             .iter()
             .map(|s| m.state_record(s))
             .collect()
@@ -719,7 +772,12 @@ fn alias_on(
         // `Tool.evalAlias` catches an `EvalException` and an `Assert` failure, and nothing else
         Err(f) => match f.class().tlc_exception() {
             Some(TlcException::Eval | TlcException::Runtime) => {
-                Ok(AliasValue::Raised(f.message().to_string()))
+                let error = f.into_deferred().map_err(|refusal| refusal.into_fault())?;
+                Ok(AliasValue::Raised(alias_message(
+                    m.prog,
+                    error.message_code(),
+                    error.message().to_owned(),
+                )))
             }
             Some(TlcException::Fingerprint) | None => Err(Fault::unsupported(format!(
                 "an ALIAS that raises an error TLC's evaluation of it does not catch: {}",
@@ -746,7 +804,11 @@ impl TraceSteps<'_> {
 
     /// The behavior through `states`, the first of the trace's states, with their steps
     fn behavior(self, states: Vec<Value>) -> R<Behavior> {
-        let steps = self.actions[..states.len().saturating_sub(1).min(self.actions.len())].to_vec();
+        let steps = self
+            .actions
+            .get(..states.len().saturating_sub(1))
+            .ok_or_else(|| Fault::Internal("short action list for counterexample".into()))?
+            .to_vec();
         Behavior::new(states, steps, self.reported)
     }
 }
@@ -806,11 +868,16 @@ impl Finalizers {
         let none = || self.not_run();
         let (witness, postconditions) = match witness {
             WitnessEnd::Ready(ce) => {
+                let prefix = |n| {
+                    states
+                        .get(..n)
+                        .ok_or_else(|| Fault::Internal("short counterexample".into()))
+                };
                 let counterexample = match ce.kind() {
-                    CounterexampleKind::RawStates(n) => Counterexample::States(
-                        steps.behavior(records(m, &states[..n.min(states.len())])?)?,
-                    ),
-                    CounterexampleKind::Aliased(_) => match ce.values().values(m, states)? {
+                    CounterexampleKind::RawStates(n) => {
+                        Counterexample::States(steps.behavior(records(m, prefix(n)?)?)?)
+                    }
+                    CounterexampleKind::Aliased(n) => match ce.values().values(m, prefix(n)?)? {
                         Some(values) => Counterexample::States(steps.behavior(values)?),
                         None => Counterexample::Unreadable,
                     },
@@ -1055,15 +1122,19 @@ pub(crate) trait CounterexampleValues {
 
 impl CounterexampleValues for Values {
     fn values(&self, m: &Machine<'_>, states: &[List<Value>]) -> R<Option<Vec<Value>>> {
+        if states.len() != self.0.len() {
+            return Err(Fault::Internal("wrong number of witness ALIAS rows".into()));
+        }
         let mut out = Vec::with_capacity(self.0.len());
         for (v, state) in self.0.iter().zip(states) {
             out.push(match v {
-                WitnessValue::Row(AliasRow::Shown(v @ Value::Rec(..))) => v.clone(),
-                // TLC's `IValue.toState` returns null for a non-record, keeping the raw state
-                WitnessValue::Row(AliasRow::Shown(_)) => m.state_record(state)?,
+                WitnessValue::Row(AliasRow::Shown(fields)) => {
+                    Value::Rec(fields.clone(), warpspec_tlc_value::RecordForm::Record)
+                }
+                WitnessValue::NonRecord => m.state_record(state)?,
                 // `Tool.evalAlias` keeps the state with the error beside it, as built
                 WitnessValue::Row(AliasRow::EvalError(message)) => {
-                    Value::written_record(eval_error_fields(m, state, message), m.budget())?
+                    Value::written_record(eval_error_fields(m, state, message)?, m.budget())?
                 }
                 WitnessValue::LookupRaised => return Ok(None),
             });

@@ -90,8 +90,8 @@ pub use diag::{
 pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
 pub use eval::Draws;
 pub use finalize::{
-    AliasedTrace, DisplayRow, Finalized, FinalizerDef, FoldEvidence, PostconditionHeld,
-    PostconditionOutcome, Postconditions, Transcript, WitnessOutcome,
+    AliasedTrace, DisplayKind, DisplayRow, Finalized, FinalizerDef, FoldEvidence,
+    PostconditionHeld, PostconditionOutcome, Postconditions, Transcript, WitnessOutcome,
 };
 pub use java::{EffectObserver, HeldWrite, PendingWrites, StartupWrite};
 pub use load::SpecLoc;
