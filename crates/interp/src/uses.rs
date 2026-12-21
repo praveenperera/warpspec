@@ -427,8 +427,7 @@ pub(crate) struct ExecutionPlan {
     pub recovery: Uses,
     /// What runs once the search ends: the ALIAS, the POSTCONDITIONs and the `_POSSIBLE` checks
     pub finalizers: Uses,
-    /// The numbered registers the search, the liveness graph and trace recovery reach only as
-    /// counters ([`Registers::counters`]), which the finalizers may read
+    /// Numbered registers used only as counters in unordered rows ([`Registers::counters`])
     pub counters: Vec<i64>,
 }
 
@@ -472,13 +471,7 @@ impl ExecutionPlan {
     pub(crate) fn new(prog: &Program, props: &ResolvedProps<'_>) -> Self {
         let a = &prog.uses;
         let plan = &prog.plan;
-        let checked = || {
-            props
-                .init_props
-                .iter()
-                .chain(&props.invariants)
-                .chain(&props.action_props)
-        };
+        let successor_checks = || props.invariants.iter().chain(&props.action_props);
         let all =
             |es: &mut dyn Iterator<Item = &Expr>| es.fold(Uses::NONE, |u, e| u.with(a.expr(e)));
         // the search evaluates everything trace recovery does: Init, Next, both kinds of
@@ -489,13 +482,8 @@ impl ExecutionPlan {
                 .iter()
                 .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
         );
-        let successors = all(&mut plan.successor_reads()).with(
-            props
-                .invariants
-                .iter()
-                .chain(&props.action_props)
-                .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
-        );
+        let successors = all(&mut plan.successor_reads())
+            .with(successor_checks().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))));
         let temporal = props
             .temporal
             .iter()
@@ -503,11 +491,12 @@ impl ExecutionPlan {
                 u.with(a.scoped(t.expr, &t.env))
             });
         let recovery = all(&mut plan.recovery_reads());
+        // Init can seed a counter but never runs inside a successor or revisit row
         let unscoped = plan
-            .recovery_reads()
+            .successor_reads()
             .chain(&plan.fairness)
             .fold(Registers::default(), |r, e| r.join(a.registers(e)));
-        let registers = checked()
+        let registers = successor_checks()
             .map(|p| (p.expr, &p.env))
             .chain(props.temporal.iter().map(|t| (t.expr, &t.env)))
             .fold(unscoped, |r, (e, env)| r.join(a.scoped_registers(e, env)));

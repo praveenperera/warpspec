@@ -229,12 +229,11 @@ fn startup_freezes_each_occurrence_before_folding() {
 
 #[test]
 fn startup_initial_invariant_and_step_failures_stay_distinct() {
-    for f in ["FALSE", "A"] {
-        assert!(
-            matches!(Model::new(f).run(151), Err(Stop::Config(_))),
-            "{f}"
-        );
-    }
+    assert!(matches!(
+        Model::new("FALSE").run(151),
+        Err(Stop::ConstantCheck { .. })
+    ));
+    assert!(matches!(Model::new("A").run(151), Err(Stop::Config(_))));
     for (f, kind, counts, trace) in [
         ("x = 1", PropertyKind::Initial, (1, 1), &[0][..]),
         ("[][Stay]_x", PropertyKind::Action, (2, 2), &[0, 1][..]),
@@ -717,10 +716,6 @@ fn successor_order_trials_leave_no_effects_on_the_run() {
             "x' = 1",
             r"<>[][IF x' # x THEN (TLCSet(1,1) /\ (1 \div 0 = 0)) ELSE 1 \div 0 = 0]_x",
         ),
-        (
-            "x' = x",
-            r"<>[][x' = x /\ PrintT(TLCGet(1)) /\ TLCSet(1,TLCGet(1)+1) /\ (1 \div 0 = 0)]_x",
-        ),
         (r"x' \in 1..2", r"<>[][PrintT(x') /\ x' >= x]_x"),
     ] {
         assert!(
@@ -731,6 +726,26 @@ fn successor_order_trials_leave_no_effects_on_the_run() {
             "{prop}"
         );
     }
+    // a generated self-loop hides the stutter, so this row has just one evaluation
+    let single = Model::configured(
+        r"<>[][x' = x /\ PrintT(TLCGet(1)) /\ TLCSet(1,TLCGet(1)+1) /\ (1 \div 0 = 0)]_x",
+        init,
+        "x' = x",
+        BFS,
+    )
+    .run(255)
+    .unwrap();
+    assert!(matches!(
+        single.verdict,
+        Verdict::LivenessError {
+            error: TlcError::Arithmetic(ArithmeticFault::DivisionByZero, _),
+            ..
+        }
+    ));
+    assert_eq!((single.stats.generated, single.stats.distinct), (2, 1));
+    assert_eq!(single.prints, [vec!["0"]]);
+    assert_eq!(single.regs[&1], "1");
+    assert_eq!(xs(&single.trace.unwrap().json["trace"]), [json!(0)]);
     let prop = r"<>[][PrintT(x) /\ TLCSet(1,TLCGet(1)+1) /\ x' >= x]_x";
     let r = Model::configured(prop, init, "x' = 1", BFS).run(0).unwrap();
     assert_eq!(r.verdict, Verdict::Passed);
@@ -796,7 +811,16 @@ fn identity_view_preserves_the_first_safety_trace_and_checks_representation() {
         assert_eq!(xs(&r.trace.unwrap().json["trace"]), trace);
     }
     let model = Model::configured(r#"[][](ToString(x) = "{2}")"#, "x = {2}", "x' = 2..2", VIEW);
-    assert!(matches!(model.run(1), Err(Stop::Unsupported(_))));
+    let r = model.run(12).unwrap();
+    assert_eq!(
+        r.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            property: "Prop".into()
+        }
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 1));
+    assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!([2])]);
     // the solution after the safety hit raises: TLC exits 12 but reports the `\div` error as
     // well as the violation
     let raising = Model::configured(r"~<>(x = 0) /\ []<>(1 \div x = 0)", "x = 0", "x' = 1", VIEW);
@@ -926,20 +950,28 @@ fn the_liveness_step_runs_after_every_stop() {
         }
     );
     assert_eq!((prints, live), (none.clone(), none.clone()));
-    // TLC exits 12 for each of these, but prints the call stack of `\div` by 0 after the trace,
-    // or the step prints in the order its set of successors hashes them (<<0, 1>> then <<0, 0>>)
-    for prop in [
+    // the diagnostic call stack after the trace does not change the invariant failure
+    let (verdict, prints, live) = printed(
         r"<>[][x' \div (1 - x') = 0]_x",
-        r"<>[][PrintT(<<x, x'>>)]_x",
-    ] {
-        assert!(
-            matches!(
-                Model::configured(prop, "x = 0", "x' = 1", INV).run(1),
-                Err(Stop::Unsupported(_))
-            ),
-            "{prop}"
-        );
-    }
+        "x = 0",
+        "x' = 1",
+        INV,
+        12,
+        (2, 2),
+        &[0, 1],
+    );
+    assert_eq!(
+        verdict,
+        Verdict::Violated {
+            invariant: "P".into()
+        }
+    );
+    assert!(prints.is_empty() && live.is_empty());
+    let prop = r"<>[][PrintT(<<x, x'>>)]_x";
+    assert!(matches!(
+        Model::configured(prop, "x = 0", "x' = 1", INV).run(1),
+        Err(Stop::Unsupported(_))
+    ));
 }
 
 /// The liveness step after an error in Next prints after the trace: TLC prints "STEP",
@@ -1147,7 +1179,7 @@ fn replay_and_property_naming_can_observe_new_counts() {
     assert!(matches!(
         r.verdict,
         Verdict::LivenessError {
-            raised: RaisedKind::Module,
+            error: TlcError::Arithmetic(ArithmeticFault::DivisionByZero, _),
             ..
         }
     ));

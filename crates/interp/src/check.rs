@@ -396,6 +396,7 @@ enum InitReplay {
     Live {
         error: InitAtomError,
         first: usize,
+        tableau_prints: Vec<std::ops::Range<usize>>,
     },
 }
 
@@ -2553,10 +2554,16 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         return Err(Stop::Limit(why));
     }
     let (mut verdict, trace) = r.map_err(stop)?;
-    if matches!(
+    if (matches!(
         trace.as_ref().and_then(Trace::failure),
         Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
-    ) && let Some([action]) = prog.spec_info.actions.as_deref()
+    ) || matches!(
+        verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            ..
+        }
+    )) && let Some([action]) = prog.spec_info.actions.as_deref()
     {
         let loc = &action.loc;
         m.messages.borrow_mut().diagnostic_action = Some(Box::new((
@@ -3832,6 +3839,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.hir.vars.len()];
         let before = m.prints.borrow().len();
+        let mut tableau_prints = Vec::new();
         let mut replay_check = None;
         m.level.set(0);
         // Init's first choice may be walked on the workers, its states taken here in order;
@@ -3891,7 +3899,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     return Ok(!late);
                 }
                 this.stats.generated += 1;
-                let checked = match this.initial(t.to_list(), level, hold) {
+                let checked = match this.initial(t.to_list(), level, hold, &mut tableau_prints) {
                     Ok(c) => c,
                     Err(f) => match Raised::of(&f) {
                         Some(raised) => Initial::Raised(CheckError::raised(f)?, raised),
@@ -4098,6 +4106,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 InitReplay::Live {
                     error,
                     first: before,
+                    tableau_prints,
                 },
                 &mut level,
             );
@@ -5559,12 +5568,13 @@ impl<'m, 'p> Search<'m, 'p> {
         t: List<Value>,
         level: &mut BudgetedVec<u32>,
         invariants_hold: bool,
+        tableau_prints: &mut Vec<std::ops::Range<usize>>,
     ) -> R<Initial> {
         if self.prog.uses_trace {
             let rec = self.m.state_record(&t)?;
             *self.m.trace_prefix.borrow_mut() = Some(vec![rec]);
         }
-        let r = self.initial_inner(t, level, invariants_hold);
+        let r = self.initial_inner(t, level, invariants_hold, tableau_prints);
         if self.prog.uses_trace {
             *self.m.trace_prefix.borrow_mut() = None;
         }
@@ -5576,6 +5586,7 @@ impl<'m, 'p> Search<'m, 'p> {
         t: List<Value>,
         level: &mut BudgetedVec<u32>,
         invariants_hold: bool,
+        tableau_prints: &mut Vec<std::ops::Range<usize>>,
     ) -> R<Initial> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does; an unsorted set in a state variable fails both
@@ -5662,9 +5673,13 @@ impl<'m, 'p> Search<'m, 'p> {
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
                     self.m.level.set(1);
-                    if let Some((atom, err)) =
-                        g.init_state(self.m, id, &self.nodes[id as usize].state)?
-                    {
+                    let start = self.m.prints.borrow().len();
+                    let result = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
+                    let end = self.m.prints.borrow().len();
+                    if end > start {
+                        tableau_prints.push(start..end);
+                    }
+                    if let Some((atom, err)) = result {
                         let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
                         return Ok(Initial::LiveError(InitAtomError {
                             state: id,
@@ -6085,16 +6100,28 @@ impl<'m, 'p> Search<'m, 'p> {
                     None,
                 ));
             }
-            InitReplay::Live { error, first } => {
-                // TLC's retry repeats what the first pass printed before the error, which the
-                // answer shows once, then reaches what the first pass did not
+            InitReplay::Live {
+                error,
+                first,
+                tableau_prints,
+            } => {
+                // only new states enter the tableau, so its original lines never repeat
                 let mut prints = m.prints.borrow_mut();
-                let repeated = prints[first..prints_before].len();
-                let repeat = prints.get(prints_before..prints_before + repeated);
-                if repeat != Some(&prints[first..prints_before]) {
-                    return Err(Fault::unsupported(
-                        "a retry of Init that printed otherwise than its first pass",
-                    ));
+                let mut repeated = 0;
+                let mut start = first;
+                for span in tableau_prints
+                    .into_iter()
+                    .chain(std::iter::once(prints_before..prints_before))
+                {
+                    let at = prints_before + repeated;
+                    let count = span.start - start;
+                    if prints.get(at..at + count) != Some(&prints[start..span.start]) {
+                        return Err(Fault::unsupported(
+                            "a retry of Init that printed otherwise than its first pass",
+                        ));
+                    }
+                    repeated += count;
+                    start = span.end;
                 }
                 prints.drain(prints_before..prints_before + repeated);
                 Some(error)

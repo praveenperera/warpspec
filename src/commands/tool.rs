@@ -583,8 +583,11 @@ impl<'a> PreparedTranscript<'a> {
                     header = true;
                     self.header(verdict, message, rows.peek(), trace, init)?;
                 }
-                OutputEvent::Behavior => match trace.and_then(Trace::failure) {
-                    Some(TraceFailure::Liveness) => self.counterexample(),
+                OutputEvent::Behavior => match verdict {
+                    Verdict::PropertyViolated {
+                        kind: PropertyKind::SafetyTemporal,
+                        ..
+                    } => self.counterexample(),
                     _ => self.emit(2121, 1, "The behavior up to this point is:"),
                 },
                 OutputEvent::Print(values) => self.events.push(Event::Print(values)),

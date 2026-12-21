@@ -861,8 +861,11 @@ impl Finalizers {
     }
 
     /// The header and rows TLC's liveness printer prints once it has evaluated every row
-    fn print_rows(&self, m: &Machine<'_>, rows: usize) {
+    fn print_rows(&self, m: &Machine<'_>, rows: usize, safety: bool) {
         self.emit(m, OutputEvent::Header);
+        if safety {
+            self.emit(m, OutputEvent::Behavior);
+        }
         for _ in 0..rows {
             self.emit(m, OutputEvent::Row);
         }
@@ -1010,7 +1013,6 @@ impl Finalizers {
         // the rows and the POSTCONDITIONs read the states as the recovery rebuilt them
         let mut walk = RecoveredWalk::of(states);
         let mut display = lasso.display(Rows::default());
-        let mut printed = false;
         f.begin(m);
         loop {
             display = match display.next() {
@@ -1025,19 +1027,15 @@ impl Finalizers {
                 // TLC names the property before it prints its error and the rows
                 LassoNext::Name(n) => {
                     recovery.name(n.safety_prefix())?;
+                    f.print_rows(m, states.len(), n.safety_prefix());
                     n.named()
                 }
                 // and recovers the closing step once it printed them, before "Back to state"
                 LassoNext::Close(c) => {
-                    f.print_rows(m, states.len());
-                    printed = true;
                     recovery.close(c.to())?;
                     c.closed()
                 }
                 LassoNext::Done(rows, witness) => {
-                    if !printed {
-                        f.print_rows(m, rows.0.len());
-                    }
                     // a lasso's counterexample keeps no steps the interpreter reads
                     let trace = (walk.states(), TraceSteps::INITIAL);
                     return f.after_witness(m, Some(rows), witness, trace, counts);

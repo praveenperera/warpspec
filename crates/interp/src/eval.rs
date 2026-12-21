@@ -885,7 +885,7 @@ impl Register {
     }
 }
 
-/// One access to the run's shared registers or `TLCCache` a liveness row records
+/// An access to shared state or the evaluation level in a liveness row
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Shared {
     Level,
@@ -928,8 +928,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) post_caller_only: RefCell<HashMap<Register, crate::execution::FinalizerRole>>,
     /// Count of writes to `regs` (`TLCSet` / `TLCGetAndSet`), for O(1) mutation detection
     pub reg_writes: Cell<u64>,
-    /// The registers and `TLCCache` entries read and written while a liveness row records
-    /// them, in order
+    /// Shared accesses in evaluation order within a liveness row
     pub(crate) shared_log: RefCell<Option<Vec<Shared>>>,
     /// The depth of the state being expanded, which `TLCGet("level")` reads
     pub level: Cell<u64>,
