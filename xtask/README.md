@@ -446,6 +446,8 @@ Run `cargo fetch-corpus` to fetch the pinned Examples checkout and its
 submodules. Install Java, `tla2tools.jar`, `CommunityModules-deps.jar` and the GitHub CLI. Use a new input directory for each commit. Run long jobs and
 all GPU checks through the hardware queue.
 
+`cargo xtask submit gpu` generates a random UUID on the submitting host. The job specification and log filenames use the first eight digits of that ID.
+
 Collect these inputs in `$inputs` on the candidate commit.
 
 - `metadata.json` contains `tlc_version` and `workflows`. Each workflow object has
