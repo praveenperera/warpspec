@@ -292,10 +292,94 @@ fn lir_checks_order_after_resolving_each_nested_member_and_declines_devices() {
 }
 
 #[cfg(unix)]
+struct ReapChild(Option<std::process::Child>);
+
+#[cfg(unix)]
+impl ReapChild {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("child still owned")
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
+        self.0.take().expect("child still owned").wait_with_output()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReapChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_until_or_reap(
+    child: &mut ReapChild,
+    timeout: std::time::Duration,
+    label: &str,
+    mut ready: impl FnMut() -> bool,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if ready() {
+            return Ok(());
+        }
+        if let Some(status) = child.as_mut().try_wait().unwrap() {
+            let pid = child.as_mut().id();
+            return Err(format!("child {pid} exited ({status}) before {label}"));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {label}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_child_timeout_stops_and_reaps_process() {
+    use std::process::Stdio;
+
+    let pid = {
+        let mut child = ReapChild::new(
+            Command::new("sleep")
+                .arg("60")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = i32::try_from(child.as_mut().id()).unwrap();
+        let err = wait_until_or_reap(
+            &mut child,
+            std::time::Duration::from_millis(20),
+            "never-ready condition",
+            || false,
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        pid
+    };
+    // after ReapChild drops, the child must be neither running nor an unreaped zombie
+    // SAFETY: signal 0 only checks process existence
+    let alive = unsafe { libc::kill(pid, 0) };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    assert_eq!(alive, -1, "child {pid} still exists after drop");
+    assert_eq!(errno, Some(libc::ESRCH), "expected ESRCH for reaped child");
+}
+
+#[cfg(unix)]
 #[test]
 fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let spec_dir = tempfile::tempdir().unwrap();
     let spec = spec_dir.path().join("SignalPause.tla");
@@ -334,35 +418,29 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
     for (sig, recover_engine) in [(libc::SIGTERM, "rustc"), (libc::SIGINT, "jit")] {
         let ck_dir = tempfile::tempdir().unwrap();
         let lock = ck_dir.path().join("lock");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args(["check"])
-            .arg(&spec)
-            .arg(&cfg)
-            .args(["--cpu", "--cpu-backend", "rustc", "--checkpoint"])
-            .arg(ck_dir.path())
-            .arg("--json")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = i32::try_from(child.id()).unwrap();
+        let mut child = ReapChild::new(
+            Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["check"])
+                .arg(&spec)
+                .arg(&cfg)
+                .args(["--cpu", "--cpu-backend", "rustc", "--checkpoint"])
+                .arg(ck_dir.path())
+                .arg("--json")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = i32::try_from(child.as_mut().id()).unwrap();
 
         // `lock` is created immediately after the runner installs its pause signal handlers
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !lock.exists() {
-            if let Some(status) = child.try_wait().unwrap() {
-                let out = child.wait_with_output().unwrap();
-                panic!(
-                    "warpspec exited ({status}) before creating checkpoint lock for signal {sig}: stdout={} stderr={}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr),
-                );
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for checkpoint lock before signal {sig}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
+        if let Err(err) = wait_until_or_reap(
+            &mut child,
+            Duration::from_secs(60),
+            &format!("checkpoint lock before signal {sig}"),
+            || lock.exists(),
+        ) {
+            panic!("{err}");
         }
 
         // SAFETY: sends the test signal directly to the spawned warpspec process
@@ -410,42 +488,38 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
     #[cfg(target_os = "linux")]
     {
         let ck_dir = tempfile::tempdir().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args(["check"])
-            .arg(&spec)
-            .arg(&cfg)
-            .args(["--cpu", "--cpu-backend", "rustc", "--checkpoint"])
-            .arg(ck_dir.path())
-            .arg("--json")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = i32::try_from(child.id()).unwrap();
+        let mut child = ReapChild::new(
+            Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["check"])
+                .arg(&spec)
+                .arg(&cfg)
+                .args(["--cpu", "--cpu-backend", "rustc", "--checkpoint"])
+                .arg(ck_dir.path())
+                .arg("--json")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = i32::try_from(child.as_mut().id()).unwrap();
         let status_path = format!("/proc/{pid}/status");
         let term_bit = 1u64 << (libc::SIGTERM - 1);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Ok(text) = fs::read_to_string(&status_path)
-                && let Some(hex) = text.lines().find_map(|line| line.strip_prefix("SigCgt:\t"))
-                && let Ok(mask) = u64::from_str_radix(hex.trim(), 16)
-                && (mask & term_bit) != 0
-            {
-                break;
-            }
-            if let Some(status) = child.try_wait().unwrap() {
-                let out = child.wait_with_output().unwrap();
-                panic!(
-                    "warpspec exited ({status}) before catching SIGTERM: stdout={} stderr={}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr),
-                );
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for parent SIGTERM handler"
-            );
-            std::thread::yield_now();
+        if let Err(err) = wait_until_or_reap(
+            &mut child,
+            Duration::from_secs(60),
+            "parent SIGTERM handler",
+            || {
+                fs::read_to_string(&status_path)
+                    .ok()
+                    .and_then(|text| {
+                        text.lines()
+                            .find_map(|line| line.strip_prefix("SigCgt:\t"))
+                            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+                    })
+                    .is_some_and(|mask| (mask & term_bit) != 0)
+            },
+        ) {
+            panic!("{err}");
         }
         // SAFETY: sends SIGTERM to the spawned warpspec process during runner startup
         assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);

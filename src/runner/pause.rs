@@ -207,3 +207,151 @@ impl Drop for Guard {
         imp::restore();
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{hold, own_group};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CHILD_ENV: &str = "WARPSPEC_PAUSE_SIGNAL_WINDOW_CHILD";
+    const READY_LINE: &str = "WARPSPEC_PAUSE_CHILD_READY";
+
+    struct ReapChild(Option<Child>);
+
+    impl ReapChild {
+        fn new(child: Child) -> Self {
+            Self(Some(child))
+        }
+
+        fn as_mut(&mut self) -> &mut Child {
+            self.0.as_mut().expect("child still owned")
+        }
+
+        fn wait(mut self) -> std::process::ExitStatus {
+            self.0.take().expect("child still owned").wait().unwrap()
+        }
+    }
+
+    impl Drop for ReapChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_signal_survives_before_handler_install() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            static CAUGHT: AtomicUsize = AtomicUsize::new(0);
+            extern "C" fn on_term(_: libc::c_int) {
+                CAUGHT.fetch_add(1, Ordering::SeqCst);
+            }
+
+            // verify no SIGTERM handler is installed yet and pre_exec blocked SIGTERM
+            // SAFETY: queries current disposition and signal mask of this process
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                assert_eq!(
+                    libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut old),
+                    0
+                );
+                assert_eq!(old.sa_sigaction, libc::SIG_DFL);
+
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(
+                    libc::sigprocmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask),
+                    0
+                );
+                assert_eq!(libc::sigismember(&mask, libc::SIGTERM), 1);
+            }
+
+            // leading newline separates the marker from libtest's single-threaded prefix
+            println!("\n{READY_LINE}");
+            std::io::stdout().flush().unwrap();
+
+            // block until the parent forwards the saved SIGTERM and closes stdin
+            let mut buf = Vec::new();
+            std::io::stdin().read_to_end(&mut buf).unwrap();
+
+            // verify SIGTERM actually arrived while SIG_DFL was active, then install and unblock
+            // SAFETY: checks pending signals, installs an async-signal-safe handler, and unblocks
+            unsafe {
+                let mut pending: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(libc::sigpending(&mut pending), 0);
+                assert_eq!(
+                    libc::sigismember(&pending, libc::SIGTERM),
+                    1,
+                    "expected SIGTERM to be pending before handler installation"
+                );
+
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = on_term as *const () as libc::sighandler_t;
+                act.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut act.sa_mask);
+                assert_eq!(
+                    libc::sigaction(libc::SIGTERM, &act, std::ptr::null_mut()),
+                    0
+                );
+
+                let mut unblock: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(libc::sigemptyset(&mut unblock), 0);
+                assert_eq!(libc::sigaddset(&mut unblock, libc::SIGTERM), 0);
+                assert_eq!(
+                    libc::sigprocmask(libc::SIG_UNBLOCK, &unblock, std::ptr::null_mut()),
+                    0
+                );
+            }
+            assert_eq!(CAUGHT.load(Ordering::SeqCst), 1);
+            return;
+        }
+
+        let guard = hold();
+        // raise SIGTERM before spawn so it is saved in PENDING and forwarded by forward_to
+        // SAFETY: hold() installed the parent SIGTERM handler above
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "runner::pause::tests::forwarded_signal_survives_before_handler_install",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        own_group(&mut cmd);
+
+        let mut child = ReapChild::new(cmd.spawn().unwrap());
+        let child_pid = child.as_mut().id();
+        let stdout = child.as_mut().stdout.take().unwrap();
+        let stdin = child.as_mut().stdin.take().unwrap();
+
+        // wait until child has exec'd and confirmed SIG_DFL is still active
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "child exited before signaling readiness");
+            if line.trim() == READY_LINE || line.contains(READY_LINE) {
+                break;
+            }
+        }
+
+        // forward saved SIGTERM before the child installs any handler, then release stdin
+        guard.forward_to(child_pid);
+        drop(stdin);
+
+        let status = child.wait();
+        assert!(
+            status.success(),
+            "child did not survive pre-handler SIGTERM delivery: {status:?}"
+        );
+    }
+}
