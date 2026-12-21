@@ -90,6 +90,8 @@ pub trait Data: Clone + Display {
 
 /// Engine evaluation needed only when writing a deferred value
 pub trait Expand<V: Data> {
+    /// Check the integer width required by the Java encoder
+    fn integer(&self, value: i64, error: impl FnOnce() -> Fault) -> R<i32>;
     /// Materialize the next layer under the engine's evaluation limits
     fn expand(&self, v: &V, op: &str) -> R<V>;
 }
@@ -167,7 +169,7 @@ impl<A> Encoder<'_, A> {
     {
         match v.view() {
             View::Int(i) => {
-                let n = i32::try_from(i).map_err(|_| {
+                let n = self.adapter.integer(i, || {
                     V::error(format!(
                         "{} cannot encode the integer {i}, outside TLC's range \
                          -2147483648..2147483647",
@@ -830,13 +832,13 @@ mod tests {
             "FromCBOR",
             &Interner::default(),
             &|s| s == "x",
-            Budget::OUTSIDE_EVAL,
+            Budget::TLC32_TEST,
         )
     }
 
     #[test]
     fn decoded_set_does_not_grow_a_value_vec() {
-        let mut budget = Budget::OUTSIDE_EVAL;
+        let mut budget = Budget::TLC32_TEST;
         budget.max_set_size = 10;
         let bytes = [217, 1, 2, 139, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let value = decode_value(
@@ -866,7 +868,7 @@ mod tests {
             let mut wide = vec![27];
             wide.extend(u64::to_be_bytes(n));
             assert_eq!(
-                encode(&read(&wide).unwrap(), "ToCBOR", &Budget::OUTSIDE_EVAL).unwrap(),
+                encode(&read(&wide).unwrap(), "ToCBOR", &Budget::TLC32_TEST).unwrap(),
                 expected
             );
         }
@@ -883,7 +885,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                encode(&read(wire).unwrap(), "ToCBOR", &Budget::OUTSIDE_EVAL).unwrap(),
+                encode(&read(wire).unwrap(), "ToCBOR", &Budget::TLC32_TEST).unwrap(),
                 canonical
             );
         }

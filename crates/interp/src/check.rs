@@ -939,6 +939,26 @@ impl Report {
     }
 }
 
+/// Source of an integer literal rejected during TLC startup
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumeralSite {
+    /// A loaded TLA+ module
+    Spec,
+    /// The model configuration
+    Cfg,
+}
+
+impl NumeralSite {
+    fn tlc_message(self, numeral: &str) -> String {
+        match self {
+            Self::Cfg => format!(
+                "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{numeral}\""
+            ),
+            Self::Spec => format!("TLC can't handle a number this big.\n{numeral}"),
+        }
+    }
+}
+
 /// Why a check did not finish here
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -968,6 +988,8 @@ pub enum Stop {
     },
     /// SANY rejects the spec, with its messages
     Spec(String),
+    /// TLC rejects an oversized numeral before startup
+    NumberTooBig { site: NumeralSite, numeral: String },
     /// The cfg does not parse, or names what the spec does not define
     Config(String),
     /// Reading or parsing the configuration failed before SANY
@@ -999,8 +1021,9 @@ pub struct Printed {
 
 impl Stop {
     /// What it says
-    pub fn message(&self) -> &str {
+    pub fn message(&self) -> std::borrow::Cow<'_, str> {
         match self {
+            Stop::NumberTooBig { site, numeral } => site.tlc_message(numeral).into(),
             Stop::Startup { stop, .. } => stop.message(),
             Stop::Limit(m)
             | Stop::MaybeEval(m)
@@ -1009,10 +1032,12 @@ impl Stop {
             | Stop::Config(m)
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
-            | Stop::Memory(m) => m,
-            Stop::UnsupportedAfterStartup { why, .. } => why,
-            Stop::TableFull(_) => "table full",
-            Stop::MissingNext => "The configuration file did not specify the next state predicate.",
+            | Stop::Memory(m) => m.as_str().into(),
+            Stop::UnsupportedAfterStartup { why, .. } => why.as_str().into(),
+            Stop::TableFull(_) => "table full".into(),
+            Stop::MissingNext => {
+                "The configuration file did not specify the next state predicate.".into()
+            }
         }
     }
 }
@@ -8487,7 +8512,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let budget = Budget::OUTSIDE_EVAL;
+        let budget = Budget::TLC32_TEST;
         let s = Value::seq(vec![Value::Model(a.clone()), Value::Int(1)], budget).unwrap();
         let q = permute(&s, &p, budget).unwrap();
         assert_eq!(
@@ -8514,7 +8539,7 @@ mod tests {
         let (a1, a2, a3) = (i.atom("a_1"), i.atom("a_2"), i.atom("a_3"));
         let (p1, p2, p3) = (i.atom("p1"), i.atom("p2"), i.atom("p3"));
         let (fk, fp) = (i.atom("k"), i.atom("peer"));
-        let budget = Budget::OUTSIDE_EVAL;
+        let budget = Budget::TLC32_TEST;
 
         let perm = |x: &Atom, y: &Atom, z: &Atom| -> HashMap<Atom, Value> {
             [

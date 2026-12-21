@@ -300,14 +300,30 @@ fn no_trace_keeps_the_error_and_counts() {
 }
 
 #[test]
-fn an_oversized_numeral_stops_in_the_loader_before_layout() {
+fn an_oversized_numeral_is_a_startup_error_before_layout() {
+    let schema = serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
     for c in CASES.iter().filter(|c| c.spec != "Overflow") {
         for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
             let out = check(c, backend, &[]);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["reason"], "unsupported");
+            validator.validate(&v).unwrap();
+            assert_eq!(out.status.code(), Some(c.exit), "{v}");
+            assert_eq!(v["result"], "error");
+            assert_eq!(v["exit_code"], 255);
+            assert_eq!(v["error"]["kind"], "number_too_big");
+            assert_eq!(v["error"]["numeral"], "2147483648");
+            assert_eq!(
+                v["error"]["site"],
+                if c.spec == "Big" { "spec" } else { "cfg" }
+            );
+            assert_eq!(v["error"].get("invariant"), Some(&serde_json::Value::Null));
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(c.error.as_ref().unwrap().message)
+            );
             assert!(v["stats"].is_null() && v["trace"].is_null());
         }
     }
@@ -359,6 +375,11 @@ fn warpspec_tlc_uses_tlcs_integers() {
             for line in error.message.lines() {
                 assert!(text.contains(line), "{line}: {text}");
             }
+        }
+        // TLC prints no behavior when evaluation fails during initial state generation
+        if c.exit == 75 {
+            assert!(!text.contains("State 1:"), "{text}");
+            continue;
         }
         for x in trace {
             assert!(text.contains(&format!("x = {x}")), "{text}");

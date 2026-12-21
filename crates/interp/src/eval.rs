@@ -1459,6 +1459,7 @@ impl<'p> Machine<'p> {
     /// Time, set-size and memory limits for this machine, with its lazy-value evaluator attached
     pub(crate) fn budget(&self) -> value::Budget<'_> {
         value::Budget::new(
+            self.prog.integers,
             &self.cutoff,
             &self.ticks,
             &self.expired,
@@ -4571,7 +4572,12 @@ impl<'p> value::LazyEval for Machine<'p> {
             for set in &entry.sets {
                 let sz = value::tlc_size(set, budget)?;
                 total = total.saturating_mul(sz);
-                if total > i32::MAX as u64 {
+                if total > *self.prog.integers.range().end() as u64 {
+                    if self.prog.integers == crate::IntegerPolicy::Math {
+                        return Err(Fault::unsupported(
+                            "function domain size exceeds the signed 64-bit range",
+                        ));
+                    }
                     return Err(Fault::eval(
                         "Overflow when computing the number of elements in a function's domain",
                     ));
@@ -5549,7 +5555,7 @@ mod tests {
 
     #[test]
     fn a_memo_serves_no_key_an_evaluation_would_normalize() {
-        let b = value::Budget::OUTSIDE_EVAL;
+        let b = value::Budget::TLC32_TEST;
         let names = value::Interner::default();
         let (a, z) = (names.atom("a"), names.atom("z"));
         let written = || {
@@ -5577,7 +5583,7 @@ mod tests {
         memo.put(key(&rec), &Value::Int(7));
         assert!(served(&rec));
         // and that record once normalized in place, which nothing can normalize again
-        rec.normalize_order().unwrap();
+        rec.normalize_order_in(value::Budget::TLC32_TEST).unwrap();
         assert_eq!(key(&rec).stamp.pending(), 0);
         assert!(served(&rec));
 
@@ -5588,7 +5594,9 @@ mod tests {
         let pending = written();
         assert_eq!(key(&pending).stamp.pending(), 1);
         assert!(!served(&pending));
-        pending.normalize_order().unwrap();
+        pending
+            .normalize_order_in(value::Budget::TLC32_TEST)
+            .unwrap();
         assert!(served(&pending));
 
         // an evaluation that normalizes a key keeps nothing
@@ -5597,14 +5605,14 @@ mod tests {
         let state = [fresh.clone(), Value::Int(0)];
         let before = MemoKey::capture(&memo, &Ctx::succ(None, St::Full(&state))).unwrap();
         assert_eq!(before.stamp.pending(), 1);
-        fresh.normalize_order().unwrap();
+        fresh.normalize_order_in(value::Budget::TLC32_TEST).unwrap();
         memo.put(before, &Value::TRUE);
         assert!(memo.last.borrow().is_none());
     }
 
     #[test]
     fn except_preserves_insertion_order_without_sharing_normalization() {
-        let b = value::Budget::OUTSIDE_EVAL;
+        let b = value::Budget::TLC32_TEST;
         let f = Value::insertion_function(
             vec![
                 (Value::Int(4), Value::Int(1)),
@@ -5621,7 +5629,9 @@ mod tests {
                 (Value::Int(2), Value::Int(9))
             ]
         );
-        updated.normalize_order().unwrap();
+        updated
+            .normalize_order_in(value::Budget::TLC32_TEST)
+            .unwrap();
         assert_eq!(updated.insertion_order(), None);
         assert_eq!(f.insertion_order(), Some([1, 0].as_slice()));
     }
@@ -5629,7 +5639,7 @@ mod tests {
     #[test]
     fn except_keeps_non_name_keys_quoted() {
         let names = value::Interner::default();
-        let budget = value::Budget::OUTSIDE_EVAL;
+        let budget = value::Budget::TLC32_TEST;
         let key = Value::Str(names.atom(""));
         let f = Value::fun(
             vec![
@@ -5646,7 +5656,7 @@ mod tests {
 
     #[test]
     fn normalized_union_walk_keeps_the_predicate_exception() {
-        let budget = value::Budget::OUTSIDE_EVAL;
+        let budget = value::Budget::TLC32_TEST;
         let fault = TlcError::Assert("predicate".into());
         let filter = Value::Lazy(LazySet::new(Lazy::FailedFilter(
             Value::Lazy(LazySet::new(Lazy::Interval(1, 2))),
@@ -5699,7 +5709,7 @@ mod tests {
                 assert!(cyclic.borrow().is_empty());
                 memo.clear_cyclic_lambda(frame);
                 assert!(matches!(
-                    memo.get_callable(&Ctx::CONSTANT, value::Budget::OUTSIDE_EVAL, Some(frame)),
+                    memo.get_callable(&Ctx::CONSTANT, value::Budget::TLC32_TEST, Some(frame)),
                     Some(Callable::Lambda { env: Some(ref e), .. }) if Rc::ptr_eq(e, frame)
                 ));
             }
@@ -5725,7 +5735,7 @@ mod tests {
                 memo.put_callable(&Ctx::CONSTANT, &lam, Some(outer_frame), &cyclic);
                 assert_eq!(cyclic.borrow().len(), 1);
                 assert!(matches!(
-                    memo.get_callable(&Ctx::CONSTANT, value::Budget::OUTSIDE_EVAL, Some(outer_frame)),
+                    memo.get_callable(&Ctx::CONSTANT, value::Budget::TLC32_TEST, Some(outer_frame)),
                     Some(Callable::Lambda { env: Some(ref e), .. }) if Rc::ptr_eq(e, inner_frame)
                 ));
             }

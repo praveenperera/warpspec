@@ -119,6 +119,7 @@ pub trait LazyEval {
 /// Time and set-size limits checked while building, listing and sorting large sets
 #[derive(Clone, Copy)]
 pub struct Budget<'a> {
+    pub(crate) integers: warpspec_sema::IntegerPolicy,
     pub(crate) order_log: Option<&'a OrderLog>,
     pub(crate) immutable_order: bool,
     cutoff: Option<&'a Cutoff>,
@@ -156,6 +157,19 @@ enum SizeCheck {
 }
 
 impl<'a> Budget<'a> {
+    /// Narrow a Java operand or wire field without reporting a TLC error for a valid math integer
+    pub fn java_int(self, value: impl TryInto<i32>, error: impl FnOnce() -> Fault) -> R<i32> {
+        value.try_into().map_err(|_| self.java_range_error(error()))
+    }
+
+    /// Classify an integer range failure at a Java boundary
+    pub fn java_range_error(self, error: Fault) -> Fault {
+        match self.integers {
+            warpspec_sema::IntegerPolicy::Math => Fault::unsupported(error.message()),
+            warpspec_sema::IntegerPolicy::Tlc32 => error,
+        }
+    }
+
     /// Track insertion order changes in the current evaluation
     pub(crate) fn with_order_log(mut self, log: &'a OrderLog) -> Self {
         self.order_log = Some(log);
@@ -174,25 +188,33 @@ impl<'a> Budget<'a> {
         self
     }
 
-    /// No deadline and the default set bound, for work outside evaluating the spec: printing
-    /// a value in a message or trace, ordering values, and building the cfg's constants. The
-    /// spec's evaluation always runs under its machine's budget, which carries the run's
-    /// `-maxSetSize` and deadline
-    pub const OUTSIDE_EVAL: Self = Budget {
-        size_check: SizeCheck::Evaluation,
-        comparison: Comparison::Tlc,
-        listed: ListedSets::Tlc,
-        cutoff: None,
-        ticks: None,
-        expired: None,
-        max_set_size: DEFAULT_MAX_SET_SIZE,
-        memory: None,
-        order_log: None,
-        immutable_order: false,
-        eval: None,
-    };
+    /// No deadline and the default set bound, with the calling run's integer policy
+    pub const fn outside_eval(integers: warpspec_sema::IntegerPolicy) -> Self {
+        Budget {
+            integers,
+            size_check: SizeCheck::Evaluation,
+            comparison: Comparison::Tlc,
+            listed: ListedSets::Tlc,
+            cutoff: None,
+            ticks: None,
+            expired: None,
+            max_set_size: DEFAULT_MAX_SET_SIZE,
+            memory: None,
+            order_log: None,
+            immutable_order: false,
+            eval: None,
+        }
+    }
 
+    /// Render values without imposing a narrower limit than the stored integers
+    const DIAGNOSTIC: Self = Self::outside_eval(warpspec_sema::IntegerPolicy::Math);
+
+    /// Fixed budget for tests of TLC semantics
+    pub const TLC32_TEST: Self = Self::outside_eval(warpspec_sema::IntegerPolicy::Tlc32);
+
+    /// Create an evaluation budget with the frozen arithmetic policy
     pub fn new(
+        integers: warpspec_sema::IntegerPolicy,
         cutoff: &'a Cutoff,
         ticks: &'a Cell<u32>,
         expired: &'a Cell<bool>,
@@ -204,13 +226,8 @@ impl<'a> Budget<'a> {
             ticks: Some(ticks),
             expired: Some(expired),
             max_set_size,
-            size_check: SizeCheck::Evaluation,
-            comparison: Comparison::Tlc,
-            listed: ListedSets::Tlc,
             memory: Some(memory),
-            order_log: None,
-            immutable_order: false,
-            eval: None,
+            ..Self::outside_eval(integers)
         }
     }
 
@@ -264,11 +281,11 @@ impl<'a> Budget<'a> {
         })
     }
 
-    /// A budget enforcing only a memory gate (for tests and budgeted value builders).
-    pub fn with_memory(memory: &'a Gate) -> Self {
+    /// Apply a memory limit without changing the integer policy
+    pub fn with_memory(self, memory: &'a Gate) -> Self {
         Budget {
             memory: Some(memory),
-            ..Self::OUTSIDE_EVAL
+            ..self
         }
     }
 
@@ -894,9 +911,13 @@ impl LazySet {
     }
 
     pub(crate) fn list_permutations(&self, b: Budget<'_>) {
-        if matches!(b.comparison, Comparison::Tlc)
-            && let Some(listed) = self.permutation_listing()
-        {
+        if matches!(b.comparison, Comparison::Tlc) {
+            self.mark_permutations_listed();
+        }
+    }
+
+    pub(crate) fn mark_permutations_listed(&self) {
+        if let Some(listed) = self.permutation_listing() {
             listed.set();
         }
     }
@@ -1754,7 +1775,7 @@ impl Value {
                         expr.write_unlisted(out)
                     }
                     Writing::Diagnostic if is_unlisted(l) => l.write_unlisted(out),
-                    Writing::Diagnostic => match materialize(l, Budget::OUTSIDE_EVAL) {
+                    Writing::Diagnostic => match materialize(l, Budget::DIAGNOSTIC) {
                         Ok(v) => v.write_tla(out),
                         Err(_) => l.write_unlisted(out),
                     },
@@ -1808,7 +1829,7 @@ impl Value {
             }
             Value::LazyFun(_) => json!("<function>"),
             Value::Lazy(l) if l.subset_expression().is_some() => json!(self.to_string()),
-            Value::Lazy(l) => match materialize(l, Budget::OUTSIDE_EVAL) {
+            Value::Lazy(l) => match materialize(l, Budget::DIAGNOSTIC) {
                 Ok(v) => v.to_json(),
                 Err(_) => {
                     let mut s = String::new();
@@ -3388,7 +3409,7 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
             Ok(())
         }
         Lazy::FunSet(d, r) => {
-            // TLC's count, which stops multiplying past 32 bits rather than failing
+            // only the decision to list the set depends on this count
             let n = if tlc_is_empty(d, budget)? {
                 1
             } else {
@@ -3398,10 +3419,10 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
                 } else {
                     let mut n = 1u64;
                     for _ in 0..dn {
-                        if n > i32::MAX as u64 {
+                        if n >= TLC_ENUM_BOUND {
                             break;
                         }
-                        n *= rn;
+                        n = n.saturating_mul(rn);
                     }
                     n
                 }
@@ -3454,7 +3475,7 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
 }
 
 /// TLC's count of a set of records or tuples as its `ToString` takes it: 0 at the first empty
-/// part, and otherwise the product, which stops multiplying past 32 bits rather than failing
+/// part, and otherwise a count sufficient to decide whether to enumerate
 fn strict_product_len<'a>(parts: impl Iterator<Item = &'a Value>, budget: Budget<'_>) -> R<u64> {
     let mut n = 1u64;
     for s in parts {
@@ -3462,8 +3483,8 @@ fn strict_product_len<'a>(parts: impl Iterator<Item = &'a Value>, budget: Budget
         if k == 0 {
             return Ok(0);
         }
-        if n <= i32::MAX as u64 {
-            n *= k;
+        if n < TLC_ENUM_BOUND {
+            n = n.saturating_mul(k);
         }
     }
     Ok(n)
@@ -3484,8 +3505,11 @@ pub fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
 }
 
 fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
-    const MAX: u64 = i32::MAX as u64;
+    let max = *budget.integers.range().end() as u64;
     let over = || {
+        if budget.integers == warpspec_sema::IntegerPolicy::Math {
+            return Fault::unsupported("set size exceeds the signed 64-bit range");
+        }
         Fault::eval(format!(
             "Overflow when computing the number of elements in {v}: TLC's integers are 32-bit"
         ))
@@ -3504,14 +3528,17 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         Lazy::Any => Err(Fault::eval("ANY has no size")),
         Lazy::Perms(_) => {
             let n = lazy_len(l, budget)?
-                .filter(|n| *n <= MAX)
+                .filter(|n| *n <= max)
                 .ok_or_else(over)?;
             l.list_permutations(budget);
             Ok(n)
         }
         Lazy::Interval(a, b) => {
             let n = interval_len(*a, *b);
-            if n > MAX {
+            if n > max {
+                if budget.integers == warpspec_sema::IntegerPolicy::Math {
+                    return Err(over());
+                }
                 return Err(Fault::eval(format!(
                     "Size of interval value exceeds the maximum representable size (32bits): {a}..{b}."
                 )));
@@ -3570,7 +3597,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
             .members(budget)?
             .len() as u64),
         Lazy::Subset(s) => match tlc_size(s, budget)? {
-            n if n >= 31 => Err(over()),
+            n if n > u64::from(max.ilog2()) => Err(over()),
             n => Ok(1 << n),
         },
         Lazy::FunSet(d, r) => {
@@ -3585,11 +3612,11 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
                 return Ok(1);
             }
             let dn = tlc_size(d, budget)?;
-            // rn is at least 2 here, so this stops within 32 rounds
+            // rn is at least 2 here, so this stops within 64 rounds
             let mut n = 1u64;
             for _ in 0..dn {
-                n *= rn;
-                if n > MAX {
+                n = n.checked_mul(rn).ok_or_else(over)?;
+                if n > max {
                     return Err(over());
                 }
             }
@@ -3605,7 +3632,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
 }
 
 /// TLC's `size()` of a set of records or tuples with parts `parts`: 0 when one is empty, asked
-/// of each in order until one is, and otherwise their product, failing past 32 bits
+/// of each in order until one is, and otherwise their product within the selected range
 fn tlc_product_size<'a>(
     parts: impl Iterator<Item = &'a Value> + Clone,
     over: &dyn Fn() -> Fault,
@@ -3618,8 +3645,8 @@ fn tlc_product_size<'a>(
     }
     let mut n = 1u64;
     for s in parts {
-        n *= tlc_size(s, budget)?;
-        if n > i32::MAX as u64 {
+        n = n.checked_mul(tlc_size(s, budget)?).ok_or_else(over)?;
+        if n > *budget.integers.range().end() as u64 {
             return Err(over());
         }
     }
@@ -3782,7 +3809,7 @@ impl Lazy {
         };
         match original {
             Lazy::Subset(s)
-                if tlc_size(s, Budget::OUTSIDE_EVAL).is_ok_and(|n| n >= TLC_LISTED_SUBSET_BASE) =>
+                if tlc_size(s, Budget::DIAGNOSTIC).is_ok_and(|n| n >= TLC_LISTED_SUBSET_BASE) =>
             {
                 Some(original)
             }
@@ -4367,7 +4394,7 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
             // staged sets may have been ordered structurally, without TLC's
             // type checks. Printing them forces comparisons, even inside Seq
             for pair in xs.windows(2) {
-                cmp(&pair[0], &pair[1], Budget::OUTSIDE_EVAL)?;
+                cmp(&pair[0], &pair[1], Budget::DIAGNOSTIC)?;
             }
             xs.iter().try_for_each(check_diagnostic)
         }
@@ -4391,7 +4418,7 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
                 if let Lazy::Unreduced(_, _, Origin::Filter(base, _)) = &**l {
                     check_diagnostic(base)?;
                 }
-                v.members(Budget::OUTSIDE_EVAL)?
+                v.members(Budget::DIAGNOSTIC)?
                     .iter()
                     .try_for_each(check_diagnostic)
             }
@@ -5917,7 +5944,7 @@ mod tests {
     use crate::order::fingerprinted;
     use warpspec_sema::Interner;
 
-    const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+    const B: Budget<'static> = Budget::TLC32_TEST;
 
     #[test]
     fn diagnostics_distinguish_set_operators_and_opaque_values() {
@@ -6301,7 +6328,7 @@ mod tests {
     #[test]
     fn budget_with_memory_charges_aggregate_value_allocations() {
         let gate = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), 100);
-        let budget = Budget::with_memory(&gate);
+        let budget = Budget::TLC32_TEST.with_memory(&gate);
         let v1 = budget.vec::<u8>(64).expect("first 64-byte vec fits in 100");
         assert!(v1.capacity() >= 64);
         assert!(
@@ -6314,14 +6341,14 @@ mod tests {
         // overflowing layouts without panicking.
         let header = List::<u8>::allocation_bytes(0).unwrap();
         let gate2 = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), header + 16);
-        let budget2 = Budget::with_memory(&gate2);
+        let budget2 = Budget::TLC32_TEST.with_memory(&gate2);
         let _empty = budget2.items::<u8>(Vec::new()).expect("one header fits");
         assert!(
             budget2.items::<u8>(Vec::new()).is_err(),
             "second List header must exceed cap"
         );
         let gate3 = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), 128);
-        let budget3 = Budget::with_memory(&gate3);
+        let budget3 = Budget::TLC32_TEST.with_memory(&gate3);
         assert!(
             budget3
                 .items_from(usize::MAX, std::iter::repeat_n(0u64, usize::MAX))

@@ -116,7 +116,7 @@ impl Admit<'_, '_> {
             Value::Bool(x) => Ok(self.tree.bool(*x)),
             Value::Int(i) => match i32::try_from(*i) {
                 Ok(i) => Ok(self.tree.int(i)),
-                Err(_) => Err(identity(format!("{i} is outside TLC's 32-bit integers"))),
+                Err(_) => Err(AdmissionError::IntegerWidth(*i)),
             },
             Value::Str(s) => Ok(self.tree.str(self.name(s)?)?),
             Value::Model(m) => Ok(self.tree.model(self.name(m)?)?),

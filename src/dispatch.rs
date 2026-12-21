@@ -149,7 +149,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Err(reason) => {
             let mut stop = reason.stop(output.tlc.is_some());
             if let Backend::Gpu { cuda } = r.backend {
-                stop = eligibility::mode_without_cpu(cuda, stop.message(), &mut output);
+                stop = eligibility::mode_without_cpu(cuda, &stop.message(), &mut output);
             }
             return output.show(Err(stop), startup_prints);
         }
@@ -256,7 +256,7 @@ impl Policy {
         output: &mut report::Output,
     ) -> Result<report::Completion, Stop> {
         if self.permits_fallback() {
-            return interpret(ready, Some(reason.message().to_owned()), output);
+            return interpret(ready, Some(reason.message().into_owned()), output);
         }
         Err(reason)
     }

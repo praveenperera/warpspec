@@ -224,6 +224,26 @@ impl Printer {
         self.finish(StopKind::Config.exit_code())
     }
 
+    pub(crate) fn number_too_big(
+        &self,
+        site: warpspec_interp::NumeralSite,
+        message: &str,
+    ) -> ExitCode {
+        self.preamble();
+        let id = match site {
+            warpspec_interp::NumeralSite::Cfg => {
+                self.opening();
+                1000
+            }
+            warpspec_interp::NumeralSite::Spec => {
+                self.start(&[]);
+                2265
+            }
+        };
+        self.stream.emit(id, 1, message);
+        self.finish(255)
+    }
+
     pub(crate) fn config_error(&self, kind: ErrorKind, message: &str) -> ExitCode {
         self.preamble();
         self.opening();

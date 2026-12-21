@@ -478,6 +478,17 @@ pub fn check_modes(
     others: &[(&str, &str)],
     backend: &str,
 ) -> Vec<(String, (Option<i32>, Value))> {
+    check_modes_with_args(tla, cfg, others, backend, &[])
+}
+
+/// Check each storage mode with additional checker options
+pub fn check_modes_with_args(
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    backend: &str,
+    flags: &[&str],
+) -> Vec<(String, (Option<i32>, Value))> {
     let dir = tempfile::tempdir().expect("temp dir");
     for (name, text) in others {
         std::fs::write(dir.path().join(format!("{name}.tla")), text).expect("write a module");
@@ -505,6 +516,7 @@ pub fn check_modes(
             backend,
             "--json",
         ];
+        args.extend_from_slice(flags);
         args.extend_from_slice(extra);
         let out = run(&args);
         (format!("{backend} {mode}"), (out.status.code(), json(&out)))

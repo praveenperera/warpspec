@@ -16,6 +16,31 @@ pub(crate) enum Answer {
     Finished(Box<FinalReport>),
 }
 
+pub(super) fn number_too_big(
+    output: &Output,
+    site: warpspec_interp::NumeralSite,
+    numeral: &str,
+    message: &str,
+    startup: &[Vec<String>],
+) -> ExitCode {
+    use warpspec_interp::NumeralSite;
+    if let Some(tlc) = &output.tlc {
+        return tlc.number_too_big(site, message);
+    }
+    let site = match site {
+        NumeralSite::Spec => "spec",
+        NumeralSite::Cfg => "cfg",
+    };
+    if output.json {
+        let mut out = output.envelope("error", 255, startup);
+        out["error"] = json!({"kind":"number_too_big","invariant":null,"message":message,"hint":null,"numeral":numeral,"site":site});
+        println!("{out}");
+    } else {
+        eprintln!("Error: {message}");
+    }
+    ExitCode::from(255)
+}
+
 impl Answer {
     pub(crate) fn finished(mut result: FinalReport) -> Self {
         let r = &mut result.report;

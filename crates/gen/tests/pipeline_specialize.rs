@@ -43,6 +43,7 @@ type Adjust = fn(&mut LayoutPlan);
 /// to the plan the layout helper places
 #[derive(Clone, Copy, Default)]
 struct Extra {
+    integers: warpspec_sema::IntegerPolicy,
     view: Option<Vars>,
     adjust: Option<Adjust>,
     /// A change to the plan lowering alone receives, as a layout pass that broke its contract
@@ -247,7 +248,10 @@ fn run_with(
         RunConfig {
             grant: Recorded::default(),
             limits: Limits::default(),
-            options: Options::default(),
+            options: Options {
+                integers: extra.integers,
+                ..Options::default()
+            },
         },
         |outcome| -> Result<Ran, Stop> {
             let StartupOutcome::Ready(ready) = outcome else {
@@ -2085,11 +2089,15 @@ fn integer_errors_on_known_operands_carry_tlcs_text() {
         ("zero_divisor", "5 \\div 0"),
         ("quotient_overflow", "(-2147483647 - 1) \\div (0 - 1)"),
     ] {
-        let ran = run(
+        let ran = run_with(
             &format!("arithmetic_{name}"),
             &ARITHMETIC.replace("FAULTING", faulting),
             "INIT Init\nNEXT Next\n",
             |_| vec![(Sort::Int, int(0, 2))],
+            Extra {
+                integers: warpspec_sema::IntegerPolicy::Tlc32,
+                ..Extra::default()
+            },
             ModelPurpose::VerdictReady,
         );
         let Verdict::NextError { message, .. } = &reference(&ran).report.verdict else {
@@ -3689,5 +3697,34 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             Some(Declined::Resource(ResourceStop::TooLarge { what, size })),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn dynamic_integer_guards_distinguish_encoding_from_tlc_errors() {
+    use warpspec_sema::IntegerPolicy;
+    for (integers, site, expected) in [
+        (
+            IntegerPolicy::Math,
+            warpspec_abi::NO_SITE,
+            FaultKind::EncodingLimit,
+        ),
+        (IntegerPolicy::Tlc32, 0, FaultKind::ModuleError),
+    ] {
+        let ran = run_with(
+            "dynamic_integer_guard",
+            "---- MODULE Guard ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 1\nNext == x' = IF x = 1 THEN x + 2147483647 ELSE 1\n====\n",
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 1))],
+            Extra {
+                integers,
+                ..Extra::default()
+            },
+            ModelPurpose::VerdictReady,
+        );
+        let m = verdict(&ran);
+        let init = &m.meta.init[..m.meta.words as usize];
+        assert_eq!(stop_site(m, init, 0), Some((site, Some(expected))));
+        assert_eq!(both(&ran).stop.as_deref(), Some("fault"));
     }
 }

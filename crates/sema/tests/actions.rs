@@ -303,7 +303,7 @@ impl<'a> Host<'a> {
     fn constant(&self, n: &str) -> Option<V> {
         let (_, v) = self.spec.cfg.base.constants.iter().find(|(k, _)| k == n)?;
         Some(match v {
-            CfgValue::Int(i) => V::Int(i64::from(*i)),
+            CfgValue::Int(i) => V::Int(*i),
             CfgValue::Bool(b) => V::Bool(*b),
             CfgValue::Str(s) => V::Str(s.clone()),
             other => panic!("cfg value {other:?}"),

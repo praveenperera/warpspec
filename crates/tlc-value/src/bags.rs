@@ -35,28 +35,28 @@ fn operands(
     ))
 }
 
-/// A bag count must fit TLC's signed Java integer before arithmetic
-pub fn integer(v: &Value) -> R<i32> {
-    i32::try_from(v.as_int()?)
-        .map_err(|_| Fault::unsupported("bag multiplicity outside TLC's integers"))
+/// The count of a bag entry
+pub fn integer(v: &Value) -> R<i64> {
+    v.as_int()
 }
 
-fn cast_count(method: Method, v: &Value) -> R<i32> {
+/// Subtract bag counts with the selected module semantics
+pub fn subtract(x: i64, y: i64, b: Budget<'_>) -> R<i64> {
+    match b.integers {
+        warpspec_sema::IntegerPolicy::Math => b.integers.subtract(x, y),
+        warpspec_sema::IntegerPolicy::Tlc32 => Ok(i64::from((x as i32).wrapping_sub(y as i32))),
+    }
+}
+
+fn cast_count(method: Method, v: &Value) -> R<i64> {
     match v {
         Value::Int(_) => integer(v),
         _ => Err(method.cast(v)),
     }
 }
 
-fn add(x: i32, y: i32) -> R<Value> {
-    x.checked_add(y)
-        .map(|n| Value::Int(n.into()))
-        .ok_or_else(|| Fault::integer_overflow(&format!("{x}+{y}")))
-}
-
 fn valid(kv: &Graph) -> bool {
-    kv.iter()
-        .all(|(_, v)| matches!(v, Value::Int(1..=2147483647)))
+    kv.iter().all(|(_, v)| matches!(v, Value::Int(1..)))
 }
 
 /// EmptyBag retains a listed function domain
@@ -71,21 +71,19 @@ pub fn is_a_bag(v: &Value, b: Budget<'_>) -> R<bool> {
 
 /// BagCardinality validates each count immediately before adding it
 pub fn bag_cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
-    let mut total = 0i32;
+    let mut total = 0i64;
     for (_, count) in graph("BagCardinality", v, b)? {
         b.tick()?;
         if !matches!(count, Value::Int(n) if n > 0) {
             return Err(module_argument("BagCardinality", "a bag", v, b));
         }
         let n = integer(&count)?;
-        total = total
-            .checked_add(n)
-            .ok_or_else(|| Fault::integer_overflow(&format!("{total}+{n}")))?;
+        total = b.integers.add(total, n)?;
     }
-    Ok(Value::Int(total.into()))
+    Ok(Value::Int(total))
 }
 
-fn lookup(method: Method, op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<i32> {
+fn lookup(method: Method, op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<i64> {
     // the Java override dereferences null before it can format an invalid operand
     let entries = v
         .fcn_entries(b)?
@@ -104,7 +102,7 @@ fn lookup(method: Method, op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<
 
 /// CopiesIn reads only the first matching count, even if it is negative
 pub fn copies_in(key: &Value, v: &Value, b: Budget<'_>) -> R<Value> {
-    lookup(Method::CopiesIn, "CopiesIn", key, v, b).map(|n| Value::Int(n.into()))
+    lookup(Method::CopiesIn, "CopiesIn", key, v, b).map(Value::Int)
 }
 
 /// BagIn tests for a strictly positive count
@@ -117,7 +115,10 @@ fn accumulate(method: Method, out: &mut Graph, key: Value, count: Value, b: Budg
     for (k, n) in out.iter_mut() {
         b.tick()?;
         if eq(&key, k, b)? {
-            *n = add(cast_count(method, n)?, cast_count(method, &count)?)?;
+            *n = Value::Int(
+                b.integers
+                    .add(cast_count(method, n)?, cast_count(method, &count)?)?,
+            );
             return Ok(());
         }
     }
@@ -146,7 +147,7 @@ pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
         for (key, count) in &mut out[..len] {
             b.tick()?;
             if eq(&k, key, b)? {
-                *count = add(integer(count)?, integer(&v)?)?;
+                *count = Value::Int(b.integers.add(integer(count)?, integer(&v)?)?);
                 continue 'right;
             }
         }
@@ -156,12 +157,12 @@ pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
     Value::insertion_function(out, b)
 }
 
-fn difference(method: Method, key: &Value, count: &Value, rhs: &Graph, b: Budget<'_>) -> R<i32> {
+fn difference(method: Method, key: &Value, count: &Value, rhs: &Graph, b: Budget<'_>) -> R<i64> {
     let n = cast_count(method, count)?;
     for (k, v) in rhs {
         b.tick()?;
         if eq(key, k, b)? {
-            return Ok(n.wrapping_sub(cast_count(method, v)?));
+            return subtract(n, cast_count(method, v)?, b);
         }
     }
     Ok(n)
@@ -175,7 +176,7 @@ pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
         b.tick()?;
         let n = difference(Method::BagDiff, &k, &v, &rhs, b)?;
         if n > 0 {
-            out.push((k, Value::Int(n.into())))
+            out.push((k, Value::Int(n)))
         }
     }
     if order == Normalization::Normalized {

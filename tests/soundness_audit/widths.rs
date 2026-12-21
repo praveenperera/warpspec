@@ -84,7 +84,13 @@ fn a_large_interval_is_tested_without_listing_it() {
 fn an_interval_too_large_to_size_is_tlcs_error() {
     let tla = "---- MODULE P2 ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == Cardinality(0..2147483647) > 0\n====\n";
     for b in BACKENDS {
-        let (code, v) = check("P2", tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", b, &[]);
+        let (code, v) = check(
+            "P2",
+            tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            b,
+            &["--tlc-ints"],
+        );
         assert_eq!(code, Some(75), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
         let message = v["error"]["message"].as_str().expect("a message");

@@ -6,7 +6,7 @@ use warpspec_tlc_value::{
 };
 use warpspec_value::Fault;
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
-const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+const B: Budget<'static> = Budget::TLC32_TEST;
 fn lazy(l: Lazy) -> Value {
     Value::Lazy(l.into())
 }
@@ -1089,12 +1089,17 @@ fn json_obeys_the_value_memory_budget() {
     let gate = Gate::with_byte_cap(MemoryLimit::default(), 32);
     let v = Value::Str(i.atom(&"x".repeat(128)));
     assert!(matches!(
-        formats::to_json(&v, Budget::with_memory(&gate)),
+        formats::to_json(&v, Budget::TLC32_TEST.with_memory(&gate)),
         Err(Fault::Unsupported(_))
     ));
     let gate = Gate::with_byte_cap(MemoryLimit::default(), 32);
     assert!(matches!(
-        formats::json_file_value("[1,2,3,4,5]", "input", &i, Budget::with_memory(&gate)),
+        formats::json_file_value(
+            "[1,2,3,4,5]",
+            "input",
+            &i,
+            Budget::TLC32_TEST.with_memory(&gate)
+        ),
         Err(Fault::Unsupported(_))
     ));
 }
@@ -1492,7 +1497,7 @@ fn structural_order_ignores_record_class_and_mutable_iteration_order() {
     assert!(!order.is_eq());
     assert_eq!(s1.cmp(&t), order);
     assert_eq!(r1.normalization(), Normalization::Insertion);
-    r1.normalize_order().unwrap();
+    r1.normalize_order_in(Budget::TLC32_TEST).unwrap();
     assert_eq!(s1.cmp(&t), order);
     let f = Value::fun(vec![(Value::Str(i.atom("0")), Int(1))], Dom::Listed, B).unwrap();
     let r = json(r#"{"0":1}"#);

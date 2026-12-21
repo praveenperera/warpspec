@@ -14,7 +14,7 @@ use warpspec_gen::pipeline::{
 use warpspec_interp::{
     CompilerInput, Limits, Options, RunConfig, StartupOutcome, Stop, Verdict, startup,
 };
-use warpspec_sema::hir::OpId;
+use warpspec_sema::{IntegerPolicy, hir::OpId};
 use warpspec_value::canon::CanonValue;
 use warpspec_value::error::ResourceStop;
 
@@ -33,6 +33,16 @@ fn with_input_for(
     cfg: &str,
     check: impl FnOnce(&CompilerInput<'_>) + Send,
 ) {
+    with_policy(request, IntegerPolicy::Math, tla, cfg, check);
+}
+
+fn with_policy(
+    request: CompileRequest,
+    integers: IntegerPolicy,
+    tla: &str,
+    cfg: &str,
+    check: impl FnOnce(&CompilerInput<'_>) + Send,
+) {
     let name = tla
         .split_whitespace()
         .skip_while(|w| *w != "MODULE")
@@ -46,7 +56,13 @@ fn with_input_for(
     let outcome = startup(
         &spec,
         &conf,
-        RunConfig::recorded(Options::default(), Limits::default()),
+        RunConfig::recorded(
+            Options {
+                integers,
+                ..Options::default()
+            },
+            Limits::default(),
+        ),
         |outcome| {
             let StartupOutcome::Ready(ready) = outcome else {
                 return Ok(Err("startup settled the check".to_string()));
@@ -371,8 +387,7 @@ fn open_integers_take_room_from_the_integer_options() {
     );
     with_input(&tla, PLAIN, |input| {
         // the default room is 2^5 - 1 values past the open side's seed: 0..36 in 6 bits;
-        // `x + 1` reaches TLC's 32-bit limit in either integer mode, where TLC stops with
-        // an overflow error, so it is a checked operation in both
+        // each addition must fit the compiled representation
         let (a, plan) = compile(input, &probe());
         assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
         let x = var(&plan, "x");
@@ -388,8 +403,10 @@ fn open_integers_take_room_from_the_integer_options() {
         assert_eq!(x.repr, int(0, 292, 9));
         let (_, plan) = compile(input, &with(|o| o.int_bits = Some(3)));
         assert_eq!(var(&plan, "x").repr, int(0, 268, 9));
+    });
+    with_policy(RUNTIME, IntegerPolicy::Tlc32, &tla, PLAIN, |input| {
         // TLC's own range reaches i32::MAX
-        let (a, plan) = compile(input, &with(|o| o.tlc_ints = true));
+        let (a, plan) = compile(input, &probe());
         assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
         assert_eq!(var(&plan, "x").repr, int(0, i64::from(i32::MAX), 31));
     });
@@ -863,19 +880,18 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
         let (a, _) = compile(input, &probe());
         assert_eq!(op_facts(input, &a, "Init").0, ExprClass::ValueFault);
     });
-    // TLC's integers are 32 bits in either mode, so the sum past them is TLC's overflow
+    // the runtime guard stops this path before the wide sum enters the state
     let over = module(
         "Over",
         "EXTENDS Naturals\nVARIABLE x\nInit == x = 2147483600\nNext == x' = x + 100",
     );
-    with_input(&over, PLAIN, |input| {
-        for opts in [probe(), with(|o| o.tlc_ints = true)] {
-            let (a, plan) = compile(input, &opts);
+    for policy in [IntegerPolicy::Math, IntegerPolicy::Tlc32] {
+        with_policy(RUNTIME, policy, &over, PLAIN, |input| {
+            let (a, plan) = compile(input, &probe());
             assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
-            // no successor succeeds, so only the initial value is ever held
             assert_eq!(var(&plan, "x").bounds, closed(2_147_483_600, 2_147_483_600));
-        }
-    });
+        });
+    }
     // comparing a string with `<` is TLC's error
     let typed = module(
         "Typed",
@@ -890,7 +906,7 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
         "BigDiv",
         "EXTENDS Integers\nVARIABLE x\nInit == x = ((-2)^63) \\div (-1)\nNext == UNCHANGED x",
     );
-    with_input(&div, PLAIN, |input| {
+    with_policy(RUNTIME, IntegerPolicy::Tlc32, &div, PLAIN, |input| {
         let solved = analyze(input, probe()).expect("the analysis accepts a reachable TLC error");
         let a = solved.analysis().clone();
         assert_eq!(op_facts(input, &a, "Init").0, ExprClass::ValueFault);
@@ -1238,8 +1254,8 @@ fn layouts_keep_every_leaf_within_one_word() {
         "EXTENDS Integers\nVARIABLES b, x, y\nInit == b = FALSE /\\ x = 0 /\\ y = 0\n\
          Next == \\E d \\in {-1, 1} : b' = ~b /\\ x' = x + d /\\ y' = y - d",
     );
-    with_input(&wide, PLAIN, |input| {
-        let (_, plan) = compile(input, &with(|o| o.tlc_ints = true));
+    with_policy(RUNTIME, IntegerPolicy::Tlc32, &wide, PLAIN, |input| {
+        let (_, plan) = compile(input, &probe());
         let placed: Vec<_> = plan
             .schema
             .vars
@@ -1581,14 +1597,20 @@ fn a_count_past_tlc_s_integers_is_an_error_not_a_value() {
                  Next == x' = Cardinality(x..2147483647)";
     let fits = "EXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\n\
                 Next == x' = Cardinality(1..((x + 1) % 4))";
-    for tlc_ints in [false, true] {
-        let opts = with(|o| o.tlc_ints = tlc_ints);
-        with_input(&module("LargeCard", large), PLAIN, |input| {
-            let (a, plan) = compile(input, &opts);
-            assert_eq!(next_root(input, &a), ExprClass::ValueFault);
-            // the count fails from the only state, so no step gives `x` another value
-            assert_eq!(var(&plan, "x").bounds, closed(0, 0));
-        });
+    {
+        let opts = probe();
+        with_policy(
+            RUNTIME,
+            IntegerPolicy::Tlc32,
+            &module("LargeCard", large),
+            PLAIN,
+            |input| {
+                let (a, plan) = compile(input, &opts);
+                assert_eq!(next_root(input, &a), ExprClass::ValueFault);
+                // the count fails from the only state, so no step gives `x` another value
+                assert_eq!(var(&plan, "x").bounds, closed(0, 0));
+            },
+        );
         with_input(&module("SmallCard", fits), PLAIN, |input| {
             let (a, plan) = compile(input, &opts);
             assert_eq!(next_root(input, &a), ExprClass::ValuePure);
@@ -2230,6 +2252,21 @@ fn a_recursive_function_s_effects_belong_to_its_definition() {
 
 #[test]
 fn cardinality_fails_wherever_a_size_may_pass_tlc_s_integers() {
+    let solved = |name: &str,
+                  body: &str,
+                  cfg: &str,
+                  check: fn(&CompilerInput<'_>, &Analysis, &LayoutPlan)| {
+        with_policy(
+            RUNTIME,
+            IntegerPolicy::Tlc32,
+            &module(name, body),
+            cfg,
+            |input| {
+                let (a, plan) = compile(input, &probe());
+                check(input, &a, &plan);
+            },
+        );
+    };
     // 3000000001 members: TLC's error
     solved(
         "BigCard",

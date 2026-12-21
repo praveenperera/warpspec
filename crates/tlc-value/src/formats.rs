@@ -670,20 +670,24 @@ fn from_json(j: &serde_json::Value, interner: &Interner, budget: Budget<'_>) -> 
         )?,
         J::Bool(b) => Value::Bool(*b),
         J::String(s) => Value::Str(interner.atom(s)),
-        J::Number(n) => Value::Int(gson_int(n)?),
+        J::Number(n) => Value::Int(gson_int(n, budget)?),
         J::Null => return Err(Fault::eval("JSON null has no TLA+ value")),
     })
 }
 
-/// A JSON integer as Gson's `getAsInt` reads it, narrowed to its low 32 bits. Gson reads
-/// any other number exactly as a decimal, whose integer part this cannot recover from the
-/// double it was parsed into, so those are refused
-pub fn gson_int(n: &serde_json::Number) -> R<i64> {
-    if let Some(i) = n.as_i64() {
-        return Ok(i64::from(i as i32));
-    }
-    if let Some(u) = n.as_u64() {
-        return Ok(i64::from(u as u32 as i32));
+/// Gson uses the low word in TLC mode. Math mode requires an exact Java integer
+pub fn gson_int(n: &serde_json::Number, budget: Budget<'_>) -> R<i64> {
+    if let Some(i) = n
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+    {
+        return match budget.integers {
+            warpspec_sema::IntegerPolicy::Tlc32 => Ok(i64::from(i as i32)),
+            warpspec_sema::IntegerPolicy::Math => i32::try_from(i)
+                .map(i64::from)
+                .map_err(|_| Fault::unsupported(format!("JSON integer {n} outside 32-bit range"))),
+        };
     }
     Err(Fault::unsupported(format!(
         "the JSON number {n}, which Gson narrows from its exact decimal value"
@@ -944,7 +948,7 @@ pub fn svg_elem_made(e: &Value, b: Budget<'_>, made: &impl Fn(&str)) -> R<String
 /// of radius `r` around (cx, cy), in Java's double arithmetic truncated toward zero as its
 /// (int) cast does
 pub fn ring_node(args: [&Value; 5], interner: &Interner, budget: Budget<'_>) -> R<Value> {
-    let [cx, cy, r, n, m] = ints("NodeOfRingNetwork", args)?;
+    let [cx, cy, r, n, m] = ints("NodeOfRingNetwork", args, budget)?;
     let angle = (2.0 * std::f64::consts::PI / m as f64) * n as f64;
     let x = (cx as f64 + r as f64 * angle.cos()) as i32;
     let y = (cy as f64 + r as f64 * angle.sin()) as i32;
@@ -970,10 +974,10 @@ pub fn point_on_line(
     let Value::Rec(from, RecordForm::Record) = from else {
         return Err(method.parameter_cast(from, "RecordValue"));
     };
-    let k = int32("PointOnLine", k)?;
+    let k = int32("PointOnLine", k, budget)?;
     let at = |p: &[(Atom, Value)], f: &str| {
         match field(p, f) {
-        Some(Value::Int(i)) => int32("PointOnLine", i),
+        Some(Value::Int(i)) => int32("PointOnLine", i, budget),
         Some(v) => Err(method.cast(v)),
         None => Err(method.null(r#"Cannot read field "val" because the return value of "tlc2.value.impl.RecordValue.select(tlc2.value.impl.Value)" is null"#)),
     }
@@ -997,16 +1001,18 @@ fn point(x: i32, y: i32, interner: &Interner, budget: Budget<'_>) -> R<Value> {
 }
 
 /// `i` as TLC's 32-bit integer
-fn int32(op: &str, i: &i64) -> R<i32> {
-    i32::try_from(*i).map_err(|_| Fault::eval(format!("{op} of {i}, past TLC's integers")))
+fn int32(op: &str, i: &i64, budget: Budget<'_>) -> R<i32> {
+    budget.java_int(*i, || {
+        Fault::eval(format!("{op} of {i}, past TLC's integers"))
+    })
 }
 
 /// The integers `xs`, as TLC's 32-bit integers
-fn ints<const N: usize>(op: &str, xs: [&Value; N]) -> R<[i32; N]> {
+fn ints<const N: usize>(op: &str, xs: [&Value; N], budget: Budget<'_>) -> R<[i32; N]> {
     let mut out = [0; N];
     for (o, x) in out.iter_mut().zip(xs) {
         *o = match x {
-            Value::Int(i) => int32(op, i)?,
+            Value::Int(i) => int32(op, i, budget)?,
             _ => return Err(Fault::eval(format!("{op} of {x}, which is no integer"))),
         };
     }
@@ -1528,8 +1534,8 @@ impl TxtOptions {
 /// The TXT options of `opts`; `Ok(None)` where TLC reports a Java exception's text or uses a
 /// charset warpspec does not reproduce, and an error for another format, whose definition
 /// TLC then evaluates and fails on
-pub fn txt_options(opts: &Value, op: &str) -> R<Option<TxtOptions>> {
-    let Some(fields) = record_fields(opts, Budget::OUTSIDE_EVAL)? else {
+pub fn txt_options(opts: &Value, op: &str, budget: Budget<'_>) -> R<Option<TxtOptions>> {
+    let Some(fields) = record_fields(opts, budget)? else {
         return Ok(None);
     };
     let get = |n: &str| fields.iter().find(|(k, _)| k.as_str() == n).map(|(_, v)| v);
@@ -1587,7 +1593,9 @@ mod tests {
                 ("openOptions", seq(vec![s(&i, "APPEND"), s(&i, "CREATE")])),
             ],
         );
-        let t = txt_options(&opts, "Serialize").unwrap().unwrap();
+        let t = txt_options(&opts, "Serialize", Budget::TLC32_TEST)
+            .unwrap()
+            .unwrap();
         assert!(t.ascii);
         assert_eq!(
             t.open,
@@ -1605,22 +1613,28 @@ mod tests {
                 ("openOptions", seq(vec![Value::Int(1)])),
             ],
         );
-        let t = txt_options(&mixed, "Serialize").unwrap().unwrap();
+        let t = txt_options(&mixed, "Serialize", Budget::TLC32_TEST)
+            .unwrap()
+            .unwrap();
         assert!(!t.ascii && t.open.is_none() && t.charset_holds("é"));
 
         let latin = rec(
             &i,
             vec![("format", s(&i, "TXT")), ("charset", s(&i, "ISO-8859-1"))],
         );
-        assert!(txt_options(&latin, "Serialize").unwrap().is_none());
         assert!(
-            txt_options(&Value::empty_seq(), "Serialize")
+            txt_options(&latin, "Serialize", Budget::TLC32_TEST)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            txt_options(&Value::empty_seq(), "Serialize", Budget::TLC32_TEST)
                 .unwrap()
                 .is_none()
         );
         let bin = rec(&i, vec![("format", s(&i, "BIN"))]);
         assert_eq!(
-            eval_msg(txt_options(&bin, "Deserialize")),
+            eval_msg(txt_options(&bin, "Deserialize", Budget::TLC32_TEST)),
             "Deserialize in the BIN format, which TLC evaluates as its definition's CHOOSE over an infinite set"
         );
     }
@@ -1652,13 +1666,13 @@ mod tests {
     }
 
     fn seq(xs: Vec<Value>) -> Value {
-        Value::seq(xs, Budget::OUTSIDE_EVAL).unwrap()
+        Value::seq(xs, Budget::TLC32_TEST).unwrap()
     }
 
     fn rec(i: &Interner, fs: Vec<(&str, Value)>) -> Value {
         Value::rec(
             fs.into_iter().map(|(n, v)| (i.atom(n), v)).collect(),
-            Budget::OUTSIDE_EVAL,
+            Budget::TLC32_TEST,
         )
         .unwrap()
     }
@@ -1681,12 +1695,8 @@ mod tests {
                 ("n", Value::Int(3)),
                 (
                     "s",
-                    Value::set(
-                        vec![Value::Int(2), Value::Int(1)],
-                        Budget::OUTSIDE_EVAL,
-                        true,
-                    )
-                    .unwrap(),
+                    Value::set(vec![Value::Int(2), Value::Int(1)], Budget::TLC32_TEST, true)
+                        .unwrap(),
                 ),
                 ("t", seq(vec![s(&i, "a\nb"), Value::FALSE])),
                 (
@@ -1694,20 +1704,16 @@ mod tests {
                     Value::fun(
                         vec![(Value::Int(2), Value::Int(0))],
                         Dom::Listed,
-                        Budget::OUTSIDE_EVAL,
+                        Budget::TLC32_TEST,
                     )
                     .unwrap(),
                 ),
             ],
         );
-        let j = to_json(&v, Budget::OUTSIDE_EVAL).unwrap();
+        let j = to_json(&v, Budget::TLC32_TEST).unwrap();
         assert_eq!(j, r#"{"n":3,"s":[1,2],"t":["a\nb",false],"f":{"2":0}}"#);
-        let back = json_file_value(&j, "d.json", &i, Budget::OUTSIDE_EVAL).unwrap();
-        let get = |f: &str| {
-            back.apply(&s(&i, f), Budget::OUTSIDE_EVAL)
-                .unwrap()
-                .unwrap()
-        };
+        let back = json_file_value(&j, "d.json", &i, Budget::TLC32_TEST).unwrap();
+        let get = |f: &str| back.apply(&s(&i, f), Budget::TLC32_TEST).unwrap().unwrap();
         assert_eq!(get("n"), Value::Int(3));
         assert_eq!(get("s"), seq(vec![Value::Int(1), Value::Int(2)]));
         assert_eq!(get("f"), rec(&i, vec![("2", Value::Int(0))]));
@@ -1718,14 +1724,14 @@ mod tests {
     fn json_writes_arrays_objects_and_escapes() {
         let i = Interner::default();
         let tup = seq(vec![Value::Int(7), Value::Model(i.atom("m"))]);
-        assert_eq!(to_json(&tup, Budget::OUTSIDE_EVAL).unwrap(), r#"[7,"m"]"#);
+        assert_eq!(to_json(&tup, Budget::TLC32_TEST).unwrap(), r#"[7,"m"]"#);
         assert_eq!(
-            to_json_array(&tup, Budget::OUTSIDE_EVAL).unwrap(),
+            to_json_array(&tup, Budget::TLC32_TEST).unwrap(),
             r#"[7,"m"]"#
         );
         // a tuple as an object is keyed by its 0-based positions
         assert_eq!(
-            to_json_object(&tup, Budget::OUTSIDE_EVAL).unwrap(),
+            to_json_object(&tup, Budget::TLC32_TEST).unwrap(),
             r#"{"0":7,"1":"m"}"#
         );
         let f = Value::fun(
@@ -1734,20 +1740,20 @@ mod tests {
                 (Value::Int(5), Value::TRUE),
             ],
             Dom::Listed,
-            Budget::OUTSIDE_EVAL,
+            Budget::TLC32_TEST,
         )
         .unwrap();
         assert_eq!(
-            to_json_array(&f, Budget::OUTSIDE_EVAL).unwrap(),
+            to_json_array(&f, Budget::TLC32_TEST).unwrap(),
             r#"{"3":"q\"\u0001\u2028","5":true}"#
         );
         let r = rec(&i, vec![("a", Value::Int(1))]);
         assert_eq!(
-            eval_msg(to_json_array(&r, Budget::OUTSIDE_EVAL)),
+            eval_msg(to_json_array(&r, Budget::TLC32_TEST)),
             "ToJsonArray of [a |-> 1]"
         );
         assert_eq!(
-            eval_msg(to_json_object(&Value::Int(1), Budget::OUTSIDE_EVAL)),
+            eval_msg(to_json_object(&Value::Int(1), Budget::TLC32_TEST)),
             "1 as a JSON object"
         );
     }
@@ -1760,20 +1766,20 @@ mod tests {
             seq(vec![Value::Int(2)]),
         ]);
         assert_eq!(
-            nd_json_file_text(&xs, Budget::OUTSIDE_EVAL).unwrap(),
+            nd_json_file_text(&xs, Budget::TLC32_TEST).unwrap(),
             "{\"k\":1}\n[2]\n"
         );
         assert_eq!(
-            json_file_text(&xs, Budget::OUTSIDE_EVAL).unwrap(),
+            json_file_text(&xs, Budget::TLC32_TEST).unwrap(),
             r#"[{"k":1},[2]]"#
         );
-        let set = Value::set(vec![Value::Int(1)], Budget::OUTSIDE_EVAL, true).unwrap();
+        let set = Value::set(vec![Value::Int(1)], Budget::TLC32_TEST, true).unwrap();
         assert!(matches!(
-            json_file_text(&set, Budget::OUTSIDE_EVAL),
+            json_file_text(&set, Budget::TLC32_TEST),
             Err(Fault::Module(_))
         ));
         assert!(matches!(
-            nd_json_file_text(&set, Budget::OUTSIDE_EVAL),
+            nd_json_file_text(&set, Budget::TLC32_TEST),
             Err(Fault::Module(_))
         ));
 
@@ -1781,7 +1787,7 @@ mod tests {
             "{\"k\":1}\n\n  [2, 4294967297]  \r\n",
             "p",
             &i,
-            Budget::OUTSIDE_EVAL,
+            Budget::TLC32_TEST,
         )
         .unwrap();
         assert_eq!(
@@ -1792,22 +1798,22 @@ mod tests {
             ])
         );
         // lenient Gson reads `nope` as the string "nope", so tier 0 refuses it
-        match nd_json_file_value("1\nnope\n", "p", &i, Budget::OUTSIDE_EVAL) {
+        match nd_json_file_value("1\nnope\n", "p", &i, Budget::TLC32_TEST) {
             Err(Fault::Unsupported(m)) => assert!(m.starts_with("reading p at line 2, "), "{m}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
         assert_eq!(
-            eval_msg(json_file_value("null", "p", &i, Budget::OUTSIDE_EVAL)),
+            eval_msg(json_file_value("null", "p", &i, Budget::TLC32_TEST)),
             "JSON null has no TLA+ value"
         );
         for text in ["{}", r#"{"nested":[{}]}"#] {
             assert!(matches!(
-                json_file_value(text, "p", &i, Budget::OUTSIDE_EVAL),
+                json_file_value(text, "p", &i, Budget::TLC32_TEST),
                 Err(Fault::Unsupported(_))
             ));
         }
         assert!(matches!(
-            nd_json_file_value("1\n{}\n", "p", &i, Budget::OUTSIDE_EVAL),
+            nd_json_file_value("1\n{}\n", "p", &i, Budget::TLC32_TEST),
             Err(Fault::Unsupported(_))
         ));
     }
@@ -1879,42 +1885,36 @@ mod tests {
         let ints = |xs: &[i64]| seq(xs.iter().map(|&x| Value::Int(x)).collect());
         let even = ints(&[10, 10]);
         assert_eq!(
-            chi_square(&even, &even, "0.05", Budget::OUTSIDE_EVAL).unwrap(),
+            chi_square(&even, &even, "0.05", Budget::TLC32_TEST).unwrap(),
             Value::TRUE
         );
         // a statistic of 20 on one degree of freedom has a p-value near 7.7e-6
         assert_eq!(
-            chi_square(&even, &ints(&[20, 0]), "0.05", Budget::OUTSIDE_EVAL).unwrap(),
+            chi_square(&even, &ints(&[20, 0]), "0.05", Budget::TLC32_TEST).unwrap(),
             Value::FALSE
         );
         // the expected counts are rescaled to the observed total
         assert_eq!(
-            chi_square(
-                &ints(&[1, 1]),
-                &ints(&[50, 52]),
-                "0.05",
-                Budget::OUTSIDE_EVAL
-            )
-            .unwrap(),
+            chi_square(&ints(&[1, 1]), &ints(&[50, 52]), "0.05", Budget::TLC32_TEST).unwrap(),
             Value::TRUE
         );
         // every observed count 0 gives a NaN p-value, which never rejects
         assert_eq!(
-            chi_square(&even, &ints(&[0, 0]), "0.05", Budget::OUTSIDE_EVAL).unwrap(),
+            chi_square(&even, &ints(&[0, 0]), "0.05", Budget::TLC32_TEST).unwrap(),
             Value::TRUE
         );
         // records pair in their stored order
         let r = rec(&i, vec![("a", Value::Int(20)), ("b", Value::Int(0))]);
         assert_eq!(
-            chi_square(&even, &r, "0.05", Budget::OUTSIDE_EVAL).unwrap(),
+            chi_square(&even, &r, "0.05", Budget::TLC32_TEST).unwrap(),
             Value::FALSE
         );
         assert_eq!(
-            eval_msg(chi_square(&even, &even, "0.6", Budget::OUTSIDE_EVAL)),
+            eval_msg(chi_square(&even, &even, "0.6", Budget::TLC32_TEST)),
             "ChiSquare: the significance 0.6 is outside (0, 0.5]"
         );
         assert_eq!(
-            eval_msg(chi_square(&even, &even, "x", Budget::OUTSIDE_EVAL)),
+            eval_msg(chi_square(&even, &even, "x", Budget::TLC32_TEST)),
             "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.overrides.Statistics.chiSquare(tlc2.value.impl.Value,tlc2.value.impl.Value,tlc2.value.impl.Value),\nbut it produced the following error:\nFor input string: \"x\""
         );
         assert_eq!(
@@ -1922,12 +1922,12 @@ mod tests {
                 &ints(&[1]),
                 &ints(&[1]),
                 "0.05",
-                Budget::OUTSIDE_EVAL
+                Budget::TLC32_TEST
             )),
             "ChiSquare: 1 expected counts, fewer than 2"
         );
         assert!(matches!(
-            chi_square(&Value::Int(1), &even, "0.05", Budget::OUTSIDE_EVAL),
+            chi_square(&Value::Int(1), &even, "0.05", Budget::TLC32_TEST),
             Err(Fault::Module(_))
         ));
         assert!(
@@ -1961,7 +1961,7 @@ mod tests {
         );
         let g = elem("g", Value::empty_seq(), "", seq(vec![circle.clone()]));
         assert_eq!(
-            svg_elem(&g, Budget::OUTSIDE_EVAL).unwrap(),
+            svg_elem(&g, Budget::TLC32_TEST).unwrap(),
             "<g><circle cx='1' stroke-width='2'>a&lt;&lt;b&gt;&gt;</circle></g>"
         );
         let bad = elem(
@@ -1971,11 +1971,11 @@ mod tests {
             Value::empty_seq(),
         );
         assert_eq!(
-            eval_msg(svg_elem(&bad, Budget::OUTSIDE_EVAL)),
+            eval_msg(svg_elem(&bad, Budget::TLC32_TEST)),
             "SVGElemToString: the attribute cx is 1, not a string"
         );
         assert_eq!(
-            eval_msg(svg_elem(&Value::Int(3), Budget::OUTSIDE_EVAL)),
+            eval_msg(svg_elem(&Value::Int(3), Budget::TLC32_TEST)),
             "SVGElemToString: an SVG element must be a record, not 3"
         );
     }
@@ -1985,38 +1985,28 @@ mod tests {
         let i = Interner::default();
         let n = Value::Int;
         assert_eq!(
-            ring_node(
-                [&n(0), &n(0), &n(10), &n(1), &n(4)],
-                &i,
-                Budget::OUTSIDE_EVAL
-            )
-            .unwrap(),
+            ring_node([&n(0), &n(0), &n(10), &n(1), &n(4)], &i, Budget::TLC32_TEST).unwrap(),
             rec(&i, vec![("x", n(0)), ("y", n(10))])
         );
         assert_eq!(
-            ring_node(
-                [&n(5), &n(5), &n(10), &n(2), &n(4)],
-                &i,
-                Budget::OUTSIDE_EVAL
-            )
-            .unwrap(),
+            ring_node([&n(5), &n(5), &n(10), &n(2), &n(4)], &i, Budget::TLC32_TEST).unwrap(),
             rec(&i, vec![("x", n(-5)), ("y", n(5))])
         );
         let from = rec(&i, vec![("x", n(0)), ("y", n(0))]);
         let to = rec(&i, vec![("x", n(10)), ("y", n(-21))]);
         assert_eq!(
-            point_on_line(&from, &to, &n(2), &i, Budget::OUTSIDE_EVAL).unwrap(),
+            point_on_line(&from, &to, &n(2), &i, Budget::TLC32_TEST).unwrap(),
             rec(&i, vec![("x", n(5)), ("y", n(-10))])
         );
         assert_eq!(
-            eval_msg(point_on_line(&n(1), &to, &n(2), &i, Budget::OUTSIDE_EVAL)),
+            eval_msg(point_on_line(&n(1), &to, &n(2), &i, Budget::TLC32_TEST)),
             "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.overrides.SVG.pointOnLine(tlc2.value.impl.RecordValue,tlc2.value.impl.RecordValue,tlc2.value.impl.IntValue) throws java.lang.Exception,\nbut it produced the following error:\nCannot cast tlc2.value.impl.IntValue to tlc2.value.impl.RecordValue"
         );
         assert_eq!(
             eval_msg(ring_node(
                 [&n(1 << 40), &n(0), &n(1), &n(1), &n(1)],
                 &i,
-                Budget::OUTSIDE_EVAL
+                Budget::TLC32_TEST
             )),
             "NodeOfRingNetwork of 1099511627776, past TLC's integers"
         );

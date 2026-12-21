@@ -216,6 +216,7 @@ fn parse(
     let mut spec: Option<String> = None;
     let mut config = None;
     let mut opts = Options {
+        integers: warpspec_interp::IntegerPolicy::Tlc32,
         workers: 1,
         lib_first: std::env::current_dir().into_iter().collect(),
         libs: path.dirs().collect(),
@@ -825,7 +826,7 @@ mod tests {
         assert_eq!(r.options.max_set_size, 17);
         assert_eq!(r.options.after_assigned, AfterAssigned::Walk);
         assert!(!r.options.generate_spec_te);
-        assert!(r.compile.tlc_ints);
+        assert_eq!(r.options.integers, warpspec_interp::IntegerPolicy::Tlc32);
     }
 
     #[test]

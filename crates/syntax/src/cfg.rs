@@ -9,7 +9,7 @@
 //! | `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `POSTCONDITION(S)`, `_POSSIBLE` | names |
 //! | `CHECK_DEADLOCK` | `TRUE` or `FALSE` |
 //!
-//! A value `v` is an integer from -2147483648 to 2147483647, a string without escape
+//! A value `v` is an integer in the selected range, a string without escape
 //! sequences, `TRUE`, `FALSE`, a model value (any other name), a set `{...}` or a tuple
 //! `<<...>>` of values separated by commas. Negative numbers and tuples go beyond TLC, whose
 //! config parser rejects both (it reads one token too many after `-n`).
@@ -220,8 +220,8 @@ impl Constant {
 /// A value in a config
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
-    /// An integer within TLC's 32-bit range
-    Int(i32),
+    /// An integer within the selected range
+    Int(i64),
     /// A string
     Str(String),
     /// `TRUE` or `FALSE`
@@ -319,12 +319,22 @@ pub const POSSIBLE_ANALYSIS_FAILED: &str =
 
 /// Parses the config text `src`; `file` names it in errors
 pub fn parse(file: &str, src: &str) -> Result<Config, Error> {
+    parse_with_range(file, src, i64::from(i32::MIN)..=i64::from(i32::MAX))
+}
+
+/// Parse signed numerals within the checker's integer range
+pub fn parse_with_range(
+    file: &str,
+    src: &str,
+    integers: std::ops::RangeInclusive<i64>,
+) -> Result<Config, Error> {
     let at = |e: Fault| Error {
         kind: e.kind,
         diagnostic: Diagnostic::new(Phase::Config, file.to_owned(), Some(e.range), e.message),
     };
     let (tokens, lexical) = lex(src);
     let parsed = Parser {
+        integers,
         tokens,
         pos: 0,
         config: Config::default(),
@@ -342,6 +352,14 @@ pub fn parse(file: &str, src: &str) -> Result<Config, Error> {
 
 /// Reads and parses the config in `path`, named in errors by its file name
 pub fn parse_file(path: &Path) -> Result<Config, Error> {
+    parse_file_with_range(path, i64::from(i32::MIN)..=i64::from(i32::MAX))
+}
+
+/// Read a configuration with the checker's signed numeral range
+pub fn parse_file_with_range(
+    path: &Path,
+    integers: std::ops::RangeInclusive<i64>,
+) -> Result<Config, Error> {
     let file = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -355,7 +373,7 @@ pub fn parse_file(path: &Path) -> Result<Config, Error> {
             format!("cannot read {}: {err}", path.display()),
         ),
     })?;
-    parse(&file, &src)
+    parse_with_range(&file, &src, integers)
 }
 
 /// A token's kind
@@ -655,6 +673,7 @@ fn section(keyword: &str) -> Option<Section> {
 }
 
 struct Parser {
+    integers: std::ops::RangeInclusive<i64>,
     tokens: Vec<Token>,
     pos: usize,
     config: Config,
@@ -919,7 +938,7 @@ impl Parser {
         match self.peek().tok.clone() {
             Tok::Num(digits) => {
                 self.bump();
-                int(&digits, false, range)
+                int(&self.integers, &digits, false, range)
             }
             Tok::Sym("-") => {
                 self.bump();
@@ -932,7 +951,7 @@ impl Parser {
                             end_col: end.end_col,
                             ..range
                         };
-                        int(&digits, true, span)
+                        int(&self.integers, &digits, true, span)
                     }
                     _ => self.unexpected("a number after `-`"),
                 }
@@ -976,7 +995,7 @@ impl Parser {
     }
 }
 
-/// The numeral a cfg error rejects for lying outside TLC's 32-bit range, which TLC fails on
+/// The numeral a cfg error rejects for lying outside the selected integer range, which TLC fails on
 /// as it reads the cfg
 pub fn out_of_range_numeral(d: &Diagnostic) -> Option<&str> {
     let (numeral, why) = d.message.strip_prefix("the number ")?.split_once(' ')?;
@@ -985,14 +1004,25 @@ pub fn out_of_range_numeral(d: &Diagnostic) -> Option<&str> {
     .then_some(numeral)
 }
 
-/// The integer `digits`, negated when `negative`, if it is within TLC's 32-bit range
-fn int(digits: &str, negative: bool, range: Range) -> Result<Value, Fault> {
+/// The integer `digits`, negated when `negative`, if it is within the selected range
+fn int(
+    integers: &std::ops::RangeInclusive<i64>,
+    digits: &str,
+    negative: bool,
+    range: Range,
+) -> Result<Value, Fault> {
     let sign = if negative { "-" } else { "" };
     format!("{sign}{digits}")
-        .parse::<i32>()
+        .parse::<i64>()
+        .ok()
+        .filter(|n| integers.contains(n))
         .map(Value::Int)
-        .map_err(|_| {
-            let bound = if negative { i32::MIN } else { i32::MAX };
+        .ok_or_else(|| {
+            let bound = if negative {
+                integers.start()
+            } else {
+                integers.end()
+            };
             let side = if negative {
                 "smaller than TLC's smallest"
             } else {

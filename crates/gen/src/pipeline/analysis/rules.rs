@@ -138,6 +138,7 @@ impl<'p> Rules<'p> {
     pub fn new(input: &'p CompilerInput<'p>) -> Self {
         Rules {
             kit: Kit {
+                integers: input.config.integers,
                 tree: &input.startup.tree,
                 program: input.program,
             },

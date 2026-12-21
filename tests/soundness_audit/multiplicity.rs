@@ -170,7 +170,7 @@ fn slots_counting_past_a_u32_are_no_deadlock() {
 
 /// TLC's integers are 32-bit, and `-2147483648 \div -1` leaves them: an ASSUME fails (exit
 /// 10), and Next stops the run with the Integers module's error, exit 255 as in TLC
-/// 2026.11.28, with or without --tlc-ints
+/// 2026.11.28 with --tlc-ints
 #[test]
 fn min_int_div_minus_one_is_tlc_s_overflow() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -181,7 +181,17 @@ fn min_int_div_minus_one_is_tlc_s_overflow() {
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
     for backend in BACKENDS {
-        let (code, v) = check(&tla, &cfg, backend);
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--tlc-ints",
+            "--json",
+        ]);
+        let (code, v) = (out.status.code(), json(&out));
         assert_eq!(code, Some(10), "{backend}: {v}");
         let m = v["error"]["message"].as_str().unwrap_or_default();
         assert!(
@@ -197,8 +207,8 @@ fn min_int_div_minus_one_is_tlc_s_overflow() {
     );
     for backend in BACKENDS {
         let (code, v) = check(&tla, &cfg, backend);
-        assert_eq!(code, Some(255), "{backend}: {v}");
-        assert_eq!(v["result"], "error", "{backend}: {v}");
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
         let out = run(&[
             "check",
             arg(&tla),
@@ -354,6 +364,7 @@ fn default_successor_overflow_keeps_the_module_exit_and_trace() {
                 "tests/specs/tlc_ints/Overflow.tla",
                 &format!("tests/specs/tlc_ints/{cfg}.cfg"),
                 "--cpu",
+                "--tlc-ints",
                 "--threads",
                 "1",
                 "--cpu-backend",

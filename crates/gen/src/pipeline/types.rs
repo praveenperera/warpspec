@@ -32,8 +32,6 @@ pub use warpspec_sema::startup::{
 pub struct CompileOptions {
     /// Explicit bit width for open-sided integers (`--int-bits`)
     pub int_bits: Option<u32>,
-    /// Use TLC's full 32-bit integer range and check arithmetic overflows (`--tlc-ints`)
-    pub tlc_ints: bool,
     /// Override sequence word capacity (`--seq-words`)
     pub seq_words: Option<u32>,
     /// Override sparse-set element capacity (`--set-cap`)
@@ -112,6 +110,10 @@ pub enum DeclineReason {
     },
     /// Init faults before producing any state for a compiled search
     InitialEvaluation,
+    /// A mathematical integer exceeds the canonical representation
+    IntegerWidth,
+    /// A state check needs an arithmetic diagnostic absent from the invariant code
+    StateArithmetic,
     /// A named slot exceeds its fixed width before the search starts
     Encoding { name: String, limit: EncodingLimit },
     /// Behavior depends on TLC Java class, insertion order, normalization history, or lazy
@@ -166,6 +168,12 @@ impl fmt::Display for DeclineReason {
                 write!(f, "{what}: {size} exceeds the limit of {}", limit.ceiling())
             }
             Self::InitialEvaluation => f.write_str("Init fails before the first state"),
+            Self::StateArithmetic => {
+                f.write_str("an arithmetic fault in a state check needs interpreter evidence")
+            }
+            Self::IntegerWidth => {
+                f.write_str("integer outside the compiled signed 32-bit representation")
+            }
             Self::Encoding { name, limit } => write!(f, "encoding overflow: {name} {limit}"),
             Self::IdentitySensitive { why, .. } => write!(f, "identity-sensitive: {why}"),
             Self::StartupAdmission { slot, err } => {

@@ -1240,7 +1240,13 @@ After == PrintT(<<\"POST-AFTER-FAILED-TRACE\", TLCGet(\"level\")>>)
 fn step_integer_overflow_keeps_the_module_exit_counts_and_trace() {
     let dir = tempfile::tempdir().expect("temp dir");
     for (name, init, next, constraint, expected) in [
-        ("OverflowNext", 2147483647, "x + 1", "", vec![2147483647]),
+        (
+            "OverflowNext",
+            2147483647,
+            "IF x = 2147483647 THEN x + 1 ELSE x",
+            "",
+            vec![2147483647],
+        ),
         (
             "OverflowConstraint",
             0,
@@ -1274,15 +1280,13 @@ fn step_integer_overflow_keeps_the_module_exit_counts_and_trace() {
                     "0",
                 ],
             ] {
-                for mode in [&[][..], &["--tlc-ints"][..]] {
-                    let flags = [extra, mode].concat();
-                    let (exit, v) = check_with(dir.path(), name, &tla, &cfg, backend, &flags);
-                    let at = format!("{name} {backend} {flags:?}: {v}");
-                    assert_eq!(exit, Some(255), "{at}");
-                    assert_eq!(v["error"]["kind"], "int_overflow", "{at}");
-                    assert_eq!(stopped(&v), json!([expected.len(), 1, 0, 1]), "{at}");
-                    assert_eq!(xs(&v), expected, "{at}");
-                }
+                let flags = [extra, &["--tlc-ints"]].concat();
+                let (exit, v) = check_with(dir.path(), name, &tla, &cfg, backend, &flags);
+                let at = format!("{name} {backend} {flags:?}: {v}");
+                assert_eq!(exit, Some(255), "{at}");
+                assert_eq!(v["error"]["kind"], "int_overflow", "{at}");
+                assert_eq!(stopped(&v), json!([expected.len(), 1, 0, 1]), "{at}");
+                assert_eq!(xs(&v), expected, "{at}");
             }
         }
     }

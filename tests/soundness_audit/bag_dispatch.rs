@@ -121,8 +121,12 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
     let sum = r"[e \in {0} |-> 2147483647 - x] (+) SetToBag({0})";
     let total = "BagCardinality(<<2147483647 - x, 1>>)";
     for (name, condition, wrapped) in [
-        ("BagSum", format!("DOMAIN ({sum}) = {{0}}"), false),
-        ("BagTotal", format!("{total} = 0"), false),
+        (
+            "BagSum",
+            format!("CopiesIn(0, ({sum})) - 1 = 2147483647"),
+            false,
+        ),
+        ("BagTotal", format!("{total} - 1 = 2147483647"), false),
         (
             "WrappedSum",
             format!(r"DOMAIN [k \in {{1}} |-> {sum}] = {{1}}"),
@@ -137,26 +141,37 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
         let spec = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, Bags\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ {condition}\n====\n"
         );
-        let (tla, conf) = write_spec(dir.path(), name, &spec, cfg);
-        for flags in [vec![], vec!["--tlc-ints".into()]] {
+        let wide = spec.replace("2147483647", "9223372036854775807");
+        for (source, flags, past_i64) in [
+            (&spec, vec![], false),
+            (&spec, vec!["--tlc-ints".into()], false),
+            (&wide, vec![], true),
+        ] {
+            let (tla, conf) = write_spec(dir.path(), name, source, cfg);
             for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
                 let at = format!("{name} on {backend} {flags:?}");
                 let (code, report) = check(&tla, &conf, backend, &flags);
+                if past_i64 || matches!(backend, "jit" | "rustc") {
+                    assert_eq!(code, Some(1), "{at}: {report}");
+                    assert_eq!(report["result"], "stopped", "{at}: {report}");
+                    assert_eq!(report["error"]["reason"], "unsupported", "{at}: {report}");
+                    assert!(
+                        report["stats"].is_null() && report["trace"].is_null(),
+                        "{at}: {report}"
+                    );
+                    continue;
+                }
+                if flags.is_empty() {
+                    assert_report(&at, code, report, &Tlc::Passed((1, 2, 1)));
+                    continue;
+                }
                 let expected = if wrapped {
                     Tlc::Successor(75, "next_evaluation", &trace)
                 } else {
-                    assert_eq!(
-                        report["error"]["computing"], "2147483647+1",
-                        "{at}: {report}"
-                    );
                     Tlc::Successor(255, "int_overflow", &trace)
                 };
                 let report = assert_report(&at, code, report, &expected);
-                let counts = if report["compiled_bfs"].is_object() {
-                    &report["compiled_bfs"]
-                } else {
-                    &report["stopped_bfs"]
-                };
+                let counts = &report["stats"];
                 assert_eq!(counts["generated"], 1, "{at}: {report}");
                 assert_eq!(counts["distinct"], 1, "{at}: {report}");
                 assert_eq!(counts["depth"], 1, "{at}: {report}");

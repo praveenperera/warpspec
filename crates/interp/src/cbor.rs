@@ -44,13 +44,13 @@ mod tests {
         fn rec(&self, fs: &[(&str, Value)]) -> Value {
             Value::rec(
                 fs.iter().map(|(k, v)| (self.a(k), v.clone())).collect(),
-                Budget::OUTSIDE_EVAL,
+                Budget::TLC32_TEST,
             )
             .unwrap()
         }
 
         fn dec(&self, b: &[u8]) -> R<Value> {
-            decode(b, "FromCBOR", &self.0, &known, Budget::OUTSIDE_EVAL)
+            decode(b, "FromCBOR", &self.0, &known, Budget::TLC32_TEST)
         }
     }
 
@@ -59,15 +59,15 @@ mod tests {
     }
 
     fn seq(xs: &[Value]) -> Value {
-        Value::seq(xs.to_vec(), Budget::OUTSIDE_EVAL).unwrap()
+        Value::seq(xs.to_vec(), Budget::TLC32_TEST).unwrap()
     }
 
     fn fun(kv: &[(Value, Value)]) -> Value {
-        Value::fun(kv.to_vec(), Dom::Listed, Budget::OUTSIDE_EVAL).unwrap()
+        Value::fun(kv.to_vec(), Dom::Listed, Budget::TLC32_TEST).unwrap()
     }
 
     fn set(xs: &[Value]) -> Value {
-        Value::set(xs.to_vec(), Budget::OUTSIDE_EVAL, true).unwrap()
+        Value::set(xs.to_vec(), Budget::TLC32_TEST, true).unwrap()
     }
 
     /// The model values of the cfg the TLC runs declared
@@ -233,13 +233,13 @@ mod tests {
         ];
         for (v, bytes) in cases {
             assert_eq!(
-                encode(&v, "ToCBOR", Budget::OUTSIDE_EVAL).as_ref(),
+                encode(&v, "ToCBOR", Budget::TLC32_TEST).as_ref(),
                 Ok(&bytes),
                 "{v}"
             );
             // TLC's FromCBOR(ToCBOR(v)) = v holds for every value here, a lazy set coming
             // back listed
-            let listed = v.clone().normalized(Budget::OUTSIDE_EVAL).unwrap();
+            let listed = v.clone().normalized(Budget::TLC32_TEST).unwrap();
             assert_eq!(t.dec(&bytes), Ok(listed), "{v}");
         }
     }
@@ -272,7 +272,7 @@ mod tests {
         ];
         for (v, bytes, back) in cases {
             assert_eq!(
-                encode(&v, "ToCBOR", Budget::OUTSIDE_EVAL).as_ref(),
+                encode(&v, "ToCBOR", Budget::TLC32_TEST).as_ref(),
                 Ok(&bytes),
                 "{v}"
             );
@@ -286,7 +286,7 @@ mod tests {
             encode(
                 &Value::Rec(Items::empty(), warpspec_tlc_value::RecordForm::Record),
                 "ToCBOR",
-                Budget::OUTSIDE_EVAL
+                Budget::TLC32_TEST
             ),
             Ok(vec![128])
         );
@@ -294,7 +294,7 @@ mod tests {
             encode(
                 &Value::Fun(Items::empty(), Dom::Listed),
                 "ToCBOR",
-                Budget::OUTSIDE_EVAL
+                Budget::TLC32_TEST
             ),
             Ok(vec![128])
         );
@@ -360,7 +360,7 @@ mod tests {
         ];
         for (v, msg) in cases {
             assert_eq!(
-                encode(&v, "ToCBOR", Budget::OUTSIDE_EVAL),
+                encode(&v, "ToCBOR", Budget::TLC32_TEST),
                 Err(Fault::eval(msg)),
                 "{v}"
             );
@@ -373,7 +373,7 @@ mod tests {
     fn refuses_a_set_tlc_cannot_tell_finite() {
         let v = lazy(Lazy::Diff(lazy(Lazy::Nat), lazy(Lazy::Nat)));
         assert!(
-            matches!(encode(&v, "ToCBOR", Budget::OUTSIDE_EVAL), Err(Fault::Unsupported(m)) if m.starts_with("ToCBOR on the set Nat \\ Nat"))
+            matches!(encode(&v, "ToCBOR", Budget::TLC32_TEST), Err(Fault::Unsupported(m)) if m.starts_with("ToCBOR on the set Nat \\ Nat"))
         );
     }
 
@@ -401,7 +401,7 @@ mod tests {
                         "FromCBOR",
                         &it,
                         &|_| false,
-                        Budget::OUTSIDE_EVAL
+                        Budget::TLC32_TEST
                     ) == Ok(v)
                 );
                 let e = decode(
@@ -409,7 +409,7 @@ mod tests {
                     "FromCBOR",
                     &it,
                     &|_| false,
-                    Budget::OUTSIDE_EVAL,
+                    Budget::TLC32_TEST,
                 )
                 .unwrap_err();
                 assert_eq!(
@@ -426,7 +426,7 @@ mod tests {
                         "FromCBOR",
                         &it,
                         &|_| false,
-                        Budget::OUTSIDE_EVAL
+                        Budget::TLC32_TEST
                     )
                     .is_err()
                 );
@@ -775,7 +775,7 @@ mod tests {
             "CBORDeserialize could not read /tmp/x.cbor",
             &it,
             &known,
-            Budget::OUTSIDE_EVAL,
+            Budget::TLC32_TEST,
         );
         assert_eq!(
             e,

@@ -11,7 +11,7 @@ use warpspec_value::canon::{
     self, AdmissionError, Build, CanonValue, CheckError, Decline, NameTable, OpError, OpFault, Tree,
 };
 
-const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+const B: Budget<'static> = Budget::TLC32_TEST;
 
 fn tuple(xs: Vec<Value>) -> Value {
     Value::tuple(Items::small(xs))

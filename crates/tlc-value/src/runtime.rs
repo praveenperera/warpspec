@@ -429,10 +429,6 @@ impl Value {
         crate::order::deep_normalize(self, b)
     }
 
-    /// Normalize the shared function domain or raise its deferred comparison fault
-    pub fn normalize_order(&self) -> R<()> {
-        self.normalize_order_in(Budget::OUTSIDE_EVAL)
-    }
     /// Normalizes this container in place as TLC's `normalize` does, under `b`
     pub fn normalize_order_in(&self, b: Budget<'_>) -> R<()> {
         self.normalize_with(Normalizer::of(b), b)

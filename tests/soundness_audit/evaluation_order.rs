@@ -315,7 +315,7 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
         assert_eq!(interrupted(v), [2, 2, 2, 0]);
         assert_eq!(trace(v), json!([{"x":"0"},{"x":"1"}]));
     };
-    breadth_first(&tla, cfg, &[], verify);
+    breadth_first(&tla, cfg, &["--tlc-ints"], verify);
     if direct {
         // without the invariant error the second action fails during the original search
         breadth_first(
@@ -344,10 +344,14 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
 }
 
 fn normalized_members((expr, exit): (&str, i32)) {
-    bag_case(expr, "", exit, "next_evaluation");
+    bag_case(expr, "", exit, "next_evaluation", &[]);
 }
 
-fn bag_case(expr: &str, replacement: &str, exit: i32, error_kind: &str) {
+fn bag_order_case((expr, exit): (&str, i32)) {
+    bag_case(expr, "", exit, "next_evaluation", &["--tlc-ints"]);
+}
+
+fn bag_case(expr: &str, replacement: &str, exit: i32, error_kind: &str, extra: &[&str]) {
     let tla = format!(
         r"---- MODULE M ----
 EXTENDS TLC, Integers, FiniteSets, Bags, Sequences
@@ -388,11 +392,12 @@ Next == x' = {expr}
             assert_eq!(trace(v), json!([{"x":"0"}]));
         }
     };
-    breadth_first(&tla, cfg, &[], verify);
+    breadth_first(&tla, cfg, extra, verify);
     let dir = tempfile::tempdir().unwrap();
     let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
     for backend in ["jit", "rustc"] {
-        for flags in modes(dir.path(), backend).into_iter().skip(1) {
+        for mut flags in modes(dir.path(), backend).into_iter().skip(1) {
+            flags.extend(extra.iter().map(|s| s.to_string()));
             let (code, v) = check(&p, &f, backend, &flags);
             verify(&v, code);
         }
@@ -402,7 +407,7 @@ Next == x' = {expr}
 #[test]
 fn cfg_replacement_preserves_the_operator_argument() {
     for cfg in ["CONSTANT K <- Konst", "CONSTANT K <- Zero"] {
-        bag_case("BagOfAll(K, <<FALSE, 1>>)", cfg, 75, "next_evaluation");
+        bag_case("BagOfAll(K, <<FALSE, 1>>)", cfg, 75, "next_evaluation", &[]);
     }
 }
 
@@ -415,7 +420,7 @@ fn bag_tuple_overflow_precedes_the_invalid_count() {
         "BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)",
         "BagCardinality(IF x = 0 THEN <<2147483647, x + 1, UNION {Nat}>> ELSE <<1>>)",
     ] {
-        bag_case(expr, "", 255, "int_overflow");
+        bag_case(expr, "", 255, "int_overflow", &["--tlc-ints"]);
     }
 }
 
@@ -425,7 +430,15 @@ fn deferred_argument((expr, unsupported): (&str, &[&str])) {
     checked_argument((expr, 75, unsupported));
 }
 
-fn checked_argument((expr, exit, unsupported): (&str, i32, &[&str])) {
+fn checked_argument(case: (&str, i32, &[&str])) {
+    checked_argument_with(case, &[]);
+}
+
+fn bag_diagnostic(case: (&str, i32, &[&str])) {
+    checked_argument_with(case, &["--tlc-ints"]);
+}
+
+fn checked_argument_with((expr, exit, unsupported): (&str, i32, &[&str]), flags: &[&str]) {
     let tla = format!(
         "---- MODULE M ----
 EXTENDS TLC, Integers, Sequences, FiniteSets, Bags, TLCExt, Randomization
@@ -437,7 +450,9 @@ Next == x' = {expr}
     );
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        for (mode, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+        for (mode, (code, v)) in
+            crate::support::check_modes_with_args(&tla, cfg, &[], backend, flags)
+        {
             if unsupported.contains(&backend) {
                 assert_eq!(code, Some(1), "{mode}: {v}");
                 assert_eq!(v["result"], "stopped");
@@ -592,10 +607,11 @@ Next == x' = BagCardinality(IF x = 0 THEN
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let compiled = matches!(backend, "jit" | "rustc");
-        for flags in modes(dir.path(), backend)
+        for mut flags in modes(dir.path(), backend)
             .into_iter()
             .take(if compiled { 3 } else { 1 })
         {
+            flags.push("--tlc-ints".into());
             let (code, v) = check(&p, &f, backend, &flags);
             if compiled {
                 assert_eq!(code, Some(1), "{v}");
@@ -682,7 +698,7 @@ crate::support::case_tests! {
 // TLC visits the combined function in creation order. The interpreter keeps
 // that order, so an earlier overflow can precede a failure printing a count
 crate::support::case_tests! {
-    bag_diagnostics, checked_argument;
+    bag_diagnostics, bag_diagnostic;
     selected_unordered => ("BagCardinality(IF x = 0 THEN ((1 :> 2147483647) @@ (2 :> 1) @@ (3 :> UNION {Nat})) ELSE (1 :> 1))", 255, &["jit", "rustc"]),
     unordered_first => ("BagCardinality((3 :> {1, TRUE}) @@ (1 :> 2147483647) @@ (2 :> 1))", 75, &["jit", "rustc"]),
     unordered_last => ("BagCardinality((1 :> 2147483647) @@ (2 :> 1) @@ (3 :> {1, TRUE}))", 255, &["jit", "rustc"]),
@@ -690,7 +706,7 @@ crate::support::case_tests! {
 }
 
 crate::support::case_tests! {
-    bag_order, normalized_members;
+    bag_order, bag_order_case;
     selected_invalid_first => ("BagCardinality(IF x = 0 THEN <<UNION {Nat}, 1, 2147483647>> ELSE <<1>>)", 75),
     // TLC calls F(2) first (255). Sorting would call F(1) first (75)
     combined => ("BagOfAll(F, (2 :> 1) @@ (1 :> 1))", 1),

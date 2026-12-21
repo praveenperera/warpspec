@@ -2634,7 +2634,7 @@ mod tests {
     fn int_set(xs: &[i64]) -> Value {
         Value::set(
             xs.iter().copied().map(Value::Int).collect(),
-            Budget::OUTSIDE_EVAL,
+            Budget::TLC32_TEST,
             false,
         )
         .expect("sorted int set")
@@ -2664,7 +2664,7 @@ mod tests {
         let b = interner.atom("b");
         let atoms = vec![a.clone(), b.clone()];
         let base_ranked = atoms.len();
-        let budget = Budget::OUTSIDE_EVAL;
+        let budget = Budget::TLC32_TEST;
 
         let check_pair = |wire_val: Value, cand_val: Value, expect_eq: bool, expect_ident: bool| {
             // Place a changed integer and an unchanged variable after slot 0 so fallback
@@ -2773,7 +2773,7 @@ mod tests {
         let s_field = interner.atom("s");
         let atoms = vec![id_field.clone(), s_field.clone()];
         let base_ranked = atoms.len();
-        let budget = Budget::OUTSIDE_EVAL;
+        let budget = Budget::TLC32_TEST;
 
         for (iv, set_eq, set_ne) in [
             (interval(1, 3), int_set(&[1, 2, 3]), int_set(&[1, 2, 4])),
@@ -2981,7 +2981,7 @@ mod tests {
 
     #[test]
     fn deferred_arithmetic_keeps_its_operation_across_workers() {
-        let budget = Budget::OUTSIDE_EVAL;
+        let budget = Budget::TLC32_TEST;
         for op in [
             ArithmeticFault::DivisionByZero,
             ArithmeticFault::InvalidModulo,
@@ -3006,10 +3006,10 @@ mod tests {
 
     #[test]
     fn wire_equates_empty_records_and_sequences_without_losing_identity() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let i = Interner::default();
         let record = Value::insertion_record(vec![], b).unwrap();
-        record.normalize_order().unwrap();
+        record.normalize_order_in(Budget::TLC32_TEST).unwrap();
         for dom in [Dom::Tuple, Dom::Interval, Dom::Listed, Dom::Unbuilt] {
             let seq = Value::Seq(value::Items::empty(), dom);
             for (a, c) in [(&record, &seq), (&seq, &record)] {
@@ -3026,7 +3026,7 @@ mod tests {
 
     #[test]
     fn wire_recognizes_the_same_graph_in_both_string_key_layouts() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let i = Interner::default();
         let name = i.atom("a b");
         let record = Value::rec(vec![(name.clone(), Value::Int(7))], b).unwrap();
@@ -3050,7 +3050,7 @@ mod tests {
 
     #[test]
     fn wire_round_trips_domain_and_iteration_order() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let i = Interner::default();
         let atoms = [i.atom("a"), i.atom("b")];
         let keys = |j: usize| Value::Str(atoms[j].clone());
@@ -3101,7 +3101,7 @@ mod tests {
 
     #[test]
     fn wire_preserves_the_literal_listing_and_structural_key() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let i = Interner::with_order(["m1", "m2"].map(String::from));
         let atoms = [i.atom("m1"), i.atom("m2")];
         let m = Value::Model(atoms[1].clone());
@@ -3152,7 +3152,7 @@ mod tests {
             encode_value(&mut buf, &v, 0, &mut fresh);
             assert!(!fresh);
             let decoded =
-                decode_value(&buf, &[], &Interner::default(), Budget::OUTSIDE_EVAL).unwrap();
+                decode_value(&buf, &[], &Interner::default(), Budget::TLC32_TEST).unwrap();
             assert_eq!(decoded, v);
             let Value::Lazy(l) = decoded else { panic!() };
             assert_eq!(l.union_listing().unwrap().known(), known);
@@ -3174,7 +3174,7 @@ mod tests {
         let p_field = interner.atom("p");
         let atoms = vec![c_field.clone(), p_field.clone()];
         let base_ranked = atoms.len();
-        let budget = Budget::OUTSIDE_EVAL;
+        let budget = Budget::TLC32_TEST;
 
         let sub = Value::Lazy(LazySet::new(Lazy::Subset(
             Value::set(vec![Value::Int(1)], budget, true).unwrap(),

@@ -63,11 +63,12 @@ pub(crate) fn decode(
     cur.read_value(0)
 }
 
-fn write_nat(out: &mut Vec<u8>, n: usize) -> R<()> {
+fn write_nat(budget: Budget<'_>, out: &mut Vec<u8>, n: usize) -> R<()> {
     // TLC's ValueOutputStream.writeNat writes a 16-bit non-negative short for 0..=32767
     // and a 32-bit negated signed int (-n) for 32768..=i32::MAX.
-    let n =
-        i32::try_from(n).map_err(|_| Fault::eval("IOSerialize: size exceeds TLC's 31-bit nat"))?;
+    let n = budget.java_int(n, || {
+        Fault::eval("IOSerialize: size exceeds TLC's 31-bit nat")
+    })?;
     if n <= 0x7FFF {
         out.extend_from_slice(&(n as i16).to_be_bytes());
     } else {
@@ -76,7 +77,7 @@ fn write_nat(out: &mut Vec<u8>, n: usize) -> R<()> {
     Ok(())
 }
 
-fn write_unique_string(out: &mut Vec<u8>, s: &str, rank: usize) -> R<()> {
+fn write_unique_string(budget: Budget<'_>, out: &mut Vec<u8>, s: &str, rank: usize) -> R<()> {
     // TLC's UniqueString.write writes UTF-16 char count and the low byte of each UTF-16 unit
     // (exact ISO-8859-1 for codepoints <= U+00FF; refuse higher codepoints whose high byte
     // TLC truncates).
@@ -91,25 +92,41 @@ fn write_unique_string(out: &mut Vec<u8>, s: &str, rank: usize) -> R<()> {
         latin1.push(cp as u8);
     }
     out.push(STRING_VALUE);
-    out.extend_from_slice(&(rank as i32).to_be_bytes());
+    out.extend_from_slice(
+        &budget
+            .java_int(rank, || {
+                Fault::eval("IOSerialize: string rank exceeds 32 bits")
+            })?
+            .to_be_bytes(),
+    );
     out.extend_from_slice(&(-1i32).to_be_bytes());
-    let len = i32::try_from(latin1.len())
-        .map_err(|_| Fault::eval("IOSerialize: string length exceeds 32 bits"))?;
+    let len = budget.java_int(latin1.len(), || {
+        Fault::eval("IOSerialize: string length exceeds 32 bits")
+    })?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&latin1);
     Ok(())
 }
 
-fn listed_header(out: &mut Vec<u8>, len: usize) -> R<()> {
+fn listed_header(budget: Budget<'_>, out: &mut Vec<u8>, len: usize) -> R<()> {
     if len > 1 {
         return Err(Fault::unsupported(
             "IOSerialize of a multi-key non-interval function, whose TLC domain normalization and key order are not tracked",
         ));
     }
     out.push(FCN_RCD_VALUE);
-    write_nat(out, len)?;
+    write_nat(budget, out, len)?;
     out.push(1);
     Ok(())
+}
+
+fn interval_bounds(lo: i64, hi: i64, budget: Budget<'_>) -> R<(i32, i32)> {
+    let bound = |n| {
+        budget.java_int(n, || {
+            Fault::overflow("IOSerialize: interval bounds exceed 32 bits")
+        })
+    };
+    Ok((bound(lo)?, bound(hi)?))
 }
 
 fn encode_val(
@@ -129,7 +146,7 @@ fn encode_val(
             out.push(u8::from(*b));
         }
         Value::Int(i) => {
-            let n = i32::try_from(*i).map_err(|_| {
+            let n = budget.java_int(*i, || {
                 Fault::overflow(format!(
                     "IOSerialize: integer {i} exceeds TLC's 32-bit range"
                 ))
@@ -138,7 +155,7 @@ fn encode_val(
             out.extend_from_slice(&n.to_be_bytes());
         }
         Value::Str(a) => {
-            write_unique_string(out, a.as_str(), a.rank())?;
+            write_unique_string(budget, out, a.as_str(), a.rank())?;
         }
         Value::Model(a) => {
             let idx = i16::try_from(model_index(a.as_str()))
@@ -147,8 +164,9 @@ fn encode_val(
             out.extend_from_slice(&idx.to_be_bytes());
         }
         Value::Set(xs) => {
-            let len = i32::try_from(xs.len())
-                .map_err(|_| Fault::eval("IOSerialize: set size exceeds 32 bits"))?;
+            let len = budget.java_int(xs.len(), || {
+                Fault::eval("IOSerialize: set size exceeds 32 bits")
+            })?;
             out.push(SET_ENUM_VALUE);
             // Negative length marks the set as normalized in TLC's ValueOutputStream.
             out.extend_from_slice(&(-len).to_be_bytes());
@@ -158,7 +176,7 @@ fn encode_val(
         }
         Value::Seq(xs, Dom::Tuple) => {
             out.push(TUPLE_VALUE);
-            write_nat(out, xs.len())?;
+            write_nat(budget, out, xs.len())?;
             for x in xs.iter() {
                 encode_val(x, model_index, budget, depth + 1, out)?;
             }
@@ -169,10 +187,11 @@ fn encode_val(
                     "IOSerialize of an empty interval function whose original bounds are unknown",
                 ));
             }
-            let hi = i32::try_from(xs.len())
-                .map_err(|_| Fault::eval("IOSerialize: interval exceeds 32 bits"))?;
+            let hi = budget.java_int(xs.len(), || {
+                Fault::eval("IOSerialize: interval exceeds 32 bits")
+            })?;
             out.push(FCN_RCD_VALUE);
-            write_nat(out, xs.len())?;
+            write_nat(budget, out, xs.len())?;
             out.push(0);
             out.extend_from_slice(&1i32.to_be_bytes());
             out.extend_from_slice(&hi.to_be_bytes());
@@ -185,7 +204,7 @@ fn encode_val(
         // TLC tracks key construction order and normalization flag (`1` vs `2`) for multi-key
         // listed functions, which the interpreter's sorted function form does not preserve.
         Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => {
-            listed_header(out, xs.len())?;
+            listed_header(budget, out, xs.len())?;
             for (idx, x) in xs.iter().enumerate() {
                 let k = Value::Int(idx as i64 + 1);
                 encode_val(&k, model_index, budget, depth + 1, out)?;
@@ -193,15 +212,16 @@ fn encode_val(
             }
         }
         Value::Rec(fs, RecordForm::Function) => {
-            listed_header(out, fs.len())?;
+            listed_header(budget, out, fs.len())?;
             for (key, val) in fs.iter() {
-                write_unique_string(out, key.as_str(), key.rank())?;
+                write_unique_string(budget, out, key.as_str(), key.rank())?;
                 encode_val(val, model_index, budget, depth + 1, out)?;
             }
         }
         Value::Rec(fs, RecordForm::Record) => {
-            let len = i32::try_from(fs.len())
-                .map_err(|_| Fault::eval("IOSerialize: record size exceeds 32 bits"))?;
+            let len = budget.java_int(fs.len(), || {
+                Fault::eval("IOSerialize: record size exceeds 32 bits")
+            })?;
             out.push(RECORD_VALUE);
             // TLC writes the names in the order it holds them, the length negated unless it
             // normalized the record
@@ -212,7 +232,7 @@ fn encode_val(
             };
             out.extend_from_slice(&len.to_be_bytes());
             for (k, val) in order::fields_in_tlc_order(fs) {
-                write_unique_string(out, k.as_str(), k.rank())?;
+                write_unique_string(budget, out, k.as_str(), k.rank())?;
                 encode_val(val, model_index, budget, depth + 1, out)?;
             }
         }
@@ -220,10 +240,10 @@ fn encode_val(
             if *dom == Dom::Interval
                 && let (Some((Value::Int(lo), _)), Some((Value::Int(hi), _))) =
                     (kv.first(), kv.last())
-                && let (Ok(lo32), Ok(hi32)) = (i32::try_from(*lo), i32::try_from(*hi))
             {
+                let (lo32, hi32) = interval_bounds(*lo, *hi, budget)?;
                 out.push(FCN_RCD_VALUE);
-                write_nat(out, kv.len())?;
+                write_nat(budget, out, kv.len())?;
                 out.push(0);
                 out.extend_from_slice(&lo32.to_be_bytes());
                 out.extend_from_slice(&hi32.to_be_bytes());
@@ -231,7 +251,7 @@ fn encode_val(
                     encode_val(val, model_index, budget, depth + 1, out)?;
                 }
             } else {
-                listed_header(out, kv.len())?;
+                listed_header(budget, out, kv.len())?;
                 for (k, val) in kv.iter() {
                     encode_val(k, model_index, budget, depth + 1, out)?;
                     encode_val(val, model_index, budget, depth + 1, out)?;
@@ -244,11 +264,7 @@ fn encode_val(
         }
         Value::Lazy(l) => match &**l {
             Lazy::Interval(lo, hi) => {
-                let (Ok(lo32), Ok(hi32)) = (i32::try_from(*lo), i32::try_from(*hi)) else {
-                    return Err(Fault::overflow(
-                        "IOSerialize: interval bounds exceed 32 bits",
-                    ));
-                };
+                let (lo32, hi32) = interval_bounds(*lo, *hi, budget)?;
                 out.push(INTERVAL_VALUE);
                 out.extend_from_slice(&lo32.to_be_bytes());
                 out.extend_from_slice(&hi32.to_be_bytes());
@@ -257,8 +273,9 @@ fn encode_val(
                 let xs = v.members(budget)?;
                 // Writing a SetPredValue in TLC caches its listing.
                 crate::value::fingerprinted(v);
-                let len = i32::try_from(xs.len())
-                    .map_err(|_| Fault::eval("IOSerialize: set size exceeds 32 bits"))?;
+                let len = budget.java_int(xs.len(), || {
+                    Fault::eval("IOSerialize: set size exceeds 32 bits")
+                })?;
                 out.push(SET_ENUM_VALUE);
                 out.extend_from_slice(&(-len).to_be_bytes());
                 for x in xs.iter() {
@@ -850,7 +867,7 @@ mod tests {
 
     #[test]
     fn equal_records_and_functions_keep_their_binary_and_printed_forms() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let interner = Interner::with_order(["0".to_owned()]);
         let name = interner.atom("0");
         let rec = Value::rec(vec![(name.clone(), Value::Int(1))], b).unwrap();
@@ -871,7 +888,7 @@ mod tests {
 
     #[test]
     fn binary_values_preserve_tuple_and_interval_function_forms() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let interner = Interner::with_order(Vec::<String>::new());
         for (form, tag) in [(Dom::Tuple, TUPLE_VALUE), (Dom::Interval, FCN_RCD_VALUE)] {
             let v = Value::Seq(Items::small(vec![Value::TRUE]), form);
@@ -887,7 +904,7 @@ mod tests {
         let interner = Interner::with_order(["a", "b", "hello", "m1"].map(String::from));
         let models = vec!["m1".to_string()];
         let mv_idx = |name: &str| models.iter().position(|m| m == name).unwrap_or(0);
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
 
         let val = Value::rec(
             vec![
@@ -922,7 +939,7 @@ mod tests {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect();
         let interner = Interner::with_order(std::iter::empty::<String>());
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let got = decode(&bytes, false, &interner, &[], b).unwrap();
         let s = Value::set_sorted(Items::small(vec![Value::Int(1), Value::Int(2)]));
         let want = Value::tuple(Items::small(vec![s.clone(), s]));
@@ -938,7 +955,7 @@ mod tests {
             .map(|i| u8::from_str_radix(&recs_hex[i..i + 2], 16).unwrap())
             .collect();
         let interner = Interner::with_order(["a", "b"].map(String::from));
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let got = decode(&bytes, false, &interner, &[], b).unwrap();
         let r1 = Value::rec(
             vec![
@@ -969,10 +986,10 @@ mod tests {
 
         // Large nat encoding matches TLC: 32768 -> ff ff 80 00 (-32768 BE i32)
         let mut buf = Vec::new();
-        write_nat(&mut buf, 32767).unwrap();
+        write_nat(b, &mut buf, 32767).unwrap();
         assert_eq!(buf, vec![0x7f, 0xff]);
         buf.clear();
-        write_nat(&mut buf, 32768).unwrap();
+        write_nat(b, &mut buf, 32768).unwrap();
         assert_eq!(buf, vec![0xff, 0xff, 0x80, 0x00]);
         let mut dec = Decoder {
             bytes: &buf,

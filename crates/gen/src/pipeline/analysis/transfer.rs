@@ -31,7 +31,7 @@ use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId}
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{CanonValue, CheckError, Decline, Name, Node, OpError, Tree, ops};
 use warpspec_value::error::ResourceStop;
-use warpspec_value::integer::{Division, power};
+use warpspec_value::integer::Division;
 
 use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Lazy, Val};
 use crate::pipeline::types::EffectSummary;
@@ -45,6 +45,8 @@ pub(crate) const MEMBER_LIMIT: usize = 4096;
 pub(crate) enum Halt {
     /// A single root expanded past the compiler budget
     Expansion(warpspec_lir::budget::BudgetExceeded),
+    /// The canonical value format cannot encode a mathematical integer
+    IntegerWidth,
     /// A construct or value the analysis does not follow exactly
     Gap { expr: ExprId, why: String },
     /// TLC's result depends on the Java class, heap order or lazy form of a value (Class C)
@@ -718,6 +720,7 @@ pub(crate) enum SetOp {
 
 /// The primitives, over the startup tree and the program they read
 pub(crate) struct Kit<'a> {
+    pub integers: warpspec_sema::IntegerPolicy,
     pub tree: &'a Tree,
     pub program: &'a ResolvedProgram,
 }
@@ -868,10 +871,10 @@ impl<'a> Kit<'a> {
     // ---- literals and startup values ----
 
     /// An integer literal
-    pub fn int_lit<'p>(&self, at: &Expr, i: i64, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+    pub fn int_lit<'p>(&self, _at: &Expr, i: i64, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match i32_of(i) {
             Some(i) => Ok(Flow::ret(Val::Canon(self.tree.int(i)), cx)),
-            None => gap(at, "an integer literal past TLC's 32 bits"),
+            None => Err(Halt::IntegerWidth),
         }
     }
 
@@ -1163,9 +1166,7 @@ impl<'a> Kit<'a> {
 
     // ---- integers ----
 
-    /// `a op b` on TLC's 32-bit integers: TLC's error for an operand of another kind, a zero
-    /// divisor, a divisor of `%` below one, `0^0`, a negative exponent, or a result past 32
-    /// bits; every result within them is a success
+    /// Follow only results that can pass the canonical integer guard
     pub fn arith<'p>(
         &self,
         at: &Expr,
@@ -1179,16 +1180,23 @@ impl<'a> Kit<'a> {
         };
         if let (Some(i), Some(j)) = (x.single(), y.single()) {
             let r = match op {
-                IntOp::Add => i.checked_add(j).filter(|r| (INT_MIN..=INT_MAX).contains(r)),
-                IntOp::Sub => i.checked_sub(j).filter(|r| (INT_MIN..=INT_MAX).contains(r)),
-                IntOp::Mul => i.checked_mul(j).filter(|r| (INT_MIN..=INT_MAX).contains(r)),
-                IntOp::Div => Division::Quotient.eval(i, j).ok(),
-                IntOp::Mod => Division::Modulo.eval(i, j).ok(),
-                IntOp::Pow => power(i, j).ok(),
+                IntOp::Add => self.integers.add(i, j),
+                IntOp::Sub => self.integers.subtract(i, j),
+                IntOp::Mul => self.integers.multiply(i, j),
+                IntOp::Div => self.integers.divide(Division::Quotient, i, j),
+                IntOp::Mod => self.integers.divide(Division::Modulo, i, j),
+                IntOp::Pow => self.integers.power(i, j),
             };
-            return Ok(match r.and_then(i32_of) {
-                Some(r) => Flow::ret(Val::Canon(self.tree.int(r)), cx),
-                None => Flow::fault(at, &cx),
+            return Ok(match r {
+                // a singleton on one path can still depend on the runtime state
+                Ok(n) => match i32_of(n) {
+                    Some(n) => Flow::ret(Val::Canon(self.tree.int(n)), cx),
+                    // Init has no runtime guard and must distinguish width from a TLC error
+                    None if cx.target() == Target::Init => return Err(Halt::IntegerWidth),
+                    None => Flow::fault(at, &cx),
+                },
+                Err(f) if f.is_refusal() => return Err(Halt::IntegerWidth),
+                Err(_) => Flow::fault(at, &cx),
             });
         }
         let wide = |v: i64| i128::from(v);
@@ -1827,6 +1835,9 @@ impl<'a> Kit<'a> {
                     .and_then(Cover::count)
                     .is_some_and(|n| n <= INT_MAX as u64);
                 let over = card.max() > INT_MAX || (card.open_hi && !bounded);
+                if over && self.integers == warpspec_sema::IntegerPolicy::Math {
+                    return Err(Halt::IntegerWidth);
+                }
                 let mut out = match over {
                     true => Flow::fault(at, &cx),
                     false => Flow::empty(),

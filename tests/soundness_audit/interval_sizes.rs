@@ -20,7 +20,7 @@ fn an_interval_tlc_cannot_size_stops_the_comparison_on_every_run() {
         compact: Tlc::Refused,
     };
     for module in ["OversizeEq", "OversizeNeq"] {
-        assert_every_run(module, &[], &stops);
+        assert_every_run(module, &["--tlc-ints"], &stops);
     }
     // the left interval's size is TLC's to take, so a small one is unequal without error
     let unequal = Expect {
@@ -28,7 +28,11 @@ fn an_interval_tlc_cannot_size_stops_the_comparison_on_every_run() {
         compiled: Tlc::Refused,
         compact: Tlc::Refused,
     };
-    assert_every_run("OversizeRight", &[], &unequal);
+    assert_every_run("OversizeRight", &["--tlc-ints"], &unequal);
     // an interval inside a tuple is sized as TLC compares the tuples, which both tiers refuse
-    assert_every_run("OversizeTuple", &[], &Expect::everywhere(Tlc::Refused));
+    assert_every_run(
+        "OversizeTuple",
+        &["--tlc-ints"],
+        &Expect::everywhere(Tlc::Refused),
+    );
 }

@@ -773,20 +773,19 @@ Next == \/ x' = x + 1
 ====
 "#;
     let (spec, cfg) = write_spec(dir.path(), "FirstError", tla, "INIT Init\nNEXT Next\n");
-    for flags in [vec![], vec!["--tlc-ints".to_string()]] {
-        for backend in ALL_BACKENDS {
-            let (code, v) = check(&spec, &cfg, backend, &flags);
-            let at = format!("{backend} {flags:?}: {v}");
-            assert_eq!(code, Some(255), "{at}");
-            assert_eq!(v["error"]["kind"], "int_overflow", "{at}");
-            assert_eq!(v["error"]["computing"], "2147483647+1", "{at}");
-            assert_eq!(xs(&v), [2147483647], "{at}");
-            assert_eq!(crate::support::stopped_counts(&v), (1, 1, 1), "{at}");
-        }
+    let flags = vec!["--tlc-ints".to_string()];
+    for backend in ALL_BACKENDS {
+        let (code, v) = check(&spec, &cfg, backend, &flags);
+        let at = format!("{backend} {flags:?}: {v}");
+        assert_eq!(code, Some(255), "{at}");
+        assert_eq!(v["error"]["kind"], "int_overflow", "{at}");
+        assert_eq!(v["error"]["computing"], "2147483647+1", "{at}");
+        assert_eq!(xs(&v), [2147483647], "{at}");
+        assert_eq!(crate::support::stopped_counts(&v), (1, 1, 1), "{at}");
     }
 }
 
-/// The failing arithmetic operation has the module's exit in both integer modes
+/// The failing arithmetic operation has the module's exit in TLC integer mode
 #[test]
 fn integer_module_faults_keep_the_source_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -799,7 +798,11 @@ fn integer_module_faults_keep_the_source_state() {
             "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 2147483647 /\\ y = 0\nNext == x' = x /\\ y' = {expr}\n====\n"
         );
         let (spec, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
-        for flags in [vec![], vec!["--tlc-ints".to_string()]] {
+        let mut modes = vec![vec!["--tlc-ints".to_string()]];
+        if name == "DivZero" {
+            modes.push(vec![]);
+        }
+        for flags in modes {
             for backend in ALL_BACKENDS {
                 let (code, v) = check(&spec, &cfg, backend, &flags);
                 assert_eq!(code, Some(255), "{name} on {backend}: {v}");

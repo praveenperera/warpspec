@@ -400,7 +400,7 @@ Next == x' = x /\ PrintT(x)"#,
     assert_eq!(recorded.prints[2..], [vec!["7"]]);
     let call = |n| {
         let value = Value::Lazy(Lazy::Interval(1, n).into());
-        DrawCall::RandomElement(DrawInput::new(&value, Budget::OUTSIDE_EVAL).unwrap())
+        DrawCall::RandomElement(DrawInput::new(&value, Budget::TLC32_TEST).unwrap())
     };
     let inputs = recorded.replay_inputs.unwrap();
     assert_eq!(

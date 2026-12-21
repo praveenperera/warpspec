@@ -202,6 +202,8 @@ impl std::error::Error for OpError {}
 /// the walk, or reading it raised an error TLC raises too
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AdmissionError {
+    /// A signed integer the canonical representation cannot hold
+    IntegerWidth(i64),
     /// The value has no canonical form whose every operation is proven to agree with TLC
     Decline(Decline),
     /// A limit, such as the time limit or the memory gate, stopped the walk
@@ -235,6 +237,7 @@ impl From<Fault> for AdmissionError {
 impl fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            AdmissionError::IntegerWidth(i) => write!(f, "{i} exceeds the canonical integer width"),
             AdmissionError::Decline(d) => d.fmt(f),
             AdmissionError::Stop(s) => s.fmt(f),
             AdmissionError::Tlc(e) => e.fmt(f),

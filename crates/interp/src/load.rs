@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use warpspec_sema::MAX_SPLIT_DEPTH;
-use warpspec_sema::cfg::cfg_names;
+use warpspec_sema::cfg::{cfg_names, install_table, table_name};
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::level::{
     self, AstLevelContext, Global, JavaOp, Level, LevelSemantics, LexScope, ModuleNames, Resolved,
@@ -30,7 +30,7 @@ use warpspec_sema::scopes::{
 use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
 };
-use warpspec_sema::{BindingPlan, PlanError, SanyTables, SpecProcessor};
+use warpspec_sema::{Binding, BindingPlan, PlanError, SanyTables, SpecProcessor, Table};
 use warpspec_syntax::cfg::{self, Config, Constant};
 use warpspec_syntax::lower::{self, Ast, Def, Module};
 use warpspec_syntax::{Library, SearchDir, check_file};
@@ -39,7 +39,7 @@ use crate::bundled;
 use crate::check::Stop;
 use crate::error::{Fault, R};
 use crate::eval::{CachePlan, MemoShape, OpCache};
-use crate::value::{Atom, Budget, Interner, Items, Value};
+use crate::value::{Atom, Budget, Dom, Interner, Items, Value, eq};
 use warpspec_sema::hir::{
     BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, Name, NameTable, OpDef, OpId,
     Ops, VarId,
@@ -262,7 +262,7 @@ impl Program {
         let names = store.names();
         let interner = Interner::with_order(names.iter().cloned());
         let ranked: Vec<Atom> = names.iter().map(|n| interner.atom(n)).collect();
-        let consts = store.cfg_constants(&ranked, &interner)?;
+        let consts = store.cfg_constants(&ranked, &interner, frozen.integers)?;
         let atoms = frozen.hir.names.texts().map(|t| interner.atom(t)).collect();
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
@@ -292,6 +292,7 @@ const _: () = {
 /// a run shares, on any thread: no value, interner or cache of one machine is in it
 pub struct FrozenProgram {
     pub(crate) module_name: String,
+    pub(crate) integers: crate::IntegerPolicy,
     /// The spec's names bound once: variables, operators and the cfg's constants
     pub(crate) hir: ResolvedProgram,
     /// The cfg's parts the check evaluates, and TLC's startup order
@@ -611,6 +612,8 @@ pub use warpspec_value::DEFAULT_MAX_SET_SIZE;
 /// How to load and check a spec, beyond the spec and cfg themselves
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Literal and arithmetic semantics fixed before loading
+    pub integers: crate::IntegerPolicy,
     /// Directories searched for modules before the spec's own, in order, as TLC searches its
     /// working directory first
     pub lib_first: Vec<PathBuf>,
@@ -677,6 +680,7 @@ pub enum SymmetryLiveness {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            integers: crate::IntegerPolicy::Math,
             lib_first: Vec::new(),
             libs: Vec::new(),
             skip_liveness: false,
@@ -819,9 +823,9 @@ fn load_inner(
     opts: &Options,
     mode: LoadMode,
 ) -> L<Program> {
-    let cfg = cfg::parse(cfg_name, cfg_text).map_err(|d| {
+    let cfg = cfg::parse_with_range(cfg_name, cfg_text, opts.integers.range()).map_err(|d| {
         match cfg::out_of_range_numeral(&d.diagnostic) {
-            Some(n) => too_big(n),
+            Some(n) => numeral_error(opts.integers, n, crate::NumeralSite::Cfg),
             None => Stop::ConfigFile(d.kind, d.to_string()),
         }
     })?;
@@ -946,10 +950,11 @@ fn load_inner(
         // TLC reads every numeral of the modules it loads before it computes a state
         let numeral = match &lowered {
             Err(e) => lower::too_big_numeral(e).map(str::to_string),
+            Ok(_) if opts.integers == crate::IntegerPolicy::Math => None,
             Ok(m) => numeral_past_i32(m).map(|n| n.to_string()),
         };
         if let Some(n) = numeral {
-            return Err(too_big(&n));
+            return Err(numeral_error(opts.integers, &n, crate::NumeralSite::Spec));
         }
         let mut lowered = lowered.map_err(|e| e.to_string());
         if let Ok(m) = &mut lowered {
@@ -1005,11 +1010,14 @@ fn load_inner(
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // internal reference reads the override exactly when it stands for the root's declaration
     // TLC checks the cfg against the spec once, in its own order, before anything reads it
-    let lowered = warpspec_sema::cfg::from_config(cfg.clone()).map_err(|e| match e {
+    let cfg_error = |e| match e {
         warpspec_sema::CfgError::Config(m) => config(m),
-        warpspec_sema::CfgError::TooBig(n) => too_big(&n),
+        warpspec_sema::CfgError::TooBig(n) => {
+            numeral_error(opts.integers, &n, crate::NumeralSite::Cfg)
+        }
         warpspec_sema::CfgError::Unsupported(m) => unsupported(m),
-    })?;
+    };
+    let lowered = warpspec_sema::cfg::from_config(cfg.clone()).map_err(cfg_error)?;
     let plan = {
         let sany = checked
             .spec()
@@ -1132,9 +1140,33 @@ fn load_inner(
             })
             .collect(),
     };
+    // install only tables that survived replacement in the binding plan
+    let mut tables = Vec::new();
+    for table in &lowered.base.tables {
+        let Some(decl) = plan
+            .declarations()
+            .named(&table.name)
+            .filter(|d| d.kind() == warpspec_sema::binding::DeclKind::Constant)
+        else {
+            return Err(unsupported(format!(
+                "no constant declaration for the cfg table {}",
+                table.name
+            )));
+        };
+        if let Binding::Table(id) = decl.binding() {
+            let table = plan.table(id);
+            let op = install_table(&mut out, table).map_err(cfg_error)?;
+            tables.push((table, op));
+        }
+    }
     let mut loader = Loader::new(
         &cfg, &out, &scopes, scoping, &locals, hidden, standard, interner, installed,
     )?;
+    let budget = Budget::outside_eval(opts.integers);
+    for (table, op) in tables {
+        loader.bind_table(table, op, budget)?;
+    }
+    loader.bind_constants(&cfg, &scopes, budget)?;
     loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
@@ -1150,12 +1182,23 @@ fn load_inner(
     Ok(program)
 }
 
-/// A numeral outside TLC's 32-bit integers, which TLC rejects as it reads the spec or cfg and
-/// the compiled pipeline reports in TLC's words under `--tlc-ints`, else encodes
-fn too_big(numeral: &str) -> Stop {
-    unsupported(format!(
-        "the numeral {numeral}, outside TLC's 32-bit integers, which TLC rejects before it computes a state"
-    ))
+fn numeral_error(policy: crate::IntegerPolicy, numeral: &str, site: crate::NumeralSite) -> Stop {
+    match policy {
+        crate::IntegerPolicy::Math => unsupported(format!(
+            "the numeral {numeral} exceeds the signed 64-bit range"
+        )),
+        crate::IntegerPolicy::Tlc32
+            if site == crate::NumeralSite::Cfg && numeral.starts_with('-') =>
+        {
+            unsupported(format!(
+                "negative configuration integer {numeral} exceeds the signed 32-bit range"
+            ))
+        }
+        crate::IntegerPolicy::Tlc32 => Stop::NumberTooBig {
+            site,
+            numeral: numeral.to_owned(),
+        },
+    }
 }
 
 /// The first numeral of `m`, or of a module nested in it, outside TLC's 32-bit integers
@@ -2089,7 +2132,6 @@ impl<'a> Loader<'a> {
                 d.name
             )));
         }
-        l.bind_constants(cfg, scopes)?;
         Ok(l)
     }
 
@@ -2123,8 +2165,30 @@ impl<'a> Loader<'a> {
             .collect();
     }
 
+    /// Bind the function the installed table operator reads, keeping TLC's first matching row
+    fn bind_table(&mut self, table: &Table, op: String, budget: Budget<'_>) -> L<()> {
+        let mut rows = Vec::new();
+        'row: for (args, result) in &table.rows {
+            let args = args
+                .iter()
+                .map(|a| self.cfg_value(a, budget))
+                .collect::<L<Vec<_>>>()?;
+            let key = Value::seq(args, budget).map_err(value_err)?;
+            for (prior, _) in &rows {
+                if eq(prior, &key, budget).map_err(value_err)? {
+                    continue 'row;
+                }
+            }
+            rows.push((key, self.cfg_value(result, budget)?));
+        }
+        let value = Value::fun(rows, Dom::Listed, budget).map_err(value_err)?;
+        self.consts.insert(table_name(&table.name), value);
+        self.replace.insert(table.name.clone(), op);
+        Ok(())
+    }
+
     /// The cfg's `X = v` and `X <- Y`, after checking every declared constant has one
-    fn bind_constants(&mut self, cfg: &Config, scopes: &Scopes<'_>) -> L<()> {
+    fn bind_constants(&mut self, cfg: &Config, scopes: &Scopes<'_>, budget: Budget<'_>) -> L<()> {
         // a declared constant is one declaration, which every copy substitutes or reads
         let declared: HashSet<&str> = self
             .modules
@@ -2181,7 +2245,7 @@ impl<'a> Loader<'a> {
                     module: None,
                     value,
                 } => {
-                    let v = self.cfg_value(value)?;
+                    let v = self.cfg_value(value, budget)?;
                     self.consts.insert(name.name.clone(), v);
                 }
                 // TLC gives the value to module M's definition X, which every INSTANCE copy of
@@ -2226,7 +2290,7 @@ impl<'a> Loader<'a> {
                             "the cfg entry for {name}, scoped to the module {m}, which defines no {name} of no arguments that the interpreter loads alone"
                         )));
                     }
-                    let v = self.cfg_value(value)?;
+                    let v = self.cfg_value(value, budget)?;
                     for t in targets {
                         let id = (self.index[&t]).index();
                         let (om, on) = &self.origins[id];
@@ -2277,6 +2341,8 @@ impl<'a> Loader<'a> {
                 Constant::Replace {
                     module: Some(_), ..
                 } => {}
+                // the binding plan already grouped these rows and resolved replacements
+                Constant::Point { module: None, .. } => {}
                 _ => {
                     return Err(unsupported(format!(
                         "the cfg entry for {}, scoped to a module or at a point",
@@ -2349,25 +2415,25 @@ impl<'a> Loader<'a> {
         Ok(())
     }
 
-    fn cfg_value(&self, v: &cfg::Value) -> L<Value> {
+    fn cfg_value(&self, v: &cfg::Value, budget: Budget<'_>) -> L<Value> {
         Ok(match v {
-            cfg::Value::Int(n) => Value::Int(i64::from(*n)),
+            cfg::Value::Int(n) => Value::Int(*n),
             cfg::Value::Str(s) => Value::Str(self.interner.atom(s)),
             cfg::Value::Bool(b) => Value::Bool(*b),
             cfg::Value::Model(m) => Value::Model(self.interner.atom(m)),
             cfg::Value::Set(xs) => Value::set(
                 xs.iter()
-                    .map(|x| self.cfg_value(x))
+                    .map(|x| self.cfg_value(x, budget))
                     .collect::<L<Vec<_>>>()?,
-                Budget::OUTSIDE_EVAL,
+                budget,
                 false,
             )
             .map_err(value_err)?,
             cfg::Value::Tuple(xs) => Value::seq(
                 xs.iter()
-                    .map(|x| self.cfg_value(x))
+                    .map(|x| self.cfg_value(x, budget))
                     .collect::<L<Vec<_>>>()?,
-                Budget::OUTSIDE_EVAL,
+                budget,
             )
             .map_err(value_err)?,
         })
@@ -4299,6 +4365,7 @@ impl<'a> Loader<'a> {
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,
             after_assigned: opts.after_assigned,
+            integers: opts.integers,
             max_set_size: opts.max_set_size,
             observe_counterexample,
             finalizes,
@@ -4995,7 +5062,7 @@ impl<'a> Loader<'a> {
     fn startup_literal(&self, a: &Ast) -> Option<Value> {
         use warpspec_sema::overrides::StartupLiteral;
         Some(match StartupLiteral::of(a)? {
-            StartupLiteral::Number(n) => Value::Int(i64::from(n)),
+            StartupLiteral::Number(n) => Value::Int(n),
             StartupLiteral::Text(s) => Value::Str(self.interner.atom(s)),
         })
     }

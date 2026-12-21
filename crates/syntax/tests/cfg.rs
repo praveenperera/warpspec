@@ -308,7 +308,7 @@ NEXT Step
                 ])
             ),
             ("Neg", Value::Int(-5)),
-            ("Min", Value::Int(i32::MIN)),
+            ("Min", Value::Int(i64::from(i32::MIN))),
             (
                 "Pair",
                 Value::Tuple(vec![
