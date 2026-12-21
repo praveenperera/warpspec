@@ -1441,13 +1441,10 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         if self.reduces(&b.set) {
-            return self.filter(b, p, env, st, e);
-        }
-        if self.has_effects(p)? {
-            return unsupported("a filter with effects over a set TLC keeps lazily");
+            return self.filter(b, p, env, st, e, false);
         }
         self.b.open();
-        let r = self.filter(b, p, env, st, e);
+        let r = self.filter(b, p, env, st, e, true);
         let stmts = self.b.close();
         let mut checks = false;
         each_stmt(&stmts, &mut |s| {

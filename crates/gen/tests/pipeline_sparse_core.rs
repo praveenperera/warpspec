@@ -401,11 +401,38 @@ Next == s' = s
 Inv == s \subseteq [a : {1}, b : {"bad"}]"#;
     assert!(initial_error(&reference_verdict(body, &Options::default())));
     match fixture(body, "INVARIANT Inv").compile(CompileRequest::verdict(CPU), Default::default()) {
-        // a walk in written order would find a false first and compile a wrong verdict
+        // a walk in written order would find a false first and return violation code 1;
+        // following TLC's name order reaches b's comparison error first and raises INV_EVAL_ERROR
+        Ok(p) => {
+            let m = p.lir().unwrap();
+            assert_eq!(
+                CompiledModel::compile(m)
+                    .unwrap()
+                    .invariants_hold(&m.meta.init),
+                warpspec_abi::INV_EVAL_ERROR | 1
+            );
+        }
         Err(pipeline::CompileError::Compile(LowerError::Declined(
             DeclineReason::IdentitySensitive { .. },
         ))) => {}
-        Ok(_) => panic!("compiled a test TLC raises on"),
+        Err(e) => panic!("{e}"),
+    }
+    // when the state variable is dynamic, the incomparable field test declines instead of
+    // short-circuiting on a written-earlier field
+    let dynamic_body = r#"Init == s \in {{[b |-> 1, a |-> 2]}, {[b |-> 1, a |-> 1]}}
+Next == s' = s
+Inv == s \subseteq [a : {1}, b : {"bad"}]"#;
+    assert!(initial_error(&reference_verdict(
+        dynamic_body,
+        &Options::default()
+    )));
+    match fixture(dynamic_body, "INVARIANT Inv")
+        .compile(CompileRequest::verdict(CPU), Default::default())
+    {
+        Err(pipeline::CompileError::Compile(LowerError::Declined(
+            DeclineReason::IdentitySensitive { .. },
+        ))) => {}
+        Ok(_) => panic!("compiled a dynamic record-set test TLC raises on"),
         Err(e) => panic!("{e}"),
     }
     // with both fields comparable the order decides nothing and the product compiles

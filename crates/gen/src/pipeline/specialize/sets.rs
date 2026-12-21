@@ -309,10 +309,10 @@ impl<'a> Spec<'a> {
             if !self.narrows_lazily(e, &b.set, class, env)? {
                 return self.whole_stream(e, env, st);
             }
-            if self.has_effects(p)? {
+            let base = self.stream(&b.set, env, st)?;
+            if !matches!(&base, Stream::Static(xs) if xs.is_empty()) && self.has_effects(p)? {
                 return unsupported("a filter with effects TLC runs as it enumerates a lazy set");
             }
-            let base = self.stream(&b.set, env, st)?;
             return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
         }
         self.whole_stream(e, env, st)
@@ -1673,11 +1673,15 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         e: &'a Expr,
+        lazy: bool,
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let set = self.value(&b.set, env, st)?;
         let set = self.enumerable(set, id)?;
         let CoreVal::Static(set) = set else {
+            if lazy && self.has_effects(p)? {
+                return unsupported("a filter with effects over a set TLC keeps lazily");
+            }
             self.built(id)?;
             return self.collect_set(
                 Collect::Filter,
@@ -1690,6 +1694,9 @@ impl<'a> Spec<'a> {
         };
         self.bounded(id)?;
         let ctxs = self.contexts(std::slice::from_ref(&set))?;
+        if lazy && !ctxs.is_empty() && self.has_effects(p)? {
+            return unsupported("a filter with effects over a set TLC keeps lazily");
+        }
         let mut kept: Vec<CanonValue> = Vec::new();
         let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
         for ctx in ctxs {
