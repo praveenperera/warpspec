@@ -84,7 +84,7 @@ impl Model {
     }
 
     fn fault(&self, config: &str, invariant: &str, depth: usize) {
-        // each fault fixes a single path, so every generated state extends the trace
+        // these faults follow a single path, so every generated state extends the trace
         self.check(config, Some(invariant), (depth as u64, depth as u64, depth));
     }
 }
@@ -150,4 +150,34 @@ fn gpu_pause_refill() {
         (stats.generated, stats.distinct, stats.depth),
         (8340, 6268, 86)
     );
+}
+
+#[test]
+fn gpu_protocols() {
+    let dir = "formal/tla/gpu-protocols";
+    let symmetry = Model(dir, "GpuSymmetryRetry");
+    symmetry.baseline((67, 49, 15));
+    symmetry.fault("FirstArrivingWinner", "SerialOrder", 6);
+    symmetry.check(
+        "ClearInsertionsKeepPositions",
+        Some("UniqueInsertion"),
+        (12, 12, 9),
+    );
+    symmetry.check(
+        "AdvanceOffsetByLastRetryOnly",
+        Some("SerialOrder"),
+        (23, 20, 14),
+    );
+
+    let metal = Model(dir, "MetalSplitFpPublish");
+    metal.baseline((313, 152, 25));
+    metal.fault("MatchHighWordOnly", "NoFalseDuplicate", 4);
+    metal.fault("AdvancePastUnpublishedLow", "UniqueWinner", 7);
+    metal.check("DropLowBitOnRehash", Some("Preserved"), (298, 141, 21));
+
+    let replay = Model(dir, "GpuFailureReplay");
+    replay.baseline((51, 31, 13));
+    replay.fault("PublishMinCodeAsFirst", "FirstFailure", 5);
+    replay.fault("AcceptDeadlockAfterLostCandidate", "CompleteEvidence", 5);
+    replay.fault("ReconstructBySlotOnly", "ValidPath", 10);
 }
