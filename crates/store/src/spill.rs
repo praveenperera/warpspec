@@ -1064,6 +1064,9 @@ impl Frontier {
     }
 }
 
+// keep the parallel scatter reachable with small inputs under the interpreter
+const PAR_SORT_MIN: usize = if cfg!(all(test, miri)) { 64 } else { 1 << 16 };
+
 /// Sorts `v` across `threads`: one pass scatters it into 1,024 buckets by the top bits of
 /// `top`, then each bucket is sorted on its own. `top` must be monotonic with `T::Ord` and
 /// return the same key on both passes (otherwise the scatter pass panics). Fingerprints are
@@ -1072,7 +1075,7 @@ pub fn par_sort<T: Copy + Ord + Send + Sync + Default>(v: &mut Vec<T>, top: impl
     const BITS: u32 = 10;
     const B: usize = 1 << BITS;
     let n = v.len();
-    if threads <= 1 || n < 1 << 16 {
+    if threads <= 1 || n < PAR_SORT_MIN {
         v.sort_unstable();
         return;
     }
@@ -2242,7 +2245,8 @@ mod tests {
     #[test]
     fn par_sort_matches_a_plain_sort() {
         let mut r = rng(3);
-        let mut v: Vec<(u64, u64)> = (0..300_000).map(|i| (r() >> (i % 7), i)).collect();
+        let n = if cfg!(miri) { PAR_SORT_MIN as u64 } else { 300_000 };
+        let mut v: Vec<(u64, u64)> = (0..n).map(|i| (r() >> (i % 7), i)).collect();
         let mut want = v.clone();
         want.sort_unstable();
         par_sort(&mut v, |p| p.0, 8);
@@ -2253,7 +2257,7 @@ mod tests {
     #[should_panic(expected = "par_sort key changed between passes")]
     fn par_sort_panics_when_key_changes_past_end() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let n = 1 << 16;
+        let n = PAR_SORT_MIN;
         let mut v = vec![0u8; n];
         let calls = AtomicUsize::new(0);
         par_sort(
@@ -2267,7 +2271,7 @@ mod tests {
     #[should_panic(expected = "par_sort key changed between passes")]
     fn par_sort_panics_when_key_crosses_into_another_workers_bucket() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let n = 1 << 16;
+        let n = PAR_SORT_MIN;
         let mut v = vec![1u8; n];
         v[0] = 0;
         v[n / 2] = 0;

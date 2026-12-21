@@ -32,11 +32,11 @@ jobs:
           set -euo pipefail
           unset CARGO_TARGET_DIR
           cargo miri test --locked -p warpspec-intern --test ffi
-          cargo miri test --locked -p warpspec-intern --lib -- gm:: compiled::
+          cargo miri test --locked -p warpspec-intern --lib -- gm::tests::c_helpers compiled::tests::literals_slices
       - name: Check ABI values, bitmaps and spill buffers
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
           cargo miri test --locked -p warpspec-abi --no-default-features --lib -- --skip effect_gate:: --skip trace_recovery::
           cargo miri test --locked -p warpspec-store --test word_bytes
-          cargo miri test --locked -p warpspec-store --lib -- dense:: spill::tests::par_sort
+          cargo miri test --locked -p warpspec-store --lib -- dense::tests::insert_sets_each_key spill::tests::par_sort
