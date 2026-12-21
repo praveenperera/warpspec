@@ -2602,12 +2602,23 @@ impl<P: Spec> Discoveries<P> {
         self.states.into_iter().map(|s| s.as_ref()[..P::words()].to_vec()).collect()
     }
 
-    fn admit(&mut self, index: &mut crate::explore::ClaimIndex, state: P::St)
+    fn admit(&mut self, index: &mut crate::explore::ClaimIndex, mode: CheckMode, state: P::St)
         -> Result<warpspec_abi::wire::claim::Candidate, crate::explore::IndexStop>
     {
         use warpspec_abi::wire::claim::{Admission, Candidate};
         let admission = match index.admit::<P>(&self.states, &state)? {
-            Some(discovery) => Admission::Seen { discovery },
+            Some(discovery) => {
+                // TLC's random depth-first order picks which state stands for a merged class,
+                // so no verdict of this search's own representative is TLC's
+                if mode == CheckMode::Dfid
+                    && P::meta().view
+                    && self.states[discovery as usize].as_ref()[..P::words()]
+                        != state.as_ref()[..P::words()]
+                {
+                    return Err(crate::explore::IndexStop::MergedView);
+                }
+                Admission::Seen { discovery }
+            }
             None => {
                 self.states.push(state);
                 Admission::New
@@ -2840,6 +2851,10 @@ fn search_indexed<P: Spec>(
         crate::explore::IndexStop::Full(limit) => Ok(SearchExit::Stopped(EngineStop {
             reason: Stop::Capacity { limit }, progress: Progress::Unavailable,
         })),
+        crate::explore::IndexStop::MergedView => Ok(crate::generated::claim_refusal(
+            "--dfid under the cfg's VIEW merged distinct states, whose representative depends on TLC's discovery order",
+            Progress::Unavailable,
+        )),
     };
     let damaged = |why: &'static str| SearchExit::Stopped(EngineStop {
         reason: Stop::Internal { message: why.to_owned().try_into().expect("nonempty fault") },
@@ -2915,7 +2930,7 @@ fn search_indexed<P: Spec>(
             }
         };
         if !walk && fate == Fate::Kept {
-            let root = match seen.admit(table, state) {
+            let root = match seen.admit(table, mode, state) {
                 Ok(root) => root,
                 Err(stop) => return capacity(stop),
             };
@@ -3062,7 +3077,7 @@ fn search_indexed<P: Spec>(
                     generated_in =
                         generated_in.checked_add(1).ok_or_else(|| eyre!("checkpoint count overflow"))?;
                     let restored = seen
-                        .admit(table, state)
+                        .admit(table, mode, state)
                         .map_err(|_| eyre!("cannot restore checkpoint discovery"))?;
                     ensure!(restored == *candidate, "inconsistent checkpoint discovery");
                 }
@@ -3244,7 +3259,7 @@ fn search_indexed<P: Spec>(
                             stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
-                        let candidate = match seen.admit(table, *b.state) {
+                        let candidate = match seen.admit(table, mode, *b.state) {
                             Ok(c) => c,
                             Err(error) => {
                                 stop = Some(RowStop::Storage(error));

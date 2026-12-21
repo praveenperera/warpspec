@@ -1772,6 +1772,32 @@ impl WireReplay {
         Ok(Some((discovery, self.decode(&prior.state)?.into())))
     }
 
+    /// Whether successor `at` of the failing row repeats a discovery, for a diagnostic pass
+    /// over that row. The witness holds only its own path, so most repeats are known only to
+    /// the row's recorded admissions, which the search has already checked
+    fn repeats(&self, at: u64, t: &List<Value>) -> R<bool> {
+        let Terminal::Expansion(e) = self.terminal()? else {
+            return Err(mismatch());
+        };
+        let row = e.history.rows.last().ok_or_else(mismatch)?;
+        let Some(item) = usize::try_from(at)
+            .ok()
+            .filter(|&at| at < self.emitted)
+            .and_then(|at| row.emissions.get(at))
+        else {
+            return Err(recovery("a successor past the compiled search's evidence"));
+        };
+        if !self.same_words(t.iter(), &item.candidate.state)? {
+            return Err(recovery(
+                "a different successor during the call-stack replay",
+            ));
+        }
+        Ok(matches!(
+            item.candidate.admission,
+            claim::Admission::Seen { .. }
+        ))
+    }
+
     fn candidate(
         &mut self,
         state: State<'_>,
@@ -7365,17 +7391,25 @@ impl<'m, 'p> Search<'m, 'p> {
                 Err(f) => return admission_error(f),
             };
             let norm = derived.state.clone();
-            let admitted = self.admit(
-                State::Built(&t),
-                derived,
-                Some(i),
-                || Some(label.clone()),
-                depth + 1,
-            )?;
+            let repeated = match self.replay.as_deref() {
+                Some(w) => w.repeats(succ_seq, &t)?,
+                None => false,
+            };
+            let seen = repeated
+                || matches!(
+                    self.admit(
+                        State::Built(&t),
+                        derived,
+                        Some(i),
+                        || Some(label.clone()),
+                        depth + 1,
+                    )?,
+                    Admitted::Seen(_)
+                );
             if let Some(norm) = norm {
                 t = norm;
             }
-            tr::ReplayVisit::admitted(matches!(admitted, Admitted::Seen(_)))
+            tr::ReplayVisit::admitted(seen)
         };
         if let Some(check) = visit.invariant() {
             match self.invariants(St::Full(&t), depth + 1).map_err(placed)? {

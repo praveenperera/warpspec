@@ -2845,7 +2845,11 @@ impl<'p> Machine<'p> {
                     }) {
                         return lazily(Err(f), "a function over an indirect domain");
                     }
-                    return Err(f.wrapped().sourced());
+                    // a function built outside the call-stack tool has no source to wrap with
+                    return Err(match self.untraced() {
+                        true => f,
+                        false => f.wrapped().sourced(),
+                    });
                 }
                 other => other?,
             };

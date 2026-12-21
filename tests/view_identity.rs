@@ -12,14 +12,26 @@ fn check(backend: &str, body: &str, config: &str, exit: i32) -> Value {
 }
 
 fn check_with(backend: &str, body: &str, config: &str, exit: i32, extra: &[&str]) -> Value {
+    check_module(
+        backend,
+        &format!("EXTENDS Integers, Sequences, TLC\nVARIABLES x, y\n{body}"),
+        &format!("VIEW V\n{config}"),
+        exit,
+        extra,
+    )
+}
+
+fn check_module(backend: &str, module: &str, config: &str, exit: i32, extra: &[&str]) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Projected.tla");
-    fs::write(&spec, format!(
-        "---- MODULE Projected ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x, y\n{body}\n====\n"
-    )).unwrap();
+    fs::write(
+        &spec,
+        format!("---- MODULE Projected ----\n{module}\n====\n"),
+    )
+    .unwrap();
     fs::write(
         spec.with_extension("cfg"),
-        format!("INIT Init\nNEXT Next\nVIEW V\n{config}\n"),
+        format!("INIT Init\nNEXT Next\n{config}\n"),
     )
     .unwrap();
     let mut args = vec![
@@ -33,7 +45,11 @@ fn check_with(backend: &str, body: &str, config: &str, exit: i32, extra: &[&str]
     args.extend_from_slice(extra);
     let out = run(&args);
     let report = json(&out);
-    assert_eq!(out.status.code(), Some(exit), "{backend}: {body}: {report}");
+    assert_eq!(
+        out.status.code(),
+        Some(exit),
+        "{backend}: {module}: {report}"
+    );
     assert_eq!(report["exit_code"], exit);
     if backend != AUTO_COLD && exit != 1 {
         assert_eq!(report["cpu_backend"], backend, "{report}");
@@ -202,6 +218,129 @@ V == 10 \div (x - 2)"#,
     );
 }
 
+/// A successor already found from another state is no discovery when TLC recomputes the
+/// failing step, so it stays out of the counts
+fn repeats_before_a_failure(backend: &str) {
+    for (module, config, generated, first) in [
+        (
+            r#"EXTENDS Integers
+VARIABLES x
+Init == x \in 0..3
+Next == x' \in {1,4}
+V == IF x = 4 THEN 6 \div (x-4) ELSE x"#,
+            "VIEW V",
+            6,
+            json!({"x":0}),
+        ),
+        (
+            r#"EXTENDS Integers
+VARIABLES x, y
+Init == x \in 0..1 /\ y \in 0..1
+Next == x' \in 0..2 /\ y' = 0
+V == {6 \div (x-2), y}"#,
+            "VIEW V",
+            7,
+            json!({"x":0,"y":0}),
+        ),
+        (
+            r#"EXTENDS Integers, Sequences, FiniteSets
+CONSTANTS A, B
+VARIABLES y, s, t, m
+Init == y \in 0..1 /\ s = <<>> /\ t \in {{}, {1}} /\ m \in {A, B}
+Next == m = A /\ y' \in 0..2 /\ s' = <<y>> /\ t' = t /\ m' = A
+V == {6 \div (y - 2), Cardinality(t)}"#,
+            "VIEW V\nCONSTANTS A = A B = B",
+            11,
+            json!({"y":0,"s":[],"t":[],"m":"A"}),
+        ),
+        (
+            r#"EXTENDS Integers
+VARIABLES x
+Init == x \in 0..3
+Next == \/ x' \in 0..2 \/ x' = 6 \div (x-x)"#,
+            "",
+            7,
+            json!({"x":0}),
+        ),
+    ] {
+        let report = check_module(backend, module, config, 255, &[]);
+        assert_eq!(report["error"]["kind"], "next_evaluation");
+        assert_eq!(counts(&report), (4, generated, 1), "{backend}: {module}");
+        assert_eq!(report["stats"]["queue"], 3, "{backend}: {module}");
+        assert_eq!(rows(&report), [&first], "{backend}: {module}");
+    }
+}
+
+/// TLC evaluates a VIEW with its plain tool even while it rebuilds a call stack, so a
+/// function the VIEW builds never wraps the error raised inside it
+fn function_faults(backend: &str) {
+    for (error, exit, kind) in [
+        ("Head(x)", 255, "next_evaluation"),
+        ("x[1]", 75, "next_evaluation"),
+        (r#"Assert(x # <<>>, "empty")"#, 14, "assert"),
+    ] {
+        let module = format!(
+            r#"EXTENDS Integers, Sequences, TLC
+VARIABLES x
+Init == x = <<1>>
+Next == x' = Tail(x)
+V == [i \in 1..2 |-> {error}]"#
+        );
+        let report = check_module(backend, &module, "VIEW V", exit, &[]);
+        assert_eq!(report["error"]["kind"], kind);
+        assert_eq!(counts(&report), (1, 2, 1), "{backend}: {error}");
+        assert_eq!(report["stats"]["queue"], 0);
+        assert_eq!(rows(&report), [&json!({"x":[1]})]);
+    }
+    // the states after the failing one stay uncounted
+    for (init, error) in [
+        ("0..1", r"6 \div (x-1)"),
+        ("0..3", r"6 \div (x-1)"),
+        ("0..3", r#"Assert(x # 1, "one")"#),
+        ("0..3", "<<1>>[IF x = 1 THEN 3 ELSE 1]"),
+    ] {
+        let module = format!(
+            r#"EXTENDS Integers, Sequences, TLC
+VARIABLES x
+Init == x \in {init}
+Next == UNCHANGED x
+V == [i \in 1..2 |-> {error}]"#
+        );
+        let report = check_module(backend, &module, "VIEW V", 75, &[]);
+        assert_eq!(report["error"]["kind"], "init_evaluation");
+        assert_eq!(counts(&report), (1, 2, 1), "{backend}: {init}: {error}");
+        assert_eq!(report["stats"]["queue"], 1);
+        assert!(report["trace"].is_null());
+    }
+}
+
+/// TLC's random depth-first order picks the state that stands for a merged class, which can
+/// hide the violation behind another one
+fn depth_first_merges(backend: &str) {
+    let merged_step = r#"Init == x = 0 /\ y = 0
+Next == \/ x = 0 /\ x' = 1 /\ y' \in 0..3
+        \/ x = 1 /\ x' = (IF y = 0 THEN 2 ELSE 9) /\ y' = y
+I == x # 9"#;
+    let merged_init = r#"Init == x = 0 /\ y \in 0..1
+Next == x = 0 /\ x' = (IF y = 0 THEN 2 ELSE 9) /\ y' = y
+I == x # 9"#;
+    let config = "INVARIANT I\nCHECK_DEADLOCK FALSE";
+    for storage in [&[][..], &["--fp128"], &["--no-dense-bitmap"]] {
+        let extra = [&["--dfid", "8"], storage].concat();
+        for body in [merged_step, merged_init] {
+            let report = check_with(backend, &format!("{body}\nV == x"), config, 1, &extra);
+            assert_eq!(report["result"], "stopped");
+            assert_eq!(report["error"]["reason"], "unsupported");
+            assert!(report["stats"].is_null() && report["violation"].is_null());
+            assert!(report["trace"].is_null());
+        }
+        let body = merged_step.replace("ELSE 9", "ELSE 3");
+        let report = check_with(backend, &format!("{body}\nV == <<x,y>>"), config, 0, &extra);
+        assert_eq!(report["stats"]["distinct"], 9, "{backend}: {report}");
+        assert_eq!(report["stats"]["dfid"]["complete"], true);
+    }
+}
+
 macro_rules! backend_tests {
     ($module:ident, $backend:expr, $($case:ident),+) => {
         mod $module {
@@ -217,7 +356,10 @@ backend_tests!(
     handles,
     successor,
     initial,
-    fault_order
+    fault_order,
+    repeats_before_a_failure,
+    function_faults,
+    depth_first_merges
 );
 backend_tests!(
     interp,
@@ -227,7 +369,10 @@ backend_tests!(
     handles,
     successor,
     initial,
-    fault_order
+    fault_order,
+    repeats_before_a_failure,
+    function_faults,
+    depth_first_merges
 );
 backend_tests!(
     jit,
@@ -237,7 +382,10 @@ backend_tests!(
     handles,
     successor,
     initial,
-    fault_order
+    fault_order,
+    repeats_before_a_failure,
+    function_faults,
+    depth_first_merges
 );
 backend_tests!(
     rustc,
@@ -247,7 +395,10 @@ backend_tests!(
     handles,
     successor,
     initial,
-    fault_order
+    fault_order,
+    repeats_before_a_failure,
+    function_faults,
+    depth_first_merges
 );
 
 #[test]
