@@ -2622,25 +2622,37 @@ mod tests {
                 serde_json::from_value(json!({"baseline":baseline,"candidate":candidate})).unwrap();
             judge_pair(CorpusConfig::Jit, &pair, None)
         };
-        let violation = json!({"answer":{
-            "verdict":"violation","exit_code":12,"backend":"cuda","origin":"check",
-            "totals":"unreported","failure_sha256":"a".repeat(64),
-            "witness":"none","prints_sha256":"b".repeat(64),
-        }});
-        let stop = json!({"stopped":{"stop":"encoding_overflow","backend":"cuda","exit_code":1}});
+        let violation = |backend| {
+            json!({"answer":{
+                "verdict":"violation","exit_code":12,"backend":backend,"origin":"check",
+                "totals":"unreported","failure_sha256":"a".repeat(64),
+                "witness":"none","prints_sha256":"b".repeat(64),
+            }})
+        };
+        let legacy_violation = violation("cuda");
+        let candidate_violation = violation("jit");
+        let legacy_stop =
+            json!({"stopped":{"stop":"encoding_overflow","backend":"cuda","exit_code":1}});
+        let candidate_stop =
+            json!({"stopped":{"stop":"encoding_overflow","backend":"jit","exit_code":1}});
         for (key, mut baseline, candidate, engine) in [
-            ("answer", violation.clone(), &violation, Some("jit")),
-            ("stopped", stop.clone(), &stop, Some("jit")),
+            (
+                "answer",
+                legacy_violation.clone(),
+                &candidate_violation,
+                Some("jit"),
+            ),
+            ("stopped", legacy_stop.clone(), &candidate_stop, Some("jit")),
             (
                 "stopped",
                 json!({"stopped":{"stop":"usage","exit_code":1}}),
-                &stop,
+                &candidate_stop,
                 None,
             ),
             (
                 "stopped",
                 json!({"stopped":{"stop":"runner","exit_code":1}}),
-                &stop,
+                &candidate_stop,
                 None,
             ),
         ] {
@@ -2651,6 +2663,13 @@ mod tests {
             assert!(judge(&baseline, candidate).is_err());
             assert!(judge(candidate, &baseline).is_err());
         }
+        // a current candidate answering or stopping on a GPU is never valid JIT evidence
+        let mut old_base = legacy_violation.clone();
+        old_base["answer"]["legacy"] = json!({"version":"0.4.0","cpu_backend":"jit"});
+        assert!(judge(&old_base, &legacy_violation).is_err());
+        let mut old_stop = legacy_stop.clone();
+        old_stop["stopped"]["legacy"] = json!({"version":"0.4.0","cpu_backend":"jit"});
+        assert!(judge(&old_stop, &legacy_stop).is_err());
         for (kind, exit) in [
             ("usage", 2),
             ("runner", 2),
@@ -2661,7 +2680,7 @@ mod tests {
         ] {
             let invalid =
                 json!({"stopped":{"legacy":{"version":"0.4.0"},"stop":kind,"exit_code":exit}});
-            assert!(judge(&invalid, &stop).is_err(), "{kind}");
+            assert!(judge(&invalid, &candidate_stop).is_err(), "{kind}");
         }
     }
 
@@ -2751,13 +2770,16 @@ mod tests {
         for (config, backend, ok) in [
             ("default", "metal", true),
             ("default", "rustc", true),
-            ("jit", "metal", true),
+            ("jit", "jit", true),
+            ("jit", "metal", false),
+            ("jit", "cuda", false),
             ("jit", "interp", false),
             ("cpu", "rustc", true),
             ("cpu", "cuda", false),
             ("cpu_jit", "jit", true),
             ("cpu_jit", "interp", false),
             ("cpu_jit", "metal", false),
+            ("cpu_jit", "cuda", false),
         ] {
             let mut v = good();
             corpus_run(&mut v, config, PAXOS, "candidate")["answer"]["backend"] = json!(backend);
@@ -2772,6 +2794,26 @@ mod tests {
                 ok || backend == "interp",
                 "{config} stopped on {backend}"
             );
+        }
+        // pre-0.5 baselines could still run on a GPU under --cpu-backend jit, never under --cpu
+        for (backend, cpu_backend) in [("metal", None), ("cuda", Some("jit"))] {
+            let legacy = match cpu_backend {
+                Some(cpu) => json!({"version": "0.4.0", "cpu_backend": cpu}),
+                None => json!({"version": "0.4.0"}),
+            };
+            let mut v = good();
+            let base = corpus_run(&mut v, "jit", PAXOS, "baseline");
+            base["answer"]["backend"] = json!(backend);
+            base["answer"]["legacy"] = legacy.clone();
+            assert!(
+                violations(&v).is_empty(),
+                "legacy baseline jit on {backend}"
+            );
+            let mut v = good();
+            let base = corpus_run(&mut v, "cpu_jit", PAXOS, "baseline");
+            base["answer"]["backend"] = json!(backend);
+            base["answer"]["legacy"] = legacy;
+            assert!(one_invalid(&v), "legacy baseline cpu_jit on {backend}");
         }
         let mut v = good();
         corpus_run(&mut v, "cpu", PAXOS, "candidate")["answer"]["backend"] = Value::Null;

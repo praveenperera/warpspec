@@ -612,6 +612,28 @@ fn answer(
     })
 }
 
+/// Environment variables that would steer `warpspec check` away from the recorded configuration
+const CLEAR_CHECK_ENV: [&str; 5] = [
+    "WARPSPEC_CPU_BACKEND",
+    "WARPSPEC_CUDA_BACKEND",
+    "WARPSPEC_NO_GPU",
+    "WARPSPEC_LIVE_SPILL_RAM",
+    "WARPSPEC_TIER0",
+];
+
+fn check_command(bin: &Path, spec: &Path, cfg: &Path, config: CorpusConfig) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg("check")
+        .arg(spec)
+        .arg(cfg)
+        .args(["--json", "--threads", &corpus::THREADS.to_string()])
+        .args(config.args());
+    for key in CLEAR_CHECK_ENV {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
 fn check(
     side: Side,
     bin: &Path,
@@ -622,12 +644,7 @@ fn check(
     witnesses: &Witnesses,
 ) -> Result<corpus::Run> {
     let (spec, cfg_path) = (examples.join(spec), examples.join(cfg));
-    let mut cmd = Command::new(bin);
-    cmd.arg("check")
-        .arg(&spec)
-        .arg(&cfg_path)
-        .args(["--json", "--threads", &corpus::THREADS.to_string()])
-        .args(config.args());
+    let mut cmd = check_command(bin, &spec, &cfg_path, config);
     let Waited::Done(out) = util::capture(&mut cmd, Some(corpus::TIMEOUT))? else {
         return Ok(corpus::Run::Timeout);
     };
@@ -1206,5 +1223,31 @@ mod tests {
         assert!(check_tests(log, &["a::c"], 17).is_err());
         assert!(check_tests(log, &["a::b"], 16).is_err());
         assert!(check_tests(&log.repeat(2), &["a::b"], 17).is_err());
+    }
+
+    #[test]
+    fn corpus_check_clears_backend_override_env_vars() {
+        use std::ffi::OsStr;
+
+        for config in CorpusConfig::ALL {
+            let cmd = check_command(
+                Path::new("warpspec"),
+                Path::new("Spec.tla"),
+                Path::new("Spec.cfg"),
+                config,
+            );
+            let envs: Vec<_> = cmd.get_envs().collect();
+            for key in CLEAR_CHECK_ENV {
+                assert!(
+                    envs.contains(&(OsStr::new(key), None)),
+                    "{config:?} must remove {key}"
+                );
+            }
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert!(
+                args.ends_with(config.args()),
+                "{config:?} args mismatch: {args:?}"
+            );
+        }
     }
 }

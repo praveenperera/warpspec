@@ -161,12 +161,14 @@ impl CorpusConfig {
     }
 
     /// Whether a run of this configuration may have answered on `actual`
-    pub(super) fn allows(self, actual: Backend) -> bool {
+    pub(super) fn allows(self, actual: Backend, policy: CorpusPolicy) -> bool {
         let Requested { cpu, cpu_backend } = self.requested();
         let device = matches!(actual, Backend::Metal | Backend::Cuda);
         match (cpu, cpu_backend) {
             (true, _) if device => false,
-            (_, RequestedCpu::Jit) => device || actual == Backend::Jit,
+            (_, RequestedCpu::Jit) => {
+                actual == Backend::Jit || (policy == CorpusPolicy::LegacyBaseline && device)
+            }
             (_, RequestedCpu::Auto) => true,
         }
     }
@@ -359,7 +361,7 @@ impl Outcome {
 
     /// Why this cannot be a run of `config`, if it cannot
     pub(super) fn inconsistency(&self, config: CorpusConfig, side: Side) -> Option<String> {
-        let backend = match self {
+        let (policy, backend) = match self {
             Self::Timeout => return None,
             Self::Stopped {
                 legacy,
@@ -378,12 +380,13 @@ impl Outcome {
                 if *backend == Some(Backend::Interp) {
                     return None;
                 }
-                *backend
+                (policy, *backend)
             }
             Self::Answer(a) => {
-                if let Err(e) = side.policy(a.legacy.as_ref(), a.backend) {
-                    return Some(e);
-                }
+                let policy = match side.policy(a.legacy.as_ref(), a.backend) {
+                    Ok(policy) => policy,
+                    Err(e) => return Some(e),
+                };
                 if a.verdict == WarpspecResult::Stopped || !a.verdict.exits().contains(&a.exit_code)
                 {
                     return Some(format!(
@@ -406,7 +409,7 @@ impl Outcome {
                     Origin::Check if a.backend.is_none() => {
                         return Some(format!("a {:?} answer without its backend", a.verdict));
                     }
-                    Origin::Check => a.backend,
+                    Origin::Check => (policy, a.backend),
                     Origin::InitFault
                         if a.verdict == WarpspecResult::Error
                             && a.backend == Some(Backend::Interp) =>
@@ -422,7 +425,7 @@ impl Outcome {
                 }
             }
         };
-        backend.filter(|b| !config.allows(*b)).map(|b| {
+        backend.filter(|b| !config.allows(*b, policy)).map(|b| {
             format!(
                 "it answered on {b:?}, which the {} configuration does not request",
                 config.label()
