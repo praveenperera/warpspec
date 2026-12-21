@@ -88,7 +88,7 @@ struct Expansion<St, K> {
     /// (source id, first edge, edge count)
     runs: Vec<(u32, usize, usize)>,
     fps: Vec<K>,
-    /// index into `fresh`, or `u32::MAX` for a state the map already held
+    /// index into `fresh`, or `u32::MAX` for a known state outside VIEW replay
     fresh_ix: Vec<u32>,
     fresh: Vec<St>,
     ebits: Vec<u64>,
@@ -260,7 +260,7 @@ impl<P: Spec> EdgeSink<'_, P> {
         // a spilled map holds only its newest entries, so a state it lacks may be one a run
         // holds; the merge tells them apart
         let fresh = !self.known.contains_ram(fp);
-        if fresh {
+        if fresh || self.hashes {
             self.out.fresh_ix.push(self.out.fresh.len() as u32);
             self.out.fresh.push(*t);
         } else {
@@ -1011,6 +1011,65 @@ struct Graph {
     dbw: usize,
 }
 
+/// A repeated view cannot hide a changed predicate, even on a passing search
+fn alias_agrees<P: Spec>(rep: &P::St, s: &P::St) -> bool {
+    if rep.as_ref() == s.as_ref() {
+        return true;
+    }
+    let words = P::meta().live.state_atoms.div_ceil(64).max(1);
+    let mut expected = vec![0; words];
+    let mut actual = vec![0; words];
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    let agrees = P::live_state(rep, false, &mut expected) == 0
+        && P::live_state(s, false, &mut actual) == 0 && expected == actual;
+    crate::rt::mute(was);
+    agrees
+}
+
+fn view_error(why: &str) -> color_eyre::Report {
+    crate::HostStop::unsupported(format!("liveness under VIEW: {why}")).into()
+}
+
+/// Validate the concrete path before committing its verdict or counting its steps
+fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> Result<Lasso<P::St>> {
+    warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle);
+    let graph = g.view::<P>();
+    let initial = g.state::<P>(stem.first().copied().unwrap_or(cycle[0]));
+    let refuse = |why: &str| color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under VIEW: replay {why}")));
+    let witness = warpspec_tableau::product::replay_view(
+        &stem, &cycle, initial, |s, t| s.as_ref() == t.as_ref(),
+        |s, to| trace::lasso_step::<P>(s, &g.state::<P>(to)).ok_or_else(|| refuse("has no concrete successor in the next view")),
+        |from, to, s, t| {
+            if !alias_agrees::<P>(&g.state::<P>(from), s) {
+                return Err(refuse("changes a temporal predicate"));
+            }
+            let n = P::meta().live.step_atoms;
+            let mut bits = vec![0; n.div_ceil(64).max(1)];
+            let mut arrival = vec![0; P::meta().live.state_atoms.div_ceil(64).max(1)];
+            let was = crate::rt::mute(crate::rt::Mute::All);
+            let err = P::live_step(s, t, from != to, &mut bits);
+            let failed = graph.dbw > 0 && P::live_tableau(t, &mut arrival) != 0;
+            crate::rt::mute(was);
+            if err != 0 || failed {
+                return Err(refuse("cannot evaluate a temporal predicate"));
+            }
+            for e in graph.edges(from).filter(|&e| graph.dst[e] == to && (from != to || graph.reaches_own(e, to))) {
+                if graph.tableau.iter().any(|&k| graph.reached_bit(e, k) != (arrival[k as usize / 64] >> (k % 64) & 1 != 0)) {
+                    return Err(refuse("changes a tableau predicate"));
+                }
+                if (0..n).any(|k| graph.step_bit(e, k as u32) != (bits[k / 64] >> (k % 64) & 1 != 0)) {
+                    return Err(refuse("changes a temporal action or fairness predicate"));
+                }
+            }
+            Ok(())
+        },
+        || refuse("did not close a concrete cycle in 64 trips"),
+    )?;
+    let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
+    let cycle = states.split_off(witness.first);
+    Lasso::new(states, cycle)
+}
+
 impl Graph {
     fn state<P: Spec>(&self, i: u32) -> P::St {
         P::load(&self.states[i as usize * self.w..(i as usize + 1) * self.w])
@@ -1472,6 +1531,7 @@ fn explore<P: Spec>(
 
     // assign graph ids in replay order so only the first occurrence of each root is checked
     let mut roots = Vec::new();
+    let mut agreement = warpspec_tableau::product::ViewAgreement::default();
     let init = P::init();
     for (_, item) in crate::init_order::items::<P>() {
         let crate::init_order::Item::Kept(k) = item else { continue };
@@ -1483,6 +1543,10 @@ fn explore<P: Spec>(
             g.init.push(g.states() as u32);
             g.states.extend_from_slice(s.as_ref());
             roots.push(k);
+        } else if hashes {
+            let id = index.get_ram(fp).unwrap() as usize;
+            let rep = P::load(&g.states.range(id * P::W, (id + 1) * P::W)?);
+            agreement.observe(alias_agrees::<P>(&rep, s));
         }
     }
 
@@ -1736,6 +1800,11 @@ fn explore<P: Spec>(
                                 id
                             }
                         };
+                        if hashes && e != first {
+                            let at = id as usize * P::W;
+                            let rep = P::load(&g.states.range(at, at + P::W)?);
+                            agreement.observe(alias_agrees::<P>(&rep, &p.fresh[p.fresh_ix[e] as usize]));
+                        }
                         run.push((id, e));
                     }
 
@@ -2042,9 +2111,7 @@ fn explore<P: Spec>(
         product_nodes = product_nodes.max(r.nodes as u64);
         if let Some((stem, cycle)) = r.lasso {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| g.state::<P>(i)).collect();
-            let lasso = Lasso::new(at(stem), at(cycle))?;
-            // validate the selected witness, not other possible fair cycles
-            if P::meta().view {
+            let lasso = if P::meta().view {
                 // TLC's replay walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, so
                 // it may start from or step to a state they prune ahead of a kept one in its
                 // view. The model's traced successors and initial states are the kept ones
@@ -2059,7 +2126,10 @@ fn explore<P: Spec>(
                         c.0
                     )).into());
                 }
-            }
+                replay_view::<P>(&g, stem, cycle)?
+            } else {
+                Lasso::new(at(stem), at(cycle))?
+            };
             // the counterexample as TLC prints it, rendered before the report counts its steps.
             // Under VIEW, always validate TLC's concrete first-of-view replay (even without
             // trace output) and stop with an error if replay fails, never substituting a stem
@@ -2097,6 +2167,7 @@ fn explore<P: Spec>(
         }
     }
 
+    agreement.require_pass().map_err(view_error)?;
     Ok(report::<P>(
         tot,
         counts,

@@ -7048,8 +7048,7 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
             }
         }
     }
-    // TLC's lasso: x = 0, n = 0 steps to x = 1, n = 1, whose step to x = 0, n = 2 is back to
-    // state 1's view
+    // two trips around the view cycle return to the initial concrete state
     let v = json(&run(&[
         "check",
         "specs/regress/ViewLive.tla",
@@ -7072,7 +7071,9 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         states,
         [
             (serde_json::json!(0), serde_json::json!(0)),
-            (serde_json::json!(1), serde_json::json!(1))
+            (serde_json::json!(1), serde_json::json!(1)),
+            (serde_json::json!(0), serde_json::json!(2)),
+            (serde_json::json!(1), serde_json::json!(3))
         ],
         "{v}"
     );

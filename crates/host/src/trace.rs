@@ -1941,7 +1941,7 @@ fn successor_with<P: Spec>(from: &P::St, fp: P::Fp) -> Option<(u32, P::St)> {
 /// state it shows. Under VIEW the graph has a node per view, standing for every state with
 /// it, so as TLC does the lasso goes from each state shown to the first successor in `to`'s
 /// view, which may not be `to` itself
-fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
+pub(crate) fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
     if P::meta().view {
         successor_with::<P>(from, P::fp(to))
     } else {
@@ -2394,6 +2394,9 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
                 (Some(k), t)
             }
         };
+        if s.as_ref() != all[i].as_ref() {
+            bail!("replay differs from the verified concrete witness");
+        }
         shown_states.push(s);
         let action = slot.map_or("Initial predicate", slot_name::<P>);
         text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));

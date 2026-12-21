@@ -5526,3 +5526,67 @@ P == <>[](x = 2)
     assert_eq!(lasso.json["cycle"][1]["vars"]["x"], 1);
     assert_eq!(lasso.json["back_to"]["state"], 1);
 }
+
+#[test]
+fn view_aliases_preserve_temporal_atoms_and_close_at_a_concrete_entry() {
+    let cfg = "SPECIFICATION Spec VIEW V PROPERTY P";
+    let run = |model: &str| check_temp("M", model, cfg, &Options::default(), Limits::default());
+    for (name, model) in [
+        (
+            "ViewAtomsBranch",
+            include_str!("../../../specs/regress/ViewAtomsBranch.tla"),
+        ),
+        (
+            "ViewPass",
+            include_str!("../../../specs/regress/ViewPass.tla"),
+        ),
+    ] {
+        assert!(matches!(
+            run(&model.replace(name, "M")),
+            Err(Stop::Unsupported(_))
+        ));
+    }
+    let model = include_str!("../../../specs/regress/ViewLive.tla")
+        .replace("ViewLive", "M")
+        .replace("View ==", "V ==")
+        .replace("Settles ==", "P ==");
+    let Verdict::LivenessViolated { lasso, .. } = run(&model).unwrap().verdict else {
+        panic!("the fair ring never settles");
+    };
+    assert_eq!((lasso.stem, lasso.cycle), (0, 4));
+    for n in 0..4 {
+        assert_eq!(lasso.json["cycle"][n]["vars"]["n"], n);
+        assert_eq!(lasso.json["cycle"][n]["vars"]["x"], n % 2);
+    }
+    assert_eq!(lasso.json["back_to"]["state"], 1);
+    // the search only sees n = 0, 1, 2; the next trip must check n = 3 too
+    let changed = model.replace("P == <>[](x = 0)", "P == <>[](n = 3)");
+    assert!(matches!(run(&changed), Err(Stop::Unsupported(_))));
+    let changed_action = model.replace(
+        "WF_vars(Next)",
+        r"WF_vars((n # 2 /\ Next) \/ (n = 2 /\ x' = x /\ n' = 0))",
+    );
+    assert!(matches!(run(&changed_action), Err(Stop::Unsupported(_))));
+    let drifting = model.replace("(n + 1) % 4", "n + 1");
+    assert!(matches!(run(&drifting), Err(Stop::Unsupported(_))));
+    let transient = include_str!("../../../specs/regress/ViewPrunedInit.tla")
+        .replace("ViewPrunedInit", "M")
+        .replace("View ==", "V ==")
+        .replace("Live ==", "P ==");
+    let Verdict::LivenessViolated { lasso, .. } = check_temp(
+        "M",
+        &transient,
+        &format!("{cfg} CONSTRAINT Constr"),
+        &Options::default(),
+        Limits::default(),
+    )
+    .unwrap()
+    .verdict
+    else {
+        panic!("no state reaches 5");
+    };
+    assert_eq!((lasso.stem, lasso.cycle), (2, 2));
+    assert_eq!(lasso.json["cycle"][0]["vars"]["y"], 3);
+    assert_eq!(lasso.json["cycle"][1]["vars"]["y"], 4);
+    assert_eq!(lasso.json["back_to"]["state"], 3);
+}

@@ -61,7 +61,7 @@ impl Graph<'_> {
     }
 
     #[inline]
-    fn reached_bit(&self, e: usize, atom: u32) -> bool {
+    pub(super) fn reached_bit(&self, e: usize, atom: u32) -> bool {
         self.db[e * self.dbw + atom as usize / 8] >> (atom % 8) & 1 != 0
     }
 

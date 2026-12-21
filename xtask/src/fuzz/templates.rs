@@ -3333,13 +3333,14 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
             // a fair counter cannot loop before its bound, even if the view repeats
             features.insert("view_cycle_closure");
             let modulus = rng.pick(&[1, 2, 3]);
+            let property = rng.pick(&["<>[](x = 2)", "[]<>(x = 0)"]);
             let body = format!(
                 r"VARIABLE x
 Init == x = 0
 Next == x' = IF x < 2 THEN x + 1 ELSE x
 Spec == Init /\ [][Next]_x /\ WF_x(Next)
 V == x % {modulus}
-Prop == <>[](x = 2)
+Prop == {property}
 "
             );
             return TextSpec {

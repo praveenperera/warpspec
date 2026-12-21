@@ -271,6 +271,9 @@ pub(crate) fn check<'p>(
             walk,
         }));
     }
+    g.agreement
+        .require_pass()
+        .map_err(|why| product::view_refusal(format!(": {why}")))?;
     Ok(None)
 }
 
@@ -313,16 +316,7 @@ fn render<'p>(
     Ok((lasso, states, all))
 }
 
-pub(crate) fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>) {
-    cycle.dedup();
-    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
-        cycle.pop();
-    }
-    stem.dedup();
-    if stem.last() == cycle.first() {
-        stem.pop();
-    }
-}
+pub(crate) use warpspec_tableau::product::normalize_walk;
 
 /// Render a checked behavior using only its indexed states and action labels
 pub(crate) fn render_walk<'a>(
@@ -390,41 +384,37 @@ pub(crate) fn render_walk<'a>(
     ))
 }
 
-/// The lasso through `stem` into `cycle`, graph states of a graph of views, as TLC recovers
-/// and prints it: its first state Init's first in the first stem view, each later one the first
-/// successor of the state shown before it in the next view, and the cycle closing on the
-/// first successor in its first state's view. Stuttering steps are dropped as [`render`]
-/// drops them. The closing successor must equal the concrete cycle start
-fn render_views(
-    m: &Machine<'_>,
-    g: &Recorder<'_>,
+/// Replay the selected view walk until a concrete cycle closes
+fn render_views<'p>(
+    m: &Machine<'p>,
+    g: &Recorder<'p>,
     rp: &dyn Replay,
     property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
 ) -> R<(Lasso, LassoStates)> {
     normalize_walk(&mut stem, &mut cycle);
-    let all: Vec<u32> = stem.iter().chain(&cycle).copied().collect();
-    let none = |i: usize, to: usize| {
-        Fault::unsupported(format!(
-            "liveness under VIEW: cannot replay {property}: no successor of lasso state {i} is in the view of state {to}"
-        ))
-    };
-    let mut numbers: Vec<u32> = Vec::with_capacity(all.len());
-    let mut shown: Vec<(List<Value>, Option<Label>)> = Vec::with_capacity(all.len());
-    for (i, &s) in all.iter().enumerate() {
-        if i == 0 {
-            let n = rp.initial(s)?;
-            numbers.push(n);
-            shown.push((rp.state(n), None));
-            continue;
-        }
-        let (label, t) = rp
-            .first_of_view(numbers[i - 1], s)?
-            .ok_or_else(|| none(i, i + 1))?;
-        numbers.push(t);
-        shown.push((rp.state(t), Some(label)));
-    }
+    let initial = rp.initial(stem.first().copied().unwrap_or(cycle[0]))?;
+    let witness = warpspec_tableau::product::replay_view(
+        &stem,
+        &cycle,
+        initial,
+        u32::eq,
+        |&s, to| {
+            rp.first_of_view(s, to)?.ok_or_else(|| {
+                product::view_refusal(": replay has no concrete successor in the next view")
+            })
+        },
+        |from, to, &s, &t| g.check_view_step(m, from, to, &rp.state(s), &rp.state(t)),
+        || product::view_refusal(": no concrete cycle closed in 64 trips"),
+    )?;
+    let shown: Vec<_> = witness
+        .path
+        .into_iter()
+        .map(|(n, label)| (rp.state(n), label))
+        .collect();
+    let stem_len = witness.first;
+    let cycle_len = shown.len() - stem_len;
     let mut text = format!(
         "Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n"
     );
@@ -439,7 +429,7 @@ fn render_views(
         if let Some(call) = l.as_ref().and_then(Label::call) {
             step["call"] = json!(call);
         }
-        if i < stem.len() {
+        if i < stem_len {
             stem_json.push(step);
         } else {
             cycle_json.push(step);
@@ -447,28 +437,11 @@ fn render_views(
     }
     let behavior = lasso_behavior(
         shown.iter().map(|(s, _)| s.clone()).collect(),
-        stem.len(),
-        cycle.len(),
+        stem_len,
+        cycle_len,
     );
-    let (first, last) = (stem.len() + 1, all.len());
-    let back_to = if cycle.len() == 1 {
-        // the product checked stuttering at the representative, not at an alias
-        if shown[stem.len()].0 != g.states[cycle[0] as usize] {
-            return Err(product::view_refusal(
-                ": replay reaches a different state for stuttering",
-            ));
-        }
-        text.push_str(&format!("State {}: Stuttering\n", last + 1));
-        json!({"state": last, "action": "Stuttering"})
-    } else {
-        let (l, target) = rp
-            .first_of_view(numbers[last - 1], cycle[0])?
-            .ok_or_else(|| none(last, first))?;
-        if rp.state(target) != shown[stem.len()].0 {
-            return Err(product::view_refusal(
-                ": the closing step reaches a different concrete state",
-            ));
-        }
+    let (first, last) = (stem_len + 1, shown.len());
+    let back_to = if let Some(l) = witness.back {
         text.push_str(&format!(
             "Back to state {first}: <{}>\n\n",
             op_name(&l.name)
@@ -478,11 +451,14 @@ fn render_views(
             back["call"] = json!(call);
         }
         back
+    } else {
+        text.push_str(&format!("State {}: Stuttering\n", last + 1));
+        json!({"state": last, "action": "Stuttering"})
     };
     Ok((
         Lasso {
-            stem: stem.len() as u64,
-            cycle: cycle.len() as u64,
+            stem: stem_len as u64,
+            cycle: cycle_len as u64,
             text: text.trim_end().to_string(),
             json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
         },

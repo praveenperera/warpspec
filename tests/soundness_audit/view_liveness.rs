@@ -1,9 +1,8 @@
 //! Liveness under a VIEW on the graph of views: TLC evaluates a PROPERTY's state predicates
 //! only on the states it explores and tests its tableaux on each successor Next generates, and
 //! a tableau node first reached at a view TLC has explored it expands from the successor that
-//! reached it. The check once evaluated every atom on each successor, raising an error TLC
-//! never raises, and expanded such a node from the view's state, reporting a violation TLC
-//! does not; it now evaluates the tableau's atoms alone there and refuses the late node. Under
+//! reached it. Merged states must agree on temporal predicates. An error checking an alias
+//! stops the run without a verdict rather than raising a specification error. Under
 //! a VIEW it selects the first fair accepting component Tarjan's search completes, matching
 //! TLC's component order when one minimal component dominates the rest. The selected
 //! stem and cycle must admit concrete replay. A different fair
@@ -93,9 +92,12 @@ fn a_successor_its_view_stands_for_raises_no_other_atoms_error() {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let (code, v) = check("ViewMixedAtoms", cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
-                assert_eq!(code, Some(0), "{at}: {v}");
-                assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
-                assert_tier0(backend, &mode, &v, &at);
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                for field in ["stats", "violation", "lasso_trace", "trace"] {
+                    assert!(v[field].is_null(), "{at}: {v}");
+                }
             }
         }
     }
@@ -498,7 +500,10 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
         ("ViewPrunedInit", "ViewPrunedInitAct", (2, 4, 2), false),
     ];
     for (spec, cfg, want, pruned) in cases {
-        let expected = [(s("Initial predicate"), i(0), i(0)), (s("A"), i(1), i(1))];
+        let mut expected = vec![(s("Initial predicate"), i(0), i(0)), (s("A"), i(1), i(1))];
+        if spec == "ViewPrunedInit" {
+            expected.extend([(s("C"), i(0), i(3)), (s("A"), i(1), i(4))]);
+        }
         for backend in BACKENDS {
             for mode in modes(dir.path(), backend) {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
@@ -520,7 +525,11 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                 assert_eq!(counts(&v), want, "{at}: {v}");
                 assert_tier0(backend, &mode, &v, &at);
                 assert_eq!(xy_states(&v, &at), expected, "{at}: {v}");
-                assert_eq!(v["lasso_trace"]["back_to"]["state"], 1, "{at}: {v}");
+                assert_eq!(
+                    v["lasso_trace"]["back_to"]["state"],
+                    expected.len() - 1,
+                    "{at}: {v}"
+                );
                 assert_eq!(v["lasso_trace"]["back_to"]["action"], "C", "{at}: {v}");
             }
         }

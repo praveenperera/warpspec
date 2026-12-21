@@ -255,6 +255,7 @@ fn resolve_props_inner<'p>(
 
 fn fault_to_stop(f: Fault) -> Stop {
     match f {
+        Fault::Internal(m) => Stop::Fault(m),
         Fault::MaybeEval(m) => Stop::MaybeEval(m),
         other => Stop::Unsupported(other.message().to_string()),
     }

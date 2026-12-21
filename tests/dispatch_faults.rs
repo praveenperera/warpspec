@@ -158,3 +158,52 @@ P == <>[](x = 2)
         assert_eq!(v["stats"]["generated"], 4);
     }
 }
+
+#[test]
+fn merged_view_predicates_cannot_prove_or_disprove_a_property() {
+    for name in ["ViewAtomsBranch", "ViewPass"] {
+        for backend in [
+            &[][..],
+            &["--cpu-backend", "interp"],
+            &["--cpu-backend", "jit"],
+            &["--cpu-backend", "rustc"],
+        ] {
+            for mode in [&[][..], &["--no-trace"]] {
+                let cache = tempfile::tempdir().unwrap();
+                let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                    .args([
+                        "check",
+                        &format!("specs/regress/{name}.tla"),
+                        "--cpu",
+                        "--json",
+                        "--cache-dir",
+                    ])
+                    .arg(cache.path())
+                    .args(backend)
+                    .args(mode)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(v["result"], "stopped", "{v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+                for field in ["stats", "trace", "lasso_trace", "violation", "simulation"] {
+                    assert!(v[field].is_null(), "{v}");
+                }
+            }
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir("specs/regress")
+            .args(["tlc", name])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        for bytes in [out.stdout, out.stderr] {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains("Back to state") && !text.contains("No error has been found"),
+                "{text}"
+            );
+        }
+    }
+}

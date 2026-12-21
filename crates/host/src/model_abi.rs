@@ -3105,6 +3105,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn view_ring_checks_actions_on_the_second_trip() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        type P = generated::live_counter::Params;
+        unsafe extern "C" fn parity(_: *mut c_void, s: *const u64) -> u64 {
+            1 + Bridge::<P>::state(s)[0] % 2
+        }
+        // evaluate the counter's properties on its parity, so ReachesN never holds
+        unsafe extern "C" fn state(ctx: *mut c_void, s: *const u64, init: bool, out: *mut u64) -> u32 {
+            unsafe { Bridge::<P>::live_state(ctx, &(Bridge::<P>::state(s)[0] % 2), init, out) }
+        }
+        unsafe extern "C" fn tableau(ctx: *mut c_void, s: *const u64, out: *mut u64) -> u32 {
+            unsafe { Bridge::<P>::live_tableau(ctx, &(Bridge::<P>::state(s)[0] % 2), out) }
+        }
+        unsafe extern "C" fn changed(ctx: *mut c_void, s: *const u64, t: *const u64, real: bool, out: *mut u64) -> u32 {
+            let err = unsafe { Bridge::<P>::live_step(ctx, s, t, real, out) };
+            if Bridge::<P>::state(s)[0] == 2 {
+                unsafe { *out ^= 2 };
+            }
+            err
+        }
+        for mismatch in [false, true] {
+            let vt = Bridge::<P>::vtable(true).cast_mut();
+            unsafe {
+                (*(*vt).meta.cast_mut()).has_view = true;
+                (*vt).fingerprint = Some(parity);
+                (*vt).live_state = Some(state);
+                (*vt).live_tableau = Some(tableau);
+                if mismatch {
+                    (*vt).live_step = Some(changed);
+                }
+                install(vt, None, P::meta().code).unwrap();
+            }
+            for decode in [true, false] {
+                let result = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::auto(None).unwrap());
+                if mismatch {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.downcast_ref::<crate::HostStop>().unwrap().reason, warpspec_abi::StopReason::Unsupported);
+                } else {
+                    let v = result.unwrap();
+                    assert_eq!(v["lasso"]["cycle"], 4, "{v}");
+                    if decode {
+                        assert_eq!(v["counterexample"]["back_to"]["state"], 1, "{v}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A library that fingerprints a VIEW gets its liveness checked on the graph of views, as
     /// TLC does, unless it also has SYMMETRY, whose liveness pass walks single states
     #[test]

@@ -5749,8 +5749,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Some(a) = self.replay.as_deref_mut() {
                     a.candidate(State::Built(&t), None, admitted.disposition())?;
                 }
-                let Admitted::New(id) = admitted else {
-                    return Ok(Initial::Checked(None));
+                let id = match admitted {
+                    Admitted::New(id) => id,
+                    Admitted::Seen(id) => {
+                        if let Some(g) = &mut self.live
+                            && g.view
+                        {
+                            g.check_alias(self.m, id, norm.as_ref().unwrap_or(&t))?;
+                        }
+                        return Ok(Initial::Checked(None));
+                    }
                 };
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {

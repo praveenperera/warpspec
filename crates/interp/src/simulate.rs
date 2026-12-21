@@ -280,6 +280,7 @@ fn run_inner<'a>(
         };
         let failed = match walk_init(CheckMode::Simulate, &mut checks) {
             Ok(fate) => Ok(fate),
+            Err((_, SimFail::Fault(Fault::Internal(w)))) => return Err(Stop::Fault(w)),
             Err((_, SimFail::Fault(Fault::Unsupported(w)))) => return Err(Stop::Unsupported(w)),
             Err((_, SimFail::Fault(Fault::MaybeEval(w)))) => return Err(Stop::MaybeEval(w)),
             Err((_, SimFail::Fault(f))) => return Err(Stop::Unsupported(f.message().to_string())),
@@ -842,7 +843,7 @@ impl InitChecks for SimInit<'_, '_> {
         match check_invariants(self.m, self.props, self.state, 1) {
             Ok(None) => Ok(()),
             Ok(Some((k, breach))) => Err(SimFail::Invariant(k, breach)),
-            Err(f) => Err(SimFail::Fault(Fault::Unsupported(f.message().to_string()))),
+            Err(f) => Err(SimFail::Fault(f)),
         }
     }
 

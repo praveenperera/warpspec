@@ -564,6 +564,116 @@ impl<'a> Cycle<'a> {
     }
 }
 
+/// A concrete witness. Each state carries its incoming label except the initial state
+pub struct ViewWitness<S, L> {
+    /// Concrete states in order, without the duplicated closing target
+    pub path: Vec<(S, Option<L>)>,
+    /// Index of the concrete state the final step reaches
+    pub first: usize,
+    /// The closing action, or none for stuttering
+    pub back: Option<L>,
+}
+
+/// Lift a normalized view walk to a concrete cycle at the same product position.
+/// A first trip may be transient, so only a repeated concrete cycle entry closes it
+pub fn replay_view<S, L, E>(
+    stem: &[u32],
+    cycle: &[u32],
+    initial: S,
+    same: impl Fn(&S, &S) -> bool,
+    step: impl Fn(&S, u32) -> Result<(L, S), E>,
+    validate: impl Fn(u32, u32, &S, &S) -> Result<(), E>,
+    exhausted: impl FnOnce() -> E,
+) -> Result<ViewWitness<S, L>, E> {
+    let mut path = vec![(initial, None)];
+    let mut from = stem.first().copied().unwrap_or(cycle[0]);
+    for &to in stem.iter().chain(cycle).skip(1).take(stem.len()) {
+        let s = &path.last().unwrap().0;
+        let (label, t) = step(s, to)?;
+        validate(from, to, s, &t)?;
+        path.push((t, Some(label)));
+        from = to;
+    }
+    if cycle.len() == 1 {
+        let s = &path.last().unwrap().0;
+        validate(from, from, s, s)?;
+        return Ok(ViewWitness {
+            path,
+            first: stem.len(),
+            back: None,
+        });
+    }
+    // a lossy view may hide an unbounded counter
+    for _ in 0..64 {
+        for (offset, &to) in cycle
+            .iter()
+            .enumerate()
+            .skip(1)
+            .chain(std::iter::once((0, &cycle[0])))
+        {
+            let s = &path.last().unwrap().0;
+            let (label, t) = step(s, to)?;
+            validate(from, to, s, &t)?;
+            if offset == 0
+                && let Some(first) = (stem.len()..path.len())
+                    .step_by(cycle.len())
+                    .find(|&i| same(&path[i].0, &t))
+            {
+                return Ok(ViewWitness {
+                    path,
+                    first,
+                    back: Some(label),
+                });
+            }
+            path.push((t, Some(label)));
+            from = to;
+        }
+    }
+    Err(exhausted())
+}
+
+/// Remove consecutive repeated views without changing the cycle entry
+pub fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>) {
+    cycle.dedup();
+    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
+        cycle.pop();
+    }
+    stem.dedup();
+    if stem.last() == cycle.first() {
+        stem.pop();
+    }
+}
+
+/// A pass needs agreement across the whole graph. A violation instead needs
+/// a concrete witness and must not depend on aliases in unrelated components
+#[derive(Default)]
+pub enum ViewAgreement {
+    /// Every observed alias preserved the temporal predicates
+    #[default]
+    Consistent,
+    /// At least one alias changed a predicate or prevented its evaluation
+    Unproven,
+}
+
+impl ViewAgreement {
+    /// A later match cannot restore an earlier loss of information
+    pub fn observe(&mut self, agrees: bool) {
+        if !agrees {
+            *self = Self::Unproven;
+        }
+    }
+
+    /// Require a complete proof before accepting a graph with no counterexample
+    pub fn require_pass(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Consistent => Ok(()),
+            Self::Unproven => {
+                Err("merged states could not be shown to agree on temporal predicates")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
