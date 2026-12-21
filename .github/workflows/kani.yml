@@ -1,0 +1,46 @@
+name: Kani ABI proofs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['crates/abi/**', '.github/workflows/kani.yml']
+  pull_request:
+    branches: [master]
+    paths: ['crates/abi/**', '.github/workflows/kani.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      KANI_VERSION: 0.68.0
+      CARGO_BUILD_JOBS: 4
+      RUST_TEST_THREADS: 1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        id: kani
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}-${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Install Kani
+        if: steps.kani.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version "=$KANI_VERSION"
+      - name: Verify ABI
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo kani setup
+          cargo kani -p warpspec-abi --no-default-features

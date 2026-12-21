@@ -1,0 +1,270 @@
+use core::num::NonZeroU64;
+
+use crate::packed::{self, BuildOutcome, FORK_SITE, MULT_MAX, NO_SITE, StepEvent};
+use crate::search_counts::{BfsFrontier, DfidCounts, ExpansionDelta, InitBatch, WorkerStop};
+use crate::trace_recovery::{BuildOutcome as Event, TraceSlots};
+
+fn outcome(tag: u32) -> BuildOutcome {
+    match tag {
+        0 => BuildOutcome::Built,
+        1 => BuildOutcome::Constrained,
+        2 => BuildOutcome::Disabled,
+        3 => BuildOutcome::Overflow,
+        _ => unreachable!(),
+    }
+}
+
+#[kani::proof]
+fn packed_build() {
+    let tag = kani::any::<u32>() % 4;
+    let count: u32 = kani::any();
+    let first_word: u64 = kani::any();
+    let kind = outcome(tag);
+    let raw = packed::pack_build(kind, count);
+    let decoded = packed::decode_build(raw);
+    assert!(decoded.outcome == kind);
+    assert!(u64::from(MULT_MAX) == u64::from(u32::MAX) / 4);
+    let disabled = kind == BuildOutcome::Disabled;
+    let overflow = kind == BuildOutcome::Overflow;
+    let fork = !disabled && !(1..=MULT_MAX).contains(&count);
+    if disabled {
+        assert!(raw == packed::DISABLED && decoded.copies == 0);
+    } else if fork {
+        assert!(raw == tag && decoded.copies == 1);
+    } else {
+        assert!(u64::from(raw) == (u64::from(count) * 4 | u64::from(tag)));
+        assert!(decoded.copies == count);
+    }
+    assert!(decoded.fork_overflow == fork);
+    assert!(decoded.stops_search() == (overflow || fork));
+    assert!(decoded.overflow_site(first_word) == if overflow { first_word } else { FORK_SITE });
+    kani::cover!(disabled);
+    kani::cover!(!disabled && count == MULT_MAX);
+    kani::cover!(fork && count == 0);
+    kani::cover!(fork && overflow && count > MULT_MAX);
+}
+
+#[kani::proof]
+fn raw_build() {
+    let raw: u32 = kani::any();
+    let first_word: u64 = kani::any();
+    let decoded = packed::decode_build(raw);
+    let count = raw / 4;
+    let disabled = raw % 4 == 2;
+    let overflow = raw % 4 == 3;
+    let fork = !disabled && count == 0;
+    assert!(decoded.outcome == outcome(raw % 4));
+    assert!(decoded.outcome == packed::build_outcome(raw));
+    assert!(packed::build_raw_count(raw) == count);
+    assert!(decoded.copies == if disabled { 0 } else { count.max(1) });
+    assert!(decoded.fork_overflow == fork);
+    assert!(packed::build_is_fork_overflow(raw) == fork);
+    assert!(decoded.stops_search() == (overflow || fork));
+    assert!(packed::build_stops_search(raw) == decoded.stops_search());
+    let site = if overflow { first_word } else { FORK_SITE };
+    assert!(decoded.overflow_site(first_word) == site);
+    assert!(packed::build_overflow_site(raw, first_word) == site);
+    kani::cover!(disabled && count > 0);
+    kani::cover!(fork && !overflow);
+}
+
+#[kani::proof]
+fn copies_add() {
+    let a: u32 = kani::any();
+    let b: u32 = kani::any();
+    let sum = u64::from(a) + u64::from(b);
+    let copies = packed::saturating_copies_add(a, b);
+    assert!(u64::from(copies) == sum.min(u64::from(u32::MAX)));
+    assert!((copies == 0) == (a == 0 && b == 0));
+    kani::cover!(sum > u64::from(u32::MAX));
+}
+
+#[kani::proof]
+fn step_event() {
+    let tag: u32 = kani::any();
+    let expected = match tag {
+        0 => Some(StepEvent::Kept),
+        1 => Some(StepEvent::Constrained),
+        2 => Some(StepEvent::Overflow),
+        3 => Some(StepEvent::Pruned),
+        _ => None,
+    };
+    let event = StepEvent::from_u32(tag);
+    assert!(event == expected);
+    if let Some(step) = event {
+        assert!(step.to_u32() == tag);
+    }
+    kani::cover!(event.is_some());
+    kani::cover!(event.is_none());
+}
+
+#[kani::proof]
+fn event_round_trip() {
+    let event = match kani::any::<u32>() % 4 {
+        0 => Event::Kept,
+        1 => Event::Pruned { code: kani::any() },
+        2 => Event::Failed {
+            fault: kani::any(),
+            site: kani::any(),
+        },
+        _ => Event::Fork,
+    };
+    let (tag, code, site) = event.operands();
+    assert!(Event::of_event(tag, code, site) == Some(event));
+}
+
+#[kani::proof]
+fn raw_event() {
+    let tag: u32 = kani::any();
+    let code: u32 = kani::any();
+    let site: u64 = kani::any();
+    let expected = match (tag, code, site) {
+        (0, 0, NO_SITE) => Some(Event::Kept),
+        (1, _, NO_SITE) => Some(Event::Pruned { code }),
+        (2, _, _) => Some(Event::Failed { fault: code, site }),
+        (3, 0, FORK_SITE) => Some(Event::Fork),
+        _ => None,
+    };
+    let event = Event::of_event(tag, code, site);
+    assert!(event == expected);
+    if let Some(value) = event {
+        assert!(value.operands() == (tag, code, site));
+    }
+    kani::cover!(event.is_some());
+    kani::cover!(event.is_none() && tag <= 3);
+    kani::cover!(event.is_none() && tag > 3);
+}
+
+#[kani::proof]
+fn separate_tag_spaces() {
+    assert!(packed::build_outcome(2) == BuildOutcome::Disabled);
+    assert!(
+        Event::of_event(2, 0, NO_SITE)
+            == Some(Event::Failed {
+                fault: 0,
+                site: NO_SITE
+            })
+    );
+    assert!(TraceSlots::from_model(true, true, false).is_err());
+    assert!(matches!(
+        TraceSlots::from_model(true, true, true),
+        Ok(TraceSlots::WithPruned)
+    ));
+}
+
+const LIMIT: u128 = u64::MAX as u128;
+
+fn nonzero() -> NonZeroU64 {
+    NonZeroU64::new(kani::any()).unwrap_or(NonZeroU64::MIN)
+}
+
+#[kani::proof]
+fn bfs_stop() {
+    let frontier = BfsFrontier {
+        initial: kani::any(),
+        generated: kani::any(),
+        distinct: kani::any(),
+        width: nonzero(),
+        level: nonzero(),
+    };
+    let dequeued: u64 = kani::any();
+    let delta = ExpansionDelta {
+        generated: kani::any(),
+        inserted: kani::any(),
+        enqueued: kani::any(),
+    };
+    let width = frontier.width.get();
+    let generated = u128::from(frontier.generated) + u128::from(delta.generated);
+    let distinct = u128::from(frontier.distinct) + u128::from(delta.inserted);
+    let diameter = u128::from(frontier.level.get()) + u128::from(delta.inserted > 0);
+    let queued = u128::from(width) + u128::from(delta.enqueued);
+    let valid = frontier.reachable()
+        && (1..=width).contains(&dequeued)
+        && delta.enqueued <= delta.inserted
+        && delta.inserted <= delta.generated
+        && u128::from(delta.inserted) <= u128::from(delta.enqueued) + 1;
+    let fits = generated <= LIMIT
+        && distinct <= LIMIT
+        && diameter <= LIMIT
+        && queued <= LIMIT + u128::from(dequeued);
+    let result = frontier.at_stop(dequeued, delta);
+    assert!(result.is_some() == (valid && fits));
+    if let Some(stop) = result {
+        assert!(stop.initial == frontier.initial);
+        assert!(u128::from(stop.generated) == generated);
+        assert!(u128::from(stop.distinct) == distinct);
+        assert!(u128::from(stop.diameter) == diameter);
+        assert!(u128::from(stop.queue) + u128::from(dequeued) == queued);
+    }
+    kani::cover!(result.is_some() && delta.inserted > delta.enqueued);
+    kani::cover!(result.is_some() && delta.inserted == 0);
+    kani::cover!(result.is_none() && valid && !fits);
+    kani::cover!(result.is_none() && !valid && fits);
+}
+
+#[kani::proof]
+fn finished_search() {
+    let stop = WorkerStop {
+        initial: kani::any(),
+        generated: kani::any(),
+        distinct: kani::any(),
+        queue: kani::any(),
+        diameter: kani::any(),
+    };
+    let roots: u64 = kani::any();
+    let deadlock: bool = kani::any();
+    let finished = stop.finished_with_roots(roots, deadlock);
+    if finished {
+        assert!(stop.queue == 0);
+        assert!(roots <= stop.initial && stop.initial <= stop.generated);
+        assert!(roots <= stop.distinct && stop.distinct <= stop.generated);
+        assert!((stop.diameter == 0) == (stop.generated == 0));
+        assert!(stop.diameter != 1 || stop.distinct == roots);
+        assert!(
+            !deadlock
+                || u128::from(stop.initial) + u128::from(stop.distinct)
+                    <= u128::from(stop.generated)
+        );
+    }
+    kani::cover!(finished && deadlock && stop.diameter > 1);
+    kani::cover!(finished && !deadlock && stop.diameter == 1);
+    kani::cover!(finished && stop.generated == 0);
+    kani::cover!(!finished);
+}
+
+#[kani::proof]
+fn dfid_batch() {
+    let batch = InitBatch {
+        size: kani::any(),
+        inserted: kani::any(),
+    };
+    let result = batch.close();
+    assert!(result.is_some() == (batch.inserted <= batch.size));
+    if let Some(counts) = result {
+        assert!(counts.generated == batch.size && counts.distinct == batch.inserted);
+    }
+    kani::cover!(result.is_some());
+    kani::cover!(result.is_none());
+}
+
+#[kani::proof]
+fn dfid_credit() {
+    let counts = DfidCounts {
+        generated: kani::any(),
+        distinct: kani::any(),
+    };
+    let vector: u64 = kani::any();
+    let inserted: u64 = kani::any();
+    let generated = u128::from(counts.generated) + u128::from(vector);
+    let distinct = u128::from(counts.distinct) + u128::from(inserted);
+    let result = counts.credit(vector, inserted);
+    assert!(result.is_some() == (inserted <= vector && generated <= LIMIT && distinct <= LIMIT));
+    if let Some(total) = result {
+        assert!(u128::from(total.generated) == generated);
+        assert!(u128::from(total.distinct) == distinct);
+    }
+    kani::cover!(result.is_some());
+    kani::cover!(result.is_none() && inserted > vector);
+    kani::cover!(inserted <= vector && generated > LIMIT && distinct <= LIMIT);
+    kani::cover!(inserted <= vector && generated <= LIMIT && distinct > LIMIT);
+}
