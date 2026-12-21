@@ -6,6 +6,8 @@
 //! here once so no two subsystems can silently drift, as does TLC's check order for each search
 //! mode ([`check_order`]), trace recovery ([`trace_recovery`]), and the single owner of a
 //! check’s external effects across speculative runs, handoffs and postconditions ([`effect_gate`])
+//!
+//! Optional ABI proofs with Kani 0.68.0: `cargo kani -p warpspec-abi --no-default-features`
 
 #![no_std]
 
@@ -19,6 +21,8 @@ pub mod effect_gate;
 pub mod fault;
 pub mod finalization;
 pub mod hash;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod packed;
 pub mod search_counts;
 pub mod stop;
