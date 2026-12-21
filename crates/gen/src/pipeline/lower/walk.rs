@@ -39,11 +39,11 @@ mod effect;
 pub use effect::write_text;
 
 use super::rep::{Kind, Rep, Universes};
-use super::state::{Field, eq, scalar_rep};
+use super::state::{Field, eq, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use crate::pipeline::core_ir::{
-    Action, Block, Bound, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite, FaultSiteId,
-    Generated, Judge, Stmt, TempId,
+    Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite,
+    FaultSiteId, Generated, Judge, SetOp, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::DeclineReason;
@@ -330,11 +330,9 @@ impl<'m> Ctx<'m> {
     ) -> LR<()> {
         let mut doms = Vec::with_capacity(bounds.len());
         for bound in bounds {
-            let Some(k) = Kind::of(&bound.sort) else {
-                return self.l.no("a loop over members that are not scalars");
-            };
-            let mask = self.operand(&bound.domain, &Rep::Set(k))?;
-            doms.push((bound.elem, k, b.let_val("dom", mask)?));
+            let rep = self.rep_of(&bound.domain)?;
+            let domain = self.operand(&bound.domain, &rep)?;
+            doms.push((bound.elem, rep, b.let_val("dom", domain)?));
         }
         self.nest(b, &doms, body)
     }
@@ -343,11 +341,25 @@ impl<'m> Ctx<'m> {
     fn nest(
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
-        doms: &[(TempId, Kind, StagedLocal)],
+        doms: &[(TempId, Rep, StagedLocal)],
         body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
-        let Some(((elem, k, mask), inner)) = doms.split_last() else {
+        let Some(((elem, set, mask), inner)) = doms.split_last() else {
             return body(self, b);
+        };
+        if let Rep::Members(member, _) = set {
+            let mut x = self.clone();
+            return carry(|held| {
+                b.for_range_val("i", u64v(0), mask.get().field(0)?, |b, i| {
+                    let v = mask.get().field(1)?.index(i)?;
+                    let local = b.let_val(&format!("v{}", elem.0), v)?;
+                    held.hold(x.bind(*elem, local, (**member).clone()))?;
+                    held.hold(x.nest(b, inner, body))
+                })
+            });
+        }
+        let Rep::Set(k) = set else {
+            return bug("loop without a set domain");
         };
         let n = self.u().values(*k).len() as u64;
         let rep = scalar_rep(*k);
@@ -464,7 +476,7 @@ impl<'m> Ctx<'m> {
         {
             let x = self.operand(v, rep)?;
             let x = b.let_val(&format!("x{i}"), x)?;
-            let fits = field.fits(b, x.get(), rep, self.u())?;
+            let fits = field.fits(b, &x.get(), rep, self.u())?;
             self.guard_fail(b, fits, None)?;
             field.store(b, &t.place(), x.get(), rep, self.u())?;
         }
@@ -609,7 +621,7 @@ impl<'m> Ctx<'m> {
         cx.temps.clear();
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(b, x.get(), &view.rep, cx.u())?;
+            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
             cx.guard_fail(b, ok, None)
         };
         carry(|k| b.block(|b| k.hold(cx.block_then(b, view.body, &fits))))
@@ -635,7 +647,7 @@ impl<'m> Ctx<'m> {
         };
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(b, x.get(), &view.rep, cx.u())?;
+            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
             cx.guard_fail(b, ok, None)
         };
         self.block_then(b, view.body, &fits)
@@ -735,6 +747,12 @@ impl<'m> Ctx<'m> {
         match v {
             CoreVal::Dynamic(t, _) => match (self.temps.get(t), rep) {
                 (Some((l, r)), _) if r == rep => Ok(l.get()),
+                (Some((l, r @ Rep::Record(_))), Rep::Variants(rows)) => {
+                    let Some(i) = rows.iter().position(|row| row == r) else {
+                        return self.l.no("unknown record shape");
+                    };
+                    Ok(Rep::variant(rows, i, l.get(), self.u())?)
+                }
                 (Some((l, Rep::Tuple(rs))), Rep::Seq(e, cap))
                     if rs.len() <= *cap as usize && rs.iter().all(|r| r == &**e) =>
                 {
@@ -753,9 +771,17 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// The common register form of two operands, from whichever is computed at run time
+    /// The common register form of two operands, from whichever is computed at run time. Of
+    /// two computed at run time, a record and the alternatives it is one of meet as the
+    /// alternatives, whichever side holds them
     fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> LR<Rep> {
         match (a, b) {
+            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
+                match (self.rep_of(a)?, self.rep_of(b)?) {
+                    (Rep::Record(_), rb @ Rep::Variants(_)) => Ok(rb),
+                    (ra, _) => Ok(ra),
+                }
+            }
             (CoreVal::Dynamic(..), _) => self.rep_of(a),
             (_, CoreVal::Dynamic(..)) => self.rep_of(b),
             _ => self.rep_of(a),
@@ -766,7 +792,7 @@ impl<'m> Ctx<'m> {
         self.operand(v, &Rep::Int)
     }
 
-    fn boolean(&self, v: &CoreVal) -> LR<StagedVal> {
+    pub(super) fn boolean(&self, v: &CoreVal) -> LR<StagedVal> {
         self.operand(v, &Rep::Bool)
     }
 
@@ -853,6 +879,9 @@ impl<'m> Ctx<'m> {
                 CoreUnOp::Neg => Ok(self.int(v)?.wrapping_neg()?),
                 CoreUnOp::Card => {
                     let r = self.rep_of(v)?;
+                    if matches!(r, Rep::Members(..)) {
+                        return Ok(self.operand(v, &r)?.field(0)?.cast(Int::I64)?);
+                    }
                     let Rep::Set(_) = r else {
                         return self
                             .l
@@ -862,10 +891,65 @@ impl<'m> Ctx<'m> {
                     Ok(m.count_ones().cast::<i64>().into_val())
                 }
                 CoreUnOp::Domain => match self.rep_of(v)? {
-                    r @ Rep::Fun(..) => Ok(self.operand(v, &r)?.field(0)?),
+                    r @ Rep::Variants(_) => {
+                        let x = self.operand(v, &r)?;
+                        let Rep::Variants(rows) = &r else {
+                            unreachable!()
+                        };
+                        let mut result = rep.zero(u)?;
+                        for (tag, row) in rows.iter().enumerate() {
+                            let Rep::Record(fields) = row else {
+                                return bug("non-record variant");
+                            };
+                            let mut keys = Vec::new();
+                            for (name, _) in fields {
+                                let Some(n) = self.l.tree.names().get(name) else {
+                                    return bug("unranked variant key");
+                                };
+                                let Ok(k) = self.l.tree.str(n) else {
+                                    return bug("invalid variant key");
+                                };
+                                keys.push(k);
+                            }
+                            let Ok(dom) = self.l.tree.set(keys) else {
+                                return bug("invalid variant domain");
+                            };
+                            let Some(domain) = rep.konst(&dom, u)? else {
+                                return self.l.no("unrepresented variant domain");
+                            };
+                            result = StagedVal::select(
+                                x.clone()
+                                    .field(0)?
+                                    .eq(StagedVal::u32(super::rep::index(tag)?))?,
+                                domain,
+                                result,
+                            )?;
+                        }
+                        Ok(result)
+                    }
+                    r @ Rep::Fun(k, _) => {
+                        let mask = self.operand(v, &r)?.field(0)?;
+                        if matches!(rep, Rep::Members(..)) {
+                            expand_mask(b, mask, u.values(k), rep, u)
+                        } else {
+                            Ok(mask)
+                        }
+                    }
                     r @ Rep::Seq(_, cap) => {
                         // the positions up to the length, as a set of integers
                         let n = b.share("len", self.operand(v, &r)?.field(0)?)?;
+                        if let Rep::Members(e, size) = rep {
+                            let out = b.let_val("domain", rep.zero(u)?)?;
+                            if *size < cap || **e != Rep::Int {
+                                return bug("invalid sequence domain");
+                            }
+                            b.for_range_val("i", u64v(0), n.clone(), |b, i| {
+                                let x = i.clone().wrapping_add(u64v(1))?.cast(Int::I64)?;
+                                b.assign(out.place().field(1)?.index(i)?, x)
+                            })?;
+                            b.assign(out.place().field(0)?, n)?;
+                            return Ok(out.get());
+                        }
                         let mut mask = u64v(0);
                         for j in 1..=u64::from(cap) {
                             let Some(g) = i32::try_from(j)
@@ -884,6 +968,7 @@ impl<'m> Ctx<'m> {
                     | Rep::Int
                     | Rep::Atom(_)
                     | Rep::Set(_)
+                    | Rep::Members(..)
                     | Rep::Tuple(_)
                     | Rep::Record(_) => self
                         .l
@@ -896,7 +981,9 @@ impl<'m> Ctx<'m> {
                     | Rep::Int
                     | Rep::Atom(_)
                     | Rep::Set(_)
+                    | Rep::Members(..)
                     | Rep::Record(_)
+                    | Rep::Variants(_)
                     | Rep::Fun(..) => self.l.no("Len of a value that is no represented sequence"),
                 },
                 CoreUnOp::Head => {
@@ -937,14 +1024,11 @@ impl<'m> Ctx<'m> {
                         StagedVal::array(e.ty(u), parts)?,
                     ]))
                 }
-                CoreUnOp::Union | CoreUnOp::Subset => {
-                    self.l.no(format!("{op:?} of a value computed at run time"))
-                }
             },
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Concat, x, y) => self.concat(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Apply, x, y) => self.apply(b, x, y, rep),
-            CoreExpr::Binary(op, x, y) => self.binary(b, *op, x, y, rep),
+            CoreExpr::Binary(op, x, y) => self.binary(b, *op, x, y),
             CoreExpr::Select {
                 cond,
                 then_val,
@@ -954,17 +1038,17 @@ impl<'m> Ctx<'m> {
                 self.operand(then_val, rep)?,
                 self.operand(else_val, rep)?,
             )?),
-            CoreExpr::MakeSet(vs) => {
-                let Rep::Set(k) = rep else {
-                    return self.l.no("a set built in another form");
+            CoreExpr::Set(s) => self.set(b, &s.source, rep),
+            CoreExpr::First(domain) => {
+                let r = self.rep_of(domain)?;
+                let Rep::Members(e, _) = &r else {
+                    return bug("CHOOSE over an unplaced set");
                 };
-                let mut mask = u64v(0);
-                for v in vs {
-                    let (found, idx) = self.position(b, v, *k)?;
-                    self.guard_fail(b, found, None)?;
-                    mask = mask.bit_or(u64v(1).shift_left(idx)?)?;
+                if **e != *rep {
+                    return bug("CHOOSE member sort");
                 }
-                Ok(mask)
+                // the check before it rules out the empty set
+                Ok(self.operand(domain, &r)?.field(1)?.index(u64v(0))?)
             }
             CoreExpr::MakeSeq(vs) => match rep {
                 Rep::Tuple(rs) if rs.len() == vs.len() => Ok(StagedVal::tuple(
@@ -981,8 +1065,10 @@ impl<'m> Ctx<'m> {
                 | Rep::Int
                 | Rep::Atom(_)
                 | Rep::Set(_)
+                | Rep::Members(..)
                 | Rep::Tuple(_)
                 | Rep::Record(_)
+                | Rep::Variants(_)
                 | Rep::Fun(..)
                 | Rep::Seq(..) => self.l.no("a tuple built in another form"),
             },
@@ -1001,8 +1087,10 @@ impl<'m> Ctx<'m> {
                 | Rep::Int
                 | Rep::Atom(_)
                 | Rep::Set(_)
+                | Rep::Members(..)
                 | Rep::Tuple(_)
                 | Rep::Record(_)
+                | Rep::Variants(_)
                 | Rep::Fun(..)
                 | Rep::Seq(..) => self.l.no("a record built in another form"),
             },
@@ -1011,13 +1099,268 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// The strict order used by TLC to normalize a set, with composites compared
+    /// by size, domain and then values, never by the packed bits
+    fn less(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        x: StagedVal,
+        y: StagedVal,
+    ) -> LR<StagedVal> {
+        let u = self.u();
+        match rep {
+            Rep::Int | Rep::Atom(_) => Ok(x.lt(y)?),
+            Rep::Bool => Ok(x.logical_not()?.and(y)?),
+            Rep::Set(_) => {
+                let a = TypedVal::<u64>::from_val(x.clone())?
+                    .count_ones()
+                    .into_val();
+                let c = TypedVal::<u64>::from_val(y.clone())?
+                    .count_ones()
+                    .into_val();
+                let diff = x.clone().bit_xor(y)?;
+                let first = diff.clone().bit_and(u64v(0).wrapping_sub(diff)?)?;
+                Ok(StagedVal::select(
+                    a.clone().eq(c.clone())?,
+                    x.bit_and(first)?.ne(u64v(0))?,
+                    a.lt(c)?,
+                )?)
+            }
+            Rep::Seq(e, cap) | Rep::Members(e, cap) => {
+                let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
+                let less = b.let_val("less", m.clone().lt(n.clone())?)?;
+                // a length never passes the capacity, and the walk never reads past it
+                let cap = u64v(u64::from(*cap));
+                let end = StagedVal::select(m.clone().le(cap.clone())?, m.clone(), cap)?;
+                carry(|held| {
+                    b.if_then(m.clone().eq(n)?, |b| {
+                        b.for_range_val("j", u64v(0), end, |b, j| {
+                            let a = x.field(1)?.index(j.clone())?;
+                            let c = y.field(1)?.index(j)?;
+                            let differ = eq(b, e, &a, &c, u)?.logical_not()?;
+                            b.if_then(differ, |b| {
+                                let cmp = held.hold(self.less(b, e, a, c))?;
+                                b.assign_local(&less, cmp)?;
+                                b.break_loop()
+                            })
+                        })
+                    })
+                })?;
+                Ok(less.get())
+            }
+            Rep::Variants(rows) => {
+                let (a, c) = (x.clone().field(0)?, y.clone().field(0)?);
+                let mut less = a.clone().lt(c.clone())?;
+                for (i, row) in rows.iter().enumerate() {
+                    let tag = StagedVal::u32(super::rep::index(i)?);
+                    let same = a.clone().eq(tag.clone())?.and(c.clone().eq(tag)?)?;
+                    let j = super::rep::index(i + 1)?;
+                    let cmp = self.less(b, row, x.clone().field(j)?, y.clone().field(j)?)?;
+                    less = StagedVal::select(same, cmp, less)?;
+                }
+                Ok(less)
+            }
+            Rep::Record(_) | Rep::Tuple(_) => {
+                let order: Vec<_> = if let Rep::Record(fs) = rep {
+                    self.l
+                        .record_order(fs)?
+                        .into_iter()
+                        .map(|j| (j, &fs[j].1))
+                        .collect()
+                } else if let Rep::Tuple(xs) = rep {
+                    xs.iter().enumerate().collect()
+                } else {
+                    return bug("non-composite member");
+                };
+                let mut result = StagedVal::bool(false);
+                for (j, r) in order.into_iter().rev() {
+                    let j = super::rep::index(j)?;
+                    let (a, c) = (x.clone().field(j)?, y.clone().field(j)?);
+                    let same = eq(b, r, &a, &c, u)?;
+                    result = StagedVal::select(same, result, self.less(b, r, a, c)?)?;
+                }
+                Ok(result)
+            }
+            Rep::Fun(..) => self.l.no("ordering functions with varying domains"),
+        }
+    }
+
+    fn contains(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        set: &StagedLocal,
+        item: &StagedVal,
+        e: &Rep,
+    ) -> LR<StagedVal> {
+        let found = b.let_val("found", StagedVal::bool(false))?;
+        b.for_range_val("j", u64v(0), set.get().field(0)?, |b, j| {
+            let current = set.get().field(1)?.index(j)?;
+            let same = eq(b, e, &current, item, self.u())?;
+            b.if_then(same, |b| {
+                b.assign_local(&found, StagedVal::bool(true))?;
+                b.break_loop()
+            })
+        })?;
+        Ok(found.get())
+    }
+
+    /// Insert only a new member. A duplicate in a full set needs no space
+    fn insert(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        out: &StagedLocal,
+        rep: &Rep,
+        value: StagedVal,
+    ) -> LR<()> {
+        let Rep::Members(e, cap) = rep else {
+            return bug("insert into a non-set");
+        };
+        let x = b.let_val("item", value)?;
+        let n = out.get().field(0)?;
+        let pos = b.let_val("pos", n.clone())?;
+        let unique = b.let_val("unique", StagedVal::bool(true))?;
+        carry(|held| {
+            b.for_range_val("j", u64v(0), n.clone(), |b, j| {
+                let other = out.get().field(1)?.index(j.clone())?;
+                let same = eq(b, e, &x.get(), &other, self.u())?;
+                b.if_then(same, |b| {
+                    b.assign_local(&unique, StagedVal::bool(false))?;
+                    b.break_loop()
+                })?;
+                let before = held.hold(self.less(b, e, x.get(), other))?;
+                b.if_then(before, |b| {
+                    b.assign_local(&pos, j)?;
+                    b.break_loop()
+                })
+            })
+        })?;
+        carry(|held| {
+            b.if_then(unique.get(), |b| {
+                held.hold(self.guard_fail(b, n.clone().lt(u64v(u64::from(*cap)))?, None))?;
+                let j = b.let_val("move_to", n.clone())?;
+                b.while_loop(j.get().gt(pos.get())?, |b| {
+                    let prev = j.get().wrapping_sub(u64v(1))?;
+                    let v = out.get().field(1)?.index(prev.clone())?;
+                    b.assign(out.place().field(1)?.index(j.get())?, v)?;
+                    b.assign_local(&j, prev)
+                })?;
+                b.assign(out.place().field(1)?.index(pos.get())?, x.get())?;
+                b.assign(out.place().field(0)?, n.wrapping_add(u64v(1))?)
+            })
+        })
+    }
+
+    fn extend(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        out: &StagedLocal,
+        rep: &Rep,
+        src: StagedVal,
+    ) -> LR<()> {
+        carry(|held| {
+            b.for_range_val("i", u64v(0), src.clone().field(0)?, |b, i| {
+                let item = src.field(1)?.index(i)?;
+                held.hold(self.insert(b, out, rep, item))
+            })
+        })
+    }
+
+    fn set(&self, b: &mut BlockBuilder<'_, '_>, source: &SetSource, rep: &Rep) -> LR<StagedVal> {
+        let Rep::Members(e, _) = rep else {
+            return bug("a set producer without member storage");
+        };
+        let u = self.u();
+        let out = b.let_val("set", rep.zero(u)?)?;
+        match source {
+            SetSource::Listed(xs) => {
+                for x in xs {
+                    self.insert(b, &out, rep, self.operand(x, e)?)?;
+                }
+            }
+            SetSource::Combine(op, x, y) => {
+                let left = b.let_val("left", self.operand(x, rep)?)?;
+                let right = b.let_val("right", self.operand(y, rep)?)?;
+                match op {
+                    SetOp::Union => {
+                        b.assign_local(&out, left.get())?;
+                        self.extend(b, &out, rep, right.get())?;
+                    }
+                    SetOp::Intersect | SetOp::Difference => {
+                        carry(|held| {
+                            b.for_range_val("i", u64v(0), left.get().field(0)?, |b, i| {
+                                let item = left.get().field(1)?.index(i)?;
+                                let found = held.hold(self.contains(b, &right, &item, e))?;
+                                let keep = if *op == SetOp::Intersect {
+                                    found
+                                } else {
+                                    found.logical_not()?
+                                };
+                                b.if_then(keep, |b| held.hold(self.insert(b, &out, rep, item)))
+                            })
+                        })?;
+                    }
+                }
+            }
+            SetSource::Flatten(v) => {
+                let r = self.rep_of(v)?;
+                let family = b.let_val("sets", self.operand(v, &r)?)?;
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), family.get().field(0)?, |b, i| {
+                        let set = family.get().field(1)?.index(i)?;
+                        held.hold(self.extend(b, &out, rep, set))
+                    })
+                })?;
+            }
+            SetSource::Power(v) => {
+                let set = b.let_val("base", self.operand(v, e)?)?;
+                let n = set.get().field(0)?;
+                self.guard_fail(b, n.clone().le(u64v(12))?, None)?;
+                carry(|held| {
+                    b.for_range_val(
+                        "mask",
+                        u64v(0),
+                        u64v(1).shift_left(n.clone())?,
+                        |b, mask| {
+                            let part = b.let_val("subset", e.zero(u)?)?;
+                            b.for_range_val("j", u64v(0), n, |b, j| {
+                                let present =
+                                    mask.shift_right(j.clone())?.bit_and(u64v(1))?.ne(u64v(0))?;
+                                b.if_then(present, |b| {
+                                    let item = set.get().field(1)?.index(j)?;
+                                    held.hold(self.insert(b, &part, e, item))
+                                })
+                            })?;
+                            held.hold(self.insert(b, &out, rep, part.get()))
+                        },
+                    )
+                })?;
+            }
+            SetSource::Comprehension { kind, plan, body } => {
+                let mut cx = self.clone();
+                cx.plan(b, &plan.bounds, &|cx, b| {
+                    cx.block_then(b, body, &|cx, b, v| match kind {
+                        Collect::Map => cx.insert(b, &out, rep, cx.operand(v, e)?),
+                        Collect::Filter => {
+                            let bound = &plan.bounds[0];
+                            let x =
+                                cx.operand(&CoreVal::Dynamic(bound.elem, bound.sort.clone()), e)?;
+                            let keep = cx.boolean(v)?;
+                            carry(|held| b.if_then(keep, |b| held.hold(cx.insert(b, &out, rep, x))))
+                        }
+                    })
+                })?;
+            }
+        }
+        Ok(out.get())
+    }
+
     fn binary(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         op: CoreBinOp,
         x: &CoreVal,
         y: &CoreVal,
-        rep: &Rep,
     ) -> LR<StagedVal> {
         use CoreBinOp as O;
         match op {
@@ -1025,7 +1368,13 @@ impl<'m> Ctx<'m> {
                 // both sides in one form, or declined: a constant with no form there is no
                 // proof that the values differ
                 let r = self.pair_rep(x, y)?;
-                let r_eq = eq(b, &r, self.operand(x, &r)?, self.operand(y, &r)?, self.u())?;
+                let r_eq = eq(
+                    b,
+                    &r,
+                    &self.operand(x, &r)?,
+                    &self.operand(y, &r)?,
+                    self.u(),
+                )?;
                 if op == O::Eq {
                     Ok(r_eq)
                 } else {
@@ -1077,6 +1426,11 @@ impl<'m> Ctx<'m> {
             }
             O::In => {
                 let r = self.rep_of(y)?;
+                if let Rep::Members(e, _) = &r {
+                    let item = self.operand(x, e)?;
+                    let set = b.let_val("haystack", self.operand(y, &r)?)?;
+                    return self.contains(b, &set, &item, e);
+                }
                 let Rep::Set(k) = r else {
                     return self
                         .l
@@ -1088,6 +1442,22 @@ impl<'m> Ctx<'m> {
             }
             O::SubsetEq => {
                 let r = self.pair_rep(x, y)?;
+                if let Rep::Members(e, _) = &r {
+                    let left = b.let_val("left", self.operand(x, &r)?)?;
+                    let right = b.let_val("right", self.operand(y, &r)?)?;
+                    let ok = b.let_val("subset", StagedVal::bool(true))?;
+                    carry(|held| {
+                        b.for_range_val("i", u64v(0), left.get().field(0)?, |b, i| {
+                            let item = left.get().field(1)?.index(i)?;
+                            let found = held.hold(self.contains(b, &right, &item, e))?;
+                            b.if_then(found.logical_not()?, |b| {
+                                b.assign_local(&ok, StagedVal::bool(false))?;
+                                b.break_loop()
+                            })
+                        })
+                    })?;
+                    return Ok(ok.get());
+                }
                 let Rep::Set(_) = r else {
                     return self
                         .l
@@ -1097,37 +1467,6 @@ impl<'m> Ctx<'m> {
                     .operand(x, &r)?
                     .bit_and(self.operand(y, &r)?.bit_not()?)?
                     .eq(u64v(0))?)
-            }
-            O::SetUnion | O::SetIntersect | O::SetDiff => {
-                let Rep::Set(_) = rep else {
-                    return self.l.no("a set operation in another form");
-                };
-                let (a, c) = (self.operand(x, rep)?, self.operand(y, rep)?);
-                Ok(match op {
-                    O::SetUnion => a.bit_or(c),
-                    O::SetIntersect => a.bit_and(c),
-                    O::Eq
-                    | O::Ne
-                    | O::Lt
-                    | O::Le
-                    | O::Gt
-                    | O::Ge
-                    | O::Add
-                    | O::Sub
-                    | O::Mul
-                    | O::Div
-                    | O::Mod
-                    | O::Pow
-                    | O::Range
-                    | O::In
-                    | O::SubsetEq
-                    | O::SetDiff
-                    | O::Append
-                    | O::Concat
-                    | O::Apply
-                    | O::And
-                    | O::Or => a.bit_and(c.bit_not()?),
-                }?)
             }
             O::And => Ok(self.boolean(x)?.and(self.boolean(y)?)?),
             O::Or => Ok(self.boolean(x)?.or(self.boolean(y)?)?),
@@ -1220,6 +1559,34 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(fv.field(1)?.index(idx)?)
             }
+            Rep::Variants(rows) => {
+                let CoreVal::Static(key) = k else {
+                    return self.l.no("a variant field chosen at run time");
+                };
+                let mut result = rep.zero(u)?;
+                for (tag, row) in rows.iter().enumerate() {
+                    let Rep::Record(fs) = row else {
+                        return bug("non-record variant");
+                    };
+                    if let Some(i) = field_index(fs, key) {
+                        if fs[i].1 != *rep {
+                            return self.l.no("a variant field of another sort");
+                        }
+                        let field = fv
+                            .clone()
+                            .field(super::rep::index(tag + 1)?)?
+                            .field(super::rep::index(i)?)?;
+                        result = StagedVal::select(
+                            fv.clone()
+                                .field(0)?
+                                .eq(StagedVal::u32(super::rep::index(tag)?))?,
+                            field,
+                            result,
+                        )?;
+                    }
+                }
+                Ok(result)
+            }
             Rep::Record(fs) => match k {
                 CoreVal::Static(c) => match (c.node(), field_index(fs, c)) {
                     (_, Some(j)) => {
@@ -1234,7 +1601,7 @@ impl<'m> Ctx<'m> {
                 },
                 CoreVal::Dynamic(..) => self.l.no("a record field chosen at run time"),
             },
-            Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => self
+            Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => self
                 .l
                 .no("an application of a value that is no represented function"),
         }
@@ -1333,6 +1700,7 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(s.get())
             }
+            Rep::Variants(_) => self.l.no("EXCEPT on a variant record"),
             Rep::Record(fs) => match key {
                 CoreVal::Static(c) => match field_index(fs, c) {
                     Some(j) => {
@@ -1352,7 +1720,7 @@ impl<'m> Ctx<'m> {
                 },
                 CoreVal::Dynamic(..) => self.l.no("a record field chosen at run time"),
             },
-            Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => self
+            Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => self
                 .l
                 .no("EXCEPT on a value that is no represented function"),
         }
@@ -1375,8 +1743,10 @@ impl Ctx<'_> {
             | Rep::Int
             | Rep::Atom(_)
             | Rep::Set(_)
+            | Rep::Members(..)
             | Rep::Tuple(_)
             | Rep::Record(_)
+            | Rep::Variants(_)
             | Rep::Fun(..) => self
                 .l
                 .no("a sequence operation on a value that is no represented sequence"),

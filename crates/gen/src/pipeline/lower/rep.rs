@@ -1,16 +1,8 @@
-//! How a value of each compiler sort lives in an LIR register, and the finite universes the
-//! set and function forms index
+//! Register forms shared by state, operations and trace visitors
 //!
-//! A scalar is itself (`bool`, an `i64` integer, a `u32` index into its kind's universe for
-//! a string or model value). A set is a `u64` bit mask over its element kind's universe, a
-//! tuple or record a tuple of its parts (a record's in field-name order), and a function a
-//! `(mask, [range; universe])` pair: the keys it is defined on and the value at each, every
-//! absent entry the range's zero so plain equality is the value's
-//!
-//! A universe lists every value of a kind the model names, sorted in TLC's order, so walking
-//! a mask from bit 0 walks a set in TLC's order. A value computed at run time outside it can
-//! be no member of a represented set, and building a set or function from one stops the
-//! search with an encoding error, never a wrong answer
+//! A bounded set holds its count and ordered members, not positions in a global
+//! integer universe. Only small closed scalar domains can use a mask. Temporary
+//! capacity comes from the producers and operands, independently of packed room
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -24,8 +16,9 @@ use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use crate::pipeline::core_ir::{
     Action, Block, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Effect, End, Generated, IterPlan,
-    Judge, Sort, Stmt,
+    Judge, SetSource, Sort, Stmt,
 };
+use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The most members a represented set or function domain may have: one mask word
@@ -62,6 +55,7 @@ impl Kind {
             | Sort::Set(_)
             | Sort::Seq(_)
             | Sort::Tuple(_)
+            | Sort::Variants(_)
             | Sort::Record(_)
             | Sort::Function { .. }
             | Sort::Dynamic => None,
@@ -83,6 +77,7 @@ impl Kind {
 /// The values of each scalar kind the model names, in TLC's order, and the longest sequence
 /// a register holds
 pub struct Universes {
+    rooms: SetRooms,
     bools: Vec<CanonValue>,
     ints: Vec<CanonValue>,
     strs: Vec<CanonValue>,
@@ -105,26 +100,43 @@ impl Universes {
     ) -> Result<Self, DeclineReason> {
         let mut seen: Vec<CanonValue> = Vec::new();
         let mut cap = sequence_room;
+        let mut rooms = SetRooms::default();
         for var in layout
             .schema
             .vars
             .iter()
             .chain(layout.view.iter().flat_map(|v| &v.vars))
         {
-            repr_values(&var.repr, &mut |v| scalars(v, &mut seen));
+            // a value a layout lists (an enumeration's members, a bitset's universe, a
+            // function's keys) may hold sequences and sets the runtime must also represent
+            repr_values(&var.repr, &mut |v| {
+                scalars(v, &mut seen);
+                cap = cap.max(value_seq_cap(v));
+                rooms.constant(v);
+            });
             cap = cap.max(repr_seq_cap(&var.repr));
+            rooms.layout(&var.sort, &var.repr);
         }
         let mut seq_domains = false;
         visit_program(program, &mut |seen_now| match seen_now {
             Seen::Val(v, keyish) => {
                 if let CoreVal::Static(c) = v {
                     cap = cap.max(value_seq_cap(c));
+                    rooms.constant(c);
                     // a bare integer elsewhere (a bound, an addend) is no member of any set
                     if keyish || !matches!(c.node(), Node::Int(_)) {
                         scalars(c, &mut seen);
                     }
                 }
             }
+            Seen::Producer(sort, n) => rooms.reserve(sort, n, true),
+            Seen::Expr(CoreExpr::First(v)) => rooms.reserve(&sorts::of(v), 1, true),
+            Seen::Expr(CoreExpr::Set(s)) => match &s.source {
+                SetSource::Power(v) => rooms.reserve(&sorts::of(v), 1, true),
+                SetSource::Flatten(v) => rooms.reserve(&sorts::elem(&sorts::of(v)), 1, true),
+                SetSource::Comprehension { .. } | SetSource::Listed(_) | SetSource::Combine(..) => {
+                }
+            },
             Seen::Expr(CoreExpr::MakeSeq(vs)) => {
                 cap = cap.max(u32::try_from(vs.len()).unwrap_or(u32::MAX));
             }
@@ -137,11 +149,32 @@ impl Universes {
             check_universe(cap as usize)?;
             seen.extend((1..=cap).map(|i| tree.int(i32::try_from(i).unwrap_or(i32::MAX))));
         }
+        for name in program
+            .temps
+            .iter()
+            .chain(
+                layout
+                    .schema
+                    .vars
+                    .iter()
+                    .chain(layout.view.iter().flat_map(|v| &v.vars))
+                    .map(|v| &v.sort),
+            )
+            .flat_map(variant_names)
+        {
+            if let Some(n) = tree.names().get(name) {
+                seen.push(
+                    tree.str(n)
+                        .map_err(|_| unsupported("unranked record key".into()))?,
+                );
+            }
+        }
         let mut u = Universes {
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
             strs: Vec::new(),
             models: Vec::new(),
+            rooms,
             seq_cap: cap,
         };
         // each kind sorts apart, where TLC's order is total
@@ -152,6 +185,35 @@ impl Universes {
                 .cloned()
                 .collect();
             *u.values_mut(k) = canonical(xs, tree)?;
+        }
+        // DOMAIN of a function or a variant record yields its whole domain, which a temporary of
+        // the domain's set sort must hold even where a smaller listed set placed that sort
+        for sort in &program.temps {
+            match sort {
+                Sort::Function { dom, .. } => {
+                    if let Some(k) = Kind::of(dom)
+                        && u.values(k).len() <= MAX_UNIVERSE
+                    {
+                        let n = u.values(k).len() as u32;
+                        u.rooms.reserve(&Sort::Set(dom.clone()), n, false);
+                    }
+                }
+                Sort::Variants(rows) => {
+                    let widest = rows.iter().map(|fields| fields.len()).max().unwrap_or(0);
+                    let n = u32::try_from(widest).unwrap_or(u32::MAX);
+                    u.rooms.reserve(&Sort::Set(Box::new(Sort::Str)), n, false);
+                }
+                Sort::Bottom
+                | Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Model
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Dynamic => {}
+            }
         }
         Ok(u)
     }
@@ -226,6 +288,93 @@ fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, De
     Ok(xs)
 }
 
+/// All values of one set sort share a register form, including conditional arms
+#[derive(Default)]
+struct SetRooms(Vec<(Sort, u32, bool)>);
+
+impl SetRooms {
+    fn get(&self, sort: &Sort) -> (u32, bool) {
+        self.0
+            .iter()
+            .find(|(s, _, _)| s == sort)
+            .map_or((0, false), |(_, n, p)| (*n, *p))
+    }
+
+    fn reserve(&mut self, sort: &Sort, cap: u32, placed: bool) {
+        if let Some((_, n, p)) = self.0.iter_mut().find(|(s, _, _)| s == sort) {
+            *n = (*n).max(cap);
+            *p |= placed;
+        } else {
+            self.0.push((sort.clone(), cap, placed));
+        }
+    }
+
+    fn constant(&mut self, c: &CanonValue) {
+        match c.node() {
+            Node::Set(xs) => {
+                self.reserve(
+                    &sorts::of_value(c),
+                    u32::try_from(xs.len()).unwrap_or(u32::MAX),
+                    false,
+                );
+                xs.iter().for_each(|v| self.constant(v));
+            }
+            Node::Seq(xs) => xs.iter().for_each(|v| self.constant(v)),
+            Node::Rec(fs) => fs.iter().for_each(|(_, v)| self.constant(v)),
+            Node::Fun(kvs) => kvs.iter().for_each(|(_, v)| self.constant(v)),
+            Node::Int(_) | Node::Bool(_) | Node::Model(_) | Node::Str(_) => {}
+        }
+    }
+
+    fn layout(&mut self, s: &Sort, r: &VarRepr) {
+        match (s, r) {
+            (Sort::Set(e), VarRepr::SparseSet { cap, elem }) => {
+                self.reserve(s, *cap, true);
+                self.layout(e, elem);
+            }
+            (Sort::Set(_), VarRepr::BitSet { universe, .. }) => {
+                self.reserve(s, universe.len().try_into().unwrap_or(u32::MAX), false)
+            }
+            (Sort::Seq(e), VarRepr::Seq { elem, .. })
+            | (Sort::Function { range: e, .. }, VarRepr::Function { range: elem, .. }) => {
+                self.layout(e, elem)
+            }
+            (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
+                xs.iter().zip(rs).for_each(|(s, r)| self.layout(s, r))
+            }
+            (Sort::Record(fs), VarRepr::Record(rs)) => {
+                for (n, r) in rs {
+                    if let Some(s) = fs.get(n) {
+                        self.layout(s, r);
+                    }
+                }
+            }
+            (_, VarRepr::Enum { values, .. }) => values.iter().for_each(|v| self.constant(v)),
+            _ => {}
+        }
+    }
+}
+
+fn variant_names(sort: &Sort) -> Vec<&String> {
+    match sort {
+        Sort::Variants(rows) => rows
+            .iter()
+            .flat_map(|row| row.keys().chain(row.values().flat_map(variant_names)))
+            .collect(),
+        Sort::Set(s) | Sort::Seq(s) => variant_names(s),
+        Sort::Tuple(xs) => xs.iter().flat_map(variant_names).collect(),
+        Sort::Record(fs) => fs.values().flat_map(variant_names).collect(),
+        Sort::Function { dom, range } => {
+            let mut names = variant_names(dom);
+            names.extend(variant_names(range));
+            names
+        }
+        Sort::Bottom | Sort::Int | Sort::Bool | Sort::Str | Sort::Model | Sort::Dynamic => {
+            Vec::new()
+        }
+    }
+}
+
 /// The longest sequence a layout representation holds
 fn repr_seq_cap(r: &VarRepr) -> u32 {
     match r {
@@ -291,6 +440,7 @@ fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
 /// it stands where a set member or function key does
 pub enum Seen<'a> {
     Expr(&'a CoreExpr),
+    Producer(&'a Sort, u32),
     Val(&'a CoreVal, bool),
 }
 
@@ -375,9 +525,12 @@ fn visit_block(b: &Block, f: &mut impl FnMut(Seen<'_>)) {
 fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
     for s in stmts {
         match s {
-            Stmt::Let { def, .. } => match def {
+            Stmt::Let { sort, def, .. } => match def {
                 Def::Expr(expr) => {
                     f(Seen::Expr(expr));
+                    if let CoreExpr::Set(set) = expr {
+                        f(Seen::Producer(sort, set.capacity));
+                    }
                     visit_expr(expr, f);
                 }
                 Def::ReadRegister { .. } => {}
@@ -425,7 +578,13 @@ fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
             f(Seen::Val(then_val, false));
             f(Seen::Val(else_val, false));
         }
-        CoreExpr::MakeSet(vs) => vs.iter().for_each(|v| f(Seen::Val(v, true))),
+        CoreExpr::First(x) => f(Seen::Val(x, false)),
+        CoreExpr::Set(set) => {
+            super::super::core_ir::each_operand(e, &mut |x| f(Seen::Val(x, false)));
+            if let SetSource::Comprehension { body, .. } = &set.source {
+                visit_block(body, f);
+            }
+        }
         CoreExpr::MakeSeq(vs) => vs.iter().for_each(|v| f(Seen::Val(v, false))),
         CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| f(Seen::Val(v, false))),
         CoreExpr::Except { base, key, value } => {
@@ -451,9 +610,13 @@ pub enum Rep {
     Atom(Kind),
     /// A mask over the element kind's universe
     Set(Kind),
+    /// Live count and sorted unique elements, with a zero suffix
+    Members(Box<Rep>, u32),
     Tuple(Vec<Rep>),
     /// Fields in name order
     Record(Vec<(String, Rep)>),
+    /// Record alternatives ordered by their TLC domains, with one live payload
+    Variants(Vec<Rep>),
     /// The keys' mask over the domain kind's universe and the value at each
     Fun(Kind, Box<Rep>),
     /// A sequence of at most `cap` elements: its length and its elements, every position past
@@ -481,16 +644,55 @@ impl Rep {
             Sort::Str => Rep::Atom(Kind::Str),
             Sort::Model => Rep::Atom(Kind::Model),
             Sort::Set(e) => {
-                let k = Kind::of(e)
-                    .ok_or_else(|| unsupported(format!("a set of values of sort {e:?}")))?;
-                check_universe(u.values(k).len())?;
-                Rep::Set(k)
+                let (mut cap, produced) = u.rooms.get(sort);
+                if let Some(k) = Kind::of(e) {
+                    if k != Kind::Int && !produced && u.values(k).len() <= MAX_UNIVERSE {
+                        return Ok(Rep::Set(k));
+                    }
+                    if k == Kind::Int {
+                        cap = cap.max(u.seq_cap);
+                    }
+                }
+                if cap > 4096 {
+                    return Err(unsupported(format!("a set temporary of {cap} members")));
+                }
+                let count = copies.saturating_mul(u64::from(cap.max(1)));
+                let elem = if **e == Sort::Bottom {
+                    width.charge(count)?;
+                    Rep::Bool
+                } else {
+                    Self::shape(e, u, count, width)?
+                };
+                Rep::Members(Box::new(elem), cap.max(1))
             }
             Sort::Tuple(xs) if !xs.is_empty() => Rep::Tuple(
                 xs.iter()
                     .map(|x| Self::shape(x, u, copies, width))
                     .collect::<Result<_, _>>()?,
             ),
+            Sort::Variants(rows) => {
+                let mut cases = Vec::new();
+                for fields in rows {
+                    let mut domain = Vec::new();
+                    for name in fields.keys() {
+                        let Some(i) = u
+                            .strs
+                            .iter()
+                            .position(|v| matches!(v.node(), Node::Str(s) if s.as_str() == name))
+                        else {
+                            return Err(unsupported("missing variant field rank".into()));
+                        };
+                        domain.push(i);
+                    }
+                    domain.sort_unstable();
+                    cases.push((
+                        (domain.len(), domain),
+                        Self::shape(&Sort::Record(fields.clone()), u, copies, width)?,
+                    ));
+                }
+                cases.sort_by(|a, b| a.0.cmp(&b.0));
+                Rep::Variants(cases.into_iter().map(|(_, r)| r).collect())
+            }
             Sort::Record(fs) if !fs.is_empty() => Rep::Record(
                 fs.iter()
                     .map(|(n, x)| Ok((n.clone(), Self::shape(x, u, copies, width)?)))
@@ -536,12 +738,17 @@ impl Rep {
             Rep::Atom(_) => Ty::Int(Int::U32),
             Rep::Set(_) => Ty::Int(Int::U64),
             Rep::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| x.ty(u)).collect()),
+            Rep::Variants(rows) => Ty::Tuple(
+                std::iter::once(Ty::Int(Int::U32))
+                    .chain(rows.iter().map(|r| r.ty(u)))
+                    .collect(),
+            ),
             Rep::Record(fs) => Ty::Tuple(fs.iter().map(|(_, x)| x.ty(u)).collect()),
             Rep::Fun(k, r) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
                 Ty::Array(Box::new(r.ty(u)), u.values(*k).len() as u64),
             ]),
-            Rep::Seq(e, cap) => Ty::Tuple(vec![
+            Rep::Members(e, cap) | Rep::Seq(e, cap) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
                 Ty::Array(Box::new(e.ty(u)), u64::from(*cap)),
             ]),
@@ -558,6 +765,11 @@ impl Rep {
             Rep::Tuple(xs) => {
                 StagedVal::tuple(xs.iter().map(|x| x.zero(u)).collect::<BuildResult<_>>()?)
             }
+            Rep::Variants(rows) => StagedVal::tuple(
+                std::iter::once(Ok(StagedVal::u32(0)))
+                    .chain(rows.iter().map(|r| r.zero(u)))
+                    .collect::<BuildResult<_>>()?,
+            ),
             Rep::Record(fs) => StagedVal::tuple(
                 fs.iter()
                     .map(|(_, x)| x.zero(u))
@@ -567,7 +779,7 @@ impl Rep {
                 StagedVal::u64(0),
                 StagedVal::fill(r.zero(u)?, u.values(*k).len() as u64),
             ]),
-            Rep::Seq(e, cap) => StagedVal::tuple(vec![
+            Rep::Members(e, cap) | Rep::Seq(e, cap) => StagedVal::tuple(vec![
                 StagedVal::u64(0),
                 StagedVal::fill(e.zero(u)?, u64::from(*cap)),
             ]),
@@ -587,8 +799,21 @@ impl Rep {
         ]))
     }
 
-    /// The constant `v` in this representation, or none when it has no such form (an
-    /// operand of another shape, which can equal no value of this one)
+    /// Choose one record domain and zero every inactive payload
+    pub fn variant(
+        rows: &[Rep],
+        tag: usize,
+        value: StagedVal,
+        u: &Universes,
+    ) -> BuildResult<StagedVal> {
+        let mut parts = vec![StagedVal::u32(index(tag)?)];
+        for (j, r) in rows.iter().enumerate() {
+            parts.push(if j == tag { value.clone() } else { r.zero(u)? });
+        }
+        Ok(StagedVal::tuple(parts))
+    }
+
+    /// The constant in this representation, or none for an incompatible shape
     pub fn konst(&self, v: &CanonValue, u: &Universes) -> BuildResult<Option<StagedVal>> {
         Ok(match (self, v.node()) {
             (Rep::Bool, Node::Bool(b)) => Some(StagedVal::bool(b)),
@@ -617,7 +842,7 @@ impl Rep {
                 }
                 Some(StagedVal::tuple(parts))
             }
-            (Rep::Seq(e, cap), Node::Seq(xs)) => {
+            (Rep::Members(e, cap), Node::Set(xs)) | (Rep::Seq(e, cap), Node::Seq(xs)) => {
                 if xs.len() > *cap as usize {
                     return Ok(None);
                 }
@@ -629,6 +854,14 @@ impl Rep {
                     parts.push(p);
                 }
                 Some(Rep::seq(e, *cap, parts, u)?)
+            }
+            (Rep::Variants(rows), Node::Rec(_)) => {
+                for (i, r) in rows.iter().enumerate() {
+                    if let Some(x) = r.konst(v, u)? {
+                        return Self::variant(rows, i, x, u).map(Some);
+                    }
+                }
+                None
             }
             (Rep::Record(fs), Node::Rec(xs)) if fs.len() == xs.len() => {
                 let by: BTreeMap<&str, &CanonValue> =

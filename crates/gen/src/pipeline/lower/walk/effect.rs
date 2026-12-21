@@ -227,6 +227,47 @@ impl Ctx<'_> {
                 }
                 Ok(())
             }
+            Rep::Variants(rows) => {
+                out.flush(b)?;
+                carry(|held| {
+                    b.switch_unit(x.clone().field(0)?, |cases| {
+                        for (tag, row) in rows.iter().enumerate() {
+                            cases.arm(&[tag as i128], |b| {
+                                let mut p = Printer {
+                                    tok: out.tok.clone(),
+                                    text: String::new(),
+                                };
+                                held.hold(self.print_rep(
+                                    b,
+                                    &mut p,
+                                    x.clone().field(super::super::rep::index(tag + 1)?)?,
+                                    row,
+                                ))?;
+                                p.flush(b)
+                            })?;
+                        }
+                        cases.default(|_| Ok(()))
+                    })
+                })
+            }
+            Rep::Members(e, _) => {
+                out.text.push('{');
+                out.flush(b)?;
+                let tok = out.tok.clone();
+                carry(|held| {
+                    b.for_range_val("j", u64v(0), x.clone().field(0)?, |b, j| {
+                        b.if_then(j.clone().ne(u64v(0))?, |b| Printer::once(b, &tok, ", "))?;
+                        let mut p = Printer {
+                            tok,
+                            text: String::new(),
+                        };
+                        held.hold(self.print_rep(b, &mut p, x.field(1)?.index(j)?, e))?;
+                        p.flush(b)
+                    })
+                })?;
+                out.text.push('}');
+                Ok(())
+            }
             Rep::Set(k) => {
                 // members print in the universe's order, which is TLC's
                 out.text.push('{');

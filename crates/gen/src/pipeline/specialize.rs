@@ -44,7 +44,7 @@ use warpspec_value::canon::{
     AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
 };
 
-use super::analysis::{Applications, Capture, Cover, SearchPlan};
+use super::analysis::{self, Applications, Capture, Cover, SearchPlan, SetFacts};
 use super::core_ir::{
     Action, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End, Invariant, Judge, Slot,
     Stmt, needs_runtime,
@@ -119,7 +119,10 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
     let search = &layout.solved().search;
     let applications = &layout.solved().applications;
     #[cfg(feature = "fixtures")]
-    let fixture = layout.solved().fixture_applications(&plan.schema);
+    let fixture = layout
+        .solved()
+        .fixture_applications(&plan.schema)
+        .transpose()?;
     #[cfg(feature = "fixtures")]
     let applications = fixture.as_ref().unwrap_or(applications);
     let mut s = Spec::new(
@@ -527,16 +530,40 @@ impl<'a> Spec<'a> {
         CoreVal::Static(self.tree.bool(b))
     }
 
-    /// Declines a set of `n` members past TLC's `-maxSetSize`, whose error TLC raises where
-    /// its own value classes build the set, which the canonical values do not follow
-    fn set_budget(&self, n: usize) -> R<()> {
-        if u64::try_from(n).map_or(true, |n| n > self.input.config.max_set_size) {
-            return unsupported(format!(
-                "a set of {n} members, past the -maxSetSize of {}",
-                self.input.config.max_set_size
-            ));
-        }
-        Ok(())
+    /// How TLC holds the set `e` evaluates to, as the analysis joined it over every
+    /// evaluation; nothing is known of an expression the solve never evaluated
+    fn set_facts(&self, e: &Expr) -> SetFacts {
+        self.facts_at(Some(e.id())).unwrap_or(SetFacts::UNKNOWN)
+    }
+
+    /// Whether some value `e` evaluates to is or holds a set TLC lists in an order of its own,
+    /// as the analysis joined it over every evaluation; one the solve never evaluated may
+    fn contains_unordered(&self, e: &Expr) -> bool {
+        self.applications
+            .unordered
+            .get(&e.id())
+            .copied()
+            .unwrap_or(true)
+    }
+
+    fn facts_at(&self, id: Option<ExprId>) -> Option<SetFacts> {
+        id.and_then(|i| self.applications.set_facts.get(&i).copied())
+    }
+
+    /// The facts of the set built at `id`, or a decline where TLC may raise its
+    /// `-maxSetSize` error building it: the one check of every set construction, against the
+    /// entries the analysis proved TLC's growing vectors hold
+    fn built(&self, id: Option<ExprId>) -> R<SetFacts> {
+        analysis::constructed(self.facts_at(id).as_ref(), self.input.config.max_set_size)
+            .map_err(|why| Halt::Decline(analysis::unproven(self.input, id, why)))
+    }
+
+    /// Declines where the analysis proved no bound within TLC's `-maxSetSize` on building the
+    /// set at `id`, before a set known at compile time is computed, so TLC's error is not
+    /// passed by one the computation raises later; an expression the solve never evaluated
+    /// has no bound and declines
+    fn bounded(&self, id: Option<ExprId>) -> R<()> {
+        self.built(id).map(drop)
     }
 }
 

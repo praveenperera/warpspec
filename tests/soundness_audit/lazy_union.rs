@@ -9,8 +9,8 @@
 
 use crate::harness::{AUTO_COLD, counts, run};
 use crate::support::{
-    BACKENDS, arg, assert_spill_refuses_prints, check, modes, stopped_counts, tier0_stops,
-    write_spec,
+    BACKENDS, Ends, arg, assert_spill_refuses_prints, check, ends_as, modes, stopped_counts,
+    tier0_stops, write_spec,
 };
 
 fn spec(name: &str, vars: &str, defs: &str) -> String {
@@ -1730,5 +1730,956 @@ Next == x = <<0,0>> /\ x' \in S(1)",
         assert_eq!(v["result"], "ok", "{backend}: {v}");
         assert_eq!(counts(&v), (2, 3, 2), "{backend}: {v}");
         assert!(v["trace"].is_null(), "{backend}: {v}");
+    }
+}
+
+/// A lazy `\cap`, `\` or filter of a union that repeats members walks the union, repeats
+/// kept, and keeps each entry its test passes: a LET definition is computed again at each
+/// use, so with `P == SUBSET {1,2}` and `V == P \cup P` each state has 8 successors. TLC
+/// 2026.11.28 (generated 33, distinct 4, depth 2). A constant definition is computed once and
+/// shared, so a use such as `Cardinality` that builds it in place leaves TLC walking each
+/// member once (17 generated). Whether TLC has built the shared value by the time a walk
+/// reaches it depends on its cache, so every backend refuses (exit 1) a walk of a shared
+/// repeating union it cannot prove built, even where TLC happens to keep the repeats
+#[test]
+fn a_lazy_narrowing_of_a_repeating_union_keeps_tlcs_repeats() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let module = |name: &str, defs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nVARIABLES x\n\
+             P == SUBSET {{1, 2}}\n{defs}\n====\n"
+        )
+    };
+    let walked = [
+        (
+            "CapLet",
+            "Init == x = {}\nNext == LET V == P \\cup P IN x' \\in (V \\cap P)",
+        ),
+        (
+            "DiffLet",
+            "Init == x = {}\nNext == LET V == P \\cup P IN x' \\in V \\ {{3}}",
+        ),
+        (
+            "FilterLet",
+            "Init == x = {}\nNext == LET V == P \\cup P IN x' \\in {y \\in V : TRUE}",
+        ),
+    ];
+    for (name, defs) in walked {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &module(name, defs),
+            "INIT Init\nNEXT Next\n",
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let at = format!("{name} mode {i} {backend}: {v}");
+                // a storage mode the compiled search cannot run stops before it searches
+                if i > 0 && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert!(v["stats"].is_null(), "{at}");
+                    continue;
+                }
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(counts(&v), (4, 33, 2), "{at}");
+            }
+        }
+    }
+    // TLC: 33 generated, 4 distinct, as nothing builds U before Next walks it; telling that apart
+    // from a use that builds U needs TLC's cache state, so every backend stops with a typed reason
+    let name = "SharedWalked";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &module(
+            name,
+            "U == P \\cup P\nInit == x = {} /\\ {} \\in U /\\ \\E y \\in U : y = {}\nNext == x' \\in U",
+        ),
+        "INIT Init\nNEXT Next\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        let at = format!("{name} {backend}: {v}");
+        assert_eq!(code, Some(1), "{at}");
+        assert_eq!(v["result"], "stopped", "{at}");
+        assert_eq!(v["error"]["kind"], "runner", "{at}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+        assert!(v["stats"].is_null(), "{at}");
+        assert!(v["trace"].is_null(), "{at}");
+    }
+    // TLC: 17 generated, as Cardinality, `=` or an ASSUME builds U before Next walks it. The compiled
+    // search refuses each; the interpreter tracks whether a shared definition was built, so it
+    // and the cold default check give TLC's answer wherever it narrows the built set, and stop
+    // where Next walks the union itself
+    let built = [
+        (
+            "SharedCounted",
+            "U == P \\cup P\nInit == x = {} /\\ Cardinality(U) = 4\nNext == x' \\in U",
+            false,
+        ),
+        // an ASSUME builds U at startup, before Next walks it
+        (
+            "SharedAssumed",
+            "U == P \\cup P\nASSUME Cardinality(U) = 4\nInit == x = {}\nNext == x' \\in U",
+            false,
+        ),
+        (
+            "SharedCapCounted",
+            "U == P \\cup P\nInit == x = {} /\\ Cardinality(U) = 4\nNext == x' \\in (U \\cap P)",
+            true,
+        ),
+        (
+            "SharedFilterCompared",
+            "U == P \\cup P\nInit == x = {} /\\ U = U\nNext == x' \\in {y \\in U : TRUE}",
+            true,
+        ),
+    ];
+    for (name, defs, interp_answers) in built {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &module(name, defs),
+            "INIT Init\nNEXT Next\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            if interp_answers && (backend == AUTO_COLD || backend == "interp") {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(counts(&v), (4, 17, 2), "{at}");
+                continue;
+            }
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert!(v["stats"].is_null(), "{at}");
+        }
+    }
+}
+
+/// A set an action takes out of a value built in the same step is walked as its operation
+/// left it: with `P == SUBSET {1,2}`, `s' \in t` for `t` a field, a tuple element, a CHOOSE
+/// or an EXCEPT that holds `P \cup P` meets each repeat, 8 successors a state. TLC 2026.11.28
+/// (generated 33, distinct 4, depth 2). `y' \subseteq U` lists `SUBSET U`, which builds the
+/// shared `U` in place, so a walk of `U` that follows meets each member once (generated 1281,
+/// distinct 64, depth 3). A quantifier normalizes its domain, so `\E t \in` such a set meets
+/// each member once (generated 17). Every backend gives TLC's answer or stops
+#[test]
+fn a_set_taken_out_of_a_built_value_keeps_tlcs_repeats() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let module = |name: &str, vars: &str, defs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES {vars}\n\
+             P == SUBSET {{1, 2}}\nInit == x = {{}}\n{defs}\n====\n"
+        )
+    };
+    let stops = [
+        (
+            "TakenChoose",
+            "x",
+            "Next == LET t == CHOOSE c \\in {P \\cup P} : TRUE IN x' \\in t",
+        ),
+        (
+            "TakenField",
+            "x",
+            "Next == LET r == [a |-> P \\cup P] IN x' \\in r.a",
+        ),
+        (
+            "TakenElement",
+            "x",
+            "Next == LET q == <<P \\cup P>> IN x' \\in q[1]",
+        ),
+        (
+            "TakenExcept",
+            "x",
+            "Next == LET r == [[a |-> {}] EXCEPT !.a = P \\cup P] IN x' \\in r.a",
+        ),
+        (
+            "TakenByOperator",
+            "x",
+            "Next == LET G(r) == r.a IN x' \\in G([a |-> P \\cup P])",
+        ),
+        (
+            "SubsetBuilds",
+            "x, y",
+            "U == P \\cup P\nInit2 == Init /\\ y = {}\n\
+             A == y' \\subseteq U /\\ UNCHANGED x\nB == x' \\in U /\\ UNCHANGED y\n\
+             Next == A \\/ B",
+        ),
+    ];
+    for (name, vars, defs) in stops {
+        let init = if vars == "x" { "Init" } else { "Init2" };
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &module(name, vars, defs),
+            &format!("INIT {init}\nNEXT Next\n"),
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(1), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+            assert!(v["stats"].is_null(), "{name} {backend}: {v}");
+        }
+    }
+    let name = "TakenQuantified";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &module(
+            name,
+            "x",
+            "Next == \\E t \\in (CHOOSE c \\in {P \\cup P} : TRUE) : x' = t",
+        ),
+        "INIT Init\nNEXT Next\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(0), "{name} {backend}: {v}");
+        assert_eq!(counts(&v), (4, 17, 2), "{name} {backend}: {v}");
+    }
+}
+
+/// `z' \subseteq U` assigns `z` wherever its left side names a variable: through an alias
+/// (`Alias == z'`), a label, a LET definition or an operator parameter, and in `Init` through
+/// `Alias == z`. Each lists `SUBSET U`, which builds the shared `U` in place, so a later walk of
+/// `U == (SUBSET {1, 2}) \cup (SUBSET {1, 2})` meets each member once. TLC 2026.11.28: generated
+/// 9, distinct 4, depth 2 for each `Next` form (13 if `U` kept its repeats), and generated 17,
+/// distinct 4, depth 2 for the `Init` form (33 with repeats). Every backend and storage mode
+/// gives TLC's answer or stops
+#[test]
+fn an_assignment_through_an_alias_builds_the_set_it_lists() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let next = |name: &str, extra: &str, form: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES x, z\n\
+             U == (SUBSET {{1, 2}}) \\cup (SUBSET {{1, 2}})\n{extra}\n\
+             Init == x = {{}} /\\ z = {{}}\n\
+             A == {form} /\\ z' = {{}} /\\ UNCHANGED x\n\
+             B == x = {{}} /\\ x' \\in U /\\ UNCHANGED z\n\
+             Next == A \\/ B\n====\n"
+        )
+    };
+    let cases = [
+        (
+            "AliasSubset",
+            next("AliasSubset", "Alias == z'", "Alias \\subseteq U"),
+            (4, 9, 2),
+        ),
+        (
+            "LabelSubset",
+            next("LabelSubset", "", "(L:: z') \\subseteq U"),
+            (4, 9, 2),
+        ),
+        (
+            "LetSubset",
+            next("LetSubset", "", "(LET t == z' IN t \\subseteq U)"),
+            (4, 9, 2),
+        ),
+        (
+            "ParamSubset",
+            next("ParamSubset", "Put(a) == a \\subseteq U", "Put(z')"),
+            (4, 9, 2),
+        ),
+        (
+            "InitAliasSubset",
+            "---- MODULE InitAliasSubset ----\nEXTENDS Naturals\nVARIABLES x, z\n\
+             U == (SUBSET {1, 2}) \\cup (SUBSET {1, 2})\nAlias == z\n\
+             Init == x = {} /\\ Alias \\subseteq U /\\ z = {}\n\
+             Next == x' \\in U /\\ UNCHANGED z\n====\n"
+                .to_string(),
+            (4, 17, 2),
+        ),
+    ];
+    for (name, tla, want) in cases {
+        let (tla, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let at = format!("{name} mode {i} {backend}");
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                if v["result"] == "stopped" {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert!(v["stats"].is_null(), "{at}: {v}");
+                } else {
+                    assert_eq!(code, Some(0), "{at}: {v}");
+                    assert_eq!(counts(&v), want, "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// The domain of a function built in the step is its bound set as TLC holds it
+/// (`FcnLambdaValue.getDomain`), and an EXCEPT keeps it, so with `P == SUBSET {1,2}`,
+/// `s' \in DOMAIN [t \in P \cup P |-> 1]` meets each repeat, 8 successors a state, directly,
+/// under a filter or after an EXCEPT. TLC 2026.11.28 (generated 33, distinct 4, depth 2). As
+/// `Init`, it gives 8 initial states, 4 of them distinct (generated 12, distinct 4, depth 1).
+/// The compiled backends stop, and the interpreter and the default check give TLC's answer. A
+/// function the state holds on `UNION {1..2, 2..3}` lists each key once only because TLC
+/// fingerprinted it, which the compiled backends do not follow, so they stop there too
+/// (TLC: generated 13, distinct 4, depth 2); a built sequence's domain is an interval, so
+/// every backend gives TLC's answer (generated 5, distinct 4, depth 4)
+#[test]
+fn the_domain_of_a_built_function_keeps_tlcs_repeats() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let module = |name: &str, vars: &str, defs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences, FiniteSets\n\
+             VARIABLES {vars}\nP == SUBSET {{1, 2}}\n{defs}\n====\n"
+        )
+    };
+    let built = [
+        (
+            "DomainBuilt",
+            "Init == x = {}\nNext == x' \\in DOMAIN [t \\in P \\cup P |-> 1]",
+            (4, 33, 2),
+        ),
+        (
+            "DomainFiltered",
+            "Init == x = {}\nNext == x' \\in {y \\in DOMAIN [t \\in P \\cup P |-> 1] : TRUE}",
+            (4, 33, 2),
+        ),
+        (
+            "DomainInit",
+            "Init == x \\in DOMAIN [t \\in P \\cup P |-> 1]\nNext == UNCHANGED x",
+            (4, 12, 1),
+        ),
+    ];
+    for (name, defs, expected) in built {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &module(name, "x", defs),
+            "INIT Init\nNEXT Next\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            if backend == AUTO_COLD || backend == "interp" {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(counts(&v), expected, "{at}");
+                continue;
+            }
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert!(v["stats"].is_null(), "{at}");
+        }
+    }
+    // the interpreter lists the keys of an EXCEPT of a function TLC keeps unbuilt, where TLC
+    // walks its bound set, so only the compiled backends are checked here
+    let name = "DomainExcept";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &module(
+            name,
+            "x",
+            "Init == x = {}\nNext == x' \\in DOMAIN [[t \\in P \\cup P |-> 1] EXCEPT ![{}] = 2]",
+        ),
+        "INIT Init\nNEXT Next\n",
+    );
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(1), "{name} {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+        assert!(v["stats"].is_null(), "{name} {backend}: {v}");
+    }
+    let listed = [
+        (
+            "DomainHeld",
+            "x, f",
+            "Init == x = 0 /\\ f = [t \\in UNION {1..2, 2..3} |-> 1]\n\
+             Next == x' \\in DOMAIN f /\\ UNCHANGED f",
+            (4, 13, 2),
+            false,
+        ),
+        (
+            "DomainSequence",
+            "x",
+            "Init == x = <<>>\n\
+             Grow == Len(x) < 3 /\\ x' = Append(x, Cardinality({j * 2 : j \\in DOMAIN Append(x, 1)}))\n\
+             Next == Grow \\/ (Len(x) = 3 /\\ UNCHANGED x)",
+            (4, 5, 4),
+            true,
+        ),
+    ];
+    for (name, vars, defs, expected, compiled) in listed {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &module(name, vars, defs),
+            "INIT Init\nNEXT Next\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            if compiled || backend == AUTO_COLD || backend == "interp" {
+                assert_eq!(code, Some(0), "{name} {backend}: {v}");
+                assert_eq!(counts(&v), expected, "{name} {backend}: {v}");
+                continue;
+            }
+            assert_eq!(code, Some(1), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{name} {backend}: {v}");
+            assert!(v["stats"].is_null(), "{name} {backend}: {v}");
+        }
+    }
+}
+
+/// A state set reads as its assignment built it only where nothing TLC does to it later can
+/// change what a walk meets: `UNION` of two enumerations a state holds is built at once and
+/// so lists its members before a lazy operand, on every backend. A lazy union a state holds
+/// lists as TLC's fingerprint of the state cached it, alone or as a receiver of another
+/// union, which the compiled backends do not follow, so they refuse before searching where
+/// the default check gives TLC 2026.11.28's answer. A lazy union a written record, a set
+/// literal or a chosen member holds stays lazy too
+#[test]
+fn a_state_set_reads_as_built_only_where_tlc_cannot_change_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let no_inv = "INIT Init\nNEXT Next\n";
+    let p = "P == SUBSET {1, 2}\n";
+    let cases = [
+        // UNION of two normalized enumerations is built, so the literal operand meets 1 again
+        // only as a repeat TLC's built union drops
+        (
+            "HeldUnionBuilt",
+            "s, t, x".to_string(),
+            "Init == s = {1, 2} /\\ t = {2, 3} /\\ x = 1\n\
+             Next == s' = s /\\ t' = t /\\ x' \\in ((UNION {s, t}) \\cup {1})"
+                .to_string(),
+            no_inv,
+            Ends::Passes(3, 10, 2),
+            Ends::Passes(3, 10, 2),
+        ),
+        // the built UNION lists the record before the product compares 0 with "bad"
+        (
+            "HeldUnionFirst",
+            "s, t".to_string(),
+            "Init == s = {[b |-> 0, a |-> 1]} /\\ t = {}\nNext == UNCHANGED <<s, t>>\n\
+             Inv == [b |-> 0, a |-> 1] \\in ([a : {1}, b : {\"bad\"}] \\cup UNION {s, t})"
+                .to_string(),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            Ends::Passes(1, 2, 1),
+            Ends::Stops,
+        ),
+        // u holds the lazy union, so each of its 4 members is met twice
+        (
+            "HeldUnionLazy",
+            "u, x".to_string(),
+            format!("{p}Init == u = P \\cup P /\\ x = {{}}\nNext == UNCHANGED u /\\ x' \\in u"),
+            no_inv,
+            Ends::Passes(4, 17, 2),
+            Ends::Stops,
+        ),
+        (
+            "HeldUnionReceiver",
+            "u, x".to_string(),
+            format!(
+                "{p}Init == u = P \\cup P /\\ x = {{}}\n\
+                 Next == UNCHANGED u /\\ x' \\in u \\cup {{{{1}}}}"
+            ),
+            no_inv,
+            Ends::Passes(4, 21, 2),
+            Ends::Stops,
+        ),
+        // a record field holds the lazy union as written: TLC generates 33 and finds 4
+        (
+            "HeldUnionField",
+            "s".to_string(),
+            format!("{p}R == [a |-> P \\cup P]\nInit == s = {{}}\nNext == s' \\in R.a"),
+            no_inv,
+            Ends::Stops,
+            Ends::Stops,
+        ),
+        // s' is chosen from a literal holding the lazy union, and y' walks it before the
+        // successor is fingerprinted: TLC generates 41 and finds 5
+        (
+            "HeldUnionChosen",
+            "s, y".to_string(),
+            format!(
+                "{p}Init == s = {{}} /\\ y = {{}}\nNext == s' \\in {{P \\cup P}} /\\ y' \\in s'"
+            ),
+            no_inv,
+            Ends::Stops,
+            Ends::Stops,
+        ),
+    ];
+    for (name, vars, defs, cfg, tlc, compiled) in cases {
+        let (tla, cfg) = write_spec(dir.path(), name, &spec(name, &vars, &defs), cfg);
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let want = if backend == AUTO_COLD { tlc } else { compiled };
+            ends_as(&format!("{name} on {backend}"), code, &v, want);
+        }
+    }
+}
+
+/// TLC's `SubsetValue.member` and `\subseteq` walk the candidate through `elements()`, which
+/// lists an unbuilt union left operand first with no normalizing, and stop at the first
+/// member outside the base. So whether a powerset test reaches a member whose comparison is
+/// an error depends on that raw order, at any depth: a direct or aliased `SUBSET`, a set of
+/// candidates, a record product base, or a powerset inside a function, record, product or
+/// union. A quantifier over the same union lists it normalized instead. Each case runs with
+/// the union's sets constant, where the startup evaluation settles the invariant, and built
+/// from the state, where the compiled backends test it. The default check gives TLC
+/// 2026.11.28's answer; the compiled backends give it too or refuse before searching, and
+/// none raises TLC's error where TLC has none
+#[test]
+fn a_powerset_test_walks_an_unbuilt_union_in_tlcs_raw_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    // [zz1 |-> 2, zz3 |-> v] comes first and is outside T, so TLC never compares the
+    // function's "bad" fields with T's integers
+    let m = "M == {[zz1 |-> 2, zz3 |-> V]} \\cup [{\"zz1\", \"zz2\"} -> {\"bad\"}]\n\
+             T == {[zz1 |-> 1, zz2 |-> 0], [zz1 |-> 9, zz4 |-> 0]}\n";
+    // [zz1 |-> 2, zz2 |-> v] comes first and is outside R, so TLC never compares the
+    // function's zz2 |-> 1 with R's "bad"
+    let r = "M == {[zz1 |-> 2, zz2 |-> V]} \\cup [{\"zz1\", \"zz2\"} -> {1}]\n\
+             R == [zz1 : {1}, zz2 : {\"bad\"}]\n";
+    let m_rev = "M == [{\"zz1\", \"zz2\"} -> {\"bad\"}] \\cup {[zz1 |-> 2, zz3 |-> V]}\n\
+                 T == {[zz1 |-> 1, zz2 |-> 0], [zz1 |-> 9, zz4 |-> 0]}\n";
+    let passes = Ends::Passes(1, 2, 1);
+    let cases = [
+        ("SubIn", m, "Inv == M \\notin SUBSET T", passes),
+        ("SubInRev", m_rev, "Inv == M \\notin SUBSET T", passes),
+        ("SubFamily", m, "Inv == ~({M} \\subseteq SUBSET T)", passes),
+        ("SubAliasIn", m, "P == SUBSET T\nInv == M \\notin P", passes),
+        (
+            "SubAliasFamily",
+            m,
+            "P == SUBSET T\nInv == ~({M} \\subseteq P)",
+            passes,
+        ),
+        ("SubRec", r, "Inv == M \\notin SUBSET R", passes),
+        (
+            "SubFcn",
+            r,
+            "Inv == [k \\in {1} |-> M] \\notin [{1} -> SUBSET R]",
+            passes,
+        ),
+        (
+            "SubRecField",
+            m,
+            "Inv == [a |-> M] \\notin [a : SUBSET T]",
+            passes,
+        ),
+        (
+            "SubCup",
+            m,
+            "Inv == M \\notin (SUBSET T) \\cup {{}}",
+            passes,
+        ),
+        (
+            "SubTuple",
+            m,
+            "Inv == <<M>> \\notin (SUBSET T) \\X {1}",
+            passes,
+        ),
+        // \subseteq walks the same raw order and finds [zz1 |-> 2, zz2 |-> 0] outside R
+        (
+            "SubsetEqRaw",
+            r,
+            "Inv == x = 1 \\/ M \\subseteq R",
+            Ends::Violates,
+        ),
+        // a quantifier lists the union normalized, so the function comes first and TLC
+        // compares its zz2 |-> 1 with "bad"
+        (
+            "SubForallNormalized",
+            r,
+            "Inv == x = 1 \\/ \\A m \\in M : m \\in R",
+            Ends::Raises(1, 1, 1),
+        ),
+    ];
+    for (name, sets, inv, tlc) in cases {
+        // the constant form's compiled backends give TLC's answer where the startup
+        // evaluation settles the invariant, and the state form's refuse
+        for (form, v, compiled) in [
+            (
+                "Const",
+                "0",
+                if matches!(tlc, Ends::Passes(..)) {
+                    tlc
+                } else {
+                    Ends::Stops
+                },
+            ),
+            ("State", "x", Ends::Stops),
+        ] {
+            let name = format!("{name}{form}");
+            let defs = format!(
+                "{}{inv}\nInit == x = 0\nNext == UNCHANGED x",
+                sets.replace('V', v)
+            );
+            let (tla, cfg) = write_spec(
+                dir.path(),
+                &name,
+                &spec(&name, "x", &defs),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            for backend in BACKENDS {
+                let (code, v) = check(&tla, &cfg, backend, &[]);
+                let want = if backend == AUTO_COLD { tlc } else { compiled };
+                ends_as(&format!("{name} on {backend}"), code, &v, want);
+            }
+        }
+    }
+}
+
+/// `TLCEval` converts its argument with `toSetEnum` and keeps every entry the set's walk
+/// meets, except where TLC caches the call (`tlcEvalConst`: a constant argument in an empty
+/// context), which it then normalizes. TLC's walk of Init and of an action takes a LET's body
+/// without its definitions, so a LET there keeps the cache, while a LET in an expression or
+/// an ENABLED, a quantifier and an operator's parameter do not. An uncached set enumeration
+/// stays as written, repeats and incomparable members included, and a walk TLC never sorts
+/// keeps members that do not compare: a union's, a product's, a record set's, a function
+/// set's range, a filter's and a difference's. A product, record set or function set walks
+/// each part's own walk, repeats included. A function set's domain and a powerset's base are
+/// normalized, so members there that do not compare are TLC's error, as is every cached
+/// conversion of such members. Each answer is TLC 2026.11.28's at `-maxSetSize 10`; the
+/// compiled backends answer only where they compute the set and otherwise stop
+#[test]
+fn tlceval_converts_as_tlc_does_where_it_caches() {
+    /// What a backend reports: TLC's distinct and generated counts on a pass or an error, or
+    /// a stop with its reason and no answer
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Pass(u64, u64),
+        Error(u64, u64),
+        Stop(&'static str),
+    }
+    use End::{Error, Pass, Stop};
+    let union = "(SUBSET {1, 2}) \\cup (SUBSET {1, 2})";
+    let three = "{{3}, {4}, {5}}";
+    let cases: Vec<(&str, String, String, End, Option<End>)> = vec![
+        (
+            "EnumRepeat",
+            "x = {}".into(),
+            "x' = TLCEval({y, y, y, y, y, y, y, y, y, y}) \\cup {2}".into(),
+            Pass(2, 3),
+            Some(Pass(2, 3)),
+        ),
+        (
+            "EnumPair",
+            "x = {}".into(),
+            "x' = TLCEval({y, y}) \\cup {2}".into(),
+            Pass(2, 3),
+            Some(Pass(2, 3)),
+        ),
+        (
+            "EnumMixed",
+            "x = FALSE".into(),
+            "x' = (1 \\in TLCEval({y, \"a\"}))".into(),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "RecSetRepeat",
+            "x = {}".into(),
+            "x' = TLCEval([a : (SUBSET (1..y)) \\cup (SUBSET (1..y))]) \\cup \
+             {[a |-> {7}], [a |-> {8}], [a |-> {9}]}"
+                .into(),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "ProductRepeat",
+            "x = {}".into(),
+            "x' = TLCEval(((SUBSET (1..y)) \\cup (SUBSET (1..y))) \\X {1}) \\cup \
+             {<<{7}, 1>>, <<{8}, 1>>, <<{9}, 1>>}"
+                .into(),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "FunSetRepeat",
+            "x = {}".into(),
+            "x' = TLCEval([{1} -> (SUBSET (1..y)) \\cup (SUBSET (1..y))]) \\cup \
+             {[i \\in {1} |-> {7}], [i \\in {1} |-> {8}], [i \\in {1} |-> {9}]}"
+                .into(),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "RecSetDistinct",
+            "x = {}".into(),
+            "x' = TLCEval([a : SUBSET (1..y)]) \\cup {[a |-> {7}], [a |-> {8}], [a |-> {9}]}"
+                .into(),
+            Pass(2, 3),
+            None,
+        ),
+        // a record set inside a union walks its field's repeats, which TLC keeps
+        (
+            "NestedRecSetRepeat",
+            "x = {}".into(),
+            "x' = TLCEval([a : (SUBSET {y}) \\cup (SUBSET {y})] \\cup {[a |-> {7}]}) \\cup \
+             {[a |-> {8}], [a |-> {9}], [a |-> {10}], [a |-> {11}], [a |-> {12}], [a |-> {13}], \
+             [a |-> {14}]}"
+                .into(),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "NestedRecSetDistinct",
+            "x = {}".into(),
+            "x' = TLCEval([a : SUBSET {y}] \\cup {[a |-> {7}]}) \\cup \
+             {[a |-> {8}], [a |-> {9}], [a |-> {10}], [a |-> {11}], [a |-> {12}], [a |-> {13}], \
+             [a |-> {14}]}"
+                .into(),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "LetConst",
+            "x = {}".into(),
+            format!("LET k == 2 IN x' = TLCEval({union}) \\cup {three}"),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "LetUsed",
+            "x = {}".into(),
+            format!(
+                "LET k == 2 IN x' = TLCEval((SUBSET {{1, k}}) \\cup (SUBSET {{1, k}})) \\cup {three}"
+            ),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "LetState",
+            "x = {}".into(),
+            format!("LET k == y IN x' = TLCEval({union}) \\cup {three}"),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "NoContext",
+            "x = {}".into(),
+            format!("x' = TLCEval({union}) \\cup {three}"),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "ExistsBound",
+            "x = {}".into(),
+            format!("\\E k \\in {{1}} : x' = TLCEval({union}) \\cup {three}"),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "LetInit",
+            format!("x = LET k == 2 IN TLCEval({union}) \\cup {three}"),
+            "UNCHANGED x".into(),
+            Error(0, 0),
+            None,
+        ),
+        (
+            "EnabledLet",
+            "x = {}".into(),
+            format!("x' = {{}} /\\ ENABLED (LET k == 2 IN x' = TLCEval({union}) \\cup {three})"),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "EnabledNoLet",
+            "x = {}".into(),
+            format!("x' = {{}} /\\ ENABLED (x' = TLCEval({union}) \\cup {three})"),
+            Pass(1, 2),
+            None,
+        ),
+        (
+            "CachedRepeat",
+            "x = TLCEval({1, 1, 1, 1, 1, 1, 1, 1, 1, 1}) \\cup {2}".into(),
+            "UNCHANGED x".into(),
+            Pass(1, 2),
+            None,
+        ),
+        (
+            "CachedMixed",
+            "x = (1 \\in TLCEval({1, \"a\"}))".into(),
+            "UNCHANGED x".into(),
+            Error(0, 0),
+            None,
+        ),
+        // an uncached walk TLC never sorts keeps members that do not compare
+        (
+            "UnionIncomparable",
+            "x = FALSE".into(),
+            "x' = (1 \\in TLCEval(UNION (({1..y}) \\cup (SUBSET {1..y}))))".into(),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "RecSetIncomparable",
+            "x = FALSE".into(),
+            "x' = ([a |-> 1] \\in TLCEval([a : UNION (({1..y}) \\cup (SUBSET {1..y}))]))".into(),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "CupIncomparable",
+            "x = FALSE".into(),
+            "x' = (1 \\in TLCEval((1..y) \\cup (SUBSET {y})))".into(),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "ProductIncomparable",
+            "x = FALSE".into(),
+            "x' = (<<1, 1>> \\in TLCEval((1..y) \\X (UNION (({1..y}) \\cup (SUBSET {1..y})))))".into(),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "FunSetRangeIncomparable",
+            "x = FALSE".into(),
+            "x' = ([i \\in {1} |-> 1] \\in TLCEval([{1} -> UNION (({1..y}) \\cup (SUBSET {1..y}))]))".into(),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "DiffIncomparableEmpty",
+            "x = FALSE".into(),
+            "x' = (1 \\in TLCEval(((1..y) \\cup (SUBSET {y})) \\ {}))".into(),
+            Pass(2, 3),
+            None,
+        ),
+        (
+            "FilterIncomparable",
+            "x = FALSE".into(),
+            "x' = (1 \\in TLCEval({e \\in ((1..y) \\cup (SUBSET {y})) : TRUE}))".into(),
+            Pass(2, 3),
+            None,
+        ),
+        // a function set's domain, a powerset's base and an enumeration TLC walks are
+        // normalized, so members there that do not compare are TLC's error
+        (
+            "FunSetDomainIncomparable",
+            "x = FALSE".into(),
+            "x' = ([i \\in {1} |-> 1] \\in TLCEval([(UNION (({1..y}) \\cup (SUBSET {1..y}))) -> {1}]))".into(),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "SubsetIncomparable",
+            "x = FALSE".into(),
+            "x' = ({1} \\in TLCEval(SUBSET ((1..y) \\cup (SUBSET {y}))))".into(),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "EnumInnerIncomparable",
+            "x = FALSE".into(),
+            "x' = ({2} \\in TLCEval({{1, {y}}} \\cup {{2}}))".into(),
+            Error(1, 1),
+            None,
+        ),
+        (
+            "EnumOuterIncomparable",
+            "x = FALSE".into(),
+            "x' = (1 \\in TLCEval({{1, {y}}, 1}))".into(),
+            Error(1, 1),
+            None,
+        ),
+        // a cached conversion is normalized, which fails on members that do not compare
+        (
+            "CachedUnionIncomparable",
+            "x = (1 \\in TLCEval(UNION (({1..1}) \\cup (SUBSET {1..1}))))".into(),
+            "UNCHANGED x".into(),
+            Error(0, 0),
+            None,
+        ),
+        (
+            "CachedCupIncomparable",
+            "x = (1 \\in TLCEval((1..1) \\cup (SUBSET {1})))".into(),
+            "UNCHANGED x".into(),
+            Error(0, 0),
+            None,
+        ),
+        (
+            "CachedEnumIncomparable",
+            "x = (1 \\in TLCEval({1, {1}}))".into(),
+            "UNCHANGED x".into(),
+            Error(0, 0),
+            None,
+        ),
+        (
+            "CachedRecSetIncomparable",
+            "x = ([a |-> 1] \\in TLCEval([a : UNION (({1..1}) \\cup (SUBSET {1..1}))]))".into(),
+            "UNCHANGED x".into(),
+            Error(0, 0),
+            None,
+        ),
+        (
+            "CachedProductIncomparable",
+            "x = (<<1, 1>> \\in TLCEval((1..1) \\X UNION (({1..1}) \\cup (SUBSET {1..1}))))".into(),
+            "UNCHANGED x".into(),
+            Error(0, 0),
+            None,
+        ),
+        (
+            "CachedFunSetIncomparable",
+            "x = ([i \\in {1} |-> 1] \\in TLCEval([{1} -> UNION (({1..1}) \\cup (SUBSET {1..1}))]))".into(),
+            "UNCHANGED x".into(),
+            Error(0, 0),
+            None,
+        ),
+        // TLC lists `S \\ T` and `S \\cap T` only when it must, where its membership test meets
+        // members that do not compare (exit 75); the interpreter lists them as it builds them
+        // and refuses where that listing fails, before TLCEval converts the set
+        (
+            "DiffIncomparable",
+            "x = FALSE".into(),
+            "x' = (1 \\in TLCEval(((1..y) \\cup (SUBSET {y})) \\ {99}))".into(),
+            Stop("unsettled"),
+            None,
+        ),
+        (
+            "CapIncomparable",
+            "x = FALSE".into(),
+            "x' = (1 \\in TLCEval(((1..y) \\cup (SUBSET {y})) \\cap ((1..y) \\cup (SUBSET {y}))))"
+                .into(),
+            Stop("unsettled"),
+            None,
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let limit = ["--max-set-size".to_owned(), "10".to_owned()];
+    for (name, init, next, tier0, compiled) in cases {
+        let text = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n\
+             Init == y = 2 /\\ {init}\nNext == UNCHANGED y /\\ {next}\n====\n"
+        );
+        let (tla, cfg) = write_spec(dir.path(), name, &text, "INIT Init\nNEXT Next\n");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(&tla, &cfg, backend, &limit);
+            let at = format!("{name} {backend}: {v}");
+            let tier0_runs = backend == AUTO_COLD || backend == "interp";
+            let end = if tier0_runs {
+                tier0
+            } else {
+                compiled.unwrap_or(Stop("unsupported"))
+            };
+            match end {
+                Pass(distinct, generated) => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(v["result"], "ok", "{at}");
+                    let (d, g, _) = counts(&v);
+                    assert_eq!((d, g), (distinct, generated), "{at}");
+                }
+                Error(distinct, generated) => {
+                    assert_eq!(code, Some(75), "{at}");
+                    let (d, g, _) = stopped_counts(&v);
+                    assert_eq!((d, g), (distinct, generated), "{at}");
+                }
+                Stop(reason) => {
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert_eq!(v["error"]["reason"], reason, "{at}");
+                    assert!(v["stats"].is_null(), "{at}");
+                    assert!(v["violation"].is_null(), "{at}");
+                }
+            }
+        }
     }
 }

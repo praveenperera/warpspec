@@ -29,11 +29,16 @@ use warpspec_sema::evaluation::{
 };
 use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId};
 use warpspec_sema::plan::ResolvedProgram;
-use warpspec_value::canon::{CanonValue, CheckError, Decline, Name, Node, OpError, Tree, ops};
+use warpspec_value::canon::{
+    CanonValue, CheckError, Decline, Lockstep, Name, Node, OpError, RankedFields, Tree, WalkEnd,
+    ops,
+};
 use warpspec_value::error::ResourceStop;
 use warpspec_value::integer::Division;
 
 use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Lazy, Val};
+use super::facts::{Listing, SetFacts};
+use super::proof::{Operation, Unproven};
 use crate::pipeline::types::EffectSummary;
 
 /// Members a set the analysis builds one by one may have; a larger interval is kept as a set
@@ -55,6 +60,9 @@ pub(crate) enum Halt {
     Effect { expr: ExprId, why: String },
     /// A limit of the engine stopped a value the analysis builds, which TLC would build
     Resource { expr: ExprId, stop: ResourceStop },
+    /// Nothing proves TLC does an operation here within `-maxSetSize`, or in the form the
+    /// compiled value assumes ([`super::proof::require`])
+    Unproven { expr: ExprId, why: Unproven },
 }
 
 /// A step of the analysis, or why it stops
@@ -77,6 +85,18 @@ pub(crate) fn too_large<T>(at: &Expr, what: &'static str, size: usize) -> R<T> {
             size: u64::try_from(size).unwrap_or(u64::MAX),
         },
     })
+}
+
+/// Requires the proof [`super::proof::require`] gives that TLC does `op` with a value held as
+/// `facts` say, or stops at `at`
+pub(crate) fn proven(
+    at: &Expr,
+    op: Operation,
+    facts: Option<&SetFacts>,
+    max_set_size: u64,
+) -> R<()> {
+    super::proof::require(op, facts, max_set_size)
+        .map_err(|why| Halt::Unproven { expr: at.id(), why })
 }
 
 pub(crate) fn identity<T>(at: &Expr, why: impl Into<String>) -> R<T> {
@@ -110,8 +130,8 @@ impl Summary {
 /// What one local slot holds
 #[derive(Clone)]
 pub(crate) enum Binding<'p> {
-    /// A bound variable's value, computed when it was bound
-    Val(Val),
+    /// A bound variable's value, computed when it was bound, held as the facts say
+    Val(Val, SetFacts),
     /// An operator argument, evaluated where it is used, in its caller's frames and the
     /// state of the use
     Deferred { e: &'p Expr, env: Env<'p> },
@@ -138,7 +158,7 @@ pub(crate) enum Closure<'p> {
 /// the one value TLC computes
 #[derive(Clone)]
 pub(crate) enum Memo {
-    Ret(Val, EffectSummary, SetForm),
+    Ret(Val, EffectSummary, SetFacts),
     Fault(ExprId, EffectSummary),
 }
 
@@ -195,7 +215,15 @@ impl<'p> Env<'p> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Slot {
     Unassigned,
-    Assigned(Val),
+    /// Holding this value, held as the facts say
+    Assigned(Val, SetFacts),
+}
+
+/// The slots of a state whose every variable holds a value, held as its facts say
+fn slots(st: Vec<(Val, SetFacts)>) -> Vec<Slot> {
+    st.into_iter()
+        .map(|(v, facts)| Slot::Assigned(v, facts))
+        .collect()
 }
 
 /// Which variables an `x = e` or `x \in S` assigns
@@ -236,12 +264,12 @@ impl<'p> Cx<'p> {
         }
     }
 
-    /// Evaluating `Next` from the state `pre`
-    pub fn next(pre: Vec<Val>) -> Self {
+    /// Evaluating `Next` from the state `pre`, each value held as its facts say
+    pub fn next(pre: Vec<(Val, SetFacts)>) -> Self {
         let n = pre.len();
         Cx {
             env: Env::default(),
-            cur: Rc::new(pre.into_iter().map(Slot::Assigned).collect()),
+            cur: Rc::new(slots(pre)),
             next: Some(Rc::new(vec![Slot::Unassigned; n])),
             target: Target::Next,
             primed: false,
@@ -249,11 +277,12 @@ impl<'p> Cx<'p> {
         }
     }
 
-    /// Evaluating a state predicate or value on the state `st`
-    pub fn state(st: Vec<Val>) -> Self {
+    /// Evaluating a state predicate or value on the state `st`, each value held as its facts
+    /// say
+    pub fn state(st: Vec<(Val, SetFacts)>) -> Self {
         Cx {
             env: Env::default(),
-            cur: Rc::new(st.into_iter().map(Slot::Assigned).collect()),
+            cur: Rc::new(slots(st)),
             next: None,
             target: Target::Neither,
             primed: false,
@@ -261,12 +290,13 @@ impl<'p> Cx<'p> {
         }
     }
 
-    /// Evaluating an action predicate on the step from `pre` to `post`
-    pub fn step(pre: Vec<Val>, post: Vec<Val>) -> Self {
+    /// Evaluating an action predicate on the step from `pre` to `post`, each value held as its
+    /// facts say
+    pub fn step(pre: Vec<(Val, SetFacts)>, post: Vec<(Val, SetFacts)>) -> Self {
         Cx {
             env: Env::default(),
-            cur: Rc::new(pre.into_iter().map(Slot::Assigned).collect()),
-            next: Some(Rc::new(post.into_iter().map(Slot::Assigned).collect())),
+            cur: Rc::new(slots(pre)),
+            next: Some(Rc::new(slots(post))),
             target: Target::Neither,
             primed: false,
             effects: EffectSummary::default(),
@@ -288,7 +318,7 @@ impl<'p> Cx<'p> {
             Target::Next => (Walk::Next(after), self.next.as_ref().expect("next slots")),
             Target::Neither => return Entry::Value,
         };
-        walk.entry(slots, |s| matches!(s, Slot::Assigned(_)))
+        walk.entry(slots, |s| matches!(s, Slot::Assigned(..)))
     }
 
     /// What `x = e` or `x' = e` assigns here
@@ -337,6 +367,23 @@ impl<'p> Cx<'p> {
         }
     }
 
+    /// How each variable of the assigned state of `target` is held, or none where a variable
+    /// is left unassigned
+    pub fn assigned_facts(&self) -> Option<Vec<SetFacts>> {
+        let slots = match self.target {
+            Target::Init => &self.cur,
+            Target::Next => self.next.as_ref()?,
+            Target::Neither => return None,
+        };
+        slots
+            .iter()
+            .map(|s| match s {
+                Slot::Assigned(_, facts) => Some(*facts),
+                Slot::Unassigned => None,
+            })
+            .collect()
+    }
+
     /// The assigned state of `target`, or none where a variable is left unassigned
     pub fn assigned(&self) -> Option<Vec<Val>> {
         let slots = match self.target {
@@ -347,7 +394,7 @@ impl<'p> Cx<'p> {
         slots
             .iter()
             .map(|s| match s {
-                Slot::Assigned(v) => Some(v.clone()),
+                Slot::Assigned(v, _) => Some(v.clone()),
                 Slot::Unassigned => None,
             })
             .collect()
@@ -374,17 +421,10 @@ impl<'p> Cx<'p> {
 
 // ---- flows ----
 
-/// Canonicalization alone cannot distinguish an enumeration from a lazy set such as SUBSET
-#[derive(Clone, Copy)]
-pub(crate) enum SetForm {
-    Unknown,
-    Reducible,
-}
-
 /// One way an evaluation step may end
 enum Outcome<'p, T> {
-    /// It succeeds with this value, on this path
-    Return(T, Cx<'p>, SetForm),
+    /// It succeeds with this value, on this path, held as its facts say
+    Return(T, Cx<'p>, SetFacts),
     /// TLC stops with an error at this expression, after these effects
     Fault(ExprId, EffectSummary),
     /// An action's guard is false on this path, after these effects
@@ -396,8 +436,9 @@ enum Outcome<'p, T> {
 pub(crate) struct Flow<'p, T>(Vec<Outcome<'p, T>>);
 
 impl<'p, T> Flow<'p, T> {
+    /// One success nothing more is known of
     fn ret(v: T, cx: Cx<'p>) -> Self {
-        Flow(vec![Outcome::Return(v, cx, SetForm::Unknown)])
+        Flow(vec![Outcome::Return(v, cx, SetFacts::UNKNOWN)])
     }
 
     fn fault(at: &Expr, cx: &Cx<'p>) -> Self {
@@ -425,15 +466,40 @@ impl<'p, T> Flow<'p, T> {
 
     /// Continues every returning path with `f`; faults and pruned paths end as they are
     pub fn bind<U>(self, mut f: impl FnMut(T, Cx<'p>) -> R<Flow<'p, U>>) -> R<Flow<'p, U>> {
+        self.bind_with(|v, _, cx| f(v, cx))
+    }
+
+    /// [`Flow::bind`], `f` reading how each path's value is held as well
+    pub fn bind_with<U>(
+        self,
+        mut f: impl FnMut(T, SetFacts, Cx<'p>) -> R<Flow<'p, U>>,
+    ) -> R<Flow<'p, U>> {
         let mut out = Flow::empty();
         for o in self.0 {
             match o {
-                Outcome::Return(v, cx, _) => out.0.extend(f(v, cx)?.0),
+                Outcome::Return(v, cx, facts) => out.0.extend(f(v, facts, cx)?.0),
                 Outcome::Fault(e, fx) => out.push(Outcome::Fault(e, fx)),
                 Outcome::Prune(fx) => out.push(Outcome::Prune(fx)),
             }
         }
         Ok(out)
+    }
+
+    /// The same outcomes, each success held as `f` says of its value
+    pub fn with_facts(self, f: impl Fn(&T) -> SetFacts) -> Self {
+        Flow(
+            self.0
+                .into_iter()
+                .map(|o| match o {
+                    Outcome::Return(v, cx, _) => {
+                        let facts = f(&v);
+                        Outcome::Return(v, cx, facts)
+                    }
+                    Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
+                    Outcome::Prune(fx) => Outcome::Prune(fx),
+                })
+                .collect(),
+        )
     }
 
     /// What the step may do
@@ -466,13 +532,18 @@ impl<'p, T> Flow<'p, T> {
         )
     }
 
-    /// The same outcomes, each success carrying `f` of its value
+    /// The same outcomes, each success carrying `f` of its value and the facts it had
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Flow<'p, U> {
+        self.map_with(|v, _| f(v))
+    }
+
+    /// [`Flow::map`], `f` reading how each path's value is held as well
+    pub fn map_with<U>(self, mut f: impl FnMut(T, SetFacts) -> U) -> Flow<'p, U> {
         Flow(
             self.0
                 .into_iter()
                 .map(|o| match o {
-                    Outcome::Return(v, cx, _) => Outcome::Return(f(v), cx, SetForm::Unknown),
+                    Outcome::Return(v, cx, facts) => Outcome::Return(f(v, facts), cx, facts),
                     Outcome::Fault(e, fx) => Outcome::Fault(e, fx),
                     Outcome::Prune(fx) => Outcome::Prune(fx),
                 })
@@ -522,6 +593,48 @@ impl<'p, T> Flow<'p, T> {
 }
 
 impl<'p> Flow<'p, Val> {
+    /// One success with the value `v`, of which only what its kind says is known: a scalar
+    /// holds no set, and of any other value nothing is known
+    fn val(v: Val, cx: Cx<'p>) -> Self {
+        let facts = SetFacts::plain(&v);
+        Flow(vec![Outcome::Return(v, cx, facts)])
+    }
+
+    /// How every successful path holds its set, joined, none where no path returns a set
+    pub fn set_facts(&self) -> Option<SetFacts> {
+        self.0
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Return(v, _, facts) if super::facts::is_set(v) => Some(facts.settle(v)),
+                Outcome::Return(..) | Outcome::Fault(..) | Outcome::Prune(_) => None,
+            })
+            .reduce(|a, b| a.join(&b))
+    }
+
+    /// Whether some successful path's value is or holds a set TLC lists in an order of its own
+    /// ([`SetFacts::holds_unordered`]), none where no path returns
+    pub fn holds_unordered(&self) -> Option<bool> {
+        self.0
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Return(v, _, facts) => Some(facts.settle(v).holds_unordered(v)),
+                Outcome::Fault(..) | Outcome::Prune(_) => None,
+            })
+            .reduce(|a, b| a || b)
+    }
+
+    /// Every successful path's value as a part of a set, record, tuple or function built
+    /// from it ([`SetFacts::element`]), none for a value that holds no set
+    pub fn elements(&self) -> Vec<SetFacts> {
+        self.0
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Return(v, _, facts) => facts.element(v),
+                Outcome::Fault(..) | Outcome::Prune(_) => None,
+            })
+            .collect()
+    }
+
     /// The largest bounded result a sequence expression can produce
     pub fn sequence_room(&self) -> u32 {
         self.0
@@ -539,31 +652,22 @@ impl<'p> Flow<'p, Val> {
         Constructor::of(
             false,
             self.0.iter().filter_map(|o| match o {
-                Outcome::Return(_, _, form) => Some(matches!(form, SetForm::Reducible)),
+                Outcome::Return(_, _, facts) => Some(facts.class.reduces() == Some(true)),
                 Outcome::Fault(..) | Outcome::Prune(_) => None,
             }),
         )
         .builds(FunctionTarget::Reduce)
     }
 
-    /// Only producers of TLC enumerations and intervals can supply this evidence
-    fn reducible(mut self) -> Self {
-        for outcome in &mut self.0 {
-            if let Outcome::Return(_, _, form) = outcome {
-                *form = SetForm::Reducible;
-            }
-        }
-        self
-    }
-
     /// A target can be built only if every returning path proves the same reduction
     pub fn constructor_domain(self, at: &Expr, target: FunctionTarget) -> R<Self> {
         for outcome in &self.0 {
-            if let Outcome::Return(v, _, form) = outcome {
-                let reducible = match form {
-                    SetForm::Reducible => true,
-                    SetForm::Unknown if matches!(v, Val::Lazy(_)) => false,
-                    SetForm::Unknown => return gap(at, "an unknown constructor domain form"),
+            if let Outcome::Return(v, _, facts) = outcome {
+                let reducible = match facts.class.reduces() {
+                    Some(true) => true,
+                    Some(false) => false,
+                    None if matches!(v, Val::Lazy(_)) => false,
+                    None => return gap(at, "an unknown constructor domain form"),
                 };
                 if !Constructor::of(false, [reducible]).builds(target) {
                     return gap(at, "a target with an unbuilt or unproven constructor");
@@ -597,7 +701,9 @@ impl<'p> Flow<'p, Val> {
         self.0
             .iter()
             .filter_map(|o| match o {
-                Outcome::Return(v, cx, form) => Some(Memo::Ret(v.clone(), cx.effects, *form)),
+                Outcome::Return(v, cx, facts) => {
+                    Some(Memo::Ret(v.clone(), cx.effects, facts.settle(v)))
+                }
                 Outcome::Fault(e, fx) => Some(Memo::Fault(*e, *fx)),
                 Outcome::Prune(_) => None,
             })
@@ -609,8 +715,8 @@ impl<'p> Flow<'p, Val> {
         Flow(
             memo.iter()
                 .map(|m| match m {
-                    Memo::Ret(v, fx, form) => {
-                        Outcome::Return(v.clone(), cx.clone().effect(*fx), *form)
+                    Memo::Ret(v, fx, facts) => {
+                        Outcome::Return(v.clone(), cx.clone().effect(*fx), *facts)
                     }
                     Memo::Fault(e, fx) => Outcome::Fault(*e, fx.join(cx.effects)),
                 })
@@ -627,7 +733,7 @@ impl<'p> Flow<'p, ()> {
         for o in self.0 {
             match o {
                 Outcome::Return((), cx, _) => match cx.assigned() {
-                    Some(st) => out.push(Outcome::Return(st, cx, SetForm::Unknown)),
+                    Some(st) => out.push(Outcome::Return(st, cx, SetFacts::UNKNOWN)),
                     None => out.push(Outcome::Fault(at.id(), cx.effects)),
                 },
                 Outcome::Fault(e, fx) => out.push(Outcome::Fault(e, fx)),
@@ -687,6 +793,37 @@ pub(crate) enum Operand<'p, const N: usize> {
 
 /// A value TLC prints as its canonical text, whatever Java class holds it
 pub(crate) struct Renderable(Val);
+
+/// A set whose membership test walks a record product's fields, its parts evaluated: the
+/// value of [`super::MemberShape`]
+#[derive(Clone)]
+pub(crate) enum Tested {
+    /// A record product, its field sets ranked as `SetOfRcdsValue` sorts them
+    Records(RankedFields<Tested>),
+    /// A lazy union's operands, in written order
+    Union(Vec<Tested>),
+    /// `[domain -> range]`, its domain tested whole
+    Functions(Box<Tested>, Box<Tested>),
+    /// `SUBSET base`
+    Subsets(Box<Tested>),
+    /// Any other set, and whether a test of membership in it may enter a powerset, as its
+    /// facts say
+    Whole { set: Val, has_subset: bool },
+}
+
+impl Tested {
+    /// Whether testing membership enters a powerset anywhere, which walks a candidate's
+    /// members in the order TLC lists them ([`SetFacts::has_subset`])
+    pub fn has_subset(&self) -> bool {
+        match self {
+            Tested::Records(fields) => fields.iter().any(|(_, t)| t.has_subset()),
+            Tested::Union(parts) => parts.iter().any(Tested::has_subset),
+            Tested::Functions(domain, range) => domain.has_subset() || range.has_subset(),
+            Tested::Subsets(_) => true,
+            Tested::Whole { has_subset, .. } => *has_subset,
+        }
+    }
+}
 
 // ---- primitives ----
 
@@ -800,7 +937,7 @@ impl<'a> Kit<'a> {
     /// The flow of a canonical operator's result on `cx`
     fn canon<'p>(&self, at: &Expr, r: Result<CanonValue, OpError>, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match r {
-            Ok(v) => Ok(Flow::ret(Val::Canon(v), cx)),
+            Ok(v) => Ok(Flow::val(Val::Canon(v), cx)),
             Err(e) => match op_failed(at, e) {
                 Failed::Fault => Ok(Flow::fault(at, &cx)),
                 Failed::Halt(h) => Err(h),
@@ -818,7 +955,7 @@ impl<'a> Kit<'a> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
         match r {
-            Ok(v) => Ok(Flow::ret(Val::Canon(v), cx)),
+            Ok(v) => Ok(Flow::val(Val::Canon(v), cx)),
             Err(e) => match op_failed(at, e) {
                 Failed::Fault => gap(at, LAZY_OPERAND),
                 Failed::Halt(h) => Err(h),
@@ -827,7 +964,7 @@ impl<'a> Kit<'a> {
     }
 
     fn boolean<'p>(&self, b: bool, cx: Cx<'p>) -> Flow<'p, Val> {
-        Flow::ret(Val::Canon(self.tree.bool(b)), cx)
+        Flow::val(Val::Canon(self.tree.bool(b)), cx)
     }
 
     /// `TRUE`, `FALSE` or both, as a comparison may come out
@@ -873,7 +1010,7 @@ impl<'a> Kit<'a> {
     /// An integer literal
     pub fn int_lit<'p>(&self, _at: &Expr, i: i64, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match i32_of(i) {
-            Some(i) => Ok(Flow::ret(Val::Canon(self.tree.int(i)), cx)),
+            Some(i) => Ok(Flow::val(Val::Canon(self.tree.int(i)), cx)),
             None => Err(Halt::IntegerWidth),
         }
     }
@@ -904,28 +1041,23 @@ impl<'a> Kit<'a> {
 
     /// A string literal
     pub fn str_lit<'p>(&self, at: &Expr, text: &str, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        Ok(Flow::ret(Val::Canon(self.string(at, text)?), cx))
+        Ok(Flow::val(Val::Canon(self.string(at, text)?), cx))
     }
 
-    /// A canonical value startup computed and admitted
-    pub fn startup<'p>(&self, v: &CanonValue, cx: Cx<'p>) -> Flow<'p, Val> {
-        let flow = Flow::ret(Val::Canon(v.clone()), cx);
-        if matches!(v.node(), Node::Set(_)) {
-            flow.reducible()
-        } else {
-            flow
-        }
+    /// A canonical value startup computed and admitted, held as `facts` say
+    pub fn startup<'p>(&self, v: &CanonValue, facts: SetFacts, cx: Cx<'p>) -> Flow<'p, Val> {
+        Flow::val(Val::Canon(v.clone()), cx).with_facts(|_| facts)
     }
 
     /// One of the infinite sets TLC holds unconverted
     pub fn lazy<'p>(&self, l: Lazy, cx: Cx<'p>) -> Flow<'p, Val> {
-        Flow::ret(Val::Lazy(l), cx)
+        Flow::val(Val::Lazy(l), cx).with_facts(|_| SetFacts::infinite(None))
     }
 
     /// `BOOLEAN`
     pub fn booleans<'p>(&self, at: &Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         let s = ops::set(self.tree, vec![self.tree.bool(false), self.tree.bool(true)]);
-        self.canon(at, s, cx).map(Flow::reducible)
+        Ok(self.canon(at, s, cx)?.with_facts(SetFacts::normalized))
     }
 
     /// The `EvalError` TLC raises wherever it evaluates the construct
@@ -933,9 +1065,9 @@ impl<'a> Kit<'a> {
         Flow::fault(at, &cx)
     }
 
-    /// A kept LET value or an evaluated slot read where `cx` is
-    pub fn bound<'p>(&self, v: &Val, cx: Cx<'p>) -> Flow<'p, Val> {
-        Flow::ret(v.clone(), cx)
+    /// A bound value read where `cx` is, held as `facts` say
+    pub fn bound<'p>(&self, v: &Val, facts: SetFacts, cx: Cx<'p>) -> Flow<'p, Val> {
+        Flow::val(v.clone(), cx).with_facts(|_| facts)
     }
 
     // ---- state ----
@@ -943,7 +1075,10 @@ impl<'a> Kit<'a> {
     /// The unprimed variable `v`: TLC's error where `Init` reads it before assigning it
     pub fn read_var<'p>(&self, at: &Expr, v: VarId, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match cx.cur.get(v.index()) {
-            Some(Slot::Assigned(x)) => Ok(Flow::ret(x.clone(), cx)),
+            Some(Slot::Assigned(x, facts)) => {
+                let facts = *facts;
+                Ok(Flow::val(x.clone(), cx).with_facts(|_| facts))
+            }
             Some(Slot::Unassigned) => Ok(Flow::fault(at, &cx)),
             None => gap(at, "a variable outside the state"),
         }
@@ -955,14 +1090,25 @@ impl<'a> Kit<'a> {
             return gap(at, "a primed variable where no next state is defined");
         };
         match next.get(v.index()) {
-            Some(Slot::Assigned(x)) => Ok(Flow::ret(x.clone(), cx)),
+            Some(Slot::Assigned(x, facts)) => {
+                let facts = *facts;
+                Ok(Flow::val(x.clone(), cx).with_facts(|_| facts))
+            }
             Some(Slot::Unassigned) => Ok(Flow::fault(at, &cx)),
             None => gap(at, "a variable outside the state"),
         }
     }
 
-    /// Assigns `v` the value `x` on the path, which must not have assigned it
-    pub fn assign<'p>(&self, at: &Expr, v: VarId, x: Val, mut cx: Cx<'p>) -> R<Flow<'p, ()>> {
+    /// Assigns `v` the value `x`, held as `facts` say, on the path, which must not have
+    /// assigned it
+    pub fn assign<'p>(
+        &self,
+        at: &Expr,
+        v: VarId,
+        x: Val,
+        facts: SetFacts,
+        mut cx: Cx<'p>,
+    ) -> R<Flow<'p, ()>> {
         if let Val::Lazy(_) = x {
             return gap(
                 at,
@@ -979,8 +1125,11 @@ impl<'a> Kit<'a> {
         };
         let slots = Rc::make_mut(slots);
         match slots.get_mut(v.index()) {
-            Some(slot @ Slot::Unassigned) => *slot = Slot::Assigned(x),
-            Some(Slot::Assigned(_)) | None => {
+            Some(slot @ Slot::Unassigned) => {
+                let facts = facts.settle(&x);
+                *slot = Slot::Assigned(x, facts);
+            }
+            Some(Slot::Assigned(..)) | None => {
                 return gap(at, "an assignment to a variable already assigned");
             }
         }
@@ -1190,7 +1339,7 @@ impl<'a> Kit<'a> {
             return Ok(match r {
                 // a singleton on one path can still depend on the runtime state
                 Ok(n) => match i32_of(n) {
-                    Some(n) => Flow::ret(Val::Canon(self.tree.int(n)), cx),
+                    Some(n) => Flow::val(Val::Canon(self.tree.int(n)), cx),
                     // Init has no runtime guard and must distinguish width from a TLC error
                     None if cx.target() == Target::Init => return Err(Halt::IntegerWidth),
                     None => Flow::fault(at, &cx),
@@ -1286,7 +1435,7 @@ impl<'a> Kit<'a> {
                 true => iv,
                 false => Iv::closed(lo, hi),
             };
-            out = out.union(Flow::ret(self.int_val(iv), cx));
+            out = out.union(Flow::val(self.int_val(iv), cx));
         }
         Ok(out)
     }
@@ -1327,12 +1476,10 @@ impl<'a> Kit<'a> {
             let n = (i128::from(hi) - i128::from(lo) + 1).max(0);
             if n <= MEMBER_LIMIT as i128 {
                 let members = (lo..=hi).filter_map(i32_of).map(|i| self.tree.int(i));
-                return self
-                    .canon(at, ops::set(self.tree, members.collect()), cx)
-                    .map(Flow::reducible);
+                return self.canon(at, ops::set(self.tree, members.collect()), cx);
             }
             let card = i64::try_from(n).unwrap_or(i64::MAX);
-            return Ok(Flow::ret(
+            return Ok(Flow::val(
                 Val::Set {
                     card: Iv::closed(card, card),
                     elem: Some(Rc::new(Cover::Int(Iv::closed(lo, hi)))),
@@ -1351,7 +1498,7 @@ impl<'a> Kit<'a> {
             open_hi: false,
         };
         let elem = (lo <= hi).then(|| Rc::new(Cover::Int(Iv::closed(lo, hi))));
-        Ok(Flow::ret(Val::Set { card, elem }, cx))
+        Ok(Flow::val(Val::Set { card, elem }, cx))
     }
 
     // ---- equality and membership ----
@@ -1570,51 +1717,54 @@ impl<'a> Kit<'a> {
             (Lazy::Nat | Lazy::Int | Lazy::Strings, Val::Seq { .. } | Val::Set { .. })
             | (Lazy::Strings, Val::Int(_))
             | (Lazy::SeqOf(_), Val::Int(_) | Val::Set { .. }) => Ok(Flow::fault(at, &cx)),
-            (_, Val::Canon(v)) => {
-                let kind_ok = match (l, v.node()) {
-                    (Lazy::Nat, Node::Int(i)) => Some(i >= 0),
-                    (Lazy::Int, Node::Int(_)) | (Lazy::Strings, Node::Str(_)) => Some(true),
-                    (_, Node::Model(_)) => {
-                        return gap(at, "membership of a model value in an infinite set");
-                    }
-                    (Lazy::SeqOf(s), Node::Seq(xs)) => {
-                        let mut all = true;
-                        for e in xs {
-                            match ops::mem::<_, OpError>(self.tree, e, s) {
-                                Ok(true) => {}
-                                // TLC stops at the first element outside S
-                                Ok(false) => {
-                                    all = false;
-                                    break;
-                                }
-                                Err(err) => match op_failed(at, err) {
-                                    Failed::Fault => return Ok(Flow::fault(at, &cx)),
-                                    Failed::Halt(h) => return Err(h),
-                                },
-                            }
-                        }
-                        Some(all)
-                    }
-                    (Lazy::SeqOf(_), Node::Str(_)) => {
-                        return gap(at, "membership of a string in a set of sequences");
-                    }
-                    (
-                        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_),
-                        Node::Bool(_)
-                        | Node::Int(_)
-                        | Node::Str(_)
-                        | Node::Set(_)
-                        | Node::Seq(_)
-                        | Node::Rec(_)
-                        | Node::Fun(_),
-                    ) => None,
-                };
-                Ok(match kind_ok {
-                    Some(t) => self.boolean(t, cx),
-                    None => Flow::fault(at, &cx),
-                })
-            }
+            (_, Val::Canon(v)) => Ok(match self.lazy_holds(at, l, v)? {
+                Some(t) => self.boolean(t, cx),
+                None => Flow::fault(at, &cx),
+            }),
         }
+    }
+
+    /// Whether the canonical `v` is in the infinite set `l`, none where TLC stops with its
+    /// error; a model value, whose test depends on its type, is a gap
+    fn lazy_holds(&self, at: &Expr, l: &Lazy, v: &CanonValue) -> R<Option<bool>> {
+        Ok(match (l, v.node()) {
+            (Lazy::Nat, Node::Int(i)) => Some(i >= 0),
+            (Lazy::Int, Node::Int(_)) | (Lazy::Strings, Node::Str(_)) => Some(true),
+            (_, Node::Model(_)) => {
+                return gap(at, "membership of a model value in an infinite set");
+            }
+            (Lazy::SeqOf(s), Node::Seq(xs)) => {
+                let mut all = true;
+                for e in xs {
+                    match ops::mem::<_, OpError>(self.tree, e, s) {
+                        Ok(true) => {}
+                        // TLC stops at the first element outside S
+                        Ok(false) => {
+                            all = false;
+                            break;
+                        }
+                        Err(err) => match op_failed(at, err) {
+                            Failed::Fault => return Ok(None),
+                            Failed::Halt(h) => return Err(h),
+                        },
+                    }
+                }
+                Some(all)
+            }
+            (Lazy::SeqOf(_), Node::Str(_)) => {
+                return gap(at, "membership of a string in a set of sequences");
+            }
+            (
+                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_),
+            ) => None,
+        })
     }
 
     // ---- sets ----
@@ -1635,7 +1785,6 @@ impl<'a> Kit<'a> {
             }
         }
         self.canon(at, ops::set(self.tree, canon), cx)
-            .map(Flow::reducible)
     }
 
     /// A set of some abstract members, known by its size
@@ -1655,7 +1804,7 @@ impl<'a> Kit<'a> {
             });
         }
         let n = i64::try_from(xs.len()).unwrap_or(i64::MAX);
-        Ok(Flow::ret(
+        Ok(Flow::val(
             Val::Set {
                 card: Iv::closed(n.min(1), n),
                 elem: elem.map(Rc::new),
@@ -1720,7 +1869,7 @@ impl<'a> Kit<'a> {
                         (card, ea)
                     }
                 };
-                Ok(Flow::ret(
+                Ok(Flow::val(
                     Val::Set {
                         card,
                         elem: elem.map(Rc::new),
@@ -1753,17 +1902,281 @@ impl<'a> Kit<'a> {
         }
     }
 
-    /// `a \subseteq b`, which TLC answers by enumerating `a`
-    pub fn subseteq<'p>(&self, at: &Expr, a: &Val, b: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        match (a, b) {
-            (Val::Canon(x), Val::Canon(y)) => {
-                match ops::is_subseteq::<_, OpError>(self.tree, x, y) {
-                    Ok(t) => Ok(self.boolean(t, cx)),
+    /// The fields of a record product, each name ranked as TLC interned it
+    pub fn ranked<T>(&self, at: &Expr, fields: Vec<(&str, T)>) -> R<RankedFields<T>> {
+        let mut named = Vec::with_capacity(fields.len());
+        for (n, v) in fields {
+            named.push((self.field_name(at, n)?, v));
+        }
+        RankedFields::new(named).map_err(|e| Halt::Gap {
+            expr: at.id(),
+            why: format!("record product fields TLC cannot rank: {e:?}"),
+        })
+    }
+
+    /// `x \in s` for a set whose test walks a record product's fields
+    pub fn shape_member<'p>(&self, at: &Expr, x: &Val, s: &Tested, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        let x = Self::exact(at, x)?;
+        Ok(match self.holds(at, &x, s)? {
+            Some(t) => self.boolean(t, cx),
+            None => Flow::fault(at, &cx),
+        })
+    }
+
+    /// `x \in SUBSET base` as `SubsetValue.member` tests it: each member of `x`, listed as
+    /// `listing` says, until the first outside `base`; TLC's error for a value that is no set
+    pub fn powerset_member<'p>(
+        &self,
+        at: &Expr,
+        x: &Val,
+        listing: Listing,
+        base: &Tested,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let exact = Self::exact(at, x)?;
+        match exact.node() {
+            Node::Set(_) => self.shape_subset(at, x, listing, base, cx),
+            Node::Bool(_)
+            | Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => Ok(Flow::fault(at, &cx)),
+        }
+    }
+
+    /// `xs \subseteq s` for a set tested by its parts: each member of `xs`, listed as
+    /// `listing` says, until the first outside `s`
+    pub fn shape_subset<'p>(
+        &self,
+        at: &Expr,
+        xs: &Val,
+        listing: Listing,
+        s: &Tested,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let xs = Self::exact(at, xs)?;
+        let Node::Set(xs) = xs.node() else {
+            return gap(at, LAZY_OPERAND);
+        };
+        self.walked(at, listing, xs.iter().map(|x| self.holds(at, x, s)), cx)
+    }
+
+    /// The answer of `EnumerableValue.isSubsetEq`, which tests each member of the left set
+    /// (`tests`, none where the test fails with TLC's error) in the order it lists them and
+    /// stops at the first outside. A set listed canonically is walked in that order; one
+    /// listed in an order of its own gives the same answer only where no member outside the
+    /// right set sits beside one whose test fails, since that order decides which comes first
+    fn walked<'p>(
+        &self,
+        at: &Expr,
+        listing: Listing,
+        tests: impl Iterator<Item = R<Option<bool>>>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let (mut outside, mut fails) = (false, false);
+        for t in tests {
+            match (t?, listing) {
+                (Some(true), _) => {}
+                (Some(false), Listing::Canonical) => return Ok(self.boolean(false, cx)),
+                (None, Listing::Canonical) => return Ok(Flow::fault(at, &cx)),
+                (Some(false), Listing::Unordered) => outside = true,
+                (None, Listing::Unordered) => fails = true,
+            }
+        }
+        match (outside, fails) {
+            (true, true) => identity(
+                at,
+                "a subset test of a set TLC lists in an order of its own, where a member \
+                 outside the right set and one whose test fails race",
+            ),
+            (true, false) => Ok(self.boolean(false, cx)),
+            (false, true) => Ok(Flow::fault(at, &cx)),
+            (false, false) => Ok(self.boolean(true, cx)),
+        }
+    }
+
+    /// One canonical operator's test, none where it fails with TLC's error
+    fn tested(&self, at: &Expr, r: Result<bool, OpError>) -> R<Option<bool>> {
+        match r {
+            Ok(t) => Ok(Some(t)),
+            Err(e) => match op_failed(at, e) {
+                Failed::Fault => Ok(None),
+                Failed::Halt(h) => Err(h),
+            },
+        }
+    }
+
+    /// Whether `x` is in `s` as TLC's classes test it, none where TLC stops with its error
+    fn holds(&self, at: &Expr, x: &CanonValue, s: &Tested) -> R<Option<bool>> {
+        match s {
+            Tested::Whole {
+                set: Val::Canon(set),
+                ..
+            } => match set.node() {
+                Node::Set(_) => match ops::mem::<_, OpError>(self.tree, x, set) {
+                    Ok(t) => Ok(Some(t)),
                     Err(e) => match op_failed(at, e) {
-                        Failed::Fault => Ok(Flow::fault(at, &cx)),
+                        Failed::Fault => Ok(None),
                         Failed::Halt(h) => Err(h),
                     },
+                },
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => Ok(None),
+            },
+            Tested::Whole {
+                set: Val::Lazy(l), ..
+            } => self.lazy_holds(at, l, x),
+            Tested::Whole {
+                set: Val::Int(_) | Val::Seq { .. } | Val::Set { .. },
+                ..
+            } => gap(at, "a membership test in a set not held exactly"),
+            Tested::Records(product) => {
+                // TLC converts a function or tuple to a record before it walks the fields
+                let Node::Rec(fields) = x.node() else {
+                    return gap(at, "a record product test of a value that is no record");
+                };
+                let candidate =
+                    RankedFields::new(fields.iter().map(|(n, v)| (n.clone(), v.clone())).collect())
+                        .map_err(|e| Halt::Gap {
+                            expr: at.id(),
+                            why: format!("a record TLC cannot rank: {e:?}"),
+                        })?;
+                let walk = product.lockstep(&candidate).map_err(|e| Halt::Gap {
+                    expr: at.id(),
+                    why: format!("a record product test TLC cannot rank: {e:?}"),
+                })?;
+                match walk {
+                    Lockstep::Lengths => Ok(Some(false)),
+                    Lockstep::Walk { prefix, end } => {
+                        for pair in prefix {
+                            match self.holds(at, pair.have, pair.want)? {
+                                Some(true) => {}
+                                other => return Ok(other),
+                            }
+                        }
+                        Ok(Some(end == WalkEnd::Matched))
+                    }
                 }
+            }
+            Tested::Union(parts) => {
+                for p in parts {
+                    match self.holds(at, x, p)? {
+                        Some(false) => {}
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Some(false))
+            }
+            Tested::Functions(domain, range) => {
+                let Tested::Whole {
+                    set: Val::Canon(domain),
+                    ..
+                } = &**domain
+                else {
+                    return gap(at, "a function set over a domain not held exactly");
+                };
+                let graph: Vec<(CanonValue, CanonValue)> = match x.node() {
+                    Node::Fun(kv) => kv.to_vec(),
+                    Node::Rec(kv) => {
+                        let mut g = Vec::with_capacity(kv.len());
+                        for (n, v) in kv {
+                            g.push((
+                                self.tree.str(n.clone()).map_err(|d| decline(at, d))?,
+                                v.clone(),
+                            ));
+                        }
+                        g
+                    }
+                    Node::Seq(xs) => xs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            (
+                                self.tree.int(i32::try_from(i + 1).unwrap_or(i32::MAX)),
+                                v.clone(),
+                            )
+                        })
+                        .collect(),
+                    Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => {
+                        return gap(at, "a function set test of a value that is no function");
+                    }
+                };
+                // TLC asks one side or the other whether the domains are equal, by their classes
+                let have = ops::domain::<_, OpError>(self.tree, x).map_err(|_| Halt::Gap {
+                    expr: at.id(),
+                    why: "the domain of a function".into(),
+                })?;
+                match self.tree.eq(&have, domain) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Some(false)),
+                    Err(_) => return identity(at, "a function set's domain compared by class"),
+                }
+                for (_, v) in &graph {
+                    match self.holds(at, v, range)? {
+                        Some(true) => {}
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Some(true))
+            }
+            Tested::Subsets(base) => {
+                let Node::Set(xs) = x.node() else {
+                    return Ok(None);
+                };
+                for m in xs {
+                    match self.holds(at, m, base)? {
+                        Some(true) => {}
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Some(true))
+            }
+        }
+    }
+
+    /// `a \subseteq b`, which TLC answers by enumerating `a`, listed as `listing` says
+    pub fn subseteq<'p>(
+        &self,
+        at: &Expr,
+        a: &Val,
+        listing: Listing,
+        b: &Val,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        match (a, b) {
+            (Val::Canon(x), Val::Canon(y)) => {
+                // a left set listed in an order of its own is tested one member at a time
+                if listing == Listing::Unordered
+                    && let Node::Set(xs) = x.node()
+                    && !xs.is_empty()
+                {
+                    let tests = xs
+                        .iter()
+                        .map(|m| self.tested(at, ops::mem::<_, OpError>(self.tree, m, y)));
+                    return self.walked(at, listing, tests, cx);
+                }
+                let t = ops::is_subseteq::<_, OpError>(self.tree, x, y);
+                match self.tested(at, t)? {
+                    Some(t) => Ok(self.boolean(t, cx)),
+                    None => Ok(Flow::fault(at, &cx)),
+                }
+            }
+            (Val::Canon(_) | Val::Set { .. }, Val::Set { .. } | Val::Canon(_)) => {
+                let (Some((ca, ea)), Some((cb, eb))) = (self.set_shape(a), self.set_shape(b))
+                else {
+                    return gap(at, "a subset test on a non-set");
+                };
+                if let (Some(x), Some(y)) = (ea, eb) {
+                    self.covers_comparable(at, &x, &y)?;
+                }
+                Ok(self.either(ca.min() <= cb.max(), ca.max() > 0, cx))
             }
             (Val::Canon(_) | Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_), _) => {
                 gap(
@@ -1808,7 +2221,7 @@ impl<'a> Kit<'a> {
             (SetUnary::Domain, Val::Seq { len, .. }) => {
                 let top = len.max();
                 let elem = (top >= 1).then(|| Rc::new(Cover::Int(Iv::closed(1, top))));
-                Ok(Flow::ret(Val::Set { card: *len, elem }, cx))
+                Ok(Flow::val(Val::Set { card: *len, elem }, cx))
             }
             (SetUnary::Subset | SetUnary::Union | SetUnary::Domain, Val::Lazy(_)) => {
                 gap(at, "an operator on a set TLC holds unconverted")
@@ -1849,7 +2262,7 @@ impl<'a> Kit<'a> {
                         open_lo: false,
                         open_hi: card.open_hi,
                     };
-                    out = out.union(Flow::ret(self.int_val(iv), cx));
+                    out = out.union(Flow::val(self.int_val(iv), cx));
                 }
                 Ok(out)
             }
@@ -1994,9 +2407,9 @@ impl<'a> Kit<'a> {
         match s {
             AsSequence::Exact(xs) => {
                 let n = i32::try_from(xs.len()).unwrap_or(i32::MAX);
-                Flow::ret(Val::Canon(self.tree.int(n)), cx)
+                Flow::val(Val::Canon(self.tree.int(n)), cx)
             }
-            AsSequence::Abstract { len, .. } => Flow::ret(self.int_val(*len), cx),
+            AsSequence::Abstract { len, .. } => Flow::val(self.int_val(*len), cx),
         }
     }
 
@@ -2007,7 +2420,7 @@ impl<'a> Kit<'a> {
         };
         let mut out = Flow::empty();
         for v in e.choices() {
-            out = out.union(Flow::ret(v, cx.clone()));
+            out = out.union(Flow::val(v, cx.clone()));
         }
         Ok(out)
     }
@@ -2016,7 +2429,7 @@ impl<'a> Kit<'a> {
     pub fn head<'p>(&self, at: &Expr, s: &AsSequence, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match s {
             AsSequence::Exact(xs) => match xs.first() {
-                Some(x) => Ok(Flow::ret(Val::Canon(x.clone()), cx)),
+                Some(x) => Ok(Flow::val(Val::Canon(x.clone()), cx)),
                 None => Ok(Flow::fault(at, &cx)),
             },
             AsSequence::Abstract { len, elem } => {
@@ -2051,7 +2464,7 @@ impl<'a> Kit<'a> {
                         open_lo: false,
                         open_hi: len.open_hi,
                     };
-                    out = out.union(Flow::ret(
+                    out = out.union(Flow::val(
                         Val::Seq {
                             len,
                             elem: elem.clone(),
@@ -2079,7 +2492,7 @@ impl<'a> Kit<'a> {
                 None => c,
             });
         }
-        Ok(Flow::ret(
+        Ok(Flow::val(
             Val::Seq {
                 len,
                 elem: elem.map(Rc::new),
@@ -2386,12 +2799,31 @@ impl<'a> Kit<'a> {
         self.canon(at, ops::single(self.tree, k, v), cx)
     }
 
-    /// `f @@ g`
-    pub fn at_at<'p>(&self, at: &Expr, f: &Val, g: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+    /// `f @@ g`, which TLC builds in vectors it grows to the merged domain's size, even where
+    /// one function is empty
+    pub fn at_at<'p>(
+        &self,
+        at: &Expr,
+        f: &Val,
+        g: &Val,
+        max_set_size: u64,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
         let (Val::Canon(f), Val::Canon(g)) = (f, g) else {
             return gap(at, "@@ of values not held exactly");
         };
-        self.canon(at, ops::merge_fcn(self.tree, f, g), cx)
+        let merged = ops::merge_fcn(self.tree, f, g);
+        if let Ok(m) = &merged {
+            let Ok(dom) = ops::domain::<_, OpError>(self.tree, m) else {
+                return gap(at, "@@ of a value with no domain");
+            };
+            let Node::Set(keys) = dom.node() else {
+                return gap(at, "@@ of a value whose domain is no set");
+            };
+            let keys = keys.len();
+            proven(at, Operation::Grow(keys as u64), None, max_set_size)?;
+        }
+        self.canon(at, merged, cx)
     }
 
     /// The value at `key` of the canonical function `f`, as EXCEPT selects it: none where the
@@ -2562,7 +2994,7 @@ impl<'a> Kit<'a> {
             false => Flow::empty(),
         };
         for m in chosen {
-            out = out.union(Flow::ret(Val::Canon(m), cx.clone()));
+            out = out.union(Flow::val(Val::Canon(m), cx.clone()));
         }
         out
     }
@@ -2619,7 +3051,7 @@ impl<'a> Kit<'a> {
     /// `Print(out, val)`: prints both and returns `val`
     pub fn print<'p>(&self, out: Renderable, val: Renderable, cx: Cx<'p>) -> Flow<'p, Val> {
         let _shown = out.0;
-        Flow::ret(
+        Flow::val(
             val.0,
             cx.effect(EffectSummary {
                 prints: true,
@@ -2711,7 +3143,8 @@ impl<'a> Kit<'a> {
     pub fn seq_set<'p>(&self, at: &Expr, s: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match s {
             Val::Canon(c) => match c.node() {
-                Node::Set(_) => Ok(Flow::ret(Val::Lazy(Lazy::SeqOf(c.clone())), cx)),
+                Node::Set(_) => Ok(Flow::val(Val::Lazy(Lazy::SeqOf(c.clone())), cx)
+                    .with_facts(|_| SetFacts::infinite(None))),
                 Node::Bool(_)
                 | Node::Int(_)
                 | Node::Str(_)
@@ -2726,9 +3159,17 @@ impl<'a> Kit<'a> {
         }
     }
 
-    /// `x' \in S` (or `x \in S` in `Init`): one path assigning each member TLC may pick, and
-    /// none from the empty set; TLC's error where `S` is no set
-    pub fn assign_in<'p>(&self, at: &Expr, v: VarId, s: &Val, cx: Cx<'p>) -> R<Flow<'p, ()>> {
+    /// `x' \in S` (or `x \in S` in `Init`): one path assigning each member TLC may pick, held
+    /// as `facts` say (a member of `S` as `S` holds it, until the step ends), and none from
+    /// the empty set; TLC's error where `S` is no set
+    pub fn assign_in<'p>(
+        &self,
+        at: &Expr,
+        v: VarId,
+        s: &Val,
+        facts: SetFacts,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, ()>> {
         let picks: Vec<Val> = match s {
             Val::Canon(c) => match c.node() {
                 Node::Set(ms) => ms.iter().cloned().map(Val::Canon).collect(),
@@ -2747,7 +3188,7 @@ impl<'a> Kit<'a> {
                 };
                 if let Some(e) = elem {
                     for pick in e.choices() {
-                        out = out.union(self.assign(at, v, pick, cx.clone())?);
+                        out = out.union(self.assign(at, v, pick, facts, cx.clone())?);
                     }
                 }
                 return Ok(out);
@@ -2760,7 +3201,7 @@ impl<'a> Kit<'a> {
         }
         let mut out = Flow::empty();
         for pick in picks {
-            out = out.union(self.assign(at, v, pick, cx.clone())?);
+            out = out.union(self.assign(at, v, pick, facts, cx.clone())?);
         }
         Ok(out)
     }

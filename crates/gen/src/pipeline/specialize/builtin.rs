@@ -19,10 +19,13 @@ use warpspec_value::{Fault, FaultClass};
 
 use super::env::Env;
 use super::value::all_static;
+use crate::pipeline::analysis::{Listing, member_shape};
+
 use super::{
     Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
+use crate::pipeline::core_ir::{SetOp, SetSource};
 use crate::pipeline::types::{DeclineReason, EffectGrant};
 
 impl<'a> Spec<'a> {
@@ -46,6 +49,29 @@ impl<'a> Spec<'a> {
         };
         if args.len() != arity {
             return unsupported(format!("{b:?} applied to {} arguments", args.len()));
+        }
+        // a subset test against a set membership tests by its definition, or of a set TLC
+        // lists in an order of its own, walks the left set's members one at a time in TLC's
+        // order
+        if let (B::Subseteq, [left, right]) = (b, args) {
+            let shape = member_shape(self.input, right, env.clone());
+            if matches!(
+                right.kind,
+                warpspec_sema::hir::ExprKind::Builtin(B::Range, _)
+            ) || shape.walks_fields()
+                || self.tests_subsets(&shape)
+                || self.set_facts(left).listing != Listing::Canonical
+            {
+                return self.subset_of(left, right, env, st, id);
+            }
+        }
+        // `\cap` tests either operand's members in the other and `\` its left operand's in
+        // its right, canonically
+        if let (B::Intersect | B::SetMinus, [left, right]) = (b, args) {
+            let (l, r) = (self.set_facts(left), self.set_facts(right));
+            if l.tests_unordered_in(&r) || (b == B::Intersect && r.tests_unordered_in(&l)) {
+                return super::sets::unordered_powerset(id);
+            }
         }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
@@ -79,12 +105,11 @@ impl<'a> Spec<'a> {
                 };
                 // an empty interval has no members; a length past usize is past the cap too
                 let len = (i64::from(hi) - i64::from(lo) + 1).max(0);
-                let n = match usize::try_from(len) {
-                    Ok(n) if n <= super::MAX_UNROLL => n,
+                match usize::try_from(len) {
+                    Ok(n) if n <= super::MAX_UNROLL => {}
                     Ok(n) => return super::too_large("an interval", Some(n), id),
                     Err(_) => return super::too_large("an interval", None, id),
-                };
-                self.set_budget(n)?;
+                }
                 let xs = (lo..=hi).map(|i| self.tree.int(i)).collect();
                 self.op(self.tree.set(xs), FaultCause::EvalError, id)
                     .map(CoreVal::Static)
@@ -94,9 +119,9 @@ impl<'a> Spec<'a> {
                 self.op(self.tree.set(xs), FaultCause::EvalError, id)
                     .map(CoreVal::Static)
             }
-            B::Union => self.set_op(CoreBinOp::SetUnion, arg(0), arg(1), id),
-            B::Intersect => self.set_op(CoreBinOp::SetIntersect, arg(0), arg(1), id),
-            B::SetMinus => self.set_op(CoreBinOp::SetDiff, arg(0), arg(1), id),
+            B::Union => self.set_op(SetOp::Union, arg(0), arg(1), id),
+            B::Intersect => self.set_op(SetOp::Intersect, arg(0), arg(1), id),
+            B::SetMinus => self.set_op(SetOp::Difference, arg(0), arg(1), id),
             B::Subseteq => self.subseteq(arg(0), arg(1), id),
             B::Subset => match arg(0) {
                 CoreVal::Static(s) => {
@@ -104,20 +129,35 @@ impl<'a> Spec<'a> {
                     if let Some(n) = members(&s).map(|m| m.len()).filter(|&n| n > 16) {
                         return super::too_large("SUBSET of a set", Some(n), id);
                     }
+                    self.bounded(id)?;
                     let r = ops::subset::<_, OpError>(self.tree, &s);
                     let r = self.op(r, FaultCause::EvalError, id)?;
-                    let size = self.set_members(&r, id)?.len();
-                    self.set_budget(size)?;
+                    self.built(id)?;
                     Ok(CoreVal::Static(r))
                 }
-                CoreVal::Dynamic(..) => unsupported("the subsets of a set known only at run time"),
+                v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
+                    self.built(id)?;
+                    let sort = Sort::Set(Box::new(sorts::of(&v)));
+                    self.produce(SetSource::Power(v), sort, id)
+                }
+                CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
             },
             B::BigUnion => match arg(0) {
                 CoreVal::Static(s) => {
+                    self.bounded(id)?;
                     let r = ops::big_union::<_, OpError>(self.tree, &s);
-                    self.op(r, FaultCause::EvalError, id).map(CoreVal::Static)
+                    let r = self.op(r, FaultCause::EvalError, id)?;
+                    self.built(id)?;
+                    Ok(CoreVal::Static(r))
                 }
-                CoreVal::Dynamic(..) => unsupported("UNION of a set known only at run time"),
+                v @ CoreVal::Dynamic(_, Sort::Set(_))
+                    if matches!(sorts::elem(&sorts::of(&v)), Sort::Set(_)) =>
+                {
+                    self.built(id)?;
+                    let sort = sorts::elem(&sorts::of(&v));
+                    self.produce(SetSource::Flatten(v), sort, id)
+                }
+                CoreVal::Dynamic(..) => unsupported("UNION of a value other than a set of sets"),
             },
             B::Domain => self.domain(arg(0), id),
             B::Cardinality => match arg(0) {
@@ -385,36 +425,16 @@ impl<'a> Spec<'a> {
         self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static)
     }
 
-    fn set_op(&mut self, op: CoreBinOp, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    fn set_op(&mut self, op: SetOp, a: CoreVal, b: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
+            self.bounded(id)?;
             let r = match op {
-                CoreBinOp::SetUnion => ops::union::<_, OpError>(self.tree, x, y),
-                CoreBinOp::SetIntersect => ops::intersect::<_, OpError>(self.tree, x, y),
-                CoreBinOp::SetDiff => ops::diff::<_, OpError>(self.tree, x, y),
-                CoreBinOp::Eq
-                | CoreBinOp::Ne
-                | CoreBinOp::Lt
-                | CoreBinOp::Le
-                | CoreBinOp::Gt
-                | CoreBinOp::Ge
-                | CoreBinOp::Add
-                | CoreBinOp::Sub
-                | CoreBinOp::Mul
-                | CoreBinOp::Div
-                | CoreBinOp::Mod
-                | CoreBinOp::Pow
-                | CoreBinOp::Range
-                | CoreBinOp::In
-                | CoreBinOp::SubsetEq
-                | CoreBinOp::Append
-                | CoreBinOp::Concat
-                | CoreBinOp::Apply
-                | CoreBinOp::And
-                | CoreBinOp::Or => return unsupported("a set operation of another operator"),
+                SetOp::Union => ops::union::<_, OpError>(self.tree, x, y),
+                SetOp::Intersect => ops::intersect::<_, OpError>(self.tree, x, y),
+                SetOp::Difference => ops::diff::<_, OpError>(self.tree, x, y),
             };
             let r = self.op(r, FaultCause::EvalError, id)?;
-            let size = self.set_members(&r, id)?.len();
-            self.set_budget(size)?;
+            self.built(id)?;
             return Ok(CoreVal::Static(r));
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
@@ -426,10 +446,13 @@ impl<'a> Spec<'a> {
             return Err(Halt::Decline(DeclineReason::IdentitySensitive {
                 op: None,
                 expr: id,
-                why: "a set operation on sets whose members TLC may compare by receiver".into(),
+                why: format!(
+                    "a set operation on {sa:?} and {sb:?} whose members TLC may compare by receiver"
+                ),
             }));
         }
-        Ok(self.b.bind(CoreExpr::Binary(op, a, b), sort))
+        self.built(id)?;
+        self.produce(SetSource::Combine(op, a, b), sort, id)
     }
 
     /// `Head(s)` (`head`) or `Tail(s)`, TLC's error on the empty sequence
@@ -529,9 +552,6 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Range
                 | CoreBinOp::In
                 | CoreBinOp::SubsetEq
-                | CoreBinOp::SetUnion
-                | CoreBinOp::SetIntersect
-                | CoreBinOp::SetDiff
                 | CoreBinOp::Append
                 | CoreBinOp::Concat
                 | CoreBinOp::Apply
@@ -744,6 +764,7 @@ fn holds_set(s: &Sort) -> bool {
         Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,
         Sort::Seq(e) => holds_set(e),
         Sort::Tuple(xs) => xs.iter().any(holds_set),
+        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(holds_set)),
         Sort::Record(fs) => fs.values().any(holds_set),
         Sort::Function { dom, range } => holds_set(dom) || holds_set(range),
     }

@@ -61,6 +61,30 @@ pub fn join(a: &Sort, b: &Sort) -> Sort {
                 .map(|((n, x), y)| (n.clone(), join(x, y)))
                 .collect(),
         ),
+        (Sort::Record(_) | Sort::Variants(_), Sort::Record(_) | Sort::Variants(_)) => {
+            // one row per field-name set, rows on the same names joined field by field, so
+            // the join is the same in either order
+            let mut cases: Vec<BTreeMap<String, Sort>> = Vec::new();
+            for rows in [rows(a), rows(b)] {
+                for row in rows {
+                    match cases.iter_mut().find(|c| c.keys().eq(row.keys())) {
+                        Some(case) => {
+                            for (field, x) in case.iter_mut() {
+                                if let Some(y) = row.get(field) {
+                                    *x = join(x, y);
+                                }
+                            }
+                        }
+                        None => cases.push(row.clone()),
+                    }
+                }
+            }
+            cases.sort_by(|x, y| x.keys().cmp(y.keys()));
+            match <[_; 1]>::try_from(cases) {
+                Ok([row]) => Sort::Record(row),
+                Err(cases) => Sort::Variants(cases),
+            }
+        }
         (Sort::Function { dom: d1, range: r1 }, Sort::Function { dom: d2, range: r2 }) => {
             Sort::Function {
                 dom: Box::new(join(d1, d2)),
@@ -68,6 +92,24 @@ pub fn join(a: &Sort, b: &Sort) -> Sort {
             }
         }
         _ => Sort::Dynamic,
+    }
+}
+
+/// The record rows of a record or variant sort, none for another sort
+fn rows(s: &Sort) -> &[BTreeMap<String, Sort>] {
+    match s {
+        Sort::Variants(rows) => rows,
+        Sort::Record(row) => std::slice::from_ref(row),
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Model
+        | Sort::Set(_)
+        | Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Function { .. }
+        | Sort::Dynamic => &[],
     }
 }
 
@@ -104,6 +146,53 @@ pub fn has_dynamic(s: &Sort) -> bool {
         Sort::Set(e) | Sort::Seq(e) => has_dynamic(e),
         Sort::Tuple(xs) => xs.iter().any(has_dynamic),
         Sort::Record(fs) => fs.values().any(has_dynamic),
+        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(has_dynamic)),
         Sort::Function { dom, range } => has_dynamic(dom) || has_dynamic(range),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(fields: &[(&str, Sort)]) -> BTreeMap<String, Sort> {
+        fields
+            .iter()
+            .map(|(n, s)| ((*n).to_owned(), s.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn variant_rows_on_one_field_set_join_field_by_field_in_either_order() {
+        let empty = Sort::Set(Box::new(Sort::Bottom));
+        let ints = Sort::Set(Box::new(Sort::Int));
+        let variants = Sort::Variants(vec![
+            row(&[("a", empty.clone())]),
+            row(&[("a", Sort::Int), ("b", Sort::Str)]),
+        ]);
+        let record = Sort::Record(row(&[("a", ints.clone())]));
+        let want = Sort::Variants(vec![
+            row(&[("a", ints.clone())]),
+            row(&[("a", Sort::Int), ("b", Sort::Str)]),
+        ]);
+        assert_eq!(join(&variants, &record), want);
+        assert_eq!(join(&record, &variants), want);
+        // two records on other field sets make the variants, the same in either order
+        let other = Sort::Record(row(&[("a", Sort::Int), ("b", Sort::Str)]));
+        let pair = Sort::Variants(vec![
+            row(&[("a", ints.clone())]),
+            row(&[("a", Sort::Int), ("b", Sort::Str)]),
+        ]);
+        assert_eq!(join(&record, &other), pair);
+        assert_eq!(join(&other, &record), pair);
+        // two variants on the same field sets join row by row
+        let merged = join(
+            &Sort::Variants(vec![row(&[("a", empty)]), row(&[("b", Sort::Int)])]),
+            &Sort::Variants(vec![row(&[("a", ints.clone())]), row(&[("b", Sort::Int)])]),
+        );
+        assert_eq!(
+            merged,
+            Sort::Variants(vec![row(&[("a", ints)]), row(&[("b", Sort::Int)])])
+        );
     }
 }

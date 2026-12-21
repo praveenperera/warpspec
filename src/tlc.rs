@@ -312,17 +312,7 @@ fn parse(
             },
             "-maxSetSize" => {
                 let v = value("-maxSetSize")?;
-                opts.max_set_size = v
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|n| (1..=i32::MAX as u64).contains(n))
-                    .ok_or_else(|| {
-                        bad(
-                            "-maxSetSize",
-                            &v,
-                            format!("expected an integer from 1 to {}", i32::MAX),
-                        )
-                    })?;
+                opts.max_set_size = u64::from(max_set_size(&v).map_err(ArgError::Tlc)?.get());
             }
             "-checkpoint" => {
                 let v = value("-checkpoint")?;
@@ -646,6 +636,22 @@ fn with_extension(file: &str, ext: &str) -> PathBuf {
         true => PathBuf::from(file),
         false => PathBuf::from(format!("{file}{ext}")),
     }
+}
+
+/// TLC's `-maxSetSize`, which TLC reads as a Java `int` and accepts only when positive, so a
+/// count past `2147483647` stops the run as TLC's does rather than lift TLC's own limit
+fn max_set_size(text: &str) -> Result<NonZeroU32, String> {
+    let n: i32 = text
+        .parse()
+        .map_err(|_| format!("An integer for maxSetSize required. But encountered {text}"))?;
+    u32::try_from(n)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| {
+            format!(
+                "Value in interval [0, 2147483647] for maxSetSize required. But encountered {n}"
+            )
+        })
 }
 
 /// `p` from the working directory, where TLC writes it, so the runner may run elsewhere

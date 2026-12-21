@@ -2,7 +2,8 @@
 //! rank), not alphabetical order (TLC 2026.11.28). Comparing `[b |-> "x", a |-> 1] \notin
 //! [a : {2}, b : {1}]` raises exit 76 when `b` is interned before `a` and passes when an earlier
 //! definition interns `a` first; `IsFiniteSet([b : 1, a : {}])` likewise raises exit 76 when `b`
-//! is interned first and passes when `a` is interned first
+//! is interned first and passes when `a` is interned first; `x \subseteq [a : {1}, b : {"bad"}]`
+//! tests `b` first the same way
 //!
 //! TLC holds a record or function as it was built until something normalizes it, and every
 //! printer shows the order it holds now. The checker once kept states whose records a VIEW,
@@ -11,11 +12,14 @@
 //! record TLC had since normalized. Each spec interns `a` before `b` (and `c` before `d`, `p`
 //! before `q`), so a record written `[b |-> .., a |-> ..]` is out of TLC's order
 
+use std::path::PathBuf;
+
 use serde_json::json;
 
 use crate::harness::AUTO_COLD;
 use crate::support::{
-    BACKENDS, Expect, Tlc, assert_every_run, assert_promoted, between, tlc, write_spec,
+    BACKENDS, Ends, Expect, Tlc, assert_every_run, assert_promoted, between, check, ends_as, tlc,
+    write_spec,
 };
 
 #[test]
@@ -35,6 +39,27 @@ fn record_set_membership_and_finiteness_follow_tlcs_field_order() {
         assert_every_run(module, &[], &Expect::everywhere(want));
         assert_promoted(module, &want);
     }
+}
+
+#[test]
+fn a_record_subset_tests_fields_in_tlcs_field_order() {
+    // `x \subseteq [a : {1}, b : {"bad"}]` tests the field b first, as TLC interned "b" before
+    // "a", and raises exit 76 comparing 1 with "bad"; written order would test a first and
+    // find the invariant false (exit 12)
+    let trace = [
+        json!({"x": [{"a": 2, "b": 0}]}),
+        json!({"x": [{"a": 2, "b": 1}]}),
+    ];
+    let want = Tlc::InvEvaluation(&trace);
+    // the compiled tiers decline the comparison as unsupported rather than answer in written
+    // order, and the default backend answers through tier 0
+    let expect = Expect {
+        tier0: want,
+        compiled: Tlc::Unsupported,
+        compact: Tlc::Unsupported,
+    };
+    assert_every_run("RecSubsetOrderErr", &[], &expect);
+    assert_promoted("RecSubsetOrderErr", &want);
 }
 
 /// A spec, its cfg, the extra arguments of its check, and what TLC 2026.11.28 gives for it
@@ -90,6 +115,42 @@ fn follows_tlc(case: &Case<'_>) {
                 trace,
                 "{at}: {text}"
             );
+        }
+    }
+}
+
+/// `\subseteq` walks a record product on its left in the order TLC lists it and stops at the
+/// first member outside, so that order decides whether a member outside or a member whose
+/// test raises comes first. TLC 2026.11.28 walks `b |-> 1` first: where those members are
+/// outside it passes (1 distinct, 2 generated), and where they raise it stops with exit 75.
+/// Every backend gives the same answer, never the other order's, or stops before searching:
+/// the reference interpreter refuses a filter whose predicate fails on a member
+#[test]
+fn a_record_product_subset_walks_tlcs_listing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let product = "[b : {1, 2}, a : {10, 20}]";
+    for (name, first, tlc) in [
+        ("SubsetWalkOutside", 1, Ends::Passes(1, 2, 1)),
+        ("SubsetWalkRaises", 2, Ends::Raises(1, 1, 1)),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+                 Next == UNCHANGED x\nInv == ~({product} \\subseteq {{r \\in {product} : \
+                 IF r.b = {first} THEN r.a = 99 ELSE r.a = \"x\"}})\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} on {backend}");
+            let want = match code {
+                Some(1) => Ends::Stops,
+                _ => tlc,
+            };
+            ends_as(&at, code, &v, want);
         }
     }
 }
@@ -393,4 +454,326 @@ fn iterating_a_written_record_follows_the_names_order() {
         totals: None,
         trace: None,
     });
+}
+
+/// `SetOfRcdsValue` tests a record against a product by walking both name lists in TLC's
+/// intern order in lockstep: a different field count is false at once, a name mismatch is
+/// false only once every field before it passed, and a matching field is tested where the
+/// walk meets it. A lazy union tests the operand TLC computed at once first, the rest in written
+/// order, and stops at the first that holds, and two products compare their field sets in the
+/// same lockstep. Each spec interns `b` before
+/// `c` before `a`, so the products' walks meet `b` first. The default check gives TLC
+/// 2026.11.28's answer; the compiled backends give it too or refuse before searching
+#[test]
+fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let product = r#"[a : {1}, b : {"bad"}]"#;
+    let raised = Ends::Raises(1, 1, 1);
+    let cases = [
+        // b matches first and 1 is compared with "bad"
+        (
+            "RcdLockRaises",
+            "{[b |-> 1, c |-> 2]}",
+            format!(r"s \subseteq {product}"),
+            raised,
+            Ends::Stops,
+        ),
+        (
+            "RcdLockAlias",
+            "{[b |-> 1, c |-> 2]}",
+            r#"LET R == [a : {}, b : {"bad"}] IN s \subseteq R"#.to_string(),
+            raised,
+            Ends::Stops,
+        ),
+        // one field against two: false before any field is tested
+        (
+            "RcdLockLengths",
+            "{[b |-> 1]}",
+            format!(r"s \subseteq {product}"),
+            Ends::Violates,
+            Ends::Violates,
+        ),
+        // c is interned first here, so the walk meets c against b and stops false
+        (
+            "RcdLockMismatch",
+            "{[c |-> 2, b |-> 1]}",
+            format!(r"s \subseteq {product}"),
+            Ends::Violates,
+            Ends::Violates,
+        ),
+        (
+            "RcdLockUnionHolds",
+            "{[b |-> 1, c |-> 2]}",
+            format!(r"s \subseteq ([b : {{1}}, c : {{2}}] \cup {product})"),
+            Ends::Passes(1, 2, 1),
+            Ends::Passes(1, 2, 1),
+        ),
+        (
+            "RcdLockUnionRaises",
+            "{[b |-> 1, c |-> 2]}",
+            format!(r"s \subseteq ({product} \cup [b : {{1}}, c : {{2}}])"),
+            raised,
+            Ends::Stops,
+        ),
+        // TLC keeps a lazy union with its enumerated operand first, so the literal holds the
+        // candidate before the product compares 2 with "bad", whichever side it is written on
+        (
+            "RcdLockUnionSwapped",
+            "{[a |-> 1, b |-> 2]}",
+            format!(r"s \subseteq ({product} \cup {{[a |-> 1, b |-> 2]}})"),
+            Ends::Passes(1, 2, 1),
+            Ends::Passes(1, 2, 1),
+        ),
+        (
+            "RcdLockUnionWritten",
+            "{[a |-> 1, b |-> 2]}",
+            format!(r"s \subseteq ({{[a |-> 1, b |-> 2]}} \cup {product})"),
+            Ends::Passes(1, 2, 1),
+            Ends::Passes(1, 2, 1),
+        ),
+        (
+            "RcdLockIn",
+            "{[b |-> 1, c |-> 2]}",
+            format!(r"\A r \in s : r \in {product}"),
+            raised,
+            Ends::Stops,
+        ),
+        (
+            "RcdLockNotIn",
+            "{[b |-> 1, c |-> 2]}",
+            format!(r"\A r \in s : r \notin {product}"),
+            raised,
+            Ends::Stops,
+        ),
+        (
+            "RcdLockProducts",
+            "{[b |-> 1, c |-> 2]}",
+            format!(r"[b : {{1}}, c : {{2}}] = {product}"),
+            raised,
+            Ends::Stops,
+        ),
+        // a record compares its whole domain first
+        (
+            "RcdLockRecords",
+            "{[b |-> 1, c |-> 2]}",
+            r#"\A r \in s : r = [a |-> 1, b |-> "bad"]"#.to_string(),
+            Ends::Violates,
+            Ends::Violates,
+        ),
+    ];
+    for (name, init, inv, tlc, compiled) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE s\n\
+                 Init == s = {init}\nNext == UNCHANGED s\nInv == {inv}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let want = if backend == AUTO_COLD { tlc } else { compiled };
+            ends_as(&format!("{name} on {backend}"), code, &v, want);
+        }
+    }
+}
+
+/// A record product a state holds, or a definition, a record field or a lazy union holds,
+/// tests a candidate's fields in TLC's intern order whichever way the analysis reached it:
+/// through a field of a written record, a variable's product compared with another product,
+/// a product `Init` chose that a conjunct tests before the state is fingerprinted, and a lazy
+/// union a successor holds that the invariant walks once fingerprinting normalized it. Each
+/// spec interns `b` before `a` or `a` before `b` as written. The default check gives TLC
+/// 2026.11.28's answer; the compiled backends refuse before searching
+#[test]
+fn a_held_record_product_walks_its_fields_in_tlcs_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let inv = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let raised = Ends::Raises(1, 1, 1);
+    let lazy = "A == {[a |-> 2, b |-> 0]}\nB == [a : {1}, b : {0}]\n";
+    let cases = [
+        (
+            "HeldRcdVar",
+            "s",
+            "Init == s = [b : {\"bad\"}, a : {1}]\nNext == UNCHANGED s\n\
+             Inv == [b |-> 0, c |-> 2] \\notin s"
+                .to_string(),
+            inv,
+            raised,
+        ),
+        // an empty field set still compares the candidate's first field
+        (
+            "HeldRcdEmpty",
+            "s",
+            "Init == s = [b : {\"bad\"}, a : {}]\nNext == UNCHANGED s\n\
+             Inv == [b |-> 0, c |-> 2] \\notin s"
+                .to_string(),
+            inv,
+            raised,
+        ),
+        (
+            "HeldRcdField",
+            "r",
+            "Init == r = [f |-> [b : {\"bad\"}, a : {1}]]\nNext == UNCHANGED r\n\
+             Inv == [b |-> 0, c |-> 2] \\notin r.f"
+                .to_string(),
+            inv,
+            raised,
+        ),
+        (
+            "HeldRcdProducts",
+            "s, t",
+            "Init == s = [b : {\"bad\"}, a : {1}] /\\ t = [b : {0}, c : {1}]\n\
+             Next == UNCHANGED <<s, t>>\nInv == s # t"
+                .to_string(),
+            inv,
+            raised,
+        ),
+        (
+            "HeldRcdDefField",
+            "s",
+            "R == [f |-> [b : {\"bad\"}, a : {1}]]\nInit == s = 0\nNext == UNCHANGED s\n\
+             Inv == [b |-> 0, c |-> 2] \\notin R.f"
+                .to_string(),
+            inv,
+            raised,
+        ),
+        // Init tests the product it chose before TLC fingerprints the state
+        (
+            "HeldRcdInit",
+            "s",
+            "Init == s \\in {[b : {\"bad\"}, a : {1}]} /\\ [b |-> 0, c |-> 2] \\notin s\n\
+             Next == UNCHANGED s"
+                .to_string(),
+            "INIT Init\nNEXT Next\n",
+            Ends::Fails {
+                code: 75,
+                kind: "init_evaluation",
+                counts: (0, 0, 0),
+            },
+        ),
+        // fingerprinting normalized the union, so [a |-> 1, b |-> 0] is tested first and
+        // compares 0 with "bad"
+        (
+            "HeldRcdUnion",
+            "u",
+            format!(
+                "{lazy}Init == u = A \\cup B\nNext == UNCHANGED u\n\
+                 Inv == ~(u \\subseteq [a : {{1}}, b : {{\"bad\"}}])"
+            ),
+            inv,
+            raised,
+        ),
+        // the same once a successor holds the union
+        (
+            "HeldRcdSuccessor",
+            "u, x",
+            format!(
+                "{lazy}Init == u = {{}} /\\ x = 0\nNext == x = 0 /\\ x' = 1 /\\ u' = A \\cup B\n\
+                 Inv == x = 0 \\/ ~(u \\subseteq [a : {{1}}, b : {{\"bad\"}}])"
+            ),
+            inv,
+            Ends::Fails {
+                code: 76,
+                kind: "evaluation",
+                counts: (2, 2, 2),
+            },
+        ),
+    ];
+    for (name, vars, defs, cfg, tlc) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES {vars}\n{defs}\n====\n"),
+            cfg,
+        );
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let want = if backend == AUTO_COLD {
+                tlc
+            } else {
+                Ends::Stops
+            };
+            ends_as(&format!("{name} on {backend}"), code, &v, want);
+        }
+    }
+}
+
+/// Comparing two values that hold record products compares the products themselves, field
+/// by field in TLC's intern order, wherever they sit: inside a function set, a set, a record,
+/// a tuple, a function, a membership or subset test, `\`, `\cap`, an eager `\cup`, a set
+/// literal's normalization, a function lookup, an EXCEPT, `@@`, a record product's field
+/// set, or the domain of a function over a fingerprinted product. `b` is interned first, so
+/// each compares `{"bad"}` with `{0}` and raises exit 76 in TLC 2026.11.28 (2 generated, 2
+/// distinct); the compiled backends refuse before searching
+#[test]
+fn a_record_product_inside_a_compared_value_walks_its_fields() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (bad, ok) = (r#"[b : {"bad"}, a : {1}]"#, "[b : {0}, c : {1}]");
+    let cases = [
+        ("NestFcnSet", format!("[{bad} -> {{0}}] # [{ok} -> {{0}}]")),
+        ("NestSet", format!("{{{bad}}} # {{{ok}}}")),
+        ("NestRecord", format!("[k |-> {bad}] # [k |-> {ok}]")),
+        ("NestTuple", format!("<<{bad}>> # <<{ok}>>")),
+        (
+            "NestFunction",
+            format!(r"[i \in {{1}} |-> {bad}] # [i \in {{1}} |-> {ok}]"),
+        ),
+        ("NestNotIn", format!(r"{ok} \notin {{{bad}}}")),
+        ("NestSubset", format!(r"{{{ok}}} \subseteq {{{bad}}}")),
+        ("NestMinus", format!(r"{{{ok}}} \ {{{bad}}} = {{{ok}}}")),
+        ("NestCap", format!(r"{{{ok}}} \cap {{{bad}}} = {{}}")),
+        ("NestCup", format!(r"{{{bad}}} \cup {{{ok}}} = {{}}")),
+        (
+            "NestLiteral",
+            format!("Cardinality({{{bad}, {{{ok}}}}}) = 7"),
+        ),
+        ("NestShape", format!(r"[k |-> {bad}] \in [k : {{{ok}}}]")),
+        ("NestApply", format!(r"[r \in {{{bad}}} |-> 0][{ok}] = 0")),
+        (
+            "NestExcept",
+            format!(r"[[r \in {{{bad}}} |-> 0] EXCEPT ![{ok}] = 1] = 0"),
+        ),
+        ("NestAtAt", format!("(({bad} :> 0) @@ ({ok} :> 1)) = 0")),
+    ];
+    let want = Ends::Fails {
+        code: 76,
+        kind: "evaluation",
+        counts: (2, 2, 2),
+    };
+    let mut specs: Vec<(PathBuf, PathBuf)> = cases
+        .iter()
+        .map(|(name, inv)| {
+            write_spec(
+                dir.path(),
+                name,
+                &format!(
+                    "---- MODULE {name} ----\nEXTENDS Naturals, TLC, FiniteSets\nVARIABLE x\n\
+                     Init == x = 0\nNext == x = 0 /\\ x' = 1\nInv == x = 0 \\/ ({inv})\n====\n"
+                ),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            )
+        })
+        .collect();
+    // DOMAIN of a function over a product the state holds is that product itself
+    specs.push(write_spec(
+        dir.path(),
+        "NestDomain",
+        "---- MODULE NestDomain ----\nEXTENDS Naturals\nVARIABLES s, x\n\
+         Init == s = [b : {\"bad\"}, a : {1}] /\\ x = 0\nNext == s' = s /\\ x' = 1\n\
+         Inv == x = 0 \\/ ([b |-> 0, c |-> 1] \\notin DOMAIN [r \\in s |-> 0])\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    ));
+    for (tla, cfg) in specs {
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let expect = if backend == AUTO_COLD {
+                want
+            } else {
+                Ends::Stops
+            };
+            ends_as(&format!("{} on {backend}", tla.display()), code, &v, expect);
+        }
+    }
 }

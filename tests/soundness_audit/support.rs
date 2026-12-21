@@ -80,6 +80,10 @@ pub enum Tlc<'a> {
     Config(&'a str),
     /// Exit 1, refused before the search
     Refused,
+    /// Exit 1, a compiled tier that declines as unsupported (`runner` error, `unsupported`
+    /// reason) and reports no part of an answer, which the default backend answers through
+    /// tier 0 instead
+    Unsupported,
     /// Exit 1, stopped with an error of this kind, such as `capacity` for a full table
     Stopped(&'a str),
 }
@@ -162,11 +166,11 @@ impl<'a> Expect<'a> {
     pub fn of(&self, run: Run) -> Tlc<'a> {
         match run {
             Run::Interp => self.tier0,
-            Run::AutoCold if matches!(self.tier0, Tlc::Refused) => self.compiled,
+            Run::AutoCold if matches!(self.tier0, Tlc::Refused | Tlc::Unsupported) => self.compiled,
             Run::AutoCold => self.tier0,
             Run::Jit | Run::Rustc => self.compiled,
             Run::JitCompact | Run::JitSpill => self.compact,
-            Run::AutoWarm if matches!(self.compiled, Tlc::Refused) => self.tier0,
+            Run::AutoWarm if matches!(self.compiled, Tlc::Refused | Tlc::Unsupported) => self.tier0,
             Run::AutoWarm => self.compiled,
         }
     }
@@ -383,6 +387,15 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         Tlc::Stopped(kind) => {
             assert_eq!(code, Some(1), "{at}");
             assert_eq!(v["error"]["kind"], *kind, "{at}");
+        }
+        Tlc::Unsupported => {
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert_eq!(v["error"]["kind"], "runner", "{at}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+            for answer in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+                assert!(v[answer].is_null(), "{answer} is part of an answer: {at}");
+            }
         }
     }
     v
@@ -875,4 +888,62 @@ pub fn run_bfs_files(
         spec.display(),
         conf.display()
     );
+}
+
+/// How one check ends
+#[derive(Clone, Copy, Debug)]
+pub enum Ends {
+    /// TLC's exit 0 with (distinct, generated, depth)
+    Passes(u64, u64, u64),
+    /// TLC's exit 75 on the initial state, with (distinct, generated, depth) where it stopped
+    Raises(u64, u64, u64),
+    /// TLC's exit `code`, reported as the error `kind`, with (distinct, generated, depth)
+    /// where it stopped
+    Fails {
+        code: i32,
+        kind: &'static str,
+        counts: (u64, u64, u64),
+    },
+    /// TLC's exit 12 on the initial state
+    Violates,
+    /// A refusal: exit 1 with no totals
+    Stops,
+}
+
+/// Asserts the check labeled `at` exited with `code` and reported `v` as `want` says
+pub fn ends_as(at: &str, code: Option<i32>, v: &Value, want: Ends) {
+    match want {
+        Ends::Passes(d, g, depth) => {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(stopped_counts(v), (d, g, depth), "{at}: {v}");
+        }
+        Ends::Raises(d, g, depth) => ends_as(
+            at,
+            code,
+            v,
+            Ends::Fails {
+                code: 75,
+                kind: "evaluation",
+                counts: (d, g, depth),
+            },
+        ),
+        Ends::Fails {
+            code: c,
+            kind,
+            counts,
+        } => {
+            assert_eq!(code, Some(c), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+            assert_eq!(stopped_counts(v), counts, "{at}: {v}");
+        }
+        Ends::Violates => {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+        }
+        Ends::Stops => {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert!(v["stats"].is_null(), "{at}: {v}");
+        }
+    }
 }

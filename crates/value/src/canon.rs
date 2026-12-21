@@ -33,6 +33,7 @@ mod fmt;
 mod name;
 pub mod ops;
 mod order;
+mod ranked;
 pub mod sort;
 mod tree;
 
@@ -45,6 +46,7 @@ pub use fault::{AdmissionError, Decline, OpError, OpFault};
 pub use fmt::{prints_as_record, to_tlc_string, write_tlc};
 pub use name::{Name, NameTable, TableId};
 pub use order::{ComparablePair, Fcn, Key, cmp, eq};
+pub use ranked::{Lockstep, Pair, RankError, RankedFields, WalkEnd};
 pub use sort::{Sort, SortId, Sorts};
 pub use tree::{CanonValue, Reader, Tree};
 

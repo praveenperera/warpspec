@@ -197,7 +197,7 @@ impl<'a> Spec<'a> {
                     }
                     OperatorCall::Local(slot, args) => match lookup(env, *slot) {
                         Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
-                            if let Err(h) = self.no_let_effects(def, &at) {
+                            if let Err(h) = self.no_let_effects(def) {
                                 return halted(h);
                             }
                             self.unfold_act(|s| s.act(&def.body, &at, k, st))
@@ -305,7 +305,7 @@ impl<'a> Spec<'a> {
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    if let Err(h) = self.no_let_effects(def, &at) {
+                    if let Err(h) = self.no_let_effects(def) {
                         return halted(h);
                     }
                     self.unfold_act(|s| s.act(&def.body, &at, k, st))
@@ -422,6 +422,9 @@ impl<'a> Spec<'a> {
                 why: "assignment target alias chain exceeds specialization depth limit".into(),
             });
         };
+        if !may_target_var(lhs) {
+            return Ok(None);
+        }
         match (&lhs.kind, st.mode) {
             (ExprKind::Primed(v), Mode::Next) | (ExprKind::Var(v), Mode::Init) => Ok(Some(*v)),
             (ExprKind::Prime(x), Mode::Next) => self.unprimed_var_at(x, env, next),
@@ -537,6 +540,12 @@ impl<'a> Spec<'a> {
     /// over a set known only at run time
     fn assign_in(&mut self, v: VarId, s: Stream, k: Rc<Cont<'a>>, st: St) -> A {
         match s {
+            Stream::Concat(parts) => {
+                let [first, second] = *parts;
+                let a = self.region(|sp| sp.assign_in(v, first, k.clone(), st.clone()))?;
+                let b = self.region(|sp| sp.assign_in(v, second, k, st))?;
+                Ok(choose(vec![a, b]))
+            }
             Stream::Static(ms) => {
                 let mut alts = Vec::with_capacity(ms.len());
                 for m in ms {
@@ -849,5 +858,60 @@ impl<'a> Spec<'a> {
         };
         let stmts = self.b.close();
         j.map(|j| judge_prefix(stmts, j))
+    }
+}
+
+/// Whether `lhs` may name a variable it assigns left of `=`, `\in` or `\subseteq`: a superset of
+/// every form `Spec::target_at` resolves, so a caller that must not mistake an assignment for a
+/// test reads this one owner
+pub(super) fn may_target_var(lhs: &Expr) -> bool {
+    match &lhs.kind {
+        ExprKind::Var(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::Label(_)
+        | ExprKind::Local(_)
+        | ExprKind::CallLocal(..)
+        | ExprKind::Call(..)
+        | ExprKind::Let(..) => true,
+        ExprKind::Lit(_)
+        | ExprKind::Const(_)
+        | ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Lambda(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::Builtin(..)
+        | ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::Not(_)
+        | ExprKind::Implies(..)
+        | ExprKind::Equiv(..)
+        | ExprKind::Eq(..)
+        | ExprKind::Neq(..)
+        | ExprKind::In(..)
+        | ExprKind::NotIn(..)
+        | ExprKind::If(..)
+        | ExprKind::Case(..)
+        | ExprKind::Quant(..)
+        | ExprKind::Choose(..)
+        | ExprKind::SetEnum(_)
+        | ExprKind::SetFilter(..)
+        | ExprKind::SetMap(..)
+        | ExprKind::FuncCons(..)
+        | ExprKind::FuncSet(..)
+        | ExprKind::Record(_)
+        | ExprKind::RecordSet(_)
+        | ExprKind::Except(..)
+        | ExprKind::App(..)
+        | ExprKind::Field(..)
+        | ExprKind::Tuple(_)
+        | ExprKind::Product(_)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(..)
+        | ExprKind::AngleAct(..)
+        | ExprKind::Compose(..)
+        | ExprKind::Enabled(_)
+        | ExprKind::Temporal(..) => false,
     }
 }

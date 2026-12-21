@@ -1008,6 +1008,59 @@ mod tests {
     }
 
     #[test]
+    fn sparse_keys_and_placed_elements_require_the_same_order_and_zero_tail() {
+        let count = pos(0, 0, 2);
+        let slots = vec![pos(1, 62, 2), pos(2, 0, 2)];
+        let ty = Ty::Range { lo: 1, hi: 3 };
+        let elems = slots
+            .iter()
+            .map(|&at| Lay::Leaf { at, ty: ty.clone() })
+            .collect();
+        let key = vec![KeyPart {
+            key_off: 0,
+            off: 0,
+            width: 2,
+            set: false,
+        }];
+        for lay in [
+            Lay::Members { count, elems },
+            Lay::Sparse {
+                count,
+                slots,
+                key,
+                ty,
+            },
+        ] {
+            let layout = Layout::new(
+                3,
+                vec![Var {
+                    name: "s".into(),
+                    lay,
+                }],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+            let decode = |n, x: u64, y| layout.try_decode_var(&[n, x << 62, y], 0);
+            assert_eq!(
+                decode(2, 0, 2),
+                Ok(Val::Set(vec![Val::Int(1), Val::Int(3)]))
+            );
+            assert_eq!(decode(1, 0, 1), Err(DecodeError::NonzeroTail));
+            assert_eq!(decode(2, 1, 1), Err(DecodeError::MemberOrder));
+            assert_eq!(decode(2, 2, 1), Err(DecodeError::MemberOrder));
+            assert_eq!(decode(2, 0, 3), Err(DecodeError::Scalar(3)));
+            assert_eq!(
+                decode(3, 0, 0),
+                Err(DecodeError::Length {
+                    count: 3,
+                    capacity: 2
+                })
+            );
+        }
+    }
+
+    #[test]
     fn members_rejects_duplicate_decoded_elements() {
         let layout = Layout::new(
             1,

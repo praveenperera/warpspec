@@ -800,7 +800,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     .collect::<Result<_, _>>()?,
             ),
         };
-        let evidence = WireReplay::bind(matched, states, lookups)
+        let evidence = WireReplay::bind(matched, states, self.prog.integers, lookups)
             .map_err(|f| after_startup(&self.m, stop(f)))?;
         Ok(BoundClaim {
             evidence,

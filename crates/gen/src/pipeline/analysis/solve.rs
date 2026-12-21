@@ -17,14 +17,26 @@
 //! never explored and no VIEW keys it. The constraints run in TLC's order, the action
 //! constraints only where the state constraints keep the state, each stopping where one is
 //! sure to fail
+//!
+//! The constraints, the VIEW and the invariants of a discarded state read each value as the
+//! step assigned it. TLC fingerprints a state once its constraints keep it, and the object
+//! it then explores may have been normalized in place, or built by another path that reached
+//! the state first: so the invariants of a new state and every step from it read each value
+//! through what every assignment to its variable gave, joined, keeping only facts that hold
+//! whatever TLC did to the value since ([`StateFacts`]). With a VIEW TLC fingerprints the
+//! view's value instead, so a state is read as assigned throughout. Each state the walk
+//! meets one by one carries how its step assigned it; one the covers allow is read as every
+//! assignment to its variables held them, joined. A walk that widens those facts after it
+//! read a state through narrower ones walks again from scratch
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use warpspec_sema::hir::{Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::CompilerInput;
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, Node};
 
 use super::domain::{Cover, Lost, Val};
+use super::facts::{SetFacts, StateFacts};
 use super::rules::Rules;
 use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
 use super::{Applications, Capture, SearchPlan};
@@ -38,6 +50,9 @@ const WIDEN_AFTER: u32 = 3;
 /// Rounds over covers before the solve gives up
 const MAX_ROUNDS: u32 = 64;
 
+/// Walks of the state graph before the facts the variables are held as must have settled
+const FACT_ROUNDS: u32 = 16;
+
 /// What the solve proved
 pub(crate) struct Reach<'p> {
     /// Every value each variable takes in a generated state, none where no state is
@@ -48,6 +63,13 @@ pub(crate) struct Reach<'p> {
     /// What each evaluated expression was proven to do
     pub proofs: HashMap<ExprId, Summary>,
     pub applications: Applications<'p>,
+}
+
+/// A state a step generated, with how the step's assignments hold each value
+#[derive(Clone)]
+struct Made {
+    values: Vec<Val>,
+    facts: Vec<SetFacts>,
 }
 
 fn lost(at: &Expr, l: Lost) -> Halt {
@@ -85,37 +107,77 @@ struct Solver<'s, 'p> {
     nvars: usize,
     generated: Vec<Option<Cover>>,
     view: Option<Cover>,
+    kept_sets: HashMap<VarId, u32>,
+    /// How every assignment met so far, and every one the walks before this one met, held
+    /// each variable's values, joined
+    held: Vec<Option<SetFacts>>,
+    /// What every such assignment says of each variable's values once a state is explored,
+    /// joined
+    explored: Vec<Option<StateFacts>>,
+    /// Whether a state was read as the search explores it, through `explored`
+    read_explored: bool,
+    /// Whether a state the covers allow was read as assigned, through `held` itself
+    read_joined: bool,
+    /// Whether `held` widened after a read through it, so a proof may rest on facts
+    /// narrower than the variables'
+    widened: bool,
 }
 
 /// The reachable states of `input`'s check and the proofs made evaluating them
 pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -> R<Reach<'p>> {
     let nvars = input.program.vars.len();
-    let mut s = Solver {
-        rules: Rules::new(input),
-        input,
-        search,
-        nvars,
-        generated: vec![None; nvars],
-        view: None,
-    };
-    let first = s.initial()?;
-    s.walk(first)?;
-    let (proofs, applications) = s.rules.into_proofs();
-    Ok(Reach {
-        generated: s.generated,
-        view: s.view,
-        proofs,
-        applications,
-    })
+    let mut held = vec![None; nvars];
+    let mut explored = vec![None; nvars];
+    for _ in 0..FACT_ROUNDS {
+        let mut s = Solver {
+            rules: Rules::new(input),
+            input,
+            search,
+            nvars,
+            generated: vec![None; nvars],
+            view: None,
+            kept_sets: HashMap::new(),
+            held,
+            explored,
+            read_explored: false,
+            read_joined: false,
+            widened: false,
+        };
+        let first = s.initial()?;
+        s.walk(first)?;
+        if s.widened {
+            held = s.held;
+            explored = s.explored;
+            continue;
+        }
+        let (proofs, mut applications) = s.rules.into_proofs();
+        applications.kept_sets = s.kept_sets;
+        return Ok(Reach {
+            generated: s.generated,
+            view: s.view,
+            proofs,
+            applications,
+        });
+    }
+    gap(
+        &input.plan.next,
+        format!("how the state's values are held does not settle within {FACT_ROUNDS} walks"),
+    )
 }
 
 /// A fresh frame for each evaluation keeps LET memos local to that state
 fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
     frames.iter().fold(Env::default(), |env, frame| {
         env.push(match frame {
+            // startup admitted each captured value canonical, out of a set held in a class
+            // the analysis does not follow
             Capture::Values(values) => values
                 .iter()
-                .map(|&v| Binding::Val(Val::Canon(v.clone())))
+                .map(|&v| {
+                    let v = Val::Canon(v.clone());
+                    let facts = SetFacts::plain(&v);
+                    Binding::Val(v, facts)
+                })
                 .collect(),
             Capture::Definitions(group) => (0..group.defs.len())
                 .map(|idx| Binding::Def { group, idx })
@@ -125,8 +187,79 @@ fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
 }
 
 impl<'p> Solver<'_, 'p> {
+    /// Joins how a step's assignments held each value `values` into each variable's facts
+    fn assigned(&mut self, values: &[Val], facts: &[SetFacts]) {
+        for (slot, f) in self.held.iter_mut().zip(facts) {
+            let next = slot.map_or(*f, |s| s.join(f));
+            if *slot != Some(next) {
+                self.widened |= self.read_joined;
+                *slot = Some(next);
+            }
+        }
+        for ((slot, f), v) in self.explored.iter_mut().zip(facts).zip(values) {
+            let one = StateFacts::assigned(&f.settle(v));
+            let next = slot.map_or(one, |s| s.join(one));
+            if *slot != Some(next) {
+                self.widened |= self.read_explored;
+                *slot = Some(next);
+            }
+        }
+    }
+
+    /// The state `m` as the search reads it once it explores it: each value as every
+    /// assignment to its variable says it reads whatever TLC did to it since, or as assigned
+    /// where a VIEW is fingerprinted instead
+    fn explored(&mut self, m: &Made) -> Vec<(Val, SetFacts)> {
+        if self.input.plan.view.is_some() {
+            return self.as_assigned(m);
+        }
+        self.read_explored = true;
+        m.values
+            .iter()
+            .zip(&self.explored)
+            .map(|(v, explored)| {
+                let facts = explored.map_or(SetFacts::UNKNOWN, |e| e.explored(v));
+                (v.clone(), facts)
+            })
+            .collect()
+    }
+
+    /// The state `m` as its step assigned it, before TLC fingerprints it
+    fn as_assigned(&self, m: &Made) -> Vec<(Val, SetFacts)> {
+        m.values
+            .iter()
+            .zip(&m.facts)
+            .map(|(v, f)| (v.clone(), f.settle(v)))
+            .collect()
+    }
+
+    /// A state the covers allow, held as every assignment to its variables held them
+    fn joined(&mut self, values: Vec<Val>) -> Made {
+        self.read_joined = true;
+        let facts = self
+            .held
+            .iter()
+            .map(|h| h.unwrap_or(SetFacts::UNKNOWN))
+            .collect();
+        Made { values, facts }
+    }
+
+    /// The states the paths of a complete action assign, each with how it holds its values
+    fn made(&mut self, at: &Expr, f: Flow<'p, Vec<Val>>) -> R<Vec<Made>> {
+        let mut states = Vec::new();
+        for (values, cx) in f.returns() {
+            join_into(at, &mut self.generated, &values)?;
+            let Some(facts) = cx.assigned_facts() else {
+                return gap(at, "a complete state with a variable left unassigned");
+            };
+            self.assigned(&values, &facts);
+            states.push(Made { values, facts });
+        }
+        Ok(states)
+    }
+
     /// The states `Init` assigns in full
-    fn initial(&mut self) -> R<Vec<Vec<Val>>> {
+    fn initial(&mut self) -> R<Vec<Made>> {
         let init = self.search.init;
         let f = self
             .rules
@@ -134,29 +267,23 @@ impl<'p> Solver<'_, 'p> {
             .act(init, Cx::init(self.nvars))?
             .complete(init);
         self.rules.prove(init, f.summary());
-        let states: Vec<Vec<Val>> = f.returns().map(|(st, _)| st).collect();
-        for st in &states {
-            join_into(init, &mut self.generated, st)?;
-        }
-        Ok(states)
+        self.made(init, f)
     }
 
-    /// The states `Next` assigns in full from `pre`
-    fn successors(&mut self, pre: &[Val]) -> R<Vec<Vec<Val>>> {
+    /// The states `Next` assigns in full from the kept state `pre`
+    fn successors(&mut self, pre: &Made) -> R<Vec<Made>> {
         let mut states = Vec::new();
         let mut summary = Summary::default();
+        let held = self.explored(pre);
         for action in &self.search.actions {
             let expr = action.root.expr;
-            let mut cx = Cx::next(pre.to_vec());
+            let mut cx = Cx::next(held.clone());
             cx.env = environment(&action.frames);
             let f = self.rules.root().successor(expr, cx)?.complete(expr);
             let proof = f.summary();
             self.rules.prove(expr, proof);
             summary = summary.join(proof);
-            for (st, _) in f.returns() {
-                join_into(expr, &mut self.generated, &st)?;
-                states.push(st);
-            }
+            states.extend(self.made(expr, f)?);
         }
         // attribute the joined proof to the relation without evaluating its startup calls
         let next = &self.input.plan.next;
@@ -179,25 +306,28 @@ impl<'p> Solver<'_, 'p> {
         Ok(true)
     }
 
-    /// Whether the state constraints may keep `st`
-    fn constrained(&mut self, st: &[Val]) -> R<bool> {
+    /// Whether the state constraints may keep `st`, which TLC has not fingerprinted yet
+    fn constrained(&mut self, st: &Made) -> R<bool> {
         let plan = self.input.plan;
-        self.all_may_hold(&plan.constraints, || Cx::state(st.to_vec()))
+        let held = self.as_assigned(st);
+        self.all_may_hold(&plan.constraints, || Cx::state(held.clone()))
     }
 
-    /// Whether the action constraints may keep the step from `pre` to `post`
-    fn action_constrained(&mut self, pre: &[Val], post: &[Val]) -> R<bool> {
+    /// Whether the action constraints may keep the step from the kept state `pre` to
+    /// `post`, which TLC has not fingerprinted yet
+    fn action_constrained(&mut self, pre: &Made, post: &Made) -> R<bool> {
         let plan = self.input.plan;
+        let (pre, post) = (self.explored(pre), self.as_assigned(post));
         self.all_may_hold(&plan.action_constraints, || {
-            Cx::step(pre.to_vec(), post.to_vec())
+            Cx::step(pre.clone(), post.clone())
         })
     }
 
-    /// The invariants of a state TLC checks them on, in order, each where those before it
-    /// may hold
-    fn invariants(&mut self, st: &[Val]) -> R<()> {
+    /// The invariants of a state TLC checks them on, held as `held` says, in order, each
+    /// where those before it may hold
+    fn invariants(&mut self, held: Vec<(Val, SetFacts)>) -> R<()> {
         for check in &self.search.invariants {
-            let mut cx = Cx::state(st.to_vec());
+            let mut cx = Cx::state(held.clone());
             cx.env = environment(&check.frames);
             let f = self.rules.root().predicate(check.root.expr, cx)?;
             if !holds_somewhere(f) {
@@ -207,12 +337,30 @@ impl<'p> Solver<'_, 'p> {
         Ok(())
     }
 
-    /// The VIEW of a state the search keeps, which only a kept state's fingerprint reads
-    fn view(&mut self, st: &[Val]) -> R<()> {
+    /// Only kept states consume the requested set capacity and contribute to the VIEW,
+    /// which TLC evaluates on the state as assigned to fingerprint it
+    fn kept(&mut self, st: &Made) -> R<()> {
+        for (i, value) in st.values.iter().enumerate() {
+            let count = match value {
+                Val::Canon(c) => match c.node() {
+                    Node::Set(xs) => u32::try_from(xs.len()).unwrap_or(u32::MAX),
+                    _ => continue,
+                },
+                // an empty bound is no members, not a cap past every set
+                Val::Set { card, .. } if !card.open_hi => {
+                    u32::try_from(card.hi.max(0)).unwrap_or(u32::MAX)
+                }
+                Val::Set { .. } => continue,
+                Val::Int(_) | Val::Seq { .. } | Val::Lazy(_) => continue,
+            };
+            let n = self.kept_sets.entry(VarId::from_index(i)).or_default();
+            *n = (*n).max(count);
+        }
         let Some(view) = &self.input.plan.view else {
             return Ok(());
         };
-        let f = self.rules.root().eval(view, Cx::state(st.to_vec()))?;
+        let held = self.as_assigned(st);
+        let f = self.rules.root().eval(view, Cx::state(held))?;
         for (v, _) in f.returns() {
             let one = Cover::of_val(&v).map_err(|l| lost(view, l))?;
             self.view = Some(match self.view.take() {
@@ -223,61 +371,85 @@ impl<'p> Solver<'_, 'p> {
         Ok(())
     }
 
+    /// How TLC holds a generated state where it checks its invariants: as the search explores
+    /// it once the constraints keep it, as assigned where they discard it
+    fn checked(&mut self, st: &Made, fate: Fate) -> Vec<(Val, SetFacts)> {
+        match fate {
+            Fate::New | Fate::Seen => self.explored(st),
+            Fate::Discarded => self.as_assigned(st),
+        }
+    }
+
     /// What TLC evaluates on a generated state, by its [`Fate`]
-    fn settle(&mut self, st: &[Val], fate: Fate) -> R<()> {
+    fn settle(&mut self, st: &Made, fate: Fate) -> R<()> {
         if fate.checks_invariants() {
-            self.invariants(st)?;
+            let held = self.checked(st, fate);
+            self.invariants(held)?;
         }
         if fate.explored() {
-            self.view(st)?;
+            self.kept(st)?;
         }
         Ok(())
     }
 
     /// [`Self::settle`] on an exact state, evaluating its invariants once however often the
-    /// search generates it, since their proof is the same each time
+    /// search generates it held the same way, since their proof is the same each time
     fn settle_exact(
         &mut self,
-        checked: &mut HashSet<Vec<CanonValue>>,
+        checked: &mut HashSet<Checked>,
         key: &[CanonValue],
-        st: &[Val],
+        st: &Made,
         fate: Fate,
     ) -> R<()> {
-        if fate.checks_invariants() && checked.insert(key.to_vec()) {
-            self.invariants(st)?;
+        if fate.checks_invariants() {
+            let held = self.checked(st, fate);
+            let facts = held.iter().map(|(_, f)| *f).collect();
+            if checked.insert((key.to_vec(), facts)) {
+                self.invariants(held)?;
+            }
         }
         if fate.explored() {
-            self.view(st)?;
+            self.kept(st)?;
         }
         Ok(())
     }
 
+    /// Whether the state constraints may keep the exact state `st`, answered once for each
+    /// way the search holds it
+    fn constrained_exact(
+        &mut self,
+        holds: &mut HashMap<Checked, bool>,
+        key: &[CanonValue],
+        st: &Made,
+    ) -> R<bool> {
+        let id = (key.to_vec(), st.facts.clone());
+        if let Some(k) = holds.get(&id) {
+            return Ok(*k);
+        }
+        let k = self.constrained(st)?;
+        holds.insert(id, k);
+        Ok(k)
+    }
+
     /// The state graph from `first`, state by state while it stays small and exact, by
     /// covers past that
-    fn walk(&mut self, first: Vec<Vec<Val>>) -> R<()> {
-        let mut kept_set: HashSet<Vec<CanonValue>> = HashSet::new();
-        let mut checked: HashSet<Vec<CanonValue>> = HashSet::new();
-        let mut constraint_holds: HashMap<Vec<CanonValue>, bool> = HashMap::new();
-        let mut frontier: VecDeque<Vec<Val>> = VecDeque::new();
+    fn walk(&mut self, first: Vec<Made>) -> R<()> {
+        let mut kept_set: HashSet<Checked> = HashSet::new();
+        let mut checked: HashSet<Checked> = HashSet::new();
+        let mut constraint_holds: HashMap<Checked, bool> = HashMap::new();
+        let mut frontier: VecDeque<Made> = VecDeque::new();
         let mut kept: Vec<Option<Cover>> = vec![None; self.nvars];
         let mut exact_mode = true;
 
         // Init's states meet only the state constraints (`DoInitFunctor.addElement`)
         for st in first {
-            match exact(&st) {
+            match exact(&st.values) {
                 Some(key) if exact_mode => {
-                    let keep = match constraint_holds.get(&key) {
-                        Some(k) => *k,
-                        None => {
-                            let k = self.constrained(&st)?;
-                            constraint_holds.insert(key.clone(), k);
-                            k
-                        }
-                    };
-                    let fate = Fate::of(keep, || kept_set.insert(key.clone()));
+                    let keep = self.constrained_exact(&mut constraint_holds, &key, &st)?;
+                    let fate = Fate::of(keep, || kept_set.insert(self.kept_key(&key, &st)));
                     self.settle_exact(&mut checked, &key, &st, fate)?;
                     if fate.explored() {
-                        join_into(self.search.init, &mut kept, &st)?;
+                        join_into(self.search.init, &mut kept, &st.values)?;
                         frontier.push_back(st);
                     }
                 }
@@ -285,7 +457,7 @@ impl<'p> Solver<'_, 'p> {
                     exact_mode = false;
                     if self.constrained(&st)? {
                         // the rounds over covers check the kept states
-                        join_into(self.search.init, &mut kept, &st)?;
+                        join_into(self.search.init, &mut kept, &st.values)?;
                     } else {
                         self.settle(&st, Fate::Discarded)?;
                     }
@@ -297,30 +469,23 @@ impl<'p> Solver<'_, 'p> {
         let next = &self.input.plan.next;
         while exact_mode && let Some(pre) = frontier.pop_front() {
             for post in self.successors(&pre)? {
-                let Some(key) = exact(&post) else {
+                let Some(key) = exact(&post.values) else {
                     exact_mode = false;
                     if self.constrained(&post)? && self.action_constrained(&pre, &post)? {
-                        join_into(next, &mut kept, &post)?;
+                        join_into(next, &mut kept, &post.values)?;
                     } else {
                         self.settle(&post, Fate::Discarded)?;
                     }
                     continue;
                 };
-                let keep_state = match constraint_holds.get(&key) {
-                    Some(k) => *k,
-                    None => {
-                        let k = self.constrained(&post)?;
-                        constraint_holds.insert(key.clone(), k);
-                        k
-                    }
-                };
+                let keep_state = self.constrained_exact(&mut constraint_holds, &key, &post)?;
                 // TLC evaluates the action constraints only where the state constraints keep
                 // the state (`ModelChecker.doNext`)
                 let keep = keep_state && self.action_constrained(&pre, &post)?;
-                let fate = Fate::of(keep, || kept_set.insert(key.clone()));
+                let fate = Fate::of(keep, || kept_set.insert(self.kept_key(&key, &post)));
                 self.settle_exact(&mut checked, &key, &post, fate)?;
                 if fate.explored() {
-                    join_into(next, &mut kept, &post)?;
+                    join_into(next, &mut kept, &post.values)?;
                     frontier.push_back(post);
                 }
             }
@@ -335,6 +500,18 @@ impl<'p> Solver<'_, 'p> {
         // the frontier's states are kept but not yet explored; the rounds over covers
         // explore every state the kept covers allow, these included
         self.rounds(kept)
+    }
+
+    /// What tells two kept exact states apart. An explored state is read through the facts
+    /// joined over every assignment, so equal values are one state; under a VIEW
+    /// TLC keeps each state as its step assigned it, and the first way the search meets a
+    /// state is not proven to be TLC's, so each way it holds equal values is explored
+    fn kept_key(&self, key: &[CanonValue], st: &Made) -> Checked {
+        let facts = match self.input.plan.view {
+            Some(_) => st.facts.clone(),
+            None => Vec::new(),
+        };
+        (key.to_vec(), facts)
     }
 
     /// Whether every generated cover still holds its values one by one
@@ -361,9 +538,10 @@ impl<'p> Solver<'_, 'p> {
             }
             let mut grown: Vec<Option<Cover>> = kept.iter().cloned().map(Some).collect();
             for pre in pre_states(next, &kept)? {
+                let pre = self.joined(pre);
                 for post in self.successors(&pre)? {
                     if self.constrained(&post)? && self.action_constrained(&pre, &post)? {
-                        join_into(next, &mut grown, &post)?;
+                        join_into(next, &mut grown, &post.values)?;
                     }
                 }
             }
@@ -387,6 +565,7 @@ impl<'p> Solver<'_, 'p> {
         // the settled covers over-approximate the kept states, each of which TLC meets new
         // once, and their successors a constraint discards
         for pre in pre_states(next, &kept)? {
+            let pre = self.joined(pre);
             self.settle(&pre, Fate::New)?;
             for post in self.successors(&pre)? {
                 if !(self.constrained(&post)? && self.action_constrained(&pre, &post)?) {
@@ -397,6 +576,10 @@ impl<'p> Solver<'_, 'p> {
         Ok(())
     }
 }
+
+/// An exact state and how it is held where something is evaluated on it, which together
+/// decide the proof
+type Checked = (Vec<CanonValue>, Vec<SetFacts>);
 
 /// What TLC does with a state a step generates, which alone decides what the analysis
 /// evaluates on it (`ModelChecker.doNext` and `ModelChecker$DoInitFunctor.addElement`)

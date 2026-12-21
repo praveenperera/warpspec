@@ -5282,3 +5282,68 @@ V == <<i, j, ToString(r)>>
         );
     }
 }
+
+/// TLC 2026.11.28 under `-maxSetSize 10` charges each entry it adds to a growing vector before
+/// it normalizes: an enumeration keeps its written repeats until something normalizes it, so
+/// an eager union with it as receiver copies all of them, and a lazy union's listing walks
+/// every member of every operand. A literal receiver adds only the members it lacks, and a
+/// cap keeps only the entries its test passes
+#[test]
+fn set_builds_charge_the_raw_entries_tlc_adds_before_normalizing() {
+    let raised = "Attempted to construct a set with too many elements (>10).";
+    let cases = [
+        (
+            r"Cardinality({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1} \cup {2}) = 2",
+            true,
+        ),
+        (r"Cardinality({1 : i \in 1..10} \cup {2}) = 2", true),
+        (r"Cardinality({2} \cup {1 : i \in 1..10}) = 2", false),
+        (r"Cardinality({1 : i \in 1..10} \cap {1, 2}) = 1", false),
+        (
+            r"Cardinality(((SUBSET (1..2)) \cup (SUBSET (1..2))) \cup (SUBSET (1..2))) = 4",
+            true,
+        ),
+        (
+            r"Cardinality(UNION {(SUBSET (1..2)) \cup (SUBSET (1..2)), {}}) = 4",
+            false,
+        ),
+        (
+            r"Cardinality(UNION {(SUBSET (1..3)) \cup (SUBSET (1..3))}) = 8",
+            true,
+        ),
+    ];
+    let opts = Options {
+        max_set_size: 10,
+        ..Options::default()
+    };
+    for (i, (cond, raises)) in cases.into_iter().enumerate() {
+        let name = format!("RawEntries{i}");
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\n\
+             Init == x = 0 /\\ {cond}\nNext == x' = x\n====\n"
+        );
+        let r = check_temp(
+            &name,
+            &tla,
+            "INIT Init\nNEXT Next\n",
+            &opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|s| panic!("{cond}: {s:?}"));
+        if raises {
+            assert!(
+                matches!(&r.verdict, Verdict::InitError { message, .. } if &**message == raised),
+                "{cond}: {:?}",
+                r.verdict
+            );
+            assert_eq!((r.stats.distinct, r.stats.generated), (0, 0), "{cond}");
+        } else {
+            assert_eq!(r.verdict, Verdict::Passed, "{cond}");
+            assert_eq!(
+                (r.stats.distinct, r.stats.generated, r.stats.depth),
+                (1, 2, 1),
+                "{cond}"
+            );
+        }
+    }
+}
