@@ -1,0 +1,52 @@
+name: Lean proofs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['formal/**/*.lean', 'formal/**/lean-toolchain', '.github/workflows/lean.yml']
+  pull_request:
+    branches: [master]
+    paths: ['formal/**/*.lean', 'formal/**/lean-toolchain', '.github/workflows/lean.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    env:
+      ELAN_TOOLCHAIN: leanprover/lean4:v4.37.1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Install Lean
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
+          echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz" | sha256sum -c -
+          tar -xzf elan.tar.gz elan-init
+          ./elan-init -y --default-toolchain "$ELAN_TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check proofs and replay witnesses
+        run: |
+          set -euo pipefail
+          lean --version
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          sym=formal/sym-liveness/lean
+          (
+            cd "$sym"
+            export LEAN_PATH="$tmp"
+            for module in SymLiveness Fairness Examples Models Search Check; do
+              lean -DwarningAsError=true -o "$tmp/$module.olean" "$module.lean"
+            done
+            lean -DwarningAsError=true --run Check.lean
+          )
+          shopt -s globstar
+          for file in formal/**/*.lean; do
+            relative=${file#"$sym/"}
+            if [[ "$relative" != "$file" && -f "$tmp/${relative%.lean}.olean" ]]; then
+              continue
+            fi
+            lean -DwarningAsError=true "$file"
+          done
