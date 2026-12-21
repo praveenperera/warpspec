@@ -1075,7 +1075,7 @@ impl<'p> Machine<'p> {
                         && !matches!(s.as_str(), "level" | "action" | "revision")
                         && !s.as_str().starts_with("-D") =>
                 {
-                    Err(Fault::eval(format!(
+                    Err(Fault::Method(format!(
                         "TLCGet({}) was undefined.",
                         s.as_str()
                     )))
@@ -1089,7 +1089,7 @@ impl<'p> Machine<'p> {
                             Value::Str(s) => s.as_str().to_string(),
                             k => k.to_string(),
                         };
-                        Fault::eval(format!("TLCGet({name}) was undefined."))
+                        Fault::Method(format!("TLCGet({name}) was undefined."))
                     })
                 }
                 Value::Str(s) if s.as_str() == "level" => {
@@ -1144,7 +1144,7 @@ impl<'p> Machine<'p> {
                     if self.prog.simulate_mode
                         && matches!(s.as_str(), "distinct" | "generated" | "queue") =>
                 {
-                    Err(Fault::eval(format!(
+                    Err(Fault::Method(format!(
                         "TLCGet({}) was undefined.",
                         s.as_str()
                     )))
@@ -2068,7 +2068,7 @@ fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
 /// TLC's error for a `TLCGet` argument that is no string or nonnegative integer, which its
 /// `TLCGetEval` override throws as the core `EvalException` rather than a module's
 fn invalid_get_key(v: &Value) -> Fault {
-    Fault::eval(format!(
+    Fault::Method(format!(
         "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{v}"
     ))
 }

@@ -174,8 +174,8 @@ fn write_mode(writer: FileWriter) -> WriteMode {
     }
 }
 
-/// One write the check holds until it publishes its verdict: an ordered search's, whose
-/// multiplicity depends on whether TLC recovers a trace, or a finalizer's
+/// One write held until the final checks pass, from an ordered search whose
+/// multiplicity depends on whether TLC recovers a trace, or from a finalizer
 #[derive(Debug, PartialEq)]
 pub(crate) struct PendingWrite {
     path: PathBuf,
@@ -1318,7 +1318,7 @@ impl<'p> Machine<'p> {
         self.write_now(op, writer, path.as_str(), &data)
     }
 
-    /// Holds `w` until the check publishes its verdict, within the search's memory budget
+    /// Holds `w` until finalization, within the search's memory budget
     fn hold(&self, w: PendingWrite) -> R<()> {
         let bytes = w.data.capacity().saturating_add(w.path.capacity()) as u64;
         let label = || "pending runtime file writes".to_string();
@@ -3338,7 +3338,7 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// Ordered state writes held until the enclosing check publishes its verdict
+/// Ordered state writes to commit after finalization and before output
 #[derive(Debug, Default, PartialEq)]
 pub struct PendingWrites(crate::memory::BudgetedVec<PendingWrite>);
 
@@ -3350,13 +3350,33 @@ impl PendingWrites {
             .map(|w| (w.path.as_path(), w.data.as_slice(), w.appends()))
     }
 
-    /// Transfer the encoded bytes to the selected search for reservation
-    pub fn into_entries(self) -> impl Iterator<Item = (PathBuf, Vec<u8>, bool)> {
-        self.0.into_iter().map(|w| {
-            let append = w.appends();
-            (w.path, w.data, append)
+    /// Whether the check holds no write
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The writes in evaluation order, ready to commit before printing the answer
+    pub fn into_writes(self) -> impl Iterator<Item = HeldWrite> {
+        self.0.into_iter().map(|w| HeldWrite {
+            append: w.appends(),
+            create_parents: w.create_parents,
+            path: w.path,
+            data: w.data,
         })
     }
+}
+
+/// One pending write with its destination and creation policy
+#[derive(Debug, PartialEq, Eq)]
+pub struct HeldWrite {
+    /// The file it writes, resolved against the spec's directory
+    pub path: PathBuf,
+    /// The bytes it writes
+    pub data: Vec<u8>,
+    /// Whether it adds to the file rather than replacing it
+    pub append: bool,
+    /// Whether it creates the file's missing directories first
+    pub create_parents: bool,
 }
 
 /// Why a counterexample whose ALIAS raised is refused

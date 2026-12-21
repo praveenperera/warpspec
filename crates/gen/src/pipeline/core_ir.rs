@@ -799,19 +799,28 @@ pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
     }
 }
 
+fn calls_runtime(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Effect { .. }
+            | Stmt::Let {
+                def: Def::ReadRegister { .. },
+                ..
+            }
+    )
+}
+
+/// Whether evaluating a state check needs the checker's runtime
+pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
+    let mut found = false;
+    each_block_stmt(&inv.body, &mut |s| found |= calls_runtime(s));
+    found
+}
+
 /// Whether the run must replay an Init effect or call the runtime during search
 pub fn needs_runtime(p: &CoreProgram) -> bool {
     let mut found = false;
-    let mut any = |s: &Stmt| {
-        found |= matches!(
-            s,
-            Stmt::Effect { .. }
-                | Stmt::Let {
-                    def: Def::ReadRegister { .. },
-                    ..
-                }
-        );
-    };
+    let mut any = |s: &Stmt| found |= calls_runtime(s);
     each_search_stmt(p, &mut any);
     each_action_stmt(&p.init, &mut any);
     found

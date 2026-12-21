@@ -635,7 +635,7 @@ pub(crate) fn sound_runner_refusal(message: &str) -> bool {
         || message.contains("warpspec cannot give TLC's totals where its search stopped")
         || message.contains("so warpspec cannot answer as TLC does")
         || message.contains("under the cfg's VIEW is not supported")
-        || message.contains("the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it")
+        || message.contains("the model writes TLC's registers with TLCSet or draws with RandomElement as it searches, so each successor's CONSTRAINT and invariants must be checked as Next generates it")
         || message == "TLCSet(\"exit\") is unsupported during search. The search stopped without a verdict."
         || (message.starts_with("Invariant ")
             && message.ends_with(" reached an unsupported runtime effect. The search stopped without a verdict."))
@@ -1126,7 +1126,7 @@ mod tests {
             "Invariant Quit reached an unsupported runtime effect. The search stopped without a verdict."
         ));
         assert!(sound_runner_refusal(
-            "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it"
+            "the model writes TLC's registers with TLCSet or draws with RandomElement as it searches, so each successor's CONSTRAINT and invariants must be checked as Next generates it"
         ));
         assert!(!sound_runner_refusal(
             "the model writes TLC's registers with TLCSet and the runner crashed"

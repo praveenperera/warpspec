@@ -120,8 +120,27 @@ pub(crate) struct Resolved<'a> {
     pub(crate) message: String,
     pub(crate) stats: Option<Stats>,
     pub(crate) warnings: Vec<String>,
-    result: &'static str,
+    result: AnswerKind,
     disposition: Publication<'a>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AnswerKind {
+    Passed,
+    Violation,
+    Deadlock,
+    Error,
+}
+
+impl AnswerKind {
+    fn as_wire(&self) -> &'static str {
+        match self {
+            Self::Passed => "ok",
+            Self::Violation => "violation",
+            Self::Deadlock => "deadlock",
+            Self::Error => "error",
+        }
+    }
 }
 
 enum Publication<'a> {
@@ -220,7 +239,7 @@ fn apply_alias(
 enum VerdictOutcome {
     Answered {
         code: u8,
-        result: &'static str,
+        result: AnswerKind,
         message: String,
     },
     /// Why the verdict cannot be published
@@ -228,7 +247,7 @@ enum VerdictOutcome {
 }
 
 impl VerdictOutcome {
-    fn answered(code: u8, result: &'static str, message: impl Into<String>) -> Self {
+    fn answered(code: u8, result: AnswerKind, message: impl Into<String>) -> Self {
         Self::Answered {
             code,
             result,
@@ -239,7 +258,7 @@ impl VerdictOutcome {
     /// An error with the exit TLC gives it, or a stop where that exit is unknown
     fn error(code: Option<u8>, message: String) -> Self {
         match code {
-            Some(code) => Self::answered(code, "error", message),
+            Some(code) => Self::answered(code, AnswerKind::Error, message),
             None => Self::Stopped(message),
         }
     }
@@ -250,27 +269,27 @@ fn outcome(v: &Verdict) -> VerdictOutcome {
     match v {
         Verdict::NoNextAction => O::answered(
             75,
-            "error",
+            AnswerKind::Error,
             "No next state actions defined to generate successor states from.",
         ),
-        Verdict::Passed => O::answered(0, "ok", "No error has been found."),
+        Verdict::Passed => O::answered(0, AnswerKind::Passed, "No error has been found."),
         Verdict::Violated { invariant } => O::answered(
             12,
-            "violation",
+            AnswerKind::Violation,
             format!("Invariant {invariant} is violated."),
         ),
-        Verdict::Deadlock => O::answered(11, "deadlock", "Deadlock reached."),
+        Verdict::Deadlock => O::answered(11, AnswerKind::Deadlock, "Deadlock reached."),
         Verdict::PropertyViolated { kind, property } => O::answered(
             if *kind == PropertyKind::SafetyTemporal {
                 12
             } else {
                 13
             },
-            "violation",
+            AnswerKind::Violation,
             property.clone(),
         ),
         Verdict::LivenessViolated { property, .. } => {
-            O::answered(13, "violation", property.clone())
+            O::answered(13, AnswerKind::Violation, property.clone())
         }
         Verdict::NextError {
             cause,
@@ -295,8 +314,12 @@ fn outcome(v: &Verdict) -> VerdictOutcome {
                 message.to_string(),
             )
         }
-        Verdict::Assumption { message, .. } => O::answered(10, "error", message.to_string()),
-        Verdict::SpecError { message, .. } => O::answered(255, "error", message.to_string()),
+        Verdict::Assumption { message, .. } => {
+            O::answered(10, AnswerKind::Error, message.to_string())
+        }
+        Verdict::SpecError { message, .. } => {
+            O::answered(255, AnswerKind::Error, message.to_string())
+        }
         Verdict::InvariantError { at, message, .. } => {
             use warpspec_abi::check_order::{CheckMode, later_invariant_error_exit};
             use warpspec_interp::InvariantErrorAt;
@@ -311,27 +334,29 @@ fn outcome(v: &Verdict) -> VerdictOutcome {
         Verdict::InitError {
             at: warpspec_interp::InitStep::Incomplete | warpspec_interp::InitStep::Unprintable,
             message,
-        } => O::answered(255, "error", message.to_string()),
+        } => O::answered(255, AnswerKind::Error, message.to_string()),
         Verdict::InitTemporalError { error, .. } => O::answered(
             if matches!(error, TlcError::Undefined(_)) {
                 151
             } else {
                 255
             },
-            "error",
+            AnswerKind::Error,
             error.to_string(),
         ),
         Verdict::InitError { message, .. } | Verdict::InitPropertyError { message, .. } => {
-            O::answered(75, "error", message.to_string())
+            O::answered(75, AnswerKind::Error, message.to_string())
         }
-        Verdict::TemporalError { failure, .. } => O::answered(255, "error", failure.to_string()),
+        Verdict::TemporalError { failure, .. } => {
+            O::answered(255, AnswerKind::Error, failure.to_string())
+        }
         Verdict::LivenessError { error, .. } => O::answered(
             if matches!(error, TlcError::Assert(_)) {
                 14
             } else {
                 255
             },
-            "error",
+            AnswerKind::Error,
             error.to_string(),
         ),
         Verdict::Continued(_) => O::Stopped(format!("{v:?}")),
@@ -457,7 +482,7 @@ impl Answer {
                     } else {
                         255
                     };
-                    result = "error";
+                    result = AnswerKind::Error;
                     disposition = Publication::Resolution(resolution(name, *failure));
                 }
             },
@@ -466,10 +491,10 @@ impl Answer {
                     match &check.held {
                         PostconditionHeld::Refused(why) => return Err(why.clone()),
                         PostconditionHeld::False | PostconditionHeld::Failed { .. }
-                            if code == 0 =>
+                            if matches!(self.verdict(), Verdict::Passed) =>
                         {
                             code = 10;
-                            result = "violation";
+                            result = AnswerKind::Violation;
                             disposition = Publication::Postcondition(check);
                         }
                         PostconditionHeld::True
@@ -527,7 +552,16 @@ impl Answer {
         Some(json!({"checked":checked,"printed":lines(prints),"error":error}))
     }
 
-    pub(super) fn publish(&self, output: &Output, startup: Vec<Vec<String>>) -> ExitCode {
+    pub(super) fn settle(
+        mut self,
+        output: &Output,
+        startup: Vec<Vec<String>>,
+        effects: &super::CheckEffects,
+    ) -> ExitCode {
+        let writes = match &mut self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => Some(std::mem::take(&mut r.report.pending_writes)),
+        };
         let resolved = match self.resolve() {
             Ok(a) => a,
             Err(why) => {
@@ -539,8 +573,26 @@ impl Answer {
                 );
             }
         };
-        if let Some(tlc) = &output.tlc {
-            return tlc.answer(&resolved);
+        let transcript = match output
+            .tlc
+            .as_ref()
+            .map(|tlc| tlc.prepare(&resolved))
+            .transpose()
+        {
+            Ok(transcript) => transcript,
+            Err(error) => return stop::fault(output, error, &startup),
+        };
+        if let Some(writes) = writes
+            && let Err(error) = effects.commit(writes)
+        {
+            return stop::fault(
+                output,
+                format!("cannot commit the check's writes: {error}"),
+                &startup,
+            );
+        }
+        if let Some(emit) = transcript {
+            return emit();
         }
         if output.json {
             println!("{}", resolved.json(output));
@@ -562,7 +614,7 @@ impl Resolved<'_> {
 
     fn json(&self, output: &Output) -> Value {
         let a = self.answer;
-        let mut out = output.envelope(self.result, self.code, a.prints());
+        let mut out = output.envelope(self.result.as_wire(), self.code, a.prints());
         if let Answer::Finished(r) = a
             && let Some(sym) = &r.report.under_symmetry
         {
@@ -598,27 +650,28 @@ impl Resolved<'_> {
             Publication::Resolution(why) => {
                 out["error"] =
                     json!({"kind":"spec_evaluation","message":why,"invariant":null,"hint":null});
-                return out;
             }
             Publication::Postcondition(check) => {
                 out["violation"] = json!({"kind":check_name(check.kind),"property":check.name});
             }
-            Publication::Primary => {
-                let v = a.verdict();
-                if self.result == "error" {
-                    out["error"] = error(v, &self.message);
-                }
-                if let Verdict::Violated { invariant } = v {
-                    out["violation"] = json!({"property":invariant});
-                }
-                if let Verdict::PropertyViolated { kind, property } = v {
-                    out["violation"] = json!({"kind":kind.name(),"property":property});
-                }
-                if let Verdict::LivenessViolated { property, lasso } = v {
-                    out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
-                    if !output.no_trace {
-                        out["lasso_trace"] = lasso.json.clone();
-                    }
+            Publication::Primary => {}
+        }
+        let v = a.verdict();
+        if !matches!(self.disposition, Publication::Postcondition(_)) {
+            if self.result == AnswerKind::Error && matches!(self.disposition, Publication::Primary)
+            {
+                out["error"] = error(v, &self.message);
+            }
+            if let Verdict::Violated { invariant } = v {
+                out["violation"] = json!({"property":invariant});
+            }
+            if let Verdict::PropertyViolated { kind, property } = v {
+                out["violation"] = json!({"kind":kind.name(),"property":property});
+            }
+            if let Verdict::LivenessViolated { property, lasso } = v {
+                out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
+                if !output.no_trace {
+                    out["lasso_trace"] = lasso.json.clone();
                 }
             }
         }
@@ -637,33 +690,34 @@ impl Resolved<'_> {
         for p in a.prints() {
             println!("{}", warpspec_interp::print_text(p));
         }
+        if matches!(self.disposition, Publication::Primary)
+            || !matches!(a.verdict(), Verdict::Passed)
+        {
+            println!("{}", self.message);
+        }
+        if !output.no_trace
+            && let Answer::Finished(r) = a
+        {
+            if let Verdict::LivenessViolated { lasso, .. } = a.verdict() {
+                println!("{}", lasso.text);
+            }
+            if let Some(t) = &r.report.trace {
+                println!("{}", t.text);
+            }
+        }
         if let Some(why) = self.resolution_error() {
             println!("{why}");
-        } else {
-            if matches!(self.disposition, Publication::Primary) {
-                println!("{}", self.message);
-            }
-            if !output.no_trace
-                && let Answer::Finished(r) = a
-            {
-                if let Verdict::LivenessViolated { lasso, .. } = a.verdict() {
-                    println!("{}", lasso.text);
+        }
+        for p in a.checks() {
+            match &p.held {
+                PostconditionHeld::True | PostconditionHeld::Refused(_) => {}
+                PostconditionHeld::False => {
+                    println!("Postcondition {} at {} is false.", p.name, p.at)
                 }
-                if let Some(t) = &r.report.trace {
-                    println!("{}", t.text);
-                }
-            }
-            for p in a.checks() {
-                match &p.held {
-                    PostconditionHeld::True | PostconditionHeld::Refused(_) => {}
-                    PostconditionHeld::False => {
-                        println!("Postcondition {} at {} is false.", p.name, p.at)
-                    }
-                    PostconditionHeld::Failed { message, .. } => println!(
-                        "Evaluating postcondition {} at {} failed.\n{message}",
-                        p.name, p.at
-                    ),
-                }
+                PostconditionHeld::Failed { message, .. } => println!(
+                    "Evaluating postcondition {} at {} failed.\n{message}",
+                    p.name, p.at
+                ),
             }
         }
         if let Some(s) = &self.stats {
@@ -781,7 +835,7 @@ mod tests {
         ));
         assert_eq!(
             outcome(&Verdict::Deadlock),
-            VerdictOutcome::answered(11, "deadlock", "Deadlock reached.")
+            VerdictOutcome::answered(11, AnswerKind::Deadlock, "Deadlock reached.")
         );
     }
 

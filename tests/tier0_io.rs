@@ -1,8 +1,9 @@
-//! Tier 0 and the CommunityModules operators TLC computes in Java, end to end: a cold check
-//! declines the first write or process, so the compiled pipeline makes each once; the
-//! interpreter alone makes each once, as TLC does; a fallback redoes nothing the generator
-//! did; and the Java fixtures reach TLC's exit code under `--cpu-backend auto`, and TLC's
-//! exit code or a named refusal under `--cpu-backend interp`
+//! Startup's effects and the CommunityModules operators TLC computes in Java, end to end. The
+//! check's one interpreter machine runs startup live, once, as TLC does: a compiled search
+//! after it starts from the values startup left, and the ALIAS and POSTCONDITIONs read them, so
+//! no write, process or print of startup happens twice whichever engine searches. The Java
+//! fixtures reach TLC's exit code, or every CPU backend refuses with the same named reason
+//! where the interpreter cannot reproduce TLC's Java
 //!
 //! Each check runs in a directory of its own, as the specs write and read files relative to
 //! it. The counts and files are TLC 1.8.0's with CommunityModules (2026.12.04)
@@ -49,14 +50,6 @@ fn check(d: &Path, spec: &str, env: &[(&str, &str)], more: &[&str]) -> Output {
     cmd.output().expect("run warpspec")
 }
 
-fn outcome(v: &Value) -> &str {
-    v["tier0"]["outcome"].as_str().unwrap_or("none")
-}
-
-fn reason(v: &Value) -> &str {
-    v["tier0"]["reason"].as_str().unwrap_or("")
-}
-
 fn read(d: &Path, f: &str) -> String {
     std::fs::read_to_string(d.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"))
 }
@@ -94,7 +87,9 @@ Inv == /\ JsonDeserialize("single") = [a |-> "x", b |-> 1]
 
 #[test]
 fn formatting_must_succeed_before_writing_or_starting_a_process() {
-    // TLC raises an evaluation error from Init and an assumption error at startup
+    // TLC raises an evaluation error from Init and an assumption error at startup; startup
+    // runs on the interpreter machine for every backend, and the JIT alone stops at a write
+    // in Init, which no compiled search makes
     let cases = [
         (
             "CSV",
@@ -145,8 +140,7 @@ ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FAL
             std::fs::write(d.path().join("Main.cfg"), "INIT Init\nNEXT Next\n").unwrap();
             let out = check(d.path(), "Main", &[], &["--cpu-backend", backend, "--json"]);
             let report = json(&out);
-            // compiled search refuses file writes and arguments it cannot stage
-            let code = if backend == "jit" && modules.contains("CSV") {
+            let code = if backend == "jit" && body.starts_with("Init == x = CSV") {
                 1
             } else {
                 expected
@@ -182,22 +176,27 @@ ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FAL
 }
 
 #[test]
-fn a_cold_check_declines_writes_and_the_compiled_check_makes_each_once() {
-    let d = workdir(TIER0, "IoWrites", |_| {});
-    let out = check(d.path(), "IoWrites", &[], &["--json"]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(outcome(&v), "declined", "{v}");
-    assert!(
-        reason(&v).contains("CSV!CSVWrite writes log.csv, an effect this speculative"),
-        "{v}"
-    );
-    assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert_eq!(counts(&v), (3, 4, 3));
-    assert_eq!(v["prints"], serde_json::json!(["\"ran\\n\""]), "{v}");
-    // one row and one run: tier 0 made neither
-    assert_eq!(read(d.path(), "log.csv"), "1#\"a\"\n");
-    assert_eq!(read(d.path(), "runs.txt"), "ran\n");
+fn a_compiled_check_starts_from_startup_s_one_run_of_its_effects() {
+    for (more, engine) in [
+        (&["--json"][..], "jit"),
+        (&["--json", "--cpu-backend", "jit"], "jit"),
+        (&["--json", "--cpu-backend", "rustc"], "rustc"),
+    ] {
+        let d = workdir(TIER0, "IoWrites", |_| {});
+        let out = check(d.path(), "IoWrites", &[], more);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{more:?}: {v}");
+        assert_eq!(v["cpu_backend"], engine, "{more:?}: {v}");
+        assert_eq!(counts(&v), (3, 4, 3), "{more:?}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(["\"ran\\n\""]),
+            "{more:?}: {v}"
+        );
+        // one row and one run: the compiled search repeated neither
+        assert_eq!(read(d.path(), "log.csv"), "1#\"a\"\n", "{more:?}");
+        assert_eq!(read(d.path(), "runs.txt"), "ran\n", "{more:?}");
+    }
 }
 
 #[test]
@@ -220,27 +219,35 @@ fn the_interpreter_alone_makes_each_write_once() {
     }
 }
 
+/// Whether the default backend fell back to the interpreter after the compiler declined
+fn fell_back(v: &Value) -> bool {
+    v["cpu_backend"] == "interp"
+        && v["notes"].as_array().is_some_and(|n| {
+            n.iter()
+                .any(|n| n.as_str().is_some_and(|n| n.contains("unsupported")))
+        })
+}
+
 #[test]
-fn a_fallback_redoes_nothing_the_generator_did() {
-    // the generator refuses the sets of no bound before committing its pending write
+fn a_fallback_redoes_nothing_startup_did() {
+    // the compiler refuses the sets of no bound, and the interpreter searches from where the
+    // machine's startup left off, writing nothing again
     let d = workdir(TIER0, "FallbackWrite", |_| {});
     let out = check(d.path(), "FallbackWrite", &[], &["--json"]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(outcome(&v), "fallback", "{v}");
+    assert!(fell_back(&v), "{v}");
     assert_eq!(counts(&v), (6, 7, 6), "{v}");
     assert_eq!(read(d.path(), "out.csv"), "1\n");
 
-    // a read and a print change nothing, so the fallback after a promoted cold check
-    // performs them and prints once
+    // a read and a print change nothing, and print once
     let d = workdir(TIER0, "FallbackRead", |p| {
         std::fs::write(p.join("in.csv"), "a\nb\n").expect("write in.csv")
     });
-    let promote = [("WARPSPEC_TIER0_MAX_STATES", "1")];
-    let out = check(d.path(), "FallbackRead", &promote, &["--json"]);
+    let out = check(d.path(), "FallbackRead", &[], &["--json"]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(outcome(&v), "fallback", "{v}");
+    assert!(fell_back(&v), "{v}");
     assert_eq!(counts(&v), (6, 7, 6));
     assert_eq!(v["prints"], serde_json::json!(["2"]), "{v}");
 }
@@ -446,8 +453,8 @@ fn files_as_tlc_leaves_them(spec: &str, d: &Path) {
 }
 
 #[test]
-fn java_fixtures_reach_tlcs_exit_code_under_auto() {
-    for &(dir, spec, tlc, _) in FIXTURES {
+fn java_fixtures_reach_tlcs_exit_code_or_the_interpreter_s_refusal_under_auto() {
+    for &(dir, spec, tlc, interp) in FIXTURES {
         let mut writable = true;
         let d = workdir(dir, spec, |p| writable = setup(spec, p));
         if !writable {
@@ -455,14 +462,20 @@ fn java_fixtures_reach_tlcs_exit_code_under_auto() {
         }
         let out = check(d.path(), spec, &[], &["--json"]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(tlc), "{spec}: {v}");
-        // tier 0 never makes a write or starts a process the compiled check then repeats
-        if spec == "StartupEffects" {
-            assert_eq!(outcome(&v), "declined", "{spec}: {v}");
-            assert!(reason(&v).contains("speculative"), "{spec}: {v}");
-        }
-        if tlc == 0 {
-            files_as_tlc_leaves_them(spec, d.path());
+        match interp {
+            Interp::Exits(_) => {
+                assert_eq!(out.status.code(), Some(tlc), "{spec}: {v}");
+                if tlc == 0 {
+                    files_as_tlc_leaves_them(spec, d.path());
+                }
+            }
+            // startup runs on the interpreter machine whatever searches after it, so a
+            // refusal there is every backend's
+            Interp::Refuses(why) => {
+                assert_eq!(out.status.code(), Some(1), "{spec}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or("");
+                assert!(message.contains(why), "{spec}: {v}");
+            }
         }
     }
 }
@@ -487,10 +500,6 @@ fn java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp() {
             }
             Interp::Refuses(why) => {
                 assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
-                assert!(
-                    text.contains("unsupported by the interpreter"),
-                    "{spec}: {text}"
-                );
                 assert!(text.contains(why), "{spec}: {text}");
             }
         }
@@ -573,13 +582,16 @@ fn a_named_pipe_is_refused_before_any_engine_reads_it() {
 
 /// TLC 1.8.0 on `AliasAfterWrite`, with `log.csv` empty: the ASSUME appends one row, and the
 /// ALIAS, which counts the file's records, shows `count = 0` in both states of the trace to
-/// the violated `Inv` (exit 12), as TLC evaluates it over what its startup read. A cold check
-/// and the compiled check write the row once and show TLC's trace; the interpreter alone,
-/// which keeps no record of what its startup read for the generator's ALIAS after it,
-/// refuses before it writes anything
+/// the violated `Inv` (exit 12), as TLC evaluates it over what its startup read. The machine
+/// that ran startup evaluates the ALIAS from the value startup computed, so every backend
+/// writes the row once and shows TLC's trace
 #[test]
 fn an_alias_after_a_startup_write_sees_what_tlc_read() {
-    for more in [&["--json"][..], &["--json", "--cpu-backend", "jit"]] {
+    for more in [
+        &["--json"][..],
+        &["--json", "--cpu-backend", "jit"],
+        &["--json", "--cpu-backend", "interp"],
+    ] {
         let d = workdir(TIER0, "AliasAfterWrite", |d| {
             std::fs::write(d.join("log.csv"), "").expect("an empty log")
         });
@@ -595,33 +607,13 @@ fn an_alias_after_a_startup_write_sees_what_tlc_read() {
         }
         assert_eq!(read(d.path(), "log.csv"), "1\n", "{more:?}");
     }
-    let d = workdir(TIER0, "AliasAfterWrite", |d| {
-        std::fs::write(d.join("log.csv"), "").expect("an empty log")
-    });
-    let out = check(
-        d.path(),
-        "AliasAfterWrite",
-        &[],
-        &["--json", "--cpu-backend", "interp"],
-    );
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    let message = v["error"]["message"].as_str().unwrap_or("");
-    assert!(
-        message.contains("CSV!CSVWrite writes log.csv, which an ALIAS, VIEW or POSTCONDITION"),
-        "{v}"
-    );
-    assert_eq!(
-        read(d.path(), "log.csv"),
-        "",
-        "the interpreter wrote nothing"
-    );
 }
 
-/// TLC runs the command once and reaches six states. If the compiler stops after
-/// the command, no second engine can safely repeat startup
+/// TLC runs the command once and reaches six states. Startup ran it on the machine before the
+/// compiler refused the spec, so the interpreter searching after the refusal starts from that
+/// one run and gives TLC's answer
 #[test]
-fn a_process_before_a_generation_refusal_blocks_handoff() {
+fn a_process_before_a_compiler_refusal_runs_once() {
     let d = workdir(TIER0, "FallbackWrite", |d| {
         let tla = read(d, "FallbackWrite.tla")
             .replace("TLC, CSV", "TLC, CSV, IOUtils")
@@ -631,9 +623,183 @@ ASSUME CSVWrite"#);
     });
     let out = check(d.path(), "FallbackWrite", &[], &["--json"]);
     let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert!(fell_back(&v), "{v}");
+    assert_eq!(counts(&v), (6, 7, 6), "{v}");
+    assert_eq!(v["prints"], serde_json::json!(["\"begin\""]), "{v}");
     assert_eq!(read(d.path(), "runs.txt"), "ran\n");
-    assert!(!d.path().join("out.csv").exists(), "{v}");
+    assert_eq!(read(d.path(), "out.csv"), "1\n");
+}
+
+/// A regular file passes the destination check. The child can open it but cannot
+/// extend it, so only committing the held write fails
+#[test]
+fn a_failed_commit_publishes_only_a_fault_and_startup_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("Main.tla"),
+        r#"---- MODULE Main ----
+EXTENDS TLC, CSV
+VARIABLE x
+ASSUME PrintT("startup")
+Init == x = 0 /\ PrintT(x)
+Next == x' = 1
+Log == CSVWrite("%s", <<x>>, "held.csv")
+Bad == FALSE
+====
+"#,
+    )
+    .unwrap();
+    for post in ["", "POSTCONDITION Bad"] {
+        std::fs::write(
+            d.join("Main.cfg"),
+            format!("INIT Init NEXT Next INVARIANT Log {post}"),
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .args([
+                "-ec",
+                r#"trap '' XFSZ
+ulimit -f 0
+exec "$@" "#,
+                "check",
+                env!("CARGO_BIN_EXE_warpspec"),
+                "check",
+                "Main.tla",
+                "--cpu",
+                "--cpu-backend",
+                "interp",
+                "--no-cache",
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).expect("one complete JSON report");
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["reason"], "fault", "{v}");
+        assert_eq!(v["prints"], serde_json::json!(["\"startup\""]));
+        for field in [
+            "stats",
+            "violation",
+            "trace",
+            "lasso_trace",
+            "postcondition",
+            "simulation",
+            "cache",
+        ] {
+            assert!(v[field].is_null(), "{v}");
+        }
+        assert_eq!(std::fs::metadata(d.join("held.csv")).unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn an_initial_invariant_cannot_read_a_later_register_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("Main.cfg"), "INIT Init NEXT Next INVARIANT Inv").unwrap();
+    for seed in ["", r#"ASSUME TLCSet(1, "hello")"#] {
+        std::fs::write(
+            d.join("Main.tla"),
+            format!(
+                r#"---- MODULE Main ----
+EXTENDS TLC
+VARIABLE x
+{seed}
+Init == (x = 0) \/ (x = 1 /\ TLCSet(1, 5))
+Next == x' = x
+Inv == (x = 0 /\ TLCGet(1) = 0) \/ (x = 1 /\ TLCGet(1) = 5)
+====
+"#
+            ),
+        )
+        .unwrap();
+        for backend in ["interp", "jit", "rustc", "auto"] {
+            let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(75), "{backend} {seed}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation");
+            assert_eq!(v["error"]["invariant"], "Inv");
+            assert_eq!(v["stats"]["generated"], 1);
+            assert_eq!(v["stats"]["distinct"], 1);
+            assert_eq!(v["stats"]["queue"], 1);
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1);
+            assert_eq!(v["trace"][0]["vars"]["x"], 0);
+        }
+    }
+}
+
+#[test]
+fn a_failed_postcondition_keeps_the_invariant_and_its_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("Post.cfg"),
+        "INIT Init NEXT Next INVARIANT Inv POSTCONDITION Bad",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("Post.tla"),
+        r#"---- MODULE Post ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Inv == x = 0
+Bad == Assert(FALSE, "post")
+====
+"#,
+    )
+    .unwrap();
+    let out = check(d, "Post", &[], &["--cpu-backend", "interp", "--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["violation"]["property"], "Inv");
+    assert_eq!(v["stats"]["generated"], 2);
+    assert_eq!(v["stats"]["distinct"], 2);
+    assert_eq!(v["postcondition"]["checked"][0]["outcome"], "failed");
+    assert_eq!(v["trace"][0]["vars"]["x"], 0);
+    assert_eq!(v["trace"][1]["vars"]["x"], 1);
+}
+
+#[test]
+fn a_pruned_register_check_can_fall_back_without_running_forced_searches() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("Main.cfg"),
+        "INIT Init NEXT Next CONSTRAINT Keep INVARIANT Inv",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("Main.tla"),
+        r#"---- MODULE Main ----
+EXTENDS TLC
+VARIABLE x
+Init == (x = 0 /\ TLCSet(1, 4)) \/ (x = 1 /\ TLCSet(1, 5))
+Next == x' = x
+Keep == x = 1
+Inv == (x = 0 /\ TLCGet(1) = 4) \/ (x = 1 /\ TLCGet(1) = 5)
+====
+"#,
+    )
+    .unwrap();
+    for backend in ["auto", "jit", "rustc"] {
+        let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        if backend == "auto" {
+            assert_eq!(out.status.code(), Some(0), "{v}");
+            assert_eq!(v["cpu_backend"], "interp");
+            assert_eq!(v["stats"]["distinct"], 1);
+            assert_eq!(v["stats"]["generated"], 3);
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(v["result"], "stopped");
+            assert_eq!(v["error"]["reason"], "unsupported");
+            assert!(v["stats"].is_null());
+        }
+    }
 }

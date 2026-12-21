@@ -21,9 +21,12 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, PackedModel, ReadyRun,
-    Recorded, RunConfig, StartupOutcome, Stats, Stop,
+    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, LiveEffects, PackedModel,
+    ReadyRun, RunConfig, StartupOutcome, Stats, Stop,
 };
+
+mod effects;
+pub(crate) use effects::CheckEffects;
 
 enum Refusal {
     Search(&'static str),
@@ -150,7 +153,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             if let Backend::Gpu { cuda } = r.backend {
                 stop = eligibility::mode_without_cpu(cuda, &stop.message(), &mut output);
             }
-            return output.show(Err(stop), startup_prints);
+            return output.stop(stop);
         }
     };
     if let Some(tlc) = output.tlc.as_mut()
@@ -162,12 +165,22 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     let bounded = r.options.slots.is_some() || r.options.workers > 1;
     let cache = match crate::cache::Store::for_check(&r, &pinned) {
         Ok(cache) => cache,
-        Err(e) => return output.show(Err(Stop::Fault(e.to_string())), startup_prints),
+        Err(e) => return output.stop(Stop::Fault(e.to_string())),
     };
+    let effects = match CheckEffects::new() {
+        Ok(owner) => owner,
+        Err(stop) => return output.stop(stop),
+    };
+    // the one machine runs startup live, then searches or binds a compiled search's claim and
+    // runs the finalizers, all through this owner
     let run = interp::startup(
         &r.spec,
         &r.cfg,
-        RunConfig::recorded(r.options, Default::default()),
+        RunConfig {
+            grant: effects.grant(),
+            limits: Default::default(),
+            options: r.options,
+        },
         |outcome| match outcome {
             StartupOutcome::Settled(done) => {
                 if let Backend::Gpu { cuda } = r.backend {
@@ -178,9 +191,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                         &mut output,
                     ))
                 } else {
-                    Ok(report::Completion::Answer(report::Answer::Settled(
-                        Box::new(done),
-                    )))
+                    Ok(report::Completion::settled(done))
                 }
             }
             StartupOutcome::Ready(ready) => {
@@ -200,7 +211,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             }
         },
     );
-    output.show(run, startup_prints)
+    output.show(run, startup_prints, &effects)
 }
 
 #[derive(Clone, Copy)]
@@ -229,7 +240,7 @@ pub(crate) enum Path {
 }
 
 fn interpret(
-    ready: ReadyRun<'_, Recorded>,
+    ready: ReadyRun<'_, LiveEffects>,
     why: Option<String>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
@@ -255,7 +266,7 @@ impl Policy {
 
     fn decline(
         &self,
-        ready: ReadyRun<'_, Recorded>,
+        ready: ReadyRun<'_, LiveEffects>,
         reason: Retry,
         output: &mut report::Output,
     ) -> Result<report::Completion, Stop> {
@@ -287,7 +298,7 @@ fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
 }
 
 fn execute(
-    ready: ReadyRun<'_, Recorded>,
+    ready: ReadyRun<'_, LiveEffects>,
     cpu: Cpu,
     bounded: bool,
     opts: CompileOptions,
@@ -337,6 +348,11 @@ fn execute(
             }
             DeclineReason::ResourceLimit { stop, .. } if !policy.permits_fallback() => {
                 return Err(Stop::Limit(stop.to_string()));
+            }
+            d @ DeclineReason::UnsupportedEffect { .. } if !policy.permits_fallback() => {
+                let (run, exit) = ready.initial_before_refusal(d.to_string())?;
+                output.start(Path::Interpreter);
+                return Ok(report::Completion::finished(run.finish(exit)?));
             }
             d => return fallback(ready, d.to_string(), output),
         },

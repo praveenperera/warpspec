@@ -1460,15 +1460,40 @@ pub(crate) fn replay_quietly<P: Spec, R>(regs: Option<&std::collections::BTreeMa
     out
 }
 
+/// `replay` exploring the search's states again from Init, inside [`replay_quietly`]: a model
+/// whose Init writes registers ([`init_writes_registers`]) starts from the registers Init
+/// began with and writes them again on this thread alone as the replay passes each initial
+/// state, so each check reads what TLC read there, and the search's registers and Init's
+/// effects yet to do are as they were once it returns
+fn from_init_quietly<P: Spec, R>(replay: impl FnOnce() -> R) -> R {
+    replay_quietly::<P, _>(None, || {
+        if init_writes_registers::<P>() {
+            crate::rt::rehearse(|| {
+                crate::rt::replay_from_init();
+                replay()
+            })
+        } else {
+            replay()
+        }
+    })
+}
+
 /// The first failure a one-worker search from Init meets, with TLC's totals there, for a
 /// search that no longer holds the failing level's states or did not expand it in TLC's order
-/// (`--compact`, `--spill`, several workers). A model that writes TLC's registers cannot be
-/// searched again from Init, as its registers were Init's only once
+/// (`--compact`, `--spill`, several workers). A model that writes TLC's registers or draws as
+/// it searches cannot be searched again from Init, as its registers and random stream were
+/// Init's only once; one whose Init alone writes registers writes them again in Init's order
+/// ([`from_init_quietly`])
 pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> StopReplay {
-    if P::meta().runtime.is_some_and(|r| r.one_worker) || crate::init_order::first_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Distinct).is_some() {
+    if writes_registers::<P>() {
         return StopReplay::NoFailure;
     }
-    replay_quietly::<P, _>(None, || recount_from_init::<P>(deadlock, false))
+    from_init_quietly::<P, _>(|| {
+        if crate::init_order::first_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Distinct).is_some() {
+            return StopReplay::NoFailure;
+        }
+        recount_from_init::<P>(deadlock, false)
+    })
 }
 
 /// What TLC's replay meets where a search stopped on invariant code `code`, an error on a kept
@@ -1477,10 +1502,10 @@ pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> StopReplay {
 /// checks the `PROPERTY`'s `[][A]_v` conjuncts, which the replay checks on every step
 pub(crate) fn replay_at<P: Spec>(code: u32, deadlock: bool, action_props: bool) -> (crate::check_order::ReplaySeen, Option<crate::progress::Stop>) {
     use crate::check_order::ReplaySeen;
-    if P::meta().runtime.is_some_and(|r| r.one_worker) {
-        return (ReplaySeen::Unknown("the model writes TLC's registers, so warpspec cannot search it again from Init to replay the step"), None);
+    if writes_registers::<P>() {
+        return (ReplaySeen::Unknown("the model writes TLC's registers or draws as it searches, so warpspec cannot search it again from Init to replay the step"), None);
     }
-    match replay_quietly::<P, _>(None, || recount_from_init::<P>(deadlock, action_props)) {
+    match from_init_quietly::<P, _>(|| recount_from_init::<P>(deadlock, action_props)) {
         StopReplay::Found(LevelStop { stop: SafetyStop::Invariant(c), at, replay: Some(r) }) if c == code => (r, Some(at)),
         StopReplay::TooLarge => (ReplaySeen::Unknown("the state it replays is past the one-worker search's limit"), None),
         _ => (ReplaySeen::Unknown("a one-worker search in TLC's order does not stop where the run did"), None),
@@ -1492,7 +1517,12 @@ fn recount_from_init<P: Spec>(deadlock: bool, action_props: bool) -> StopReplay 
     let mut seen = std::collections::HashSet::new();
     let mut cur = Vec::new();
     crate::rt::set_level(0);
-    for s in P::init() {
+    let init = P::init();
+    // Init's states in TLC's order, doing what Init wrote before each as TLC did; a pruned one
+    // that fails a check is the failure `first_failure` stops at first
+    for (_, item) in crate::init_order::replay::<P>(warpspec_abi::check_order::CheckMode::Bfs) {
+        let crate::init_order::Item::Kept(i) = item else { continue };
+        let s = &init[i];
         if seen.insert(P::fp(s)) {
             if P::invariants_hold(s) != 0 {
                 return StopReplay::NoFailure;
@@ -1500,6 +1530,8 @@ fn recount_from_init<P: Spec>(deadlock: bool, action_props: bool) -> StopReplay 
             cur.push(*s);
         }
     }
+    // the levels read the registers Init left once its states were checked
+    crate::rt::start_rest();
     let (mut depth, mut generated) = (0, P::meta().init_generated);
     while !cur.is_empty() {
         if seen.len() as u64 > RECOUNT_STATES {
@@ -1645,17 +1677,31 @@ pub struct TraceArgs {
 /// TLC's default `-maxSetSize`
 pub const TLC_MAX_SET_SIZE: u64 = 1_000_000;
 
-/// Whether the model writes TLC's registers as it runs, which ties each check to the order
-/// TLC makes it in
+/// Whether the model writes TLC's registers or draws with RandomElement as it searches,
+/// which ties each check to the order TLC makes it in and the search to one worker
 pub(crate) fn writes_registers<P: Spec>() -> bool {
     P::meta().runtime.is_some_and(|r| r.one_worker)
+}
+
+/// Whether Init itself, past what startup set, writes TLC's registers, which TLC does as it
+/// generates each initial state, so a check of one reads what Init wrote up to it
+pub(crate) fn init_writes_registers<P: Spec>() -> bool {
+    P::meta().runtime.is_some_and(|r| crate::rt::init_writes(r.recovery.map_or(0, |e| e.seeds)))
+}
+
+/// Whether exploring the search's states again must start from the registers Init began with
+/// and write them again as TLC did, on one worker: the model writes registers as it searches
+/// ([`writes_registers`]), or Init does ([`init_writes_registers`])
+pub(crate) fn replays_registers<P: Spec>() -> bool {
+    writes_registers::<P>() || init_writes_registers::<P>()
 }
 
 /// Why a search that does not run TLC's runtime operators refuses a model that calls them
 pub(crate) const RUNTIME_OPERATORS: &str = "the model calls TLC's TLCGet, TLCSet, Print or PrintT as it explores states";
 
-/// Why a search that checks out of TLC's order refuses a model that writes registers
-pub(crate) const WRITES_REGISTERS: &str = "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it";
+/// Why a search that checks out of TLC's order refuses a model that writes registers or draws
+/// as it searches
+pub(crate) const WRITES_REGISTERS: &str = "the model writes TLC's registers with TLCSet or draws with RandomElement as it searches, so each successor's CONSTRAINT and invariants must be checked as Next generates it";
 
 /// Why a search on one worker cannot move to the compact set or spill, at its budget or by
 /// `--compact`, for a model that prints
@@ -1702,8 +1748,9 @@ pub(crate) enum InitEffects {
 
 /// Readies the checker's runtime (`crate::rt`) for a model that calls it, before its search:
 /// keeps what the ASSUMEs set and Init printed and set, and does it as `fx` says, and gives
-/// the workers the search runs on, one when the model writes TLC's registers, which every
-/// state's expansion shares
+/// the workers the search runs on, one when the model writes TLC's registers or draws with
+/// RandomElement as it searches, as every state's expansion shares the registers and the
+/// random stream
 pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize> {
     let Some(rt) = P::meta().runtime else {
         return Ok(threads);
@@ -1731,7 +1778,7 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
         }
     }
     if rt.one_worker && threads > 1 {
-        eprintln!("note: the model writes TLC's registers with TLCSet, so the search runs on one worker, as TLC's does");
+        eprintln!("note: the model writes TLC's registers with TLCSet or draws with RandomElement as it searches, so the search runs on one worker, as TLC's does");
         return Ok(1);
     }
     Ok(threads)
@@ -1739,24 +1786,38 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
 
 /// `f` on the thread count it may use, as the search's states are explored again to find a
 /// trace: nothing prints a second time, and every exploration starts where the search did,
-/// with `TLCGet("level")` at the initial states' and a model that writes registers from the
-/// search's start, in its order on one worker, so each state reads the registers the search
-/// read there. The original registers are restored before TLC recovery runs
+/// with `TLCGet("level")` at the initial states' and a model whose search or Init writes
+/// registers ([`replays_registers`]) from the registers Init began with, in its order on one
+/// worker, so each state reads the registers the search read there. The original registers
+/// are restored before TLC recovery runs
 pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) -> T) -> T {
-    let writes = writes_registers::<P>();
-    let after_search = writes.then(crate::rt::snapshot);
-    let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    // the search that stopped left the level at its last, which an initial state's invariant
-    // would read as its own
+    if replays_registers::<P>() {
+        return crate::rt::rehearse(|| {
+            crate::rt::set_thread_level(None);
+            crate::rt::set_level(0);
+            crate::rt::replay_from_init();
+            f(1)
+        });
+    }
+    let was = crate::rt::mute(crate::rt::Mute::All);
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
-    if writes {
-        crate::rt::replay_from_init();
-    }
-    let r = f(if writes { 1 } else { threads });
-    if let Some(regs) = after_search { crate::rt::restore(&regs); }
+    let r = f(threads);
     crate::rt::mute(was);
     r
+}
+
+/// Rebuilds a step of an existing path without walking Init. The first expansion reads
+/// the registers Init left, and any later snapshot belongs to the path itself
+pub(crate) fn after_init<P: Spec, T>(f: impl FnOnce() -> T) -> T {
+    crate::rt::rehearse(|| {
+        if replays_registers::<P>() {
+            crate::rt::replay_from_start();
+        } else {
+            crate::rt::mute(crate::rt::Mute::All);
+        }
+        f()
+    })
 }
 
 /// Whether a stop on a failed invariant must explore again for the first failure TLC meets:
@@ -1824,7 +1885,7 @@ pub(crate) fn traced<P: Spec>(
                     trace::FirstInv::Initial(_) => (RaisedOn::Initial, None),
                     trace::FirstInv::Kept(_) => (RaisedOn::Kept, None),
                     trace::FirstInv::Pruned { code, parent, level } => {
-                        (RaisedOn::Pruned, exploring_again::<P, _>(threads, |_| trace::pruned_state_tla::<P>(&parent, code, level)))
+                        (RaisedOn::Pruned, after_init::<P, _>(|| trace::pruned_state_tla::<P>(&parent, code, level)))
                     }
                 };
                 settled_path = path;

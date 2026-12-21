@@ -281,32 +281,27 @@ impl Printer {
         self.finish(kind.exit_code())
     }
 
-    pub(crate) fn answer(&self, resolved: &Resolved<'_>) -> ExitCode {
+    pub(crate) fn prepare<'a>(
+        &'a self,
+        resolved: &'a Resolved<'_>,
+    ) -> Result<impl FnOnce() -> ExitCode + 'a, String> {
+        let prepared = PreparedTranscript::try_from(resolved).map_err(|e| e.to_string())?;
+        Ok(move || self.answer(resolved, prepared))
+    }
+
+    fn answer(&self, resolved: &Resolved<'_>, prepared: PreparedTranscript<'_>) -> ExitCode {
         let a = resolved.answer;
         let s = self.stream;
-        let prepared = match PreparedTranscript::try_from(resolved) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let startup = match a {
-                    Answer::Settled(r) => r.prints.as_slice(),
-                    Answer::Finished(r) => r
-                        .report
-                        .prints
-                        .get(..r.report.startup_prints)
-                        .unwrap_or_default(),
-                };
-                return self.stop(StopKind::Runner, &error.to_string(), startup);
-            }
-        };
         let messages = match a {
             Answer::Settled(r) => &r.messages,
             Answer::Finished(r) => &r.report.messages,
         };
-        self.preamble();
         if let Err(e) = self.write_user(a.prints()) {
+            self.preamble();
             s.emit(1000, 1, e);
             return self.finish(1);
         }
+        self.preamble();
         self.start(&resolved.warnings);
         // TLC computes the constants, warns of the cfg's checks, then checks the ASSUMEs
         self.prints(prepared.startup.constants);
