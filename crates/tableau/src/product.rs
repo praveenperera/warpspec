@@ -656,6 +656,22 @@ pub enum ViewAgreement {
 }
 
 impl ViewAgreement {
+    /// An arrival that leaves every tableau node cannot affect this check's
+    /// future. A check without tableau predicates has no such exit condition
+    pub fn live_in<'a>(
+        mut nodes: impl Iterator<Item = &'a [u32]>,
+        tableau: impl Fn(u32) -> bool,
+        arrival: &[u64],
+    ) -> bool {
+        nodes.any(|lits| {
+            lits.iter().all(|&raw| {
+                let lit = Literal::decode(raw);
+                !lit.tableau(&tableau)
+                    || lit.holds(|k| arrival[k as usize / 64] >> (k % 64) & 1 != 0)
+            })
+        })
+    }
+
     /// A later match cannot restore an earlier loss of information
     pub fn observe(&mut self, agrees: bool) {
         if !agrees {

@@ -1011,7 +1011,33 @@ struct Graph {
     dbw: usize,
 }
 
-/// A repeated view cannot hide a changed predicate, even on a passing search
+/// Only a concrete arrival that can continue a temporal check needs a representative
+fn observe_alias<P: Spec>(agreement: &mut warpspec_tableau::product::ViewAgreement, rep: &P::St, s: &P::St) {
+    if rep.as_ref() == s.as_ref() {
+        return;
+    }
+    let live = &P::meta().live;
+    if let Some(atoms) = live.tableau.filter(|atoms| !atoms.is_empty()) {
+        let mut arrival = vec![0; live.state_atoms.div_ceil(64).max(1)];
+        let was = crate::rt::mute(crate::rt::Mute::All);
+        let err = P::live_tableau(s, &mut arrival);
+        crate::rt::mute(was);
+        if err != 0 {
+            agreement.observe(false);
+            return;
+        }
+        if !live.checks.iter().any(|(_, nodes, _)| {
+            warpspec_tableau::product::ViewAgreement::live_in(
+                nodes.iter().map(|node| node.1), |k| atoms.contains(&k), &arrival,
+            )
+        }) {
+            return;
+        }
+    }
+    agreement.observe(alias_agrees::<P>(rep, s));
+}
+
+/// A witness must preserve all predicates even when the arrival exits a tableau
 fn alias_agrees<P: Spec>(rep: &P::St, s: &P::St) -> bool {
     if rep.as_ref() == s.as_ref() {
         return true;
@@ -1546,7 +1572,7 @@ fn explore<P: Spec>(
         } else if hashes {
             let id = index.get_ram(fp).unwrap() as usize;
             let rep = P::load(&g.states.range(id * P::W, (id + 1) * P::W)?);
-            agreement.observe(alias_agrees::<P>(&rep, s));
+            observe_alias::<P>(&mut agreement, &rep, s);
         }
     }
 
@@ -1803,7 +1829,7 @@ fn explore<P: Spec>(
                         if hashes && e != first {
                             let at = id as usize * P::W;
                             let rep = P::load(&g.states.range(at, at + P::W)?);
-                            agreement.observe(alias_agrees::<P>(&rep, &p.fresh[p.fresh_ix[e] as usize]));
+                            observe_alias::<P>(&mut agreement, &rep, &p.fresh[p.fresh_ix[e] as usize]);
                         }
                         run.push((id, e));
                     }

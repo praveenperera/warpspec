@@ -5590,3 +5590,98 @@ fn view_aliases_preserve_temporal_atoms_and_close_at_a_concrete_entry() {
     assert_eq!(lasso.json["cycle"][1]["vars"]["y"], 4);
     assert_eq!(lasso.json["back_to"]["state"], 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn simulation_output_distinguishes_denial_from_write_failure() {
+    use warpspec_interp::{SimOptions, SimReport, simulate};
+
+    let dir = std::env::temp_dir().join(format!("warpspec-sim-write-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let spec = dir.join("SimWrite.tla");
+    let cfg = dir.join("SimWrite.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE SimWrite ----\nVARIABLE x\nInit == x = 0\nNext == x' = 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init NEXT Next\n").unwrap();
+    let run = |file, grant| {
+        simulate(
+            &spec,
+            &cfg,
+            &SimOptions {
+                file: Some(file),
+                traces: 1,
+                depth: 1,
+                seed: 1,
+                startup_seed: 1,
+                replay: None,
+                refuse_draws: false,
+                workers: 1,
+                per_worker: Some(1),
+            },
+            RunConfig {
+                grant,
+                limits: Limits::default(),
+                options: Options::default(),
+            },
+        )
+    };
+    let failed = run("/dev/null/SimWrite".into(), effects::startup());
+    assert!(matches!(failed, Err(Stop::Fault(_))), "{failed:?}");
+    let granted = run(dir.join("Allowed"), effects::startup());
+    assert!(
+        matches!(
+            granted,
+            Ok(SimReport {
+                verdict: Verdict::Passed,
+                ..
+            })
+        ),
+        "{granted:?}"
+    );
+    let text = std::fs::read_to_string(dir.join("Allowed_0_0")).unwrap();
+    assert!(
+        text.contains("STATE_1 ==") && text.contains("x = 0"),
+        "{text}"
+    );
+    let denied = run(dir.join("Denied"), effects::startup_denying_output());
+    assert!(matches!(denied, Err(Stop::Unsupported(_))), "{denied:?}");
+    assert!(!dir.join("Denied_0_0").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn view_aliases_only_need_agreement_while_a_check_remains_live() {
+    let dir = repo().join("specs/regress");
+    let run = |model: &str, cfg: &str| {
+        check(
+            &dir.join(format!("{model}.tla")),
+            &dir.join(format!("{cfg}.cfg")),
+            &Options::default(),
+            Limits::default(),
+        )
+    };
+    for (model, cfg, counts) in [
+        ("ViewAbi", "ViewAbi", (1, 2, 1)),
+        ("ViewTableau", "ViewTableauReaches", (1, 2, 1)),
+        ("ViewLive", "ViewLive", (2, 3, 2)),
+    ] {
+        let r = run(model, cfg).unwrap();
+        assert_eq!(r.verdict, Verdict::Passed, "{cfg}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            counts,
+            "{cfg}"
+        );
+    }
+    for (model, cfg) in [
+        ("ViewPass", "ViewPass"),
+        ("ViewMixedAtoms", "ViewMixedAtoms"),
+        ("ViewMixedAtoms", "ViewMixedAtomsRecurring"),
+    ] {
+        let r = run(model, cfg);
+        assert!(matches!(r, Err(Stop::Unsupported(_))), "{cfg}: {r:?}");
+    }
+}

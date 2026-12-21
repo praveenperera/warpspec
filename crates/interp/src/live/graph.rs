@@ -602,7 +602,7 @@ impl<'p> Recorder<'p> {
         m: &Machine<'p>,
         plan: &Plan<'p>,
         atoms: &[usize],
-        t: &List<Value>,
+        t: &[Value],
     ) -> R<Vec<u64>> {
         let sw = plan.state.len().div_ceil(64).max(1);
         let mut bits = vec![0u64; sw];
@@ -1068,6 +1068,28 @@ impl<'p> Recorder<'p> {
 
     /// A merged state must preserve all temporal predicates, including ENABLED
     pub fn check_alias(&mut self, m: &Machine<'p>, id: u32, s: &[Value]) -> R<()> {
+        if same_state(s, &self.states[id as usize]) {
+            return Ok(());
+        }
+        if !self.plan.tableau_atoms.is_empty() {
+            let arrival = match Self::eval_state_atoms(m, &self.plan, &self.plan.tableau_atoms, s) {
+                Ok(bits) => bits,
+                Err(f @ Fault::Internal(_)) => return Err(f),
+                Err(_) => {
+                    self.agreement.observe(false);
+                    return Ok(());
+                }
+            };
+            if !self.plan.checks.iter().any(|check| {
+                warpspec_tableau::product::ViewAgreement::live_in(
+                    check.tableau.nodes.iter().map(|node| node.lits.as_slice()),
+                    |k| self.plan.tableau_atoms.binary_search(&(k as usize)).is_ok(),
+                    &arrival,
+                )
+            }) {
+                return Ok(());
+            }
+        }
         let agrees = self.alias_agrees(m, id, s)?;
         self.agreement.observe(agrees);
         Ok(())

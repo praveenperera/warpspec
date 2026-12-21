@@ -18,7 +18,7 @@ use warpspec_abi::check_order::{
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::check::{
     CheckError, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind, Pruner,
-    Replay, Stop, Trace, Verdict,
+    Replay, Stop, Trace, Verdict, stop_without_verdict,
 };
 use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
@@ -280,10 +280,7 @@ fn run_inner<'a>(
         };
         let failed = match walk_init(CheckMode::Simulate, &mut checks) {
             Ok(fate) => Ok(fate),
-            Err((_, SimFail::Fault(Fault::Internal(w)))) => return Err(Stop::Fault(w)),
-            Err((_, SimFail::Fault(Fault::Unsupported(w)))) => return Err(Stop::Unsupported(w)),
-            Err((_, SimFail::Fault(Fault::MaybeEval(w)))) => return Err(Stop::MaybeEval(w)),
-            Err((_, SimFail::Fault(f))) => return Err(Stop::Unsupported(f.message().to_string())),
+            Err((_, SimFail::Fault(f))) => return Err(stop_without_verdict(f)),
             Err((_, fail)) => Err(fail),
         };
         let kept = match failed {
@@ -304,7 +301,7 @@ fn run_inner<'a>(
                             None,
                             &format!("Error: Evaluating constraint failed: {}", f.message()),
                         )
-                        .map_err(|f| Stop::Unsupported(f.message().to_string()))?,
+                        .map_err(stop_without_verdict)?,
                     ),
                     SimFail::Invariant(inv_idx, breach) => {
                         let name = props.invariants[inv_idx].name.clone();
@@ -322,7 +319,7 @@ fn run_inner<'a>(
                                         "Error: Invariant {name} is violated by the initial state:"
                                     ),
                                 )
-                                .map_err(|f| Stop::Unsupported(f.message().to_string()))?,
+                                .map_err(stop_without_verdict)?,
                             ),
                             SimBreach::Error(message) => (
                                 Verdict::InvariantError {
@@ -337,7 +334,7 @@ fn run_inner<'a>(
                                     Some(&name),
                                     &format!("Error: Evaluating invariant {name} failed."),
                                 )
-                                .map_err(|f| Stop::Unsupported(f.message().to_string()))?,
+                                .map_err(stop_without_verdict)?,
                             ),
                         }
                     }
@@ -372,7 +369,7 @@ fn run_inner<'a>(
                 .push(st_vals, Some(&m.memory), || {
                     "simulation kept initial states".into()
                 })
-                .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
+                .map_err(stop_without_verdict)?;
         }
     }
 
@@ -413,7 +410,7 @@ fn run_inner<'a>(
 
     for trace_id in trace_range {
         m.reclaim_closures(init_states.as_slice(), &props)
-            .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
+            .map_err(stop_without_verdict)?;
         if m.expired() {
             return Err(Stop::Limit("simulation time limit reached".into()));
         }
@@ -428,7 +425,7 @@ fn run_inner<'a>(
             Some(&m.memory),
             || "simulation trace path".into(),
         )
-        .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
+        .map_err(stop_without_verdict)?;
         let mut steps_taken: u64 = 0;
 
         for step in 0..sim.depth {
@@ -536,7 +533,7 @@ fn run_inner<'a>(
                             e.action.as_deref(),
                             &format!("Error: Evaluating Next failed: {}", f.message()),
                         )
-                        .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
+                        .map_err(stop_without_verdict)?;
                         let secs = start.elapsed().as_secs_f64();
                         Ok(SimReport {
                             verdict: Verdict::NextError {
@@ -614,7 +611,7 @@ fn run_inner<'a>(
                 if prog.check_deadlock {
                     let trace =
                         render_sim_trace(prog, &path, "deadlock", None, "Error: Deadlock reached.")
-                            .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
+                            .map_err(stop_without_verdict)?;
                     let secs = start.elapsed().as_secs_f64();
                     return Ok(SimReport {
                         verdict: Verdict::Deadlock,
@@ -648,7 +645,7 @@ fn run_inner<'a>(
             path.push((next_st, Some(next_label)), Some(&m.memory), || {
                 "simulation trace path".into()
             })
-            .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
+            .map_err(stop_without_verdict)?;
             steps_taken += 1;
         }
 
@@ -660,8 +657,8 @@ fn run_inner<'a>(
                     "simulated liveness with effects or safety-temporal checks".into(),
                 ));
             }
-            if let Some((property, lasso)) = check_behavior(m, &mut graph, &path)
-                .map_err(|f| Stop::Unsupported(f.to_string()))?
+            if let Some((property, lasso)) =
+                check_behavior(m, &mut graph, &path).map_err(stop_without_verdict)?
             {
                 let seconds = start.elapsed().as_secs_f64();
                 return Ok(SimReport {
@@ -706,7 +703,7 @@ fn run_inner<'a>(
                 .map(|(s, l)| (s.clone(), l.as_ref().map(|x| x.name.to_string())))
                 .collect();
             write_sim_behavior_file(prefix, worker, local_id, prog, &m.authority, &flat)
-                .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
+                .map_err(stop_without_verdict)?;
         }
 
         traces_completed += 1;

@@ -2411,6 +2411,15 @@ pub(crate) type Found = (
     Option<crate::diag::DumpReport>,
 );
 
+/// Keep operational failures distinct when an evaluation cannot supply a verdict
+pub(crate) fn stop_without_verdict(f: Fault) -> Stop {
+    if f.is_refusal() {
+        stop(f)
+    } else {
+        Stop::Unsupported(f.message().to_string())
+    }
+}
+
 /// An error outside the search's own handling: one the interpreter cannot rank as TLC does
 pub(crate) fn stop(f: Fault) -> Stop {
     match f {
