@@ -533,12 +533,15 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
         let mut request = self.packed_request(input, model)?;
         let sim = &plan.options;
+        let actions = u32::try_from(self.m.actions.get().expect("startup split").len())
+            .map_err(|_| self.rejected())?;
         let w = claim::WalkRequest {
             seed: sim.seed,
             workers: std::num::NonZeroU32::new(sim.workers).ok_or_else(|| self.rejected())?,
             depth: NonZeroU64::new(sim.depth).ok_or_else(|| self.rejected())?,
             requested: NonZeroU64::new(sim.traces).ok_or_else(|| self.rejected())?,
             selected_walk: sim.replay,
+            actions,
         };
         request.search = match plan.kind {
             crate::WalkKind::Simulate => claim::Search::Simulate(w),

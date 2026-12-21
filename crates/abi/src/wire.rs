@@ -2382,6 +2382,8 @@ pub mod claim {
         pub requested: NonZeroU64,
         /// Zero-based replay selection
         pub selected_walk: Option<u64>,
+        /// Top-level TLC actions so compiled and interpreter walks share the action draw
+        pub actions: u32,
     }
     /// One unverified runner result
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3925,6 +3927,7 @@ pub mod claim {
                 workers: std::num::NonZeroU32::MIN,
                 requested: words,
                 selected_walk: None,
+                actions: 1,
             };
             let request = Request {
                 startup: crate::wire::claim::StartupId::fresh(),

@@ -404,12 +404,15 @@ fn walk<'a>(
             Err(fail) => {
                 let initial_rows = vec![st_vals.as_slice().into()];
                 // as on a successor, only an effect-free constraint may annotate a violation
-                let pruned = matches!(fail, SimFail::Invariant(_, SimBreach::False))
-                    && prog
-                        .plan
-                        .constraints
-                        .iter()
-                        .all(|c| prog.uses.expr(c).is_pure())
+                let pruned = matches!(
+                    fail,
+                    SimFail::Invariant(_, SimBreach::False)
+                        | SimFail::InitialProperty(_, crate::check::Breach::False)
+                ) && prog
+                    .plan
+                    .constraints
+                    .iter()
+                    .all(|c| prog.uses.expr(c).is_pure())
                     && matches!(checks.constraint(), Ok(false));
                 let (verdict, mut trace) = match fail {
                     SimFail::Constraint(_, f) => (
@@ -461,6 +464,45 @@ fn walk<'a>(
                             ),
                         }
                     }
+                    SimFail::InitialProperty(k, breach) => match breach {
+                        crate::check::Breach::False => {
+                            let name = props.init_props[k].name.clone();
+                            (
+                                Verdict::PropertyViolated {
+                                    kind: PropertyKind::Initial,
+                                    property: name.clone(),
+                                },
+                                render_sim_trace(
+                                    prog,
+                                    &[(st_vals, None)],
+                                    "property",
+                                    Some(&name),
+                                    &format!(
+                                        "Error: Property {name} is violated by the initial state:"
+                                    ),
+                                )
+                                .map_err(stop_without_verdict)?,
+                            )
+                        }
+                        crate::check::Breach::Error { message, .. } => {
+                            let atom = props.init_props[k].atom();
+                            (
+                                Verdict::InitPropertyError {
+                                    atom: atom.clone(),
+                                    message,
+                                    totals: InitTotals::SoFar,
+                                },
+                                render_sim_trace(
+                                    prog,
+                                    &[(st_vals, None)],
+                                    "initial property evaluation error",
+                                    Some(&atom),
+                                    &format!("Error: Evaluating property {atom} failed."),
+                                )
+                                .map_err(stop_without_verdict)?,
+                            )
+                        }
+                    },
                     SimFail::ActionProperty(..) | SimFail::Fault(_) => {
                         unreachable!("an initial state has no step and its faults returned above")
                     }
@@ -602,8 +644,14 @@ fn walk<'a>(
             let mut failure_rows = Vec::new();
 
             let step_res = {
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum VisitStep {
+                    Pruned,
+                    Kept,
+                    Failed,
+                }
                 let mut visit = |next_vals: Vec<Value>, act: &Act, emission: u64| {
-                    let out = (|| -> Result<bool, Fault> {
+                    let out = (|| -> Result<VisitStep, Fault> {
                         m.budget().tick()?;
                         let position = Position {
                             action: act.split(),
@@ -646,7 +694,7 @@ fn walk<'a>(
                             &mut checks,
                         ) {
                             Ok(Fate::Kept) => None,
-                            Ok(Fate::Pruned) => return Ok(true),
+                            Ok(Fate::Pruned) => return Ok(VisitStep::Pruned),
                             Ok(Fate::Seen) => {
                                 unreachable!("TLC's simulator puts no state in a fingerprint set")
                             }
@@ -682,18 +730,22 @@ fn walk<'a>(
                                 }
                                 step_fail = Some((verdict, trace));
                             }
-                            return Ok(sim.refuse_draws && multi_action);
+                            return Ok(VisitStep::Failed);
                         }
                         kept_succs.push((next_vals, label, position), Some(&m.memory), || {
                             "simulation step successors".into()
                         })?;
-                        Ok(true)
+                        Ok(VisitStep::Kept)
                     })();
                     // Always restore parent level before the next sibling action/branch runs.
                     m.level.set(cur_depth);
                     out
                 };
                 if generate {
+                    let mut visit_bool = |vals: Vec<Value>, act: &Act, emission: u64| {
+                        visit(vals, act, emission)
+                            .map(|s| s != VisitStep::Failed || (sim.refuse_draws && multi_action))
+                    };
                     generate_one(
                         m,
                         &cur,
@@ -704,9 +756,9 @@ fn walk<'a>(
                             retries: &mut retries,
                             refuse: sim.refuse_draws,
                         },
-                        &mut visit,
+                        &mut visit_bool,
                     )?
-                } else {
+                } else if sim.refuse_draws && multi_action {
                     let mut cursor = Cursor::default();
                     let mut emit = |t: Succ<'_>, act: &Act, _: &Known| {
                         visit(
@@ -714,9 +766,49 @@ fn walk<'a>(
                             act,
                             cursor.advance(act.split())?,
                         )
+                        .map(|_| true)
                     };
                     enumerate_named(m, &cur, &mut buf, &mut Sink::new(&mut emit))
                         .map_err(|fault| (fault, cursor))
+                } else {
+                    let order = rng.action_order(action_count);
+                    let mut out = Ok(0);
+                    for action_idx in order {
+                        buf.fill(None);
+                        let mut cursor = Cursor::default();
+                        let mut action_done = false;
+                        let mut emit = |t: Succ<'_>, act: &Act, _: &Known| {
+                            let step = visit(
+                                t.iter().cloned().collect(),
+                                act,
+                                cursor.advance(act.split())?,
+                            )?;
+                            if step != VisitStep::Pruned {
+                                action_done = true;
+                            }
+                            Ok(step != VisitStep::Failed)
+                        };
+                        match action_states(
+                            m,
+                            &cur,
+                            &mut buf,
+                            action_idx,
+                            &mut Sink::new(&mut emit),
+                        ) {
+                            Ok(n) => {
+                                out = Ok(n);
+                                // TLC stops trying remaining actions once one supplies a kept successor
+                                if action_done {
+                                    break;
+                                }
+                            }
+                            Err(fault) => {
+                                out = Err((fault, cursor));
+                                break;
+                            }
+                        }
+                    }
+                    out
                 }
             };
 
@@ -1094,6 +1186,8 @@ enum SimFail {
     Constraint(Pruner, Fault),
     /// The invariant at this index is false or raised an error
     Invariant(usize, SimBreach),
+    /// The initial `PROPERTY` predicate at this index is false or raised an error
+    InitialProperty(usize, crate::check::Breach),
     /// The `[][A]_v` conjunct at this index is false or raised an error
     ActionProperty(usize, PropBreach),
     /// The interpreter cannot decide the check, which stops the simulation
@@ -1144,7 +1238,11 @@ impl InitChecks for SimInit<'_, '_> {
     }
 
     fn initial_properties(&mut self) -> Result<(), SimFail> {
-        unreachable!("TLC's simulator checks no PROPERTY's initial predicate")
+        match self.m.init_properties(self.props, St::Full(self.state)) {
+            Ok(None) => Ok(()),
+            Ok(Some((k, breach))) => Err(SimFail::InitialProperty(k, breach)),
+            Err(f) => Err(SimFail::Fault(f)),
+        }
     }
 }
 
@@ -1285,7 +1383,9 @@ fn step_failure(
                 }
             }
         }
-        SimFail::Fault(_) => unreachable!("a fault stops the simulation before it is reported"),
+        SimFail::InitialProperty(..) | SimFail::Fault(_) => {
+            unreachable!("initial property and refusal faults stop before step reporting")
+        }
     })
 }
 

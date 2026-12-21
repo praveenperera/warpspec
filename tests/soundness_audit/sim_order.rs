@@ -89,7 +89,9 @@ fn simulation_checks_invariants_before_constraint_errors() {
 }
 
 /// TLC (2026.11.28) under `-simulate num=2 -depth 4 -seed 1`:
-/// - `SimInitialProperty` skips initial-state `PROPERTY InitProp` (`x = 1`) and exits 0;
+/// - TLC's `Simulator` omits checking initial-state `PROPERTY` predicates (a known TLC soundness
+///   bug where `SimInitialProperty` silently exits 0 despite `InitProp == x = 1` failing on
+///   `x = 0`); warpspec refuses to publish that missed violation and reports exit 13 instead;
 /// - `SimRank` checks successors in generation order (`x = 1`, then `x = 2`) and exits 12 on
 ///   `Second` (`x = 0, 1`), rather than ranking `First` (`x = 2`) above it by invariant index
 #[test]
@@ -143,9 +145,9 @@ Second == x # 1
             assert_eq!(code, Some(1), "{b}: {text}");
             assert!(text.contains("requires the interpreter"), "{text}");
         } else {
-            assert_eq!(code, Some(0), "SimInitialProperty {b}: {text}");
+            assert_eq!(code, Some(13), "SimInitialProperty {b}: {text}");
             assert!(
-                !text.contains("InitProp is violated"),
+                text.contains("InitProp") && !text.contains("No error has been found"),
                 "SimInitialProperty {b}: {text}"
             );
         }

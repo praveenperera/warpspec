@@ -434,9 +434,10 @@ impl CheckMode {
             // DFID refuses liveness before it can call addInitState
             Self::Dfid => &[Constraint, Seen, Invariant, InitialProperty],
             // `Simulator.simulate`: `isValid` over the invariants (offset 153), then
-            // `isInModel` (251). The simulator neither puts the state in a fingerprint set nor
-            // checks the PROPERTY's initial predicates
-            Self::Simulate | Self::Generate => &[Invariant, Constraint],
+            // `isInModel` (251). TLC omits `getImpliedInits`, which silently passes specs
+            // whose initial `PROPERTY` is false; check initial properties before `CONSTRAINT`
+            // so simulation never publishes TLC's missed violation as a pass
+            Self::Simulate | Self::Generate => &[Invariant, InitialProperty, Constraint],
             // the CONSTRAINT filtered the candidates already (`crates/host/src/conform.rs`)
             Self::Conform => &[TemporalInitAtoms, Invariant, InitialProperty],
         }
@@ -1415,7 +1416,7 @@ mod tests {
                 ..Script::new()
             };
             assert_eq!(walk_init(mode, &mut s), Ok(Fate::Pruned));
-            assert_eq!(s.calls, ["invariants", "constraint"]);
+            assert_eq!(s.calls, ["invariants", "properties", "constraint"]);
         }
     }
 

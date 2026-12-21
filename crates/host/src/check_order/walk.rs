@@ -80,10 +80,10 @@ fn behavior<P: Spec>(
     };
     let mut generated = 0u64;
     for _ in 0..w.depth.get() {
-        let mut candidates = builds::<P>(&cur)?;
+        let candidates = builds::<P>(&cur)?;
         let mut kept = Vec::new();
         let mut successors = Vec::new();
-        if mode == CheckMode::Generate {
+        let batches: Vec<Vec<Candidate<P::St>>> = if mode == CheckMode::Generate {
             // a drawn copy alone cannot prove the preceding emissions of its build
             if candidates.iter().any(|c| c.step.occurrence.copy != 0) {
                 return Ok((
@@ -95,61 +95,100 @@ fn behavior<P: Spec>(
                 .into_iter()
                 .partition(|c| matches!(c.outcome, BuildOutcome::Kept));
             let pick = rng.pick(eligible.len());
-            candidates = Vec::new();
+            let mut chosen = Vec::new();
             while let Some(i) = retries.retry(eligible.len(), other.len()) {
-                candidates.push(other.swap_remove(i));
+                chosen.push(other.swap_remove(i));
             }
             if !eligible.is_empty() {
-                candidates.push(eligible.swap_remove(pick));
+                chosen.push(eligible.swap_remove(pick));
             }
-        }
-        for c in candidates {
-            let stop = match c.outcome {
-                BuildOutcome::Kept => {
-                    let Ok(checks) = violations::<P>(mode, false, &c.state) else {
-                        return Ok((generated, End::Declined("missing walk invariant evidence")));
-                    };
-                    successors.push(c.step.clone());
-                    kept.push(c);
-                    checks.into_iter().next().map(|(which, predicate)| {
-                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                            which,
-                            fate: Fate::Kept,
-                            predicate,
-                        }))
-                    })
-                }
-                BuildOutcome::Pruned { code } => {
-                    successors.push(c.step);
-                    (code != 0).then(|| pruned_failure::<P>(mode, code))
-                }
-                BuildOutcome::Failed { fault, site } => {
-                    Some(failed_build(fault, site, c.step.occurrence))
-                }
-                BuildOutcome::Fork => Some(RowStop::encoding(warpspec_abi::FORK_SITE)),
-            };
-            if let Some(stop) = stop {
-                let end = match stop {
-                    RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                        predicate: Predicate::EncodingOverflow {},
-                        ..
-                    }))
-                    | RowStop::Encoding(_) => End::Declined("walk exceeds the compiled encoding"),
-                    RowStop::Fault(failure) => {
-                        generated = generated
-                            .checked_add(successors.len() as u64)
-                            .ok_or_else(|| eyre!("simulation count overflow"))?;
-                        End::Failed(WalkEnd::Failure {
-                            path,
-                            successors,
-                            failure,
+            vec![chosen]
+        } else {
+            // ordered_builds stops on the first failing slot, so a multi-action fault
+            // cannot establish whether an earlier randomly chosen action would have kept a state
+            if w.actions > 1
+                && candidates
+                    .iter()
+                    .any(|c| matches!(c.outcome, BuildOutcome::Failed { .. } | BuildOutcome::Fork))
+            {
+                return Ok((
+                    generated,
+                    End::Declined("multi-action simulation fault requires per-action evaluation"),
+                ));
+            }
+            let action_count = w.actions as usize;
+            let order = rng.action_order(action_count);
+            let mut by_action: Vec<Vec<Candidate<P::St>>> =
+                (0..action_count).map(|_| Vec::new()).collect();
+            for c in candidates {
+                let idx = c.step.occurrence.action as usize;
+                let Some(bucket) = by_action.get_mut(idx) else {
+                    bail!("invalid simulation action id");
+                };
+                bucket.push(c);
+            }
+            order
+                .into_iter()
+                .map(|idx| std::mem::take(&mut by_action[idx]))
+                .collect()
+        };
+        for batch in batches {
+            for c in batch {
+                let stop = match c.outcome {
+                    BuildOutcome::Kept => {
+                        let Ok(checks) = violations::<P>(mode, false, &c.state) else {
+                            return Ok((generated, End::Declined("missing walk invariant evidence")));
+                        };
+                        successors.push(c.step.clone());
+                        kept.push(c);
+                        checks.into_iter().next().map(|(which, predicate)| {
+                            RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
+                                which,
+                                fate: Fate::Kept,
+                                predicate,
+                            }))
                         })
                     }
-                    RowStop::Refusal(why) => End::Declined(why),
-                    RowStop::Damaged(why) => bail!(why),
-                    RowStop::Storage(_) | RowStop::Unchecked => bail!("unexpected simulation stop"),
+                    BuildOutcome::Pruned { code } => {
+                        successors.push(c.step);
+                        (code != 0).then(|| pruned_failure::<P>(mode, code))
+                    }
+                    BuildOutcome::Failed { fault, site } => {
+                        Some(failed_build(fault, site, c.step.occurrence))
+                    }
+                    BuildOutcome::Fork => Some(RowStop::encoding(warpspec_abi::FORK_SITE)),
                 };
-                return Ok((generated, end));
+                if let Some(stop) = stop {
+                    let end = match stop {
+                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
+                            predicate: Predicate::EncodingOverflow {},
+                            ..
+                        }))
+                        | RowStop::Encoding(_) => {
+                            End::Declined("walk exceeds the compiled encoding")
+                        }
+                        RowStop::Fault(failure) => {
+                            generated = generated
+                                .checked_add(successors.len() as u64)
+                                .ok_or_else(|| eyre!("simulation count overflow"))?;
+                            End::Failed(WalkEnd::Failure {
+                                path,
+                                successors,
+                                failure,
+                            })
+                        }
+                        RowStop::Refusal(why) => End::Declined(why),
+                        RowStop::Damaged(why) => bail!(why),
+                        RowStop::Storage(_) | RowStop::Unchecked => {
+                            bail!("unexpected simulation stop")
+                        }
+                    };
+                    return Ok((generated, end));
+                }
+            }
+            // TLC stops trying remaining actions once one supplies a kept successor
+            if !kept.is_empty() {
+                break;
             }
         }
         generated = generated

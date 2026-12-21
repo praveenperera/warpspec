@@ -32,6 +32,7 @@ fn walks() -> HostExit {
         workers: std::num::NonZeroU32::MIN,
         requested: 3.try_into().unwrap(),
         selected_walk: None,
+        actions: 1,
     }));
     let outcome = SearchExit::Simulate(SimulationExit {
         stats: WalkStats {

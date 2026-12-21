@@ -176,7 +176,15 @@ fn execute(
         .ok_or_else(|| Stop::Fault("foreign simulation input".into()))?;
     let request = ready.walk_request(&bound, &package)?;
     let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
-    let mut exit = match super::run(engine, &package, &request, cache, keyed.as_ref(), output) {
+    let mut exit = match super::run(
+        engine,
+        &package,
+        &request,
+        &warpspec_host::Storage::default(),
+        cache,
+        keyed.as_ref(),
+        output,
+    ) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return decline(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),

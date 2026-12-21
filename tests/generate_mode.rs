@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use harness::{AUTO_COLD, cache_dir, cpu_backend, json, repo};
+use serde_json::Value;
 
 const BACKENDS: &[&str] = &[AUTO_COLD, "jit", "rustc"];
 
@@ -1589,7 +1590,10 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                 let package = compile(&input, Default::default()).unwrap();
                 let bound = ready.bind_input(&input).unwrap();
                 let request = ready.walk_request(&bound, &package)?;
-                let exit = JitRun::new(&package, &request).unwrap().search().unwrap();
+                let exit = JitRun::new(&package, &request)
+                    .unwrap()
+                    .search_with(&Default::default())
+                    .unwrap();
                 let SearchExit::Simulate(mut walk) = exit.claim().outcome().clone() else {
                     panic!("{:?}", exit.claim())
                 };
@@ -1649,7 +1653,8 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
 #[test]
 fn seeded_walks_replay_the_same_failure_across_cpu_backends() {
     let cache = tempfile::tempdir().unwrap();
-    let run = |backend: &str, mode: &str, threads: &str, replay: bool| {
+    let run = |backend: &str, mode: &str, threads: &str, failing_trace: u64, replay: bool| {
+        let trace_arg = failing_trace.to_string();
         let mut args = vec![
             "check",
             "tests/specs/Jugs.tla",
@@ -1670,7 +1675,7 @@ fn seeded_walks_replay_the_same_failure_across_cpu_backends() {
             "--json",
         ];
         if replay {
-            args.extend(["--replay", "256"]);
+            args.extend(["--replay", &trace_arg]);
         }
         let out = run_raw(
             &repo(),
@@ -1683,7 +1688,7 @@ fn seeded_walks_replay_the_same_failure_across_cpu_backends() {
             v["cpu_backend"],
             if backend == "auto" { "jit" } else { backend }
         );
-        assert_eq!(v["simulation"]["failing_trace"], 256);
+        assert_eq!(v["simulation"]["failing_trace"], failing_trace);
         assert_eq!(
             v["simulation"]["max_depth_reached"],
             if replay { 0 } else { 30 }
@@ -1694,13 +1699,15 @@ fn seeded_walks_replay_the_same_failure_across_cpu_backends() {
         );
         assert_eq!(
             v["simulation"]["traces_completed"],
-            if replay { 0 } else { 256 }
+            if replay { 0 } else { failing_trace }
         );
         assert_eq!(v["violation"]["property"], "NotSolved");
         v
     };
-    for (mode, generated, len) in [("--simulate", 46225, 25), ("--generate", 7708, 28)] {
-        let reference = run("interp", mode, "1", false);
+    for (mode, failing_trace, generated, len) in
+        [("--simulate", 21, 647, 17), ("--generate", 256, 7708, 28)]
+    {
+        let reference = run("interp", mode, "1", failing_trace, false);
         let expected = &reference["trace"];
         assert_eq!(expected.as_array().unwrap().len(), len);
         assert_eq!(expected[len - 1]["vars"]["big"], 4);
@@ -1711,13 +1718,19 @@ fn seeded_walks_replay_the_same_failure_across_cpu_backends() {
             ("rustc", "1"),
             ("interp", "4"),
         ] {
-            let full = run(backend, mode, threads, false);
+            let full = run(backend, mode, threads, failing_trace, false);
             if backend == "auto" && mode == "--simulate" {
                 assert_eq!(full["cache"]["hit"], threads == "4", "{full}");
             }
             assert_eq!(full["simulation"]["states_generated"], generated);
             assert_eq!(&full["trace"], expected);
-            let replay = run(backend, mode, if threads == "4" { "1" } else { "4" }, true);
+            let replay = run(
+                backend,
+                mode,
+                if threads == "4" { "1" } else { "4" },
+                failing_trace,
+                true,
+            );
             assert_eq!(&replay["trace"], expected);
         }
     }
@@ -2040,5 +2053,262 @@ Inv == x < 2
         let text = stdout(&tlc_w3);
         assert_eq!(tlc_w3.status.code(), Some(12), "{text}");
         assert!(text.contains("<<\"cfg\", -3>>"), "{text}");
+    }
+}
+
+#[test]
+fn simulation_checks_initial_properties_instead_of_copying_tlc_bug() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let specs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/tlc");
+    std::fs::copy(specs_dir.join("Counter.tla"), d.join("Counter.tla")).unwrap();
+    std::fs::copy(specs_dir.join("Counter.cfg"), d.join("Counter.cfg")).unwrap();
+    std::fs::copy(
+        specs_dir.join("CounterInitProperty.cfg"),
+        d.join("CounterInitProperty.cfg"),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("ValidInitProp.tla"),
+        "---- MODULE ValidInitProp ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nStartsAtZero == x = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("ValidInitProp.cfg"),
+        "INIT Init\nNEXT Next\nPROPERTY StartsAtZero\n",
+    )
+    .unwrap();
+
+    for backend in ["interp", "auto"] {
+        let out = Command::new(bin())
+            .current_dir(d)
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--simulate",
+                "--traces",
+                "1",
+                "--depth",
+                "1",
+                "--seed",
+                "7",
+                "--json",
+                "Counter.tla",
+                "CounterInitProperty.cfg",
+            ])
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["result"], "violation", "{backend}: {text}");
+        assert_eq!(v["violation"]["kind"], "initial", "{backend}: {text}");
+        assert_eq!(
+            v["violation"]["property"], "StartsAtOne",
+            "{backend}: {text}"
+        );
+
+        // neighboring Counter.cfg without initial PROPERTY still passes with 2 generated states
+        let ok = Command::new(bin())
+            .current_dir(d)
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--simulate",
+                "--traces",
+                "1",
+                "--depth",
+                "1",
+                "--seed",
+                "7",
+                "--json",
+                "Counter.tla",
+                "Counter.cfg",
+            ])
+            .output()
+            .unwrap();
+        let ok_text = stdout(&ok);
+        assert_eq!(ok.status.code(), Some(0), "{backend}: {ok_text}");
+        let ok_v: Value = serde_json::from_str(&ok_text).unwrap();
+        assert_eq!(ok_v["result"], "ok", "{backend}: {ok_text}");
+        assert_eq!(
+            ok_v["simulation"]["states_generated"], 2,
+            "{backend}: {ok_text}"
+        );
+
+        // a holding initial property passes instead of being refused
+        let valid = Command::new(bin())
+            .current_dir(d)
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--simulate",
+                "--traces",
+                "1",
+                "--depth",
+                "1",
+                "--seed",
+                "7",
+                "--json",
+                "ValidInitProp.tla",
+            ])
+            .output()
+            .unwrap();
+        let valid_text = stdout(&valid);
+        assert_eq!(valid.status.code(), Some(0), "{backend}: {valid_text}");
+        let valid_v: Value = serde_json::from_str(&valid_text).unwrap();
+        assert_eq!(valid_v["result"], "ok", "{backend}: {valid_text}");
+    }
+}
+
+#[test]
+fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let specs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/tlc");
+    std::fs::copy(
+        specs_dir.join("SimTwoActions.tla"),
+        d.join("SimTwoActions.tla"),
+    )
+    .unwrap();
+    std::fs::copy(
+        specs_dir.join("SimTwoActions.cfg"),
+        d.join("SimTwoActions.cfg"),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("PrunedFirst.tla"),
+        "---- MODULE PrunedFirst ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 1\nB == x = 0 /\\ x' = 2\nNext == A \\/ B\nC == x # 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("PrunedFirst.cfg"),
+        "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+    )
+    .unwrap();
+
+    for backend in ["interp", "auto", "jit", "rustc"] {
+        let out = tlc_on(
+            backend,
+            d,
+            &[
+                "-workers",
+                "1",
+                "-simulate",
+                "num=1",
+                "-depth",
+                "1",
+                "SimTwoActions",
+            ],
+        );
+        let text = stdout(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{backend}: {text}\n{}",
+            stderr(&out)
+        );
+        assert!(
+            text.contains("The number of states generated: 2"),
+            "{backend}: {text}"
+        );
+
+        let json_out = Command::new(bin())
+            .current_dir(d)
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--simulate",
+                "--traces",
+                "1",
+                "--depth",
+                "1",
+                "--seed",
+                "7",
+                "--json",
+                "SimTwoActions.tla",
+            ])
+            .output()
+            .unwrap();
+        let json_text = stdout(&json_out);
+        assert_eq!(
+            json_out.status.code(),
+            Some(0),
+            "{backend}: {json_text}\n{}",
+            stderr(&json_out)
+        );
+        let v: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(v["result"], "ok", "{backend}: {json_text}");
+        assert_eq!(
+            v["simulation"]["states_generated"], 2,
+            "{backend}: {json_text}"
+        );
+    }
+
+    // verify pruned-action fallback counts match across all four backends and cover both 2 and 3
+    let mut seen_counts = std::collections::BTreeSet::new();
+    for seed in 1u64..=12 {
+        let mut per_backend = Vec::new();
+        for backend in ["interp", "auto", "jit", "rustc"] {
+            let out = Command::new(bin())
+                .current_dir(d)
+                .args([
+                    "check",
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--simulate",
+                    "--traces",
+                    "1",
+                    "--depth",
+                    "1",
+                    "--seed",
+                    &seed.to_string(),
+                    "--json",
+                    "PrunedFirst.tla",
+                ])
+                .output()
+                .unwrap();
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "seed={seed} {backend}: {text}");
+            let v: Value = serde_json::from_str(&text).unwrap();
+            let generated = v["simulation"]["states_generated"].as_u64().unwrap();
+            per_backend.push((backend, generated));
+        }
+        let first = per_backend[0].1;
+        for (b, generated) in &per_backend {
+            assert_eq!(*generated, first, "seed={seed} {b}: {per_backend:?}");
+        }
+        seen_counts.insert(first);
+    }
+    assert_eq!(
+        seen_counts,
+        [2u64, 3u64].into_iter().collect(),
+        "expected both 2 (kept action first) and 3 (pruned action first)"
+    );
+
+    if let Some(tlc_out) = run_real_tlc(
+        d,
+        &[
+            "-workers",
+            "1",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "1",
+            "SimTwoActions",
+        ],
+    ) {
+        let text = stdout(&tlc_out);
+        assert_eq!(tlc_out.status.code(), Some(0), "{text}");
+        assert!(text.contains("The number of states generated: 2"), "{text}");
     }
 }

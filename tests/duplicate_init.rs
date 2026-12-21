@@ -232,6 +232,7 @@ const WALK: WalkRequest = WalkRequest {
     workers: std::num::NonZeroU32::MIN,
     requested: NonZeroU64::MIN,
     selected_walk: None,
+    actions: 1,
 };
 
 #[test]

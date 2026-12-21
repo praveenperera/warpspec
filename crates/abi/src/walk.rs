@@ -50,6 +50,22 @@ impl Rng {
         (1..n).fold(0, |p, j| if self.below(j as u64 + 1) == 0 { j } else { p })
     }
 
+    /// Uniform Fisher-Yates shuffle, consuming no draw for at most one element
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below(i as u64 + 1) as usize;
+            items.swap(i, j);
+        }
+    }
+
+    /// Uniform action order, consuming no draw when at most one action exists
+    #[cfg(any(test, feature = "wire"))]
+    pub fn action_order(&mut self, n: usize) -> std::vec::Vec<usize> {
+        let mut order: std::vec::Vec<usize> = (0..n).collect();
+        self.shuffle(&mut order);
+        order
+    }
+
     /// Index among the remaining retries, or the already selected kept state
     pub fn retry(&mut self, kept: usize, other: usize) -> Option<usize> {
         if other == 0 || (kept != 0 && self.below((kept + other) as u64) < kept as u64) {
