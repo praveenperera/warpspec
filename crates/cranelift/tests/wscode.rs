@@ -224,3 +224,30 @@ fn older_images_are_not_admitted_as_full_checks() {
     bytes[start..start + 4].copy_from_slice(&old.to_le_bytes());
     assert!(decode(&bytes, b"key").is_err());
 }
+
+#[test]
+fn matching_preserves_expression_sharing_across_parses() {
+    use std::num::NonZeroU64;
+    use warpspec_abi::FaultKind;
+    use warpspec_lir::ir::FaultSite;
+
+    let with_sites = |ids: [u64; 3]| {
+        let mut m = ir::increment();
+        m.meta_mut().sites = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| FaultSite {
+                id: i as u32,
+                fault: FaultKind::EncodingLimit,
+                label: format!("check {i}"),
+                expr: NonZeroU64::new(id),
+            })
+            .collect();
+        warpspec_lir::verify(m.finish().unwrap()).unwrap()
+    };
+    let (_, image) = round_trip(with_sites([9, 9, 17]));
+    assert!(image.matches_module(&with_sites([42, 42, 3])));
+    for ids in [[42, 4, 3], [42, 42, 42], [42, 42, 0]] {
+        assert!(!image.matches_module(&with_sites(ids)));
+    }
+}

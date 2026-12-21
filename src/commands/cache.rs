@@ -94,25 +94,45 @@ fn prune_limit(age: Option<u64>, size: Option<u64>) -> Result<Limit> {
     }))
 }
 
+#[derive(serde::Serialize)]
+struct StatusEntry {
+    area: Area,
+    path: PathBuf,
+    bytes: u64,
+    old: bool,
+}
+
 pub(crate) fn run(args: Cache) -> Result<()> {
     let root = cache::root(args.cache_dir)?;
     let (scope, limit) = match args.action {
         Action::Status => {
-            let entries = eviction::scan(&root)?;
-            let total = entries.iter().fold(0u64, |n, e| n.saturating_add(e.size));
+            let mut entries: Vec<_> = eviction::scan(&root)?
+                .into_iter()
+                .map(|e| StatusEntry {
+                    area: e.area,
+                    path: e.path,
+                    bytes: e.size,
+                    old: e.old,
+                })
+                .collect();
+            if let Some((path, size)) = eviction::legacy_runner(&root)? {
+                entries.push(StatusEntry {
+                    area: Area::Target,
+                    path,
+                    bytes: size,
+                    old: true,
+                });
+            }
+            let total = entries.iter().fold(0u64, |n, e| n.saturating_add(e.bytes));
             if args.json {
-                let areas: Vec<_> = entries
-                    .iter()
-                    .map(|e| json!({"area":e.area,"path":e.path,"bytes":e.size,"old":e.old}))
-                    .collect();
                 println!(
                     "{}",
-                    json!({"cache_dir":root,"exists":root.exists(),"total_bytes":total,"entries":areas})
+                    json!({"cache_dir":root,"exists":root.exists(),"total_bytes":total,"entries":entries})
                 );
             } else {
                 println!("Cache: {} ({total} bytes)", root.display());
                 for e in entries {
-                    println!("{} bytes  {}", e.size, e.path.display());
+                    println!("{} bytes  {}", e.bytes, e.path.display());
                 }
             }
             return Ok(());

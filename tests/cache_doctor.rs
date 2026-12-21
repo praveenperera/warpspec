@@ -112,3 +112,31 @@ fn foreign_target_is_skipped_without_modifying_the_image() {
     assert_eq!(report["cache"]["corrupt"], serde_json::json!([]));
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
+
+#[test]
+fn status_counts_legacy_builds_without_claiming_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let runner = root.join("runner");
+    fs::create_dir_all(runner.join("target")).unwrap();
+    fs::write(runner.join("target/.warpspec-runner.lock"), []).unwrap();
+    fs::write(runner.join("target/build"), b"legacy").unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["cache", "--json", "--cache-dir"])
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let status = run(&["status"]);
+    assert_eq!(status["total_bytes"], 6);
+    assert_eq!(
+        status["entries"],
+        serde_json::json!([{"area":"target","path":runner,"old":true,"bytes":6}])
+    );
+    assert_eq!(run(&["clean", "--all"])["removed_entries"], 0);
+    assert_eq!(fs::read(runner.join("target/build")).unwrap(), b"legacy");
+}

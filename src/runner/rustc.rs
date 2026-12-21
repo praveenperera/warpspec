@@ -106,20 +106,21 @@ pub fn prepare(package: &CompiledPackage, request: &Request) -> Result<Source, R
     let runtime = module.meta.runtime;
     Ok(Source {
         request: request.clone(),
-        label: label(&emitted.code, runtime),
+        label: label(&emitted.code, runtime, &request.installed_model()),
         code: emitted.code,
         runtime,
     })
 }
 
 /// Names a runner's one model by everything that decides the runner built from it: the
-/// embedded runtime, whether the model calls it, the model's code and the host protocol
-fn label(code: &str, runtime: bool) -> String {
+/// embedded runtime, whether the model calls it, the model identity, its code and the host protocol
+fn label(code: &str, runtime: bool, model: &str) -> String {
     let mut hash = Sha256::new();
     for part in [
         Tree::hash().as_bytes(),
         &[u8::from(runtime)],
         code.as_bytes(),
+        model.as_bytes(),
         &HOST_VERSION.to_le_bytes(),
     ] {
         hash.update((part.len() as u64).to_le_bytes());
@@ -354,4 +355,17 @@ fn built_executable(messages: &str, name: &str) -> Option<PathBuf> {
         .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == name)
         .filter_map(|m| m["executable"].as_str().map(PathBuf::from))
         .next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::label;
+
+    #[test]
+    fn identical_source_keeps_installed_models_separate() {
+        assert_ne!(
+            label("fn init() {}", false, "A:123"),
+            label("fn init() {}", false, "B:123")
+        );
+    }
 }

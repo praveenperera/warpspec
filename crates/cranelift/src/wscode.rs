@@ -26,7 +26,8 @@
 //!
 //! A probe's body has no liveness part: it ends after the model image
 
-use warpspec_lir::ir::Intern;
+use std::{collections::BTreeMap, num::NonZeroU64};
+use warpspec_lir::ir::{Intern, Meta};
 
 use crate::image::{Image, Reader, put_bytes, put_u32};
 use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
@@ -63,6 +64,18 @@ pub enum Compatibility {
     OtherTarget,
 }
 
+// match module_digest's first-occurrence numbering without changing diagnostic metadata
+fn normalized(mut meta: Meta) -> Meta {
+    let mut ids = BTreeMap::new();
+    for site in &mut meta.sites {
+        if let Some(expr) = &mut site.expr {
+            let next = NonZeroU64::new(ids.len() as u64 + 1).expect("bounded by the site count");
+            *expr = *ids.entry(*expr).or_insert(next);
+        }
+    }
+    meta
+}
+
 impl Artifact {
     /// Check a cache entry without making its machine code available to run
     pub fn inspect(bytes: &[u8], key: &[u8]) -> Result<Compatibility, String> {
@@ -74,7 +87,8 @@ impl Artifact {
     /// Whether all host-visible state agrees with the freshly verified program
     pub fn matches_module(&self, module: &warpspec_lir::VerifiedModule) -> bool {
         let parts = self.model.parts();
-        parts.meta == module.meta
+        (parts.meta == module.meta
+            || normalized(parts.meta.clone()) == normalized(module.meta.clone()))
             && parts.intern == module.intern
             && self.live.is_some() == matches!(module.live, warpspec_lir::ir::Liveness::Lowered(_))
     }

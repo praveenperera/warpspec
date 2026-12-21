@@ -109,6 +109,13 @@ fn racing_cold_rustc_checks_share_one_stamped_runner() {
     assert_eq!(reports[0]["cache"]["key"], reports[1]["cache"]["key"]);
     assert_eq!(reports[0]["cache"]["dir"], reports[1]["cache"]["dir"]);
     let entry = Path::new(reports[0]["cache"]["dir"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(entry.join(".warpspec-model")).unwrap(),
+        format!(
+            "warpspec-model\n{}\n",
+            reports[0]["cache"]["key"].as_str().unwrap()
+        )
+    );
     let stamp = fs::read_to_string(entry.join(".warpspec-runner")).unwrap();
     assert!(stamp.starts_with("warpspec-runner\n"), "{stamp}");
     let (code, warm) = check_cached(LOCK, &cache, &["--cpu-backend", "rustc"]);
@@ -225,6 +232,7 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
     assert_eq!(entries.len(), 4);
     for file in &owned {
         assert!(entries.iter().any(|e| e["path"] == file.to_str().unwrap()
+            && e["bytes"] == fs::metadata(file).unwrap().len()
             && e["area"] == "code"
             && e["old"] == false));
     }
@@ -271,6 +279,7 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
     assert_eq!(entries.len(), 8);
     for (file, old) in &legacy_owned {
         assert!(entries.iter().any(|e| e["path"] == file.to_str().unwrap()
+            && e["bytes"] == fs::metadata(file).unwrap().len()
             && e["area"] == "code"
             && e["old"] == *old));
     }
@@ -476,4 +485,49 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
         assert_eq!(fs::read(&entry).unwrap(), b"foreign");
         assert_eq!(fs::read(&kernel).unwrap(), b"WSCUBIN1\x7fELF");
     }
+}
+
+#[test]
+fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = "e".repeat(64);
+    let target = root.join("v1/targets").join(&name);
+    fs::create_dir_all(&target).unwrap();
+    let marker = format!("warpspec-host-target\n{name}\n");
+    fs::write(target.join(".warpspec-target"), &marker).unwrap();
+    fs::File::create(target.join("build"))
+        .unwrap()
+        .set_len(129 << 20)
+        .unwrap();
+    for hit in [false, true] {
+        let (exit, report) = check_cached(LOCK, root, &["--cpu-backend", "jit"]);
+        assert_eq!(exit, Some(0), "{report}");
+        assert_eq!(report["stats"]["distinct"], 20);
+        assert_eq!(report["stats"]["generated"], 49);
+        assert_eq!(report["cache"]["hit"], hit);
+    }
+    let cache = |args: &[&str]| {
+        let out = harness::warpspec(&["cache", "--json", "--cache-dir"])
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        harness::json(&out)
+    };
+    let status = cache(&["status"]);
+    let bytes = (129 << 20) + marker.len();
+    assert!(
+        status["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["area"] == "target" && e["bytes"] == bytes && e["old"] == false)
+    );
+    assert_eq!(
+        cache(&["prune", "--target", "--max-bytes", "0"])["removed_bytes"],
+        bytes
+    );
+    assert!(!target.exists());
 }
