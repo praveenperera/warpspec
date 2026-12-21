@@ -2232,6 +2232,14 @@ pub(crate) struct TraceRequest {
 pub(crate) struct Finalizing {
     finalizers: Finalizers,
     done: RefCell<Option<Finalized>>,
+    interrupted: Cell<Option<PrintedPrefix>>,
+}
+
+/// The exact prefix TLC printed before a recovery error ended its walk
+#[derive(Clone, Copy)]
+struct PrintedPrefix {
+    path: usize,
+    shown: usize,
 }
 
 impl Finalizing {
@@ -2240,6 +2248,7 @@ impl Finalizing {
         Finalizing {
             finalizers,
             done: RefCell::new(None),
+            interrupted: Cell::new(None),
         }
     }
 }
@@ -7480,7 +7489,21 @@ impl<'m, 'p> Search<'m, 'p> {
                     },
                     None => WitnessPlan::None,
                 };
+                let interrupted = matches!(printed, finalization::DisplayEnd::Interrupted(..));
                 let (rows, witness) = printed.into_witness(witness_plan);
+                if interrupted {
+                    let shown = rows
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Fault::Internal("missing prefix after interrupted recovery".into())
+                        })?
+                        .0
+                        .len();
+                    finalizing.interrupted.set(Some(PrintedPrefix {
+                        path: path.len(),
+                        shown,
+                    }));
+                }
                 let mut decided = decided;
                 let finalized = match witness {
                     Witness::Walk(pending) => {
@@ -8100,7 +8123,20 @@ impl<'m, 'p> Search<'m, 'p> {
     /// [`Self::render`], with `last` after `path`: the state computing it failed on,
     /// `None` where Init or Next left a variable unassigned, as TLC traces it
     fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
-        let rows: Vec<Row<'_>> = path
+        let displayed = match self.finalizing.as_ref().and_then(|f| f.interrupted.get()) {
+            None => path,
+            Some(prefix)
+                if prefix.path == path.len() && prefix.shown < prefix.path && last.is_none() =>
+            {
+                &path[..prefix.shown]
+            }
+            Some(_) => {
+                return Err(Fault::Internal(
+                    "interrupted recovery does not match the trace".into(),
+                ));
+            }
+        };
+        let rows: Vec<Row<'_>> = displayed
             .iter()
             .map(|(s, label, pruned, _)| Row {
                 vars: s.iter().map(Some).collect(),

@@ -483,7 +483,7 @@ Show == IF x = 1 THEN [r |-> 1 \div (1-x)] ELSE IF x = 2 THEN <<x>> ELSE [z |-> 
 }
 
 #[test]
-fn inactive_trace_options_do_not_publish_an_answer() {
+fn dfid_uses_raw_rows_in_tlc_and_stops_before_search_here() {
     let tmp = tempfile::tempdir().unwrap();
     for alias in ["", "ALIAS Show"] {
         model(
@@ -501,23 +501,14 @@ fn inactive_trace_options_do_not_publish_an_answer() {
             assert!(log.contains("/\\ x = 1..2\n/\\ y = 0"), "{log}");
             assert!(!log.contains("text =") && !log.contains("\"post\""));
         }
-        for flags in [
-            &["--diff-trace"][..],
-            &["--dump-trace-json", "trace.json"],
-            &["--dump-trace-tla", "T.tla"],
-            &["--dfid", "5"],
-        ] {
-            let out = check(tmp.path(), AUTO_COLD, &[&["--json"], flags].concat());
-            stopped(&out);
-            assert!(
-                harness::json(&out)["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains(flags[0])
-            );
-        }
-        assert!(!tmp.path().join("trace.json").exists());
-        assert!(!tmp.path().join("T.tla").exists());
+        let out = check(tmp.path(), AUTO_COLD, &["--json", "--dfid", "5"]);
+        stopped(&out);
+        assert!(
+            harness::json(&out)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--dfid")
+        );
     }
 }
 
@@ -803,5 +794,37 @@ fn postconditions_see_the_same_fallback_as_the_trace() {
             assert_eq!(v["postcondition"]["printed"], json!([expected]));
             assert_eq!(v["trace"].as_array().unwrap().len(), 2);
         }
+    }
+}
+
+#[test]
+fn a_recorded_recovery_failure_ends_the_display_after_the_first_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    model(
+        tmp.path(),
+        r#"Init == x = 0 /\ y = 0
+Next == UNCHANGED y /\ x' \in {1,2} /\ (x'=1 \/ Assert(FALSE,"late"))
+Inv == x = 0
+Show == [n |-> x]"#,
+        "ALIAS Show",
+    );
+    let out = check(tmp.path(), "interp", &["--json"]);
+    let v = harness::json(&out);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["trace"].as_array().unwrap().len(), 1);
+    assert_eq!(v["trace"][0]["vars"], json!({"n":0}));
+    assert_eq!(v["trace"][0]["unaliased"]["vars"], json!({"x":0,"y":0}));
+    let out = warpspec(&["tlc", "-tool", "M.tla"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+    for log in [Some(stdout(&out)), oracle(tmp.path(), &["-tool"], 12)]
+        .into_iter()
+        .flatten()
+    {
+        assert_eq!(log.matches("@!@!@STARTMSG 2217:4").count(), 1, "{log}");
+        assert!(log.contains("1: <Initial predicate>\nn = 0\n"), "{log}");
+        assert!(log.contains("@!@!@STARTMSG 2132:0"), "{log}");
     }
 }

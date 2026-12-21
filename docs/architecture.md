@@ -881,7 +881,7 @@ TLC uses these display rules.
 - A record supplies the fields to show. The interpreter reads their current order, including the order of nested records. A function on string keys can supply a record. A function over an empty listed domain gives an empty record. An empty tuple or a function over an empty interval leaves the original variables visible.
 - A string `_format` applies to each other field, with its name and displayed value as arguments. It controls line endings. An invalid or unsupported format stops the check before it publishes an answer.
 - A non-record leaves the original variables visible. A caught evaluation error adds `_ALIASEvalError` to those variables. The error string includes TLC's nested message frame under `-tool` when the error has a TLC message number. A refusal stays a refusal.
-- The display schedule, raw trace and ALIAS must agree on the number of rows. A mismatch is an internal fault. The report prepares the complete trace before it publishes the answer or commits pending writes.
+- When TLC interrupts recovery, the printer records how many states it showed before the error. Only that prefix forms the trace. The display schedule, raw trace and ALIAS must agree on the number of rows. A mismatch is an internal fault. The report prepares the complete trace before it publishes the answer or commits pending writes.
 
 In JSON the step retains its action and state number. Its `vars` and `tla` hold the visible fields, and `unaliased` holds the original pair. The human report and TLC tool frames use the same schedule for prints, action captions, displayed rows and postconditions.
 

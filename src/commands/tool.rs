@@ -538,7 +538,6 @@ impl<'a> PreparedTranscript<'a> {
         let mut rows = states.0.into_iter().peekable();
         let mut pending = None;
         let mut header = false;
-        let mut interrupted = false;
         for event in events {
             match event {
                 OutputEvent::Header => {
@@ -574,7 +573,6 @@ impl<'a> PreparedTranscript<'a> {
                     }
                 }
                 OutputEvent::Interrupted => {
-                    interrupted = true;
                     if let Some(error) = trace
                         .and_then(|t| t.recovery.as_ref())
                         .and_then(|r| r.rebuild_error.as_ref())
@@ -610,7 +608,6 @@ impl<'a> PreparedTranscript<'a> {
             return Err(TranscriptError::InvalidHeader);
         }
         if rows.peek().is_some()
-            && !interrupted
             && !matches!(
                 verdict,
                 Verdict::InitError {
