@@ -13,11 +13,15 @@ pub mod bfs;
 pub mod compact;
 pub mod dense;
 pub mod error;
+pub mod launch;
 pub mod live;
 pub mod sim;
 pub mod spill;
 pub mod symmetry;
 pub mod trace;
+
+#[cfg(kani)]
+mod kani_launch;
 
 #[cfg(test)]
 mod mock;

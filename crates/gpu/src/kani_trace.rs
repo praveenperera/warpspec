@@ -138,3 +138,25 @@ fn column_bytes() {
     assert!(column_fits(n as usize, width as usize) == (bytes <= isize::MAX as u128));
     kani::cover!(bytes > u128::from(u64::MAX));
 }
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn row_byte_offsets() {
+    let counts: [u32; 2] = kani::any();
+    kani::assume(counts[0] != SATURATED && counts[1] != SATURATED);
+    let width = 1usize << (kani::any::<u8>() % 33);
+    let offsets = OrderedOffsets::new(&counts, usize::MAX).unwrap();
+    let starts = offsets.starts();
+    let total = u128::from(counts[0]) + u128::from(counts[1]);
+    let bytes = total * width as u128 * 8;
+    let fits = column_fits(offsets.total(), width);
+    assert!(fits == (bytes <= isize::MAX as u128));
+    if fits {
+        let offset = starts[1] as usize * width * 8;
+        let len = counts[1] as usize * width * 8;
+        assert!(starts[0] == 0 && starts[1] == u64::from(counts[0]));
+        assert!((offset + len) as u128 == bytes);
+    }
+    kani::cover!(fits && total > u128::from(u32::MAX));
+    kani::cover!(!fits && bytes > u128::from(u64::MAX));
+}

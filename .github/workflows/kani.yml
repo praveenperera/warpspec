@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', '.github/workflows/kani.yml']
+    paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
   pull_request:
     branches: [master]
-    paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', '.github/workflows/kani.yml']
+    paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
 
 permissions:
   contents: read
@@ -60,3 +60,13 @@ jobs:
           set -euo pipefail
           unset CARGO_TARGET_DIR
           cargo kani -p warpspec-trace
+      - name: Verify GPU host calculations
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo kani -p warpspec-gpu
+      - name: Verify compact storage
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo kani -p warpspec-store
