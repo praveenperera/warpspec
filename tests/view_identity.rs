@@ -8,6 +8,10 @@ use serde_json::{Value, json};
 use std::fs;
 
 fn check(backend: &str, body: &str, config: &str, exit: i32) -> Value {
+    check_with(backend, body, config, exit, &[])
+}
+
+fn check_with(backend: &str, body: &str, config: &str, exit: i32, extra: &[&str]) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Projected.tla");
     fs::write(&spec, format!(
@@ -18,14 +22,16 @@ fn check(backend: &str, body: &str, config: &str, exit: i32) -> Value {
         format!("INIT Init\nNEXT Next\nVIEW V\n{config}\n"),
     )
     .unwrap();
-    let out = run(&[
+    let mut args = vec![
         "check",
         spec.to_str().unwrap(),
         "--json",
         "--cpu",
         "--cpu-backend",
         backend,
-    ]);
+    ];
+    args.extend_from_slice(extra);
+    let out = run(&args);
     let report = json(&out);
     assert_eq!(out.status.code(), Some(exit), "{backend}: {body}: {report}");
     assert_eq!(report["exit_code"], exit);
@@ -45,7 +51,11 @@ fn rows(report: &Value) -> Vec<&Value> {
 }
 
 fn representatives(backend: &str) {
-    let report = check(
+    representative_rows(backend, &[]);
+}
+
+fn representative_rows(backend: &str, extra: &[&str]) {
+    let report = check_with(
         backend,
         r#"Init == x = 0 /\ y \in {8, 9}
 Next == x' = (x + 1) % 3 /\ y' \in {6, 7}
@@ -53,6 +63,7 @@ Inv == y # 9 /\ y # 7 /\ x < 2
 V == x"#,
         "INVARIANT Inv",
         12,
+        extra,
     );
     assert_eq!(counts(&report), (3, 5, 3));
     assert_eq!(report["violation"]["property"], "Inv");
@@ -64,6 +75,19 @@ V == x"#,
             &json!({"x":2,"y":6})
         ]
     );
+}
+
+#[test]
+fn compact_and_spill_keep_the_same_representatives() {
+    for backend in ["jit", "rustc"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spill");
+        representative_rows(backend, &["--compact", "1024"]);
+        representative_rows(
+            backend,
+            &["--spill", path.to_str().unwrap(), "--spill-ram", "0"],
+        );
+    }
 }
 
 fn compound(backend: &str) {
@@ -241,5 +265,41 @@ fn a_projection_cannot_repeat_effects() {
             assert!(report["stats"].is_null() && report["trace"].is_null());
             assert_eq!(report["prints"], json!([]));
         }
+    }
+}
+
+#[test]
+fn ambiguous_handle_equality_has_no_compiled_verdict() {
+    for backend in ["jit", "rustc"] {
+        let report = check(
+            backend,
+            r#"Init == (x = 0 \/ x = TRUE) /\ y = 0
+Next == UNCHANGED x /\ y' = 1
+V == x = 0"#,
+            "",
+            1,
+        );
+        assert_eq!(report["result"], "stopped");
+        assert_eq!(report["error"]["reason"], "unsupported");
+        assert!(report["stats"].is_null() && report["trace"].is_null());
+    }
+}
+
+#[test]
+fn a_filter_must_be_in_the_key_to_use_its_listed_membership() {
+    let body = r#"CONSTANT m
+Init == x = 0 /\ y = {i \in SUBSET {1} : TRUE}
+Next == x = 0 /\ x' = 1 /\ y' = y
+Inv == IF x = 0 THEN TRUE ELSE m \notin y
+Pair(a,b) == <<a,b>>"#;
+    let cfg = "INVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m";
+    for backend in ["jit", "rustc"] {
+        let report = check(backend, &format!("{body}\nV == Pair(x,y)"), cfg, 0);
+        assert_eq!(counts(&report), (2, 2, 2));
+        // TLC raises on the unlisted filter instead of reporting a pass
+        let report = check(backend, &format!("{body}\nV == x"), cfg, 1);
+        assert_eq!(report["result"], "stopped");
+        assert_eq!(report["error"]["reason"], "unsupported");
+        assert!(report["stats"].is_null() && report["trace"].is_null());
     }
 }

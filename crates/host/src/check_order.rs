@@ -2899,7 +2899,7 @@ fn search_indexed<P: Spec>(
                 history.roots.push(Candidate { state, admission: Admission::Pruned });
                 (P::load(&padded), Fate::Pruned)
             }
-            ClaimRoot::Unkeyed(UnkeyedInit::View { state, fault }) => {
+            ClaimRoot::Unkeyed(UnkeyedInit::View { state, fault, .. }) => {
                 if !meta.view || meta.init_error != Some(InitStop::View) || ordinal + 1 != meta.init_generated {
                     return Ok(damaged("invalid initial VIEW failure"));
                 }

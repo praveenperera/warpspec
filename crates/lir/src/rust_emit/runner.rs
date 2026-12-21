@@ -356,7 +356,7 @@ fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
         for row in &m.meta.unkeyed_init {
             match row {
                 UnkeyedInit::Pruned { at, state } => writeln!(o, "        UnkeyedInit::Pruned {{ at: {at}, state: vec!{state:?} }},").unwrap(),
-                UnkeyedInit::View { state, fault } => writeln!(o, "        UnkeyedInit::View {{ state: vec!{state:?}, fault: Fault {{ site: {}, raised: RaisedKind::{:?} }} }},", fault.site, fault.raised).unwrap(),
+                UnkeyedInit::View { at, state, fault } => writeln!(o, "        UnkeyedInit::View {{ at: {at}, state: vec!{state:?}, fault: Fault {{ site: {}, raised: RaisedKind::{:?} }} }},", fault.site, fault.raised).unwrap(),
             }
         }
         o.push_str("    ]\n};\n");

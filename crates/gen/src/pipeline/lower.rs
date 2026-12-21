@@ -300,6 +300,17 @@ fn build_raw(
     } else {
         view_key(program, input, layout, &u, core.layout().solved().view())?
     };
+    let l = Lowering {
+        u: &u,
+        fields: &fields,
+        var_reps: &var_reps,
+        sites: &program.sites,
+        tree: &input.startup.tree,
+        view,
+    };
+    if l.view.is_some() {
+        initial_views(budget, &l, &mut init, words)?;
+    }
     if let init::InitEnd::Fault(f) = &init.end {
         // no runner replays an Init that stops partway, so the interpreter checks it
         return Err(unsupported(format!(
@@ -319,17 +330,6 @@ fn build_raw(
     }
     let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
     let unchecked = program.invariants.is_empty() || !any_pruned;
-    let l = Lowering {
-        u: &u,
-        fields: &fields,
-        var_reps: &var_reps,
-        sites: &program.sites,
-        tree: &input.startup.tree,
-        view,
-    };
-    if l.view.is_some() {
-        initial_views(budget, &l, &mut init, words)?;
-    }
     let rt = runtime_plan(program, input, &init, core.verified().effect_cuts())?;
     let pruned = if unchecked {
         PrunedChecks::None
@@ -562,7 +562,7 @@ fn initial_views(
         out.func("view_fault", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            let mut cx = Ctx::new(l, Role::Fault, s, None, None);
+            let mut cx = Ctx::new(l, Role::InitialView, s, None, None);
             k.hold(cx.view_fault(&mut b))?;
             b.ret(StagedVal::u32(0))
         })
@@ -584,6 +584,7 @@ fn initial_views(
                 .ok_or_else(|| unsupported("an unclassified initial VIEW failure"))?;
             let at = init.at[i];
             init.end = init::InitEnd::View {
+                at,
                 state: s.to_vec(),
                 raised,
             };
@@ -779,9 +780,10 @@ fn module(
                 meta.unkeyed_init
                     .push(UnkeyedInit::Pruned { at: p.at, state });
             }
-            if let init::InitEnd::View { state, raised } = &init.end {
+            if let init::InitEnd::View { at, state, raised } = &init.end {
                 meta.init_stop = Some(warpspec_lir::ir::InitStop::View);
                 meta.unkeyed_init.push(UnkeyedInit::View {
+                    at: *at,
                     state: state.clone(),
                     fault: Fault {
                         site: 0,

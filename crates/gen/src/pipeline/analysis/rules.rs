@@ -34,7 +34,7 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::callgraph::kept;
 use super::domain::{Lazy, Val};
-use super::facts::{Listing, SetFacts};
+use super::facts::{LazyForm, Listing, SetClass, SetFacts};
 use super::proof::{Operation, converted};
 use super::transfer::{
     AsSequence, Binding, BooleanResult, Closure, Cx, Env, Flow, Halt, IntCmp, IntOp, Kit,
@@ -194,6 +194,39 @@ impl<'p> Rules<'p> {
     /// Joins `s` into `e`'s proof, for a step the caller completed past `e` itself
     pub fn prove(&mut self, e: &Expr, s: Summary) {
         self.record(e, s);
+    }
+
+    /// State coordinates fingerprinted whole, not merely read to compute the VIEW.
+    /// Only unconditional constructors preserve a coordinate through the expression
+    pub(super) fn view_coordinates(&mut self) -> R<Vec<VarId>> {
+        let Some(view) = &self.input.plan.view else {
+            return Ok(Vec::new());
+        };
+        let mut todo = vec![(view, Env::default())];
+        let mut vars = Vec::new();
+        while let Some((expr, env)) = todo.pop() {
+            self.tick(expr)?;
+            let (e, env) = self.alias(view, expr, env)?;
+            if let ExprKind::Var(id) = e.kind {
+                vars.push(id);
+            } else if let ExprKind::Tuple(xs) = &e.kind {
+                todo.extend(xs.iter().map(|x| (x, env.clone())));
+            } else if let ExprKind::Record(fields) = &e.kind {
+                todo.extend(fields.iter().map(|(_, x)| (x, env.clone())));
+            } else if let ExprKind::Call(id, args) = &e.kind
+                && !args.is_empty()
+                && !self.program.ops[*id].recursive
+                && self.program.ops[*id].params.iter().all(|&n| n == 0)
+            {
+                let op = Closure::Global(*id);
+                let cx = Cx::state(Vec::new()).with_env(env);
+                let bindings = self.bind_args(e, &self.params_of(&op), args, &cx)?;
+                todo.push(self.body_of(e, op, bindings)?);
+            }
+        }
+        vars.sort_unstable();
+        vars.dedup();
+        Ok(vars)
     }
 
     /// What every evaluated expression was proven to do
@@ -748,6 +781,21 @@ impl<'p> Rules<'p> {
         } else {
             self.eval_as(b, cx, SetUse::Membership)?
                 .bind_with(|s, fs, c| {
+                    // a filter outside the projection can still test the original domain,
+                    // where TLC may raise instead of finding the candidate absent
+                    if self.input.plan.view.is_some()
+                        && matches!(
+                            fs.class,
+                            SetClass::Lazy(LazyForm::Filter) | SetClass::Unknown
+                        )
+                        && fs.listing == Listing::Unordered
+                        && fs.has_subset
+                    {
+                        return identity(
+                            at,
+                            "membership in a filter over a powerset not proven listed by VIEW",
+                        );
+                    }
                     Self::fields_compared(at, &[fx.of_value(x), fs])?;
                     Self::unordered_tested(at, fx.holds_unordered(x) && fs.has_subset)?;
                     self.kit.member(at, x, &s, c)

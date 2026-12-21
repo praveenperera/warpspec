@@ -55,6 +55,7 @@ pub enum InitEnd {
     Fault(InitFault),
     /// The last generated state failed before insertion into the visited table
     View {
+        at: u32,
         state: Vec<u64>,
         raised: warpspec_abi::RaisedKind,
     },

@@ -1689,7 +1689,13 @@ fn a_failed_view_stops_before_insertion_on_init_and_next() {
     assert!(m.view_init_error());
     assert_eq!(m.init_generated, 1);
     assert!(m.init.is_empty());
-    let [warpspec_abi::wire::claim::UnkeyedInit::View { state, fault }] = m.unkeyed_init.as_slice()
+    let [
+        warpspec_abi::wire::claim::UnkeyedInit::View {
+            at: 0,
+            state,
+            fault,
+        },
+    ] = m.unkeyed_init.as_slice()
     else {
         panic!("missing VIEW failure")
     };

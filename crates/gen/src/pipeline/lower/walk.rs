@@ -139,6 +139,8 @@ pub enum Role {
     Build,
     /// `fault`: a stop answers its fault code
     Fault,
+    /// The projection check on a kept initial state, before the runner owns an arena
+    InitialView,
     /// Invariant `code` of `invariants_hold`: a failing check answers its error code
     Invariant(u32),
     /// The VIEW key a fingerprint hashes: no check can fail there, as every state fingerprinted
@@ -614,7 +616,9 @@ impl<'m> Ctx<'m> {
                 })?;
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
             }
-            Role::Invariant(_) | Role::Fingerprint => bug("a successor outside a slot walk"),
+            Role::InitialView | Role::Invariant(_) | Role::Fingerprint => {
+                bug("a successor outside a slot walk")
+            }
         }
     }
 
@@ -641,7 +645,9 @@ impl<'m> Ctx<'m> {
             // the host reads an incomplete successor from its site, as an encoding check
             // whose error is TLC's
             Role::Fault => Ok(b.ret(StagedVal::u32(warpspec_abi::FAULT_OVERFLOW))?),
-            Role::Invariant(_) | Role::Fingerprint => bug("a successor outside a slot walk"),
+            Role::InitialView | Role::Invariant(_) | Role::Fingerprint => {
+                bug("a successor outside a slot walk")
+            }
         }
     }
 
@@ -778,7 +784,7 @@ impl<'m> Ctx<'m> {
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
                 Ok(b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))?)
             }
-            Role::Fault => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
+            Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Invariant(code) => {
                 let flag = if kind.is_encoding_limit() {
@@ -798,6 +804,11 @@ impl<'m> Ctx<'m> {
         op: ArenaFn,
         args: Vec<StagedVal>,
     ) -> LR<StagedVal> {
+        if self.role == Role::InitialView {
+            return self
+                .l
+                .no("a VIEW computation that needs the runner's arena");
+        }
         let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
         self.guard_fail(b, result.get().field(1)?, None)?;
         Ok(result.get().field(0)?)
@@ -1209,6 +1220,9 @@ impl<'m> Ctx<'m> {
     ) -> LR<StagedVal> {
         let u = self.u();
         match rep {
+            Rep::Handle if self.l.view.is_some() => {
+                self.l.no("an ambiguous handle order under VIEW")
+            }
             Rep::Handle => Ok(StagedVal::arena(
                 warpspec_lir::ir::ArenaFn::SymLess,
                 vec![x, y],

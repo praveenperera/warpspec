@@ -1772,7 +1772,11 @@ pub mod claim {
         /// The constraint discarded this row before the projection
         Pruned { at: u32, state: Vec<u64> },
         /// The last generated row, where projection stopped Init
-        View { state: Vec<u64>, fault: Fault },
+        View {
+            at: u32,
+            state: Vec<u64>,
+            fault: Fault,
+        },
     }
 
     /// How a predicate failed

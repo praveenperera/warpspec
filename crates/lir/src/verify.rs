@@ -396,12 +396,15 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
         for row in &m.meta.unkeyed_init {
             let (at, state) = match row {
                 UnkeyedInit::Pruned { at, state } => (u64::from(*at), state),
-                UnkeyedInit::View { state, fault } => {
-                    if fault.site != 0 || fault.raised == warpspec_abi::RaisedKind::Unknown {
+                UnkeyedInit::View { at, state, fault } => {
+                    if u64::from(*at) + 1 != m.meta.init_generated
+                        || fault.site != 0
+                        || fault.raised == warpspec_abi::RaisedKind::Unknown
+                    {
                         return Err(err("invalid initial VIEW fault".into()));
                     }
                     stopped = true;
-                    (m.meta.init_generated.saturating_sub(1), state)
+                    (u64::from(*at), state)
                 }
             };
             if state.len() as u64 != shape.words || at >= m.meta.init_generated {
