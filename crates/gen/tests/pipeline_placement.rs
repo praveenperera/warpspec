@@ -337,7 +337,7 @@ fn trailing_zero_bit_leaf_at_word_boundary_decodes_in_one_word() {
 fn stored_placement_detects_mutated_repr_in_lowering() {
     use warpspec_gen::pipeline::analysis::analyze;
     use warpspec_gen::pipeline::core_ir::verify_core;
-    use warpspec_gen::pipeline::lower::{LowerError, lower};
+    use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout};
     use warpspec_gen::pipeline::schema::infer_schema;
     use warpspec_gen::pipeline::specialize::specialize;
     use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
@@ -368,17 +368,16 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
                 .unwrap();
             let solved = analyze(&input, CompileOptions::default()).unwrap();
             let layout = infer_schema(solved).unwrap();
-            let core = verify_core(specialize(layout).unwrap())
-                .unwrap()
-                .reshaped(|p| {
-                    // keep bit_offset/bit_width/placement at 2 bits while mutating repr to 1 bit
-                    p.schema.vars[0].repr = VarRepr::Int {
-                        min: 0,
-                        max: 1,
-                        bits: Width::new(1),
-                    };
-                });
-            assert!(matches!(lower(core), Err(LowerError::Internal(_))));
+            let core = verify_core(specialize(layout).unwrap()).unwrap();
+            let result = check_fixture_layout(&core, |p| {
+                // keep bit_offset/bit_width/placement at 2 bits while mutating repr to 1 bit
+                p.schema.vars[0].repr = VarRepr::Int {
+                    min: 0,
+                    max: 1,
+                    bits: Width::new(1),
+                };
+            });
+            assert!(matches!(result, Err(LowerError::Internal(_))));
             Ok(())
         },
     )
@@ -389,7 +388,7 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
 fn constant_end_span_shift_is_rejected_in_lowering_and_decoder() {
     use warpspec_gen::pipeline::analysis::analyze;
     use warpspec_gen::pipeline::core_ir::verify_core;
-    use warpspec_gen::pipeline::lower::{LowerError, lower};
+    use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout};
     use warpspec_gen::pipeline::schema::infer_schema;
     use warpspec_gen::pipeline::specialize::specialize;
     use warpspec_gen::pipeline::{
@@ -426,25 +425,24 @@ fn constant_end_span_shift_is_rejected_in_lowering_and_decoder() {
                 .unwrap();
             let solved = analyze(&input, CompileOptions::default()).unwrap();
             let layout = infer_schema(solved).unwrap();
-            let core = verify_core(specialize(layout).unwrap())
-                .unwrap()
-                .reshaped(|p| {
-                    // place b at 0..4 (aliasing a at 0..2), then claim b occupies 2..4 (same end 4)
-                    let b = &p.schema.vars[1];
-                    let mut aliased = VarLayout::placed(
-                        b.var,
-                        b.name.clone(),
-                        b.sort.clone(),
-                        b.bounds.clone(),
-                        b.repr.clone(),
-                        Width::ZERO,
-                    )
-                    .unwrap();
-                    aliased.bit_offset = Width::new(2);
-                    aliased.bit_width = Width::new(2);
-                    p.schema.vars[1] = aliased;
-                });
-            assert!(matches!(lower(core), Err(LowerError::Internal(_))));
+            let core = verify_core(specialize(layout).unwrap()).unwrap();
+            let result = check_fixture_layout(&core, |p| {
+                // place b at 0..4 (aliasing a at 0..2), then claim b occupies 2..4 (same end 4)
+                let b = &p.schema.vars[1];
+                let mut aliased = VarLayout::placed(
+                    b.var,
+                    b.name.clone(),
+                    b.sort.clone(),
+                    b.bounds.clone(),
+                    b.repr.clone(),
+                    Width::ZERO,
+                )
+                .unwrap();
+                aliased.bit_offset = Width::new(2);
+                aliased.bit_width = Width::new(2);
+                p.schema.vars[1] = aliased;
+            });
+            assert!(matches!(result, Err(LowerError::Internal(_))));
             Ok(())
         },
     )

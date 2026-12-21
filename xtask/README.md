@@ -43,7 +43,7 @@ Run these commands from the checkout root.
 | `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
 | `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. A documented TLC soundness bug (`soundResult` in the manifest) must report its sound verdict and TLC's counts; TLC's known-wrong verdict fails. Use `--cpu` for a CPU run. |
 | `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
-| `cargo xtask check-arch` | Check the compiler's layering: forbidden and required crate dependencies, retired modules, compiled backends that walk slots themselves, and legacy staging mechanisms in `crates/gen/src`. The rules live in `xtask/src/arch.rs`. |
+| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, and ownership of slot walks and ordered event decoding. The rules live in `xtask/src/arch.rs`. |
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
@@ -273,6 +273,7 @@ the first two. `--only` takes substrings of model names.
 ## Differential fuzzing against TLC
 
 The fuzz tools set `WARPSPEC_TLC_STOP_TAG=1` for `warpspec tlc` so that the stop tag on standard error identifies a refusal even when the model prints similar text. The `fault` tag signals a tool failure, never a refusal. Both encoding limits and invariant overflows use `encoding_overflow`.
+Fuzz and conformance checks classify WarpSpec stops by tag or JSON error kind, reason and process exit code. Untagged argument errors cannot count as backend refusals. A failure to encode an initial value must carry the `init_encoding` reason.
 
 `cargo xtask fuzz` runs FuzzTLA campaigns with warpspec as its generic checker (`setup`,
 `init`, `run`, `report`, `extract`, `recheck`, `adapter`). `cargo xtask fuzz diff` needs no

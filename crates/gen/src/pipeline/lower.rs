@@ -161,10 +161,27 @@ struct Prepared {
     words: u64,
 }
 
+/// Checks a damaged copy of the state schema without giving it to lowering
+#[cfg(feature = "fixtures")]
+pub fn check_fixture_layout(
+    core: &VerifiedCore<'_, '_>,
+    damage: impl FnOnce(&mut LayoutPlan),
+) -> Result<(), LowerError> {
+    let mut plan = core.layout().plan().clone();
+    damage(&mut plan);
+    prepare_layout(core, &plan).map(drop)
+}
+
 /// Checks the layout contract and the features lowering holds, then places every variable
 fn prepare(core: &VerifiedCore<'_, '_>) -> Result<Prepared, LowerError> {
+    prepare_layout(core, core.layout().plan())
+}
+
+fn prepare_layout(
+    core: &VerifiedCore<'_, '_>,
+    layout: &LayoutPlan,
+) -> Result<Prepared, LowerError> {
     let input = core.layout().input();
-    let layout = core.layout().plan();
     let program = core.program();
     if layout.has_symmetry || input.plan.symmetry.is_some() {
         return Err(unsupported("SYMMETRY").into());
