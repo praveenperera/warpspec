@@ -153,6 +153,7 @@ impl<'a> Spec<'a> {
 
     /// Specializes the action `e` in `env`, then the conjuncts of `k`, on the path `st`
     fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
+        self.charge(1)?;
         let id = Some(e.id());
         let walk = match st.mode {
             Mode::Init => Walk::Init,
@@ -758,6 +759,7 @@ impl<'a> Spec<'a> {
     /// The end of a path: an incomplete successor, or a complete one judged by CONSTRAINT and
     /// then ACTION_CONSTRAINT in order
     fn candidate(&mut self, st: St) -> A {
+        self.charge(st.primed.len())?;
         if let Some(v) = st.primed.iter().position(Option::is_none) {
             let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
             return match st.mode {

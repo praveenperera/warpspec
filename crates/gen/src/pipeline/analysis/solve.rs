@@ -128,7 +128,11 @@ impl<'p> Solver<'_, 'p> {
     /// The states `Init` assigns in full
     fn initial(&mut self) -> R<Vec<Vec<Val>>> {
         let init = self.search.init;
-        let f = self.rules.act(init, Cx::init(self.nvars))?.complete(init);
+        let f = self
+            .rules
+            .root()
+            .act(init, Cx::init(self.nvars))?
+            .complete(init);
         self.rules.prove(init, f.summary());
         let states: Vec<Vec<Val>> = f.returns().map(|(st, _)| st).collect();
         for st in &states {
@@ -145,7 +149,7 @@ impl<'p> Solver<'_, 'p> {
             let expr = action.root.expr;
             let mut cx = Cx::next(pre.to_vec());
             cx.env = environment(&action.frames);
-            let f = self.rules.successor(expr, cx)?.complete(expr);
+            let f = self.rules.root().successor(expr, cx)?.complete(expr);
             let proof = f.summary();
             self.rules.prove(expr, proof);
             summary = summary.join(proof);
@@ -167,7 +171,7 @@ impl<'p> Solver<'_, 'p> {
     /// ones before it may
     fn all_may_hold(&mut self, preds: &'p [Expr], cx: impl Fn() -> Cx<'p>) -> R<bool> {
         for p in preds {
-            let f = self.rules.constraint(p, cx())?;
+            let f = self.rules.root().constraint(p, cx())?;
             if !holds_somewhere(f) {
                 return Ok(false);
             }
@@ -195,7 +199,7 @@ impl<'p> Solver<'_, 'p> {
         for check in &self.search.invariants {
             let mut cx = Cx::state(st.to_vec());
             cx.env = environment(&check.frames);
-            let f = self.rules.predicate(check.root.expr, cx)?;
+            let f = self.rules.root().predicate(check.root.expr, cx)?;
             if !holds_somewhere(f) {
                 break;
             }
@@ -208,7 +212,7 @@ impl<'p> Solver<'_, 'p> {
         let Some(view) = &self.input.plan.view else {
             return Ok(());
         };
-        let f = self.rules.eval(view, Cx::state(st.to_vec()))?;
+        let f = self.rules.root().eval(view, Cx::state(st.to_vec()))?;
         for (v, _) in f.returns() {
             let one = Cover::of_val(&v).map_err(|l| lost(view, l))?;
             self.view = Some(match self.view.take() {

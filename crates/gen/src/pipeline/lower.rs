@@ -30,9 +30,10 @@ mod walk;
 
 pub use self::stop::LowerError;
 
-use std::borrow::Cow;
+use std::rc::Rc;
 
 use warpspec_abi::InitEffect;
+use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
@@ -49,7 +50,7 @@ use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
-    Action, CoreProgram, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
+    Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
     needs_runtime, prunes,
 };
 use super::types::{
@@ -79,13 +80,19 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     if let Some(limit) = opts.max_temps {
         stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
     }
-    let (raw, decoder) = lower_raw(&core)?;
+    let mut budget = core.budget;
+    let (raw, decoder) = build_raw(&core, &mut budget)?;
     let request = core.layout().input().request;
     let m = match raw {
         CompiledArtifact::Verdict(m) => m.into_module(),
         CompiledArtifact::Probe(m) => m.into_module(),
     };
-    let artifact = verified(warpspec_lir::opt::optimize_lowered(&m), request.purpose())?;
+    let optimized = warpspec_lir::opt::optimize_lowered(&m);
+    let (expressions, statements) = warpspec_lir::opt::node_counts(&optimized);
+    budget
+        .charge(u64::try_from(expressions.saturating_add(statements)).unwrap_or(u64::MAX))
+        .map_err(DeclineReason::from)?;
+    let artifact = verified(optimized, request.purpose())?;
     if let Some(limit) = opts.max_code_bytes {
         use warpspec_lir::rust_emit::emit_rust;
         let source = match &artifact {
@@ -234,6 +241,14 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
 pub fn lower_raw(
     core: &VerifiedCore<'_, '_>,
 ) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
+    let mut budget = core.budget;
+    build_raw(core, &mut budget)
+}
+
+fn build_raw(
+    core: &VerifiedCore<'_, '_>,
+    budget: &mut NodeBudget,
+) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
     let input = core.layout().input();
     let request = input.request;
     let layout = core.layout().plan();
@@ -275,18 +290,18 @@ pub fn lower_raw(
         view,
     };
     if l.view.is_some() {
-        initial_views(&l, &init, words)?;
+        initial_views(budget, &l, &init, words)?;
     }
     let pruned = if unchecked {
         PrunedChecks::None
     } else if request.purpose() == ModelPurpose::VerdictReady {
         PrunedChecks::Kept {
-            init: initial_pruned(&l, program, &init, words)?,
+            init: initial_pruned(budget, &l, program, &init, words)?,
         }
     } else {
         PrunedChecks::Dropped
     };
-    let (mut m, decoder) = module(&l, program, input, layout, &init, rt.as_ref(), &pruned)?;
+    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned)?;
     m.meta.layout = Some(warpspec_lir::ir::LayoutId::of(&decoder));
     // a probe may leave out an active check, which its module records so that no verdict
     // reader takes it; the analysis declined a verdict's compile of such a check already
@@ -317,45 +332,53 @@ fn verified(
 /// An executable slot retains the original action identity even when its body is split
 struct ExecutableSlot<'a> {
     source: &'a Slot,
-    body: Cow<'a, Action>,
+    prefix: Rc<[Prefix<'a>]>,
+    body: &'a Action,
+}
+
+/// Shared, pure code leading to a static choice
+enum Prefix<'a> {
+    Statements(&'a [Stmt]),
+    Guard(&'a CoreVal),
 }
 
 /// Split static alternatives under pure guards in TLC order. A runtime effect must
 /// execute only once, and a dynamic iteration must keep its cursor across alternatives
 fn executable_slots(program: &CoreProgram, runtime: bool) -> Vec<ExecutableSlot<'_>> {
-    fn choices(a: &Action) -> Option<Vec<Action>> {
-        match a {
-            Action::Choose(xs) if xs.len() > 1 => Some(xs.clone()),
-            Action::Do(stmts, rest) => Some(
-                choices(rest)?
-                    .into_iter()
-                    .map(|x| Action::Do(stmts.clone(), Box::new(x)))
-                    .collect(),
-            ),
-            Action::If { cond, then, els } if **els == Action::Disabled => Some(
-                choices(then)?
-                    .into_iter()
-                    .map(|x| Action::If {
-                        cond: cond.clone(),
-                        then: Box::new(x),
-                        els: els.clone(),
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        }
-    }
     let mut slots = Vec::new();
     for source in &program.next {
-        if !runtime && let Some(xs) = choices(&source.body) {
-            slots.extend(xs.into_iter().map(|body| ExecutableSlot {
+        let mut prefix = Vec::new();
+        let mut action = &source.body;
+        if !runtime {
+            loop {
+                match action {
+                    Action::Do(stmts, rest) => {
+                        prefix.push(Prefix::Statements(stmts));
+                        action = rest;
+                    }
+                    Action::If { cond, then, els } if **els == Action::Disabled => {
+                        prefix.push(Prefix::Guard(cond));
+                        action = then;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if !runtime
+            && let Action::Choose(xs) = action
+            && xs.len() > 1
+        {
+            let prefix: Rc<[_]> = prefix.into();
+            slots.extend(xs.iter().map(|body| ExecutableSlot {
                 source,
-                body: Cow::Owned(body),
+                prefix: prefix.clone(),
+                body,
             }));
         } else {
             slots.push(ExecutableSlot {
                 source,
-                body: Cow::Borrowed(&source.body),
+                prefix: Rc::default(),
+                body: &source.body,
             });
         }
     }
@@ -456,8 +479,13 @@ fn view_key<'m>(
 /// Evaluates the VIEW of each initial state on the LIR interpreter, through the same lowering
 /// the search runs: TLC stops when one fails, which this module does not model, so that case
 /// is declined
-fn initial_views(l: &Lowering<'_>, init: &init::InitStates, words: u64) -> Result<(), LowerError> {
-    let mut out = ModuleBuilder::new();
+fn initial_views(
+    budget: &mut NodeBudget,
+    l: &Lowering<'_>,
+    init: &init::InitStates,
+    words: u64,
+) -> Result<(), LowerError> {
+    let mut out = ModuleBuilder::with_budget(*budget);
     carry(|k| {
         out.func("view_fault", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
@@ -467,6 +495,7 @@ fn initial_views(l: &Lowering<'_>, init: &init::InitStates, words: u64) -> Resul
             b.ret(StagedVal::u32(0))
         })
     })?;
+    *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the VIEW check", e))?;
     for s in init.words.chunks_exact(words as usize) {
@@ -520,6 +549,7 @@ struct FailingInit {
 /// there, evaluated on the LIR interpreter through the `invariants_hold` the search runs. A
 /// pruned state the layout cannot hold is declined
 fn initial_pruned(
+    budget: &mut NodeBudget,
     l: &Lowering<'_>,
     program: &CoreProgram,
     init: &init::InitStates,
@@ -528,8 +558,9 @@ fn initial_pruned(
     if init.pruned.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = ModuleBuilder::new();
+    let mut out = ModuleBuilder::with_budget(*budget);
     invariants_fn(&mut out, l, program, words)?;
+    *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the invariants", e))?;
     let mut failing = Vec::new();
@@ -561,14 +592,16 @@ fn initial_pruned(
 }
 
 fn module(
+    budget: &mut NodeBudget,
     l: &Lowering<'_>,
-    program: &CoreProgram,
-    input: &CompilerInput<'_>,
-    layout: &LayoutPlan,
+    core: &VerifiedCore<'_, '_>,
     init: &init::InitStates,
     rt: Option<&RuntimePlan>,
     pruned: &PrunedChecks,
 ) -> LR<(warpspec_lir::ir::Module, warpspec_trace::Layout)> {
+    let input = core.layout().input();
+    let layout = core.layout().plan();
+    let program = core.program();
     let actions = executable_slots(program, rt.is_some());
     let decoder = decode::layout(l, &layout.schema, &actions)?;
     let pruned_checks = *pruned != PrunedChecks::None;
@@ -581,7 +614,30 @@ fn module(
         return l.no("a program with no action");
     }
     let masks = u64::from(slots.div_ceil(64));
-    let mut out = ModuleBuilder::new();
+    let trace = if let PrunedChecks::Kept { init: failing } = pruned {
+        let vals = failing
+            .iter()
+            .map(|p| init.pruned.get(p.pruned).map(|q| q.vals.as_slice()))
+            .collect::<Option<Vec<_>>>()
+            .map_or_else(
+                || bug("a failing pruned initial state past the pruned ones"),
+                Ok,
+            )?;
+        Some(decode::pruned_trace(
+            budget,
+            l,
+            &actions,
+            words,
+            rt.is_some(),
+            &vals,
+        )?)
+    } else {
+        None
+    };
+    let mut out = ModuleBuilder::with_budget(*budget);
+    if let Some(trace) = trace {
+        out.set_pruned_trace(trace);
+    }
     out.set_init(words, init.words.clone(), init.generated)
         .set_check_deadlock(input.config.check_deadlock)
         .set_invariants(
@@ -628,23 +684,6 @@ fn module(
             meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
             meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
         }
-    }
-    if let PrunedChecks::Kept { init: failing } = pruned {
-        let vals = failing
-            .iter()
-            .map(|p| init.pruned.get(p.pruned).map(|q| q.vals.as_slice()))
-            .collect::<Option<Vec<_>>>()
-            .map_or_else(
-                || bug("a failing pruned initial state past the pruned ones"),
-                Ok,
-            )?;
-        out.set_pruned_trace(decode::pruned_trace(
-            l,
-            &actions,
-            words,
-            rt.is_some(),
-            &vals,
-        )?);
     }
     out.add_abi_model_consts()?;
     out.add_runner_metadata()?;
@@ -715,6 +754,7 @@ fn module(
     }
     successors_fn(&mut out, l, &actions, words, checking, rt.is_some())?;
     fingerprints(&mut out, l, words, layout)?;
+    *budget = out.budget();
     Ok((out.finish()?, decoder))
 }
 
@@ -746,7 +786,7 @@ fn slot_fn(
                             at,
                         };
                         let mut cx = Ctx::new(l, role, s, Some(t), Some(cursor));
-                        held.hold(cx.action(b, &slot.body))?;
+                        held.hold(cx.slot(b, &slot.prefix, slot.body))?;
                         // no emission left at the cursor
                         if role == Role::Build {
                             b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
@@ -847,7 +887,7 @@ fn successors_fn(
                     let t = b.let_val("t", s.get())?;
                     let sink = SinkWalk { count, checking };
                     let mut cx = Ctx::search(l, s, t, sink);
-                    held.hold(cx.action(b, &slot.body))
+                    held.hold(cx.slot(b, &slot.prefix, slot.body))
                 })?;
             }
             b.ret(count.get())

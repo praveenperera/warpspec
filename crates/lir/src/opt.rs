@@ -702,11 +702,11 @@ pub(crate) fn on_exprs(b: &Block, f: impl FnMut(&Expr)) {
 /// statements of expression blocks and the index expressions of places
 fn visit_block(b: &Block, v: &mut impl Visit) {
     for s in &b.stmts {
-        visit_stmt(s, v);
+        visit_stmt(s, v, visit_block);
     }
 }
 
-fn visit_stmt(s: &Stmt, v: &mut impl Visit) {
+fn visit_stmt<V: Visit>(s: &Stmt, v: &mut V, child: fn(&Block, &mut V)) {
     v.stmt(s);
     match s {
         Stmt::Let { init: e, .. } | Stmt::Expr(e) => visit_expr(e, v),
@@ -717,18 +717,16 @@ fn visit_stmt(s: &Stmt, v: &mut impl Visit) {
         Stmt::LetRef { place, .. } => visit_place(place, v),
         Stmt::If { cond, then, els } => {
             visit_expr(cond, v);
-            visit_block(then, v);
+            child(then, v);
             if let Some(e) = els {
-                visit_block(e, v);
+                child(e, v);
             }
         }
         Stmt::While { cond, body } => {
             visit_expr(cond, v);
-            visit_block(body, v);
+            child(body, v);
         }
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            visit_block(body, v)
-        }
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => child(body, v),
         Stmt::Return(e) | Stmt::Exit { value: e, .. } => {
             if let Some(e) = e {
                 visit_expr(e, v);
@@ -738,7 +736,7 @@ fn visit_stmt(s: &Stmt, v: &mut impl Visit) {
         Stmt::Switch { scrutinee, arms } => {
             visit_expr(scrutinee, v);
             for a in arms {
-                visit_block(&a.body, v);
+                child(&a.body, v);
             }
         }
     }
@@ -787,4 +785,36 @@ fn visit_expr(e: &Expr, v: &mut impl Visit) {
             }
         }
     }
+}
+
+/// Count all expression and statement nodes, including nested blocks and place indices
+pub fn node_counts(m: &Module) -> (usize, usize) {
+    let (mut exprs, mut stmts) = (0usize, 0usize);
+    let decoders = m
+        .pruned_trace
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .into_iter()
+        .flat_map(|t| &t.funcs);
+    for f in m.all_funcs().chain(decoders) {
+        visit_block(
+            &f.body,
+            &mut Fns(|_: &Stmt| stmts += 1, |_: &Expr| exprs += 1),
+        );
+    }
+    (exprs, stmts)
+}
+
+/// Child blocks paid as they were built. Expression blocks can be copied, so each use pays again
+pub(crate) fn statement_cost(s: &Stmt) -> u64 {
+    let (mut exprs, mut stmts) = (0u64, 0u64);
+    visit_stmt(
+        s,
+        &mut Fns(
+            |_: &Stmt| stmts = stmts.saturating_add(1),
+            |_: &Expr| exprs = exprs.saturating_add(1),
+        ),
+        |_, _| {},
+    );
+    exprs.saturating_add(stmts)
 }

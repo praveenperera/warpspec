@@ -279,6 +279,7 @@ fn atom_text(v: &CanonValue) -> String {
 /// state in `meta.init_pruned`'s order. A model calling the checker's runtime has none, as
 /// rebuilding its pruned successor would do its effects again
 pub fn pruned_trace(
+    budget: &mut warpspec_lir::budget::NodeBudget,
     l: &Lowering<'_>,
     slots: &[ExecutableSlot<'_>],
     words: u64,
@@ -301,7 +302,7 @@ pub fn pruned_trace(
     for r in l.var_reps {
         field_names(r, &mut strings)?;
     }
-    let mut out = ModuleBuilder::new();
+    let mut out = ModuleBuilder::with_budget(*budget);
     out.meta_mut().words = words;
     slot_fn(&mut out, l, slots, words, Role::Build, "pruned_build")?;
     let visit = Visit {
@@ -340,7 +341,7 @@ pub fn pruned_trace(
                 for (j, (field, rep)) in l.fields.iter().zip(l.var_reps).enumerate() {
                     let t = t.clone();
                     vars.arm(&[j as i128], |b| {
-                        let x = held.hold(field.read(&t.get(), rep, l.u))?;
+                        let x = held.hold(field.read(b, &t.get(), rep, l.u))?;
                         let x = b.let_val("shown", x)?;
                         held.hold(visit.rep(b, x.get(), rep))?;
                         b.ret_unit()
@@ -350,6 +351,7 @@ pub fn pruned_trace(
             })
         })
     })?;
+    *budget = out.budget();
     let mut trace = PrunedTrace {
         funcs: out.finish()?.funcs,
         strings: strings.list,
@@ -465,6 +467,7 @@ impl Visit<'_> {
 
     /// Visits `x`, in the register form `rep`
     fn rep(&self, b: &mut BlockBuilder<'_, '_>, x: StagedVal, rep: &Rep) -> LR<()> {
+        let x = b.share("shown", x)?;
         let u = self.l.u;
         match rep {
             Rep::Bool => Self::host(b, HostFn::VisitBool, vec![x]),
@@ -543,7 +546,7 @@ impl Visit<'_> {
             Rep::Seq(e, cap) => {
                 Self::open(b, warpspec_abi::KIND_SEQ)?;
                 let n = b.let_val("len", x.clone().field(0)?)?;
-                let elems = x.field(1)?;
+                let elems = b.share("elements", x.field(1)?)?;
                 for j in 0..u64::from(*cap) {
                     let elem = elems.clone().index(u64v(j))?;
                     let shown = u64v(j).lt(n.get())?;

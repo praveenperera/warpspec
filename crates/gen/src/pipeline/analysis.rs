@@ -806,6 +806,7 @@ pub fn analyze<'i, 's>(
 /// The decline a halted solve stands for, naming the operator whose body holds the site
 fn halted(input: &CompilerInput<'_>, h: Halt) -> DeclineReason {
     match h {
+        Halt::Expansion(e) => e.into(),
         Halt::Gap { expr, why } => DeclineReason::UnsupportedFeature {
             why: format!("the analysis does not follow expression {expr:?}: {why}"),
         },

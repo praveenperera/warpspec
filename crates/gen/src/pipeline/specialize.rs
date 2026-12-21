@@ -36,6 +36,7 @@ mod value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::hir::{Expr, ExprId, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::ResourceStop;
@@ -64,6 +65,7 @@ const MAX_UNROLL: usize = 4096;
 /// A check specialized for its layout: the region program and the layout it was written for,
 /// which only [`specialize`] pairs and [`verify_core`](super::core_ir::verify_core) checks
 pub struct Specialized<'i, 's> {
+    budget: NodeBudget,
     layout: Layout<'i, 's>,
     program: CoreProgram,
 }
@@ -80,8 +82,8 @@ impl<'i, 's> Specialized<'i, 's> {
     }
 
     /// The layout and the program, for the verifier
-    pub(crate) fn into_parts(self) -> (Layout<'i, 's>, CoreProgram) {
-        (self.layout, self.program)
+    pub(crate) fn into_parts(self) -> (Layout<'i, 's>, CoreProgram, NodeBudget) {
+        (self.layout, self.program, self.budget)
     }
 }
 
@@ -147,7 +149,12 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
             why: "an Init that reads a register, with effects the run replays".into(),
         });
     }
-    Ok(Specialized { layout, program })
+    let budget = s.budget;
+    Ok(Specialized {
+        layout,
+        program,
+        budget,
+    })
 }
 
 /// The regions a walk that certainly fails ends with: a raise, or a choice known only at run
@@ -287,6 +294,7 @@ pub(crate) struct St {
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
 pub(crate) struct Spec<'a> {
+    budget: NodeBudget,
     input: &'a CompilerInput<'a>,
     analysis: &'a Analysis,
     applications: &'a Applications<'a>,
@@ -329,6 +337,7 @@ impl<'a> Spec<'a> {
         generated: &'a [Option<Cover>],
     ) -> Self {
         Spec {
+            budget: NodeBudget::default(),
             input,
             analysis,
             applications,
@@ -351,6 +360,12 @@ impl<'a> Spec<'a> {
             int_registers: BTreeSet::new(),
             init_reads: false,
         }
+    }
+
+    fn charge(&mut self, n: usize) -> Result<(), DeclineReason> {
+        self.budget
+            .charge(u64::try_from(n).unwrap_or(u64::MAX))
+            .map_err(DeclineReason::from)
     }
 
     /// The number of state variables

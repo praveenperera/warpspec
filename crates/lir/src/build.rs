@@ -53,6 +53,7 @@ use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::budget::{BudgetExceeded, NodeBudget};
 use crate::ir::{
     ArenaFn, Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intern,
     Intrinsic, Label, Live, Liveness, Local, LocalDecl, Meta, Module, Param, Pass, Place,
@@ -66,6 +67,8 @@ pub mod words;
 /// Error returned when constructing malformed or ill-typed IR through the builder API.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuildError {
+    /// The model exhausted its expansion budget
+    Budget(BudgetExceeded),
     InvalidIdent(String),
     DuplicateConst(String),
     DuplicateFunc(String),
@@ -145,6 +148,7 @@ pub enum BuildError {
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Budget(e) => write!(f, "model expansion needs {} nodes", e.size),
             Self::InvalidIdent(name) => write!(f, "invalid IR identifier `{name}`"),
             Self::DuplicateConst(name) => write!(f, "duplicate constant `{name}`"),
             Self::DuplicateFunc(name) => write!(f, "duplicate function `{name}`"),
@@ -2220,6 +2224,7 @@ struct FuncSig {
 /// Typed builder for constructing a complete [`Module`] and its [`ModelMeta`].
 #[derive(Debug)]
 pub struct ModuleBuilder {
+    budget: NodeBudget,
     mod_id: u64,
     consts: Vec<Const>,
     const_tys: HashMap<String, Ty>,
@@ -2237,6 +2242,7 @@ impl Clone for ModuleBuilder {
     fn clone(&self) -> Self {
         Self {
             mod_id: alloc_mod_id(),
+            budget: self.budget,
             consts: self.consts.clone(),
             const_tys: self.const_tys.clone(),
             funcs: self.funcs.clone(),
@@ -2258,6 +2264,19 @@ impl Default for ModuleBuilder {
 }
 
 impl ModuleBuilder {
+    /// Continue an expansion that has already charged earlier compiler work
+    pub fn with_budget(budget: NodeBudget) -> Self {
+        Self {
+            budget,
+            ..Self::new()
+        }
+    }
+
+    /// Work charged through the last statement of this module
+    pub fn budget(&self) -> NodeBudget {
+        self.budget
+    }
+
     /// Creates an empty module builder with default [`Meta`] (using `warpspec_abi`'s standard
     /// invariant code flags).
     pub fn new() -> Self {
@@ -2268,6 +2287,7 @@ impl ModuleBuilder {
         };
         Self {
             mod_id: alloc_mod_id(),
+            budget: NodeBudget::default(),
             consts: Vec::new(),
             const_tys: HashMap::new(),
             funcs: Vec::new(),
@@ -2554,6 +2574,7 @@ impl ModuleBuilder {
             return Err(BuildError::DuplicateFunc(name));
         }
         let mut fb = FnBuilder::new(
+            &mut self.budget,
             self.mod_id,
             self.meta.words,
             name.clone(),
@@ -2600,6 +2621,7 @@ impl ModuleBuilder {
         F: FnOnce(&mut LiveBuilder<'_>) -> BuildResult<()>,
     {
         let mut lb = LiveBuilder {
+            budget: &mut self.budget,
             mod_id: self.mod_id,
             const_tys: &self.const_tys,
             func_sigs: self.func_sigs.clone(),
@@ -2741,6 +2763,7 @@ impl ModuleBuilder {
 
 /// Builder for a module's liveness atom functions (`live_state`, `live_step`, etc.).
 pub struct LiveBuilder<'m> {
+    budget: &'m mut NodeBudget,
     mod_id: u64,
     const_tys: &'m HashMap<String, Ty>,
     func_sigs: HashMap<String, FuncSig>,
@@ -2795,6 +2818,7 @@ impl LiveBuilder<'_> {
             return Err(BuildError::DuplicateFunc(name));
         }
         let mut fb = FnBuilder::new(
+            self.budget,
             self.mod_id,
             0,
             name.clone(),
@@ -2825,6 +2849,7 @@ impl LiveBuilder<'_> {
 /// Shared function state (locals, labels, lexical scopes, signatures) borrowed by nested
 /// [`BlockBuilder`]s.
 struct FnState<'m> {
+    budget: &'m mut NodeBudget,
     mod_id: u64,
     state_words: u64,
     fn_id: u64,
@@ -2836,6 +2861,7 @@ struct FnState<'m> {
     /// Lexical scope ID in which each local slot was declared.
     local_scopes: Vec<u64>,
     used_names: HashSet<String>,
+    suffixes: HashMap<String, u64>,
     /// Next unique lexical scope ID within this function (`0` is the function top-level scope).
     next_scope_id: u64,
     /// Stack of currently active lexical scope IDs, innermost last.
@@ -3054,15 +3080,15 @@ impl<'m> FnState<'m> {
             base
         } else {
             let sep = if base.ends_with('_') { "" } else { "_" };
-            let mut k: u64 = 1;
+            let k = self.suffixes.entry(base.clone()).or_default();
             loop {
+                *k = k
+                    .checked_add(1)
+                    .ok_or(BuildError::CapacityOverflow("local name disambiguation"))?;
                 let cand = format!("{base}{sep}{k}");
                 if self.used_names.insert(cand.clone()) {
                     break cand;
                 }
-                k = k
-                    .checked_add(1)
-                    .ok_or(BuildError::CapacityOverflow("local name disambiguation"))?;
             }
         };
         let scope = *self.active_scopes.last().unwrap_or(&0);
@@ -3230,6 +3256,7 @@ pub struct FnBuilder<'m> {
 impl<'m> FnBuilder<'m> {
     #[allow(clippy::too_many_arguments)]
     fn new(
+        budget: &'m mut NodeBudget,
         mod_id: u64,
         state_words: u64,
         name: String,
@@ -3241,6 +3268,7 @@ impl<'m> FnBuilder<'m> {
         let fn_id = alloc_fn_id()?;
         Ok(Self {
             state: FnState {
+                budget,
                 mod_id,
                 state_words,
                 fn_id,
@@ -3251,6 +3279,7 @@ impl<'m> FnBuilder<'m> {
                 locals: Vec::new(),
                 local_scopes: Vec::new(),
                 used_names: HashSet::new(),
+                suffixes: HashMap::new(),
                 next_scope_id: 1,
                 active_scopes: vec![0],
                 labels: 0,
@@ -3357,6 +3386,28 @@ impl LabelHandle {
 }
 
 impl<'a, 'm> BlockBuilder<'a, 'm> {
+    fn push(&mut self, stmt: Stmt) -> BuildResult<()> {
+        self.state
+            .budget
+            .charge(crate::opt::statement_cost(&stmt))
+            .map_err(BuildError::Budget)?;
+        self.stmts.push(stmt);
+        Ok(())
+    }
+
+    /// Bind a computed value before reusing it in this block, including field and index paths
+    pub fn share(&mut self, hint: &str, value: StagedVal) -> BuildResult<StagedVal> {
+        if matches!(
+            value.expr.kind,
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_)
+        ) {
+            self.state.check_expr(&value.expr, value.owner)?;
+            Ok(value)
+        } else {
+            Ok(self.let_val(hint, value)?.get())
+        }
+    }
+
     /// Commits a multi-statement operation only after its callbacks succeed
     fn statements<T>(
         &mut self,
@@ -3389,7 +3440,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// Emits a checked call statement to another function in the module.
     pub fn call_stmt(&mut self, func: &str, args: Vec<StagedArg>) -> BuildResult<()> {
         let expr = self.state.call(func, args)?;
-        self.stmts.push(Stmt::Expr(expr.expr));
+        self.push(Stmt::Expr(expr.expr))?;
         Ok(())
     }
 
@@ -3399,10 +3450,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         self.state.check_expr(&init.expr, init.owner)?;
         let ty = init.expr.ty.clone();
         let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
-        self.stmts.push(Stmt::Let {
+        self.push(Stmt::Let {
             local,
             init: init.expr,
-        });
+        })?;
         Ok(StagedLocal {
             fn_id: self.state.fn_id,
             local,
@@ -3420,10 +3471,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     ) -> BuildResult<TypedLocal<T>> {
         self.state.check_expr(&init.expr, init.owner)?;
         let (local, actual_name) = self.state.alloc_local(name, T::ir_ty())?;
-        self.stmts.push(Stmt::Let {
+        self.push(Stmt::Let {
             local,
             init: init.expr,
-        });
+        })?;
         Ok(TypedLocal {
             fn_id: self.state.fn_id,
             local,
@@ -3449,11 +3500,11 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         let ty = place.ty.clone();
         let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
         self.state.ref_aliases.insert(local.0, place.place.clone());
-        self.stmts.push(Stmt::LetRef {
+        self.push(Stmt::LetRef {
             local,
             place: place.place,
             mutable,
-        });
+        })?;
         Ok(StagedLocal {
             fn_id: self.state.fn_id,
             local,
@@ -3480,10 +3531,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: value.expr.ty,
             });
         }
-        self.stmts.push(Stmt::Assign {
+        self.push(Stmt::Assign {
             place: place.place,
             value: value.expr,
-        });
+        })?;
         Ok(())
     }
 
@@ -3512,10 +3563,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 local: local.name.clone(),
             });
         }
-        self.stmts.push(Stmt::Assign {
+        self.push(Stmt::Assign {
             place: Place::Local(local.local),
             value: value.expr,
-        });
+        })?;
         Ok(())
     }
 
@@ -3523,7 +3574,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     pub fn expr_stmt(&mut self, expr: impl Into<StagedVal>) -> BuildResult<()> {
         let expr = expr.into();
         self.state.check_expr(&expr.expr, expr.owner)?;
-        self.stmts.push(Stmt::Expr(expr.expr));
+        self.push(Stmt::Expr(expr.expr))?;
         Ok(())
     }
 
@@ -3534,10 +3585,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 context: "sink.generated()".into(),
             });
         }
-        self.stmts.push(Stmt::Expr(Expr {
+        self.push(Stmt::Expr(Expr {
             kind: ExprKind::Sink(SinkCall::Generated),
             ty: Ty::Unit,
-        }));
+        }))?;
         Ok(())
     }
 
@@ -3548,10 +3599,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 context: "sink.overflow()".into(),
             });
         }
-        self.stmts.push(Stmt::Expr(Expr {
+        self.push(Stmt::Expr(Expr {
             kind: ExprKind::Sink(SinkCall::Overflow),
             ty: Ty::Unit,
-        }));
+        }))?;
         Ok(())
     }
 
@@ -3579,10 +3630,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: state.expr.ty,
             });
         }
-        self.stmts.push(Stmt::Expr(Expr {
+        self.push(Stmt::Expr(Expr {
             kind: ExprKind::Sink(SinkCall::Emit(Box::new(state.expr))),
             ty: Ty::Unit,
-        }));
+        }))?;
         Ok(())
     }
 
@@ -3602,10 +3653,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: code.expr.ty,
             });
         }
-        self.stmts.push(Stmt::Expr(Expr {
+        self.push(Stmt::Expr(Expr {
             kind: ExprKind::Sink(SinkCall::Pruned(Box::new(code.expr))),
             ty: Ty::Unit,
-        }));
+        }))?;
         Ok(())
     }
 
@@ -3626,7 +3677,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     pub fn host_stmt(&mut self, f: HostFn, args: Vec<StagedVal>) -> BuildResult<()> {
         let e = StagedVal::host(f, args)?;
         self.state.check_expr(&e.expr, e.owner)?;
-        self.stmts.push(Stmt::Expr(e.expr));
+        self.push(Stmt::Expr(e.expr))?;
         Ok(())
     }
 
@@ -3634,7 +3685,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     pub fn arena_stmt(&mut self, f: ArenaFn, args: Vec<StagedVal>) -> BuildResult<()> {
         let e = StagedVal::arena(f, args)?;
         self.state.check_expr(&e.expr, e.owner)?;
-        self.stmts.push(Stmt::Expr(e.expr));
+        self.push(Stmt::Expr(e.expr))?;
         Ok(())
     }
 
@@ -3663,11 +3714,11 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         };
         self.state.pop_scope();
         res?;
-        self.stmts.push(Stmt::If {
+        self.push(Stmt::If {
             cond: cond.expr,
             then: Block { stmts: then_stmts },
             els: None,
-        });
+        })?;
         Ok(())
     }
 
@@ -3713,11 +3764,11 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         };
         self.state.pop_scope();
         res?;
-        self.stmts.push(Stmt::If {
+        self.push(Stmt::If {
             cond: cond.expr,
             then: Block { stmts: then_stmts },
             els: Some(Block { stmts: else_stmts }),
-        });
+        })?;
         Ok(())
     }
 
@@ -3748,10 +3799,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         self.state.pop_scope();
         self.state.loop_depth -= 1;
         res?;
-        self.stmts.push(Stmt::While {
+        self.push(Stmt::While {
             cond: cond.expr,
             body: Block { stmts: body_stmts },
-        });
+        })?;
         Ok(())
     }
 
@@ -3773,9 +3824,9 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         self.state.pop_scope();
         self.state.loop_depth -= 1;
         res?;
-        self.stmts.push(Stmt::Loop {
+        self.push(Stmt::Loop {
             body: Block { stmts: body_stmts },
-        });
+        })?;
         Ok(())
     }
 
@@ -3809,7 +3860,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 "break outside a loop, leaving a switch arm, or crossing a labeled block",
             ));
         }
-        self.stmts.push(Stmt::Break);
+        self.push(Stmt::Break)?;
         Ok(())
     }
 
@@ -3821,7 +3872,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 "continue outside a loop or crossing a labeled block",
             ));
         }
-        self.stmts.push(Stmt::Continue);
+        self.push(Stmt::Continue)?;
         Ok(())
     }
 
@@ -3839,7 +3890,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: Ty::Unit,
             });
         }
-        self.stmts.push(Stmt::Return(None));
+        self.push(Stmt::Return(None))?;
         Ok(())
     }
 
@@ -3859,7 +3910,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: val.expr.ty,
             });
         }
-        self.stmts.push(Stmt::Return(Some(val.expr)));
+        self.push(Stmt::Return(Some(val.expr)))?;
         Ok(())
     }
 
@@ -3879,7 +3930,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         };
         self.state.pop_scope();
         res?;
-        self.stmts.push(Stmt::Block(Block { stmts }));
+        self.push(Stmt::Block(Block { stmts }))?;
         Ok(())
     }
 
@@ -3907,10 +3958,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         self.state.pop_scope();
         self.state.active_labels.pop();
         res?;
-        self.stmts.push(Stmt::Labeled {
+        self.push(Stmt::Labeled {
             label,
             body: Block { stmts },
-        });
+        })?;
         Ok(())
     }
 
@@ -3929,7 +3980,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: Ty::Unit,
             });
         }
-        self.stmts.push(Stmt::Exit { label, value: None });
+        self.push(Stmt::Exit { label, value: None })?;
         Ok(())
     }
 
@@ -3966,10 +4017,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             }
             None => return Err(BuildError::InvalidLabel(label)),
         }
-        self.stmts.push(Stmt::Exit {
+        self.push(Stmt::Exit {
             label,
             value: Some(value.expr),
-        });
+        })?;
         Ok(())
     }
 
@@ -4045,10 +4096,11 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 "switch must have a default arm so all backends agree on unmatched values".into(),
             ));
         }
-        self.stmts.push(Stmt::Switch {
+        let arms = sw.arms;
+        self.push(Stmt::Switch {
             scrutinee: scrutinee.expr,
-            arms: sw.arms,
-        });
+            arms,
+        })?;
         Ok(())
     }
 }
@@ -5023,3 +5075,6 @@ pub(crate) fn runner_metadata(meta: &Meta) -> [Const; 2] {
         },
     ]
 }
+
+#[cfg(kani)]
+mod growth_proofs;

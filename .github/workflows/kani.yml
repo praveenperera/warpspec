@@ -1,13 +1,13 @@
-name: Kani ABI proofs
+name: Kani proofs
 
 on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['crates/abi/**', '.github/workflows/kani.yml']
+    paths: ['crates/abi/**', 'crates/lir/**', '.github/workflows/kani.yml']
   pull_request:
     branches: [master]
-    paths: ['crates/abi/**', '.github/workflows/kani.yml']
+    paths: ['crates/abi/**', 'crates/lir/**', '.github/workflows/kani.yml']
 
 permissions:
   contents: read
@@ -44,3 +44,8 @@ jobs:
           unset CARGO_TARGET_DIR
           cargo kani setup
           cargo kani -p warpspec-abi --no-default-features
+      - name: Verify LIR expansion
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo kani -p warpspec-lir

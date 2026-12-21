@@ -160,3 +160,79 @@ Fault == 1 \div (1 - x) = 1",
         }
     }
 }
+
+#[test]
+fn branching_continuations_have_one_shared_limit() {
+    use warpspec_gen::pipeline::{DeclineReason, compile, lower::LowerError};
+    use warpspec_lir::budget::NODE_LIMIT;
+    for (guard, expected) in [
+        (r"(x = 0 \/ x = 1)", 1),
+        (r"(\E i \in {0,1}: x = i)", 1),
+        (r"(TRUE \/ TRUE)", 16),
+    ] {
+        for n in [4, 12] {
+            let guards = format!(r"/\ {guard} ").repeat(n);
+            let snap = frozen(&format!("Init == x = 0\nNext == {guards}/\\ x' = x"), "");
+            let input = snap.compiler_input(VERDICT).unwrap();
+            let result = compile(&input, CompileOptions::default());
+            if n == 4 {
+                let package = result.unwrap();
+                let m = package.lir().unwrap();
+                let jit = CompiledModel::compile(m).unwrap();
+                let mut buf = StateBuf::new(1);
+                assert_eq!(jit.successors(&[0], &mut buf), expected);
+                assert_eq!(buf.generated_count(), u64::from(expected));
+            } else {
+                assert!(
+                    matches!(result, Err(LowerError::Declined(DeclineReason::Expansion(e))) if e.size > NODE_LIMIT.get())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_lazy_operands_are_bounded_before_lowering() {
+    use std::fmt::Write;
+    use warpspec_gen::pipeline::DeclineReason;
+    let mut body = String::from("Init == x = 0\nA0 == x\n");
+    for j in 1..=20 {
+        let prev = j - 1;
+        writeln!(body, "A{j} == LET v == A{prev} IN IF v = 0 THEN v ELSE 0").unwrap();
+    }
+    let snap = frozen(&format!("{body}Next == x' = A20"), "");
+    let input = snap.compiler_input(VERDICT).unwrap();
+    assert!(matches!(
+        analyze(&input, CompileOptions::default()),
+        Err(DeclineReason::Expansion(_))
+    ));
+}
+
+#[test]
+fn effect_scan_bounds_unused_arguments_of_a_lazy_filter() {
+    use std::fmt::Write;
+    use warpspec_gen::pipeline::{DeclineReason, compile, lower::LowerError};
+    let mut body = String::from("Init == x = 0\nF0(a) == {w \\in [{1} -> {}] : a}\n");
+    for n in 1..=24 {
+        let prev = n - 1;
+        writeln!(body, "F{n}(a) == F{prev}(a = a)").unwrap();
+        if n != 4 && n != 24 {
+            continue;
+        }
+        let snap = frozen(&format!("{body}Next == /\\ F{n}(x) = {{}} /\\ x' = x"), "");
+        let input = snap.compiler_input(VERDICT).unwrap();
+        let result = compile(&input, CompileOptions::default());
+        if n == 4 {
+            let package = result.unwrap();
+            let jit = CompiledModel::compile(package.lir().unwrap()).unwrap();
+            let mut buf = StateBuf::new(1);
+            assert_eq!(jit.successors(&[0], &mut buf), 1);
+            assert_eq!(buf.states().collect::<Vec<_>>(), [&[0]]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(LowerError::Declined(DeclineReason::Expansion(_)))
+            ));
+        }
+    }
+}

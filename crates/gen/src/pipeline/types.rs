@@ -10,6 +10,7 @@ use std::num::NonZeroU64;
 
 use warpspec_abi::FaultKind;
 use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
+use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::ir::LayoutId;
 use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
@@ -101,6 +102,8 @@ pub enum Budget {
 /// runtime error and never changes an answer
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeclineReason {
+    /// Expansion work exceeded the fixed compiler limit
+    Expansion(BudgetExceeded),
     /// The generated artifact exceeds a generation limit
     Budget {
         what: Budget,
@@ -141,9 +144,20 @@ pub enum DeclineReason {
     UncompiledCheck { kind: CheckKind, name: String },
 }
 
+impl From<BudgetExceeded> for DeclineReason {
+    fn from(e: BudgetExceeded) -> Self {
+        Self::Expansion(e)
+    }
+}
+
 impl fmt::Display for DeclineReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Expansion(e) => write!(
+                f,
+                "expansion needs {} nodes, exceeding the limit of {NODE_LIMIT}",
+                e.size
+            ),
             Self::Budget { what, size, limit } => {
                 let what = match what {
                     Budget::CodeBytes => "generated Rust bytes (--max-code-mb)",

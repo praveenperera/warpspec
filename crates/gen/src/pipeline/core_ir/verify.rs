@@ -236,6 +236,7 @@ fn verify_regions(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
 /// A specialized check whose program passed [`verify_program`], with the layout it was
 /// specialized for: the only form [`lower`](crate::pipeline::lower::lower) accepts
 pub struct VerifiedCore<'i, 's> {
+    pub(crate) budget: warpspec_lir::budget::NodeBudget,
     layout: Layout<'i, 's>,
     program: VerifiedProgram,
 }
@@ -263,6 +264,7 @@ impl VerifiedCore<'_, '_> {
     /// that broke its contract would hand lowering a plan
     pub fn reshaped(self, f: impl FnOnce(&mut crate::pipeline::LayoutPlan)) -> Self {
         VerifiedCore {
+            budget: self.budget,
             layout: self.layout.reshaped(f),
             program: self.program,
         }
@@ -340,9 +342,10 @@ impl CoreProgram {
 pub fn verify_core<'i, 's>(
     s: Specialized<'i, 's>,
 ) -> Result<VerifiedCore<'i, 's>, CoreVerifyError> {
-    let (layout, program) = s.into_parts();
+    let (layout, program, budget) = s.into_parts();
     program.verify_startup(layout.input())?;
     Ok(VerifiedCore {
+        budget,
         layout,
         program: verify_regions(program)?,
     })
