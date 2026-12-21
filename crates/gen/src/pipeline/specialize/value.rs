@@ -111,6 +111,7 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<CoreVal> {
+        self.charge(1)?;
         let id = Some(e.id());
         // a conditional or local call can hide a lazy union until after the stream
         // has requested a single value, where its repeats can no longer be represented
@@ -119,7 +120,7 @@ impl<'a> Spec<'a> {
                 e.kind,
                 ExprKind::Builtin(BuiltinId::Union | BuiltinId::BigUnion, _)
             )
-            && !self.reduces(e, env)
+            && !self.reduces(e, env)?
         {
             return unsupported("a lazy union inside an assignment value");
         }
@@ -337,11 +338,11 @@ impl<'a> Spec<'a> {
     /// Declines a LET definition with effects: whether TLC runs them at each use or once is
     /// a matter of how its lazy values cache, which this pass does not follow
     pub(super) fn no_let_effects(
-        &self,
+        &mut self,
         def: &'a warpspec_sema::hir::LetDef,
         at: &Env<'a>,
     ) -> R<()> {
-        if self.has_effects(&def.body, at) {
+        if self.has_effects(&def.body, at)? {
             return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!("the LET definition {} has effects", def.name),
@@ -475,7 +476,7 @@ impl<'a> Spec<'a> {
                 out.push(Bound::Op(self.callable(a, env)?));
                 continue;
             }
-            if self.applications.demanded(a.id()) && self.has_effects(a, env) {
+            if self.applications.demanded(a.id()) && self.has_effects(a, env)? {
                 return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
                     op: None,
                     why: "an argument with effects, which TLC evaluates at each use".into(),
@@ -517,30 +518,41 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether specializing `e` in `env` may perform an effect
-    pub(super) fn has_effects(&self, e: &Expr, env: &Env<'a>) -> bool {
+    pub(super) fn has_effects(&mut self, e: &Expr, env: &Env<'a>) -> R<bool> {
         // the solve sees through nested binder frames, unlike a structural scan
         if let Some(class) = self.analysis.expr_classes.get(&e.id()) {
-            return !matches!(class, ExprClass::ValuePure | ExprClass::ValueFault);
+            return Ok(!matches!(
+                class,
+                ExprClass::ValuePure | ExprClass::ValueFault
+            ));
         }
         let mut hit = false;
-        self.scan_effects(e, env, Frames::Known, &mut hit, 0);
-        hit
+        self.scan_effects(e, env, Frames::Known, &mut hit, 0)?;
+        Ok(hit)
     }
 
     /// Sets `hit` where `e` may perform an effect. A name is resolved in `env` only where no
     /// binder inside the scanned expression opens a frame around it ([`Frames`]); a name that
     /// cannot be resolved, or stands for an operator whose effects are unknown, counts as one
-    fn scan_effects(&self, e: &Expr, env: &Env<'a>, frames: Frames, hit: &mut bool, depth: u32) {
+    fn scan_effects(
+        &mut self,
+        e: &Expr,
+        env: &Env<'a>,
+        frames: Frames,
+        hit: &mut bool,
+        depth: u32,
+    ) -> R<()> {
         if *hit || depth > MAX_UNFOLD {
             *hit = true;
-            return;
+            return Ok(());
         }
+        self.charge(1)?;
         match &e.kind {
             ExprKind::Builtin(b, _) if b.impure() || b.effect_source().is_some() => {
                 *hit = true;
             }
             ExprKind::Call(op, _) | ExprKind::OpRef(op) => {
-                *hit |= self.op_effects(*op, depth);
+                *hit |= self.op_effects(*op, depth)?;
             }
             ExprKind::CallLocal(slot, _) => {
                 if frames == Frames::Opened {
@@ -554,20 +566,20 @@ impl<'a> Spec<'a> {
                             } else {
                                 Frames::Opened
                             };
-                            self.scan_effects(&def.body, &at, inner, hit, depth + 1);
+                            self.scan_effects(&def.body, &at, inner, hit, depth + 1)?;
                         }
                         // a global operator passed through a parameter does what its body does
                         Some((Bound::Op(Callable::Global(op)), _)) => {
-                            *hit |= self.op_effects(op, depth);
+                            *hit |= self.op_effects(op, depth)?;
                         }
                         Some((Bound::Op(Callable::Let(def, at)), _)) => {
-                            self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1);
+                            self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1)?;
                         }
                         Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
-                            self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1);
+                            self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1)?;
                         }
                         Some((Bound::Lazy(x, xenv), _)) => {
-                            self.scan_effects(x, &xenv, Frames::Known, hit, depth + 1);
+                            self.scan_effects(x, &xenv, Frames::Known, hit, depth + 1)?;
                         }
                         Some((Bound::Val(_), _)) | None => *hit = true,
                     }
@@ -585,19 +597,19 @@ impl<'a> Spec<'a> {
                             } else {
                                 Frames::Opened
                             };
-                            self.scan_effects(&def.body, &at, inner, hit, depth + 1);
+                            self.scan_effects(&def.body, &at, inner, hit, depth + 1)?;
                         }
                         Some((Bound::Lazy(x, xenv), _)) => {
-                            self.scan_effects(x, &xenv, Frames::Known, hit, depth + 1);
+                            self.scan_effects(x, &xenv, Frames::Known, hit, depth + 1)?;
                         }
                         Some((Bound::Op(Callable::Global(op)), _)) => {
-                            *hit |= self.op_effects(op, depth);
+                            *hit |= self.op_effects(op, depth)?;
                         }
                         Some((Bound::Op(Callable::Let(def, at)), _)) => {
-                            self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1);
+                            self.scan_effects(&def.body, &at, Frames::Opened, hit, depth + 1)?;
                         }
                         Some((Bound::Op(Callable::Lambda(l, lenv)), _)) => {
-                            self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1);
+                            self.scan_effects(&l.body, &lenv, Frames::Opened, hit, depth + 1)?;
                         }
                         None => *hit = true,
                     }
@@ -653,24 +665,27 @@ impl<'a> Spec<'a> {
             } else {
                 frames
             };
-            e.each_child(&mut |c| self.scan_effects(c, env, inner, hit, depth + 1));
+            let mut result = Ok(());
+            e.each_child(&mut |c| {
+                if result.is_ok() {
+                    result = self.scan_effects(c, env, inner, hit, depth + 1);
+                }
+            });
+            result?;
         }
+        Ok(())
     }
 
     /// Whether global operator `op` may perform an effect: analysis's summary where it has
     /// one, else a scan of its body, whose parameters' frame the scan does not hold
-    fn op_effects(&self, op: warpspec_sema::hir::OpId, depth: u32) -> bool {
-        self.analysis
-            .op_effects
-            .get(op.index())
-            .map_or_else(|| self.scan_op(op, depth), |s| s.any())
-    }
-
-    fn scan_op(&self, op: warpspec_sema::hir::OpId, depth: u32) -> bool {
+    fn op_effects(&mut self, op: warpspec_sema::hir::OpId, depth: u32) -> R<bool> {
+        if let Some(summary) = self.analysis.op_effects.get(op.index()) {
+            return Ok(summary.any());
+        }
         let mut hit = false;
         let body = &self.input.program.ops[op].body;
-        self.scan_effects(body, &None, Frames::Opened, &mut hit, depth + 1);
-        hit
+        self.scan_effects(body, &None, Frames::Opened, &mut hit, depth + 1)?;
+        Ok(hit)
     }
 
     // Booleans and conditionals
@@ -1531,12 +1546,12 @@ impl<'a> Spec<'a> {
         st: &St,
         e: &'a Expr,
     ) -> R<CoreVal> {
-        if self.reduces(&b.set, env) {
+        if self.reduces(&b.set, env)? {
             return self.filter(b, p, env, st, e);
         }
         let n = if b.tuple { b.n as usize } else { 1 };
         let benv = push(env, vec![Bound::Val(self.bool(true)); n]);
-        if self.has_effects(p, &benv) {
+        if self.has_effects(p, &benv)? {
             return unsupported("a filter with effects over a set TLC keeps lazily");
         }
         self.b.open();

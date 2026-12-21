@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::{Entry, FunctionTarget, JavaOperator};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
@@ -130,6 +131,7 @@ pub(crate) struct Rules<'p> {
     reads: Reads,
     depth: usize,
     steps: u64,
+    expansion: NodeBudget,
 }
 
 impl<'p> Rules<'p> {
@@ -147,6 +149,7 @@ impl<'p> Rules<'p> {
             reads: Reads::Value,
             depth: 0,
             steps: 0,
+            expansion: NodeBudget::default(),
         }
     }
 
@@ -362,7 +365,14 @@ impl<'p> Rules<'p> {
         *p = p.join(s);
     }
 
+    /// Bound one expansion separately from the solve across all reachable states
+    pub(super) fn root(&mut self) -> &mut Self {
+        self.expansion = NodeBudget::default();
+        self
+    }
+
     fn tick(&mut self, e: &Expr) -> R<()> {
+        self.expansion.charge(1).map_err(Halt::Expansion)?;
         self.steps += 1;
         match self.steps > STEP_LIMIT {
             true => gap(e, "the analysis evaluates more than its step budget"),

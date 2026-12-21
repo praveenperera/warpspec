@@ -1,5 +1,6 @@
 # Search models and proofs
 
+- [Compiler expression growth](lir-growth/) checks local sharing and expansion limits.
 - [Parallel search](tla/parallel-search/) checks CPU work order, fingerprint publication and GPU capacity handling.
 - [Ranked breadth-first search](ranked-bfs/) shows when a search can discard earlier layers.
 - [Symmetry and liveness](sym-liveness/) shows how to recover fair cycles from a reduced graph.

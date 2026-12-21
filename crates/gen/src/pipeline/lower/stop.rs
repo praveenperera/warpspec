@@ -90,6 +90,7 @@ impl From<Stop> for LowerError {
         match s {
             Stop::Decline(d) => LowerError::Declined(d),
             Stop::Bug(why) => LowerError::Internal(why),
+            Stop::Build(BuildError::Budget(e)) => LowerError::Declined(e.into()),
             Stop::Build(BuildError::CapacityOverflow(table)) => {
                 LowerError::Declined(DeclineReason::ResourceLimit {
                     expr: None,

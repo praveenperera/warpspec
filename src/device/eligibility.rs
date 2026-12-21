@@ -230,6 +230,7 @@ fn compile_error(error: DeclineReason) -> Blocker {
             return cpu_blocker(Kind::Capacity, &error).about(SubjectKind::Variable, name);
         }
         DeclineReason::Budget { .. }
+        | DeclineReason::Expansion(_)
         | DeclineReason::ResourceLimit { .. }
         | DeclineReason::LayoutLimit { .. } => Kind::Capacity,
         // no initial state exists to start a device search
@@ -459,6 +460,9 @@ mod tests {
             });
             assert_eq!(blocker.kind, Kind::Capacity);
         }
+        let mut budget = warpspec_lir::budget::NodeBudget::default();
+        let err = budget.charge(u64::MAX).unwrap_err();
+        assert_eq!(compile_error(err.into()).kind, Kind::Capacity);
         let blocker = compile_error(DeclineReason::Encoding {
             name: "x".into(),
             limit: EncodingLimit::Integer {

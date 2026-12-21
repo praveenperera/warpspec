@@ -515,6 +515,8 @@ By default, a proven bound can exceed the room selected for an open bound. For e
 
 For a bounded sequence whose length a `CONSTRAINT` reads, `--seq-cap-room` reserves one extra element. This also adds one element to the room allowed by `--no-auto-widen`. The extra room does not change which successors the constraint accepts.
 
+The compiler also limits expansion to 200,000 units. Specialization charges for action and value expansion, effect scans, set classification and candidate generation. Lowering shares this count across functions, auxiliary modules and the pruned-state decoder. It charges for statements and expressions when it adds them, then charges for the optimized module before handing it to a backend. Repeated operands use local reads. Separate checks with the same ceiling bound each analysis root and the expanded width of a register value. This limit bounds compiler work in these operations, not process memory. See the [growth models](../formal/lir-growth/README.md).
+
 Generation limits also apply before compiled search. `--max-temps N` limits the number of temporaries. `--max-code-mb MB` limits the size of the generated Rust model in MiB, including when the selected runner does not use Rust source. Equality with either limit is permitted. A positive limit you specify stops the check if exceeded. Zero removes that limit. By default, code size is unlimited and the compiler declines models with more than 4,000,000 temporaries. Automatic selection then uses the interpreter. A forced compiled backend stops instead.
 
 ## Staged evaluation

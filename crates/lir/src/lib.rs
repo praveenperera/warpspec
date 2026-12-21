@@ -1,6 +1,7 @@
 //! Typed model IR shared by the interpreter, native compiler and GPU emitters
 
 pub mod analysis;
+pub mod budget;
 pub mod build;
 pub mod c;
 pub mod cpu;

@@ -197,6 +197,7 @@ impl Ctx<'_> {
         x: StagedVal,
         rep: &Rep,
     ) -> LR<()> {
+        let x = b.share("shown", x)?;
         let u = self.u();
         match rep {
             Rep::Bool => {
@@ -287,7 +288,7 @@ impl Ctx<'_> {
                 out.text.push_str("<<");
                 out.flush(b)?;
                 let n = b.let_val("len", x.clone().field(0)?)?;
-                let elems = x.field(1)?;
+                let elems = b.share("elements", x.field(1)?)?;
                 for j in 0..u64::from(*cap) {
                     let tok = out.tok.clone();
                     let elem = elems.clone().index(u64v(j))?;

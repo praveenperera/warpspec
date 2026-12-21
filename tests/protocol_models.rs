@@ -1,4 +1,7 @@
 //! Check bounded search protocols and the first failure of each injected fault
+#[path = "support/capped.rs"]
+mod capped;
+
 use std::process::Command;
 
 use serde::Deserialize;
@@ -7,6 +10,7 @@ use serde::Deserialize;
 #[serde(tag = "result", rename_all = "lowercase")]
 enum Report {
     Ok {
+        cpu_backend: String,
         stats: Stats,
     },
     Violation {
@@ -54,7 +58,10 @@ impl Model {
         let report = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|e| panic!("{config}: {e}: {output:?}"));
         let (stats, actual) = match report {
-            Report::Ok { stats } => (stats, None),
+            Report::Ok { stats, cpu_backend } => {
+                assert_eq!(cpu_backend, "interp");
+                (stats, None)
+            }
             Report::Violation {
                 stats,
                 violation,
@@ -116,9 +123,31 @@ fn search_protocols() {
     );
 }
 
-/// Run the larger GPU protocol with all capacity settings during manual or release checks
 #[test]
-#[ignore = "full GPU protocol for manual and release checks"]
 fn gpu_pause_refill() {
-    GPU.baseline((8340, 6268, 86));
+    let out = capped::limited(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(PARALLEL)
+        .args([
+            "check",
+            "GpuBfsPauseRefill.tla",
+            "GpuBfsPauseRefill.cfg",
+            "--cpu",
+            "--threads",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let Report::Ok { stats, cpu_backend } = serde_json::from_slice(&out.stdout).unwrap() else {
+        panic!("{out:?}")
+    };
+    assert!(
+        matches!(cpu_backend.as_str(), "interp" | "jit"),
+        "{cpu_backend}"
+    );
+    assert_eq!(
+        (stats.generated, stats.distinct, stats.depth),
+        (8340, 6268, 86)
+    );
 }

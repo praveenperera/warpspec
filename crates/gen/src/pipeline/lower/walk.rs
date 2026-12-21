@@ -24,6 +24,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::saturating_add_u32;
@@ -388,6 +389,25 @@ impl<'m> Ctx<'m> {
 
     // actions
 
+    pub(super) fn slot(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        prefix: &[super::Prefix<'_>],
+        body: &Action,
+    ) -> LR<()> {
+        match prefix.split_first() {
+            None => self.action(b, body),
+            Some((super::Prefix::Statements(stmts), rest)) => {
+                self.stmts(b, stmts)?;
+                self.slot(b, rest, body)
+            }
+            Some((super::Prefix::Guard(cond), rest)) => {
+                let c = self.boolean(cond)?;
+                carry(|k| b.if_then(c, |b| k.hold(self.slot(b, rest, body))))
+            }
+        }
+    }
+
     /// Lowers the action region `a`
     pub fn action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
         match a {
@@ -444,9 +464,9 @@ impl<'m> Ctx<'m> {
         {
             let x = self.operand(v, rep)?;
             let x = b.let_val(&format!("x{i}"), x)?;
-            let fits = field.fits(&x.get(), rep, self.u())?;
+            let fits = field.fits(b, x.get(), rep, self.u())?;
             self.guard_fail(b, fits, None)?;
-            field.store(b, &t.place(), &x.get(), rep, self.u())?;
+            field.store(b, &t.place(), x.get(), rep, self.u())?;
         }
         self.count_generated(b)?;
         self.generated = true;
@@ -589,7 +609,7 @@ impl<'m> Ctx<'m> {
         cx.temps.clear();
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(&x.get(), &view.rep, cx.u())?;
+            let ok = view.field.fits(b, x.get(), &view.rep, cx.u())?;
             cx.guard_fail(b, ok, None)
         };
         carry(|k| b.block(|b| k.hold(cx.block_then(b, view.body, &fits))))
@@ -603,7 +623,7 @@ impl<'m> Ctx<'m> {
         let store = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
             view.field
-                .store(b, &key.place(), &x.get(), &view.rep, cx.u())
+                .store(b, &key.place(), x.get(), &view.rep, cx.u())
         };
         self.block_then(b, view.body, &store)
     }
@@ -615,7 +635,7 @@ impl<'m> Ctx<'m> {
         };
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(&x.get(), &view.rep, cx.u())?;
+            let ok = view.field.fits(b, x.get(), &view.rep, cx.u())?;
             cx.guard_fail(b, ok, None)
         };
         self.block_then(b, view.body, &fits)
@@ -706,10 +726,7 @@ impl<'m> Ctx<'m> {
                 Some((_, r)) => Ok(r.clone()),
                 None => bug("a temporary read before it is bound"),
             },
-            CoreVal::Static(c) => match Rep::of(&sorts::of_value(c), self.u()) {
-                Ok(r) => Ok(r),
-                Err(_) => self.l.no(format!("the constant {c} in register form")),
-            },
+            CoreVal::Static(c) => Ok(Rep::of(&sorts::of_value(c), self.u())?),
         }
     }
 
@@ -756,7 +773,12 @@ impl<'m> Ctx<'m> {
     /// Whether the scalar `x` of kind `k` is in its kind's universe, and its position there
     /// (0 when not). Only a search that compared `x` with the universe answers absence: a
     /// scalar of another kind, which TLC cannot compare, is declined
-    fn position(&self, x: &CoreVal, k: Kind) -> LR<(StagedVal, StagedVal)> {
+    fn position(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: &CoreVal,
+        k: Kind,
+    ) -> LR<(StagedVal, StagedVal)> {
         if let CoreVal::Static(c) = x {
             if Kind::of_value(c) != Some(k) {
                 return self
@@ -785,13 +807,14 @@ impl<'m> Ctx<'m> {
                             .ge(StagedVal::i64(lo))?
                             .and(v.clone().le(StagedVal::i64(hi))?)?;
                         let idx = v.wrapping_sub(StagedVal::i64(lo))?.cast(Int::U64)?;
+                        let found = b.share("found", found)?;
                         Ok((found.clone(), StagedVal::select(found, idx, u64v(0))?))
                     }
                     _ => {
                         let mut found = StagedVal::bool(false);
                         let mut idx = u64v(0);
                         for (j, n) in ints.iter().enumerate() {
-                            let hit = v.clone().eq(StagedVal::i64(*n))?;
+                            let hit = b.share("hit", v.clone().eq(StagedVal::i64(*n))?)?;
                             found = found.or(hit.clone())?;
                             idx = StagedVal::select(hit, u64v(j as u64), idx)?;
                         }
@@ -823,7 +846,7 @@ impl<'m> Ctx<'m> {
                         .l
                         .no("a variable read in another form than its layout's");
                 }
-                Ok(f.read(&state, r, u)?)
+                Ok(f.read(b, &state, r, u)?)
             }
             CoreExpr::Unary(op, v) => match op {
                 CoreUnOp::Not => Ok(self.boolean(v)?.logical_not()?),
@@ -842,7 +865,7 @@ impl<'m> Ctx<'m> {
                     r @ Rep::Fun(..) => Ok(self.operand(v, &r)?.field(0)?),
                     r @ Rep::Seq(_, cap) => {
                         // the positions up to the length, as a set of integers
-                        let n = self.operand(v, &r)?.field(0)?;
+                        let n = b.share("len", self.operand(v, &r)?.field(0)?)?;
                         let mut mask = u64v(0);
                         for j in 1..=u64::from(cap) {
                             let Some(g) = i32::try_from(j)
@@ -893,7 +916,7 @@ impl<'m> Ctx<'m> {
                         return bug("a sequence form that is no sequence");
                     };
                     let s = b.let_val("tail_of", self.operand(v, &r)?)?;
-                    let n = s.get().field(0)?;
+                    let n = b.share("len", s.get().field(0)?)?;
                     let mut parts = Vec::with_capacity(*cap as usize);
                     for j in 0..u64::from(*cap) {
                         parts.push(if j + 1 < u64::from(*cap) {
@@ -921,7 +944,7 @@ impl<'m> Ctx<'m> {
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Concat, x, y) => self.concat(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Apply, x, y) => self.apply(b, x, y, rep),
-            CoreExpr::Binary(op, x, y) => self.binary(*op, x, y, rep),
+            CoreExpr::Binary(op, x, y) => self.binary(b, *op, x, y, rep),
             CoreExpr::Select {
                 cond,
                 then_val,
@@ -937,7 +960,7 @@ impl<'m> Ctx<'m> {
                 };
                 let mut mask = u64v(0);
                 for v in vs {
-                    let (found, idx) = self.position(v, *k)?;
+                    let (found, idx) = self.position(b, v, *k)?;
                     self.guard_fail(b, found, None)?;
                     mask = mask.bit_or(u64v(1).shift_left(idx)?)?;
                 }
@@ -988,14 +1011,21 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    fn binary(&self, op: CoreBinOp, x: &CoreVal, y: &CoreVal, rep: &Rep) -> LR<StagedVal> {
+    fn binary(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        op: CoreBinOp,
+        x: &CoreVal,
+        y: &CoreVal,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
         use CoreBinOp as O;
         match op {
             O::Eq | O::Ne => {
                 // both sides in one form, or declined: a constant with no form there is no
                 // proof that the values differ
                 let r = self.pair_rep(x, y)?;
-                let r_eq = eq(&r, &self.operand(x, &r)?, &self.operand(y, &r)?, self.u())?;
+                let r_eq = eq(b, &r, self.operand(x, &r)?, self.operand(y, &r)?, self.u())?;
                 if op == O::Eq {
                     Ok(r_eq)
                 } else {
@@ -1022,8 +1052,9 @@ impl<'m> Ctx<'m> {
                     q.clone(),
                 )?;
                 let neg_one = self.int(y)?.eq(StagedVal::i64(-1))?;
-                let d = p.clone().div_trunc(q.clone())?;
-                let r = p.clone().rem_trunc(q.clone())?;
+                let q = b.share("divisor", q)?;
+                let d = b.share("quotient", p.clone().div_trunc(q.clone())?)?;
+                let r = b.share("remainder", p.clone().rem_trunc(q.clone())?)?;
                 let adjust = r
                     .clone()
                     .ne(StagedVal::i64(0))?
@@ -1036,7 +1067,8 @@ impl<'m> Ctx<'m> {
                 let p = self.int(x)?;
                 let q = self.int(y)?;
                 let q = StagedVal::select(q.clone().le(StagedVal::i64(0))?, StagedVal::i64(1), q)?;
-                let r = p.rem_trunc(q.clone())?;
+                let q = b.share("divisor", q)?;
+                let r = b.share("remainder", p.rem_trunc(q.clone())?)?;
                 Ok(StagedVal::select(
                     r.clone().lt(StagedVal::i64(0))?,
                     r.clone().wrapping_add(q)?,
@@ -1051,7 +1083,7 @@ impl<'m> Ctx<'m> {
                         .no("membership in a value that is no represented set");
                 };
                 let mask = self.operand(y, &r)?;
-                let (found, idx) = self.position(x, k)?;
+                let (found, idx) = self.position(b, x, k)?;
                 Ok(found.and(mask.shift_right(idx)?.bit_and(u64v(1))?.ne(u64v(0))?)?)
             }
             O::SubsetEq => {
@@ -1113,7 +1145,7 @@ impl<'m> Ctx<'m> {
         rep: &Rep,
     ) -> LR<StagedVal> {
         let fr = self.rep_of(f)?;
-        let fv = self.operand(f, &fr)?;
+        let fv = b.share("base", self.operand(f, &fr)?)?;
         let u = self.u();
         match &fr {
             Rep::Fun(kind, r) => {
@@ -1127,7 +1159,7 @@ impl<'m> Ctx<'m> {
                     self.fail_kind(b, FaultKind::new(FaultCause::EvalError, FaultStage::Next))?;
                     return Ok(rep.zero(u)?);
                 }
-                let (_, idx) = self.position(k, *kind)?;
+                let (_, idx) = self.position(b, k, *kind)?;
                 Ok(fv.field(1)?.index(idx)?)
             }
             Rep::Tuple(rs) => match k {
@@ -1216,14 +1248,15 @@ impl<'m> Ctx<'m> {
         value: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
-        let fv = self.operand(base, rep)?;
+        let fv = b.share("base", self.operand(base, rep)?)?;
         match rep {
             Rep::Fun(kind, r) => {
                 if self.u().values(*kind).is_empty() {
                     // no key can be present in an empty domain
                     return Ok(fv);
                 }
-                let (found, idx) = self.position(key, *kind)?;
+                let (found, idx) = self.position(b, key, *kind)?;
+                let idx = b.share("index", idx)?;
                 let f = b.let_val("ex", fv)?;
                 let present = found.and(
                     f.get()
@@ -1264,12 +1297,18 @@ impl<'m> Ctx<'m> {
                 },
                 CoreVal::Dynamic(..) => {
                     let i = self.int(key)?;
+                    let mut replacements = HashMap::new();
                     let mut parts = Vec::with_capacity(rs.len());
                     for (n, r) in rs.iter().enumerate() {
-                        let v = self.operand(value, r)?;
+                        let v = match replacements.entry(r) {
+                            Entry::Occupied(slot) => slot.into_mut(),
+                            Entry::Vacant(slot) => {
+                                slot.insert(b.share("replacement", self.operand(value, r)?)?)
+                            }
+                        };
                         parts.push(StagedVal::select(
                             i.clone().eq(StagedVal::i64(n as i64 + 1))?,
-                            v,
+                            v.clone(),
                             fv.clone().field(n as u32)?,
                         )?);
                     }
@@ -1282,6 +1321,7 @@ impl<'m> Ctx<'m> {
                 let i = self.int(key)?;
                 let n = s.get().field(0)?.cast(Int::I64)?;
                 let inside = i.clone().ge(StagedVal::i64(1))?.and(i.clone().le(n)?)?;
+                let inside = b.share("inside", inside)?;
                 let v = self.operand(value, e)?;
                 if *cap > 0 {
                     let idx = StagedVal::select(
@@ -1356,9 +1396,9 @@ impl Ctx<'_> {
             return self.l.no("Append in another form");
         };
         let s = b.let_val("app", self.operand(x, rep)?)?;
-        let n = s.get().field(0)?;
+        let n = b.share("len", s.get().field(0)?)?;
         self.guard_fail(b, n.clone().lt(u64v(u64::from(*cap)))?, None)?;
-        let v = self.operand(y, e)?;
+        let v = b.share("element", self.operand(y, e)?)?;
         for j in 0..u64::from(*cap) {
             b.if_then(n.clone().eq(u64v(j))?, |b| {
                 b.assign(s.place().field(1)?.index(u64v(j))?, v.clone())
@@ -1383,7 +1423,8 @@ impl Ctx<'_> {
         let p = b.let_val("cat_l", self.operand(x, rep)?)?;
         let q = b.let_val("cat_r", self.operand(y, rep)?)?;
         let (m, n) = (p.get().field(0)?, q.get().field(0)?);
-        let total = m.clone().wrapping_add(n)?;
+        let m = b.share("len", m)?;
+        let total = b.share("total", m.clone().wrapping_add(n)?)?;
         self.guard_fail(b, total.clone().le(u64v(u64::from(*cap)))?, None)?;
         let mut parts = Vec::with_capacity(*cap as usize);
         for j in 0..u64::from(*cap) {

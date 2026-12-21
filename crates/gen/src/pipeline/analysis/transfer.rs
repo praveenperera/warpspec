@@ -43,6 +43,8 @@ pub(crate) const MEMBER_LIMIT: usize = 4096;
 /// Why the analysis stops without a result
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Halt {
+    /// A single root expanded past the compiler budget
+    Expansion(warpspec_lir::budget::BudgetExceeded),
     /// A construct or value the analysis does not follow exactly
     Gap { expr: ExprId, why: String },
     /// TLC's result depends on the Java class, heap order or lazy form of a value (Class C)

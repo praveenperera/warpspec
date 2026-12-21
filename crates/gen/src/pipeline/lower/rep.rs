@@ -17,6 +17,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{BuildError, BuildResult, StagedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
@@ -29,6 +30,16 @@ use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The most members a represented set or function domain may have: one mask word
 pub const MAX_UNIVERSE: usize = 64;
+
+fn check_universe(len: usize) -> Result<(), DeclineReason> {
+    if len <= MAX_UNIVERSE {
+        Ok(())
+    } else {
+        Err(unsupported(format!(
+            "a set or function over more than {MAX_UNIVERSE} values of one kind"
+        )))
+    }
+}
 
 /// The kind of a scalar a set or function domain holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -123,6 +134,7 @@ impl Universes {
             Seen::Expr(_) => {}
         });
         if seq_domains {
+            check_universe(cap as usize)?;
             seen.extend((1..=cap).map(|i| tree.int(i32::try_from(i).unwrap_or(i32::MAX))));
         }
         let mut u = Universes {
@@ -134,12 +146,11 @@ impl Universes {
         };
         // each kind sorts apart, where TLC's order is total
         for k in [Kind::Int, Kind::Str, Kind::Model] {
-            let mut xs: Vec<CanonValue> = Vec::new();
-            for v in seen.iter().filter(|v| Kind::of_value(v) == Some(k)) {
-                if !xs.contains(v) {
-                    xs.push(v.clone());
-                }
-            }
+            let xs = seen
+                .iter()
+                .filter(|v| Kind::of_value(v) == Some(k))
+                .cloned()
+                .collect();
             *u.values_mut(k) = canonical(xs, tree)?;
         }
         Ok(u)
@@ -206,6 +217,7 @@ fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, De
     if bad {
         return Err(unordered());
     }
+    xs.dedup();
     for w in xs.windows(2) {
         if tree.cmp(&w[0], &w[1]).map_err(|_| unordered())? != Ordering::Less {
             return Err(unordered());
@@ -431,7 +443,7 @@ pub(super) fn index(i: usize) -> BuildResult<u32> {
 }
 
 /// How a value of one sort lives in a register
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Rep {
     Bool,
     Int,
@@ -452,15 +464,17 @@ pub enum Rep {
 impl Rep {
     /// The representation of sort `sort`, or why it has none
     pub fn of(sort: &Sort, u: &Universes) -> Result<Rep, DeclineReason> {
-        let small = |k: Kind| {
-            if u.values(k).len() <= MAX_UNIVERSE {
-                Ok(())
-            } else {
-                Err(unsupported(format!(
-                    "a set or function over more than {MAX_UNIVERSE} values of one kind"
-                )))
-            }
-        };
+        // preflight the full array product before constructing padding or unrolling equality
+        Self::shape(sort, u, 1, &mut NodeBudget::default())
+    }
+
+    fn shape(
+        sort: &Sort,
+        u: &Universes,
+        copies: u64,
+        width: &mut NodeBudget,
+    ) -> Result<Rep, DeclineReason> {
+        width.charge(copies)?;
         Ok(match sort {
             Sort::Bool => Rep::Bool,
             Sort::Int => Rep::Int,
@@ -469,24 +483,42 @@ impl Rep {
             Sort::Set(e) => {
                 let k = Kind::of(e)
                     .ok_or_else(|| unsupported(format!("a set of values of sort {e:?}")))?;
-                small(k)?;
+                check_universe(u.values(k).len())?;
                 Rep::Set(k)
             }
-            Sort::Tuple(xs) if !xs.is_empty() => {
-                Rep::Tuple(xs.iter().map(|x| Rep::of(x, u)).collect::<Result<_, _>>()?)
-            }
+            Sort::Tuple(xs) if !xs.is_empty() => Rep::Tuple(
+                xs.iter()
+                    .map(|x| Self::shape(x, u, copies, width))
+                    .collect::<Result<_, _>>()?,
+            ),
             Sort::Record(fs) if !fs.is_empty() => Rep::Record(
                 fs.iter()
-                    .map(|(n, x)| Ok((n.clone(), Rep::of(x, u)?)))
+                    .map(|(n, x)| Ok((n.clone(), Self::shape(x, u, copies, width)?)))
                     .collect::<Result<_, DeclineReason>>()?,
             ),
             Sort::Function { dom, range } => {
                 let k = Kind::of(dom)
                     .ok_or_else(|| unsupported(format!("a function on values of sort {dom:?}")))?;
-                small(k)?;
-                Rep::Fun(k, Box::new(Rep::of(range, u)?))
+                check_universe(u.values(k).len())?;
+                Rep::Fun(
+                    k,
+                    Box::new(Self::shape(
+                        range,
+                        u,
+                        copies.saturating_mul(u.values(k).len() as u64),
+                        width,
+                    )?),
+                )
             }
-            Sort::Seq(e) => Rep::Seq(Box::new(Rep::of(e, u)?), u.seq_cap),
+            Sort::Seq(e) => Rep::Seq(
+                Box::new(Self::shape(
+                    e,
+                    u,
+                    copies.saturating_mul(u64::from(u.seq_cap)),
+                    width,
+                )?),
+                u.seq_cap,
+            ),
             other @ Sort::Bottom
             | other @ Sort::Tuple(_)
             | other @ Sort::Record(_)
