@@ -157,12 +157,6 @@ impl JitRun {
         })
     }
 
-    /// Runs the host's claim search over the compiled model and returns its exit as the child
-    /// runner's decoder admits it
-    pub fn search(&self) -> Result<HostExit, JitError> {
-        self.search_with(&warpspec_host::Storage::default())
-    }
-
     /// Search with this run's explicit storage policy
     pub fn search_with(&self, storage: &warpspec_host::Storage) -> Result<HostExit, JitError> {
         let extras = self.extras();

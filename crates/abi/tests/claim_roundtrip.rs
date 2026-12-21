@@ -176,7 +176,10 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
             }]),
             failure: ExpansionFault::Check(invariant(raised())),
         };
-        let search = Search::Dfid { bound: nz(limit) };
+        let search = Search::Dfid {
+            bound: nz(limit),
+            max_set_size: nz(1_000_000),
+        };
         let exit = |e| SearchExit::Dfid(DfidExit::ExpansionFailure(e));
         assert_eq!(round(search.clone(), exit(e.clone())), dfid(5, 2));
         e.history.rows[0].visit = Visit::Iteration {
@@ -189,6 +192,15 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
     for completion in [Completion::BoundReached, Completion::Exhausted] {
         let end = SearchExit::Dfid(DfidExit::Finished {
             bound: nz(3),
+            depth: if completion == Completion::Exhausted {
+                2
+            } else {
+                3
+            },
+            initial: warpspec_abi::search_counts::InitBatch {
+                size: 1,
+                inserted: 1,
+            },
             completion,
             counts: DfidCounts {
                 generated: 5,
@@ -196,10 +208,22 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
             },
         });
         assert_eq!(
-            round(Search::Dfid { bound: nz(3) }, end.clone()),
+            round(
+                Search::Dfid {
+                    bound: nz(3),
+                    max_set_size: nz(1_000_000),
+                },
+                end.clone(),
+            ),
             dfid(5, 4)
         );
-        reject(Search::Dfid { bound: nz(2) }, end);
+        reject(
+            Search::Dfid {
+                bound: nz(2),
+                max_set_size: nz(1_000_000),
+            },
+            end,
+        );
     }
 }
 
@@ -262,7 +286,10 @@ fn streamed_and_whole_init_stops_and_incomplete_contents() {
     assert_eq!(round(Search::Bfs, bfs_exit(i.clone())), bfs(2, 2, 1, 1, 1));
     let mut batch = i.clone();
     batch.tail = InitTail::Batch { remaining: 2 };
-    let mode = Search::Dfid { bound: nz(2) };
+    let mode = Search::Dfid {
+        bound: nz(2),
+        max_set_size: nz(1_000_000),
+    };
     let exit = |i| SearchExit::Dfid(DfidExit::InitFailure(i));
     assert_eq!(round(mode.clone(), exit(batch.clone())), dfid(4, 1));
     reject(Search::Bfs, bfs_exit(batch.clone()));
@@ -324,7 +351,13 @@ fn zero_based_pause_requires_a_reachable_frontier() {
         round(Search::Continue, s.clone()),
         ClosingTotals::Unavailable
     );
-    reject(Search::Dfid { bound: nz(4) }, s);
+    reject(
+        Search::Dfid {
+            bound: nz(4),
+            max_set_size: nz(1_000_000),
+        },
+        s,
+    );
 }
 
 #[test]
@@ -917,7 +950,10 @@ fn dfid_rebuilds_each_occurrence_in_each_iteration() {
             emissions: vec![emit(0, new(limit))],
         })
         .collect();
-    let search = Search::Dfid { bound: nz(4) };
+    let search = Search::Dfid {
+        bound: nz(4),
+        max_set_size: nz(1_000_000),
+    };
     let mut e = ExpansionExit {
         history: history(rows),
         failure: ExpansionFault::Check(invariant(violated())),
@@ -954,7 +990,10 @@ fn dfid_marks_require_the_active_stack_and_a_new_iteration_to_reexpand() {
             emissions: vec![],
         },
     ]);
-    let mode = Search::Dfid { bound: nz(3) };
+    let mode = Search::Dfid {
+        bound: nz(3),
+        max_set_size: nz(1_000_000),
+    };
     let exit = |h| {
         SearchExit::Dfid(DfidExit::ExpansionFailure(ExpansionExit {
             history: h,
@@ -1335,15 +1374,32 @@ fn dfid_exhaustion_requires_an_iteration_even_without_roots() {
             SearchExit::Dfid(DfidExit::Finished {
                 bound: nz(bound),
                 completion: Completion::Exhausted,
+                depth: distinct,
+                initial: warpspec_abi::search_counts::InitBatch {
+                    size: distinct,
+                    inserted: distinct,
+                },
                 counts: DfidCounts {
                     generated: distinct * bound,
                     distinct,
                 },
             })
         };
-        reject(Search::Dfid { bound: nz(1) }, exit(1));
+        reject(
+            Search::Dfid {
+                bound: nz(1),
+                max_set_size: nz(1_000_000),
+            },
+            exit(1),
+        );
         assert_eq!(
-            round(Search::Dfid { bound: nz(2) }, exit(2)),
+            round(
+                Search::Dfid {
+                    bound: nz(2),
+                    max_set_size: nz(1_000_000),
+                },
+                exit(2),
+            ),
             dfid(2 * distinct, distinct)
         );
     }
@@ -1355,14 +1411,28 @@ fn dfid_cannot_start_with_liveness_or_reach_a_bound_without_an_iteration() {
         SearchExit::Dfid(DfidExit::Finished {
             bound: nz(bound),
             completion: Completion::BoundReached,
+            depth: bound,
+            initial: warpspec_abi::search_counts::InitBatch {
+                size: distinct,
+                inserted: distinct,
+            },
             counts: DfidCounts {
                 generated: 1,
                 distinct,
             },
         })
     };
-    let mode = Search::Dfid { bound: nz(2) };
-    reject(Search::Dfid { bound: nz(1) }, finished(1, 1));
+    let mode = Search::Dfid {
+        bound: nz(2),
+        max_set_size: nz(1_000_000),
+    };
+    reject(
+        Search::Dfid {
+            bound: nz(1),
+            max_set_size: nz(1_000_000),
+        },
+        finished(1, 1),
+    );
     reject(mode.clone(), finished(2, 0));
     let progress = |iteration| {
         SearchExit::Stopped(EngineStop {

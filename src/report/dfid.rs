@@ -1,0 +1,61 @@
+//! Report the depth bound separately from the deepest state reached
+use super::{Output, Resolved};
+use serde_json::{Value, json};
+use std::num::NonZeroU32;
+use warpspec_abi::check_order::CheckMode;
+use warpspec_interp::Stats;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Dfid {
+    pub(crate) bound: NonZeroU32,
+    pub(crate) deadlock: bool,
+}
+
+impl Output {
+    pub(super) fn check_mode(&self) -> CheckMode {
+        if self.dfid.is_some() {
+            CheckMode::Dfid
+        } else {
+            CheckMode::Bfs
+        }
+    }
+}
+
+impl Dfid {
+    // only the iteration after the last discovery proves exhaustion
+    fn complete(self, stats: &Stats) -> bool {
+        stats.depth < u64::from(self.bound.get())
+    }
+
+    pub(super) fn json(self, resolved: &Resolved<'_>, stats: &Stats) -> Value {
+        json!({"max_depth":self.bound, "complete":resolved.code == 0 && self.complete(stats), "deadlock":self.deadlock})
+    }
+
+    pub(super) fn totals(self, resolved: &Resolved<'_>, stats: &Stats) {
+        let passed = resolved.code == 0;
+        let complete = passed && self.complete(stats);
+        if complete {
+            println!("Model checking completed. No error has been found.");
+        } else if passed {
+            let bound = self.bound.get();
+            let caveat = if self.deadlock {
+                format!(" (a deadlock only in their first {})", bound - 1)
+            } else {
+                String::new()
+            };
+            println!(
+                "No error has been found in behaviors of up to {bound} states{caveat}; deeper states were not explored."
+            );
+        }
+        println!(
+            "{} states generated, {} distinct states found.",
+            stats.generated, stats.distinct
+        );
+        if complete {
+            println!(
+                "The depth of the complete state graph search is {}.",
+                stats.depth
+            );
+        }
+    }
+}

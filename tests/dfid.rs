@@ -249,6 +249,116 @@ fn shortcut_reexpands_a_state_reached_the_long_way_first() {
 }
 
 #[test]
+fn startup_reads_the_selected_checkers_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("DfidStartup.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE DfidStartup ----
+EXTENDS Integers, TLC
+VARIABLE x
+ASSUME TLCGet("generated") = -1 /\ TLCGet("distinct") = -1 /\ TLCGet("queue") = -1 /\ TLCGet("diameter") = -1 /\ TLCGet("level") = 0
+Init == x = 0
+Next == x' = x
+Post == FALSE
+===="#,
+    ).unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    for cpu in ["interp", "jit", "rustc", "auto"] {
+        let args = [spec.to_str().unwrap(), "--cpu", "--cpu-backend", cpu];
+        assert_eq!(passed(&args, 3), (2, 1, 1, true));
+        let bfs = run(&[&["check", "--json"][..], &args].concat());
+        assert_eq!(bfs.status.code(), Some(10), "{cpu}: {}", stdout(&bfs));
+    }
+}
+
+#[test]
+fn a_deeper_iteration_records_the_first_failed_check_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("DfidReplay.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE DfidReplay ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' \in 1..2
+Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2
+===="#,
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for cpu in ["interp", "auto"] {
+        for (depth, exit, generated, distinct) in [(2, 76, 3, 2), (3, 12, 5, 3)] {
+            let (out, v) = dfid(
+                &[spec.to_str().unwrap(), "--cpu", "--cpu-backend", cpu],
+                depth,
+            );
+            assert_eq!(out.status.code(), Some(exit), "{cpu}: {v}");
+            assert_eq!(v["stats"]["generated"], generated, "{v}");
+            assert_eq!(v["stats"]["distinct"], distinct, "{v}");
+            assert_eq!(v["error"]["invariant"], "Inv");
+            let trace = steps(&v);
+            assert_eq!(trace.len(), 2);
+            assert_eq!(trace[0].1["x"], 0);
+            assert_eq!(trace[1].1["x"], 1);
+        }
+    }
+}
+
+#[test]
+fn tlc_dfid_reports_the_deadlocked_path_and_whole_initial_batch() {
+    for cpu in ["interp", "jit", "rustc"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(repo())
+            .args([
+                "tlc",
+                "-tool",
+                "-dfid",
+                "6",
+                "--cpu-backend",
+                cpu,
+                "-config",
+                "CounterDeadlock.cfg",
+                "tests/specs/tlc/Counter",
+            ])
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(11), "{cpu}: {text}");
+        assert!(
+            text.contains("6 states generated, 3 distinct states found."),
+            "{text}"
+        );
+        for (step, x) in [(1, 0), (2, 1), (3, 2)] {
+            assert!(
+                text.contains(&format!("STARTMSG 2216:4 @!@!@\n{step}:\nx = {x}\n")),
+                "{text}"
+            );
+        }
+    }
+    let (out, v) = dfid(
+        &[
+            "tests/specs/tlc/InitFaultOrder.tla",
+            "--cpu-backend",
+            "interp",
+        ],
+        3,
+    );
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(v["stats"]["generated"], 0);
+    assert_eq!(v["stats"]["distinct"], 0);
+}
+
+#[test]
 fn dfid_refuses_what_it_cannot_run() {
     let usage = |args: &[&str], want: &str| {
         let out = run(&[&["check", "tests/specs/Jugs.tla"], args, &["--json"]].concat());
@@ -260,13 +370,27 @@ fn dfid_refuses_what_it_cannot_run() {
         assert!(msg.contains(want), "{args:?}: {msg}");
     };
     usage(&["--dfid", "0"], "1 or more");
-    usage(&["--dfid", "3", "--gpu"], "--gpu");
     usage(&["--dfid", "3", "--compact", "1024"], "--compact");
     usage(&["--dfid=3", "--compact", "1024"], "--compact");
     usage(&["--dfid", "3", "--slots", "2^10"], "--slots");
     usage(&["--dfid", "3", "--trace-limit", "100"], "--trace-limit");
     usage(&["--dfid", "3", "--spill-ram", "64M"], "--spill-ram");
     usage(&["--dfid", "3", "--continue"], "--continue");
+
+    for cpu in ["auto", "interp", "jit", "rustc"] {
+        let (out, result) = dfid(
+            &[
+                "tests/specs/Countdown.tla",
+                "tests/specs/CountdownView.cfg",
+                "--cpu-backend",
+                cpu,
+            ],
+            5,
+        );
+        assert_eq!(out.status.code(), Some(1), "{cpu}: {result}");
+        assert_eq!(result["error"]["reason"], "unsupported");
+        assert!(result["stats"].is_null());
+    }
 
     // TLC's -dfid checks no liveness either
     let live = [
@@ -318,7 +442,7 @@ fn an_error_computing_a_successor_keeps_tlc_counts() {
         ("NoAfter", 3, 5, 3, &[0]),
         ("NoAfter", 5, 5, 3, &[0]),
     ];
-    for backend in ["jit", "rustc"] {
+    for backend in ["jit", "rustc", "interp"] {
         for (name, depth, generated, distinct, xs) in cases {
             let spec = format!("tests/specs/DfidFault/{name}.tla");
             let cfg = format!("tests/specs/DfidFault/{name}.cfg");
@@ -337,9 +461,9 @@ fn an_error_computing_a_successor_keeps_tlc_counts() {
             let at = format!("{name} --dfid {depth} on {backend}: {v}");
             assert_eq!(out.status.code(), Some(255), "{at}");
             assert_eq!(v["error"]["kind"], "assert", "{at}");
-            assert_eq!(v["runner"]["generated_all"], generated, "{at}");
-            assert_eq!(v["runner"]["distinct"], distinct, "{at}");
-            let got: Vec<i64> = v["runner"]["trace"]
+            assert_eq!(v["stats"]["generated"], generated, "{at}");
+            assert_eq!(v["stats"]["distinct"], distinct, "{at}");
+            let got: Vec<i64> = v["trace"]
                 .as_array()
                 .expect("a trace")
                 .iter()
@@ -404,9 +528,12 @@ Inv == x < 2
             liveness: false,
             search: Search::Bfs,
         };
-        assert!(dfid::request(request.clone(), 1.try_into().unwrap()).is_err());
-        let request = dfid::request(request, depth.try_into().unwrap()).unwrap();
-        let exit = JitRun::new(&package, &request).unwrap().search().unwrap();
+        assert!(dfid::request(request.clone(), 1.try_into().unwrap(), 1_000_000).is_err());
+        let request = dfid::request(request, depth.try_into().unwrap(), 1_000_000).unwrap();
+        let exit = JitRun::new(&package, &request)
+            .unwrap()
+            .search_with(&Default::default())
+            .unwrap();
         let claim = exit.claim();
         assert_eq!(
             claim.unverified_totals(),
@@ -503,6 +630,7 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             liveness: false,
             search: Search::Dfid {
                 bound: depth.try_into().unwrap(),
+                max_set_size: 1_000_000.try_into().unwrap(),
             },
         };
         let run = JitRun::new(&package, &request).unwrap();
@@ -600,5 +728,382 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn dfid_partial_successor_finishes_action_prints_and_exits_75() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Partial.tla");
+    let cfg = dir.path().join("Partial.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE Partial ----\n\
+         EXTENDS TLC\n\
+         VARIABLES x, y\n\
+         Init == x = 0 /\\ y = 0\n\
+         Next == x' = 1 /\\ (TRUE \\/ (PrintT(\"late\") /\\ y' = 1))\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+
+    let (out, v) = dfid(&[spec.to_str().unwrap(), cfg.to_str().unwrap()], 2);
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(v["exit_code"], 75, "{v}");
+    assert_eq!(v["error"]["kind"], "incomplete_successor", "{v}");
+    assert_eq!(v["stats"]["generated"], 3, "{v}");
+    assert_eq!(v["stats"]["distinct"], 1, "{v}");
+    let prints = v["prints"].as_array().expect("prints array");
+    assert_eq!(prints.len(), 1, "{v}");
+    assert_eq!(prints[0], "\"late\"", "{v}");
+    let trace = v["trace"].as_array().expect("partial trace");
+    assert_eq!(trace.len(), 2, "{v}");
+    assert_eq!(trace[0]["vars"]["x"], 0, "{v}");
+    assert_eq!(trace[0]["vars"]["y"], 0, "{v}");
+    assert_eq!(trace[1]["vars"]["x"], 1, "{v}");
+    assert!(trace[1]["vars"]["y"].is_null(), "{v}");
+}
+
+#[test]
+fn dfid_alias_runs_only_for_initial_violations_not_successor_traces() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // successor violation: DFIDWorker prints raw states without evaluating ALIAS
+    let succ_spec = dir.path().join("AliasSucc.tla");
+    let succ_cfg = dir.path().join("AliasSucc.cfg");
+    std::fs::write(
+        &succ_spec,
+        "---- MODULE AliasSucc ----\n\
+         EXTENDS Integers, TLC\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' = 1\n\
+         Inv == x = 0\n\
+         A == [x |-> IF PrintT(\"alias-ran\") THEN x + 10 ELSE x]\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&succ_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n").unwrap();
+
+    let (out, v) = dfid(
+        &[succ_spec.to_str().unwrap(), succ_cfg.to_str().unwrap()],
+        3,
+    );
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["stats"]["generated"], 2, "{v}");
+    assert_eq!(v["stats"]["distinct"], 2, "{v}");
+    assert!(
+        v["prints"].as_array().is_none_or(Vec::is_empty),
+        "ALIAS must not run on DFID successor traces: {v}"
+    );
+    let trace = steps(&v);
+    assert_eq!(trace.len(), 2, "{v}");
+    assert_eq!(trace[0].1["x"], 0, "{v}");
+    assert_eq!(trace[1].1["x"], 1, "{v}");
+
+    // initial violation: DFIDModelChecker.doInit still calls tool.evalAlias
+    let init_spec = dir.path().join("AliasInit.tla");
+    let init_cfg = dir.path().join("AliasInit.cfg");
+    std::fs::write(
+        &init_spec,
+        "---- MODULE AliasInit ----\n\
+         EXTENDS Integers, TLC\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' = 1\n\
+         Inv == x = 1\n\
+         A == [x |-> IF PrintT(\"alias-init-ran\") THEN x + 10 ELSE x]\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&init_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n").unwrap();
+
+    let (out, v) = dfid(
+        &[init_spec.to_str().unwrap(), init_cfg.to_str().unwrap()],
+        3,
+    );
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    let prints = v["prints"].as_array().expect("alias prints");
+    assert_eq!(prints.len(), 1, "{v}");
+    assert_eq!(prints[0], "\"alias-init-ran\"", "{v}");
+    let trace = steps(&v);
+    assert_eq!(trace.len(), 1, "{v}");
+    assert_eq!(trace[0].1["x"], 10, "{v}");
+}
+
+#[test]
+fn dfid_action_collection_enforces_max_set_size() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let four_spec = dir.path().join("VecFour.tla");
+    let four_cfg = dir.path().join("VecFour.cfg");
+    std::fs::write(
+        &four_spec,
+        "---- MODULE VecFour ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x >= 0 /\\ \\E a, b \\in 0..1 : x' = a + 2 * b\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&four_cfg, "INIT Init\nNEXT Next\n").unwrap();
+
+    let (out, v) = dfid(
+        &[
+            four_spec.to_str().unwrap(),
+            four_cfg.to_str().unwrap(),
+            "--max-set-size",
+            "2",
+        ],
+        2,
+    );
+    assert_eq!(out.status.code(), Some(255), "{v}");
+    assert_eq!(v["stats"]["generated"], 1, "{v}");
+    assert_eq!(v["stats"]["distinct"], 1, "{v}");
+
+    // forced JIT must refuse rather than silently bypass --max-set-size
+    let (out, v) = dfid(
+        &[
+            four_spec.to_str().unwrap(),
+            four_cfg.to_str().unwrap(),
+            "--cpu-backend",
+            "jit",
+            "--max-set-size",
+            "2",
+        ],
+        2,
+    );
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+
+    let two_spec = dir.path().join("VecTwo.tla");
+    let two_cfg = dir.path().join("VecTwo.cfg");
+    std::fs::write(
+        &two_spec,
+        "---- MODULE VecTwo ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x >= 0 /\\ \\E a \\in 0..1 : x' = a\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&two_cfg, "INIT Init\nNEXT Next\n").unwrap();
+
+    let (out, v) = dfid(
+        &[
+            two_spec.to_str().unwrap(),
+            two_cfg.to_str().unwrap(),
+            "--max-set-size",
+            "2",
+        ],
+        2,
+    );
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["stats"]["generated"], 3, "{v}");
+    assert_eq!(v["stats"]["distinct"], 2, "{v}");
+}
+
+#[test]
+fn dfid_constraint_action_constraint_and_action_property_errors_count_replay() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let cf_spec = dir.path().join("ConstraintFault.tla");
+    let cf_cfg = dir.path().join("ConstraintFault.cfg");
+    std::fs::write(
+        &cf_spec,
+        "---- MODULE ConstraintFault ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' \\in 1..2\n\
+         C == IF x = 1 THEN 1 \\div 0 = 0 ELSE TRUE\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&cf_cfg, "INIT Init\nNEXT Next\nCONSTRAINT C\n").unwrap();
+
+    for (bound, generated) in [(2, 3), (3, 5)] {
+        let (out, v) = dfid(
+            &[cf_spec.to_str().unwrap(), cf_cfg.to_str().unwrap()],
+            bound,
+        );
+        assert_eq!(out.status.code(), Some(255), "bound {bound}: {v}");
+        assert_eq!(v["stats"]["generated"], generated, "bound {bound}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "bound {bound}: {v}");
+    }
+
+    let ac_spec = dir.path().join("ActionConstraintFault.tla");
+    let ac_cfg = dir.path().join("ActionConstraintFault.cfg");
+    std::fs::write(
+        &ac_spec,
+        "---- MODULE ActionConstraintFault ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' \\in 1..2\n\
+         AC == IF x' = 1 THEN 1 \\div 0 = 0 ELSE TRUE\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&ac_cfg, "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n").unwrap();
+
+    for (bound, generated) in [(2, 3), (3, 5)] {
+        let (out, v) = dfid(
+            &[ac_spec.to_str().unwrap(), ac_cfg.to_str().unwrap()],
+            bound,
+        );
+        assert_eq!(out.status.code(), Some(255), "bound {bound}: {v}");
+        assert_eq!(v["stats"]["generated"], generated, "bound {bound}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "bound {bound}: {v}");
+    }
+
+    let ap_spec = dir.path().join("ActionPropFault.tla");
+    let ap_cfg = dir.path().join("ActionPropFault.cfg");
+    std::fs::write(
+        &ap_spec,
+        "---- MODULE ActionPropFault ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' \\in 1..2\n\
+         P == [][IF x' = 1 THEN 1 \\div 0 = 0 ELSE TRUE]_x\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&ap_cfg, "INIT Init\nNEXT Next\nPROPERTY P\n").unwrap();
+
+    for (bound, generated) in [(2, 3), (3, 5)] {
+        let (out, v) = dfid(
+            &[ap_spec.to_str().unwrap(), ap_cfg.to_str().unwrap()],
+            bound,
+        );
+        assert_eq!(out.status.code(), Some(13), "bound {bound}: {v}");
+        assert_eq!(v["stats"]["generated"], generated, "bound {bound}: {v}");
+        assert_eq!(v["stats"]["distinct"], 2, "bound {bound}: {v}");
+    }
+}
+
+#[test]
+fn dfid_initial_check_errors_avoid_internal_faults() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // initial CONSTRAINT error replays cleanly to exit 75 with 3/1, never Fault::Internal
+    let ic_spec = dir.path().join("InitConstraintErr.tla");
+    let ic_cfg = dir.path().join("InitConstraintErr.cfg");
+    std::fs::write(
+        &ic_spec,
+        "---- MODULE InitConstraintErr ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x \\in 0..2\n\
+         Next == x' = x\n\
+         C == IF x = 1 THEN 1 \\div 0 = 0 ELSE TRUE\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&ic_cfg, "INIT Init\nNEXT Next\nCONSTRAINT C\n").unwrap();
+
+    let (out, v) = dfid(&[ic_spec.to_str().unwrap(), ic_cfg.to_str().unwrap()], 2);
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(v["stats"]["generated"], 3, "{v}");
+    assert_eq!(v["stats"]["distinct"], 1, "{v}");
+    assert_ne!(v["error"]["reason"], "internal", "{v}");
+
+    // initial INVARIANT error under DFID hits a TLC pass-2 bug (exits 0); refuse cleanly
+    let inv_spec = dir.path().join("InitCheckErr.tla");
+    let inv_cfg = dir.path().join("InitCheckErr.cfg");
+    std::fs::write(
+        &inv_spec,
+        "---- MODULE InitCheckErr ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x \\in 0..1\n\
+         Next == x' = x\n\
+         Inv == IF x = 1 THEN 1 \\div 0 = 0 ELSE TRUE\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&inv_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+
+    let (out, v) = dfid(&[inv_spec.to_str().unwrap(), inv_cfg.to_str().unwrap()], 2);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    assert!(v["stats"].is_null(), "{v}");
+
+    // initial INVARIANT or PROPERTY error on a CONSTRAINT-pruned state was never stored in the
+    // fingerprint set, so TLC's second pass repeats the check and exits 75 with 1/0
+    let pruned_spec = dir.path().join("PrunedInitErr.tla");
+    std::fs::write(
+        &pruned_spec,
+        "---- MODULE PrunedInitErr ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         C == x < 0\n\
+         Inv == 1 \\div x = 0\n\
+         ====\n",
+    )
+    .unwrap();
+    for (name, extra, want_exit) in [
+        ("PrunedInv.cfg", "INVARIANT Inv\n", 75),
+        ("PrunedProp.cfg", "PROPERTY Inv\n", 75),
+        ("PrunedOnly.cfg", "", 0),
+    ] {
+        let cfg = dir.path().join(name);
+        std::fs::write(&cfg, format!("INIT Init\nNEXT Next\nCONSTRAINT C\n{extra}")).unwrap();
+        for cpu in ["auto", "interp"] {
+            let (out, v) = dfid(
+                &[
+                    pruned_spec.to_str().unwrap(),
+                    cfg.to_str().unwrap(),
+                    "--cpu-backend",
+                    cpu,
+                ],
+                3,
+            );
+            assert_eq!(out.status.code(), Some(want_exit), "{name} {cpu}: {v}");
+            assert_eq!(v["stats"]["generated"], 1, "{name} {cpu}: {v}");
+            assert_eq!(v["stats"]["distinct"], 0, "{name} {cpu}: {v}");
+        }
+    }
+}
+
+#[test]
+fn dfid_identity_view_passes_while_colliding_view_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("IdView.tla");
+    let cfg = dir.path().join("IdView.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE IdView ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 2\n\
+         Inv == x < 2\n\
+         V == x\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n").unwrap();
+
+    for cpu in ["auto", "interp"] {
+        let (out, v) = dfid(
+            &[
+                spec.to_str().unwrap(),
+                cfg.to_str().unwrap(),
+                "--cpu-backend",
+                cpu,
+            ],
+            3,
+        );
+        assert_eq!(out.status.code(), Some(0), "{cpu}: {v}");
+        assert_eq!(v["stats"]["generated"], 4, "{cpu}: {v}");
+        assert_eq!(v["stats"]["distinct"], 2, "{cpu}: {v}");
     }
 }

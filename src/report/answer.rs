@@ -2,6 +2,7 @@
 use super::{Output, lines, stop};
 use serde_json::{Value, json};
 use std::process::ExitCode;
+use warpspec_abi::check_order::CheckMode;
 use warpspec_abi::finalization::OutputEvent;
 use warpspec_abi::finalization::{CheckKind, Disposition, FinalizerField};
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
@@ -334,7 +335,7 @@ impl VerdictOutcome {
     }
 }
 
-fn outcome(v: &Verdict) -> VerdictOutcome {
+fn outcome(v: &Verdict, mode: CheckMode) -> VerdictOutcome {
     use VerdictOutcome as O;
     match v {
         Verdict::NoNextAction => O::answered(
@@ -362,6 +363,11 @@ fn outcome(v: &Verdict) -> VerdictOutcome {
             O::answered(13, AnswerKind::Violation, property.clone())
         }
         Verdict::NextError {
+            cause: warpspec_interp::NextCause::Incomplete,
+            message,
+            ..
+        } => O::error(Some(75), message.to_string()),
+        Verdict::NextError {
             cause,
             message,
             keep_call_stack,
@@ -373,14 +379,14 @@ fn outcome(v: &Verdict) -> VerdictOutcome {
             keep_call_stack,
             ..
         } => {
-            use warpspec_abi::check_order::{CheckMode, DoNextError};
+            use warpspec_abi::check_order::DoNextError;
             let site = if matches!(v, Verdict::NextError { .. }) {
                 DoNextError::Next
             } else {
                 DoNextError::ActionProperty
             };
             O::error(
-                site.repeated_exit(CheckMode::Bfs, *keep_call_stack, cause.raised()),
+                site.repeated_exit(mode, *keep_call_stack, cause.raised()),
                 message.to_string(),
             )
         }
@@ -391,12 +397,12 @@ fn outcome(v: &Verdict) -> VerdictOutcome {
             O::answered(255, AnswerKind::Error, message.to_string())
         }
         Verdict::InvariantError { at, message, .. } => {
-            use warpspec_abi::check_order::{CheckMode, later_invariant_error_exit};
+            use warpspec_abi::check_order::later_invariant_error_exit;
             use warpspec_interp::InvariantErrorAt;
             let code = match at {
                 InvariantErrorAt::Initial(_) => Some(75),
                 InvariantErrorAt::Successor(replay) => {
-                    later_invariant_error_exit(CheckMode::Bfs, None, *replay)
+                    later_invariant_error_exit(mode, None, *replay)
                 }
             };
             O::error(code, message.to_string())
@@ -524,8 +530,8 @@ fn check_name(kind: CheckKind) -> &'static str {
 }
 
 impl Answer {
-    fn resolve(&self) -> Result<Resolved<'_>, String> {
-        let (mut code, mut result, message) = match outcome(self.verdict()) {
+    fn resolve(&self, mode: CheckMode) -> Result<Resolved<'_>, String> {
+        let (mut code, mut result, message) = match outcome(self.verdict(), mode) {
             VerdictOutcome::Answered {
                 code,
                 result,
@@ -637,7 +643,7 @@ impl Answer {
             Self::Settled(_) => None,
             Self::Finished(r) => Some(std::mem::take(&mut r.report.pending_writes)),
         };
-        let resolved = match self.resolve() {
+        let resolved = match self.resolve(output.check_mode()) {
             Ok(a) => a,
             Err(why) => {
                 return stop::show(
@@ -734,6 +740,9 @@ impl Resolved<'_> {
         }
         if let Some(s) = &self.stats {
             out["stats"] = stats(s);
+            if let Some(dfid) = output.dfid {
+                out["stats"]["dfid"] = dfid.json(self, s);
+            }
             out["timings"]["search_s"] = json!(s.seconds);
         }
         match &self.disposition {
@@ -780,7 +789,10 @@ impl Resolved<'_> {
         for p in a.prints() {
             println!("{}", warpspec_interp::print_text(p));
         }
-        if matches!(self.disposition, Publication::Primary)
+        if output.dfid.is_some() && !output.quiet {
+            println!("Running depth-first search on the CPU (1 thread).");
+        }
+        if (output.dfid.is_none() && matches!(self.disposition, Publication::Primary))
             || !matches!(a.verdict(), Verdict::Passed)
         {
             println!("{}", self.message);
@@ -811,6 +823,9 @@ impl Resolved<'_> {
             }
         }
         if let Some(s) = &self.stats {
+            if let Some(dfid) = output.dfid {
+                return dfid.totals(self, s);
+            }
             println!(
                 "{} states generated, {} distinct states found, {} states left on queue.",
                 s.generated, s.distinct, s.queue
@@ -887,7 +902,7 @@ mod tests {
 
     /// The exit a verdict answers with, which every verdict here has
     fn exit(v: &Verdict) -> u8 {
-        match outcome(v) {
+        match outcome(v, CheckMode::Bfs) {
             VerdictOutcome::Answered { code, .. } => code,
             VerdictOutcome::Stopped(why) => panic!("stopped: {why}"),
         }
@@ -975,13 +990,16 @@ mod tests {
             invariant: "Inv".into(),
             message: CheckError::Raised(TlcError::Eval("bad".into())),
         };
-        assert_eq!(outcome(&unknown), VerdictOutcome::Stopped("bad".into()));
+        assert_eq!(
+            outcome(&unknown, CheckMode::Bfs),
+            VerdictOutcome::Stopped("bad".into())
+        );
         assert!(matches!(
-            outcome(&Verdict::Continued(Vec::new())),
+            outcome(&Verdict::Continued(Vec::new()), CheckMode::Bfs),
             VerdictOutcome::Stopped(_)
         ));
         assert_eq!(
-            outcome(&Verdict::Deadlock),
+            outcome(&Verdict::Deadlock, CheckMode::Bfs),
             VerdictOutcome::answered(11, AnswerKind::Deadlock, "Deadlock reached.")
         );
     }

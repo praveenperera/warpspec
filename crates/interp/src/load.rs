@@ -389,6 +389,8 @@ pub struct FrozenProgram {
     pub(crate) continue_search: bool,
     /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
     pub(crate) simulate_mode: bool,
+    /// The bound is set before ASSUMEs because DFID exposes different TLCGet counters
+    pub(crate) dfid: Option<std::num::NonZeroU32>,
     /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
     /// `TLCGet("-D...")` and action composition (`\cdot`)
     pub(crate) jvm: warpspec_sema::JvmProperties,
@@ -653,6 +655,8 @@ pub struct Options {
     pub continue_search: bool,
     /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
     pub simulate_mode: bool,
+    /// Maximum behavior length in states for iterative deepening
+    pub dfid: Option<std::num::NonZeroU32>,
     /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
     /// `TLCGet("-D...")` and action composition (`\cdot`)
     pub jvm: warpspec_sema::JvmProperties,
@@ -684,6 +688,7 @@ impl Default for Options {
             dump: None,
             continue_search: false,
             simulate_mode: false,
+            dfid: None,
             jvm: warpspec_sema::JvmProperties::default(),
             generate_spec_te: true,
             tool_messages: false,
@@ -820,7 +825,8 @@ fn load_inner(
     // conformance, simulation, and `--continue` must refuse `_POSSIBLE` rather than skip witness checks
     let allow_possible = matches!(mode, LoadMode::Bfs | LoadMode::Finalized)
         && !opts.continue_search
-        && !opts.simulate_mode;
+        && !opts.simulate_mode
+        && opts.dfid.is_none();
     if !allow_possible && !cfg.possible.is_empty() {
         return Err(unsupported("the cfg's _POSSIBLE"));
     }
@@ -3954,7 +3960,12 @@ impl<'a> Loader<'a> {
             target: self.cfg_target(n.as_str()),
         };
         let alias = cfg.alias.as_ref().map(cfg_op);
-        let postconditions: Vec<CfgOp> = cfg.postconditions.iter().map(cfg_op).collect();
+        // TLC loads the definitions but its depth-first checker never schedules postconditions
+        let postconditions: Vec<CfgOp> = if opts.dfid.is_some() {
+            Vec::new()
+        } else {
+            cfg.postconditions.iter().map(cfg_op).collect()
+        };
         let body_location = |id: OpId| {
             let (m, n) = self.origins.get(id.index())?;
             lower::body_location(self.parsed.get(m)?, n)
@@ -4355,9 +4366,7 @@ impl<'a> Loader<'a> {
             user_conjuncts,
             user_action_constraints,
             possible: !cfg.possible.is_empty(),
-            replay_trace: cfg.alias.is_some()
-                || !cfg.postconditions.is_empty()
-                || !cfg.possible.is_empty(),
+            replay_trace: named,
             uses,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,
@@ -4370,6 +4379,7 @@ impl<'a> Loader<'a> {
             dump: opts.dump.clone(),
             continue_search: opts.continue_search,
             simulate_mode: opts.simulate_mode,
+            dfid: opts.dfid,
             jvm: opts.jvm.clone(),
             generate_spec_te: opts.generate_spec_te,
             tool_messages: opts.tool_messages,

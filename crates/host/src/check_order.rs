@@ -2582,13 +2582,18 @@ where
 
 /// Record admissions in generation order, not in fingerprint table order
 pub(crate) struct Discoveries<P: Spec> {
+    pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
     states: Vec<P::St>,
     pub(crate) checkpoint: Option<crate::checkpoint::Session>,
 }
 
 impl<P: Spec> Discoveries<P> {
     pub(crate) fn new() -> Self {
-        Self { states: vec![], checkpoint: None }
+        Self {
+            states: vec![],
+            index: None,
+            checkpoint: None,
+        }
     }
 
     pub(crate) fn into_words(self) -> Vec<Vec<u64>> {
@@ -2791,6 +2796,18 @@ pub(crate) fn original_search<P: Spec>(
     request: &warpspec_abi::wire::claim::Request,
     storage: &crate::Storage,
 ) -> Result<warpspec_abi::wire::claim::SearchExit> {
+    let mut table = crate::explore::ClaimIndex::new::<P>(storage)?;
+    let result = search_indexed(seen, request, storage, &mut table)?;
+    seen.index = Some(table.summary());
+    Ok(result)
+}
+
+fn search_indexed<P: Spec>(
+    seen: &mut Discoveries<P>,
+    request: &warpspec_abi::wire::claim::Request,
+    storage: &crate::Storage,
+    table: &mut crate::explore::ClaimIndex,
+) -> Result<warpspec_abi::wire::claim::SearchExit> {
     use crate::generated::{InitEffects, rt_begin};
     use color_eyre::eyre::eyre;
     use warpspec_abi::check_order::{Fate, InitBatch};
@@ -2812,7 +2829,6 @@ pub(crate) fn original_search<P: Spec>(
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
         return Err(eyre!("cannot initialize the model arena: {why}"));
     }
-    let mut table = crate::explore::ClaimIndex::new::<P>(storage)?;
     let capacity = |stop| match stop {
         crate::explore::IndexStop::Error(e) => Err(e),
         crate::explore::IndexStop::Full(limit) => Ok(SearchExit::Stopped(EngineStop {
@@ -2827,6 +2843,14 @@ pub(crate) fn original_search<P: Spec>(
     use crate::generated::claim_refusal as refusal;
     if batch && meta.init_error.is_some() {
         return Ok(refusal("incomplete Init batch", Progress::Unavailable));
+    }
+    if let Search::Dfid { max_set_size, .. } = request.search
+        && meta.init_generated > max_set_size.get()
+    {
+        return Ok(refusal(
+            "depth-first initial states exceed max-set-size",
+            Progress::Unavailable,
+        ));
     }
     rt_begin::<P>(
         1,
@@ -2860,7 +2884,7 @@ pub(crate) fn original_search<P: Spec>(
         }
         let state = P::init()[index];
         if !walk {
-            let root = match seen.admit(&mut table, state) {
+            let root = match seen.admit(table, state) {
                 Ok(root) => root,
                 Err(stop) => return capacity(stop),
             };
@@ -2959,9 +2983,15 @@ pub(crate) fn original_search<P: Spec>(
     let mut frontier = BreadthFirst::begin(prefix);
     let mut level_end = seen.states.len();
     let mut level = 1u64;
-    let mut dfid = match request.search {
-        Search::Dfid { bound } => Some(crate::dfid::Iterations::begin(bound, level_end, prefix.emitted)?),
-        _ => None,
+    let (mut dfid, dfid_max_set_size) = match request.search {
+        Search::Dfid {
+            bound,
+            max_set_size,
+        } => (
+            Some(crate::dfid::Iterations::begin(bound, level_end, prefix.emitted)?),
+            Some(max_set_size.get()),
+        ),
+        _ => (None, None),
     };
     table.start_level(level_end);
     let mut widest = level_end as u64;
@@ -2991,7 +3021,7 @@ pub(crate) fn original_search<P: Spec>(
                     generated_in =
                         generated_in.checked_add(1).ok_or_else(|| eyre!("checkpoint count overflow"))?;
                     let restored = seen
-                        .admit(&mut table, state)
+                        .admit(table, state)
                         .map_err(|_| eyre!("cannot restore checkpoint discovery"))?;
                     ensure!(restored == *candidate, "inconsistent checkpoint discovery");
                 }
@@ -3110,6 +3140,7 @@ pub(crate) fn original_search<P: Spec>(
         let mut stop = None;
         let mut built = 0u64;
         let mut failed_action = None;
+        let mut action_state: Option<(u32, u64)> = None;
         let mut replay = ReplayCursor::default();
         if dfid.is_none() { rows.prepare::<P>(&seen.states[index..level_end]); }
         let walk = rows.walk::<P>(&state, &mut |b| {
@@ -3131,6 +3162,26 @@ pub(crate) fn original_search<P: Spec>(
                 stop = Some(RowStop::Damaged("missing TLC action evidence"));
                 return true;
             };
+            if let Some(limit) = dfid_max_set_size
+                && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
+            {
+                let count = match &mut action_state {
+                    Some((prev, n)) if *prev == action => {
+                        *n = n.saturating_add(u64::from(b.copies));
+                        *n
+                    }
+                    slot => {
+                        *slot = Some((action, u64::from(b.copies)));
+                        u64::from(b.copies)
+                    }
+                };
+                if count > limit {
+                    stop = Some(RowStop::Refusal(
+                        "depth-first action exceeds max-set-size",
+                    ));
+                    return true;
+                }
+            }
             // DFID builds the entire action vector before checking its first element
             if let Some(failed) = failed_action {
                 if action != failed {
@@ -3152,7 +3203,7 @@ pub(crate) fn original_search<P: Spec>(
                             stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
-                        let candidate = match seen.admit(&mut table, *b.state) {
+                        let candidate = match seen.admit(table, *b.state) {
                             Ok(c) => c,
                             Err(error) => {
                                 stop = Some(RowStop::Storage(error));
@@ -3267,10 +3318,9 @@ pub(crate) fn original_search<P: Spec>(
             None => {}
             Some(RowStop::Storage(error)) => return capacity(error),
             Some(RowStop::Fault(failure)) => {
-                if let (Search::Dfid { bound }, ExpansionFault::Next { occurrence, .. }) = (&request.search, &failure) {
+                if let (Search::Dfid { .. }, ExpansionFault::Next { occurrence, .. }) = (&request.search, &failure) {
                     let last = history.rows.last().expect("failed row");
                     if last.emissions.last().is_some_and(|e| e.occurrence.action == occurrence.action)
-                        || emitted > 0 && matches!(last.visit, Visit::Iteration { limit, .. } if limit < *bound)
                     {
                         return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
                     }

@@ -18,6 +18,8 @@ For a temporal property, warpspec checks specification assumptions before it che
 
 The interpreter checks temporal safety properties during the search, including when `VIEW` keeps each state distinct. It stops without a verdict if different states share a view during a safety check, or if successor order or an error retry could change the result or printed output.
 
+Use `warpspec check --dfid N` or `warpspec tlc -dfid N` for a safety check up to N states on one CPU worker. The [CPU storage options](docs/cli.md#the-interpreter-and-the-cpu-backends) let a breadth-first search use compact buckets, wider fingerprints or a visited index that spills to disk.
+
 With [depth-first search](docs/architecture.md#depth-first-iterative-deepening), TLC can select a different initial state on each run. If two paths fail for different reasons, the exit code depends on which path fails first. warpspec visits initial states in the order that `Init` generates them.
 
 Beta. The CLI and supported TLA+ subset are still changing.

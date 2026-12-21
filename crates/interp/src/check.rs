@@ -3,6 +3,7 @@
 //! CONSTRAINT prunes included, and a level's failures reported once the level is expanded,
 //! a deadlock before a failed invariant before an error computing a successor
 
+mod dfid;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -22,10 +23,7 @@ use warpspec_abi::trace_recovery::{
     RecoveryPhase, StepEvidence, TraceFailure, TraceRecoveryOutcome,
 };
 use warpspec_abi::{RaisedKind, ViolationKind};
-use warpspec_abi::{
-    search_counts::{ClosingTotals, WorkerStop},
-    wire::claim,
-};
+use warpspec_abi::{search_counts::ClosingTotals, wire::claim};
 use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
@@ -396,6 +394,8 @@ enum InitReplay {
     Evaluation(TlcError),
     Check {
         site: InitialSite,
+        /// Whether Pass 1 stored this state in the seen set (not pruned by CONSTRAINT)
+        stored: bool,
         fault: CheckError,
         context: Box<InitialContext>,
     },
@@ -1350,11 +1350,14 @@ enum Terminal<'a> {
 
 impl<'a> Terminal<'a> {
     fn of(exit: &'a claim::SearchExit) -> R<Self> {
-        use claim::{BfsExit, ContinueExit, FatalEvent, FinishedCounts, SearchExit};
+        use claim::{BfsExit, ContinueExit, DfidExit, FatalEvent, FinishedCounts, SearchExit};
         match exit {
-            SearchExit::Bfs(BfsExit::Finished { .. }) => Ok(Self::Pass(None)),
-            SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
-            SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Ok(Self::Expansion(e)),
+            SearchExit::Dfid(DfidExit::Finished { .. })
+            | SearchExit::Bfs(BfsExit::Finished { .. }) => Ok(Self::Pass(None)),
+            SearchExit::Dfid(DfidExit::InitFailure(e))
+            | SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
+            SearchExit::Dfid(DfidExit::ExpansionFailure(e))
+            | SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Ok(Self::Expansion(e)),
             SearchExit::Bfs(BfsExit::Lasso(e)) => Ok(Self::Cycle(e)),
             SearchExit::Continue(ContinueExit::Finished {
                 violations,
@@ -1462,7 +1465,7 @@ fn word_value(atoms: &[Atom], word: u64) -> R<Value> {
 pub(crate) struct WireReplay {
     integers: crate::IntegerPolicy,
     claim: Box<claim::ExitClaim>,
-    expected: WorkerStop,
+    expected: Stats,
     states: StateWords,
     lookups: Cell<Option<Lookups>>,
     emitted: usize,
@@ -1575,8 +1578,22 @@ impl WireReplay {
         integers: crate::IntegerPolicy,
         lookups: Lookups,
     ) -> R<BoundEvidence> {
-        let ClosingTotals::Bfs(expected) = claim.unverified_totals() else {
-            return Err(mismatch());
+        let (roots, widest_level) = claim.history_widths();
+        let expected = match claim.unverified_totals() {
+            ClosingTotals::Bfs(t) => Stats {
+                init: Some(InitCount {
+                    generated: t.initial,
+                    distinct: roots,
+                }),
+                generated: t.generated,
+                distinct: t.distinct,
+                depth: t.diameter,
+                queue: t.queue,
+                widest_level,
+                seconds: 0.,
+            },
+            ClosingTotals::Dfid(t) => dfid::stats(&claim, t)?,
+            ClosingTotals::Unavailable => return Err(mismatch()),
         };
         let w = Self {
             integers,
@@ -1596,7 +1613,7 @@ impl WireReplay {
             Terminal::Init(_) => None,
         };
         if let SeenInput::Supplied(seen) = &lookups.seen {
-            require(seen.len() as u64 == expected.distinct)?;
+            require(seen.len() as u64 == w.expected.distinct)?;
             if let Some(h) = history {
                 for id in 0..seen.len() {
                     let candidate = match w.claim.discovery(id).ok_or_else(mismatch)? {
@@ -1610,10 +1627,12 @@ impl WireReplay {
             }
         }
         if matches!(terminal, Terminal::Pass(_)) {
-            require(expected.finished())?;
+            if let ClosingTotals::Bfs(t) = w.claim.unverified_totals() {
+                require(t.finished())?;
+            }
             return Ok(BoundEvidence::Passed {
                 stats: w.stats(),
-                initial: expected.initial,
+                initial: w.expected.init.ok_or_else(mismatch)?.generated,
                 lookups,
             });
         }
@@ -1626,20 +1645,7 @@ impl WireReplay {
     }
 
     fn stats(&self) -> Stats {
-        let t = self.expected;
-        let (initial, widest) = self.claim.history_widths();
-        Stats {
-            init: Some(InitCount {
-                generated: t.initial,
-                distinct: initial,
-            }),
-            generated: t.generated,
-            distinct: t.distinct,
-            depth: t.diameter,
-            queue: t.queue,
-            widest_level: widest,
-            seconds: 0.0,
-        }
+        self.expected.clone()
     }
 
     fn decode(&self, words: &[u64]) -> R<Vec<Value>> {
@@ -1710,11 +1716,16 @@ impl WireReplay {
             Terminal::Expansion(e) => e.history.rows.last().ok_or_else(mismatch)?.emissions.len(),
             _ => return Err(mismatch()),
         };
-        let t = self.expected;
+        let t = &self.expected;
         require(
             self.emitted == len
-                && (t.initial, t.generated, t.distinct, t.queue, t.diameter)
-                    == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
+                && (
+                    t.init.ok_or_else(mismatch)?.generated,
+                    t.generated,
+                    t.distinct,
+                    t.queue,
+                    t.depth,
+                ) == (c.initial, c.generated, c.distinct, c.queue, c.diameter),
         )?;
         self.lookups.take().ok_or_else(mismatch)?.verify(s)
     }
@@ -1905,8 +1916,10 @@ impl WireReplay {
         let mut states = Vec::new();
         let mut edges = Vec::new();
         let ordinal = loop {
-            // the ABI admitted exactly one dequeue per discovery, in insertion order
-            match self.claim.discovery(row).ok_or_else(mismatch)? {
+            // iterative deepening can expand a discovery in several rows
+            let id = usize::try_from(h.rows.get(row).ok_or_else(mismatch)?.parent)
+                .map_err(|_| mismatch())?;
+            match self.claim.discovery(id).ok_or_else(mismatch)? {
                 claim::Discovery::Root(i) => {
                     states.push(self.decode(&h.roots[i].state)?);
                     break i;
@@ -1946,7 +1959,7 @@ impl WireReplay {
         let t = &check.tableau;
         require(
             exit.status == claim::TemporalStatus::Complete
-                && self.expected.finished()
+                && matches!(self.claim.unverified_totals(),ClosingTotals::Bfs(t) if t.finished())
                 && l.property.name.as_str() == check.property
                 && exit.history.roots[l.initial as usize].admission == claim::Admission::New,
         )?;
@@ -2155,6 +2168,13 @@ impl Search<'_, '_> {
         let depth = self.nodes[id as usize].level;
         self.stats.generated = depth;
         *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+        if let Some(w) = self.replay.as_deref()
+            && let claim::Search::Dfid { bound, .. } = w.claim.request().search
+        {
+            return self
+                .dfid_parent(id, depth, depth + 1 < bound.get())?
+                .ok_or_else(mismatch);
+        }
         self.expand_parent_seq(
             0,
             1,
@@ -2213,11 +2233,13 @@ struct Search<'m, 'p> {
     /// What a run that finalizes in the interpreter keeps of the trace
     finalizing: Option<Finalizing>,
     replay: Option<Box<WireReplay>>,
+    dfid: Option<warpspec_abi::dfid::Traversal<()>>,
 }
 
 /// How far the original machine may search
 pub(crate) enum SearchInput<T> {
     Full,
+    Dfid(std::num::NonZeroU32),
     /// Check Init in order, then stop at the boundary the selected backend cannot cross
     InitialOnly(String),
     Compiled(T),
@@ -2576,10 +2598,15 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
 ) -> Result<(Found, Option<Ending>), Stop> {
     // the interpreter cannot merge a continued violation list and a temporal verdict
     // a bound temporal witness has already excluded earlier violations
-    let (replay, decline) = match request.input {
-        SearchInput::Full => (None, None),
-        SearchInput::InitialOnly(why) => (None, Some(why)),
-        SearchInput::Compiled(w) => (Some(w), None),
+    let (replay, decline, dfid) = match request.input {
+        SearchInput::Full => (None, None, None),
+        SearchInput::Dfid(n) => (
+            None,
+            None,
+            Some(warpspec_abi::dfid::Traversal::new(n.get().into())),
+        ),
+        SearchInput::InitialOnly(why) => (None, Some(why), None),
+        SearchInput::Compiled(w) => (Some(w), None, None),
     };
     if replay.is_none() && prog.continue_search && started.plan.is_some() {
         return Err(Stop::Unsupported(
@@ -2656,6 +2683,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         cont,
         finalizing: request.finalizing,
         replay,
+        dfid,
     };
     if s.replay.is_some() {
         // verification cannot publish a search effect
@@ -2858,6 +2886,7 @@ fn unreduced_liveness<'p>(
         cont: None,
         finalizing: None,
         replay: None,
+        dfid: None,
     };
     let was = m.effects.replace(crate::eval::Effects::Deferred(
         crate::eval::Deferral::Unreduced,
@@ -3506,15 +3535,28 @@ enum Initial {
 }
 
 impl Initial {
-    fn failure(&self) -> Option<(InitialSite, &CheckError, Raised)> {
+    fn failure(&self) -> Option<(InitialSite, &CheckError, Raised, bool)> {
         match self {
-            Self::Raised(fault, raised) => Some((InitialSite::Admission, fault, *raised)),
-            Self::Checked(Some(Failure::Invariant(k, _, Breach::Error { message, raised }))) => {
-                Some((InitialSite::Invariant(*k), message, *raised))
+            Self::Raised(fault, raised) => Some((InitialSite::Admission, fault, *raised, false)),
+            Self::Checked(Some(Failure::Invariant(k, at, Breach::Error { message, raised }))) => {
+                Some((
+                    InitialSite::Invariant(*k),
+                    message,
+                    *raised,
+                    matches!(at, At::Kept(_)),
+                ))
             }
             Self::Checked(Some(Failure::InitPropertyError {
-                k, message, raised, ..
-            })) => Some((InitialSite::Property(*k), message, *raised)),
+                k,
+                at,
+                message,
+                raised,
+            })) => Some((
+                InitialSite::Property(*k),
+                message,
+                *raised,
+                matches!(at, At::Kept(_)),
+            )),
             _ => None,
         }
     }
@@ -3595,6 +3637,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 .find(hash, |&j| effective.same_as(&nodes[j as usize].state)),
         };
         if let Some(&j) = found {
+            if self.dfid.is_some()
+                && self.prog.plan.view.is_some()
+                && !effective.same_as(&nodes[j as usize].state)
+            {
+                return Err(Fault::unsupported(
+                    "--dfid under the cfg's VIEW merged distinct states, whose representative depends on TLC's discovery order",
+                ));
+            }
             return Ok(Admitted::Seen(j));
         }
         let state = self.pool.state(effective);
@@ -3958,7 +4008,11 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// The search, its counts left where it stopped
     fn search(&mut self, progress: &mut dyn FnMut(Progress)) -> R<(Verdict, Option<Trace>)> {
-        let r = self.levels(progress);
+        let r = if self.dfid.is_some() {
+            self.initial_then(progress, Self::deepen)
+        } else {
+            self.levels(progress)
+        };
         // an initial invariant violation has no totals and keeps depth zero, as
         // the compiled pipeline reports it
         let at_init = matches!(&r, Ok((Verdict::Violated { .. }, Some(t)))
@@ -4022,7 +4076,13 @@ impl<'m, 'p> Search<'m, 'p> {
         // the pool it starts searches Next too unless a worker gave a member up
         let mut init_pool: Option<ParPool> = None;
         let invariants_hold = Cell::new(false);
-        let mut fan = (self.replay.is_none()
+        let batch = self.dfid.is_some()
+            || self
+                .replay
+                .as_ref()
+                .is_some_and(|w| matches!(w.claim.request().search, claim::Search::Dfid { .. }));
+        let mut fan = (!batch
+            && self.replay.is_none()
             && self.checks == Checks::All
             && self.prog.plan.view.is_none()
             && self.perms.is_empty()
@@ -4052,6 +4112,36 @@ impl<'m, 'p> Search<'m, 'p> {
         // past an error checking an initial state whose totals may count every initial
         // state, Init's states counted so far, which are only counted from there
         let mut past: Option<u64> = None;
+        // DFID finishes Init before the first constraint or invariant can fail
+        let initial = if batch {
+            let mut all = dfid::Batch::default();
+            m.enter_stage(crate::eval::Stage::Ordered);
+            let built = enumerate_init(
+                m,
+                init,
+                &mut next,
+                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
+                None,
+            );
+            m.enter_stage(crate::eval::Stage::Search);
+            if let Err(f) = built {
+                if self.replay.is_some() {
+                    return Err(mismatch());
+                }
+                return Ok((
+                    Verdict::InitError {
+                        message: CheckError::raised(f.fault)?,
+                        at: InitStep::State(InitTotals::SoFar),
+                    },
+                    None,
+                ));
+            }
+            let all = all.states();
+            self.stats.generated = all.len() as u64;
+            Some(all)
+        } else {
+            None
+        };
         let res = {
             let this = &mut *self;
             let (found, level, checking, unprintable, live_init_err, past) = (
@@ -4066,6 +4156,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 // what a worker found of this state's invariants, and of no later one
                 let hold = invariants_hold.replace(false);
                 if let Some(n) = past {
+                    if batch {
+                        return Ok(false);
+                    }
                     *n += 1;
                     // a count that would hold tier 0 past its time is not one it knows
                     let late = this.out_of_time();
@@ -4074,7 +4167,9 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     return Ok(!late);
                 }
-                this.stats.generated += 1;
+                if !batch {
+                    this.stats.generated += 1;
+                }
                 let checked = match this.initial(t.to_list(), level, hold, &mut tableau_prints) {
                     Ok(c) => c,
                     Err(f) => match Raised::of(&f) {
@@ -4085,7 +4180,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 // TLC prints the error and places it with a second pass over Init, whose
                 // totals it closes with, counting from 0 again. A compiled claim ends where
                 // this pass does, and the same second pass places its error
-                if let Some((site, fault, raised)) = checked.failure()
+                if let Some((site, fault, raised, stored)) = checked.failure()
                     && this.cont.as_ref().is_none_or(|c| c.is_empty())
                 {
                     let context = if raised.at_state() {
@@ -4103,6 +4198,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     replay_check = Some((
                         InitReplay::Check {
                             site,
+                            stored,
                             fault,
                             context: Box::new(context),
                         },
@@ -4151,18 +4247,42 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 Ok(found.is_none())
             };
-            let mut sink = Sink::new(&mut emit);
-            let fork = fan
-                .as_mut()
-                .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
-            m.enter_stage(crate::eval::Stage::Ordered);
-            let out = enumerate_init(m, init, &mut next, &mut sink, fork);
-            m.enter_stage(crate::eval::Stage::Search);
-            out
+            if let Some(states) = initial {
+                let mut out = Ok(());
+                for (values, act) in states {
+                    let Some(t) = Succ::complete(&values) else {
+                        out = Err(crate::action::NextFault {
+                            fault: Fault::eval("current state is not a legal state"),
+                            action: Some(act.name.clone()),
+                            split: Some(act.split()),
+                            partial: Some(Box::new(crate::action::Partial {
+                                vars: values,
+                                label: act.label(),
+                            })),
+                            extra_generated: 0,
+                            in_compose: false,
+                        });
+                        break;
+                    };
+                    if !emit(t, &act, &Known::NONE)? {
+                        break;
+                    }
+                }
+                out
+            } else {
+                let mut sink = Sink::new(&mut emit);
+                let fork = fan
+                    .as_mut()
+                    .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
+                m.enter_stage(crate::eval::Stage::Ordered);
+                let out = enumerate_init(m, init, &mut next, &mut sink, fork);
+                m.enter_stage(crate::eval::Stage::Search);
+                out
+            }
         };
         let reuse = fan.is_some_and(|f| !f.gave_up);
         // TLC queues each initial state it keeps as it keeps it, before checking it
-        self.stats.queue = level.len() as u64;
+        self.stats.queue = if batch { 0 } else { level.len() as u64 };
         let res = match past {
             // past the error TLC reports, one evaluating Init changes only how many initial
             // states there are, which the interpreter then does not know
@@ -4192,8 +4312,11 @@ impl<'m, 'p> Search<'m, 'p> {
                         )?;
                         // the wire counts the incomplete emission, the diagnostic excludes it
                         let mut counts = crate::finalize::search_counts(self.m, &self.stats);
-                        counts.generated = counts.generated.checked_add(1).ok_or_else(mismatch)?;
-                        counts.initial = counts.generated;
+                        if !batch {
+                            counts.generated =
+                                counts.generated.checked_add(1).ok_or_else(mismatch)?;
+                            counts.initial = counts.generated;
+                        }
                         a.evidence_at(self, counts)?;
                         a.verified.set(true);
                     }
@@ -5988,6 +6111,23 @@ impl<'m, 'p> Search<'m, 'p> {
                 raised: Raised,
             },
         }
+        let batch = self.dfid.is_some();
+        if batch
+            && matches!(
+                cause,
+                InitReplay::Check {
+                    site: InitialSite::Invariant(_) | InitialSite::Property(_),
+                    stored: true,
+                    ..
+                }
+            )
+        {
+            return Err(Fault::unsupported(
+                "evaluating an initial invariant or property failed on a kept state under --dfid, \
+                 where TLC's second pass skips already-seen initial states and exits 0",
+            ));
+        }
+        let prior_level = level.len() as u64;
         let (m, prog, init) = (self.m, self.prog, self.init);
         let prints_before = m.prints.borrow().len();
         m.start_diagnostic(DiagnosticPass::Init);
@@ -5999,65 +6139,65 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut reported: Option<InitReported> = None;
         let mut unknown_source = false;
         m.level.set(0);
-        let res = {
-            let this = &mut *self;
-            let (pass2_gen, pass2_past, pass2_stop, reported, unknown_source) = (
-                &mut pass2_gen,
-                &mut pass2_past,
-                &mut pass2_stop,
-                &mut reported,
-                &mut unknown_source,
+        let initial = if batch {
+            let mut all = dfid::Batch::default();
+            m.enter_stage(crate::eval::Stage::Init);
+            let built = enumerate_init(
+                m,
+                init,
+                &mut next,
+                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
+                None,
             );
-            let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
-                if let Some(n) = pass2_past {
-                    *n += 1;
-                    let late = this.out_of_time();
-                    if late {
-                        *pass2_past = None;
-                    }
-                    return Ok(!late);
+            m.enter_stage(crate::eval::Stage::Search);
+            match built {
+                Ok(()) => {
+                    let all = all.states();
+                    pass2_gen = all.len() as u64;
+                    Ok(Some(all))
                 }
-                let t = t.to_list();
-                *pass2_gen += 1;
-                if this.prog.uses_trace {
-                    let rec = this.m.state_record(&t)?;
-                    *this.m.trace_prefix.borrow_mut() = Some(vec![rec]);
-                }
-                let step_res = (|| -> R<bool> {
-                    let kept = match this.in_model(None, St::Full(&t), 1, &Known::NONE) {
-                        Ok(InModel::Kept) => true,
-                        Ok(InModel::Pruned) => false,
-                        Ok(InModel::NotBoolean(_, why)) => {
-                            *pass2_stop = Some(Pass2::InitError(why, Raised::NotBoolean));
+                Err(f) => Err(f),
+            }
+        } else {
+            Ok(None)
+        };
+        let res = match initial {
+            Err(f) => Err(f),
+            Ok(initial) => {
+                let this = &mut *self;
+                let (pass2_gen, pass2_past, pass2_stop, reported, unknown_source) = (
+                    &mut pass2_gen,
+                    &mut pass2_past,
+                    &mut pass2_stop,
+                    &mut reported,
+                    &mut unknown_source,
+                );
+                let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                    if let Some(n) = pass2_past {
+                        if batch {
                             return Ok(false);
                         }
-                        Err(f) => match Raised::of(&f) {
-                            Some(r) => {
-                                let r = init_replayed(r, this.m.thrown(), unknown_source);
-                                *pass2_stop = Some(Pass2::InitError(CheckError::raised(f)?, r));
-                                if r.counts_past() {
-                                    *pass2_past = Some(*pass2_gen);
-                                    return Ok(true);
-                                }
-                                return Ok(false);
-                            }
-                            None => return Err(f),
-                        },
-                    };
-                    if kept {
-                        for v in t.iter() {
-                            if let Some(err) = value::unprintable_initial(v, this.m.budget()) {
-                                *pass2_stop = Some(Pass2::Unprintable(err.to_string()));
-                                return Ok(false);
-                            }
+                        *n += 1;
+                        let late = this.out_of_time();
+                        if late {
+                            *pass2_past = None;
                         }
-                        let derived = match this.derived_key(State::Built(&t), 1) {
-                            Ok(d) => d,
-                            Err(f)
-                                if Raised::of(&f).is_some()
-                                    && t.iter().any(value::holds_unlisted_union) =>
-                            {
-                                *pass2_stop = Some(Pass2::Unprintable(f.to_string()));
+                        return Ok(!late);
+                    }
+                    let t = t.to_list();
+                    if !batch {
+                        *pass2_gen += 1;
+                    }
+                    if this.prog.uses_trace {
+                        let rec = this.m.state_record(&t)?;
+                        *this.m.trace_prefix.borrow_mut() = Some(vec![rec]);
+                    }
+                    let step_res = (|| -> R<bool> {
+                        let kept = match this.in_model(None, St::Full(&t), 1, &Known::NONE) {
+                            Ok(InModel::Kept) => true,
+                            Ok(InModel::Pruned) => false,
+                            Ok(InModel::NotBoolean(_, why)) => {
+                                *pass2_stop = Some(Pass2::InitError(why, Raised::NotBoolean));
                                 return Ok(false);
                             }
                             Err(f) => match Raised::of(&f) {
@@ -6073,127 +6213,172 @@ impl<'m, 'p> Search<'m, 'p> {
                                 None => return Err(f),
                             },
                         };
-                        this.room(Some(level))?;
-                        let admitted = this.admit(State::Built(&t), derived, None, || None, 1)?;
-                        if let Admitted::New(new_id) = admitted {
-                            level.push_within_capacity(new_id);
-                            if let Some(g) = &mut this.live {
-                                this.m.level.set(1);
-                                if let Some((atom2, err2)) = g.init_state(
-                                    this.m,
-                                    new_id,
-                                    &this.nodes[new_id as usize].state,
-                                )? {
-                                    let message = CheckError::raised(err2.fault().clone())?;
-                                    let raised = Raised::of(err2.fault())
-                                        .ok_or_else(|| err2.fault().clone())?;
-                                    *pass2_stop = Some(Pass2::AtomError {
-                                        atom: atom2,
-                                        message,
-                                        raised,
-                                    });
-                                    if raised.counts_past() {
-                                        *pass2_past = Some(*pass2_gen);
-                                        return Ok(true);
-                                    }
+                        if kept {
+                            for v in t.iter() {
+                                if let Some(err) = value::unprintable_initial(v, this.m.budget()) {
+                                    *pass2_stop = Some(Pass2::Unprintable(err.to_string()));
                                     return Ok(false);
                                 }
                             }
-                        }
-                    }
-                    // Pass 2 runs with `forceChecks = true`, checking invariants and
-                    // impliedInits on every state (seen or new, kept or pruned)
-                    if this.checks != Checks::Temporal {
-                        if let Some((k, breach)) = this.invariants(St::Full(&t), 1)? {
-                            match breach {
-                                Breach::False => {
-                                    *reported = Some(InitReported::Invariant(
-                                        this.props.invariants[k].name.clone(),
-                                    ));
+                            let derived = match this.derived_key(State::Built(&t), 1) {
+                                Ok(d) => d,
+                                Err(f)
+                                    if Raised::of(&f).is_some()
+                                        && t.iter().any(value::holds_unlisted_union) =>
+                                {
+                                    *pass2_stop = Some(Pass2::Unprintable(f.to_string()));
                                     return Ok(false);
                                 }
-                                Breach::Error { message, raised } => {
-                                    let raised =
-                                        init_replayed(raised, this.m.thrown(), unknown_source);
-                                    *pass2_stop = Some(Pass2::InvError {
-                                        k,
-                                        state: t.clone(),
-                                        pruned: !kept,
-                                        message,
-                                        raised,
-                                    });
-                                    if raised.counts_past() {
-                                        *pass2_past = Some(*pass2_gen);
-                                        return Ok(true);
+                                Err(f) => match Raised::of(&f) {
+                                    Some(r) => {
+                                        let r = init_replayed(r, this.m.thrown(), unknown_source);
+                                        *pass2_stop =
+                                            Some(Pass2::InitError(CheckError::raised(f)?, r));
+                                        if r.counts_past() {
+                                            *pass2_past = Some(*pass2_gen);
+                                            return Ok(true);
+                                        }
+                                        return Ok(false);
                                     }
-                                    return Ok(false);
+                                    None => return Err(f),
+                                },
+                            };
+                            this.room(Some(level))?;
+                            let admitted =
+                                this.admit(State::Built(&t), derived, None, || None, 1)?;
+                            if let Admitted::New(new_id) = admitted {
+                                level.push_within_capacity(new_id);
+                                if let Some(g) = &mut this.live {
+                                    this.m.level.set(1);
+                                    if let Some((atom2, err2)) = g.init_state(
+                                        this.m,
+                                        new_id,
+                                        &this.nodes[new_id as usize].state,
+                                    )? {
+                                        let message = CheckError::raised(err2.fault().clone())?;
+                                        let raised = Raised::of(err2.fault())
+                                            .ok_or_else(|| err2.fault().clone())?;
+                                        *pass2_stop = Some(Pass2::AtomError {
+                                            atom: atom2,
+                                            message,
+                                            raised,
+                                        });
+                                        if raised.counts_past() {
+                                            *pass2_past = Some(*pass2_gen);
+                                            return Ok(true);
+                                        }
+                                        return Ok(false);
+                                    }
                                 }
                             }
                         }
-                        if let Some((k, breach)) = this.init_properties(St::Full(&t))? {
-                            match breach {
-                                Breach::False => {
-                                    *reported = Some(InitReported::Property(
-                                        this.props.init_props[k].name.clone(),
-                                    ));
-                                    return Ok(false);
-                                }
-                                Breach::Error { message, raised } => {
-                                    let raised =
-                                        init_replayed(raised, this.m.thrown(), unknown_source);
-                                    *pass2_stop = Some(Pass2::InitPropError { k, message, raised });
-                                    if raised.counts_past() {
-                                        *pass2_past = Some(*pass2_gen);
-                                        return Ok(true);
+                        // Pass 2 runs with `forceChecks = true`, checking invariants and
+                        // impliedInits on every state (seen or new, kept or pruned)
+                        if this.checks != Checks::Temporal {
+                            if let Some((k, breach)) = this.invariants(St::Full(&t), 1)? {
+                                match breach {
+                                    Breach::False => {
+                                        *reported = Some(InitReported::Invariant(
+                                            this.props.invariants[k].name.clone(),
+                                        ));
+                                        return Ok(false);
                                     }
-                                    return Ok(false);
+                                    Breach::Error { message, raised } => {
+                                        let raised =
+                                            init_replayed(raised, this.m.thrown(), unknown_source);
+                                        *pass2_stop = Some(Pass2::InvError {
+                                            k,
+                                            state: t.clone(),
+                                            pruned: !kept,
+                                            message,
+                                            raised,
+                                        });
+                                        if raised.counts_past() {
+                                            *pass2_past = Some(*pass2_gen);
+                                            return Ok(true);
+                                        }
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                            if let Some((k, breach)) = this.init_properties(St::Full(&t))? {
+                                match breach {
+                                    Breach::False => {
+                                        *reported = Some(InitReported::Property(
+                                            this.props.init_props[k].name.clone(),
+                                        ));
+                                        return Ok(false);
+                                    }
+                                    Breach::Error { message, raised } => {
+                                        let raised =
+                                            init_replayed(raised, this.m.thrown(), unknown_source);
+                                        *pass2_stop =
+                                            Some(Pass2::InitPropError { k, message, raised });
+                                        if raised.counts_past() {
+                                            *pass2_past = Some(*pass2_gen);
+                                            return Ok(true);
+                                        }
+                                        return Ok(false);
+                                    }
                                 }
                             }
                         }
-                    }
-                    this.within_limits()?;
-                    Ok(true)
-                })();
-                // a callback stops enumeration with Ok(false), while Init's frames are still active
-                if let InitReplay::Check { site, fault, .. } = &cause
-                    && let Some(stop) = pass2_stop.as_ref()
-                {
-                    let (replayed_site, replayed_fault) = match stop {
-                        Pass2::InitError(message, _) => (InitialSite::Admission, message),
-                        Pass2::InvError { k, message, .. } => (InitialSite::Invariant(*k), message),
-                        Pass2::InitPropError { k, message, .. } => {
-                            (InitialSite::Property(*k), message)
-                        }
-                        _ => {
+                        this.within_limits()?;
+                        Ok(true)
+                    })();
+                    // a callback stops enumeration with Ok(false), while Init's frames are still active
+                    if let InitReplay::Check { site, fault, .. } = &cause
+                        && let Some(stop) = pass2_stop.as_ref()
+                    {
+                        let (replayed_site, replayed_fault) = match stop {
+                            Pass2::InitError(message, _) => (InitialSite::Admission, message),
+                            Pass2::InvError { k, message, .. } => {
+                                (InitialSite::Invariant(*k), message)
+                            }
+                            Pass2::InitPropError { k, message, .. } => {
+                                (InitialSite::Property(*k), message)
+                            }
+                            _ => {
+                                return Err(Fault::Internal(
+                                    "a different error checking an initial state".into(),
+                                ));
+                            }
+                        };
+                        if replayed_site != *site || !fault.replayed_as(replayed_fault) {
                             return Err(Fault::Internal(
-                                "a different error checking an initial state".into(),
+                                "a different failure replaying initial checks".into(),
                             ));
                         }
-                    };
-                    if replayed_site != *site || !fault.replayed_as(replayed_fault) {
-                        return Err(Fault::Internal(
-                            "a different failure replaying initial checks".into(),
-                        ));
+                        // a pass that goes past the error keeps pushing onto TLC's frozen stack
+                        // an error of unknown source counts as TLC's only if no state follows it,
+                        // where TLC stops there with nothing pushed
+                        placed = Some(match pass2_past {
+                            Some(_) if !*unknown_source => m.diagnostic_going_on(replayed_fault),
+                            Some(_) | None => m.diagnostic_at(replayed_fault),
+                        });
                     }
-                    // a pass that goes past the error keeps pushing onto TLC's frozen stack
-                    // an error of unknown source counts as TLC's only if no state follows it,
-                    // where TLC stops there with nothing pushed
-                    placed = Some(match pass2_past {
-                        Some(_) if !*unknown_source => m.diagnostic_going_on(replayed_fault),
-                        Some(_) | None => m.diagnostic_at(replayed_fault),
-                    });
+                    if this.prog.uses_trace {
+                        *this.m.trace_prefix.borrow_mut() = None;
+                    }
+                    this.m.level.set(0);
+                    step_res
+                };
+                if let Some(states) = initial {
+                    for (values, act) in states {
+                        let t = Succ::complete(&values).ok_or_else(mismatch)?;
+                        if !emit(t, &act, &Known::NONE)? {
+                            break;
+                        }
+                    }
+                    Ok(())
+                } else {
+                    let mut sink = Sink::new(&mut emit);
+                    m.enter_stage(crate::eval::Stage::Init);
+                    let out = enumerate_init(m, init, &mut next, &mut sink, None);
+                    m.enter_stage(crate::eval::Stage::Search);
+                    out
                 }
-                if this.prog.uses_trace {
-                    *this.m.trace_prefix.borrow_mut() = None;
-                }
-                this.m.level.set(0);
-                step_res
-            };
-            let mut sink = Sink::new(&mut emit);
-            m.enter_stage(crate::eval::Stage::Init);
-            let out = enumerate_init(m, init, &mut next, &mut sink, None);
-            m.enter_stage(crate::eval::Stage::Search);
-            out
+            }
         };
         if let Some(d) = placed.as_mut() {
             m.keep_frozen_pushes(d);
@@ -6226,7 +6411,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Err(f) = res {
                     return Err(f.fault);
                 }
-                if pass2_gen != self.stats.generated || level.len() as u64 != self.stats.queue {
+                let expected_level = if batch { prior_level } else { self.stats.queue };
+                if pass2_gen != self.stats.generated || level.len() as u64 != expected_level {
                     return Err(Fault::Internal(
                         "different counts replaying initial checks".into(),
                     ));
@@ -6320,7 +6506,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 Some(error)
             }
         };
-        self.stats.queue = level.len() as u64;
+        self.stats.queue = if batch { 0 } else { level.len() as u64 };
         if let Some(stop) = pass2_stop {
             self.stats.generated = pass2_gen;
             let all_initial = pass2_past.filter(|_| res.is_ok());
@@ -6607,6 +6793,17 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Went::Pruned
         };
+        if let Some(walk) = &mut self.dfid {
+            match went {
+                Went::Seen(id) => walk.successor(id as usize, ()),
+                Went::Kept(id) => {
+                    require(walk.discover() == id as usize)?;
+                    walk.successor(id as usize, ());
+                }
+                Went::Pruned => {}
+                Went::VerifiedRepeat(_) => return Err(mismatch()),
+            }
+        }
         if let Some(a) = self.replay.as_deref_mut() {
             a.candidate(
                 State::Held(t),
@@ -6774,6 +6971,39 @@ impl<'m, 'p> Search<'m, 'p> {
         let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(stack)) else {
             return Ok((stack, None));
         };
+        let (met, caught) = self.replay_actions(i, parent_at, s, depth, buf)?;
+        // only invariant errors carry a separate diagnostic exit in the report
+        let expected = match failure {
+            Failure::Next(b) => Some(b.cause.raised()),
+            Failure::ActionPropertyError { raised, .. } => raised.kind(),
+            _ => None,
+        };
+        if let Some(kind) = expected
+            && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
+        {
+            return Err(recovery("a different failure during the call-stack replay"));
+        }
+        if matches!(
+            origin,
+            tr::ReplayOrigin::BeforeAdmission {
+                recover_again: true
+            }
+        ) && self.recover_failure(failure, false)?.decided.outcome() != decision.outcome()
+        {
+            return Err(recovery("a different trace during the call-stack replay"));
+        }
+        Ok((met, caught))
+    }
+
+    // both checkers replay against the states admitted before the original error
+    fn replay_actions(
+        &mut self,
+        i: u32,
+        parent_at: u64,
+        s: &List<Value>,
+        depth: u64,
+        buf: &mut Vec<Option<Value>>,
+    ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
         let before = m.prints.borrow().len();
         let rng = m.rng_state();
@@ -6822,6 +7052,9 @@ impl<'m, 'p> Search<'m, 'p> {
                         kind: Some(kind),
                     };
                 }
+                if self.prog.dfid.is_some() {
+                    self.credit(states.len() as u64)?;
+                }
                 for (state, label, sources) in states {
                     let t = state.ok_or_else(|| recovery("an incomplete diagnostic successor"))?;
                     step += 1;
@@ -6861,26 +7094,8 @@ impl<'m, 'p> Search<'m, 'p> {
         };
         let caught = m.finish_diagnostic();
         m.set_rng_state(rng);
-        self.stats.queue += queued;
-        // only invariant errors carry a separate diagnostic exit in the report
-        let expected = match failure {
-            Failure::Next(b) => Some(b.cause.raised()),
-            Failure::ActionPropertyError { raised, .. } => raised.kind(),
-            _ => None,
-        };
-        if let Some(kind) = expected
-            && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
-        {
-            return Err(recovery("a different failure during the call-stack replay"));
-        }
-        if matches!(
-            origin,
-            tr::ReplayOrigin::BeforeAdmission {
-                recover_again: true
-            }
-        ) && self.recover_failure(failure, false)?.decided.outcome() != decision.outcome()
-        {
-            return Err(recovery("a different trace during the call-stack replay"));
+        if self.prog.dfid.is_none() {
+            self.stats.queue += queued;
         }
         // TLC prints these again only while it rebuilds the call stack, so they are diagnostic
         // and no report publishes them
@@ -7341,8 +7556,13 @@ impl<'m, 'p> Search<'m, 'p> {
             .as_ref()
             .filter(|f| f.done.borrow().is_none());
         let fin = finalizing.map(|f| &f.finalizers);
-        let follow = fin.is_some_and(Finalizers::has_checks)
-            && finalization::finalizers_follow(CheckMode::Bfs, end);
+        let mode = if self.prog.dfid.is_some() {
+            CheckMode::Dfid
+        } else {
+            CheckMode::Bfs
+        };
+        let follow =
+            fin.is_some_and(Finalizers::has_checks) && finalization::finalizers_follow(mode, end);
         let states: Vec<List<Value>> = path.iter().map(|step| step.0.clone()).collect();
         let actions: Vec<Option<Label>> = path.iter().skip(1).map(|step| step.1.clone()).collect();
         let steps = TraceSteps {
@@ -7371,7 +7591,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let shape = match (fin, partial) {
             (None, _) => None,
             (Some(fin), Some(_)) => {
-                if fin.has_alias() {
+                if fin.has_alias() && mode != CheckMode::Dfid {
                     return Err(Fault::unsupported(
                         "an ALIAS on a trace whose last state is incomplete",
                     ));
@@ -7383,7 +7603,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 None
             }
-            (Some(_), None) if initial || initial_eval_error => None,
+            // DFIDWorker.printInvariantTrace / printErrorTrace print raw states without ALIAS,
+            // while DFIDModelChecker.doInit still applies ALIAS to single-state initial violations
+            (Some(_), None) if initial || initial_eval_error || mode == CheckMode::Dfid => None,
             (Some(_), None) => {
                 let ends = match &failure {
                     TraceFailure::Deadlock(_)
@@ -7400,7 +7622,7 @@ impl<'m, 'p> Search<'m, 'p> {
             mode: if self.cont.is_some() {
                 CheckMode::Continue
             } else {
-                CheckMode::Bfs
+                mode
             },
             storage: tr::StorageMode::Exact,
             engine_states: tr::StateSource::HeldState,
@@ -7543,11 +7765,13 @@ impl<'m, 'p> Search<'m, 'p> {
             (Some(finalizing), None) => {
                 let fin = &finalizing.finalizers;
                 let finalized = if initial {
-                    let failure = InitialFailure::new(fin.has_alias(), follow);
+                    let failure =
+                        InitialFailure::new(fin.has_alias(), follow && mode != CheckMode::Dfid);
                     fin.initial(m, failure, &states[0], counts)?
                 } else {
-                    // an initial-state evaluation error or incomplete successor, where TLC's
-                    // finalizers evaluate neither ALIAS nor POSTCONDITION
+                    // an initial-state evaluation error, incomplete successor, or DFID
+                    // successor trace, where TLC's finalizers evaluate neither ALIAS nor
+                    // POSTCONDITION; DFID still prints each raw state row of the path
                     if !initial_eval_error && let Some(walk) = walk {
                         decided
                             .with_worker(pass(Some(walk), None)?)
@@ -7555,7 +7779,14 @@ impl<'m, 'p> Search<'m, 'p> {
                                 recovery("a different counterexample for the worker's walk")
                             })?;
                     }
-                    Finalized::failure(fin.not_run(), partial.map(|_| path.len() + 1))
+                    let rows = if partial.is_some() {
+                        Some(path.len() + 1)
+                    } else if mode == CheckMode::Dfid && !initial_eval_error {
+                        Some(states.len())
+                    } else {
+                        None
+                    };
+                    Finalized::failure(fin.not_run(), rows)
                 };
                 *finalizing.done.borrow_mut() = Some(finalized);
                 decided

@@ -105,7 +105,7 @@ fn check(work: &Path, name: &str, tla: &str, cfg: &str) -> Checked {
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             outside_checkout(runner.path());
             let exit = runner
-                .run(dir.path())
+                .run_with(dir.path(), &Default::default())
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let (claim, registers, seen_states) = exit.into_parts();
             assert_eq!(claim.request(), &request);
@@ -317,7 +317,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     let runner = ring_runner(work.path(), dir.path());
     let request = serde_json::to_string(runner.request()).unwrap();
     // the runner's own answer, as a passing run prints it
-    let good = runner.run(dir.path()).unwrap();
+    let good = runner.run_with(dir.path(), &Default::default()).unwrap();
     let answer = |model: &str, request: &str| {
         Command::new(runner.path())
             .env(warpspec_host::EXIT_REQUEST_ENV, request)
@@ -393,7 +393,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     let damaged = answer(runner.model(), &request);
     assert_eq!(damaged.status.code(), Some(1));
     assert_eq!(damaged.stdout, answered.stdout);
-    assert!(runner.run(dir.path()).is_err());
+    assert!(runner.run_with(dir.path(), &Default::default()).is_err());
     // the next build of the same request replaces the damaged runner
     let rebuilt = ring_runner(work.path(), dir.path());
     assert_eq!(rebuilt.path(), runner.path());
@@ -402,7 +402,11 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     assert_eq!(rebuilt.request().encoding, runner.request().encoding);
     assert_eq!(rebuilt.model(), runner.model());
     assert_eq!(
-        rebuilt.run(dir.path()).unwrap().claim().outcome(),
+        rebuilt
+            .run_with(dir.path(), &Default::default())
+            .unwrap()
+            .claim()
+            .outcome(),
         good.claim().outcome()
     );
 }
@@ -492,6 +496,7 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
             let mut dfid_small = request.clone();
             dfid_small.search = Search::Dfid {
                 bound: NonZeroU64::new(1).unwrap(),
+                max_set_size: NonZeroU64::new(1_000_000).unwrap(),
             };
             assert!(matches!(
                 rustc::prepare(&cpu, &dfid_small),
@@ -500,6 +505,7 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
             let mut dfid_ok = request.clone();
             dfid_ok.search = Search::Dfid {
                 bound: NonZeroU64::new(2).unwrap(),
+                max_set_size: NonZeroU64::new(1_000_000).unwrap(),
             };
             assert!(rustc::prepare(&cpu, &dfid_ok).is_ok());
             for bad_walk in [

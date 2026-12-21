@@ -51,115 +51,45 @@ use crate::trace::{self, ExpansionSlots, FpMap, FpSet, Target};
 /// Map a fingerprint to its discovery number for the standalone driver
 type Marks<K> = FpMap<K, usize>;
 
-struct Mark {
-    depth: usize,
-    expanded: u64,
-    done: bool,
-}
-
-/// The standalone driver carries the concrete state along each edge for its
-/// trace. The ordered driver already records states and needs only their IDs
-struct Traversal<S> {
-    bound: u64,
-    iteration: u64,
-    marks: Vec<Mark>,
-    level_start: usize,
-    pending: Vec<(usize, S)>,
-    path: Vec<S>,
-    siblings: usize,
-    all_done: bool,
-}
-
-impl<S: Copy> Traversal<S> {
-    fn new(bound: u64) -> Self {
-        Self { bound, iteration: 0, marks: vec![], level_start: 0, pending: vec![],
-            path: vec![], siblings: 0, all_done: true }
-    }
-
-    fn discover(&mut self) -> usize {
-        let id = self.marks.len();
-        self.marks.push(Mark { depth: self.path.len(), expanded: 0, done: false });
-        id
-    }
-
-    fn exhausted(&self) -> bool {
-        self.marks.len() == self.level_start
-    }
-
-    /// Each iteration discovers one new depth. Stop when it was empty or the
-    /// next behavior would exceed the requested number of states
-    fn next(&mut self, roots: &[S]) -> Option<(usize, S)> {
-        loop {
-            while let Some((id, state)) = self.pending.pop() {
-                let mark = &mut self.marks[id];
-                if mark.done || mark.expanded == self.iteration {
-                    continue;
-                }
-                mark.expanded = self.iteration;
-                self.path.truncate(mark.depth);
-                self.path.push(state);
-                self.siblings = self.pending.len();
-                self.all_done = true;
-                return Some((id, state));
-            }
-            if self.exhausted() || self.iteration + 1 >= self.bound {
-                return None;
-            }
-            self.iteration += 1;
-            self.level_start = self.marks.len();
-            self.pending.extend(roots.iter().copied().enumerate().rev());
-        }
-    }
-
-    fn successor(&mut self, id: usize, state: S) {
-        let mark = &self.marks[id];
-        self.all_done &= mark.done;
-        if !mark.done && mark.depth == self.path.len() && (mark.depth as u64) < self.iteration {
-            self.pending.push((id, state));
-        }
-    }
-
-    fn expanded(&mut self, id: usize) {
-        self.pending[self.siblings..].reverse();
-        self.marks[id].done = self.all_done;
-    }
-}
+use warpspec_abi::dfid::Traversal;
 
 /// Translate ordered row evidence into discoveries for the shared traversal
 pub(crate) struct Iterations {
     walk: Traversal<()>,
     roots: Vec<()>,
+    initial: warpspec_abi::search_counts::InitBatch,
     counts: warpspec_abi::search_counts::DfidCounts,
 }
 
 impl Iterations {
     pub(crate) fn begin(bound: std::num::NonZeroU64, roots: usize, generated: u64) -> Result<Self> {
         use warpspec_abi::search_counts::InitBatch;
-        let counts = InitBatch { size: generated, inserted: roots as u64 }.close()
+        let initial = InitBatch { size: generated, inserted: roots as u64 };
+        let counts = initial.close()
             .ok_or_else(|| color_eyre::eyre::eyre!("invalid initial vector"))?;
         let mut walk = Traversal::new(bound.get());
         for _ in 0..roots {
             walk.discover();
         }
-        Ok(Self { walk, roots: vec![(); roots], counts })
+        Ok(Self { walk, roots: vec![(); roots], initial, counts })
     }
 
     pub(crate) fn next(&mut self) -> Option<(usize, warpspec_abi::wire::claim::Visit)> {
         let (id, ()) = self.walk.next(&self.roots)?;
         Some((id, warpspec_abi::wire::claim::Visit::Iteration {
-            depth: (self.walk.path.len() as u64).try_into().expect("entered a state"),
-            limit: (self.walk.iteration + 1).try_into().expect("limits start at two"),
+            depth: (self.walk.path().len() as u64).try_into().expect("entered a state"),
+            limit: (self.walk.iteration() + 1).try_into().expect("limits start at two"),
             unchecked: 0,
         }))
     }
 
     pub(crate) fn level_start(&self) -> usize {
-        self.walk.level_start
+        self.walk.level_start()
     }
 
     pub(crate) fn expanded(&mut self, parent: usize, row: &warpspec_abi::wire::claim::Expansion) -> Result<()> {
         use warpspec_abi::wire::claim::Admission;
-        let before = self.walk.marks.len();
+        let before = self.walk.discoveries();
         for e in &row.emissions {
             let id = match e.candidate.admission {
                 Admission::New => self.walk.discover(),
@@ -170,7 +100,7 @@ impl Iterations {
             self.walk.successor(id, ());
         }
         self.walk.expanded(parent);
-        let added = self.walk.marks.len() - before;
+        let added = self.walk.discoveries() - before;
         self.counts = self.counts.credit(row.emissions.len() as u64, added as u64)
             .ok_or_else(|| color_eyre::eyre::eyre!("depth-first count overflow"))?;
         Ok(())
@@ -179,8 +109,10 @@ impl Iterations {
     pub(crate) fn finish(self) -> warpspec_abi::wire::claim::DfidExit {
         use warpspec_abi::wire::claim::{Completion, DfidExit};
         DfidExit::Finished {
-            bound: self.walk.bound.try_into().expect("a nonzero request bound"),
+            bound: self.walk.bound().try_into().expect("a nonzero request bound"),
             counts: self.counts,
+            initial: self.initial,
+            depth: self.walk.iteration() + u64::from(!self.walk.exhausted()),
             completion: if self.walk.exhausted() { Completion::Exhausted } else { Completion::BoundReached },
         }
     }
@@ -657,7 +589,7 @@ impl<P: Spec> Search<P> {
             Entry::Vacant(v) => {
                 let id = *v.insert(self.walk.discover());
                 self.tot.distinct += 1;
-                let d = self.walk.path.len();
+                let d = self.walk.path().len();
                 if self.widths.len() <= d {
                     self.widths.resize(d + 1, 0);
                 }
@@ -668,11 +600,11 @@ impl<P: Spec> Search<P> {
     }
 
     fn path(&self, last: Option<P::St>) -> Vec<P::St> {
-        self.walk.path.iter().copied().chain(last).collect()
+        self.walk.path().iter().copied().chain(last).collect()
     }
 
     fn expand(&mut self, s: P::St, id: usize, k: u32) -> Result<(), Failure<P::St>> {
-        let depth = u32::try_from(self.walk.path.len() - 1).expect("within the requested depth");
+        let depth = u32::try_from(self.walk.path().len() - 1).expect("within the requested depth");
         self.sink.clear();
         // TLC's level of `s`, which Init's states start at 1
         crate::rt::set_thread_level(Some(u64::from(depth) + 1));
@@ -883,7 +815,7 @@ impl<P: Spec> Search<P> {
         let mut iteration = 0;
         let mut steps = 0u64;
         while let Some((id, state)) = self.walk.next(&roots) {
-            let k = u32::try_from(self.walk.iteration).expect("within the requested depth");
+            let k = u32::try_from(self.walk.iteration()).expect("within the requested depth");
             if iteration != k || steps.is_multiple_of(1 << 16) {
                 self.progress(k);
                 iteration = k;

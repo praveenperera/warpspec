@@ -253,7 +253,10 @@ fn both(model: &str, search: Search) -> ExitClaim {
     assert_eq!(child.stdout, bytes);
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
-    assert_eq!(envelope.as_object().unwrap().len(), 4);
+    assert_eq!(envelope.as_object().unwrap().len(), 7);
+    assert!(envelope.get("index").is_some());
+    assert!(envelope.get("arena").is_some());
+    assert!(envelope.get("checkpoint").is_some());
     let claim =
         ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
     if matches!(claim.outcome(), SearchExit::Stopped(_)) {
@@ -353,6 +356,7 @@ fn original_init_stops_before_the_next_check() {
         "trace_initinv",
         Search::Dfid {
             bound: 3.try_into().unwrap(),
+            max_set_size: 1_000_000.try_into().unwrap(),
         },
     );
     assert!(matches!(
@@ -547,12 +551,12 @@ fn runtime_claim_records_startup_registers() {
 }
 
 #[test]
-fn family_models_without_the_ordered_walk_refuse() {
+fn family_models_without_the_ordered_walk_fault() {
     // trace_familycut predates the ordered walk, and its full walk names no family cursor
     use warpspec_abi::wire::claim::Stop;
     let run = search_model::<warpspec_host::generated::Models>("trace_familycut", 3);
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
-    assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing original build evidence"), "{stop:?}");
+    assert!(matches!(&stop.reason, Stop::Internal { message } if message.as_str() == "missing original build evidence"), "{stop:?}");
 }
 
 #[test]
@@ -703,7 +707,7 @@ fn parallel_parents_without_an_ordered_walk_report_missing_evidence() {
     let storage = warpspec_host::Storage { workers: Some(2.try_into().unwrap()), ..Default::default() };
     let run = Models::with("missing_walk", ClaimSearch { model: "missing_walk", request: &request, storage: &storage }).unwrap().unwrap();
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
-    assert!(matches!(&stop.reason, Stop::Refusal { reason } if reason.as_str() == "missing original build evidence"), "{stop:?}");
+    assert!(matches!(&stop.reason, Stop::Internal { message } if message.as_str() == "missing original build evidence"), "{stop:?}");
     assert_eq!(run.claim().unverified_totals(), ClosingTotals::Unavailable);
 }
 
@@ -723,7 +727,10 @@ fn depth_limits_on_branching_models_match_tlc() {
             words: 1.try_into().unwrap(),
             deadlock: true,
             liveness: false,
-            search: Search::Dfid { bound: depth.try_into().unwrap() },
+            search: Search::Dfid {
+                bound: depth.try_into().unwrap(),
+                max_set_size: 1_000_000.try_into().unwrap(),
+            },
         };
         let exit = Builtins::with(model, ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap();
         let claim = exit.claim();

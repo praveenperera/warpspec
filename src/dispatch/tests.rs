@@ -43,12 +43,15 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
             for engine in [Engine::Jit, Engine::Rustc] {
                 let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &package)?;
                 let exit = match engine {
-                    Engine::Jit => JitRun::new(&package, &request).unwrap().search().unwrap(),
+                    Engine::Jit => JitRun::new(&package, &request)
+                        .unwrap()
+                        .search_with(&Default::default())
+                        .unwrap(),
                     Engine::Rustc => rustc::prepare(&package, &request)
                         .unwrap()
                         .build(dir.path())
                         .unwrap()
-                        .run(dir.path())
+                        .run_with(dir.path(), &Default::default())
                         .unwrap(),
                 };
                 // the temporary set now fits, so use the real violation history to test
@@ -125,7 +128,7 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         };
         assert!(matches!(
             claim_decline(engine, &capacity),
-            Ok(Retry::Limit(_))
+            Err(Stop::Limit(_))
         ));
     }
     assert!(matches!(Run::from(JitError::Probe), Run::Failed(_)));

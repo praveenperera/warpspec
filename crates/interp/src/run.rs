@@ -500,6 +500,16 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.startup_output().prints.clone()
     }
 
+    /// Whether the configured search checks deadlocks
+    pub fn checks_deadlock(&self) -> bool {
+        self.prog.check_deadlock
+    }
+
+    /// Whether startup selected a temporal graph
+    pub fn has_liveness(&self) -> bool {
+        self.phase.started.plan.is_some()
+    }
+
     /// Whether TLC's message stream needs the original runtime during search
     ///
     /// A compiled claim has no temporal transcript or ordered effects. The JVM property
@@ -569,7 +579,32 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// TLC's search from where startup ended, on the run's own machine
     pub fn search(self) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.complete(SearchInput::Full)
+        match self.prog.dfid {
+            Some(depth) => {
+                self.admit_dfid()?;
+                self.complete(SearchInput::Dfid(depth))
+            }
+            None => self.complete(SearchInput::Full),
+        }
+    }
+
+    /// Reject DFID requests that cannot run (liveness or invalid depth); colliding VIEWs are
+    /// refused only when distinct states actually merge
+    pub fn admit_dfid(&self) -> Result<(), Stop> {
+        let Some(depth) = self.prog.dfid else {
+            return Ok(());
+        };
+        if self.has_liveness() {
+            return Err(Stop::Unsupported(
+                "--dfid does not check temporal properties; rerun with --skip-liveness".into(),
+            ));
+        }
+        if depth.get() < 2 {
+            return Err(Stop::Unsupported(
+                "DFID needs a depth of at least two states".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Check initial states whose invariants depend on Init's register writes in order
@@ -646,6 +681,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             SearchInput::Compiled(BoundEvidence::Witness(w)) => {
                 run(*self.phase.started, finalizing, SearchInput::Compiled(w))
             }
+            SearchInput::Dfid(depth) => {
+                run(*self.phase.started, finalizing, SearchInput::Dfid(depth))
+            }
             SearchInput::Full => run(*self.phase.started, finalizing, SearchInput::Full),
             SearchInput::InitialOnly(why) => run(
                 *self.phase.started,
@@ -714,6 +752,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.request_with(input, Some(model))
     }
 
+    /// Configured TLC `-maxSetSize` bound for this run
+    pub fn max_set_size(&self) -> u64 {
+        self.prog.max_set_size
+    }
+
     fn request_with(
         &self,
         input: &BoundInput<'run, '_>,
@@ -748,7 +791,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             words: NonZeroU64::new(words).ok_or_else(|| self.rejected())?,
             deadlock: self.prog.check_deadlock,
             liveness: self.phase.started.plan.is_some(),
-            search: if self.prog.continue_search {
+            search: if let Some(depth) = self.prog.dfid {
+                claim::Search::Dfid {
+                    bound: depth.into(),
+                    max_set_size: NonZeroU64::new(self.prog.max_set_size)
+                        .ok_or_else(|| self.rejected())?,
+                }
+            } else if self.prog.continue_search {
                 claim::Search::Continue
             } else {
                 claim::Search::Bfs

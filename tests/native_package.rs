@@ -122,7 +122,9 @@ fn settle(name: &str, tla: &str, cfg: &str) -> Result<Settled, Unsettled> {
             let bound = ready.bind_input(&input).unwrap();
 
             let request = ready.packed_request(&bound, &package)?;
-            let exit = match JitRun::new(&package, &request).and_then(|run| run.search()) {
+            let exit = match JitRun::new(&package, &request)
+                .and_then(|run| run.search_with(&Default::default()))
+            {
                 Ok(exit) => exit,
                 Err(JitError::Refused(refusal)) => return Ok(Err(Unsettled::Refused(refusal))),
                 Err(e) => panic!("{name}: {e}"),
@@ -329,6 +331,7 @@ fn mismatched_request_checks_and_search_modes_are_refused_before_compile() {
     let mut dfid_small = base.clone();
     dfid_small.search = Search::Dfid {
         bound: NonZeroU64::new(1).unwrap(),
+        max_set_size: NonZeroU64::new(1_000_000).unwrap(),
     };
     assert!(matches!(
         JitRun::new(&cut, &dfid_small),

@@ -1379,7 +1379,7 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 1;
+pub const HOST_VERSION: u64 = 2;
 
 /// Register evidence at the original stop, before any diagnostic evaluation
 #[derive(Debug, PartialEq, Eq)]
@@ -1408,6 +1408,7 @@ pub enum SeenStates {
 /// Host evidence, never a user report
 #[derive(Debug, PartialEq)]
 pub struct HostExit {
+    index: Option<warpspec_abi::wire::VisitedIndex>,
     /// Search facts admitted by the shared ABI
     claim: warpspec_abi::wire::claim::ExitClaim,
     /// Original register contents
@@ -1453,6 +1454,15 @@ fn recorded_discoveries(outcome: &warpspec_abi::wire::claim::SearchExit) -> Opti
 }
 
 impl HostExit {
+    /// Attach diagnostic index information without changing the admitted search facts
+    pub fn with_index(mut self, index: Option<warpspec_abi::wire::VisitedIndex>) -> Self {
+        self.index = index;
+        self
+    }
+
+    /// Last visited index, when the host completed a search
+    pub fn index(&self) -> Option<warpspec_abi::wire::VisitedIndex> { self.index }
+
     /// Search facts admitted by the shared ABI
     pub fn claim(&self) -> &warpspec_abi::wire::claim::ExitClaim { &self.claim }
 
@@ -1516,6 +1526,7 @@ impl HostExit {
             }
         }
         Ok(Self {
+            index: None,
             claim,
             registers,
             seen_states,
@@ -1558,7 +1569,7 @@ impl HostExit {
             SeenStates::Unavailable {} => json!({"kind":"unavailable"}),
         };
         Ok(serde_json::to_vec(
-            &json!({"version":HOST_VERSION,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states,"arena":self.arena,"checkpoint":self.checkpoint}),
+            &json!({"version":HOST_VERSION,"index":self.index,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states,"arena":self.arena,"checkpoint":self.checkpoint}),
         )?)
     }
 }

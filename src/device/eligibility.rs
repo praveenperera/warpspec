@@ -1,5 +1,5 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{BOUNDED_REASON, Path, execute};
+use super::{Path, Plan, execute};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, cpu_blocker, run_package,
@@ -159,18 +159,18 @@ fn settle_attempt<S, T>(
 pub(super) fn dispatch(
     ready: ReadyRun<'_, LiveEffects>,
     selection: Selection,
-    bounded: bool,
+    plan: &Plan,
     opts: CompileOptions,
     cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     let (cuda, fallback_cpu, forced) = match selection {
-        Selection::Cpu(cpu) => return execute(ready, cpu, bounded, opts, cache, output),
+        Selection::Cpu(cpu) => return execute(ready, cpu, plan, opts, cache, output),
         // an explicit non-auto --cpu-backend selects that CPU engine directly
         Selection::Automatic {
             cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
             ..
-        } => return execute(ready, cpu, bounded, opts, cache, output),
+        } => return execute(ready, cpu, plan, opts, cache, output),
         Selection::Automatic {
             cpu: Cpu::Auto,
             cuda,
@@ -178,28 +178,38 @@ pub(super) fn dispatch(
         Selection::Gpu { cuda } => (cuda, Cpu::Auto, true),
     };
     let backend = platform(cuda);
-    let outcome = match (backend, cuda) {
-        (_, Some(CudaBackend::Oxide)) => Attempt::Declined(
-            cpu_blocker(Kind::Mode, "unsupported CUDA compiler: oxide")
-                .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"),
-        ),
-        (Platform::Metal, _) => attempt(&ready, Backend::Metal, bounded, opts, cache, output),
-        (Platform::Cuda, Some(CudaBackend::Nvrtc)) => attempt(
-            &ready,
-            Backend::Cuda(CudaCompiler::Nvrtc),
-            bounded,
-            opts,
-            cache,
-            output,
-        ),
-        (Platform::Cuda, _) => attempt(
-            &ready,
-            Backend::Cuda(CudaCompiler::DirectPtx),
-            bounded,
-            opts,
-            cache,
-            output,
-        ),
+    let outcome = if let Some(flag) = plan.cpu_option {
+        Attempt::Declined(
+            cpu_blocker(Kind::Mode, format!("{flag} requires a CPU search"))
+                .about(SubjectKind::Flag, flag),
+        )
+    } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
+        Attempt::Declined(
+            cpu_blocker(Kind::Mode, "GPU liveness graphs cannot spill")
+                .about(SubjectKind::Env, "WARPSPEC_LIVE_SPILL_RAM"),
+        )
+    } else {
+        match (backend, cuda) {
+            (_, Some(CudaBackend::Oxide)) => Attempt::Declined(
+                cpu_blocker(Kind::Mode, "unsupported CUDA compiler: oxide")
+                    .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"),
+            ),
+            (Platform::Metal, _) => attempt(&ready, Backend::Metal, opts, cache, output),
+            (Platform::Cuda, Some(CudaBackend::Nvrtc)) => attempt(
+                &ready,
+                Backend::Cuda(CudaCompiler::Nvrtc),
+                opts,
+                cache,
+                output,
+            ),
+            (Platform::Cuda, _) => attempt(
+                &ready,
+                Backend::Cuda(CudaCompiler::DirectPtx),
+                opts,
+                cache,
+                output,
+            ),
+        }
     };
     settle_attempt(
         outcome,
@@ -211,7 +221,7 @@ pub(super) fn dispatch(
             let (run, verified) = ready.accept_claim(claim)?;
             Ok(report::Completion::finished(run.finish(verified)?))
         },
-        |ready, output| execute(ready, fallback_cpu, bounded, opts, cache, output),
+        |ready, output| execute(ready, fallback_cpu, plan, opts, cache, output),
     )
 }
 
@@ -321,14 +331,10 @@ fn constraint_names(
 fn attempt<'a>(
     ready: &ReadyRun<'a, LiveEffects>,
     target: Backend,
-    bounded: bool,
     opts: CompileOptions,
     cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
 ) -> Attempt<BoundClaim<'a>> {
-    if bounded {
-        return Attempt::Declined(cpu_blocker(Kind::Mode, BOUNDED_REASON));
-    }
     let snapshot = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => return Attempt::Declined(unsupported(e)),
@@ -664,7 +670,7 @@ mod tests {
                                 execute(
                                     ready,
                                     Cpu::Auto,
-                                    false,
+                                    &Plan::default(),
                                     CompileOptions::default(),
                                     None,
                                     output,

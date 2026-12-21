@@ -83,6 +83,7 @@ pub(crate) struct Printer {
     stream: Stream,
     user: UserLog,
     workers: u32,
+    dfid: Option<u32>,
     warn: bool,
     warnings: Vec<(String, &'static str)>,
     started: Instant,
@@ -105,6 +106,10 @@ impl Printer {
             stream,
             user: user.map_or(UserLog::Console, UserLog::Named),
             workers: opts.workers,
+            dfid: match request.mode {
+                crate::request::Mode::Dfid(n) => Some(n.get()),
+                _ => None,
+            },
             warn,
             warnings,
             started: Instant::now(),
@@ -145,6 +150,14 @@ impl Printer {
     }
     fn opening(&self) {
         let s = self.stream;
+        if self.dfid.is_some() {
+            s.emit(
+                2271,
+                0,
+                "Running depth-first search Model-Checking with 1 worker on the CPU.",
+            );
+            return;
+        }
         let n = self.workers;
         let plural = if n == 1 { "" } else { "s" };
         s.emit(
@@ -322,7 +335,14 @@ impl Printer {
         self.prints(prepared.startup.constants);
         self.warnings(messages);
         self.prints(prepared.startup.assumptions);
-        s.events(prepared.events, Some(self));
+        let dfid = self.dfid.map(|bound| DfidEvents {
+            bounded: resolved
+                .stats
+                .as_ref()
+                .is_some_and(|t| t.depth.saturating_add(1) >= u64::from(bound)),
+            bare_states: matches!(a.verdict(), Verdict::Deadlock | Verdict::NextError { .. }),
+        });
+        s.events(prepared.events, Some(self), dfid);
         self.finish(resolved.code)
     }
 
@@ -380,6 +400,12 @@ impl Display for TranscriptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Cannot render the TLC transcript: {self:?}")
     }
+}
+
+#[derive(Clone, Copy)]
+struct DfidEvents {
+    bounded: bool,
+    bare_states: bool,
 }
 
 enum Event<'a> {
@@ -1014,7 +1040,7 @@ pub(crate) fn check_trace<'a>(resolved: &'a Resolved<'_>) -> Result<impl FnOnce(
         out.emit(1000, 1, why);
     }
     Ok(move || {
-        Stream(false).events(out.events, None);
+        Stream(false).events(out.events, None, None);
         if let Some(stats) = &resolved.stats {
             println!("{}", totals(stats));
         }
@@ -1022,10 +1048,14 @@ pub(crate) fn check_trace<'a>(resolved: &'a Resolved<'_>) -> Result<impl FnOnce(
 }
 
 impl Stream {
-    fn events(self, events: Vec<Event<'_>>, printer: Option<&Printer>) {
+    fn events(self, events: Vec<Event<'_>>, printer: Option<&Printer>, dfid: Option<DfidEvents>) {
         let s = self;
+        let bounded = dfid.is_some_and(|d| d.bounded);
+        let bare_states = dfid.is_some_and(|d| d.bare_states);
         for event in events {
             match event {
+                Event::Frame(2189, ..) if dfid.is_some() => {}
+                Event::Frame(2193, ..) if bounded => {}
                 Event::Frame(id, class, text) => s.emit(id, class, text),
                 Event::Nested {
                     id,
@@ -1044,9 +1074,20 @@ impl Stream {
                     Some(p) => p.prints(std::slice::from_ref(values)),
                     None => println!("{}", print_text(values)),
                 },
+                Event::Init(count) if dfid.is_some() => s.emit(
+                    2208,
+                    0,
+                    format_args!(
+                        "Finished computing initial states: {} states generated, with {} of them distinct.",
+                        count.generated, count.distinct
+                    ),
+                ),
                 Event::Init(count) => s.init(count),
                 Event::Live(stats) => s.live(stats),
                 Event::LiveDone => s.live_done(),
+                Event::Row(row) if bare_states => {
+                    s.emit(2216, 4, format_args!("{}:\n{}\n", row.number, row.variables))
+                }
                 Event::Row(row) => s.state(&row, printer.is_some()),
                 Event::Stutter(n, warn) => {
                     s.emit(2218, 4, format_args!("{n}: Stuttering"));
@@ -1064,6 +1105,17 @@ impl Stream {
                 ),
                 Event::CloseLoop { target, action } => {
                     println!("Back to state {target}: <{action}>\n")
+                }
+                Event::Summary(stats) if dfid.is_some() => {
+                    s.emit(2206, 0, "");
+                    s.emit(
+                        2204,
+                        0,
+                        format_args!(
+                            "{} states generated, {} distinct states found.",
+                            stats.generated, stats.distinct
+                        ),
+                    );
                 }
                 Event::Summary(stats) => {
                     if s.0 {

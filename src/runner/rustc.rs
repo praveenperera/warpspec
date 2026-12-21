@@ -292,12 +292,6 @@ impl Runner {
         &self.model
     }
 
-    /// Runs the request in `cwd` and admits the child's evidence: a child that fails is
-    /// refused whatever it printed, and neither of its streams reaches this process's
-    pub fn run(&self, cwd: &Path) -> Result<HostExit> {
-        self.run_with(cwd, &super::storage::Storage::default())
-    }
-
     /// Run the compiled table with the requested host storage limits
     pub fn run_with(&self, cwd: &Path, storage: &super::storage::Storage) -> Result<HostExit> {
         let mut cmd = Command::new(&self.exe);

@@ -96,6 +96,7 @@ fn object<'de, D: Deserializer<'de>, T: Wire<'de>>(d: D) -> std::result::Result<
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
+    index: Option<warpspec_abi::wire::VisitedIndex>,
     version: u64,
     claim: String,
     #[serde(deserialize_with = "object")]
@@ -117,7 +118,8 @@ pub fn receive(expected: &Request, bytes: &[u8]) -> Result<HostExit> {
     let claim = ExitClaim::decode(envelope.claim.as_bytes(), expected)?;
     Ok(
         HostExit::admit(claim, envelope.registers, envelope.seen_states)?
-            .with_state(envelope.arena, envelope.checkpoint),
+            .with_state(envelope.arena, envelope.checkpoint)
+            .with_index(envelope.index),
     )
 }
 

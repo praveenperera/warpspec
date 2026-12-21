@@ -145,6 +145,8 @@ pub(crate) enum Sink<'s> {
     Succ(&'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>),
     /// Finish the matching action without entering another action during TLC recovery
     Recovery(&'s std::cell::Cell<Option<u64>>, &'s mut RecoveryVisit<'s>),
+    /// Collect one full StateVec (including partial states) before checking any successor
+    Batch(&'s mut RecoveryVisit<'s>),
     /// Each ENABLED witness: the successor as far as the action assigned it, which TLC's
     /// `enabled` takes whatever it left unassigned
     Witness(&'s mut dyn FnMut(St<'_>) -> R<bool>),
@@ -353,7 +355,7 @@ fn enumerate_actions(
     index: Option<usize>,
 ) -> Result<u64, NextFault> {
     // only the search's own enumeration asks the CONSTRAINT as it builds a successor
-    let batched = matches!(sink, Sink::Recovery(..)) || index.is_some();
+    let batched = matches!(sink, Sink::Recovery(..) | Sink::Batch(..)) || index.is_some();
     let mut e = Enum {
         m,
         s: St::Full(s),
@@ -970,7 +972,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 return Ok(true);
             }
             // Tool.getState collects the action even when the worker rejected a partial state
-            Sink::Recovery(_, emit) => {
+            Sink::Recovery(_, emit) | Sink::Batch(emit) => {
                 return self
                     .m
                     .with_levels(self.outer_level, None, || emit(self.next, act));

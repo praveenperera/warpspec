@@ -3,16 +3,21 @@ use crate::{
     report,
     request::{Backend, Cpu, Features, Mode, Request, Table},
     runner::{
+        dfid,
         jit::{JitError, JitRun},
         rustc,
+        storage::{self, Memory, Storage, Table as Keys},
     },
 };
-use std::process::ExitCode;
+use std::{
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    process::ExitCode,
+};
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim::{
-    BfsExit, Check, Discovery, ExitClaim, ExpansionExit, ExpansionFault, InitExit, InitFault,
-    InitialCheck, Predicate, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
+    BfsExit, Check, DfidExit, Discovery, ExitClaim, ExpansionExit, ExpansionFault, InitExit,
+    InitFault, InitialCheck, Predicate, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
     SuccessorCheck,
 };
 use warpspec_gen::pipeline::{
@@ -30,7 +35,7 @@ pub(crate) use effects::CheckEffects;
 
 enum Refusal {
     Search(&'static str),
-    Storage(&'static str),
+    Storage(String),
     Feature(&'static str),
 }
 
@@ -38,7 +43,7 @@ impl Refusal {
     fn stop(self, tlc: bool) -> Stop {
         let (kind, flag) = match self {
             Self::Search(f) => ("search mode", f),
-            Self::Storage(f) => ("storage mode", f),
+            Self::Storage(why) => return Stop::Unsupported(why),
             Self::Feature(f) => ("option", f),
         };
         let flag = if tlc {
@@ -56,15 +61,41 @@ impl Refusal {
     }
 }
 
+#[derive(Default)]
 struct Plan {
-    slots: Option<u64>,
+    storage: Storage,
+    depth: Option<NonZeroU32>,
+    live_spill_ram: Option<u64>,
+    cpu_option: Option<&'static str>,
+}
+
+impl Plan {
+    fn interpreter(&self, decline: Option<&str>) -> Result<(), Stop> {
+        if matches!(self.storage.table, Keys::Compact(_))
+            || self.storage.spill.is_some()
+            || self.storage.frontier.is_some()
+        {
+            let reason =
+                "compact tables, spill budgets and fixed frontiers require a compiled CPU search";
+            return Err(Stop::Unsupported(match decline {
+                Some(why) => format!("{reason}. Compilation stopped because {why}"),
+                None => reason.into(),
+            }));
+        }
+        Ok(())
+    }
 }
 
 fn preflight(r: &Request) -> Result<Plan, Refusal> {
-    match &r.mode {
-        Mode::Bfs => (),
+    let depth = match &r.mode {
+        Mode::Bfs => None,
         Mode::Continue => return Err(Refusal::Search("--continue")),
-        Mode::Dfid(_) => return Err(Refusal::Search("--dfid")),
+        Mode::Dfid(n) if n.get() < 2 => {
+            return Err(Refusal::Storage(
+                "DFID needs a depth of at least two states".into(),
+            ));
+        }
+        Mode::Dfid(n) => Some(*n),
         Mode::Walk(w) => {
             return Err(Refusal::Search(if w.generate {
                 "--generate"
@@ -72,18 +103,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
                 "--simulate"
             }));
         }
-    }
-    let slots = match r.storage.table {
-        Table::Growing => None,
-        Table::Fixed(n) => Some(n),
-        Table::Compact { .. } => return Err(Refusal::Storage("--compact")),
     };
-    if r.storage.spill.is_some() {
-        return Err(Refusal::Storage("--spill"));
-    }
-    if r.storage.live_spill_ram.is_some() {
-        return Err(Refusal::Storage("WARPSPEC_LIVE_SPILL_RAM"));
-    }
     let Features {
         install_nvrtc,
         fp128,
@@ -91,9 +111,9 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         frontier,
         gpu_device,
         auto_ram,
-        checkpoint: _,
-        checkpoint_interval: _,
-        recover: _,
+        checkpoint,
+        checkpoint_interval,
+        recover,
         trace_limit,
         dump_dot,
         dump_states,
@@ -109,10 +129,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         (*build_only, "--build-only"),
         (*install_nvrtc, "--install-nvrtc"),
         (gpu_device.is_some(), "--gpu-device"),
-        (frontier.is_some(), "--frontier"),
-        (*fp128, "--fp128"),
-        (*no_dense_bitmap, "--no-dense-bitmap"),
-        (auto_ram.is_some(), "--auto-ram"),
         (trace_limit.is_some(), "--trace-limit"),
         (dump_dot.is_some(), "--dump-dot"),
         (dump_states.is_some(), "--dump-states"),
@@ -125,10 +141,86 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             return Err(Refusal::Feature(flag));
         }
     }
-    Ok(Plan { slots })
+    let plain = if *fp128 {
+        Keys::Wide
+    } else if *no_dense_bitmap {
+        Keys::Exact
+    } else {
+        Keys::Automatic
+    };
+    let (table, slots) = match r.storage.table {
+        Table::Compact {
+            buckets,
+            level_slots,
+        } => (Keys::Compact(buckets), level_slots),
+        Table::Fixed(n) => (plain, Some(n)),
+        Table::Growing => (plain, None),
+    };
+    let memory = match (&r.storage.spill, auto_ram) {
+        (None, None) => Memory::Automatic,
+        (None, Some(bytes)) => Memory::AutoRam(*bytes),
+        (Some(spill), None) => Memory::Spill {
+            dir: spill.dir.clone(),
+            ram: spill.ram,
+        },
+        (Some(_), Some(_)) => {
+            return Err(Refusal::Storage("--auto-ram conflicts with --spill".into()));
+        }
+    };
+    let workers = if depth.is_some() {
+        1
+    } else {
+        r.options.workers
+    };
+    let cpu_option = if depth.is_some() {
+        Some("--dfid")
+    } else if matches!(memory, Memory::AutoRam(_)) {
+        Some("--auto-ram")
+    } else if matches!(memory, Memory::Spill { .. }) {
+        Some("--spill")
+    } else {
+        match table {
+            Keys::Compact(_) => Some("--compact"),
+            Keys::Wide => Some("--fp128"),
+            Keys::Exact => Some("--no-dense-bitmap"),
+            Keys::Automatic if frontier.is_some() => Some("--frontier"),
+            Keys::Automatic if slots.is_some() => Some("--slots"),
+            Keys::Automatic if workers > 1 => Some("--threads"),
+            Keys::Automatic => None,
+        }
+    };
+    let checkpoint = warpspec_host::CheckpointArgs {
+        checkpoint: checkpoint.clone(),
+        recover: recover.clone(),
+        checkpoint_interval: *checkpoint_interval,
+    };
+    if let Err(err) = checkpoint.validate() {
+        return Err(Refusal::Storage(err.to_string()));
+    }
+    if depth.is_some() && checkpoint.active() {
+        return Err(Refusal::Storage(
+            "checkpoint recovery is not supported with --dfid".into(),
+        ));
+    }
+    let storage = storage::policy(
+        Storage {
+            table,
+            slots: slots.and_then(NonZeroU64::new),
+            frontier: frontier.and_then(NonZeroU64::new),
+            workers: NonZeroUsize::new(workers as usize),
+            spill: None,
+            checkpoint,
+        },
+        memory,
+    )
+    .map_err(|e| Refusal::Storage(e.to_string()))?;
+    Ok(Plan {
+        storage,
+        depth,
+        live_spill_ram: r.storage.live_spill_ram,
+        cpu_option,
+    })
 }
-
-pub(super) const BOUNDED_REASON: &str = "fixed table capacity or parallel search";
 
 pub(crate) fn check(r: Request) -> ExitCode {
     let output = report::Output::new(&r);
@@ -143,9 +235,6 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Err(e) => return output.replaced(&e),
     };
     let mut startup_prints = vec![];
-    if let Err(err) = output.storage.checkpoint.validate() {
-        return output.stop(Stop::Unsupported(err.to_string()));
-    }
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
@@ -161,8 +250,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     {
         return code;
     }
-    r.options.slots = plan.slots;
-    let bounded = r.options.slots.is_some() || r.options.workers > 1;
+    r.options.slots = plan.storage.slots.map(NonZeroU64::get);
+    r.options.dfid = plan.depth;
+    if plan.depth.is_some() {
+        r.options.workers = 1;
+    }
     let cache = match crate::cache::Store::for_check(&r, &pinned) {
         Ok(cache) => cache,
         Err(e) => return output.stop(Stop::Fault(e.to_string())),
@@ -196,11 +288,33 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             }
             StartupOutcome::Ready(ready) => {
                 startup_prints = ready.startup_prints();
-                // the TLC protocol needs the run's own events, not just a compiled verdict
-                if output.tlc.is_some() && ready.needs_tlc_runtime() {
-                    return interpret(ready, None, &mut output);
+                output.dfid = plan.depth.map(|bound| report::Dfid {
+                    bound,
+                    deadlock: ready.checks_deadlock(),
+                });
+                if !matches!(r.backend, Backend::Gpu { .. }) {
+                    if plan.depth.is_some() {
+                        if ready.has_liveness() {
+                            output.hint =
+                                Some("Use --skip-liveness to check only safety properties");
+                        }
+                        ready.admit_dfid()?;
+                    }
+                    if ready.has_liveness() && plan.live_spill_ram.is_some() {
+                        return Err(Stop::Unsupported(
+                            "WARPSPEC_LIVE_SPILL_RAM requires a spillable liveness graph".into(),
+                        ));
+                    }
                 }
-                if output.storage.checkpoint.active() {
+                // the TLC protocol needs the run's own events, not just a compiled verdict
+                if output.tlc.is_some()
+                    && ready.needs_tlc_runtime()
+                    && (plan.depth.is_none()
+                        || matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp)))
+                {
+                    return interpret(ready, &plan, None, &mut output);
+                }
+                if plan.storage.checkpoint.active() {
                     let cpu = match r.backend {
                         Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu,
                         Backend::Gpu { cuda } => {
@@ -211,12 +325,12 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                             ));
                         }
                     };
-                    return execute(ready, cpu, bounded, r.compile, cache.as_ref(), &mut output);
+                    return execute(ready, cpu, &plan, r.compile, cache.as_ref(), &mut output);
                 }
                 eligibility::dispatch(
                     ready,
                     r.backend,
-                    bounded,
+                    &plan,
                     r.compile,
                     cache.as_ref(),
                     &mut output,
@@ -254,14 +368,16 @@ pub(crate) enum Path {
 
 fn interpret(
     ready: ReadyRun<'_, LiveEffects>,
+    plan: &Plan,
     why: Option<String>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    if output.storage.checkpoint.active() {
+    if plan.storage.checkpoint.active() {
         return Err(Stop::Unsupported(why.unwrap_or_else(|| {
             "checkpoint recovery requires a compiled CPU search".into()
         })));
     }
+    plan.interpreter(why.as_deref())?;
     output.start(why.map_or(Path::Interpreter, Path::Fallback));
     let (run, exit) = ready.search()?;
     Ok(report::Completion::finished(run.finish(exit)?))
@@ -285,6 +401,7 @@ impl Policy {
     fn decline(
         &self,
         ready: ReadyRun<'_, LiveEffects>,
+        plan: &Plan,
         reason: Retry,
         output: &mut report::Output,
     ) -> Result<report::Completion, Stop> {
@@ -293,7 +410,7 @@ impl Policy {
             Retry::Limit(why) => Stop::Limit(why),
         };
         if self.permits_fallback() {
-            return interpret(ready, Some(reason.message().into_owned()), output);
+            return interpret(ready, plan, Some(reason.message().into_owned()), output);
         }
         Err(reason)
     }
@@ -311,28 +428,30 @@ fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
     match reason {
         ClaimStop::Internal { message } => Err(Stop::Fault(message.as_str().into())),
         ClaimStop::Refusal { .. } => Ok(Retry::Unsupported(why)),
-        ClaimStop::Capacity { .. } | ClaimStop::Encoding { .. } => Ok(Retry::Limit(why)),
+        ClaimStop::Capacity { limit } => Err(Stop::Limit(format!(
+            "search capacity exhausted: {}",
+            limit.as_wire()
+        ))),
+        ClaimStop::Encoding { .. } => Ok(Retry::Limit(why)),
     }
 }
 
 fn execute(
     ready: ReadyRun<'_, LiveEffects>,
     cpu: Cpu,
-    bounded: bool,
+    plan: &Plan,
     opts: CompileOptions,
     cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     let policy = match cpu {
-        Cpu::Interp => return interpret(ready, None, output),
+        Cpu::Interp => return interpret(ready, plan, None, output),
         Cpu::Auto => Policy::PreferJit,
         Cpu::Jit => Policy::Require(Engine::Jit),
         Cpu::Rustc => Policy::Require(Engine::Rustc),
     };
-    let fallback = |ready, why, output| policy.decline(ready, Retry::Unsupported(why), output);
-    if bounded {
-        return fallback(ready, BOUNDED_REASON.into(), output);
-    }
+    let fallback =
+        |ready, why, output| policy.decline(ready, plan, Retry::Unsupported(why), output);
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
@@ -350,7 +469,7 @@ fn execute(
         Err(error) => match lower_decline(error)? {
             // no state exists for a runner; let the original Init walk report its exact fault
             DeclineReason::InitialEvaluation => {
-                return interpret(ready, None, output);
+                return interpret(ready, plan, None, output);
             }
             DeclineReason::Encoding { name, limit } => {
                 return Ok(report::Completion::Encoding { name, limit });
@@ -359,7 +478,7 @@ fn execute(
                 let why = d.to_string();
                 return match limit {
                     GenerationLimit::Automatic(_) => {
-                        policy.decline(ready, Retry::Limit(why), output)
+                        policy.decline(ready, plan, Retry::Limit(why), output)
                     }
                     GenerationLimit::Requested(_) => Err(Stop::Limit(why)),
                 };
@@ -390,20 +509,33 @@ fn execute(
         .bind_input(&input)
         .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
     let request = ready.packed_request(&bound, &package)?;
+    let request = match plan.depth {
+        Some(depth) => dfid::request(request, depth, ready.max_set_size())
+            .map_err(|e| Stop::Unsupported(e.to_string()))?,
+        None => request,
+    };
     let engine = match policy {
         Policy::PreferJit => Engine::Jit,
         Policy::Require(engine) => engine,
     };
     let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
     // a package or request the runner refuses never ran any of the model's code
-    let mut exit = match run(engine, &package, &request, cache, keyed.as_ref(), output) {
+    let mut exit = match run(
+        engine,
+        &package,
+        &request,
+        &plan.storage,
+        cache,
+        keyed.as_ref(),
+        output,
+    ) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return fallback(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
     output.checkpoint = exit.checkpoint().cloned();
     if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
-        if !output.storage.checkpoint.active() || output.checkpoint.is_none() {
+        if !plan.storage.checkpoint.active() || output.checkpoint.is_none() {
             return Err(Stop::Fault("missing checkpoint evidence".into()));
         }
         return Ok(report::Completion::Paused);
@@ -414,15 +546,22 @@ fn execute(
             .map_err(Stop::Fault)?;
         output.handles = uses_intern;
     }
+    let index = exit.index();
     let (claim, registers, seen_states) = exit.into_parts();
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        return policy.decline(ready, claim_decline(engine, &stop.reason)?, output);
+        let reason = claim_decline(engine, &stop.reason)?;
+        return policy.decline(ready, plan, reason, output);
     }
     if let Some((which, path)) = invariant_overflow(&claim, &package)? {
         if policy.permits_fallback() {
             return fallback(ready, "invariant encoding overflow".into(), output);
+        }
+        if matches!(claim.outcome(), SearchExit::Dfid(_)) {
+            return Err(Stop::Limit(
+                "invariant encoding overflow during DFID".into(),
+            ));
         }
         return report::overflow(&package, which, path, stats_at(&claim)?);
     }
@@ -467,6 +606,7 @@ fn execute(
     };
     let bound = ready.bind_packed_claim(&bound, &package, claim, registers, seen)?;
     let (run, verified) = ready.accept_claim(bound)?;
+    output.index = index;
     Ok(report::Completion::finished(run.finish(verified)?))
 }
 
@@ -513,6 +653,7 @@ fn run(
     engine: Engine,
     package: &CompiledPackage,
     request: &ClaimRequest,
+    storage: &Storage,
     cache: Option<&crate::cache::Store>,
     keyed: Option<&crate::cache::Keyed<'_>>,
     output: &mut report::Output,
@@ -528,7 +669,7 @@ fn run(
             let jit = JitRun::with_image(package, request, image).map_err(Run::from)?;
             output.start(Path::Compiled(engine));
             let exit = jit
-                .search_with(&output.storage)
+                .search_with(storage)
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))?;
             output.cached(used);
             Ok(exit)
@@ -541,10 +682,7 @@ fn run(
             let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
             if let Some(keyed) = keyed.filter(|k| k.keeps_runners()) {
                 let held = keyed.runner(&source).map_err(failed)?;
-                let exit = held
-                    .runner
-                    .run_with(&cwd, &output.storage)
-                    .map_err(failed)?;
+                let exit = held.runner.run_with(&cwd, storage).map_err(failed)?;
                 output.cached(Some(held.code.clone()));
                 return Ok(exit);
             }
@@ -561,7 +699,7 @@ fn run(
                     Ok(exe)
                 })
                 .map_err(failed)?;
-            runner.run_with(&cwd, &output.storage).map_err(failed)
+            runner.run_with(&cwd, storage).map_err(failed)
         }
     }
 }
@@ -573,8 +711,16 @@ fn invariant_overflow<'c>(
     package: &CompiledPackage,
 ) -> Result<Option<(&'c Check, report::OverflowPath<'c>)>, Stop> {
     let broken = || Stop::Fault("a malformed encoding overflow claim".into());
-    match claim.outcome() {
-        SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+    let outcome = match claim.outcome() {
+        SearchExit::Bfs(BfsExit::InitFailure(e)) | SearchExit::Dfid(DfidExit::InitFailure(e)) => {
+            Ok(e)
+        }
+        SearchExit::Bfs(BfsExit::ExpansionFailure(e))
+        | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => Err(e),
+        _ => return Ok(None),
+    };
+    match outcome {
+        Ok(InitExit {
             failure:
                 InitFault::Check(InitialCheck::Invariant {
                     which,
@@ -583,7 +729,7 @@ fn invariant_overflow<'c>(
                 }),
             checked,
             ..
-        })) => {
+        }) => {
             let last = checked.last().ok_or_else(broken)?;
             Ok(Some((
                 which,
@@ -594,7 +740,7 @@ fn invariant_overflow<'c>(
                 },
             )))
         }
-        SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+        Err(ExpansionExit {
             history,
             failure:
                 ExpansionFault::Check(SuccessorCheck::Invariant {
@@ -602,7 +748,7 @@ fn invariant_overflow<'c>(
                     fate,
                     predicate: Predicate::EncodingOverflow {},
                 }),
-        })) => {
+        }) => {
             if !package.matches_slots(claim) {
                 return Err(broken());
             }
@@ -613,7 +759,9 @@ fn invariant_overflow<'c>(
             let mut steps = vec![];
             let mut row = last;
             loop {
-                match claim.discovery(row).ok_or_else(broken)? {
+                let id = usize::try_from(history.rows.get(row).ok_or_else(broken)?.parent)
+                    .map_err(|_| broken())?;
+                match claim.discovery(id).ok_or_else(broken)? {
                     Discovery::Root(i) => {
                         states.push(history.roots.get(i).ok_or_else(broken)?.state.clone());
                         break;
