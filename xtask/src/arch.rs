@@ -1083,6 +1083,7 @@ const LAYERS: &[Layer] = &[
         name: "warpspec-gen",
         normal: &[
             "warpspec-abi",
+            "warpspec-intern",
             "warpspec-lir",
             "warpspec-sema",
             "warpspec-trace",
