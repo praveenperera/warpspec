@@ -294,6 +294,17 @@ fn execute(
     };
     let package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
+        // the interpreter can use wider values and supply exact fault evidence
+        Err(LowerError::Declined(
+            d @ (DeclineReason::IntegerWidth
+            | DeclineReason::StateArithmetic
+            | DeclineReason::StartupAdmission {
+                err: warpspec_value::canon::AdmissionError::IntegerWidth(_),
+                ..
+            }),
+        )) => {
+            return interpret(ready, Some(d.to_string()), output);
+        }
         // no state exists for a runner; let the original Init walk report its exact fault
         Err(LowerError::Declined(DeclineReason::InitialEvaluation)) => {
             return interpret(ready, None, output);

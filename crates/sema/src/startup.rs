@@ -76,9 +76,89 @@ pub struct StartupOutput {
     pub notes: Vec<String>,
 }
 
+use warpspec_value::{
+    Fault,
+    integer::{self, Division},
+};
+
+/// Integer semantics selected before reading the configuration or any module
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IntegerPolicy {
+    /// Mathematical integers within the implementation's signed 64-bit range
+    #[default]
+    Math,
+    /// TLC's signed 32-bit integers and catchable module errors
+    Tlc32,
+}
+
+impl IntegerPolicy {
+    /// Select the policy for a command with an optional TLC compatibility switch
+    pub fn from_tlc_flag(enabled: bool) -> Self {
+        if enabled { Self::Tlc32 } else { Self::Math }
+    }
+
+    /// Range accepted by the configuration parser
+    pub fn range(self) -> std::ops::RangeInclusive<i64> {
+        match self {
+            Self::Math => i64::MIN..=i64::MAX,
+            Self::Tlc32 => i64::from(i32::MIN)..=i64::from(i32::MAX),
+        }
+    }
+
+    /// Check a computed result before it becomes a model value
+    pub fn checked(self, n: Option<i64>, operation: impl FnOnce() -> String) -> Result<i64, Fault> {
+        match (self, n) {
+            (Self::Math, Some(n)) => Ok(n),
+            (Self::Math, None) => Err(Fault::unsupported(format!(
+                "integer outside signed 64-bit range computing {}",
+                operation()
+            ))),
+            (Self::Tlc32, Some(n)) if i32::try_from(n).is_ok() => Ok(n),
+            (Self::Tlc32, _) => Err(Fault::integer_overflow(&operation())),
+        }
+    }
+
+    /// Checked addition
+    pub fn add(self, x: i64, y: i64) -> Result<i64, Fault> {
+        self.checked(x.checked_add(y), || format!("{x}+{y}"))
+    }
+    /// Checked subtraction
+    pub fn subtract(self, x: i64, y: i64) -> Result<i64, Fault> {
+        self.checked(x.checked_sub(y), || format!("{x}-{y}"))
+    }
+    /// Checked multiplication
+    pub fn multiply(self, x: i64, y: i64) -> Result<i64, Fault> {
+        self.checked(x.checked_mul(y), || format!("{x}*{y}"))
+    }
+    /// Checked unary negation
+    pub fn negate(self, x: i64) -> Result<i64, Fault> {
+        self.checked(x.checked_neg(), || format!("-{x}"))
+    }
+
+    fn finish(self, result: Result<i64, Fault>, op: impl FnOnce() -> String) -> Result<i64, Fault> {
+        match result {
+            Ok(n) => self.checked(Some(n), op),
+            Err(Fault::Overflow(_)) => self.checked(None, op),
+            Err(f) => Err(f),
+        }
+    }
+
+    /// Checked floor quotient or positive-divisor remainder
+    pub fn divide(self, div: Division, x: i64, y: i64) -> Result<i64, Fault> {
+        self.finish(div.eval(x, y), || format!(r"{x} \div {y}"))
+    }
+
+    /// Checked exponentiation
+    pub fn power(self, x: i64, y: i64) -> Result<i64, Fault> {
+        self.finish(integer::power(x, y), || format!("{x}^{y}"))
+    }
+}
+
 /// The checker options the run was loaded with, as TLC's command line gives them
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckerOptions {
+    /// Arithmetic and literal semantics for the entire check
+    pub integers: IntegerPolicy,
     /// How Next enters predicates after every variable is assigned
     pub after_assigned: crate::evaluation::AfterAssigned,
     /// TLC's `-workers`

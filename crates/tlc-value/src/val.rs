@@ -119,6 +119,7 @@ pub trait LazyEval {
 /// Time and set-size limits checked while building, listing and sorting large sets
 #[derive(Clone, Copy)]
 pub struct Budget<'a> {
+    pub(crate) integers: warpspec_sema::IntegerPolicy,
     pub(crate) order_log: Option<&'a OrderLog>,
     pub(crate) immutable_order: bool,
     cutoff: Option<&'a Cutoff>,
@@ -179,6 +180,7 @@ impl<'a> Budget<'a> {
     /// spec's evaluation always runs under its machine's budget, which carries the run's
     /// `-maxSetSize` and deadline
     pub const OUTSIDE_EVAL: Self = Budget {
+        integers: warpspec_sema::IntegerPolicy::Tlc32,
         size_check: SizeCheck::Evaluation,
         comparison: Comparison::Tlc,
         listed: ListedSets::Tlc,
@@ -192,7 +194,9 @@ impl<'a> Budget<'a> {
         eval: None,
     };
 
+    /// Create an evaluation budget with the frozen arithmetic policy
     pub fn new(
+        integers: warpspec_sema::IntegerPolicy,
         cutoff: &'a Cutoff,
         ticks: &'a Cell<u32>,
         expired: &'a Cell<bool>,
@@ -200,6 +204,7 @@ impl<'a> Budget<'a> {
         memory: &'a Gate,
     ) -> Self {
         Budget {
+            integers,
             cutoff: Some(cutoff),
             ticks: Some(ticks),
             expired: Some(expired),
@@ -3388,7 +3393,7 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
             Ok(())
         }
         Lazy::FunSet(d, r) => {
-            // TLC's count, which stops multiplying past 32 bits rather than failing
+            // only the decision to list the set depends on this count
             let n = if tlc_is_empty(d, budget)? {
                 1
             } else {
@@ -3398,10 +3403,10 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
                 } else {
                     let mut n = 1u64;
                     for _ in 0..dn {
-                        if n > i32::MAX as u64 {
+                        if n >= TLC_ENUM_BOUND {
                             break;
                         }
-                        n *= rn;
+                        n = n.saturating_mul(rn);
                     }
                     n
                 }
@@ -3454,7 +3459,7 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
 }
 
 /// TLC's count of a set of records or tuples as its `ToString` takes it: 0 at the first empty
-/// part, and otherwise the product, which stops multiplying past 32 bits rather than failing
+/// part, and otherwise a count sufficient to decide whether to enumerate
 fn strict_product_len<'a>(parts: impl Iterator<Item = &'a Value>, budget: Budget<'_>) -> R<u64> {
     let mut n = 1u64;
     for s in parts {
@@ -3462,8 +3467,8 @@ fn strict_product_len<'a>(parts: impl Iterator<Item = &'a Value>, budget: Budget
         if k == 0 {
             return Ok(0);
         }
-        if n <= i32::MAX as u64 {
-            n *= k;
+        if n < TLC_ENUM_BOUND {
+            n = n.saturating_mul(k);
         }
     }
     Ok(n)
@@ -3484,8 +3489,11 @@ pub fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
 }
 
 fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
-    const MAX: u64 = i32::MAX as u64;
+    let max = *budget.integers.range().end() as u64;
     let over = || {
+        if budget.integers == warpspec_sema::IntegerPolicy::Math {
+            return Fault::unsupported("set size exceeds the signed 64-bit range");
+        }
         Fault::eval(format!(
             "Overflow when computing the number of elements in {v}: TLC's integers are 32-bit"
         ))
@@ -3504,14 +3512,17 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         Lazy::Any => Err(Fault::eval("ANY has no size")),
         Lazy::Perms(_) => {
             let n = lazy_len(l, budget)?
-                .filter(|n| *n <= MAX)
+                .filter(|n| *n <= max)
                 .ok_or_else(over)?;
             l.list_permutations(budget);
             Ok(n)
         }
         Lazy::Interval(a, b) => {
             let n = interval_len(*a, *b);
-            if n > MAX {
+            if n > max {
+                if budget.integers == warpspec_sema::IntegerPolicy::Math {
+                    return Err(over());
+                }
                 return Err(Fault::eval(format!(
                     "Size of interval value exceeds the maximum representable size (32bits): {a}..{b}."
                 )));
@@ -3570,7 +3581,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
             .members(budget)?
             .len() as u64),
         Lazy::Subset(s) => match tlc_size(s, budget)? {
-            n if n >= 31 => Err(over()),
+            n if n > u64::from(max.ilog2()) => Err(over()),
             n => Ok(1 << n),
         },
         Lazy::FunSet(d, r) => {
@@ -3585,11 +3596,11 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
                 return Ok(1);
             }
             let dn = tlc_size(d, budget)?;
-            // rn is at least 2 here, so this stops within 32 rounds
+            // rn is at least 2 here, so this stops within 64 rounds
             let mut n = 1u64;
             for _ in 0..dn {
-                n *= rn;
-                if n > MAX {
+                n = n.checked_mul(rn).ok_or_else(over)?;
+                if n > max {
                     return Err(over());
                 }
             }
@@ -3605,7 +3616,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
 }
 
 /// TLC's `size()` of a set of records or tuples with parts `parts`: 0 when one is empty, asked
-/// of each in order until one is, and otherwise their product, failing past 32 bits
+/// of each in order until one is, and otherwise their product within the selected range
 fn tlc_product_size<'a>(
     parts: impl Iterator<Item = &'a Value> + Clone,
     over: &dyn Fn() -> Fault,
@@ -3618,8 +3629,8 @@ fn tlc_product_size<'a>(
     }
     let mut n = 1u64;
     for s in parts {
-        n *= tlc_size(s, budget)?;
-        if n > i32::MAX as u64 {
+        n = n.checked_mul(tlc_size(s, budget)?).ok_or_else(over)?;
+        if n > *budget.integers.range().end() as u64 {
             return Err(over());
         }
     }

@@ -305,9 +305,15 @@ fn an_oversized_numeral_stops_in_the_loader_before_layout() {
         for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
             let out = check(c, backend, &[]);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(out.status.code(), Some(c.exit), "{v}");
             assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["reason"], "unsupported");
+            assert_eq!(v["error"]["kind"], "number_too_big");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(c.error.as_ref().unwrap().message)
+            );
             assert!(v["stats"].is_null() && v["trace"].is_null());
         }
     }

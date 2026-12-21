@@ -3,12 +3,10 @@
 WarpSpec must produce a sound answer for every supported input or stop without an answer.
 Match TLC's verdict, counts, execution errors, observable model effects and counterexample
 contract except where a documented TLC soundness bug (recorded in
-`docs/tlc-compatibility.md`) or the documented integer policy applies (all modes check
-runtime `+`, `-`, `*`, unary `-` and `\div` against TLC's 32-bit signed range; `--tlc-ints`
-and `warpspec tlc` also encode open integer bounds to TLC's 32-bit limits, report numerals
-outside that range in loaded modules with TLC's `TLC can't handle a number this big` error,
-and report oversized cfg integers with TLC's general error, both exit 255; see
-`docs/cli.md` and `docs/architecture.md`). Never copy a known TLC soundness bug for parity;
+`docs/tlc-compatibility.md`) or the documented integer policy applies. Use checked signed
+64-bit arithmetic by default. With `--tlc-ints` or `warpspec tlc`, use TLC’s signed
+32-bit literals, arithmetic, open bounds and stage-specific errors throughout the run.
+See `docs/cli.md` and `docs/architecture.md`. Never copy a known TLC soundness bug for parity;
 do not extend the deprecated legacy `--unsafe-symmetry-liveness` /
 `SymmetryLiveness::Orbits` path (scheduled for removal from verdict paths).
 

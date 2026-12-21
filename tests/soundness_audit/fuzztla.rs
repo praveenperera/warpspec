@@ -740,8 +740,7 @@ Prop == <>(Head(<<>>) = x)
         );
     }
 
-    // Action property 32-bit overflow exits 255 on TLC and on both tier-0 and compiled
-    // backends under both default ints and --tlc-ints (no disagreement on auto-cold).
+    // only TLC arithmetic overflows before the property can fail
     let act_ovf = r"---- MODULE ActPropOvf ----
 EXTENDS Integers
 VARIABLE x
@@ -774,11 +773,12 @@ Prop == [][x' + 2147483647 = 0]_x
             let v = json(&out);
             assert_eq!(
                 out.status.code(),
-                Some(255),
+                Some(if tlc_ints { 255 } else { 13 }),
                 "ActPropOvf tlc_ints={tlc_ints} {backend}: {v}"
             );
             assert_eq!(
-                v["result"], "error",
+                v["result"],
+                if tlc_ints { "error" } else { "violation" },
                 "ActPropOvf tlc_ints={tlc_ints} {backend}: {v}"
             );
         }

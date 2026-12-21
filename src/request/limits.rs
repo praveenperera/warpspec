@@ -12,9 +12,9 @@ pub(super) struct Limits {
     /// Bits for an integer with an open bound, 1 to 32
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=32))]
     int_bits: Option<u32>,
-    /// Extend open integer bounds to TLC's 32-bit limits
+    /// Use TLC’s signed 32-bit literals, arithmetic and open bounds
     #[arg(long, conflicts_with = "int_bits")]
-    tlc_ints: bool,
+    pub(super) tlc_ints: bool,
     /// 64-bit words reserved per unbounded sequence, 1 to 16
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
     seq_words: Option<u32>,
@@ -54,7 +54,6 @@ pub(crate) fn tlc_options(
 impl From<Limits> for CompileOptions {
     fn from(l: Limits) -> Self {
         Self {
-            tlc_ints: l.tlc_ints,
             int_bits: l.int_bits,
             seq_words: l.seq_words,
             seq_cap_room: l.seq_cap_room,

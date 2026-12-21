@@ -114,7 +114,7 @@ fn bag_addition_preserves_evaluation_order_and_lazy_refusal() {
 }
 
 #[test]
-fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
+fn bag_count_overflow_matches_tlc_with_tlc_integers() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let trace = [json!({"x": 0})];
@@ -138,7 +138,8 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
             "---- MODULE {name} ----\nEXTENDS Integers, Bags\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ {condition}\n====\n"
         );
         let (tla, conf) = write_spec(dir.path(), name, &spec, cfg);
-        for flags in [vec![], vec!["--tlc-ints".into()]] {
+        {
+            let flags = vec!["--tlc-ints".into()];
             for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
                 let at = format!("{name} on {backend} {flags:?}");
                 let (code, report) = check(&tla, &conf, backend, &flags);

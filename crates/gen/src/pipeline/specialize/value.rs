@@ -13,7 +13,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use crate::pipeline::analysis::{Application, OperatorCall, Selection};
+use crate::pipeline::analysis::{Application, Cover, OperatorCall, Selection};
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
 use warpspec_sema::hir::{
@@ -174,7 +174,7 @@ impl<'a> Spec<'a> {
             ExprKind::Lit(Literal::Bool(b)) => self.bool(*b),
             ExprKind::Lit(Literal::Int(i)) => match i32::try_from(*i) {
                 Ok(i) => CoreVal::Static(self.tree.int(i)),
-                Err(_) => return unsupported(format!("the integer literal {i} is past 32 bits")),
+                Err(_) => return Err(DeclineReason::IntegerWidth.into()),
             },
             ExprKind::Lit(Literal::Str(n)) => CoreVal::Static(self.string(*n)?),
             ExprKind::Const(c) => match self.input.startup.cfg.get(c.index()) {
@@ -385,6 +385,14 @@ impl<'a> Spec<'a> {
                 Ok(CoreVal::Static(self.current[&v].clone()))
             }
             Mode::Next | Mode::State | Mode::Step => {
+                // a fixed generated value also covers pruned states. Keep it static so
+                // a state check skips the same unreachable arms as the analysis
+                if st.mode == Mode::State
+                    && let Some(Some(Cover::Exact(values))) = self.generated.get(v.index())
+                    && let [only] = values.as_slice()
+                {
+                    return Ok(CoreVal::Static(only.clone()));
+                }
                 let sort = self.var_sort(v);
                 Ok(self.b.bind(CoreExpr::ReadVar(v), sort))
             }

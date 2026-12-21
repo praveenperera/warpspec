@@ -14,7 +14,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
 use warpspec_value::canon::{CanonValue, OpError, ops, to_tlc_string};
-use warpspec_value::integer::{self, Division};
+use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
 use super::env::Env;
@@ -60,6 +60,10 @@ impl<'a> Spec<'a> {
             B::Mod => self.divide(Division::Modulo, arg(0), arg(1), id),
             B::Pow => self.power(arg(0), arg(1), id),
             B::Neg => {
+                if let Some(n) = static_int(&arg(0)) {
+                    return self
+                        .integer_result(self.input.config.integers.negate(i64::from(n)), id);
+                }
                 let zero = CoreVal::Static(self.tree.int(0));
                 self.arith(CoreBinOp::Sub, zero, arg(0), id)
             }
@@ -502,15 +506,17 @@ impl<'a> Spec<'a> {
             .bind(CoreExpr::Binary(op, x, y), Sort::Seq(Box::new(elem))))
     }
 
-    /// `+`, `-` or `*` on TLC's 32-bit integers, its overflow TLC's error
+    /// Fold with the startup policy, or guard the wide result before its next use
     fn arith(&mut self, op: CoreBinOp, x: CoreVal, y: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let x = self.integer(x, id)?;
         let y = self.integer(y, id)?;
-        if let (CoreVal::Static(p), CoreVal::Static(q)) = (&x, &y) {
+        if let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) {
+            let (p, q) = (i64::from(p), i64::from(q));
+            let integers = self.input.config.integers;
             let r = match op {
-                CoreBinOp::Add => ops::add::<_, OpError>(self.tree, p, q),
-                CoreBinOp::Sub => ops::sub::<_, OpError>(self.tree, p, q),
-                CoreBinOp::Mul => ops::mul::<_, OpError>(self.tree, p, q),
+                CoreBinOp::Add => integers.add(p, q),
+                CoreBinOp::Sub => integers.subtract(p, q),
+                CoreBinOp::Mul => integers.multiply(p, q),
                 CoreBinOp::Eq
                 | CoreBinOp::Ne
                 | CoreBinOp::Lt
@@ -532,13 +538,14 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::And
                 | CoreBinOp::Or => return unsupported("arithmetic of another operator"),
             };
-            return self.op(r, FaultCause::ModuleError, id).map(CoreVal::Static);
+            return self.integer_result(r, id);
         }
         let r = self.b.bind(CoreExpr::Binary(op, x, y), Sort::Int);
         self.in_range(r, id)
     }
 
-    /// Checks that an integer computed in a wider type is one of TLC's 32-bit integers
+    /// Every canonical leaf fits i32, so even a product fits i64. Guard each
+    /// intermediate before it can feed another operation on any target
     fn in_range(&mut self, r: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let lo = CoreVal::Static(self.tree.int(i32::MIN));
         let hi = CoreVal::Static(self.tree.int(i32::MAX));
@@ -549,12 +556,17 @@ impl<'a> Spec<'a> {
             .b
             .bind(CoreExpr::Binary(CoreBinOp::Le, r.clone(), hi), Sort::Bool);
         let ok = self.connect(true, ge, le);
-        self.check(
-            ok,
-            FaultCause::ModuleError,
-            "Overflow: TLC's integers are 32-bit".into(),
-            id,
-        )?;
+        let (cause, label) = match self.input.config.integers {
+            warpspec_sema::IntegerPolicy::Math => (
+                FaultCause::EncodingLimit,
+                "integer exceeds the canonical width",
+            ),
+            warpspec_sema::IntegerPolicy::Tlc32 => (
+                FaultCause::ModuleError,
+                "Overflow: TLC's integers are 32-bit",
+            ),
+        };
+        self.check(ok, cause, label.into(), id)?;
         Ok(r)
     }
 
@@ -565,7 +577,13 @@ impl<'a> Spec<'a> {
         let y = self.integer(y, id)?;
         match (static_int(&x), static_int(&y), div) {
             (Some(p), Some(q), _) => {
-                return self.integer_result(div.eval(i64::from(p), i64::from(q)), id);
+                return self.integer_result(
+                    self.input
+                        .config
+                        .integers
+                        .divide(div, i64::from(p), i64::from(q)),
+                    id,
+                );
             }
             // the one quotient that can leave 32 bits is a negation
             (None, Some(-1), Division::Quotient) => {
@@ -606,7 +624,10 @@ impl<'a> Spec<'a> {
         let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) else {
             return unsupported("an exponent of values known only at run time");
         };
-        self.integer_result(integer::power(i64::from(p), i64::from(q)), id)
+        self.integer_result(
+            self.input.config.integers.power(i64::from(p), i64::from(q)),
+            id,
+        )
     }
 
     /// The value of an integer operation on known operands, or TLC's error it raises here
@@ -614,8 +635,12 @@ impl<'a> Spec<'a> {
         match r {
             Ok(v) => match i32::try_from(v) {
                 Ok(v) => Ok(CoreVal::Static(self.tree.int(v))),
-                Err(_) => unsupported("an integer result past TLC's 32 bits"),
+                Err(_) => Err(DeclineReason::IntegerWidth.into()),
             },
+            Err(f) if f.is_refusal() => Err(DeclineReason::IntegerWidth.into()),
+            Err(Fault::Overflow(_)) if self.phase == EffectPhase::State => {
+                Err(DeclineReason::StateArithmetic.into())
+            }
             Err(f) => match f.class() {
                 FaultClass::Module | FaultClass::Overflow => {
                     let label = f.message().to_owned();

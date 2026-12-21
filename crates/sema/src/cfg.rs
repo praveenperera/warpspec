@@ -157,13 +157,17 @@ pub struct ParsedCfg {
 }
 
 /// Reads and parses the cfg in `path`. A cfg that does not parse, or gives a table entries of
-/// different arities, is rejected as TLC rejects it; with `tlc_ints`, a numeral outside TLC's
-/// 32-bit integers returns [`CfgError::TooBig`].
-pub fn parse_file(path: &Path, tlc_ints: bool) -> Result<ParsedCfg, CfgError> {
-    let config = syntax::parse_file(path).map_err(|e| {
+/// different arities, is rejected before the model is loaded
+pub fn parse_file(path: &Path, integers: crate::IntegerPolicy) -> Result<ParsedCfg, CfgError> {
+    let config = syntax::parse_file_with_range(path, integers.range()).map_err(|e| {
         match syntax::out_of_range_numeral(&e.diagnostic) {
-            Some(numeral) if tlc_ints => CfgError::TooBig(numeral.to_string()),
-            _ => CfgError::Config(e.to_string()),
+            Some(numeral) if integers == crate::IntegerPolicy::Tlc32 => {
+                CfgError::TooBig(numeral.to_string())
+            }
+            Some(numeral) => {
+                CfgError::Unsupported(format!("integer {numeral} exceeds the signed 64-bit range"))
+            }
+            None => CfgError::Config(e.to_string()),
         }
     })?;
     let tables = tables(&config)?;

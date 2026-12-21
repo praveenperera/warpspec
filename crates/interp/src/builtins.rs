@@ -9,7 +9,7 @@ use warpspec_tlc_value::draw::DrawCall;
 use warpspec_tlc_value::order::Order;
 use warpspec_tlc_value::stdlib::ModelUpdate;
 use warpspec_tlc_value::{RecordForm, fun_sorted};
-use warpspec_value::integer::{Division, power};
+use warpspec_value::integer::Division;
 
 use crate::check::POSSIBLE_REGISTER;
 use crate::error::{Fault, R};
@@ -25,21 +25,6 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, LocalSlot};
 /// each worker
 const MAX_NAMED_COPIES: u64 = 1 << 20;
 
-/// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`,
-/// whose text names the operation as `Integers.java` writes it (`2147483647+1`), which
-/// `TLCExt!AssertError` compares
-fn int(n: i64, op: impl FnOnce() -> String) -> R<Value> {
-    if n < i64::from(i32::MIN) || n > i64::from(i32::MAX) {
-        return Err(overflow(op()));
-    }
-    Ok(Value::Int(n))
-}
-
-/// TLC's overflow error for the operation written `op`
-fn overflow(op: String) -> Fault {
-    Fault::integer_overflow(&op)
-}
-
 /// The integer value of `v` for a standard-module operator, raising TLC's module `EvalException`
 pub(crate) fn mod_int(v: &Value) -> R<i64> {
     v.as_int().map_err(|f| match f {
@@ -51,10 +36,9 @@ pub(crate) fn mod_int(v: &Value) -> R<i64> {
 /// The integer value of `v` as an argument of the TLC override `method` of `Integers`, whose
 /// Java parameters are `IntValue`s: any other value fails the cast as TLC calls the method,
 /// a runtime exception (exit 75 computing a successor) rather than a module `EvalException`
-fn cast_int(v: &Value, method: impl FnOnce() -> String) -> R<i32> {
+fn cast_int(v: &Value, method: impl FnOnce() -> String) -> R<i64> {
     match v {
-        Value::Int(i) => i32::try_from(*i)
-            .map_err(|_| Fault::unsupported(format!("integer operand {i} outside TLC's range"))),
+        Value::Int(i) => Ok(*i),
         // the signature is spelled out only on the error path, as every arithmetic step
         // passes through here
         v => Err(Fault::eval(format!(
@@ -69,16 +53,6 @@ fn cast_int(v: &Value, method: impl FnOnce() -> String) -> R<i32> {
 fn int_method(ret: &str, name: &str, arity: usize) -> String {
     let params = vec!["tlc2.value.impl.IntValue"; arity].join(",");
     format!("public static tlc2.value.impl.{ret} tlc2.module.Integers.{name}({params})")
-}
-
-/// The size `n` of a set as TLC's 32-bit integer, which TLC fails to compute past `i32::MAX`
-/// however large `n` is, `u64::MAX` too
-fn count(n: u64, what: &str) -> R<Value> {
-    i32::try_from(n).map(|n| Value::Int(n.into())).map_err(|_| {
-        Fault::eval(format!(
-            "Overflow when computing the value of {what}: TLC's integers are 32-bit"
-        ))
-    })
 }
 
 /// `r`, a step of listing `what`, an intersection or difference: TLC lists one with a
@@ -620,7 +594,7 @@ impl<'p> Machine<'p> {
             for (other, value) in &b {
                 budget.tick()?;
                 if value::eq(&key, other, budget)? {
-                    n = n.wrapping_sub(bags::integer(value)?);
+                    n = bags::subtract(n, bags::integer(value)?, budget)?;
                     break;
                 }
             }
@@ -628,7 +602,7 @@ impl<'p> Machine<'p> {
                 if subset {
                     return Ok(Value::FALSE);
                 }
-                budget.push(&mut result, (key, Value::Int(i64::from(n))))?;
+                budget.push(&mut result, (key, Value::Int(n)))?;
             }
         }
         if subset {
@@ -673,7 +647,7 @@ impl<'p> Machine<'p> {
                     budget.tick()?;
                     if value::eq(&key, old, budget)? {
                         let (a, b) = (total.as_int()?, count.as_int()?);
-                        *total = int(a + b, || format!("{a}+{b}"))?;
+                        *total = self.prog.integers.add(a, b).map(Value::Int)?;
                         continue 'entry;
                     }
                 }
@@ -719,6 +693,7 @@ impl<'p> Machine<'p> {
                 }
             }
         }
+        let int = |n, op: &dyn Fn() -> String| self.prog.integers.checked(n, op).map(Value::Int);
         let ev = |i: usize| self.eval(&args[i], env, cx);
         let seq_of = |v: &Value, op: &str| {
             self.sequence_argument(v, op, || {
@@ -743,7 +718,7 @@ impl<'p> Machine<'p> {
         let cast = |ret: &str, name: &str| -> R<(i64, i64)> {
             let (a, b) = both()?;
             let m = || int_method(ret, name, 2);
-            Ok((i64::from(cast_int(&a, m)?), i64::from(cast_int(&b, m)?)))
+            Ok((cast_int(&a, m)?, cast_int(&b, m)?))
         };
         match bi {
             BuiltinId::BagMethod(check) => {
@@ -796,27 +771,33 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::Plus => {
                 let (a, b) = cast("IntValue", "Plus")?;
-                int(a + b, || format!("{a}+{b}"))
+                self.prog.integers.add(a, b).map(Value::Int)
             }
             BuiltinId::Minus => {
                 let (a, b) = cast("IntValue", "Minus")?;
-                int(a - b, || format!("{a}-{b}"))
+                self.prog.integers.subtract(a, b).map(Value::Int)
             }
             BuiltinId::Times => {
                 let (a, b) = cast("IntValue", "Times")?;
-                int(a * b, || format!("{a}*{b}"))
+                self.prog.integers.multiply(a, b).map(Value::Int)
             }
             BuiltinId::Div => {
                 let (a, b) = cast("IntValue", "Divide")?;
-                Division::Quotient.eval(a, b).map(Value::Int)
+                self.prog
+                    .integers
+                    .divide(Division::Quotient, a, b)
+                    .map(Value::Int)
             }
             BuiltinId::Mod => {
                 let (a, b) = cast("IntValue", "Mod")?;
-                Division::Modulo.eval(a, b).map(Value::Int)
+                self.prog
+                    .integers
+                    .divide(Division::Modulo, a, b)
+                    .map(Value::Int)
             }
             BuiltinId::Pow => {
                 let (a, b) = cast("IntValue", "Expt")?;
-                power(a, b).map(Value::Int)
+                self.prog.integers.power(a, b).map(Value::Int)
             }
             BuiltinId::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
             BuiltinId::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
@@ -827,8 +808,8 @@ impl<'p> Machine<'p> {
                 Ok(Value::Lazy(LazySet::new(Lazy::Interval(a, b))))
             }
             BuiltinId::Neg => {
-                let a = i64::from(cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?);
-                int(-a, || format!("-{a}"))
+                let a = cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?;
+                self.prog.integers.negate(a).map(Value::Int)
             }
             BuiltinId::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
             BuiltinId::IntSet => Ok(Value::Lazy(LazySet::new(Lazy::Int))),
@@ -1111,7 +1092,7 @@ impl<'p> Machine<'p> {
                 Value::Str(s) if s.as_str() == "level" => {
                     self.log_shared(|| crate::eval::Shared::Level);
                     let level = self.frame_level(cx);
-                    int(i64::try_from(level).unwrap_or(i64::MAX), || {
+                    int(i64::try_from(level).ok(), &|| {
                         "the value of TLCGet(\"level\")".to_string()
                     })
                 }
@@ -1149,7 +1130,7 @@ impl<'p> Machine<'p> {
                             role.label()
                         ))
                     })?;
-                    int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                    int(i64::try_from(n).ok(), &|| {
                         format!("the value of TLCGet({s})")
                     })
                 }
@@ -1168,7 +1149,7 @@ impl<'p> Machine<'p> {
                 // TLC's `TLCGet("distinct")` reads `TLCGlobals.mainChecker.getDistinctStatesGenerated()`
                 // (`theFPSet.size()`), which is only available during a BFS model check
                 Value::Str(s) if s.as_str() == "distinct" => match self.distinct.get() {
-                    Some(n) => int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                    Some(n) => int(i64::try_from(n).ok(), &|| {
                         "the value of TLCGet(\"distinct\")".to_string()
                     }),
                     None => Err(Fault::unsupported("TLCGet(\"distinct\")")),
@@ -1176,7 +1157,9 @@ impl<'p> Machine<'p> {
                 // TLC's ConcurrentTLCTrace.getLevelForReporting: 1 once the model checker exists,
                 // then max(1, max kept state level)
                 Value::Str(s) if s.as_str() == "diameter" => match self.diameter.get() {
-                    Some(d) => int(d as i64, || "the value of TLCGet(\"diameter\")".to_string()),
+                    Some(d) => int(i64::try_from(d).ok(), &|| {
+                        "the value of TLCGet(\"diameter\")".to_string()
+                    }),
                     None => Err(Fault::unsupported(
                         "TLCGet(\"diameter\") outside a breadth-first search",
                     )),
@@ -1681,7 +1664,7 @@ impl<'p> Machine<'p> {
                     && let Lazy::Interval(lo, hi) = &**l
                 {
                     let len = if *hi >= *lo {
-                        (*hi as i128 - *lo as i128 + 1) as u64
+                        hi.abs_diff(*lo).saturating_add(1)
                     } else {
                         0
                     };
@@ -1697,7 +1680,11 @@ impl<'p> Machine<'p> {
                             n += 1;
                         }
                     }
-                    return count(n, "Quantify");
+                    return self
+                        .prog
+                        .integers
+                        .checked(i64::try_from(n).ok(), || "Quantify".into())
+                        .map(Value::Int);
                 }
                 let xs = set.members(budget)?;
                 let mut n: u64 = 0;
@@ -1707,7 +1694,10 @@ impl<'p> Machine<'p> {
                         n += 1;
                     }
                 }
-                count(n, "Quantify")
+                self.prog
+                    .integers
+                    .checked(i64::try_from(n).ok(), || "Quantify".into())
+                    .map(Value::Int)
             }
             (BuiltinId::SelectInSeq | BuiltinId::SelectLastInSeq, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
@@ -1753,7 +1743,7 @@ impl<'p> Machine<'p> {
                 // visits 2 before 1), which the interpreter's sorted function form does not preserve.
                 // Multi-key non-interval bags are therefore only folded when all counts are valid
                 // positive integers and `op` is provably order-independent on these exact values
-                // (including verifying no permutation can hit an intermediate 32-bit overflow).
+                // (including verifying no permutation can hit an intermediate overflow).
                 let interval_order = entries.len() <= 1
                     || matches!(
                         bag,
@@ -1763,7 +1753,13 @@ impl<'p> Machine<'p> {
                     && (!entries
                         .iter()
                         .all(|(_, mult)| matches!(mult, Value::Int(n) if *n > 0))
-                        || !is_order_independent_fold(op, base, &entries, self.prog.hir.ops.defs()))
+                        || !is_order_independent_fold(
+                            self.prog.integers,
+                            op,
+                            base,
+                            &entries,
+                            self.prog.hir.ops.defs(),
+                        ))
                 {
                     return Err(Fault::unsupported(
                         "BagsExt!FoldBag with an order-sensitive, invalid, or overflow-prone multi-key bag, whose TLC domain construction order is not tracked",
@@ -1958,8 +1954,9 @@ impl<'p> Machine<'p> {
 
 /// Whether binary closure `op` is provably order-independent across EVERY permutation of
 /// `entries` starting from `base` (including checking that no permutation of `+` or `*` can
-/// trigger an intermediate 32-bit integer overflow that another permutation avoids).
+/// trigger an intermediate integer overflow that another permutation avoids).
 fn is_order_independent_fold(
+    integers: warpspec_sema::IntegerPolicy,
     op: &Closure<'_>,
     base: &Value,
     entries: &[(Value, Value)],
@@ -2003,7 +2000,7 @@ fn is_order_independent_fold(
             }
             let hi = i128::from(b).saturating_add(pos);
             let lo = i128::from(b).saturating_add(neg);
-            lo >= i128::from(i32::MIN) && hi <= i128::from(i32::MAX)
+            lo >= i128::from(*integers.range().start()) && hi <= i128::from(*integers.range().end())
         }
         ExprKind::Builtin(BuiltinId::Times, args)
             if args.len() == 2 && is_param_pair(&args[0], &args[1]) =>
@@ -2026,14 +2023,14 @@ fn is_order_independent_fold(
                 if ak > 1 {
                     for _ in 0..*c {
                         mag = mag.saturating_mul(ak);
-                        if mag > i128::from(i32::MAX) {
+                        if mag > i128::from(*integers.range().end()) {
                             return false;
                         }
                     }
                 }
             }
-            // Allow -2^31 only if magnitude stays strictly within i32::MAX so sign flips cannot overflow.
-            mag <= i128::from(i32::MAX)
+            // either sign must fit after a permutation
+            mag <= i128::from(*integers.range().end())
         }
         ExprKind::And(xs) | ExprKind::Or(xs) if xs.len() == 2 && is_param_pair(&xs[0], &xs[1]) => {
             matches!(base, Value::Bool(_))

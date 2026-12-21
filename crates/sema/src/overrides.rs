@@ -564,8 +564,8 @@ pub fn replace_string(id: JavaOverride, r: &str, s: &str, t: &str) -> Option<Str
 
 /// The value SpecProcessor attaches directly to an expression node at startup
 pub enum StartupLiteral<'a> {
-    /// A numeral in TLC's integer range
-    Number(i32),
+    /// A numeral admitted by the loader
+    Number(i64),
     /// A string literal
     Text(&'a str),
 }
@@ -575,7 +575,7 @@ impl<'a> StartupLiteral<'a> {
     pub fn of(body: &'a warpspec_syntax::lower::Ast) -> Option<Self> {
         use warpspec_syntax::lower::Ast;
         match body {
-            Ast::Num(n) => i32::try_from(*n).ok().map(Self::Number),
+            Ast::Num(n) => Some(Self::Number(*n)),
             Ast::Str(s) => Some(Self::Text(s)),
             _ => None,
         }

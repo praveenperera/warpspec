@@ -216,6 +216,7 @@ fn parse(
     let mut spec: Option<String> = None;
     let mut config = None;
     let mut opts = Options {
+        integers: warpspec_interp::IntegerPolicy::Tlc32,
         workers: 1,
         lib_first: std::env::current_dir().into_iter().collect(),
         libs: path.dirs().collect(),

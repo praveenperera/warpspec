@@ -807,6 +807,7 @@ pub fn analyze<'i, 's>(
 fn halted(input: &CompilerInput<'_>, h: Halt) -> DeclineReason {
     match h {
         Halt::Expansion(e) => e.into(),
+        Halt::IntegerWidth => DeclineReason::IntegerWidth,
         Halt::Gap { expr, why } => DeclineReason::UnsupportedFeature {
             why: format!("the analysis does not follow expression {expr:?}: {why}"),
         },

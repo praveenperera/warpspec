@@ -21,13 +21,13 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
     let pinned = crate::install::Pinned::acquire()?;
     let root = cache::root(args.cache_dir)?;
     let options = Options {
+        integers: warpspec_interp::IntegerPolicy::from_tlc_flag(args.tlc_ints),
         libs: args.libs,
         skip_liveness: args.skip_liveness,
         ..Default::default()
     };
     let flags = CompileOptions {
         int_bits: args.int_bits,
-        tlc_ints: args.tlc_ints,
         seq_words: args.seq_words,
         set_cap: args.set_cap,
         seq_cap_room: args.seq_cap_room,

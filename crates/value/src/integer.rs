@@ -18,12 +18,15 @@ pub fn power(base: i64, exponent: i64) -> R<i64> {
             crate::error::ZERO_POWER_ZERO.into(),
         ));
     }
-    u32::try_from(exponent)
-        .ok()
-        .and_then(|e| base.checked_pow(e))
-        .and_then(|r| i32::try_from(r).ok())
-        .map(i64::from)
-        .ok_or_else(|| Fault::integer_overflow(&format!("{base}^{exponent}")))
+    match base {
+        0 => Ok(0),
+        1 => Ok(1),
+        -1 => Ok(if exponent % 2 == 0 { 1 } else { -1 }),
+        _ => u32::try_from(exponent)
+            .ok()
+            .and_then(|e| base.checked_pow(e))
+            .ok_or_else(|| Fault::integer_overflow(&format!("{base}^{exponent}"))),
+    }
 }
 
 /// The two integer operations with a divisor in TLC's Integers module
@@ -36,7 +39,7 @@ pub enum Division {
 }
 
 impl Division {
-    /// Evaluate on TLC integers, also rejecting a machine-width overflow before division
+    /// Evaluate on signed 64-bit integers, also rejecting a machine-width overflow before division
     pub fn eval(self, x: i64, y: i64) -> R<i64> {
         match self {
             Self::Quotient if y == 0 => Err(Fault::Arithmetic(
@@ -45,8 +48,7 @@ impl Division {
             )),
             Self::Quotient => {
                 let overflow = || Fault::integer_overflow(&format!("{x} \\div {y}"));
-                let q = floor_quotient(x, y).ok_or_else(overflow)?;
-                i32::try_from(q).map(i64::from).map_err(|_| overflow())
+                floor_quotient(x, y).ok_or_else(overflow)
             }
             Self::Modulo if y <= 0 => Err(Fault::Arithmetic(
                 ArithmeticFault::InvalidModulo,
@@ -81,14 +83,13 @@ mod tests {
             power(2, -1).unwrap_err().message(),
             "The second argument of ^ should be a natural number, but instead it is:\n-1"
         );
-        assert_eq!(power(2, 31).unwrap_err().class(), FaultClass::Overflow);
+        assert_eq!(power(2, 31), Ok(2147483648));
     }
 
     #[test]
     fn division_keeps_module_and_overflow_provenance() {
         for (x, y, class) in [
             (i64::MIN, -1, FaultClass::Overflow),
-            (i64::from(i32::MIN), -1, FaultClass::Overflow),
             (1, 0, FaultClass::Module),
         ] {
             let fault = Division::Quotient.eval(x, y).unwrap_err();

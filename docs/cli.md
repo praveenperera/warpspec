@@ -57,7 +57,7 @@ A bare `INSTANCE` keeps the Java overrides of the top-level module that defines 
 
 The sequence and function operators in `SequencesExt` and `Functions` use TLC’s Java argument rules. For example, `AllSubSeqs([a |-> 1])` fails with exit code 75 in an initial invariant.
 
-`BagUnion` and `BagOfAll` copy the first count for each output key. When a key occurs again, both counts must be integers. A failed conversion exits 75 during successor evaluation. A sum outside the signed 32-bit range exits 255. TLC calls the mapping operator in the order the bag stores its keys. If warpspec cannot recover that order for a bag with multiple keys, it stops with exit 1 before calling the operator.
+`BagUnion` and `BagOfAll` copy the first count for each output key. When a key occurs again, both counts must be integers. A failed conversion exits 75 during successor evaluation. With TLC integers, a sum outside the signed 32-bit range exits 255. The default check uses checked signed 64-bit sums. TLC calls the mapping operator in the order the bag stores its keys. If warpspec cannot recover that order for a bag with multiple keys, it stops with exit 1 before calling the operator.
 
 `BagCardinality` checks each count before adding it. For example, `BagCardinality(<<2147483647, 1, UNION {Nat}>>)` overflows before it checks the third count. If the order is unknown and can change which error occurs first, warpspec stops with exit 1. It also stops if copying a count would force an infinite union before TLC counts the successor.
 
@@ -67,7 +67,7 @@ TLC can copy a count in `BagOfAll` and discover the error only after it counts t
 
 For membership in a set of sets, TLC can find a match before it compares an invalid member. If the compiled search cannot establish the comparison order, it stops with exit 1 and gives no verdict.
 
-The bag operators `\sqsubseteq` and `\ominus` subtract counts as signed 32-bit integers with wraparound. A missing key on the right contributes zero. The subset test is true if no difference is positive.
+With TLC integers, the bag operators `\sqsubseteq` and `\ominus` subtract counts as signed 32-bit integers with wraparound. A missing key on the right contributes zero. The subset test is true if no difference is positive.
 
 `Cardinality` and `SetToBag` exit 75 if TLC cannot compare two members of the selected set, including members of nested sets. An error that displays an invalid argument can also exit 75 if TLC must enumerate an infinite union to display it.
 
@@ -192,7 +192,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--seq-words N`, `--seq-cap-room` | Reserve N 64-bit words for an unbounded sequence (1 to 16). For a sequence with a known bound whose length a `CONSTRAINT` reads, `--seq-cap-room` reserves one extra element before search. |
 | `--no-auto-widen` | Stop before compiled search if a proven integer or sequence bound needs more room than the selected layout permits. Otherwise the compiler uses the proven bounds. Neither mode restarts the search to widen the layout. |
 | `--max-code-mb MB`, `--max-temps N` | Stop before search if the generated Rust exceeds MB MiB or the compiler needs more than N temporaries. By default there is no code size limit. Above 4,000,000 temporaries, automatic selection uses the interpreter instead. An explicit limit of 0 removes that limit. The separate compiler expansion limit of 200,000 units always applies. If it is exceeded, automatic selection uses the interpreter. A forced compiled backend stops with exit 1 and no answer. |
-| `--tlc-ints` | Encode open integer bounds to TLC’s 32-bit limits and reject oversized numerals as TLC does. All modes report arithmetic overflow in Next with exit 255. This option also distinguishes TLC arithmetic errors from encoding limits. `warpspec tlc` always enables it. |
+| `--tlc-ints` | Use TLC’s signed 32-bit range for literals, arithmetic and open integer bounds. `warpspec tlc` always uses this mode. |
 | `--install-nvrtc` | Download NVRTC without asking when an NVIDIA check needs it |
 | `--gpu-report` | Report whether the GPU can check the spec, and every reason it cannot, without checking it ([above](#can-it-run-on-the-gpu)) |
 | `--json` | Print one JSON object on stdout ([schema](schema/check-v1.json)) |
@@ -393,7 +393,9 @@ You can test any environment variable name with `k \in DOMAIN IOEnv`. The JIT an
 
 A function with a domain such as `{1, "a"}` can return a value for one key without sorting the domain. Inside an application target, `DOMAIN` also leaves the function lazy. For example, `<<DOMAIN [x \in {1, "a"} |-> 1], 2>>[2]` returns `2`. Outside the target, constructing that function raises a TLC comparison error. If a backend cannot reproduce that error, it stops with exit 1.
 
-In a breadth-first check, a 32-bit integer overflow in `Next`, `CONSTRAINT`, or `ACTION_CONSTRAINT` exits 255 with or without `--tlc-ints`. Both modes report a confirmed arithmetic overflow as `int_overflow` and include the operation in `error.computing`. Other module failures such as division by zero use `next_evaluation`. A constraint error counts the generated successor and includes it in the trace. An error in `Next` stops at the parent state. If the runner gives conflicting results, the check exits 1 without a verdict.
+By default, `warpspec check` uses checked signed 64-bit integers in the configuration, loaded modules, constant definitions, assumptions, state checks, properties, views and finalizers. For example, `2147483647 + 1` gives `2147483648`. A larger result than the implementation can hold stops the check without an answer (exit 1). A compiled check can use the interpreter if its integer encoding is too narrow. `--int-bits` changes storage, not arithmetic.
+
+With `--tlc-ints` or `warpspec tlc`, an oversized module numeral gives `TLC can’t handle a number this big`. An oversized configuration integer gives TLC’s general error. Both exit 255. Arithmetic overflow in `Next` or a constraint also exits 255. TLC reports a failed assumption or postcondition with exit 10, an initial evaluation error with exit 75 and a later invariant evaluation error with exit 76. An ALIAS evaluation error appears in the trace and does not replace the original verdict.
 
 `warpspec tlc -continue` exits 0 after invariant violations, as TLC does, and with the code of a deadlock or error that stopped it; when an invariant fails to evaluate on a successor, that is the last error TLC raised: its replay of the step's error if it raised one, else the invariant's own (14 for a false `Assert`, 255 otherwise). `warpspec check --continue` exits with the code of the deadlock or error that stopped it, and otherwise with its highest-ranked failure's code, 76 for an invariant's error on a successor. A compiled engine that cannot tell which class TLC raises stops with exit 1 and a hint to rerun on the interpreter (`--cpu-backend interp`, or `WARPSPEC_CPU_BACKEND=interp` for `warpspec tlc`). The default backend can use a bounded interpreter check to settle an unknown replay exit, including under `-continue`. TLC's `-continue` also searches on past a false `[][A]_v` PROPERTY, and reports the false invariants it met before a false initial PROPERTY predicate, which warpspec does not yet do, so `--continue` with any PROPERTY is refused on every engine until `--skip-liveness` leaves it out.
 

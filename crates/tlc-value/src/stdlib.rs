@@ -242,12 +242,13 @@ pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
     }
     // MethodValue reports an exception from size() at the call site, without
     // the set's source chain that would make TLC replay further initial states
-    let n = i32::try_from(crate::tlc_size(v, b).map_err(|f| match f {
+    let n = crate::tlc_size(v, b).map_err(|f| match f {
         Fault::Sourced(m) => Fault::Method(m),
         other => other,
-    })?)
-    .map_err(|_| Fault::eval("Cardinality exceeds TLC's integers"))?;
-    Ok(Value::Int(n.into()))
+    })?;
+    b.integers
+        .checked(i64::try_from(n).ok(), || "Cardinality".into())
+        .map(Value::Int)
 }
 
 /// IsFiniteSet calls isFinite even on tuples, records and functions

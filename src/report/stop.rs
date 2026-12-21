@@ -65,6 +65,7 @@ fn shown(
         Stop::Unsupported(_) => (StopKind::Runner, Some("unsupported"), startup),
         Stop::MaybeEval(_) => (StopKind::Runner, Some("unsettled"), startup),
         Stop::Spec(_) => (StopKind::Spec, None, startup),
+        Stop::Numeral(_) => (StopKind::Numeral, None, startup),
         Stop::ConstantCheck { .. } => {
             if let Some(tlc) = &output.tlc {
                 return tlc.configuration(2230, &message, &startup, warned);

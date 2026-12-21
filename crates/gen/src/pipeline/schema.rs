@@ -30,8 +30,7 @@ use crate::pipeline::analysis::{Cover, Solved};
 #[cfg(feature = "fixtures")]
 use crate::pipeline::types::{Bounds, Sort};
 use crate::pipeline::types::{
-    CompileOptions, CompileTarget, DeclineReason, LayoutPlan, StateSchema, VarLayout, VarRepr,
-    Width,
+    CompileOptions, DeclineReason, LayoutPlan, StateSchema, VarLayout, VarRepr, Width,
 };
 
 /// The name of the layout slot a VIEW's value occupies
@@ -168,7 +167,7 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         let var = VarId::from_index(i);
         let mut options = *opts;
         options.seq_cap_room &= solved.applications.constrained_sequences.contains(&var);
-        vars.push(layout(var, name, c, tree, &options, target, &mut end)?);
+        vars.push(layout(var, name, c, tree, &options, input, &mut end)?);
     }
     let schema = pack(vars, end);
     let view = match solved.view() {
@@ -176,7 +175,7 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         Some(v) => {
             let slot = VarId::from_index(input.program.vars.len());
             let mut end = Width::ZERO;
-            let view = layout(slot, VIEW_SLOT, v, tree, opts, target, &mut end)?;
+            let view = layout(slot, VIEW_SLOT, v, tree, opts, input, &mut end)?;
             Some(pack(vec![view], end))
         }
         None => None,
@@ -208,12 +207,12 @@ fn layout(
     c: &Cover,
     tree: &Tree,
     opts: &CompileOptions,
-    target: CompileTarget,
+    input: &CompilerInput<'_>,
     end: &mut Width,
 ) -> Result<VarLayout, DeclineReason> {
     let (sort, bounds) = repr::project(c, tree);
-    let (repr, _) = repr::repr_of(&sort, &bounds, opts, target, tree, Some(var))?;
-    repr::admit(name, &bounds, &repr, opts)?;
+    let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
+    repr::admit(name, &bounds, &repr, opts, input.config.integers)?;
     let bit_offset = *end;
     let placement = repr::place(&repr, u64::from(bit_offset.bits()), Some(var))?;
     *end = width_of(placement.end(), Some(var))?;

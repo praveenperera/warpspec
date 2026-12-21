@@ -254,6 +254,7 @@ impl From<Stop> for Failure {
             // what startup printed is no part of a conformance failure
             Stop::Startup { stop, .. } => return Self::from(*stop),
             Stop::Spec(_) => StopKind::Spec,
+            Stop::Numeral(_) => StopKind::Numeral,
             Stop::Config(_)
             | Stop::ConfigFile(..)
             | Stop::MissingNext

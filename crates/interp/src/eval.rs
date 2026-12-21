@@ -1459,6 +1459,7 @@ impl<'p> Machine<'p> {
     /// Time, set-size and memory limits for this machine, with its lazy-value evaluator attached
     pub(crate) fn budget(&self) -> value::Budget<'_> {
         value::Budget::new(
+            self.prog.integers,
             &self.cutoff,
             &self.ticks,
             &self.expired,
@@ -4571,7 +4572,12 @@ impl<'p> value::LazyEval for Machine<'p> {
             for set in &entry.sets {
                 let sz = value::tlc_size(set, budget)?;
                 total = total.saturating_mul(sz);
-                if total > i32::MAX as u64 {
+                if total > *self.prog.integers.range().end() as u64 {
+                    if self.prog.integers == crate::IntegerPolicy::Math {
+                        return Err(Fault::unsupported(
+                            "function domain size exceeds the signed 64-bit range",
+                        ));
+                    }
                     return Err(Fault::eval(
                         "Overflow when computing the number of elements in a function's domain",
                     ));

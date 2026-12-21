@@ -111,7 +111,7 @@ pub use snapshot::{
     EffectGrant, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
 };
 pub use warpspec_sema::startup::PackedModel;
-pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
+pub use warpspec_sema::{IntegerPolicy, JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_tlc_value::draw::{DrawCall, DrawRecord, Input as DrawInput};
 pub use warpspec_tlc_value::formats::print_text;

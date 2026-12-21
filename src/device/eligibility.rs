@@ -229,12 +229,13 @@ fn compile_error(error: DeclineReason) -> Blocker {
         DeclineReason::Encoding { name, .. } => {
             return cpu_blocker(Kind::Capacity, &error).about(SubjectKind::Variable, name);
         }
-        DeclineReason::Budget { .. }
+        DeclineReason::IntegerWidth
+        | DeclineReason::Budget { .. }
         | DeclineReason::Expansion(_)
         | DeclineReason::ResourceLimit { .. }
         | DeclineReason::LayoutLimit { .. } => Kind::Capacity,
         // no initial state exists to start a device search
-        DeclineReason::InitialEvaluation => Kind::Mode,
+        DeclineReason::InitialEvaluation | DeclineReason::StateArithmetic => Kind::Mode,
         DeclineReason::UnsupportedEffect { .. } => Kind::CpuOnlyBuiltin,
         DeclineReason::UncompiledCheck {
             kind: CheckKind::Init | CheckKind::Invariant | CheckKind::Action,

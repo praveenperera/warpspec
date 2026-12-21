@@ -61,4 +61,6 @@ pub use shadow::{
     JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS, is_te_spec_file,
     same_module_text, shadowed_tlc_trace, user_module_override,
 };
-pub use startup::{CanonStartup, CheckerOptions, CompilerInput, StartupOutput, StartupRegister};
+pub use startup::{
+    CanonStartup, CheckerOptions, CompilerInput, IntegerPolicy, StartupOutput, StartupRegister,
+};

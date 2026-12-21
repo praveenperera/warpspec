@@ -203,6 +203,7 @@ impl GeneratorFlags {
     pub(crate) fn conform(self) -> (Options, CompileOptions) {
         (
             Options {
+                integers: warpspec_interp::IntegerPolicy::from_tlc_flag(self.limits.tlc_ints),
                 libs: self.libs,
                 skip_liveness: self.skip_liveness,
                 ..Options::default()
@@ -668,6 +669,7 @@ impl Check {
                 cache,
             },
             options: Options {
+                integers: warpspec_interp::IntegerPolicy::from_tlc_flag(g.limits.tlc_ints),
                 libs: g.libs,
                 skip_liveness: g.skip_liveness,
                 no_deadlock: self.no_deadlock,

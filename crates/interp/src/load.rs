@@ -292,6 +292,7 @@ const _: () = {
 /// a run shares, on any thread: no value, interner or cache of one machine is in it
 pub struct FrozenProgram {
     pub(crate) module_name: String,
+    pub(crate) integers: crate::IntegerPolicy,
     /// The spec's names bound once: variables, operators and the cfg's constants
     pub(crate) hir: ResolvedProgram,
     /// The cfg's parts the check evaluates, and TLC's startup order
@@ -611,6 +612,8 @@ pub use warpspec_value::DEFAULT_MAX_SET_SIZE;
 /// How to load and check a spec, beyond the spec and cfg themselves
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Literal and arithmetic semantics fixed before loading
+    pub integers: crate::IntegerPolicy,
     /// Directories searched for modules before the spec's own, in order, as TLC searches its
     /// working directory first
     pub lib_first: Vec<PathBuf>,
@@ -677,6 +680,7 @@ pub enum SymmetryLiveness {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            integers: crate::IntegerPolicy::Math,
             lib_first: Vec::new(),
             libs: Vec::new(),
             skip_liveness: false,
@@ -819,9 +823,9 @@ fn load_inner(
     opts: &Options,
     mode: LoadMode,
 ) -> L<Program> {
-    let cfg = cfg::parse(cfg_name, cfg_text).map_err(|d| {
+    let cfg = cfg::parse_with_range(cfg_name, cfg_text, opts.integers.range()).map_err(|d| {
         match cfg::out_of_range_numeral(&d.diagnostic) {
-            Some(n) => too_big(n),
+            Some(n) => numeral_error(opts.integers, n, true),
             None => Stop::ConfigFile(d.kind, d.to_string()),
         }
     })?;
@@ -946,10 +950,11 @@ fn load_inner(
         // TLC reads every numeral of the modules it loads before it computes a state
         let numeral = match &lowered {
             Err(e) => lower::too_big_numeral(e).map(str::to_string),
+            Ok(_) if opts.integers == crate::IntegerPolicy::Math => None,
             Ok(m) => numeral_past_i32(m).map(|n| n.to_string()),
         };
         if let Some(n) = numeral {
-            return Err(too_big(&n));
+            return Err(numeral_error(opts.integers, &n, false));
         }
         let mut lowered = lowered.map_err(|e| e.to_string());
         if let Ok(m) = &mut lowered {
@@ -1007,7 +1012,7 @@ fn load_inner(
     // TLC checks the cfg against the spec once, in its own order, before anything reads it
     let lowered = warpspec_sema::cfg::from_config(cfg.clone()).map_err(|e| match e {
         warpspec_sema::CfgError::Config(m) => config(m),
-        warpspec_sema::CfgError::TooBig(n) => too_big(&n),
+        warpspec_sema::CfgError::TooBig(n) => numeral_error(opts.integers, &n, true),
         warpspec_sema::CfgError::Unsupported(m) => unsupported(m),
     })?;
     let plan = {
@@ -1150,12 +1155,18 @@ fn load_inner(
     Ok(program)
 }
 
-/// A numeral outside TLC's 32-bit integers, which TLC rejects as it reads the spec or cfg and
-/// the compiled pipeline reports in TLC's words under `--tlc-ints`, else encodes
-fn too_big(numeral: &str) -> Stop {
-    unsupported(format!(
-        "the numeral {numeral}, outside TLC's 32-bit integers, which TLC rejects before it computes a state"
-    ))
+fn numeral_error(policy: crate::IntegerPolicy, numeral: &str, cfg: bool) -> Stop {
+    match policy {
+        crate::IntegerPolicy::Math => unsupported(format!(
+            "the numeral {numeral} exceeds the signed 64-bit range"
+        )),
+        crate::IntegerPolicy::Tlc32 if cfg => Stop::Numeral(format!(
+            "TLC threw an unexpected exception.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{numeral}\""
+        )),
+        crate::IntegerPolicy::Tlc32 => {
+            Stop::Numeral(format!("TLC can't handle a number this big.\n{numeral}"))
+        }
+    }
 }
 
 /// The first numeral of `m`, or of a module nested in it, outside TLC's 32-bit integers
@@ -2351,7 +2362,7 @@ impl<'a> Loader<'a> {
 
     fn cfg_value(&self, v: &cfg::Value) -> L<Value> {
         Ok(match v {
-            cfg::Value::Int(n) => Value::Int(i64::from(*n)),
+            cfg::Value::Int(n) => Value::Int(*n),
             cfg::Value::Str(s) => Value::Str(self.interner.atom(s)),
             cfg::Value::Bool(b) => Value::Bool(*b),
             cfg::Value::Model(m) => Value::Model(self.interner.atom(m)),
@@ -4299,6 +4310,7 @@ impl<'a> Loader<'a> {
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,
             after_assigned: opts.after_assigned,
+            integers: opts.integers,
             max_set_size: opts.max_set_size,
             observe_counterexample,
             finalizes,
@@ -4995,7 +5007,7 @@ impl<'a> Loader<'a> {
     fn startup_literal(&self, a: &Ast) -> Option<Value> {
         use warpspec_sema::overrides::StartupLiteral;
         Some(match StartupLiteral::of(a)? {
-            StartupLiteral::Number(n) => Value::Int(i64::from(n)),
+            StartupLiteral::Number(n) => Value::Int(n),
             StartupLiteral::Text(s) => Value::Str(self.interner.atom(s)),
         })
     }

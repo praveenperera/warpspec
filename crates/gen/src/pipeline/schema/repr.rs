@@ -11,12 +11,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use warpspec_sema::hir::VarId;
+use warpspec_sema::{IntegerPolicy, hir::VarId, startup::CompilerInput};
 use warpspec_value::canon::{CanonValue, CheckedSet, Node, Tree};
 
 use crate::pipeline::analysis::{Cover, Iv};
 use crate::pipeline::types::{
-    Bounds, CompileOptions, CompileTarget, DeclineReason, EncodingLimit, Sort, VarRepr, Width,
+    Bounds, CompileOptions, DeclineReason, EncodingLimit, Sort, VarRepr, Width,
 };
 
 /// A sequence length or set cardinality no fact bounds
@@ -324,12 +324,12 @@ pub(crate) fn repr_of(
     sort: &Sort,
     bounds: &Bounds,
     opts: &CompileOptions,
-    target: CompileTarget,
+    input: &CompilerInput<'_>,
     tree: &Tree,
     var: Option<VarId>,
 ) -> Result<(VarRepr, Width), DeclineReason> {
     if dynamic(sort, bounds) {
-        if target.is_gpu() {
+        if input.request.target().is_gpu() {
             return Err(DeclineReason::LayoutLimit {
                 var,
                 why: "a value with no packed shape needs the CPU's interned arena".into(),
@@ -354,8 +354,14 @@ pub(crate) fn repr_of(
                 open_low,
                 open_high,
             },
-        ) => int_repr((*min, *max), (*open_low, *open_high), opts, var),
-        (Sort::Int, _) => int_repr((0, 0), (true, true), opts, var),
+        ) => int_repr(
+            (*min, *max),
+            (*open_low, *open_high),
+            opts,
+            input.config.integers,
+            var,
+        ),
+        (Sort::Int, _) => int_repr((0, 0), (true, true), opts, input.config.integers, var),
         (Sort::Str | Sort::Model, Bounds::FiniteDomain(values)) => {
             let bits = Width::try_bits_for_count(values.len() as u64, var)?;
             Ok((
@@ -375,7 +381,7 @@ pub(crate) fn repr_of(
                 OPEN_LEN => opts.set_cap.unwrap_or(DEFAULT_SET_CAP),
                 n => n,
             };
-            let (er, ew) = repr_of(s, elem, opts, target, tree, var)?;
+            let (er, ew) = repr_of(s, elem, opts, input, tree, var)?;
             let len = Width::try_bits_for_count(u64::from(cap) + 1, var)?;
             let w = ew.try_mul(cap, var)?.try_add(len, var)?;
             Ok((
@@ -387,7 +393,7 @@ pub(crate) fn repr_of(
             ))
         }
         (Sort::Seq(s), Bounds::SeqLen { max_len, elem }) => {
-            let (er, ew) = repr_of(s, elem, opts, target, tree, var)?;
+            let (er, ew) = repr_of(s, elem, opts, input, tree, var)?;
             let max_len = match *max_len {
                 OPEN_LEN => open_seq_len(ew, opts),
                 n if opts.seq_cap_room => n
@@ -411,7 +417,7 @@ pub(crate) fn repr_of(
             let mut parts = Vec::with_capacity(ss.len());
             let mut w = Width::ZERO;
             for (s, b) in ss.iter().zip(bs) {
-                let (r, pw) = repr_of(s, b, opts, target, tree, var)?;
+                let (r, pw) = repr_of(s, b, opts, input, tree, var)?;
                 w = w.try_add(pw, var)?;
                 parts.push(r);
             }
@@ -421,7 +427,7 @@ pub(crate) fn repr_of(
             let mut parts = Vec::with_capacity(ss.len());
             let mut w = Width::ZERO;
             for ((name, s), (_, b)) in ss.iter().zip(bs) {
-                let (r, pw) = repr_of(s, b, opts, target, tree, var)?;
+                let (r, pw) = repr_of(s, b, opts, input, tree, var)?;
                 w = w.try_add(pw, var)?;
                 parts.push((name.clone(), r));
             }
@@ -429,7 +435,7 @@ pub(crate) fn repr_of(
         }
         (Sort::Function { range, .. }, Bounds::Tuple(bs)) => match bs.as_slice() {
             [Bounds::FiniteDomain(keys), rb] => {
-                let (rr, rw) = repr_of(range, rb, opts, target, tree, var)?;
+                let (rr, rw) = repr_of(range, rb, opts, input, tree, var)?;
                 let n = u32::try_from(keys.len()).map_err(|_| limit(var))?;
                 Ok((
                     VarRepr::Function {
@@ -470,6 +476,7 @@ pub(super) fn admit(
     bounds: &Bounds,
     repr: &VarRepr,
     opts: &CompileOptions,
+    integers: IntegerPolicy,
 ) -> Result<(), DeclineReason> {
     if !opts.no_auto_widen {
         return Ok(());
@@ -482,7 +489,7 @@ pub(super) fn admit(
                 ..
             },
             VarRepr::Int { bits, .. },
-        ) if !opts.tlc_ints => {
+        ) if integers == IntegerPolicy::Math => {
             let available = opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS);
             (bits.bits() > available).then_some(EncodingLimit::Integer {
                 bits: bits.bits(),
@@ -515,22 +522,23 @@ fn int_repr(
     (min, max): (i64, i64),
     (open_low, open_high): (bool, bool),
     opts: &CompileOptions,
+    integers: IntegerPolicy,
     var: Option<VarId>,
 ) -> Result<(VarRepr, Width), DeclineReason> {
     let (tlc_lo, tlc_hi) = (i64::from(i32::MIN), i64::from(i32::MAX));
     let room = |bits: u32| (1i64 << bits.min(TLC_INT_BITS)) - 1;
     let span = room(opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS));
-    let lo = match (open_low, opts.tlc_ints) {
+    let lo = match (open_low, integers == IntegerPolicy::Tlc32) {
         (false, _) => min,
         (true, true) => tlc_lo,
         (true, false) => min.saturating_sub(span),
     };
-    let hi = match (open_high, opts.tlc_ints) {
+    let hi = match (open_high, integers == IntegerPolicy::Tlc32) {
         (false, _) => max,
         (true, true) => tlc_hi,
         (true, false) => max.saturating_add(span),
     };
-    // TLC holds no integer past 32 bits
+    // the canonical state format has signed 32-bit leaves in both modes
     let (lo, hi) = (lo.clamp(tlc_lo, tlc_hi), hi.clamp(tlc_lo, tlc_hi));
     let count = u64::try_from(i128::from(hi) - i128::from(lo) + 1).map_err(|_| {
         DeclineReason::LayoutLimit {
@@ -963,6 +971,7 @@ fn repeat(
 mod tests {
     use super::{OPEN_LEN, int_repr, open_seq_len, place};
     use crate::pipeline::types::{CompileOptions, VarRepr, Width};
+    use warpspec_sema::IntegerPolicy;
 
     /// Placement one element at a time, the rule `place` must agree with
     fn naive(r: &VarRepr, at: u64, out: &mut Vec<(u64, u64)>) -> u64 {
@@ -1067,7 +1076,7 @@ mod tests {
     #[test]
     fn open_integers_take_room_or_tlc_range() {
         let opts = CompileOptions::default();
-        let (r, w) = int_repr((0, 3), (false, true), &opts, None).unwrap();
+        let (r, w) = int_repr((0, 3), (false, true), &opts, IntegerPolicy::Math, None).unwrap();
         // 5 bits of room past 3: 0..=34, 35 values
         assert_eq!(
             r,
@@ -1078,11 +1087,7 @@ mod tests {
             }
         );
         assert_eq!(w, Width::new(6));
-        let tlc = CompileOptions {
-            tlc_ints: true,
-            ..CompileOptions::default()
-        };
-        let (r, _) = int_repr((0, 3), (true, true), &tlc, None).unwrap();
+        let (r, _) = int_repr((0, 3), (true, true), &opts, IntegerPolicy::Tlc32, None).unwrap();
         assert_eq!(
             r,
             VarRepr::Int {

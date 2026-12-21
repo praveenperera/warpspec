@@ -2211,6 +2211,7 @@ fn tier0_raises_tlcs_value_errors_with_tlcs_exit_and_message() {
                 "check",
                 &s,
                 "--cpu",
+                "--tlc-ints",
                 "--no-cache",
                 "--json",
                 "--cpu-backend",
@@ -2323,12 +2324,9 @@ fn an_incomplete_initial_state_exits_255_with_partial_state_and_no_totals() {
     }
 }
 
-/// Default-mode (`Ints::Default`, without `--tlc-ints`) cold CPU checking of 32-bit integer
-/// overflow in `Next`, `CONSTRAINT`, and `ACTION_CONSTRAINT` agrees with the compiled pipeline
-/// on TLC's exit 255 (`EvalError::Next { raised: Raised::Module, .. }`) instead of aborting
-/// with `StopKind::Runner` disagreement
+/// TLC integer overflow in Next and constraints keeps the module exit
 #[test]
-fn default_cold_cpu_32bit_overflow_in_next_and_constraints_exits_255() {
+fn tlc_cold_cpu_32bit_overflow_in_next_and_constraints_exits_255() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
         (
@@ -2382,6 +2380,7 @@ fn default_cold_cpu_32bit_overflow_in_next_and_constraints_exits_255() {
                 spec,
                 cfg,
                 "--cpu",
+                "--tlc-ints",
                 "--no-cache",
                 "--json",
                 "--cpu-backend",

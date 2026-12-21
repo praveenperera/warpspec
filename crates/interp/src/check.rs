@@ -968,6 +968,8 @@ pub enum Stop {
     },
     /// SANY rejects the spec, with its messages
     Spec(String),
+    /// TLC rejects an oversized numeral before startup
+    Numeral(String),
     /// The cfg does not parse, or names what the spec does not define
     Config(String),
     /// Reading or parsing the configuration failed before SANY
@@ -1006,6 +1008,7 @@ impl Stop {
             | Stop::MaybeEval(m)
             | Stop::Unsupported(m)
             | Stop::Spec(m)
+            | Stop::Numeral(m)
             | Stop::Config(m)
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
