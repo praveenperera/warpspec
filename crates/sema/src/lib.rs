@@ -12,14 +12,13 @@
 //! - [`level`]: the level of an expression under SANY's rules or TLC's bound
 //!   (`LevelSemantics`), one walk every engine shares.
 //! - [`binding`]: what the cfg binds each declaration and body to, in TLC's order and with
-//!   TLC's errors (`SpecProcessor::plan`, `BindingPlan`), which every engine reads.
+//!   TLC's errors (`SpecProcessor::plan`, `InitialBindings`), which every engine reads.
 //! - [`hir`]: the resolved program every engine reads (`Expr`, `ExprId`, `OpId`, `BuiltinId`),
 //!   with no evaluated value and no cache in it.
 //! - [`resolve`]: binds the lowered tree's names into [`hir`] once, when the spec loads.
 //! - [`plan`]: the resolved program and the cfg parts a check evaluates against it
-//!   (`ResolvedProgram`, `CheckPlan`), with TLC's startup order (`StartupOrder`).
-//! - [`scoped`]: the cfg's module-scoped replacements (`X <-[M] Y`) applied once to the lowered
-//!   modules, for every engine.
+//!   (`ResolvedProgram`, `CheckPlan`), with TLC's startup order (`StartupPlan`).
+//! - [`scoped`]: where a lowered definition was written, which a module-scoped cfg entry names.
 //! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
 //!   TLC's order, with their names and what kept each whole.
 
@@ -46,8 +45,8 @@ pub use actions::{
     Refusal, SplitError, Step, Stop, Thrown, Written,
 };
 pub use binding::{
-    Binding, BindingPlan, OverrideEntry, OverrideKind, PlanError, ResolvedOverride, SanyTables,
-    SpecProcessor,
+    Binding, InitialBindings, LoadedModules, LookupSite, Meaning, PlanError, PlanRefusal,
+    Resolution, Source, SpecProcessor,
 };
 pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_models, cfg_names};
 pub use jvm::{

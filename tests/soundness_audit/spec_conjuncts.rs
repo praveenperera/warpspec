@@ -49,7 +49,7 @@ fn a_false_conjunct_behind_let_or_an_application_stops_as_tlc_stops() {
         "SpecLetConstNum",
         &[],
         &Expect::everywhere(Tlc::Config(
-            "The operator N, which equals 3, cannot be used as a spec",
+            "The operator N, which equals 3,\ncannot be used as a spec",
         )),
     );
 }
@@ -59,11 +59,11 @@ fn a_let_literal_in_the_specification_is_tlcs_cfg_error() {
     for (module, message) in [
         (
             "SpecLetCfg",
-            "The operator C, which equals 4, cannot be used as a spec",
+            "The operator C, which equals 4,\ncannot be used as a spec",
         ),
         (
             "SpecLetStr",
-            "The operator S, which equals \"s\", cannot be used as a spec",
+            "The operator S, which equals \"s\",\ncannot be used as a spec",
         ),
     ] {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Config(message)));

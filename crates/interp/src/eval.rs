@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 pub(crate) use warpspec_sema::evaluation::Defer;
 use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
+use warpspec_sema::plan::Destination;
 use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 use warpspec_tlc_value::order::OrderStamp;
 use warpspec_tlc_value::{FcnKind, RuntimeClass};
@@ -498,6 +499,8 @@ impl<T> Fold<T> {
 pub(crate) struct OpCache {
     /// The value of a definition TLC computes at startup
     pub(crate) memo: RefCell<Fold<Value>>,
+    /// Where SpecProcessor actually installed a value, independent of evaluation memoization
+    pub(crate) installed: Cell<Installation>,
     /// What an INSTANCE substitution's pure, state-level definition keeps between uses
     pub(crate) subst: Option<SubstMemo>,
     /// What a pure state-level 0-arg definition reading a subset of state variables keeps
@@ -507,11 +510,21 @@ pub(crate) struct OpCache {
     pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
 }
 
+/// A successful substitution writes only a declaration. A definition can also write the root
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Installation {
+    #[default]
+    Unwritten,
+    Declaration,
+    Root,
+}
+
 impl OpCache {
     /// An empty cache of the shape `plan` gives
     pub(crate) fn of(plan: &CachePlan) -> Self {
         OpCache {
             memo: RefCell::default(),
+            installed: Cell::default(),
             subst: plan.subst.then(SubstMemo::default),
             state_memo: plan
                 .state_memo
@@ -1069,9 +1082,9 @@ pub(crate) struct Machine<'p> {
     /// by definition: TLC shares one such value and builds it in place on the first
     /// operation that needs it built, such as `Cardinality`, after which it walks no repeat
     shared_cups: RefCell<Vec<(LazySet, String)>>,
-    /// The step of TLC's startup being computed ([`warpspec_sema::plan::StartupOrder`]), where a
+    /// The step of TLC's startup being computed ([`warpspec_sema::plan::StartupPlan`]), where a
     /// definition may make a new string, or `None` outside startup
-    pub(crate) startup_at: Cell<Option<u32>>,
+    pub(crate) startup_at: Cell<Option<usize>>,
     environment_loaded: Cell<bool>,
     /// Tool.getActions uses TLCState.Empty before any checker owns registers
     pub(crate) splitting_actions: Cell<bool>,
@@ -2613,7 +2626,20 @@ impl<'p> Machine<'p> {
         }
         let Some(written) = self.written_set(set, env, cx, budget) else {
             let s = self.eval(set, env, cx)?;
-            return value::member(x, &s, budget).inspect_err(|f| self.raised_on_with(&s, &[x], f));
+            return value::member(x, &s, budget).inspect_err(|f| {
+                // these native operators supply values without a source in TLC's diagnostic pass
+                if matches!(
+                    set.kind,
+                    ExprKind::Builtin(
+                        BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings,
+                        _
+                    )
+                ) {
+                    self.raised_here_formatting(&[x], f);
+                } else {
+                    self.raised_on_with(&s, &[x], f);
+                }
+            });
         };
         let (xs, xenv, xcx, keeps) = match written {
             Written::Kept(v) => return value::member(x, &v, budget),
@@ -3369,7 +3395,7 @@ impl<'p> Machine<'p> {
     fn fold_due(&self, id: OpId) -> bool {
         self.startup_at
             .get()
-            .is_none_or(|at| self.prog.plan.startup.keeps(id, at))
+            .is_none_or(|at| self.prog.plan.startup.storage.keeps(id, at))
     }
 
     /// Whether a use of `id` may read a value TLC computed at startup rather than the body.
@@ -3493,10 +3519,18 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
-    /// A replaced name resolves to the definition even when its target already holds a value
-    pub(crate) fn compute_startup(&self, id: OpId, slot: DefinitionSlot) -> R<()> {
+    /// Evaluate a startup instruction. Only a successful normalization commits its destinations
+    pub(crate) fn compute_startup(
+        &self,
+        id: OpId,
+        slot: DefinitionSlot,
+        destination: Destination,
+    ) -> R<()> {
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
+        if slot == DefinitionSlot::Own && cache.installed.get() != Installation::Unwritten {
+            return Ok(());
+        }
         if matches!(
             op.body.kind,
             ExprKind::Builtin(BuiltinId::Java(JavaNative::IoEnv), _)
@@ -3506,20 +3540,30 @@ impl<'p> Machine<'p> {
             *cache.memo.borrow_mut() = Fold::Unfolded;
             return Ok(());
         }
-        let own = slot == DefinitionSlot::Own;
-        if !op.rec_fn {
-            if own && cache.memo.borrow().value().is_some() {
-                return Ok(());
-            }
-            return self.fold_global(id).map(drop);
+        if op.rec_fn {
+            let ExprKind::FuncCons(binds, _) = &op.body.kind else {
+                return Err(Fault::unsupported("recursive definition without a domain"));
+            };
+            self.fold_domain(id, binds)?;
+        } else {
+            self.fold_global(id)?;
         }
-        if !op.startup.keeps_domain() || (own && cache.rec_dom.borrow().value().is_some()) {
-            return Ok(());
-        }
-        let ExprKind::FuncCons(binds, _) = &op.body.kind else {
-            return Ok(());
-        };
-        self.fold_domain(id, binds).map(drop)
+        cache.installed.set(match destination {
+            Destination::DeclarationAndRoot => Installation::Root,
+            Destination::Declaration => Installation::Declaration,
+        });
+        Ok(())
+    }
+
+    /// Read only an installed root result, without evaluating any operator again
+    pub(crate) fn root_value(&self, id: OpId) -> Option<Value> {
+        debug_assert!(self.root_written(id));
+        self.prog.cache(id).memo.borrow().value().cloned()
+    }
+
+    /// Whether startup replaced the definition in TLC's root table
+    pub(crate) fn root_written(&self, id: OpId) -> bool {
+        self.prog.cache(id).installed.get() == Installation::Root
     }
 
     fn call_global_lazy(
@@ -3531,6 +3575,7 @@ impl<'p> Machine<'p> {
         mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         let op = &self.prog.hir.ops[id];
+        check_arity(op, args)?;
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
             // a definition SpecProcessor failed to compute is left to the caller's EvalControl
@@ -3584,13 +3629,6 @@ impl<'p> Machine<'p> {
         if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
             let entry = self.saved_entry(op, owner, args, env, cx)?;
             return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
-        }
-        if args.len() != op.params.len() {
-            return Err(Fault::unsupported(format!(
-                "{} applied to {} arguments",
-                op.name,
-                args.len()
-            )));
         }
         let slots = args
             .iter()
@@ -3875,6 +3913,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         let op = &self.prog.hir.ops[id];
+        check_arity(op, args)?;
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
             if let Some(v) = self.folded(id)? {
@@ -3910,13 +3949,6 @@ impl<'p> Machine<'p> {
         if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
             let entry = self.saved_entry(op, owner, args, env, cx)?;
             return self.eval(entry.body, &entry.env, entry.state.context(cx));
-        }
-        if args.len() != op.params.len() {
-            return Err(Fault::unsupported(format!(
-                "{} applied to {} arguments",
-                op.name,
-                args.len()
-            )));
         }
         let slots = args
             .iter()
@@ -5840,6 +5872,19 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
         }
         _ => unreachable!("only a function has a key in its domain"),
     })
+}
+
+/// Refuses a call the resolver built with another number of arguments than the operator takes,
+/// before a cached, folded or saved value could answer it
+fn check_arity(op: &OpDef, args: &[Expr]) -> R<()> {
+    match args.len() == op.params.len() {
+        true => Ok(()),
+        false => Err(Fault::unsupported(format!(
+            "{} applied to {} arguments",
+            op.name,
+            args.len()
+        ))),
+    }
 }
 
 #[cfg(test)]

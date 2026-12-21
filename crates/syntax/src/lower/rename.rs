@@ -1,6 +1,6 @@
 //! Renaming a free name apart, refusing a binder that would capture it
 
-use super::{Ast, map_children};
+use super::{Ast, Name, map_children};
 
 /// `a` with every free use of the name x renamed y; a binder of x inside is refused, and so is
 /// one of y, which would capture the y the rename means
@@ -25,9 +25,9 @@ pub fn rename(a: &Ast, x: &str, y: &str) -> Result<Ast, String> {
     }
     let mut err = None;
     let out = match a {
-        Ast::Ident(n) if n == x => Ast::Ident(y.to_string()),
+        Ast::Ident(n) if n == x => Ast::Ident(Name::new(y)),
         Ast::Apply(n, args) if n == x => Ast::Apply(
-            y.to_string(),
+            Name::new(y),
             args.iter()
                 .map(|e| {
                     rename(e, x, y).unwrap_or_else(|w| {

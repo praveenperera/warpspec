@@ -52,8 +52,8 @@ use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, ViewShape, one, write_text};
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
-    Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
-    invariant_needs_runtime, needs_runtime, prunes,
+    Action, CoreProgram, CoreVal, Effect, End, InitAction, Slot, Stmt, VerifiedCore,
+    each_search_stmt, invariant_needs_runtime, needs_runtime, prunes,
 };
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
@@ -82,9 +82,23 @@ pub fn lower(core: VerifiedCore<'_, '_>) -> Result<CompiledPackage, LowerError> 
     if let Some(limit) = opts.max_temps {
         stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
     }
+    let request = core.layout().input().request;
+    // the packed invariant result carries no exception class. A deferred constant
+    // error must be raised on the first checked state, not reported at compile time
+    if request.purpose() == ModelPurpose::VerdictReady
+        && let Some(inv) = core.program().invariants.iter().find(|inv| {
+            matches!(inv.body.end, End::Raise(site)
+                if !core.program().sites[site.0 as usize].fault.is_encoding_limit())
+        })
+    {
+        return Err(unsupported(format!(
+            "invariant {} always raises an evaluation error the compiled search cannot classify",
+            inv.name
+        ))
+        .into());
+    }
     let mut budget = core.budget;
     let (raw, decoder) = build_raw(&core, &mut budget)?;
-    let request = core.layout().input().request;
     let m = match raw {
         CompiledArtifact::Verdict(m) => m.into_module(),
         CompiledArtifact::Probe(m) => m.into_module(),

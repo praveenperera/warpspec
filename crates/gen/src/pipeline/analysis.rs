@@ -694,6 +694,7 @@ pub(super) struct Scoped<'a, T> {
 /// The executable part of startup, shared by the solver and the specializer
 pub(super) struct SearchPlan<'a> {
     pub init: &'a Expr,
+    pub next: &'a Expr,
     pub actions: Vec<Scoped<'a, StartupAction<'a>>>,
     pub invariants: Vec<Scoped<'a, ActiveCheck<'a>>>,
 }
@@ -711,6 +712,7 @@ enum PreparedFrame<'a> {
 /// construction and step-2 admission
 struct PreparedPlan<'a> {
     init: &'a Expr,
+    next: &'a Expr,
     actions: Vec<(&'a StartupAction<'a>, Vec<PreparedFrame<'a>>)>,
     invariants: Vec<(&'a ActiveCheck<'a>, Vec<PreparedFrame<'a>>)>,
 }
@@ -723,6 +725,11 @@ impl<'a> PreparedPlan<'a> {
         let Some(init) = &input.plan.init else {
             return Err(DeclineReason::UnsupportedFeature {
                 why: "the specification states no initial predicate".into(),
+            });
+        };
+        let Some(next) = &input.plan.next else {
+            return Err(DeclineReason::UnsupportedFeature {
+                why: "the specification states no next-state action".into(),
             });
         };
         let mut actions = Vec::with_capacity(input.actions.len());
@@ -740,6 +747,7 @@ impl<'a> PreparedPlan<'a> {
         }
         Ok(Self {
             init,
+            next,
             actions,
             invariants,
         })
@@ -783,6 +791,7 @@ impl<'a> PreparedPlan<'a> {
         }
         Ok(SearchPlan {
             init: self.init,
+            next: self.next,
             actions,
             invariants,
         })

@@ -1,0 +1,522 @@
+//! Bind the names that cfg processing can change to the declaration SANY selects for each
+//! occurrence, preserving the writer across expansion
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use hashbrown::HashTable;
+use warpspec_sema::binding::{
+    Binding, BodySource, BuiltinConstant, DeclKind, DeclSource, InitialBindings, LookupSite,
+    Meaning, PlanValue, Resolution, Source, TableId, WrittenOpId,
+};
+use warpspec_sema::hir::{BuiltinId, ConstId, OpId, VarId};
+use warpspec_sema::overrides::JavaOverride;
+use warpspec_sema::resolve::{References, SiteBinding, Target};
+use warpspec_sema::scopes::Scopes;
+use warpspec_syntax::lower::{self, Ast, Instance, InternalRef, Module, Name, QualifiedName};
+
+use super::{L, Loader, config, refused_reference, unsupported, value_err};
+use crate::value::{Dom, Items, Value};
+
+/// The lowered spelling of a name SANY spells canonically, which the loaded definitions
+/// are indexed by
+pub(super) fn lowered(name: &str) -> &str {
+    lower::spelling(name).unwrap_or(name)
+}
+
+pub(super) struct Bindings<'a> {
+    scopes: &'a Scopes<'a>,
+    pub(super) plan: &'a InitialBindings,
+    /// The spellings of the declarations and bodies the cfg binds, which lowering makes
+    /// ordinary sites and an INSTANCE substitutes at the instantiating module, so the binding
+    /// pass looks each occurrence up where it is written. It decides no meaning
+    cfg_names: HashSet<String>,
+}
+
+impl<'a> Bindings<'a> {
+    pub(super) fn new(scopes: &'a Scopes<'a>, plan: &'a InitialBindings) -> Self {
+        let cfg_names = plan
+            .declarations()
+            .iter()
+            .map(|(_, d)| lowered(d.name()).to_owned())
+            .chain(
+                plan.bodies()
+                    .iter()
+                    .filter(|(_, b)| b.source() != BodySource::Java)
+                    .map(|(_, b)| lowered(b.name()).to_owned()),
+            )
+            .collect();
+        Self {
+            scopes,
+            plan,
+            cfg_names,
+        }
+    }
+
+    /// Whether the cfg binds a declaration or body spelled `name`, which lowering keeps an
+    /// ordinary site of
+    pub(super) fn affects(&self, name: &str) -> bool {
+        self.cfg_names.contains(name)
+    }
+
+    /// Give implicit arguments the same caller-owned substitution site as explicit WITH
+    pub(super) fn implicit(&self, inst: &mut Instance, group: &[Module]) {
+        for n in group.iter().flat_map(|m| &m.constants) {
+            if self.cfg_names.contains(n)
+                && !inst.params.iter().any(|(p, _)| p == n)
+                && !inst.subs.iter().any(|(s, _)| s == n)
+            {
+                inst.subs
+                    .push((n.clone(), Ast::Ident(Name::new(n.as_str()))));
+            }
+        }
+    }
+
+    pub(super) fn let_overrides(&self) -> HashSet<(Option<String>, String)> {
+        let root = self
+            .plan
+            .declarations()
+            .iter()
+            .filter(|(_, d)| {
+                d.source() != DeclSource::Replacement
+                    || self.scopes.let_operator(lowered(d.name())).is_none()
+            })
+            .map(|(_, d)| (None, lowered(d.name())));
+        let scoped = self
+            .plan
+            .bodies()
+            .iter()
+            .filter(|(_, b)| b.source() != BodySource::Java)
+            .map(|(_, b)| (Some(b.module()), lowered(b.name())));
+        self.scopes.let_instance_cfg_overrides(root.chain(scoped))
+    }
+
+    /// Binds every name occurrence of the loaded definitions and ASSUMEs to what the plan's
+    /// lookup of it where it is written means, wherever a cfg binding or a Java method
+    /// changes what its module wrote
+    pub(super) fn references(
+        &self,
+        loader: &Loader<'_>,
+        written: &HashMap<String, OpId>,
+    ) -> L<References> {
+        let mut sites = Sites {
+            bindings: self,
+            loader,
+            written,
+            refs: References::new(
+                loader
+                    .vars
+                    .iter()
+                    .map(|(n, &i)| (n.clone(), VarId::from_index(i as usize)))
+                    .collect(),
+            ),
+            internal: HashMap::new(),
+        };
+        for (i, (d, (owner, _))) in loader.defs.iter().zip(&loader.origins).enumerate() {
+            let source = loader
+                .replaced_defs
+                .get(&OpId::from_index(i))
+                .map_or(i, |id| id.index());
+            // java helpers share the original Arc and compile with empty references
+            // only a cfg copy owns a new tree that needs its source's internal edges
+            let Some(home) = loader.homes[source] else {
+                continue;
+            };
+            let def = &loader.defs[source].name;
+            for edge in loader.modules[home]
+                .internal_refs
+                .iter()
+                .filter(|r| r.def == *def)
+            {
+                sites.internal.insert(&edge.names, edge);
+            }
+            sites.visit(owner, &d.body)?;
+            sites.internal.clear();
+        }
+        for m in loader.modules {
+            for a in &m.assumes {
+                sites.visit(&m.name, &a.expr)?;
+            }
+        }
+        for name in &self.cfg_names {
+            sites.refs.require_bound(name);
+        }
+        Ok(sites.refs)
+    }
+}
+
+struct Sites<'a> {
+    bindings: &'a Bindings<'a>,
+    loader: &'a Loader<'a>,
+    written: &'a HashMap<String, OpId>,
+    refs: References,
+    internal: HashMap<&'a str, &'a InternalRef>,
+}
+
+impl<'a> Sites<'a> {
+    fn visit(&mut self, owner: &str, a: &Ast) -> L<()> {
+        if let Ast::Let(defs, body) = a {
+            for d in defs {
+                let from = d.origin.as_ref().map_or(owner, |(m, _)| m.as_str());
+                self.visit(from, &d.body)?;
+            }
+            return self.visit(owner, body);
+        }
+        if let Ast::Ident(name) | Ast::Apply(name, _) = a {
+            self.bind(owner, name)?;
+        }
+        for child in lower::children(a) {
+            self.visit(owner, child)?;
+        }
+        Ok(())
+    }
+
+    /// The module whose scope selects the declaration the occurrence `name` written in module
+    /// `owner` denotes, and its name there
+    fn writer<'n>(&self, owner: &'n str, name: &'n str) -> (&'n str, &'n str)
+    where
+        'a: 'n,
+    {
+        let loader = self.loader;
+        // expansion qualifies an internal edge but the edge still denotes its source declaration
+        if let Some(&edge) = self.internal.get(name) {
+            let source = edge.copied_by.as_ref().unwrap_or(&edge.module);
+            let original = loader
+                .renamed
+                .get(&edge.name)
+                .map_or(&edge.name, |(_, n)| n);
+            (source.as_str(), original.as_str())
+        } else if let Some((module, original)) = loader.renamed.get(name) {
+            (module.as_str(), original.as_str())
+        } else {
+            (owner, name)
+        }
+    }
+
+    /// Binds the occurrence `name` written in module `owner` to what the plan's lookup of it
+    /// there means. A declaration as its module wrote it is the loaded namespace's to
+    /// implement, so only what a cfg binding or a Java method put in its place is recorded
+    fn bind(&mut self, owner: &str, name: &Name) -> L<()> {
+        let Bindings { scopes, plan, .. } = self.bindings;
+        let (module, original) = self.writer(owner, name);
+        let resolution = plan.lookup(LookupSite::Occurrence {
+            module,
+            name: original,
+        });
+        let rebound = match resolution.source {
+            Source::Declaration(id) => {
+                let d = plan.declarations().at(id);
+                d.kind() == DeclKind::Definition || d.source() == DeclSource::Replacement
+            }
+            Source::Body(id) => plan.bodies().at(id).source() != BodySource::Java,
+            // every occurrence of a name the cfg binds somewhere is recorded, so the resolver
+            // never reads the bound declaration's in the place of another of its spelling
+            Source::Written | Source::Nothing if self.spelled_like_bound(name, original) => {
+                return self.bind_written(owner, name, resolution);
+            }
+            Source::Builtin | Source::Written | Source::Nothing => {
+                return Ok(());
+            }
+        };
+        let target = match (resolution.meaning, rebound) {
+            // a Java method TLC binds to a standard module's body is the module's own
+            // operator, which the loaded namespace computes where no builtin does
+            (Meaning::Native(java), false) => match self.loader.native_target(java, name) {
+                Some(t) => t,
+                None => return Ok(()),
+            },
+            _ => self.target(name, owner, resolution)?,
+        };
+        if let Some(edge) = self.internal.get(name.as_str())
+            && let Some(&copied) = self.written.get(name.as_str())
+            && let Some(arity) = scopes.arity(Some(&edge.module), &edge.name)
+            && self.loader.defs[copied.index()].params.len() != arity
+            && rebound
+        {
+            return Err(unsupported(format!(
+                "parameterized instance changes the arguments to {name} in {owner}"
+            )));
+        }
+        self.refs
+            .bind(
+                name,
+                SiteBinding {
+                    meaning: resolution.meaning,
+                    source: resolution.source,
+                    target,
+                    rebound,
+                },
+            )
+            .map_err(refused_reference)
+    }
+
+    /// Whether the occurrence `name`, whose declaration its writer names `original`, ends in
+    /// a spelling the cfg binds somewhere, which the resolver requires every occurrence of to
+    /// be recorded
+    fn spelled_like_bound(&self, name: &str, original: &str) -> bool {
+        let base = QualifiedName::parse(name).terminal();
+        let renamed = self
+            .loader
+            .renamed
+            .get(base)
+            .map_or(base, |(_, n)| n.as_str());
+        [name, original, base, renamed]
+            .into_iter()
+            .any(|n| self.bindings.affects(n))
+    }
+
+    /// Records the occurrence `name` written in module `owner`, of a spelling the cfg binds
+    /// elsewhere, that reads a declaration as written: a definition by the loaded copy of its
+    /// text, a constant or a name the scope lacks by the lexical frames around it
+    fn bind_written(&mut self, owner: &str, name: &Name, r: Resolution) -> L<()> {
+        let Bindings { scopes, plan, .. } = self.bindings;
+        let missing = || unsupported(format!("cannot bind {name} in module {owner}"));
+        let symbol = match r.meaning {
+            Meaning::Own(key) => plan.declaration(key),
+            Meaning::Variable(_) => return Ok(()),
+            Meaning::Absent
+            | Meaning::Written(_)
+            | Meaning::Value(_)
+            | Meaning::Native(_)
+            | Meaning::Table(_) => {
+                return self
+                    .refs
+                    .require_local(name, owner)
+                    .map_err(refused_reference);
+            }
+        };
+        let target = match symbol.written() {
+            Some((m, n)) if scopes.standard_module(m) => {
+                let (bi, k) = builtin(n).ok_or_else(missing)?;
+                Target::Native(bi, k)
+            }
+            Some((m, n)) if let Some(&id) = self.written.get(name.as_str()) => {
+                let (module, original) = &self.loader.origins[id.index()];
+                if module != m || original != n || self.loader.ambiguous.contains_key(name.as_str())
+                {
+                    return Err(missing());
+                }
+                Target::Operator(id)
+            }
+            _ => {
+                return self
+                    .refs
+                    .require_local(name, owner)
+                    .map_err(refused_reference);
+            }
+        };
+        self.refs
+            .bind(
+                name,
+                SiteBinding {
+                    meaning: r.meaning,
+                    source: r.source,
+                    target,
+                    rebound: false,
+                },
+            )
+            .map_err(refused_reference)
+    }
+
+    /// The loaded implementation of what a cfg binding or a Java method put in the place of
+    /// the occurrence `name`
+    fn target(&self, name: &str, owner: &str, r: Resolution) -> L<Target> {
+        let missing = || unsupported(format!("cannot bind {name} in module {owner}"));
+        Ok(match r.meaning {
+            Meaning::Written(w) => Target::Operator(self.loader.invocation(w).ok_or_else(missing)?),
+            Meaning::Value(c) => Target::Value(ConstId::from_index(c.index())),
+            Meaning::Native(java) => self.loader.native_target(java, name).ok_or_else(missing)?,
+            Meaning::Table(t) => self.loader.table_target(t).ok_or_else(missing)?,
+            Meaning::Own(_) | Meaning::Variable(_) | Meaning::Absent => return Err(missing()),
+        })
+    }
+}
+
+fn builtin(name: &str) -> Option<(BuiltinId, usize)> {
+    match lower::spelling(name) {
+        Some("-.") => Some((BuiltinId::Neg, 1)),
+        Some(symbol) => BuiltinId::infix(symbol).map(|bi| (bi, 2)),
+        None => BuiltinId::named(name),
+    }
+}
+
+impl Loader<'_> {
+    /// Find the loaded implementation of a Java method, including named copies
+    fn native_definition(&self, id: JavaOverride, site: &str) -> Option<OpId> {
+        let op = id.operator();
+        self.origins
+            .iter()
+            .enumerate()
+            .filter(|(i, (module, name))| {
+                module == op.module
+                    && name == op.name
+                    && self.homes[*i].is_some()
+                    && self.defs[*i].params.len() == op.arity
+            })
+            .min_by_key(|(i, _)| self.defs[*i].name != site)
+            .map(|(i, _)| OpId::from_index(i))
+    }
+
+    /// The loaded definition of the Java method `java` by its own name
+    pub(super) fn native_definition_named(&self, java: JavaOverride) -> Option<OpId> {
+        self.native_definition(java, java.operator().name)
+    }
+
+    /// What computes the Java method `java` for the occurrence `site`: the evaluator's
+    /// builtin, else the loaded definition of the module's that the evaluator computes as it
+    pub(super) fn native_target(&self, java: JavaOverride, site: &str) -> Option<Target> {
+        let op = java.operator();
+        match builtin(op.name) {
+            Some((bi, k)) => Some(Target::Native(bi, k)),
+            None => self.native_definition(java, site).map(Target::Operator),
+        }
+    }
+
+    /// The function from argument tuples that holds the table `t`, with the arity its rows
+    /// take
+    pub(super) fn table_target(&self, t: TableId) -> Option<Target> {
+        let value = *self.table_values.get(&t)?;
+        Some(Target::Table {
+            table: t,
+            value,
+            arity: self.plan.table(t).arity,
+        })
+    }
+
+    /// The uncached invocation of the written definition `w`'s body, which every use a
+    /// replacement binds reads: TLC evaluates the definition it holds directly, past the
+    /// value startup keeps for that definition's own name
+    pub(super) fn invocation(&self, w: WrittenOpId) -> Option<OpId> {
+        self.written_ops.get(&w).map(|op| op.invocation)
+    }
+
+    /// The table `t` as TLC's `OpRcdValue` shows it: every row the cfg wrote, repeats
+    /// included, in its order, as its arguments followed by its value
+    pub(super) fn table_shown(&self, t: TableId) -> L<String> {
+        let mut out = String::from("{");
+        for (i, (args, v)) in self.plan.table(t).rows.iter().enumerate() {
+            out.push_str(if i == 0 { " <" } else { ", <" });
+            for (j, a) in args.iter().chain([v]).enumerate() {
+                if j > 0 {
+                    out.push_str(", ");
+                }
+                self.cfg_value(a)?.write_tla(&mut out);
+            }
+            out.push('>');
+        }
+        out.push('}');
+        Ok(out)
+    }
+
+    /// The name each installed value is known by in TLC's messages: the first declaration or
+    /// body the cfg binds it to, a built-in constant's own, or a table's
+    pub(super) fn const_names(&self) -> Vec<String> {
+        let plan = self.plan;
+        let mut names = vec![String::new(); self.const_table.len()];
+        let bound = plan
+            .declarations()
+            .iter()
+            .map(|(_, d)| (d.name(), d.binding()))
+            .chain(plan.bodies().iter().map(|(_, b)| (b.name(), b.binding())));
+        for (name, binding) in bound {
+            if let Binding::Value(c) = binding
+                && names[c.index()].is_empty()
+            {
+                names[c.index()] = lowered(name).to_string();
+            }
+        }
+        for (c, v) in plan.values() {
+            if let PlanValue::Builtin(b) = v {
+                names[c.index()] = b.name().to_string();
+            }
+        }
+        for (t, tbl) in plan.tables() {
+            if let Some(c) = self.table_values.get(&t) {
+                names[c.index()] = tbl.name.clone();
+            }
+        }
+        names
+    }
+
+    /// Install the plan's values by their ids, then each table as a function from argument
+    /// tuples, and check that every definition and Java method the plan binds is loaded
+    pub(super) fn bind_constants(&mut self) -> L<()> {
+        let plan = self.plan;
+        let mut table = Vec::new();
+        for (_, v) in plan.values() {
+            table.push(match v {
+                PlanValue::Cfg(v) => self.cfg_value(v)?,
+                PlanValue::Builtin(BuiltinConstant::True) => Value::Bool(true),
+                PlanValue::Builtin(BuiltinConstant::False) => Value::Bool(false),
+                PlanValue::Builtin(BuiltinConstant::Boolean) => {
+                    Value::set_sorted(Items::small(vec![Value::Bool(false), Value::Bool(true)]))
+                }
+            });
+        }
+        for (t, tbl) in plan.tables() {
+            // OpRcdValue.eval reads the first matching argument tuple
+            let mut seen = HashTable::<usize>::with_capacity(tbl.rows.len());
+            let mut rows: Vec<(Value, Value)> = Vec::with_capacity(tbl.rows.len());
+            for (args, v) in &tbl.rows {
+                let tuple = self.cfg_value(&warpspec_syntax::cfg::Value::Tuple(args.clone()))?;
+                let hash = tuple.hash64();
+                if seen.find(hash, |&i| rows[i].0 == tuple).is_none() {
+                    seen.insert_unique(hash, rows.len(), |&i| rows[i].0.hash64());
+                    rows.push((tuple, self.cfg_value(v)?));
+                }
+            }
+            self.table_values
+                .insert(t, ConstId::from_index(table.len()));
+            table.push(Value::fun(rows, Dom::Listed, self.cfg_budget).map_err(value_err)?);
+            let shown = self.table_shown(t)?;
+            self.table_arity_errors.insert(
+                t,
+                Arc::from(format!(
+                    "Attempted to apply the operator {shown}\nwith wrong number of arguments."
+                )),
+            );
+        }
+        self.const_table = table;
+        for (_, w) in plan.written().iter() {
+            let by = lowered(w.name());
+            if !self.index.contains_key(by) || self.ambiguous.contains_key(by) {
+                return Err(unsupported(format!("missing unique definition of {by}")));
+            }
+        }
+        let natives = plan.declarations().iter().map(|(_, d)| d.binding()).chain(
+            plan.bodies()
+                .iter()
+                .filter(|(_, b)| b.source() != BodySource::Java)
+                .map(|(_, b)| b.binding()),
+        );
+        for binding in natives {
+            // TLC takes a Java method of any arity on the right of a `<-`, and meets a
+            // mismatch only where it applies the replaced operator
+            if let Binding::Native(id) = binding {
+                let op = id.operator();
+                if self.native_target(id, op.name).is_none() {
+                    return Err(unsupported(format!(
+                        "missing implementation of {}!{}",
+                        op.module, op.name
+                    )));
+                }
+            }
+        }
+        // TLC's `initializeConstants` binds each constant's declaration, which the spec's
+        // occurrences read, apart from the root table, where a loaded Java method of the same
+        // name may sit over it
+        let root = plan.root_module();
+        for n in self.modules.iter().flat_map(|m| &m.constants) {
+            let occurrence = LookupSite::Occurrence {
+                module: root,
+                name: n,
+            };
+            if !matches!(plan.lookup(occurrence).source, Source::Declaration(_)) {
+                return Err(config(format!(
+                    "the constant {n}, which the cfg gives no value"
+                )));
+            }
+        }
+        Ok(())
+    }
+}

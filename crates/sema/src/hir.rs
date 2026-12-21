@@ -988,9 +988,8 @@ pub struct OpDef {
     /// Only there can the body give another answer at a use than at startup, so a use must know
     /// what startup kept before it reads the body
     pub startup_reads_state: bool,
-    /// The least level of its body (0 constant, 1 state, 2 action, 3 temporal): SANY's for a
-    /// zero-argument definition whose resolved body cannot show it, as one reaching an
-    /// INSTANCE that is not expanded, else 0
+    /// The least level of its body (0 constant, 1 state, 2 action, 3 temporal), including
+    /// unexpanded instances and operands a cfg value removes from the resolved expression
     pub least_level: u8,
     /// For each parameter, whether evaluating the body reads it at most once
     pub read_once: Vec<bool>,

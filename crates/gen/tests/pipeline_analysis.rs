@@ -758,7 +758,7 @@ fn declined(input: &CompilerInput<'_>, opts: &CompileOptions) -> DeclineReason {
 
 /// The class the analysis gives the check's Next root
 fn next_root(input: &CompilerInput<'_>, a: &Analysis) -> ExprClass {
-    a.expr_classes[&input.plan.next.id()]
+    a.expr_classes[&input.plan.next.as_ref().unwrap().id()]
 }
 
 const WITH_INV: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";

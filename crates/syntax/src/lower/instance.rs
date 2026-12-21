@@ -29,7 +29,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Ast, Bound, Def, Instance, InstanceRole, InternalRef, Module, PathEl};
+use super::{Ast, Bound, Def, Instance, InstanceRole, InternalRef, Module, Name, PathEl, Site};
 
 /// The definitions and assumptions an instance brings into the instantiating module
 #[derive(Debug)]
@@ -148,22 +148,29 @@ impl Rewrite {
             Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::At => a.clone(),
             Ast::Ident(n) => {
                 // an operator constant passed as an argument
-                if self.operators.contains(n) && !self.callable.contains(n) {
+                if self.operators.contains(n.as_str()) && !self.callable.contains(n.as_str()) {
                     self.operator_use(n, bound);
                 }
-                Ast::Ident(self.name(n, bound).unwrap_or_else(|| n.clone()))
+                // the copy is an occurrence of its own, apart from the one it copies
+                Ast::Ident(Name::new(
+                    self.name(n, bound).unwrap_or_else(|| n.to_string()),
+                ))
             }
             Ast::Intrinsic(op, args) => Ast::Intrinsic(*op, self.all(args, bound)),
             Ast::Apply(n, args) => {
                 // `I!__sub_F` takes no arguments unless it is callable, so an applied F
                 // cannot become it otherwise
-                let renamed = if self.subs.contains_key(n) && !self.callable.contains(n) {
-                    self.operator_use(n, bound);
-                    None
-                } else {
-                    self.name(n, bound)
-                };
-                Ast::Apply(renamed.unwrap_or_else(|| n.clone()), self.all(args, bound))
+                let renamed =
+                    if self.subs.contains_key(n.as_str()) && !self.callable.contains(n.as_str()) {
+                        self.operator_use(n, bound);
+                        None
+                    } else {
+                        self.name(n, bound)
+                    };
+                Ast::Apply(
+                    Name::new(renamed.unwrap_or_else(|| n.to_string())),
+                    self.all(args, bound),
+                )
             }
             Ast::Label(x) => Ast::Label(b(self.ast(x, bound))),
             Ast::Prime(x) => Ast::Prime(b(self.ast(x, bound))),
@@ -276,7 +283,7 @@ impl Rewrite {
                 Ast::Lambda(ps.clone(), b(body))
             }
             Ast::BoxAction(x, v) => Ast::BoxAction(b(self.ast(x, bound)), b(self.ast(v, bound))),
-            Ast::Temporal(k, v) => Ast::Temporal(k, self.all(v, bound)),
+            Ast::Temporal(k, v, _) => Ast::Temporal(k, self.all(v, bound), Site::fresh()),
         }
     }
 }
@@ -305,7 +312,10 @@ pub fn operator_substitute(x: &str, arity: usize, e: &Ast) -> Option<(Vec<String
         Ast::Lambda(ps, body) if ps.len() == arity => Some((ps.clone(), (**body).clone())),
         Ast::Ident(g) => {
             let ps: Vec<String> = (1..=arity).map(|i| format!("{x}!{i}")).collect();
-            let args = ps.iter().cloned().map(Ast::Ident).collect();
+            let args = ps
+                .iter()
+                .map(|p| Ast::Ident(Name::new(p.as_str())))
+                .collect();
             Some((ps, Ast::Apply(g.clone(), args)))
         }
         _ => None,
@@ -624,7 +634,7 @@ fn rename_ast_for_let_instances(
     match a {
         Ast::Ident(n) => {
             let n2 = lookup_rename(renames, n).unwrap_or(n);
-            Ast::Ident(n2.to_string())
+            Ast::Ident(Name::new(n2))
         }
         Ast::Apply(n, args) => {
             let n2 = lookup_rename(renames, n).unwrap_or(n).to_string();
@@ -632,7 +642,7 @@ fn rename_ast_for_let_instances(
                 .iter()
                 .map(|x| rename_ast_for_let_instances(x, shadows, inst_declared, renames, next_id))
                 .collect();
-            Ast::Apply(n2, args)
+            Ast::Apply(Name::new(n2), args)
         }
         Ast::Let(defs, body) => {
             let encloses = has_let_instance(body) || defs.iter().any(|d| has_let_instance(&d.body));
@@ -777,7 +787,7 @@ fn rename_ast_for_let_instances(
                     if let Some(renamed) = lookup_rename(renames, c)
                         && renamed != c.as_str()
                     {
-                        new_subs.push((c.clone(), Ast::Ident(renamed.to_string())));
+                        new_subs.push((c.clone(), Ast::Ident(Name::new(renamed))));
                     }
                 }
             }

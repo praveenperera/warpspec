@@ -1,12 +1,17 @@
 //! What a check evaluates once its names are resolved: the program ([`ResolvedProgram`]) and
 //! the cfg's parts read against it ([`CheckPlan`]), with TLC's startup order
-//! ([`StartupOrder`])
+//! ([`StartupPlan`])
 //!
 //! Neither holds an evaluated value: the values the cfg gives constants stay with the engine
 //! that evaluates them, named here by [`ConstId`]
 
+use crate::binding::{InitialBindings, LoadedModules, PlanRefusal};
 use crate::evaluation::DefinitionSlot;
 use crate::hir::{ConstId, Expr, Names, OpId, Ops, VarId};
+use crate::level::Level;
+use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// A spec's names bound once: its state variables, its operators and the constants the cfg
 /// gives values
@@ -52,7 +57,7 @@ pub struct CheckPlan {
     /// TLC reports once it has read the spec's constant conjuncts
     pub init: Option<Expr>,
     /// The next-state action
-    pub next: Expr,
+    pub next: Option<Expr>,
     /// The cfg's INVARIANTs, by name, in cfg order
     pub invariants: Vec<(String, Expr)>,
     /// The cfg's CONSTRAINTs, then the constraints `_POSSIBLE` adds
@@ -68,7 +73,7 @@ pub struct CheckPlan {
     /// Each ASSUME, with where it is (`line l, col c to ... of module M`)
     pub assumes: Vec<(String, Expr)>,
     /// What TLC computes at startup, in its order
-    pub startup: StartupOrder,
+    pub startup: StartupPlan,
     /// The cfg's ALIAS, which TLC evaluates only on the states of a trace it prints
     pub alias: Option<CfgOp>,
     /// The cfg's POSTCONDITIONs, in cfg order, which TLC evaluates once the search ends
@@ -81,7 +86,7 @@ impl CheckPlan {
     pub fn checked_exprs(&self) -> impl Iterator<Item = &Expr> {
         self.init
             .iter()
-            .chain(std::iter::once(&self.next))
+            .chain(&self.next)
             .chain(self.invariants.iter().map(|(_, e)| e))
             .chain(&self.constraints)
             .chain(&self.action_constraints)
@@ -99,7 +104,8 @@ impl CheckPlan {
 
     /// Next and the expressions that filter and identify each successor
     pub fn successor_reads(&self) -> impl Iterator<Item = &Expr> {
-        std::iter::once(&self.next)
+        self.next
+            .iter()
             .chain(&self.constraints)
             .chain(&self.action_constraints)
             .chain(&self.view)
@@ -122,10 +128,7 @@ impl CfgOp {
     pub fn op(&self) -> Option<OpId> {
         match self.target {
             CfgTarget::Definition(id) => Some(id),
-            CfgTarget::Assigned
-            | CfgTarget::Undefined
-            | CfgTarget::Parameterized
-            | CfgTarget::Unclassified => None,
+            CfgTarget::Undefined | CfgTarget::Parameterized | CfgTarget::Constant => None,
         }
     }
 }
@@ -139,72 +142,295 @@ pub enum CfgTarget {
     Undefined,
     /// A definition that takes arguments
     Parameterized,
-    /// A value assigned by the configuration to a constant or definition
-    Assigned,
-    /// A name two modules define, one hidden from the spec or
-    /// one the cfg replaces by what defines nothing, which TLC looks up in ways the loader does
-    /// not model
-    Unclassified,
+    /// A value TLC's root table holds in the name's place: the cfg's, a table or a Java
+    /// method's, which TLC refuses as a constant
+    Constant,
 }
 
-/// TLC's startup (`SpecProcessor.processConstantDefns`) as an engine follows it. TLC walks
-/// the modules in the order they load: for each, it computes the definition the cfg
-/// substitutes for each of its constants (`C <- D`), then each of the module's definitions
-/// without parameters at constant level, through the cfg's override of it. A definition
-/// replaced by another (`F <- G`) computes `G` in `F`'s place, and one the cfg gives a value
-/// (`F = v`) computes nothing. TLC keeps the value of the definition it computes at a step,
-/// and computes any other it reaches there that it has not kept yet anew, so a substitution
-/// computed before a definition's step leaves it to be computed again there
-#[derive(Clone, Debug, Default)]
-pub struct StartupOrder {
-    /// The steps an engine computes: every substitution, whose failure TLC drops or stops on
-    /// by its level ([`SubstituteFailure`]), and each definition that prints, sets a register
-    /// or makes a string, which TLC ranks as it makes it
+/// One immutable program for the checker and every other startup consumer
+#[derive(Clone, Debug)]
+pub struct StartupPlan {
+    /// Modules in TLC order, with private scopes distinct from exports
+    pub modules: Arc<LoadedModules>,
+    /// Lookup before the first constant is computed
+    pub bindings: InitialBindings,
+    /// The only order in which startup can commit effects or report errors
     pub steps: Vec<StartupStep>,
-    /// For each operator, the step of TLC's whole walk at which TLC keeps its value,
-    /// `u32::MAX` where startup never does; numbered with the steps an engine skips too
-    pub keeps_at: Vec<u32>,
-    /// Definitions computed in this walk because doing so shows: one that prints, sets a
-    /// register, draws or makes a string. An engine computes any other at its first use
-    pub eager: Vec<bool>,
+    /// Storage schedule for references evaluated during startup
+    pub storage: StartupStorage,
 }
 
-impl StartupOrder {
-    /// Whether startup keeps the value of `id` once it computes it at step `at`: its own step
-    /// has come
-    pub fn keeps(&self, id: OpId, at: u32) -> bool {
-        self.keeps_at.get(id.index()).is_some_and(|&k| k <= at)
+/// First use permitted to retain a result, independent of whether evaluation succeeded
+#[derive(Clone, Copy, Debug)]
+struct Visit {
+    first: usize,
+    eager: bool,
+}
+
+/// Definition storage is separate from the root table that cfg fields read
+#[derive(Clone, Debug, Default)]
+pub struct StartupStorage(Vec<Option<Visit>>);
+
+impl StartupStorage {
+    /// Whether the definition's first write has been reached
+    pub fn keeps(&self, id: OpId, at: usize) -> bool {
+        matches!(self.0.get(id.index()), Some(Some(v)) if v.first <= at)
     }
 
-    /// Whether startup computes `id` eagerly at a step of its own
+    /// Whether the definition is evaluated in the startup walk
     pub fn is_eager(&self, id: OpId) -> bool {
-        self.eager.get(id.index()).copied().unwrap_or(false)
+        matches!(self.0.get(id.index()), Some(Some(v)) if v.eager)
+    }
+
+    fn visit(&mut self, id: OpId, at: usize, eager: bool) {
+        self.0[id.index()]
+            .get_or_insert(Visit { first: at, eager })
+            .eager |= eager;
     }
 }
 
-/// One step of [`StartupOrder`], with its place in TLC's whole walk
-#[derive(Clone, Debug)]
-pub struct StartupStep {
-    /// The step's place in TLC's walk, counting the steps an engine skips
-    pub at: u32,
-    /// What the step computes
-    pub kind: StartupKind,
+/// Destination of a successful evaluation, selected by declaration identity
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destination {
+    /// The declaration alone, as for a constant substitution
+    Declaration,
+    /// The declaration still owns its original entry in the root table
+    DeclarationAndRoot,
 }
 
-/// What a [`StartupStep`] computes
+/// A declared constant replacement evaluated in its declaring module
 #[derive(Clone, Debug)]
-pub enum StartupKind {
-    /// The definition `by`, which the cfg substitutes for the declared constant `constant`
-    /// and TLC computes as it reads the cfg
-    Substitute {
-        constant: String,
-        by: String,
-        op: OpId,
-        /// What TLC does when computing `by` fails
-        on_failure: SubstituteFailure,
-    },
-    /// A constant definition, the one the cfg replaces it by where it does
-    Define(OpId, DefinitionSlot),
+pub struct ConstantSubstitution {
+    /// Position in the module walk
+    pub at: usize,
+    /// Name of the declared constant
+    pub constant: String,
+    /// Replacement as written in the cfg
+    pub by: String,
+    /// The declaration whose tool object receives the result, never its root entry
+    pub op: OpId,
+    /// Whether an evaluation failure is a configuration error
+    pub on_failure: SubstituteFailure,
+}
+
+/// One declaration visited in module order
+#[derive(Clone, Debug)]
+pub struct DefinitionSite {
+    /// Position in the module walk
+    pub at: usize,
+    /// Definition selected by the original binding
+    pub op: OpId,
+    /// Whether a previous declaration write satisfies this visit
+    pub slot: DefinitionSlot,
+    /// The root slot points at this very declaration
+    pub destination: Destination,
+}
+
+/// A cfg name resolved to a definition in the initial root table
+#[derive(Clone, Debug)]
+pub struct ConfigReference {
+    /// Raw cfg spelling
+    pub name: String,
+    /// Level of the selected SANY declaration before any override of its body
+    pub level: Level,
+    /// Definition to read if startup has not replaced the root entry
+    pub op: OpId,
+}
+
+/// The behavior entry being processed, including an omitted behavior
+#[derive(Clone, Debug)]
+pub enum BehaviorSelection {
+    /// Decompose the specification
+    Specification(ConfigReference),
+    /// Select the initial predicate
+    Init(ConfigReference),
+    /// Select the next-state relation
+    Next(ConfigReference),
+    /// No behavior supplied
+    Absent,
+}
+
+/// What installing the generated tracking module would change
+#[derive(Clone, Debug)]
+pub enum GeneratedModule {
+    /// The generated references preserve existing bindings
+    Installed,
+    /// Reprocessing the module would change the bindings
+    Refused(PlanRefusal),
+}
+
+/// A failure discovered during lowering, emitted only at its place in startup
+#[derive(Clone, Debug)]
+pub enum StartupError {
+    /// An invalid configuration
+    Config(String),
+    /// A constant check that is not TRUE
+    ConstantCheck(String),
+    /// An invalid generated specification
+    Spec(String),
+    /// A construct with no supported execution
+    Unsupported(String),
+}
+
+/// One operation in SpecProcessor order
+#[derive(Clone, Debug)]
+pub enum StartupStep {
+    /// Evaluate a declared constant replacement
+    Substitute(ConstantSubstitution),
+    /// Evaluate a definition at its own or a replaced slot
+    Define(DefinitionSite),
+    /// Read an invariant before behavior selection
+    Invariant(ConfigReference),
+    /// A TRUE invariant supplied directly in the initial table
+    ConstantInvariant(String),
+    /// Select or decompose the behavior
+    Behavior(BehaviorSelection),
+    /// Resolve the parts of one property in order
+    Property(ConfigReference, Range<usize>),
+    /// Check only the requirements of the remaining predicates
+    RequireBehavior,
+    /// Read a state constraint
+    Constraint(ConfigReference),
+    /// Read an action constraint
+    ActionConstraint(ConfigReference),
+    /// Read the reward from the pre-fold table
+    Reward(ConfigReference),
+    /// Read the periodic hook
+    Periodic(ConfigReference),
+    /// Validate all names before generating references
+    ValidatePossible(Vec<ConfigReference>),
+    /// Install only a binding-compatible tracking module
+    InstallPossible(GeneratedModule),
+    /// Read the state projection
+    View(ConfigReference),
+    /// Compute and validate the permutation group
+    Symmetry(ConfigReference),
+    /// Emit the error at its scheduled position
+    Fail(StartupError),
+}
+
+/// Lowered fields, grouped by their TLC processing site rather than their source order
+#[derive(Default)]
+pub struct ConfigSteps {
+    /// Invariant lookups
+    pub invariants: Vec<StartupStep>,
+    /// Behavior selection and decomposition
+    pub behavior: Vec<StartupStep>,
+    /// Property lookups and decomposition
+    pub properties: Vec<StartupStep>,
+    /// State constraints
+    pub constraints: Vec<StartupStep>,
+    /// Action constraints
+    pub action_constraints: Vec<StartupStep>,
+    /// Pre-fold reward lookup
+    pub reward: Vec<StartupStep>,
+    /// Periodic operator lookup
+    pub periodic: Vec<StartupStep>,
+    /// Tracking module validation and installation
+    pub possible: Vec<StartupStep>,
+    /// State projection
+    pub view: Vec<StartupStep>,
+    /// Permutation group
+    pub symmetry: Vec<StartupStep>,
+    /// A search mode the valid configuration cannot start
+    pub mode_error: Option<StartupError>,
+}
+
+impl ConfigSteps {
+    /// Produce the program before selecting the definitions that must run eagerly
+    pub fn ordered<'a>(
+        self,
+        operators: usize,
+        finalizers: impl Iterator<Item = &'a CfgOp>,
+    ) -> ModuleWalk {
+        let mut steps = self.invariants;
+        steps.extend(self.behavior);
+        steps.extend(self.properties);
+        steps.push(StartupStep::RequireBehavior);
+        steps.extend(self.constraints);
+        steps.extend(self.action_constraints);
+        steps.extend(self.reward);
+        steps.extend(self.periodic);
+        steps.extend(self.possible);
+        steps.extend(self.view);
+        steps.extend(self.symmetry);
+        steps.extend(self.mode_error.map(StartupStep::Fail));
+        let mut readers: HashSet<_> = finalizers.filter_map(CfgOp::op).collect();
+        for step in &steps {
+            match step {
+                StartupStep::Invariant(r)
+                | StartupStep::Behavior(
+                    BehaviorSelection::Specification(r)
+                    | BehaviorSelection::Init(r)
+                    | BehaviorSelection::Next(r),
+                )
+                | StartupStep::Property(r, _)
+                | StartupStep::Constraint(r)
+                | StartupStep::ActionConstraint(r)
+                | StartupStep::View(r)
+                | StartupStep::Symmetry(r) => {
+                    readers.insert(r.op);
+                }
+                StartupStep::ValidatePossible(names) => readers.extend(names.iter().map(|r| r.op)),
+                StartupStep::Behavior(BehaviorSelection::Absent)
+                | StartupStep::ConstantInvariant(_)
+                | StartupStep::Substitute(_)
+                | StartupStep::Define(_)
+                | StartupStep::RequireBehavior
+                | StartupStep::Reward(_)
+                | StartupStep::Periodic(_)
+                | StartupStep::InstallPossible(_)
+                | StartupStep::Fail(_) => {}
+            }
+        }
+        ModuleWalk {
+            fields: steps,
+            readers,
+            storage: StartupStorage(vec![None; operators]),
+            steps: Vec::new(),
+        }
+    }
+}
+
+/// Builds the definition walk before the ordered fields that will observe its writes
+pub struct ModuleWalk {
+    fields: Vec<StartupStep>,
+    readers: HashSet<OpId>,
+    storage: StartupStorage,
+    steps: Vec<StartupStep>,
+}
+
+impl ModuleWalk {
+    /// Schedule a replacement at its declaring module, before any definitions there
+    pub fn substitute(&mut self, c: ConstantSubstitution) {
+        self.storage.visit(c.op, c.at, false);
+        self.steps.push(StartupStep::Substitute(c));
+    }
+
+    /// Defer only pure definitions that have no reader of the root entry
+    pub fn define(&mut self, site: DefinitionSite, observable: bool) {
+        let eager = observable || self.readers.contains(&site.op);
+        self.storage.visit(site.op, site.at, eager);
+        if eager {
+            self.steps.push(StartupStep::Define(site));
+        }
+    }
+
+    /// Stop at the current module position, after all preceding effects
+    pub fn fail(&mut self, error: StartupError) {
+        self.steps.push(StartupStep::Fail(error));
+    }
+
+    /// Seal the walk and the ordered configuration in one program
+    pub fn finish(mut self, bindings: InitialBindings) -> StartupPlan {
+        self.steps.extend(self.fields);
+        StartupPlan {
+            modules: Arc::clone(bindings.modules()),
+            bindings,
+            steps: self.steps,
+            storage: self.storage,
+        }
+    }
 }
 
 /// What TLC does when computing a cfg substitution's definition at startup fails, by the
@@ -220,7 +446,7 @@ pub enum SubstituteFailure {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResolvedProgram, StartupOrder};
+    use super::{ResolvedProgram, StartupStorage};
     use crate::hir::{ConstId, Expr, Names, OpDef, OpId, Ops, VarId};
 
     fn op(name: &str) -> OpDef {
@@ -231,7 +457,6 @@ mod tests {
             body: Expr::bool(true),
             constant: true,
             startup: crate::evaluation::Startup::PerUse,
-            startup_reads_state: false,
             least_level: 0,
             read_once: Vec::new(),
             uses_cfg_replace: false,
@@ -262,11 +487,8 @@ mod tests {
     /// Startup keeps an operator's value from its own step on, and never for one it skips
     #[test]
     fn startup_keeps_a_value_from_its_step() {
-        let order = StartupOrder {
-            steps: Vec::new(),
-            keeps_at: vec![3, u32::MAX],
-            eager: vec![true, false],
-        };
+        let mut order = StartupStorage(vec![None; 2]);
+        order.visit(OpId::from_index(0), 3, true);
         let (a, b) = (OpId::from_index(0), OpId::from_index(1));
         assert!(!order.keeps(a, 2));
         assert!(order.keeps(a, 3));

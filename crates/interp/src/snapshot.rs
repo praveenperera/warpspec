@@ -157,6 +157,7 @@ pub(crate) struct FrozenSemanticStore {
     cfg: Vec<Range<usize>>,
     /// Each operator's kept value, by its id's index
     memos: Vec<Fold<Range<usize>>>,
+    installed: Vec<crate::eval::Installation>,
     /// Each recursive function's kept domain, a set per bound, by its id's index
     rec_doms: Vec<Fold<Vec<Range<usize>>>>,
     shared_cups: Vec<SharedCups>,
@@ -271,6 +272,7 @@ impl FrozenSemanticStore {
             buf,
             cfg,
             memos,
+            installed: prog.caches.iter().map(|op| op.installed.get()).collect(),
             rec_doms,
             shared_cups,
             registers,
@@ -322,6 +324,9 @@ impl FrozenSemanticStore {
             value::clear_inline_sources(&v);
             Ok(v)
         };
+        for (op, installed) in prog.caches.iter().zip(&self.installed) {
+            op.installed.set(*installed);
+        }
         for (op, range) in prog.caches.iter().zip(&self.memos) {
             *op.memo.borrow_mut() = range.try_map(decode)?;
         }

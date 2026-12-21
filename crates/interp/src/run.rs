@@ -107,7 +107,7 @@ use crate::capability::{RunGrant, host_of};
 use crate::check::{
     BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
     StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    run_started, settle, stop,
+    run_started, settle_result, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -454,23 +454,7 @@ fn begin<'run, C: RunGrant, T>(
     } else {
         run_startup(&m, &mut notes)
     };
-    let begun = match m.memory.stopped() {
-        Some(why) => Err(Stop::Memory(why)),
-        None => begun.map_err(|e| settle(&m, &limits, e)),
-    };
-    let started = match begun.map_err(|stop| {
-        let prints = m.prints.take();
-        let warned = std::mem::take(&mut m.messages.borrow_mut().constant_invariants);
-        if prints.is_empty() && warned.is_empty() {
-            stop
-        } else {
-            Stop::Startup {
-                stop: Box::new(stop),
-                prints,
-                warned,
-            }
-        }
-    })? {
+    let started = match settle_result(&m, &limits, begun)? {
         Begun::Settled {
             verdict,
             under_symmetry,
@@ -593,18 +577,21 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
         let sim = &plan.options;
         let mut files = Vec::new();
-        let found = match evidence {
-            Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
-            None => crate::simulate::search(
-                m,
-                *self.phase.started,
-                sim,
-                context.kind,
-                self.start,
-                &mut files,
-            ),
-        }
-        .map_err(|e| settle(m, &self.limits, after_startup(m, e)))?;
+        let found = settle_result(
+            m,
+            &self.limits,
+            match evidence {
+                Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
+                None => crate::simulate::search(
+                    m,
+                    *self.phase.started,
+                    sim,
+                    context.kind,
+                    self.start,
+                    &mut files,
+                ),
+            },
+        )?;
         context.completed =
             matches!(found.verdict, Verdict::Passed).then_some(found.stats.traces_completed);
         m.walk.set(Some(context));
@@ -791,6 +778,14 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok(())
     }
 
+    /// Check initial states in order, then stop with `why` before expanding any successor
+    pub fn initial_only(
+        self,
+        why: String,
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.complete(SearchInput::InitialOnly(why))
+    }
+
     /// Check initial states whose invariants depend on Init's register writes in order
     /// before refusing a compiled search. No successor runs on this path
     pub fn initial_before_refusal(
@@ -807,7 +802,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .iter()
                 .any(|p| uses.scoped(p.expr, &p.env).any_of(Uses::READS_REGISTERS))
         {
-            return Err(Stop::Unsupported(why));
+            return Err(after_startup(&self.m, Stop::Unsupported(why)));
         }
         self.complete(SearchInput::InitialOnly(why))
     }
@@ -875,8 +870,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 SearchInput::InitialOnly(why),
             ),
         };
-        let (found, ending) =
-            r.map_err(|e| settle(&self.m, &self.limits, after_startup(&self.m, e)))?;
+        let (found, ending) = settle_result(&self.m, &self.limits, r)?;
         let registers = match unused_registers {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {
@@ -1336,9 +1330,7 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].held, PostconditionHeld::True);
         for supply in [false, true] {
-            let result = startup_in(
-                LoadMode::Bfs,
-                None,
+            let result = startup(
                 &spec,
                 &cfg,
                 RunConfig::recorded(Options::default(), Limits::default()),

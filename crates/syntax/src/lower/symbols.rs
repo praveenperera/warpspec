@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use super::{Ast, Def, map_children};
+use super::{Ast, Def, Name, map_children};
 
 /// The prefix operator `-e` applies, in [`spelling`](super::spelling)'s spelling
 const NEG: &str = "-.";
@@ -47,9 +47,9 @@ fn walk(a: &Ast, user: &dyn Fn(&str) -> bool, bound: &mut Vec<String>) -> Ast {
     match a {
         Ast::Bin(op, l, r) if binds(op, bound) => {
             let l = walk(l, user, bound);
-            Ast::Apply((*op).to_owned(), vec![l, walk(r, user, bound)])
+            Ast::Apply(Name::new(*op), vec![l, walk(r, user, bound)])
         }
-        Ast::Neg(x) if binds(NEG, bound) => Ast::Apply(NEG.to_owned(), vec![walk(x, user, bound)]),
+        Ast::Neg(x) if binds(NEG, bound) => Ast::Apply(Name::new(NEG), vec![walk(x, user, bound)]),
         Ast::Let(defs, body) => {
             let n = bound.len();
             bound.extend(defs.iter().map(|d| d.name.clone()));

@@ -1,6 +1,6 @@
 //! TLC's startup, owned in one place: the constant definitions and cfg substitutions in
 //! SpecProcessor order, the constant checks, the PROPERTIES and their tableau, the action
-//! split, the ASSUMEs once the checker exists, and the SYMMETRY's permutations. Every check,
+//! split, the SYMMETRY's permutations and then the ASSUMEs. Every check,
 //! simulation and conformance run starts here, so what a later phase reads of startup is what
 //! the check itself computed
 
@@ -9,7 +9,11 @@ use std::ops::Range;
 
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup};
-use warpspec_sema::plan::{StartupKind, SubstituteFailure};
+use warpspec_sema::level::Level;
+use warpspec_sema::plan::{
+    BehaviorSelection, ConfigReference, Destination, GeneratedModule, StartupError, StartupStep,
+    SubstituteFailure,
+};
 use warpspec_sema::startup::{
     ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
     CheckSource, Compound, DeferredBinding, Fairness, StartupAction, TemporalAtom, TemporalCheck,
@@ -24,15 +28,16 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 use crate::action::LabelArgs;
 use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
 use crate::eval::{Binding, Ctx, Env, Machine};
-use crate::live::{Plan, PlanError, ResolvedProps, resolve_props};
-use crate::load::{CheckKind, ConstantTarget, FrozenProgram, Program, PropPart, SpecConstant};
+use crate::live::{Plan, PlanError, ResolvedProps};
+use crate::load::{FrozenProgram, PropPart, SpecConstant};
 use crate::par::{encode_value, value_holds_opaque};
 use crate::snapshot::CompileDecline;
 use crate::value::{Atom, Value};
 
 /// Inputs to checker construction after TLC has processed the configuration
 pub(crate) struct Prepared<'p> {
-    pub init: &'p Expr,
+    pub init: Option<&'p Expr>,
+    pub perms: Vec<HashMap<Atom, Value>>,
     pub props: ResolvedProps<'p>,
 }
 
@@ -78,40 +83,196 @@ impl StartupFail {
     }
 }
 
-/// Processes constants and the cfg in SpecProcessor order before any checker exists
+/// Read a root-table entry, never a declaration memo or an estimate of what might fold
+fn predicate(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<bool, Stop> {
+    if !m.root_written(r.op) {
+        return Ok(true);
+    }
+    let shown = match m.root_value(r.op) {
+        Some(Value::Bool(true)) => return Ok(false),
+        Some(v) => {
+            let mut shown = String::new();
+            v.write_tla(&mut shown);
+            shown
+        }
+        None => "a function".to_owned(),
+    };
+    Err(Stop::ConstantCheck {
+        message: format!("The {field} of {} is equal to {shown}", r.name),
+    })
+}
+
+fn record_once(names: &mut Vec<String>, name: &String) {
+    if !names.contains(name) {
+        names.push(name.clone());
+    }
+}
+
+fn require_definition(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<(), Stop> {
+    if m.root_written(r.op) {
+        return Err(Stop::Config(format!(
+            "The {field} {} cannot be a constant.",
+            r.name
+        )));
+    }
+    Ok(())
+}
+
+/// Execute the ordered program once, before any checker exists
 pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> {
     let prog = m.prog;
-    // definitions run in module order so their prints and string ranks precede ASSUME
-    let startup = prog.plan.startup.steps.iter().try_for_each(|step| {
-        m.startup_at.set(Some(step.at));
-        match &step.kind {
-            // TLC drops an error computing a definition and keeps no value for it, so each
-            // use computes it again and raises the error there
-            StartupKind::Define(id, slot) => match m.compute_startup(*id, *slot) {
-                Err(f) if f.is_refusal() => Err(stop(f)),
-                Ok(()) | Err(_) => Ok(()),
+    let mut props = ResolvedProps::default();
+    let mut invariants = prog.plan.invariants.iter();
+    let mut perms = Vec::new();
+    for step in &prog.plan.startup.steps {
+        match step {
+            StartupStep::Substitute(c) => {
+                m.startup_at.set(Some(c.at));
+                let result =
+                    m.compute_startup(c.op, DefinitionSlot::Replacement, Destination::Declaration);
+                m.startup_at.set(None);
+                match (result, c.on_failure) {
+                    (Err(f), _) if f.is_refusal() => return Err(stop(f).into()),
+                    (Ok(()), _) | (Err(_), SubstituteFailure::Dropped) => {}
+                    (Err(f), SubstituteFailure::StopsCfg) => {
+                        let message = format!(
+                            "The configuration file substitutes constant {} with non-constant {} \
+                             - specifically: {}",
+                            c.constant,
+                            c.by,
+                            f.message()
+                        );
+                        return Err(Stop::Config(message).into());
+                    }
+                }
+            }
+            StartupStep::Define(d) => {
+                m.startup_at.set(Some(d.at));
+                let result = m.compute_startup(d.op, d.slot, d.destination);
+                m.startup_at.set(None);
+                if let Err(f) = result
+                    && f.is_refusal()
+                {
+                    return Err(stop(f).into());
+                }
+            }
+            StartupStep::Invariant(r) => {
+                let (name, expr) = invariants.next().expect("one expression per invariant");
+                if predicate(m, r, "invariant")? {
+                    if r.level > Level::State {
+                        return Err(Stop::InvariantLevel {
+                            name: r.name.clone(),
+                            message: format!(
+                                "The invariant {} is not a state predicate (one with no primes \
+                                 or temporal operators).",
+                                r.name
+                            ),
+                        }
+                        .into());
+                    }
+                    props.invariant(name, expr);
+                } else {
+                    record_once(&mut m.messages.borrow_mut().constant_invariants, &r.name);
+                }
+            }
+            StartupStep::ConstantInvariant(name) => {
+                record_once(&mut m.messages.borrow_mut().constant_invariants, name);
+            }
+            StartupStep::Behavior(selection) => match selection {
+                BehaviorSelection::Specification(r) => {
+                    if m.root_written(r.op) {
+                        let value = m
+                            .root_value(r.op)
+                            .map_or_else(|| "a function".to_owned(), |v| v.to_string());
+                        return Err(Stop::Config(format!(
+                            "The value of {} is equal to {value}",
+                            r.name
+                        ))
+                        .into());
+                    }
+                    specification(m)?;
+                }
+                BehaviorSelection::Init(r) => require_definition(m, r, "initial predicate")?,
+                BehaviorSelection::Next(r) => require_definition(m, r, "next state action")?,
+                BehaviorSelection::Absent => {}
             },
-            StartupKind::Substitute {
-                constant,
-                by,
-                op,
-                on_failure,
-            } => match (
-                m.compute_startup(*op, DefinitionSlot::Replacement),
-                on_failure,
-            ) {
-                (Err(f), _) if f.is_refusal() => Err(stop(f)),
-                (Ok(()), _) | (Err(_), SubstituteFailure::Dropped) => Ok(()),
-                (Err(f), SubstituteFailure::StopsCfg) => Err(Stop::Unsupported(format!(
-                    "the cfg substitutes {by}, above constant level, for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
-                    f.message()
-                ))),
-            },
+            StartupStep::Property(r, range) => {
+                if predicate(m, r, "property")? {
+                    if r.level == Level::State {
+                        record_once(&mut m.messages.borrow_mut().state_properties, &r.name);
+                    }
+                    props.property(m, range.clone())?;
+                }
+            }
+            StartupStep::RequireBehavior => {
+                let needs_next = !(props.invariants.is_empty()
+                    && props.action_props.is_empty()
+                    && props.temporal.is_empty());
+                if prog.plan.init.is_none()
+                    && (needs_next || !props.init_props.is_empty() || !prog.hir.vars.is_empty())
+                {
+                    return Err(Stop::Config(
+                        "The configuration file did not specify the initial state predicate."
+                            .into(),
+                    )
+                    .into());
+                }
+                if prog.plan.next.is_none() && needs_next {
+                    return Err(Stop::MissingNext.into());
+                }
+            }
+            StartupStep::Constraint(r) => {
+                predicate(m, r, "constraint")?;
+            }
+            StartupStep::ActionConstraint(r) => {
+                predicate(m, r, "action constraint")?;
+            }
+            // these two fields use TLC's saved pre-fold table
+            StartupStep::Reward(_) => {}
+            StartupStep::Periodic(r) => {
+                return Err(Stop::Unsupported(format!("_PERIODIC {}", r.name)).into());
+            }
+            StartupStep::ValidatePossible(names) => {
+                for r in names {
+                    require_definition(m, r, "possible")?;
+                }
+            }
+            StartupStep::InstallPossible(GeneratedModule::Refused(why)) => {
+                return Err(Stop::Unsupported(why.to_string()).into());
+            }
+            StartupStep::InstallPossible(GeneratedModule::Installed) => {}
+            StartupStep::View(r) => require_definition(m, r, "view function")?,
+            StartupStep::Symmetry(r) => {
+                // TLC evaluates the original expression even if startup already stored its value
+                perms = permutations(m, &prog.hir.ops[r.op].body).map_err(stop)?;
+            }
+            StartupStep::Fail(e) => {
+                return Err(match e {
+                    StartupError::Config(s) => Stop::Config(s.clone()),
+                    StartupError::ConstantCheck(message) => Stop::ConstantCheck {
+                        message: message.clone(),
+                    },
+                    StartupError::Spec(s) => Stop::Spec(s.clone()),
+                    StartupError::Unsupported(s) => Stop::Unsupported(s.clone()),
+                }
+                .into());
+            }
         }
-    });
-    m.startup_at.set(None);
-    startup?;
-    let constant_invariants = constant_checks(m, prog, CheckKind::Invariant)?;
+    }
+    use crate::action::split::SplitFailure;
+    m.next_actions().map_err(|e| match e {
+        SplitFailure::Startup(message) => StartupFail::ActionSplit(message),
+        SplitFailure::Refused(f) => StartupFail::Stop(stop(f)),
+    })?;
+    Ok(Prepared {
+        init: prog.plan.init.as_ref(),
+        props,
+        perms,
+    })
+}
+
+fn specification(m: &Machine<'_>) -> Result<(), StartupFail> {
+    let prog = m.prog;
     for c in &prog.spec_checks {
         let name = match c {
             SpecConstant::False(n) => n,
@@ -120,7 +281,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 Ok(Some(Value::Bool(false))) => n,
                 Ok(Some(v)) => {
                     return Err(Stop::Config(format!(
-                        "The operator {n}, which equals {v}, cannot be used as a spec"
+                        "The operator {n}, which equals {v},\ncannot be used as a spec"
                     ))
                     .into());
                 }
@@ -135,7 +296,13 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
             },
             SpecConstant::Equals(n, v) => {
                 return Err(Stop::Config(format!(
-                    "The operator {n}, which equals {v}, cannot be used as a spec"
+                    "The operator {n}, which equals {v},\ncannot be used as a spec"
+                ))
+                .into());
+            }
+            SpecConstant::Declaration(n, at) => {
+                return Err(Stop::Config(format!(
+                    "The operator {n}, which equals {at},\ncannot be used as a spec"
                 ))
                 .into());
             }
@@ -152,47 +319,8 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         ))
         .into());
     }
-    let constant_properties = constant_checks(m, prog, CheckKind::Property)?;
-    m.messages.borrow_mut().state_properties = prog
-        .state_properties
-        .iter()
-        .filter(|name| !constant_properties.contains(name))
-        .cloned()
-        .collect();
-    let mut props = resolve_props(m)?;
-    props
-        .init_props
-        .retain(|p| !constant_properties.contains(&p.property));
-    if !constant_invariants.is_empty() {
-        // TLC replaces a constant-level TRUE invariant with its value and drops it before
-        // deciding whether missing Next rejects the spec
-        let cfg_invariants = prog.plan.invariants.len();
-        let mut idx = 0usize;
-        props.invariants.retain(|inv| {
-            let at = idx;
-            idx += 1;
-            !(at < cfg_invariants && constant_invariants.contains(&inv.name))
-        });
-    }
-    let init = prog.plan.init.as_ref().ok_or_else(|| {
-        Stop::Config("The configuration file did not specify the initial state predicate.".into())
-    })?;
-    // SpecProcessor permits an initial property alone without Next
-    if !prog.has_next
-        && !(props.action_props.is_empty()
-            && props.invariants.is_empty()
-            && props.temporal.is_empty())
-    {
-        return Err(Stop::MissingNext.into());
-    }
-    constant_checks(m, prog, CheckKind::Constraint)?;
-    constant_checks(m, prog, CheckKind::ActionConstraint)?;
-    use crate::action::split::SplitFailure;
-    m.next_actions().map_err(|e| match e {
-        SplitFailure::Startup(message) => StartupFail::ActionSplit(message),
-        SplitFailure::Refused(f) => StartupFail::Stop(stop(f)),
-    })?;
-    Ok(Prepared { init, props })
+
+    Ok(())
 }
 
 type AssumptionFailure = (String, Option<(String, CheckError)>);
@@ -223,57 +351,6 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<AssumptionFail
     Ok(None)
 }
 
-/// Stops as TLC does on a constant INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT of
-/// `kind` whose cfg value is not TRUE or whose constant definition computed to anything but
-/// TRUE. Returns names of constant definitions that computed to TRUE, each once, as TLC's
-/// `MP.printWarning` prints a warning it has printed before no more, while a definition that
-/// failed to compute is checked on each state instead. TLC warns of each such INVARIANT as
-/// it finds it, so the warnings recorded are the ones before any stop
-fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<Vec<String>, Stop> {
-    let mut true_defs: Vec<String> = Vec::new();
-    for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
-        let shown = match &c.target {
-            ConstantTarget::True => None,
-            ConstantTarget::Valued(shown) => Some(shown.clone()),
-            ConstantTarget::Undefined => {
-                return Err(Stop::Config(format!(
-                    "the {} {} named in the cfg is not defined in the spec",
-                    kind.cfg_word(),
-                    c.name
-                )));
-            }
-            ConstantTarget::Op(op) => match m.folded(*op) {
-                Ok(None) => continue,
-                Ok(Some(Value::Bool(true))) => None,
-                // TLC holds the value it computed in place of the definition and refuses any
-                // that is not TRUE, one that is no Boolean too
-                Ok(Some(v)) => {
-                    let mut shown = String::new();
-                    v.write_tla(&mut shown);
-                    Some(shown)
-                }
-                Err(u) => return Err(stop(u)),
-            },
-        };
-        let Some(shown) = shown else {
-            if !true_defs.contains(&c.name) {
-                true_defs.push(c.name.clone());
-                if kind == CheckKind::Invariant {
-                    m.messages
-                        .borrow_mut()
-                        .constant_invariants
-                        .push(c.name.clone());
-                }
-            }
-            continue;
-        };
-        return Err(Stop::ConstantCheck {
-            message: format!("The {} of {} is equal to {shown}", kind.word(), c.name),
-        });
-    }
-    Ok(true_defs)
-}
-
 /// What TLC's startup leaves the search: Init, the PROPERTIES resolved, the liveness plan,
 /// the SYMMETRY's permutations and what the report says of the symmetry
 pub(crate) struct Started<'p> {
@@ -296,12 +373,12 @@ pub(crate) enum Begun<'p> {
 }
 
 /// TLC's startup in its order: the constants and the cfg ([`prepare`]), the checker's
-/// tableau, the ASSUMEs once the checker exists, and the SYMMETRY's permutations. Every
+/// tableau and the ASSUMEs once the checker exists. Every
 /// caller that runs startup runs it here, so a snapshot of it is the check's own
 pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Result<Begun<'a>, Stop> {
     let prog = m.prog;
     m.messages.borrow_mut().modules.clone_from(&prog.modules);
-    let Prepared { init, props } = match prepare(m) {
+    let Prepared { init, props, perms } = match prepare(m) {
         Ok(prepared) => prepared,
         Err(e) => {
             return Ok(Begun::Settled {
@@ -356,9 +433,11 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
             under_symmetry,
         });
     }
-    let perms = match &prog.plan.symmetry {
-        Some(e) => permutations(m, e).map_err(stop)?,
-        None => Vec::new(),
+    let Some(init) = init else {
+        return Ok(Begun::Settled {
+            verdict: Verdict::Passed,
+            under_symmetry,
+        });
     };
     let exec = crate::uses::ExecutionPlan::new(prog, &props);
     Ok(Begun::Searching(Box::new(Started {

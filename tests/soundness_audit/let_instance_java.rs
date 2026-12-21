@@ -92,12 +92,11 @@ Next == UNCHANGED x
 Inv == LET B == INSTANCE Bags IN ~B!IsABag(1) /\\ B!IsABag(1 :> 2)
 ====
 ";
-    assert_verdict_past(
+    crate::support::assert_startup_verdict(
         "LET B == INSTANCE Bags IsABag",
         bags,
         CFG,
         &[],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
 
@@ -109,12 +108,11 @@ Next == UNCHANGED x
 Inv == LET B == INSTANCE BagsExt IN B!FoldBag(LAMBDA a, k : a + k, 10, (1 :> 2) @@ (2 :> 1)) = 14
 ====
 ";
-    assert_verdict_past(
+    crate::support::assert_startup_verdict(
         "LET B == INSTANCE BagsExt FoldBag",
         fold_bag,
         CFG,
         &[],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
 
@@ -126,12 +124,11 @@ Next == UNCHANGED x
 Inv == LET E == INSTANCE TLCExt IN E!TLCDefer(1 \\div 0)
 ====
 ";
-    assert_verdict_past(
+    crate::support::assert_startup_verdict(
         "LET E == INSTANCE TLCExt TLCDefer",
         defer,
         CFG,
         &[],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
 }

@@ -167,7 +167,7 @@ pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -
         });
     }
     gap(
-        &input.plan.next,
+        search.next,
         format!("how the state's values are held does not settle within {FACT_ROUNDS} walks"),
     )
 }
@@ -301,7 +301,7 @@ impl<'p> Solver<'_, 'p> {
             states.extend(self.made(expr, f)?);
         }
         // attribute the joined proof to the relation without evaluating its startup calls
-        let next = &self.input.plan.next;
+        let next = self.search.next;
         self.rules.prove(next, summary);
         if let ExprKind::Call(id, _) = &next.kind {
             self.rules.prove(&self.input.program.ops[*id].body, summary);
@@ -488,7 +488,7 @@ impl<'p> Solver<'_, 'p> {
         }
         exact_mode &= self.all_exact();
 
-        let next = &self.input.plan.next;
+        let next = self.search.next;
         while exact_mode && let Some(pre) = frontier.pop_front() {
             for post in self.successors(&pre)? {
                 let Some(key) = exact(&post.values) else {
@@ -544,7 +544,7 @@ impl<'p> Solver<'_, 'p> {
     /// Rounds over the kept covers until they settle, then what TLC evaluates on the states
     /// they allow and on every successor of those the constraints discard
     fn rounds(&mut self, kept: Vec<Option<Cover>>) -> R<()> {
-        let next = &self.input.plan.next;
+        let next = self.search.next;
         // no kept state: the search explores nothing
         let Some(mut kept) = kept.into_iter().collect::<Option<Vec<Cover>>>() else {
             return Ok(());

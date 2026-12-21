@@ -262,7 +262,7 @@ impl From<Stop> for Failure {
         let kind = match s {
             // what startup printed is no part of a conformance failure
             Stop::Startup { stop, .. } => return Self::from(*stop),
-            Stop::Fault(_) | Stop::FaultAfterStartup { .. } => StopKind::Runner,
+            Stop::Fault(_) => StopKind::Runner,
             Stop::Spec(_) => StopKind::Spec,
             Stop::NumberTooBig { site, .. } => match site {
                 warpspec_interp::NumeralSite::Cfg => StopKind::Config,
@@ -272,10 +272,9 @@ impl From<Stop> for Failure {
             | Stop::ConfigFile(..)
             | Stop::MissingNext
             | Stop::ConstantCheck { .. } => StopKind::Config,
+            Stop::InvariantLevel { .. } => StopKind::InvariantLevel,
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
-            Stop::Unsupported(_) | Stop::UnsupportedAfterStartup { .. } | Stop::MaybeEval(_) => {
-                StopKind::Generation
-            }
+            Stop::Unsupported(_) | Stop::MaybeEval(_) => StopKind::Generation,
         };
         Self {
             kind,

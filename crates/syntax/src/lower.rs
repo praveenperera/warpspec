@@ -45,8 +45,13 @@ pub mod pinst;
 mod rename;
 mod symbols;
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast;
 use crate::diag::{Diagnostic, Range};
@@ -81,6 +86,55 @@ pub const FUNCTION_APP: &str = "!app";
 /// definition `T!:` of `e`
 pub const THEOREM_STATEMENT: &str = "!:";
 
+/// A lowered name as the instance path that qualifies it and the operator it names: `I!J!Op`
+/// is the path `I`, `J` and the operator `Op`. An instance name is an identifier, so a path
+/// segment is the identifier before a `!` and the operator is what remains, an operator
+/// symbol holding `!` included: `I!!!` is `!!` through `I`, and `!!` is unqualified
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualifiedName<'a> {
+    name: &'a str,
+    terminal: usize,
+}
+
+impl<'a> QualifiedName<'a> {
+    /// The path and operator of `name`
+    pub fn parse(name: &'a str) -> Self {
+        let mut terminal = 0;
+        loop {
+            let rest = &name[terminal..];
+            let ident = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            match rest[ident..].strip_prefix('!') {
+                Some(after) if ident > 0 && !after.is_empty() => terminal += ident + 1,
+                _ => break,
+            }
+        }
+        QualifiedName { name, terminal }
+    }
+
+    /// The operator it names
+    pub fn terminal(&self) -> &'a str {
+        &self.name[self.terminal..]
+    }
+
+    /// The instance names that qualify it, outermost first
+    pub fn path(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let prefix = &self.name[..self.terminal];
+        prefix.split_terminator('!')
+    }
+
+    /// Whether an instance path qualifies it
+    pub fn is_qualified(&self) -> bool {
+        self.terminal > 0
+    }
+
+    /// The same path naming the operator `terminal`
+    pub fn with_terminal(&self, terminal: &str) -> String {
+        format!("{}{terminal}", &self.name[..self.terminal])
+    }
+}
+
 /// A call introduced by semantic lowering, outside the user name space
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intrinsic {
@@ -104,6 +158,195 @@ pub enum Intrinsic {
     LetCfgOverride,
 }
 
+/// Which occurrence of a name, or which ENABLED, WF or SF, a node of the lowered trees is.
+/// It is given once, when the node is made, and every clone keeps it, so what a pass
+/// records for the occurrence holds for a copy of the tree too; a node made anew, such as
+/// a name an expansion renames, gets its own
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SiteId(u64);
+
+impl SiteId {
+    /// A site no other node made so far has
+    pub fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        SiteId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The site an [`Ast::Temporal`] node carries, which structural equality of trees ignores
+/// as it ignores a [`Name`]'s
+#[derive(Clone, Copy, Debug)]
+pub struct Site(SiteId);
+
+impl Site {
+    /// A site no other node made so far has
+    pub fn fresh() -> Self {
+        Site(SiteId::fresh())
+    }
+
+    /// Which node this is
+    pub fn id(self) -> SiteId {
+        self.0
+    }
+}
+
+impl PartialEq for Site {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// A name as one occurrence of the lowered trees writes it: its text, which equality,
+/// ordering and hashing read, and the [`SiteId`] of the occurrence, which they ignore
+#[derive(Clone)]
+pub struct Name {
+    text: String,
+    site: SiteId,
+}
+
+impl Name {
+    /// A new occurrence of the name `text`
+    pub fn new(text: impl Into<String>) -> Self {
+        Name {
+            text: text.into(),
+            site: SiteId::fresh(),
+        }
+    }
+
+    /// Which occurrence this is
+    pub fn site(&self) -> SiteId {
+        self.site
+    }
+
+    /// The name's text
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The name's text, owned
+    pub fn into_string(self) -> String {
+        self.text
+    }
+}
+
+impl Deref for Name {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Borrow<str> for Name {
+    fn borrow(&self) -> &str {
+        &self.text
+    }
+}
+
+impl AsRef<str> for Name {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Name {}
+
+impl PartialOrd for Name {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Name {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text.cmp(&other.text)
+    }
+}
+
+impl Hash for Name {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
+}
+
+impl PartialEq<str> for Name {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for Name {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl PartialEq<String> for Name {
+    fn eq(&self, other: &String) -> bool {
+        self.text == *other
+    }
+}
+
+impl PartialEq<Name> for str {
+    fn eq(&self, other: &Name) -> bool {
+        self == other.text
+    }
+}
+
+impl PartialEq<Name> for &str {
+    fn eq(&self, other: &Name) -> bool {
+        *self == other.text
+    }
+}
+
+impl PartialEq<Name> for String {
+    fn eq(&self, other: &Name) -> bool {
+        *self == other.text
+    }
+}
+
+impl From<String> for Name {
+    fn from(text: String) -> Self {
+        Name::new(text)
+    }
+}
+
+impl From<&str> for Name {
+    fn from(text: &str) -> Self {
+        Name::new(text)
+    }
+}
+
+impl From<&String> for Name {
+    fn from(text: &String) -> Self {
+        Name::new(text.as_str())
+    }
+}
+
+impl From<Name> for String {
+    fn from(name: Name) -> Self {
+        name.text
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.text, f)
+    }
+}
+
 /// A lowered expression
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ast {
@@ -114,9 +357,9 @@ pub enum Ast {
     /// `TRUE` or `FALSE`
     Bool(bool),
     /// A name with no arguments, possibly qualified (`I!Op`)
-    Ident(String),
+    Ident(Name),
     /// A name applied to arguments, possibly qualified (`I!Op(a)`)
-    Apply(String, Vec<Ast>),
+    Apply(Name, Vec<Ast>),
     /// A semantic operation with its operands
     Intrinsic(Intrinsic, Vec<Ast>),
     /// `@` in an EXCEPT
@@ -182,8 +425,9 @@ pub enum Ast {
     BoxAction(Box<Ast>, Box<Ast>),
     /// The temporal and fairness forms: `[]` and `<>` (one operand), `~>` (two), `ENABLED`
     /// (one), `WF` and `SF` (the subscript, then the action), `<<>>_` (the action, then the
-    /// subscript), `\AA` and `\EE` (one [`Ast::Lambda`] binding the quantified names)
-    Temporal(&'static str, Vec<Ast>),
+    /// subscript), `\AA` and `\EE` (one [`Ast::Lambda`] binding the quantified names), with
+    /// the node's own site
+    Temporal(&'static str, Vec<Ast>, Site),
 }
 
 /// One selector of an EXCEPT path
@@ -475,7 +719,7 @@ pub fn children(a: &Ast) -> Vec<&Ast> {
         | Ast::Product(v)
         | Ast::SetEnum(v)
         | Ast::Tuple(v)
-        | Ast::Temporal(_, v) => v.iter().collect(),
+        | Ast::Temporal(_, v, _) => v.iter().collect(),
         Ast::Label(x)
         | Ast::Prime(x)
         | Ast::Unchanged(x)
@@ -563,7 +807,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
         Ast::Product(v) => Ast::Product(all(v, f)),
         Ast::SetEnum(v) => Ast::SetEnum(all(v, f)),
         Ast::Tuple(v) => Ast::Tuple(all(v, f)),
-        Ast::Temporal(k, v) => Ast::Temporal(k, all(v, f)),
+        Ast::Temporal(k, v, site) => Ast::Temporal(k, all(v, f), *site),
         Ast::Label(x) => Ast::Label(b(f(x))),
         Ast::Prime(x) => Ast::Prime(b(f(x))),
         Ast::Unchanged(x) => Ast::Unchanged(b(f(x))),

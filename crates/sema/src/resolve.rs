@@ -11,8 +11,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
+use warpspec_syntax::lower::{Ast, Bound, Def, Name, PathEl as LPathEl, QualifiedName, SiteId};
 
+use crate::binding::{Meaning, TableId};
 use crate::hir::{
     Bind, BuiltinId, ConstId, Expr, ExprKind, FreshVar, JavaNative, Lambda, LetDef, LetGroup,
     Literal, LocalSlot, NameTable, OpId, PathEl, Temporal, VarId,
@@ -23,18 +24,235 @@ use crate::overrides::{
     StartupLiteral, resolve_declaration,
 };
 
+/// The executable target of a reference after its declaration and body have been bound
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A definition, including a replacement's written body
+    Operator(OpId),
+    /// An installed cfg value
+    Value(ConstId),
+    /// A standard method with value arguments
+    Native(BuiltinId, usize),
+    /// A cfg operator table `F(a) = v`, held as the function `value` from argument tuples,
+    /// which an application of `arity` arguments reads
+    Table {
+        table: TableId,
+        value: ConstId,
+        arity: usize,
+    },
+}
+
+/// A value TLC's lookup of an occurrence finds in place of a definition it could evaluate,
+/// which a SPECIFICATION conjunct naming it reports as the value it is
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldValue {
+    /// The method value of a Java method, which a `<-` installed or TLC binds to a standard
+    /// module's operator body
+    Java(Id),
+    /// An operator table `F(a) = v` the cfg wrote, on the declaration or through a `<-`
+    Table(TableId),
+}
+
+/// What the binding pass found for one occurrence: what the plan's lookup made it mean, the
+/// loaded implementation that computes it, and whether the cfg put it in place of what the
+/// declaration wrote. Every question about the occurrence reads this one record
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SiteBinding {
+    /// What `InitialBindings::lookup` made the occurrence mean
+    pub meaning: Meaning,
+    /// The binding record, distinct for two bodies that use the same replacement
+    pub source: crate::binding::Source,
+    /// What computes it
+    pub target: Target,
+    /// Whether the cfg put a value, a table, a Java method or another definition in place of
+    /// what the occurrence's declaration wrote, on the declaration or on the body it reads
+    pub rebound: bool,
+}
+
+impl SiteBinding {
+    /// The value TLC's lookup finds in place of a definition: a Java method's or a table
+    pub fn held(&self) -> Option<HeldValue> {
+        match self.meaning {
+            Meaning::Native(java) => Some(HeldValue::Java(java)),
+            Meaning::Table(t) => Some(HeldValue::Table(t)),
+            Meaning::Own(_)
+            | Meaning::Written(_)
+            | Meaning::Value(_)
+            | Meaning::Variable(_)
+            | Meaning::Absent => None,
+        }
+    }
+
+    /// The Java method a cfg binding put in the occurrence's place, which TLC applies to
+    /// whatever number of arguments the occurrence passes
+    pub fn java(&self) -> Option<Id> {
+        match self.meaning {
+            Meaning::Native(java) if self.rebound => Some(java),
+            _ => None,
+        }
+    }
+}
+
+/// What the binding pass recorded for one occurrence
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reference {
+    Bound(SiteBinding),
+    LocalOnly(ReferenceError),
+}
+
+/// What one occurrence of the lowered trees reads, beneath the lexical frames around it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Occurrence {
+    /// What the binding pass settled
+    Bound(SiteBinding),
+    /// A state variable of the root module
+    Variable(VarId),
+    /// The declaration as its module wrote it, which the loaded namespace implements: no cfg
+    /// binding or Java method changes it
+    Global,
+}
+
+/// Why the resolver refuses a program whose references the binding pass did not settle
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReferenceError {
+    /// A name the binding pass required its lexical frames to supply escaped them
+    LocalEscaped { name: String, module: String },
+    /// An occurrence the binding pass never saw of a name the cfg binds, whose global lookup
+    /// could read the written definition in the cfg's place
+    UnboundOverride { name: String },
+    /// One occurrence the binding pass met twice, in places that give it different meanings
+    Conflicting { name: String },
+}
+
+impl std::fmt::Display for ReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalEscaped { name, module } => {
+                write!(f, "unresolved reference to {name} in {module}")
+            }
+            Self::UnboundOverride { name } => write!(
+                f,
+                "a reference to {name}, which the cfg overrides, that the loader did not bind to its declaration"
+            ),
+            Self::Conflicting { name } => write!(
+                f,
+                "an occurrence of {name} that two places of the loaded trees read differently"
+            ),
+        }
+    }
+}
+
+/// The meaning of every name occurrence of the lowered trees, by its [`SiteId`]: the one
+/// lookup the resolver, the level walker and the property splitter read
+#[derive(Default)]
+pub struct References {
+    sites: HashMap<SiteId, Reference>,
+    /// The names, by their unqualified spelling, the cfg binds, so that every occurrence must
+    /// be one the binding pass saw
+    required: HashSet<String>,
+    /// The root module's state variables, which an occurrence the binding pass did not settle
+    /// reads before any definition
+    vars: HashMap<String, VarId>,
+}
+
+impl References {
+    /// The references of a program with these state variables, before the binding pass
+    pub fn new(vars: HashMap<String, VarId>) -> Self {
+        References {
+            vars,
+            ..Self::default()
+        }
+    }
+
+    /// Require the resolver's lexical frames to supply the occurrence `name`
+    pub fn require_local(&mut self, name: &Name, module: &str) -> Result<(), ReferenceError> {
+        self.required.insert(unqualified(name).to_owned());
+        self.record(
+            name,
+            Reference::LocalOnly(ReferenceError::LocalEscaped {
+                name: name.to_string(),
+                module: module.to_owned(),
+            }),
+        )
+    }
+
+    /// Require every occurrence of a name the cfg binds to be one the binding pass saw, so
+    /// one in a tree it never saw refuses rather than read the written definition
+    pub fn require_bound(&mut self, name: &str) {
+        self.required.insert(unqualified(name).to_owned());
+    }
+
+    /// Bind the occurrence `name`
+    pub fn bind(&mut self, name: &Name, bound: SiteBinding) -> Result<(), ReferenceError> {
+        self.record(name, Reference::Bound(bound))
+    }
+
+    /// Records what the occurrence `name` reads, refusing a second record that differs: a
+    /// clone of a tree keeps its occurrences, so both places must read them alike
+    fn record(&mut self, name: &Name, r: Reference) -> Result<(), ReferenceError> {
+        match self.sites.get(&name.site()) {
+            Some(was) if *was != r => Err(ReferenceError::Conflicting {
+                name: name.to_string(),
+            }),
+            Some(_) => Ok(()),
+            None => {
+                self.sites.insert(name.site(), r);
+                Ok(())
+            }
+        }
+    }
+
+    /// What the occurrence `name` of the lowered trees reads, beneath the lexical frames
+    /// around it: the binding pass's record, else a state variable, else the refusal the
+    /// binding pass recorded or, for a name the cfg binds, the refusal of an occurrence the
+    /// pass never saw, else the declaration as written
+    pub fn occurrence(&self, name: &Name) -> Result<Occurrence, ReferenceError> {
+        self.find(name, Some(name.site()))
+    }
+
+    /// What the name `name`, which the loader made rather than any tree wrote, reads, as
+    /// [`References::occurrence`] reads one the binding pass never saw
+    pub fn made(&self, name: &str) -> Result<Occurrence, ReferenceError> {
+        self.find(name, None)
+    }
+
+    fn find(&self, name: &str, site: Option<SiteId>) -> Result<Occurrence, ReferenceError> {
+        let local_only = match site.and_then(|s| self.sites.get(&s)) {
+            Some(Reference::Bound(b)) => return Ok(Occurrence::Bound(*b)),
+            Some(Reference::LocalOnly(why)) => Some(why),
+            None => None,
+        };
+        if let Some(&i) = self.vars.get(name) {
+            return Ok(Occurrence::Variable(i));
+        }
+        if let Some(why) = local_only {
+            return Err(why.clone());
+        }
+        if self.required.contains(unqualified(name)) {
+            return Err(ReferenceError::UnboundOverride {
+                name: name.to_owned(),
+            });
+        }
+        Ok(Occurrence::Global)
+    }
+
+    /// Whether an occurrence reads this exact binding
+    pub fn reads(&self, source: crate::binding::Source) -> bool {
+        self.sites
+            .values()
+            .any(|r| matches!(r, Reference::Bound(b) if b.rebound && b.source == source))
+    }
+}
+
 /// What a global name means, apart from the locals in scope
 pub struct Globals<'a> {
+    /// References bound in the scope where they were written
+    pub references: &'a References,
     /// The bundled library modules the spec loads, whose Java-overridden definitions are
     /// computed as the method
     pub library: &'a HashSet<String>,
-    pub vars: &'a HashMap<String, VarId>,
-    /// The cfg's `X = v` values, which take a constant's place or override a definition
-    pub consts: &'a HashMap<String, ConstId>,
-    /// The cfg's `X <- Y` replacements
-    pub replace: &'a HashMap<String, String>,
-    /// Names whose cfg `X <- literal/const` replacement was folded into `consts`
-    pub replaced_consts: &'a HashSet<String>,
+    /// What TLC prints applying each cfg table to the wrong number of arguments
+    pub table_arity_errors: &'a HashMap<TableId, Arc<str>>,
     /// All cfg `CONSTANT` overrides `(module_scope, name)` so `LET INSTANCE` bindings never
     /// bypass an unscoped or module-scoped cfg replacement or value override
     pub cfg_overrides: &'a HashSet<(Option<String>, String)>,
@@ -43,10 +261,8 @@ pub struct Globals<'a> {
     pub op_params: &'a [Vec<u32>],
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
-    /// The definitions computed natively, by the name in scope, with the arity of each
-    /// parameter: the Java operators whose definition in scope is their module's own,
-    /// inlined where applied
-    pub natives: &'a HashMap<String, (BuiltinId, Vec<u32>)>,
+    /// Java methods keyed by the definition id selected by lexical lookup
+    pub natives: &'a HashMap<OpId, BuiltinId>,
     /// The instances not expanded, by name (a bare one's by its module's), whose qualified
     /// names are refused rather than read as the standard operator of the same name
     pub skipped: &'a HashSet<String>,
@@ -69,8 +285,9 @@ pub enum DefScope {
     Outside,
     /// In instances that substitute these variables
     Inside(Scope),
-    /// In two loaded modules that define it alike, inside different instances, which one
-    /// namespace cannot tell apart, so an ENABLED in it or reaching it is refused
+    /// In two loaded modules that define it alike, inside different instances, or in two
+    /// definitions that share its tree inside different instances, which one namespace cannot
+    /// tell apart, so an ENABLED in it or reaching it is refused
     Ambiguous,
 }
 
@@ -88,18 +305,6 @@ impl DefScope {
     }
 }
 
-/// A node of the lowered tree, named by its address while the tree it belongs to is borrowed:
-/// the loader keeps every module's tree alive and unmoved for the whole resolution
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AstSite(usize);
-
-impl AstSite {
-    /// The site of `a`
-    pub fn of(a: &Ast) -> Self {
-        AstSite(std::ptr::from_ref(a) as usize)
-    }
-}
-
 /// The variables the instances' ENABLEDs prime apart (see [`Scope`]), and the operators that
 /// read them so
 #[derive(Debug, Default)]
@@ -108,9 +313,9 @@ pub struct FreshScopes {
     pub slots: HashMap<String, u32>,
     /// Each global operator's [`DefScope`], by its id's index
     pub ops: Vec<DefScope>,
-    /// The scope of each ENABLED, WF and SF a definition stated inside an instance holds; an
-    /// ENABLED not listed is stated outside every instance
-    pub at: HashMap<AstSite, DefScope>,
+    /// The scope of each ENABLED, WF and SF a definition stated inside an instance holds, by
+    /// the node's site; an ENABLED not listed is stated outside every instance
+    at: HashMap<SiteId, DefScope>,
     /// The operator an operator `h` is read as under an ENABLED priming apart the variables
     /// `f` of those `h`'s scope holds: `h`'s copy that reads them as its own, or `h` itself
     /// where none of the operators it reaches reads one
@@ -118,9 +323,49 @@ pub struct FreshScopes {
 }
 
 impl FreshScopes {
+    /// Fresh scopes with the variables' slots, each operator's scope and the copies that
+    /// read them apart, before any ENABLED is placed
+    pub fn new(
+        slots: HashMap<String, u32>,
+        ops: Vec<DefScope>,
+        special: HashMap<(OpId, BTreeSet<String>), OpId>,
+    ) -> Self {
+        FreshScopes {
+            slots,
+            ops,
+            at: HashMap::new(),
+            special,
+        }
+    }
+
+    /// Places the ENABLED, WF or SF `a` in a definition stated in `scope`; one node two
+    /// definitions state in different scopes, as a shared copy of a tree does, is refused
+    /// wherever it primes apart
+    pub fn place(&mut self, a: &Ast, scope: &DefScope) {
+        let Ast::Temporal(_, _, site) = a else {
+            return;
+        };
+        self.at
+            .entry(site.id())
+            .and_modify(|was| {
+                if was != scope {
+                    *was = DefScope::Ambiguous;
+                }
+            })
+            .or_insert_with(|| scope.clone());
+    }
+
+    /// The scope of the definition that states the ENABLED, WF or SF `a`, where it is placed
+    pub fn scope_at(&self, a: &Ast) -> Option<&DefScope> {
+        match a {
+            Ast::Temporal(_, _, site) => self.at.get(&site.id()),
+            _ => None,
+        }
+    }
+
     /// Whether `a` is an ENABLED, or a WF or SF whose ENABLED it implies
     pub fn primes_apart(a: &Ast) -> bool {
-        matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
+        matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _, _))
     }
 }
 
@@ -158,6 +403,11 @@ pub struct Resolver<'a> {
     fresh: Option<Scope>,
     /// Whether resolution followed any cfg `CONSTANT X <- Y` operator replacement
     hit_replace: Cell<bool>,
+    /// A value replaced a call whose arguments still count toward TLC's level bound
+    erased_operands: bool,
+    /// The first reference refused in the definition or expression being resolved, which
+    /// [`Resolver::def`] or [`Resolver::top`] returns in place of the code
+    refused: Option<ReferenceError>,
 }
 
 fn mk(kind: ExprKind) -> Expr {
@@ -308,22 +558,27 @@ impl<'a> Resolver<'a> {
             frames: Vec::new(),
             fresh: None,
             hit_replace: Cell::new(false),
+            erased_operands: false,
+            refused: None,
         }
     }
 
     /// A resolver of the code an ENABLED priming `fresh` apart reaches
     pub fn primed_apart(g: &'a Globals<'a>, fresh: Scope) -> Self {
         Resolver {
-            g,
-            frames: Vec::new(),
             fresh: Some(fresh),
-            hit_replace: Cell::new(false),
+            ..Self::new(g)
         }
     }
 
     /// Whether resolving through this resolver followed any cfg operator replacement
     pub fn used_replace(&self) -> bool {
         self.hit_replace.get()
+    }
+
+    /// Whether a level walk needs the source operands that runtime lookup discarded
+    pub fn erased_operands(&self) -> bool {
+        self.erased_operands
     }
 
     /// The operator global operator `id` is read as here: inside an ENABLED that primes
@@ -361,15 +616,22 @@ impl<'a> Resolver<'a> {
                 "{name}, a variable an ENABLED primes apart that has no slot"
             )));
         };
-        // the substitution is the instantiating module's, where no ENABLED primes apart
+        // the substitution is the instantiating module's, where no ENABLED primes apart; the
+        // loader made its name
         let was = self.fresh.take();
-        let sub = self.ident(name);
+        let sub = self.ident_read(name, |r| r.made(name));
         self.fresh = was;
         Some(mk(ExprKind::Fresh(Box::new(FreshVar { slot, sub }))))
     }
 
-    /// A definition's body, its parameters in one frame; one without parameters opens none
-    pub fn def(&mut self, d: &Def) -> Expr {
+    /// A definition's body, its parameters in one frame; one without parameters opens none.
+    /// A reference the binding pass refused refuses the definition
+    pub fn def(&mut self, d: &Def) -> Result<Expr, ReferenceError> {
+        let e = self.body(d);
+        self.settled(e)
+    }
+
+    fn body(&mut self, d: &Def) -> Expr {
         if d.params.is_empty() {
             return self.expr(&d.body);
         }
@@ -383,9 +645,31 @@ impl<'a> Resolver<'a> {
         )
     }
 
-    /// A top-level expression, in no frame
-    pub fn top(&mut self, a: &Ast) -> Expr {
-        self.expr(a)
+    /// A top-level expression, in no frame; a reference the binding pass refused refuses it
+    pub fn top(&mut self, a: &Ast) -> Result<Expr, ReferenceError> {
+        let e = self.expr(a);
+        self.settled(e)
+    }
+
+    /// The code `e` resolved to, unless a reference in it was refused
+    fn settled(&mut self, e: Expr) -> Result<Expr, ReferenceError> {
+        match self.refused.take() {
+            Some(why) => Err(why),
+            None => Ok(e),
+        }
+    }
+
+    /// What the occurrence `name` reads beneath the frames, its refusal kept for
+    /// [`Resolver::settled`]
+    fn found(&mut self, name: &Name) -> Result<Occurrence, Expr> {
+        let r = self.g.references.occurrence(name);
+        r.map_err(|why| self.refuse(why))
+    }
+
+    fn refuse(&mut self, why: ReferenceError) -> Expr {
+        let e = unsupported(why.to_string());
+        self.refused.get_or_insert(why);
+        e
     }
 
     fn with_frame<T>(&mut self, names: Vec<(String, Entry)>, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -418,54 +702,41 @@ impl<'a> Resolver<'a> {
         Box::new(self.expr(a))
     }
 
-    /// The name a global name means past the cfg's replacements, or the refusal of a name
-    /// two loaded modules define differently; every use of a global name, an operator
-    /// argument's too, resolves through here before it is dispatched, so a replaced standard
-    /// or Java operator is never computed under its own name, as TLC's replacement takes the
-    /// place of both
-    fn target(&self, name: &str) -> Result<String, Expr> {
-        let mut n = name;
-        for _ in 0..16 {
-            // a name two loaded modules define differently, as a LOCAL definition may, is
-            // each module's own, which one namespace cannot tell apart
-            if let Some(why) = self.g.ambiguous.get(n) {
-                return Err(unsupported(why.clone()));
+    /// What computes `name`, which reads `found` once the local frames have had their say;
+    /// none for a variable
+    fn target(&self, name: &str, found: Occurrence) -> Result<Option<Target>, Expr> {
+        match found {
+            Occurrence::Bound(b) => {
+                self.hit_replace.set(self.hit_replace.get() || b.rebound);
+                Ok(Some(b.target))
             }
-            match self.g.replace.get(n) {
-                Some(r) => {
-                    self.hit_replace.set(true);
-                    n = r;
-                }
-                None => break,
-            }
+            Occurrence::Variable(_) => Ok(None),
+            Occurrence::Global => self.global(name),
         }
-        Ok(n.to_string())
     }
 
-    /// The global operator a name means, past the cfg's replacements
-    fn global_op(&self, name: &str) -> Result<Option<OpId>, Expr> {
-        Ok(self.g.ops.get(&self.target(name)?).copied())
+    /// The global `name` names in the loaded namespace, which the binding pass left to it: a
+    /// declaration as its module wrote it, which no cfg binding changes
+    fn global(&self, name: &str) -> Result<Option<Target>, Expr> {
+        if let Some(why) = self.g.ambiguous.get(name) {
+            return Err(unsupported(why.clone()));
+        }
+        if let Some(&id) = self.g.ops.get(name) {
+            return Ok(Some(Target::Operator(id)));
+        }
+        if let Some(why) = self.skipped_instance(name) {
+            return Err(why);
+        }
+        Ok(BuiltinId::named(unqualified(name)).map(|(bi, k)| Target::Native(bi, k)))
     }
 
     fn params_of(&self, id: OpId) -> &'a [u32] {
         &self.g.op_params[id.index()]
     }
 
-    /// The refusal of a standard operator named through an instance, `S!Seq`, that the cfg
-    /// replaces: TLC replaces the one definition every module reads, which the qualified
-    /// name does not resolve to here
-    fn replaced_qualified(&self, name: &str) -> Option<Expr> {
-        let base = unqualified(name);
-        (base != name && self.g.replace.contains_key(base)).then(|| {
-            unsupported(format!(
-                "{name}, a standard operator the cfg replaces, named through an instance"
-            ))
-        })
-    }
-
     /// The refusal of a name qualified by an instance that was not expanded
     fn skipped_instance(&self, name: &str) -> Option<Expr> {
-        let (inst, _) = name.split_once('!')?;
+        let inst = QualifiedName::parse(name).path().next()?;
         self.g.skipped.contains(inst).then(|| {
             unsupported(format!(
                 "{name}, of the INSTANCE {inst}, which the interpreter does not expand"
@@ -473,7 +744,16 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    fn ident(&mut self, name: &str) -> Expr {
+    fn ident(&mut self, name: &Name) -> Expr {
+        self.ident_read(name, |r| r.occurrence(name))
+    }
+
+    /// The name `name`, which `read` looks up beneath the frames and the ENABLED around it
+    fn ident_read(
+        &mut self,
+        name: &str,
+        read: impl FnOnce(&References) -> Result<Occurrence, ReferenceError>,
+    ) -> Expr {
         if let Some((slot, e)) = self.lookup(name) {
             return match e {
                 Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal) => {
@@ -486,49 +766,47 @@ impl<'a> Resolver<'a> {
         if let Some(fresh) = self.fresh_var(name) {
             return fresh;
         }
-        if let Some(&i) = self.g.vars.get(name) {
-            return mk(ExprKind::Var(i));
-        }
-        if let Some(&c) = self.g.consts.get(name) {
-            if self.g.replaced_consts.contains(name) {
-                self.hit_replace.set(true);
-            }
-            return mk(ExprKind::Const(c));
-        }
-        let target = match self.target(name) {
-            Ok(t) => t,
-            Err(refused) => return refused,
+        let found = match read(self.g.references) {
+            Ok(Occurrence::Variable(i)) => return mk(ExprKind::Var(i)),
+            Ok(found) => found,
+            Err(why) => return self.refuse(why),
         };
-        let global = self.g.ops.get(&target).copied();
-        if let Some((bi, arities)) = self.g.natives.get(&target)
-            && arities.is_empty()
-        {
-            return mk(ExprKind::Builtin(*bi, Vec::new()));
+        if let Some(e) = self.java_mismatch(name, found, &[]) {
+            return e;
         }
-        if let Some(id) = global {
-            let here = match self.op_here(id, name) {
-                Ok(h) => h,
-                Err(refused) => return refused,
-            };
-            return if self.params_of(id).is_empty() {
-                mk(ExprKind::Call(here, Vec::new()))
-            } else {
-                mk(ExprKind::OpRef(here))
-            };
+        match self.target(name, found) {
+            Err(why) => return why,
+            Ok(Some(Target::Value(c))) => return mk(ExprKind::Const(c)),
+            Ok(Some(Target::Native(bi, 0))) => return mk(ExprKind::Builtin(bi, Vec::new())),
+            Ok(Some(Target::Table {
+                table,
+                value,
+                arity,
+            })) => {
+                return self.apply_table(table, value, arity, &[]);
+            }
+            Ok(Some(Target::Operator(id))) => {
+                if let Some(bi) = self.g.natives.get(&id)
+                    && self.params_of(id).is_empty()
+                {
+                    return mk(ExprKind::Builtin(*bi, Vec::new()));
+                }
+                let here = match self.op_here(id, name) {
+                    Ok(h) => h,
+                    Err(refused) => return refused,
+                };
+                return if self.params_of(id).is_empty() {
+                    mk(ExprKind::Call(here, Vec::new()))
+                } else {
+                    mk(ExprKind::OpRef(here))
+                };
+            }
+            _ => {}
         }
         if name == warpspec_syntax::lower::UNBOUNDED {
             return mk(ExprKind::EvalError(Arc::from(
                 "TLC attempted to evaluate an unbounded CHOOSE or quantifier.",
             )));
-        }
-        if let Some(why) = self.skipped_instance(name) {
-            return why;
-        }
-        if let Some(why) = self.replaced_qualified(name) {
-            return why;
-        }
-        if let Some((bi, 0)) = BuiltinId::named(unqualified(&target)) {
-            return mk(ExprKind::Builtin(bi, Vec::new()));
         }
         unsupported(format!(
             "the name {name}, which no loaded definition defines"
@@ -551,44 +829,52 @@ impl<'a> Resolver<'a> {
                         _ => mk(ExprKind::Local(slot)),
                     };
                 }
-                if self.g.consts.contains_key(n) {
-                    return unsupported(format!(
-                        "the operator constant {n}, which the cfg gives a value"
-                    ));
-                }
-                match self.global_op(n) {
-                    Ok(Some(id)) => {
-                        // TLC looks up a substituted operator as a call, even when its
-                        // target has a literal body that would resolve to a value
-                        if self.g.replace.contains_key(n)
-                            && self.params_of(id).iter().all(|&a| a == 0)
-                        {
-                            let ps: Vec<_> = (0..arity).map(|i| format!("$p{i}")).collect();
-                            let args = ps.iter().cloned().map(Ast::Ident).collect();
-                            return self.lambda(&ps, &Ast::Apply(n.clone(), args));
-                        }
-                        return match self.op_here(id, n) {
-                            Ok(h) => mk(ExprKind::OpRef(h)),
-                            Err(refused) => refused,
-                        };
-                    }
-                    Ok(None) => {}
-                    Err(refused) => return refused,
-                }
-                if let Some(why) = self.replaced_qualified(n) {
-                    return why;
-                }
-                let target = match self.target(n) {
-                    Ok(t) => t,
+                let body = |kind| {
+                    mk(ExprKind::Lambda(Arc::new(Lambda {
+                        params: arity,
+                        literal_body: false,
+                        body: mk(kind),
+                    })))
+                };
+                let args = || {
+                    (0..arity)
+                        .map(|idx| mk(ExprKind::Local(LocalSlot { depth: 0, idx })))
+                        .collect()
+                };
+                let found = match self.found(n) {
+                    Ok(found) => found,
                     Err(refused) => return refused,
                 };
-                if let Some((_, k)) = BuiltinId::named(unqualified(&target)) {
-                    // a built-in operator passed by name: a LAMBDA applying the name, which
-                    // resolves through the cfg's replacements as any application does
-                    let ps: Vec<String> = (0..k).map(|i| format!("$p{i}")).collect();
-                    let args = ps.iter().map(|p| Ast::Ident(p.clone())).collect();
-                    let applied = if target == *n { unqualified(n) } else { n };
-                    return self.lambda(&ps, &Ast::Apply(applied.to_string(), args));
+                match self.target(n, found) {
+                    Err(why) => return why,
+                    Ok(Some(Target::Value(_))) => {
+                        return unsupported(format!(
+                            "the operator constant {n}, which the cfg gives a value"
+                        ));
+                    }
+                    Ok(Some(Target::Operator(id))) => {
+                        let here = match self.op_here(id, n) {
+                            Ok(h) => h,
+                            Err(refused) => return refused,
+                        };
+                        let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
+                        if rebound && self.params_of(id).iter().all(|&a| a == 0) {
+                            return body(ExprKind::Call(here, args()));
+                        }
+                        return mk(ExprKind::OpRef(here));
+                    }
+                    Ok(Some(Target::Native(bi, k))) if k == arity as usize => {
+                        return body(ExprKind::Builtin(bi, args()));
+                    }
+                    Ok(Some(Target::Table {
+                        value, arity: k, ..
+                    })) if k == arity as usize => {
+                        return body(ExprKind::App(
+                            Box::new(mk(ExprKind::Const(value))),
+                            vec![mk(ExprKind::Tuple(args()))],
+                        ));
+                    }
+                    _ => {}
                 }
                 unsupported(format!("the operator argument {n}"))
             }
@@ -630,7 +916,67 @@ impl<'a> Resolver<'a> {
         mk(ExprKind::Builtin(bi, args))
     }
 
-    fn apply(&mut self, name: &str, args: &[Ast]) -> Expr {
+    /// Where a cfg binding put a Java method that takes another number of arguments than
+    /// `args`, the application TLC makes: the arguments evaluated in order as values, then
+    /// the method handle's refusal
+    fn java_mismatch(&mut self, name: &str, found: Occurrence, args: &[Ast]) -> Option<Expr> {
+        let Occurrence::Bound(b) = found else {
+            return None;
+        };
+        let java = b.java()?;
+        let arity = java.operator().arity;
+        if arity == args.len() {
+            return None;
+        }
+        let Some(message) = java.arity_error(args.len()) else {
+            return Some(unsupported(format!(
+                "{name}, replaced by a Java method of {arity} arguments, applied to {}",
+                args.len()
+            )));
+        };
+        Some(self.fails_after(args, Arc::from(message.as_str())))
+    }
+
+    /// The arguments `args` evaluated in order as values, then the error `message`, as TLC
+    /// applies a method or table value to the wrong number of arguments
+    fn fails_after(&mut self, args: &[Ast], message: Arc<str>) -> Expr {
+        let error = || mk(ExprKind::EvalError(message.clone()));
+        if args.is_empty() {
+            return error();
+        }
+        // every engine evaluates both sides of an equality before comparing, so the
+        // arguments run, prints included, before the error whatever the comparison gives
+        let values = args.iter().map(|a| self.expr(a)).collect();
+        let evaluated = mk(ExprKind::Eq(
+            Box::new(mk(ExprKind::Tuple(values))),
+            Box::new(mk(ExprKind::Tuple(Vec::new()))),
+        ));
+        mk(ExprKind::If(
+            Box::new(evaluated),
+            Box::new(error()),
+            Box::new(error()),
+        ))
+    }
+
+    /// The cfg table `table`, held as the function `value` from argument tuples, applied to
+    /// `args`: TLC's `OpRcdValue` reads the row of the arguments where they number its arity,
+    /// and otherwise fails once they are evaluated, wherever its declaration takes another
+    /// arity
+    fn apply_table(&mut self, table: TableId, value: ConstId, arity: usize, args: &[Ast]) -> Expr {
+        if args.len() == arity && arity > 0 {
+            let tuple = mk(ExprKind::Tuple(self.all(args)));
+            return mk(ExprKind::App(
+                Box::new(mk(ExprKind::Const(value))),
+                vec![tuple],
+            ));
+        }
+        match self.g.table_arity_errors.get(&table) {
+            Some(message) => self.fails_after(args, message.clone()),
+            None => unsupported("a cfg table no engine holds"),
+        }
+    }
+
+    fn apply(&mut self, name: &Name, args: &[Ast]) -> Expr {
         if let Some((slot, e)) = self.lookup(name) {
             match e {
                 Entry::LetNative {
@@ -658,50 +1004,69 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        let target = match self.target(name) {
+        let found = match self.found(name) {
+            Ok(found) => found,
+            Err(refused) => return refused,
+        };
+        let target = match self.target(name, found) {
             Ok(t) => t,
             Err(refused) => return refused,
         };
-        let global = self.g.ops.get(&target).copied();
-        if self.g.consts.contains_key(name) {
-            return unsupported(format!(
-                "the operator constant {name}, which the cfg gives a value"
-            ));
+        if let Some(e) = self.java_mismatch(name, found, args) {
+            return e;
         }
-        if let Some((bi, arities)) = self.g.natives.get(&target)
-            && arities.len() == args.len()
+        if let Some(Target::Value(c)) = target {
+            // TLC's lookup finds a value, which replaces the whole application, including
+            // arguments it never evaluates
+            self.erased_operands |= !args.is_empty();
+            return mk(ExprKind::Const(c));
+        }
+        if let Some(Target::Table {
+            table,
+            value,
+            arity,
+        }) = target
         {
-            return self.apply_native(*bi, arities, args);
+            return self.apply_table(table, value, arity, args);
         }
-        if let Some(id) = global {
+        if let Some(Target::Native(bi, k)) = target {
+            if k != args.len() {
+                return unsupported(format!(
+                    "the native replacement of {name} expects {k} arguments"
+                ));
+            }
+            return mk(ExprKind::Builtin(bi, self.all(args)));
+        }
+        if let Some(Target::Operator(id)) = target {
+            if let Some(&bi) = self.g.natives.get(&id)
+                && self.params_of(id).len() == args.len()
+            {
+                return self.apply_native(bi, self.params_of(id), args);
+            }
             let here = match self.op_here(id, name) {
                 Ok(h) => h,
                 Err(refused) => return refused,
             };
             let arities = self.params_of(id);
+            if arities.len() != args.len() {
+                return unsupported(format!(
+                    "{name}, which takes {} arguments, applied to {}",
+                    arities.len(),
+                    args.len()
+                ));
+            }
             let args = args
                 .iter()
-                .enumerate()
-                .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
+                .zip(arities)
+                .map(|(a, &k)| self.arg(a, k))
                 .collect();
             return mk(ExprKind::Call(here, args));
         }
         if name == warpspec_syntax::lower::DECIMAL {
             return unsupported("a decimal number");
         }
-        if let Some(why) = self.skipped_instance(name) {
-            return why;
-        }
-        if let Some(why) = self.replaced_qualified(name) {
-            return why;
-        }
-        if let Some((bi, k)) = BuiltinId::named(unqualified(&target))
-            && k == args.len()
-        {
-            return mk(ExprKind::Builtin(bi, self.all(args)));
-        }
         if args.len() == 2
-            && let Some(e) = self.bin_op(unqualified(&target), &args[0], &args[1])
+            && let Some(e) = self.bin_op(unqualified(name), &args[0], &args[1])
         {
             return e;
         }
@@ -727,14 +1092,17 @@ impl<'a> Resolver<'a> {
                     _ => {}
                 }
                 if self.lookup(n).is_none() {
-                    match self.global_op(n) {
-                        Ok(Some(id)) if !self.params_of(id).is_empty() => {
-                            if self.g.consts.contains_key(n) {
-                                return unsupported(format!(
-                                    "the operator constant {n}, which the cfg gives a value"
-                                ));
-                            }
+                    let found = match self.found(n) {
+                        Ok(found) => found,
+                        Err(refused) => return refused,
+                    };
+                    match self.target(n, found) {
+                        Ok(Some(Target::Operator(id))) if !self.params_of(id).is_empty() => {
                             return self.arg(a, self.params_of(id).len() as u32);
+                        }
+                        Ok(Some(Target::Native(_, k))) if k > 0 => return self.arg(a, k as u32),
+                        Ok(Some(Target::Table { arity, .. })) if arity > 0 => {
+                            return self.arg(a, arity as u32);
                         }
                         Ok(_) => {}
                         Err(refused) => return refused,
@@ -781,7 +1149,7 @@ impl<'a> Resolver<'a> {
     /// read as the ENABLED reads them, where a step of the behavior, whose states are no
     /// witness, reads each variable as its substitution
     fn primes_apart(&mut self, a: &Ast) -> Expr {
-        let scope = self.g.fresh.at.get(&AstSite::of(a));
+        let scope = self.g.fresh.scope_at(a);
         if self.fresh.is_some() {
             return unsupported(
                 "an ENABLED, WF or SF inside one that primes an instance's variables apart",
@@ -790,8 +1158,8 @@ impl<'a> Resolver<'a> {
         match scope {
             None | Some(DefScope::Outside) => self.plain(a),
             Some(DefScope::Ambiguous) => unsupported(
-                "an ENABLED, WF or SF in a definition two loaded modules define alike inside \
-                 different instances",
+                "an ENABLED, WF or SF stated alike inside different instances, which one \
+                 namespace cannot tell apart",
             ),
             Some(DefScope::Inside(s)) => {
                 self.fresh = Some(s.clone());
@@ -842,8 +1210,11 @@ impl<'a> Resolver<'a> {
             },
             Ast::Label(x) => mk(ExprKind::Label(self.b(x))),
             Ast::Prime(x) => match &**x {
-                Ast::Ident(n) if self.lookup(n).is_none() && self.g.vars.contains_key(n) => {
-                    mk(ExprKind::Primed(self.g.vars[n]))
+                Ast::Ident(n)
+                    if self.lookup(n).is_none()
+                        && let Ok(Occurrence::Variable(i)) = self.g.references.occurrence(n) =>
+                {
+                    mk(ExprKind::Primed(i))
                 }
                 // a variable an INSTANCE substitutes for a parameter is primed the same way
                 _ => {
@@ -955,7 +1326,7 @@ impl<'a> Resolver<'a> {
             Ast::Tuple(v) => mk(ExprKind::Tuple(self.all(v))),
             Ast::Lambda(ps, body) => self.lambda(ps, body),
             Ast::BoxAction(x, v) => mk(ExprKind::SquareAct(self.b(x), self.b(v))),
-            Ast::Temporal(k, v) => {
+            Ast::Temporal(k, v, _) => {
                 let t = match *k {
                     "[]" => Temporal::Always,
                     "<>" => Temporal::Eventually,
@@ -1083,7 +1454,7 @@ impl<'a> Resolver<'a> {
             .map(|(d, override_body)| {
                 let params: Vec<u32> = d.op_arity.iter().map(|&a| a as u32).collect();
                 let prev = self.hit_replace.replace(false);
-                let body = override_body.unwrap_or_else(|| self.def(d));
+                let body = override_body.unwrap_or_else(|| self.body(d));
                 let def_replaced = self.hit_replace.get();
                 self.hit_replace.set(prev || def_replaced);
                 LetDef {
@@ -1118,9 +1489,9 @@ fn param_entry(arity: usize) -> Entry {
     }
 }
 
-/// The name after the last `!` of a qualified name
+/// The operator a qualified name names past its instance path, so `I! !!` is `!!`
 pub fn unqualified(name: &str) -> &str {
-    name.rsplit('!').next().unwrap_or(name)
+    QualifiedName::parse(name).terminal()
 }
 
 /// For each of a definition's parameters, of the arities `params`, whether evaluating its
@@ -1272,13 +1643,95 @@ fn reads_beyond_values(e: &Expr, depth: u32, stable: &dyn Fn(LocalSlot) -> bool)
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::rc::Rc;
+    use std::sync::Arc;
 
-    use warpspec_syntax::lower::parse_module;
+    use warpspec_syntax::lower::{Ast, Def, Name, children, parse_module};
 
-    use super::{FreshScopes, Globals, Resolver};
+    use super::{
+        DefScope, FreshScopes, Globals, Occurrence, ReferenceError, References, Resolver,
+        SiteBinding, Target,
+    };
+    use crate::binding::Meaning;
     use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
     use crate::order::Interner;
+
+    /// Every occurrence of `name` in `a`
+    fn occurrences<'a>(a: &'a Ast, name: &str, out: &mut Vec<&'a Name>) {
+        if let Ast::Ident(n) | Ast::Apply(n, _) = a
+            && n == name
+        {
+            out.push(n);
+        }
+        for c in children(a) {
+            occurrences(c, name, out);
+        }
+    }
+
+    /// Records every occurrence of `name` in `a` as the binding pass would
+    fn bind_all(a: &Ast, refs: &mut References, name: &str, b: SiteBinding) {
+        let mut found = Vec::new();
+        occurrences(a, name, &mut found);
+        for n in found {
+            refs.bind(n, b).expect("one binding per occurrence");
+        }
+    }
+
+    /// What a cfg value on a declaration makes an occurrence read
+    fn valued(c: ConstId) -> SiteBinding {
+        SiteBinding {
+            meaning: Meaning::Absent,
+            source: crate::binding::Source::Nothing,
+            target: Target::Value(c),
+            rebound: false,
+        }
+    }
+
+    fn defined(module: &str, text: &str, name: &str) -> Arc<Def> {
+        parse_module(module, text)
+            .expect("the module parses")
+            .defs
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} is defined"))
+            .clone()
+    }
+
+    /// The namespace beside the references a test resolves against
+    #[derive(Default)]
+    struct Namespace {
+        library: HashSet<String>,
+        tables: HashMap<crate::binding::TableId, Arc<str>>,
+        cfg_overrides: HashSet<(Option<String>, String)>,
+        ops: HashMap<String, OpId>,
+        op_params: Vec<Vec<u32>>,
+        ambiguous: HashMap<String, String>,
+        natives: HashMap<OpId, crate::hir::BuiltinId>,
+        skipped: HashSet<String>,
+        interner: Interner,
+        names: NameTable,
+        fresh: FreshScopes,
+    }
+
+    impl Namespace {
+        fn globals<'a>(&'a self, references: &'a References) -> Globals<'a> {
+            Globals {
+                references,
+                library: &self.library,
+                table_arity_errors: &self.tables,
+                cfg_overrides: &self.cfg_overrides,
+                ops: &self.ops,
+                op_params: &self.op_params,
+                ambiguous: &self.ambiguous,
+                natives: &self.natives,
+                skipped: &self.skipped,
+                interner: &self.interner,
+                names: &self.names,
+                fresh: &self.fresh,
+            }
+        }
+    }
 
     const SPEC: &str = "---- MODULE M ----
 CONSTANT C
@@ -1293,47 +1746,21 @@ G == \\E y \\in {1, 2} : F(y) /\\ x' = C /\\ Missing
     /// undefined name to an unsupported node that fails only when evaluated
     #[test]
     fn names_resolve_to_typed_owners() {
-        let module = parse_module("M", SPEC).expect("the module parses");
-        let def = |name: &str| {
-            module
-                .defs
-                .iter()
-                .find(|d| d.name == name)
-                .unwrap_or_else(|| panic!("{name} is defined"))
-                .clone()
+        let def = |name: &str| defined("M", SPEC, name);
+        let (f_def, g_def) = (def("F"), def("G"));
+        let mut refs = References::new(HashMap::from([("x".to_string(), VarId::from_index(0))]));
+        bind_all(&g_def.body, &mut refs, "C", valued(ConstId::from_index(0)));
+        let ns = Namespace {
+            ops: HashMap::from([
+                ("F".to_string(), OpId::from_index(0)),
+                ("G".to_string(), OpId::from_index(1)),
+            ]),
+            op_params: vec![vec![0], vec![]],
+            ..Namespace::default()
         };
-        let library = HashSet::new();
-        let vars = HashMap::from([("x".to_string(), VarId::from_index(0))]);
-        let consts = HashMap::from([("C".to_string(), ConstId::from_index(0))]);
-        let ops = HashMap::from([
-            ("F".to_string(), OpId::from_index(0)),
-            ("G".to_string(), OpId::from_index(1)),
-        ]);
-        let op_params = [vec![0], vec![]];
-        let (replace, replaced_consts, cfg_overrides) =
-            (HashMap::new(), HashSet::new(), HashSet::new());
-        let (ambiguous, natives, skipped) = (HashMap::new(), HashMap::new(), HashSet::new());
-        let interner = Interner::default();
-        let names = NameTable::default();
-        let fresh = FreshScopes::default();
-        let g = Globals {
-            library: &library,
-            vars: &vars,
-            consts: &consts,
-            replace: &replace,
-            replaced_consts: &replaced_consts,
-            cfg_overrides: &cfg_overrides,
-            ops: &ops,
-            op_params: &op_params,
-            ambiguous: &ambiguous,
-            natives: &natives,
-            skipped: &skipped,
-            interner: &interner,
-            names: &names,
-            fresh: &fresh,
-        };
+        let g = ns.globals(&refs);
 
-        let f = Resolver::new(&g).def(&def("F"));
+        let f = Resolver::new(&g).def(&f_def).expect("F resolves");
         let ExprKind::Eq(a, s) = &f.kind else {
             panic!("F is an equality: {f:?}");
         };
@@ -1342,11 +1769,11 @@ G == \\E y \\in {1, 2} : F(y) /\\ x' = C /\\ Missing
             "{a:?}"
         );
         assert!(
-            matches!(&s.kind, ExprKind::Lit(Literal::Str(s)) if *s == names.name(&interner, "s")),
+            matches!(&s.kind, ExprKind::Lit(Literal::Str(s)) if *s == ns.names.name(&ns.interner, "s")),
             "{s:?}"
         );
 
-        let body = Resolver::new(&g).def(&def("G"));
+        let body = Resolver::new(&g).def(&g_def).expect("G resolves");
         let ExprKind::Quant(false, binds, conj) = &body.kind else {
             panic!("G is an existential: {body:?}");
         };
@@ -1387,6 +1814,298 @@ G == \\E y \\in {1, 2} : F(y) /\\ x' = C /\\ Missing
         assert!(
             matches!(&missing.kind, ExprKind::Unsupported(why) if why.contains("Missing")),
             "{missing:?}"
+        );
+    }
+
+    const USES: &str = "---- MODULE M ----
+CONSTANT N
+Written == 1
+Other == 2
+Uses == Written + N
+====
+";
+
+    /// A tree the binding pass never saw refuses the definition at the first name the cfg
+    /// changes rather than reading its written definition or value, even where the global
+    /// lookup reaches the bound target, while a binder of the same name inside such a tree
+    /// still reads its own
+    #[test]
+    fn unbound_occurrences_of_overridden_names_refuse() {
+        let (uses, unseen) = (defined("M", USES, "Uses"), defined("M", USES, "Uses"));
+        let mut refs = References::default();
+        // the cfg's `Written <- Other` and a value of `N`
+        bind_all(
+            &uses.body,
+            &mut refs,
+            "Written",
+            SiteBinding {
+                meaning: Meaning::Absent,
+                source: crate::binding::Source::Nothing,
+                target: Target::Operator(OpId::from_index(1)),
+                rebound: true,
+            },
+        );
+        bind_all(&uses.body, &mut refs, "N", valued(ConstId::from_index(0)));
+        refs.require_bound("Written");
+        refs.require_bound("N");
+        let ns = Namespace {
+            ops: HashMap::from([
+                ("Written".to_string(), OpId::from_index(0)),
+                ("Other".to_string(), OpId::from_index(1)),
+                ("Uses".to_string(), OpId::from_index(2)),
+            ]),
+            op_params: vec![vec![], vec![], vec![]],
+            ..Namespace::default()
+        };
+        let g = ns.globals(&refs);
+
+        // the bound tree reads the replacement
+        let bound = Resolver::new(&g)
+            .def(&uses)
+            .expect("the bound tree resolves");
+        let ExprKind::Builtin(_, args) = &bound.kind else {
+            panic!("Uses adds: {bound:?}");
+        };
+        assert!(
+            matches!(args[0].kind, ExprKind::Call(id, _) if id == OpId::from_index(1)),
+            "{args:?}"
+        );
+        assert!(
+            matches!(args[1].kind, ExprKind::Const(c) if c == ConstId::from_index(0)),
+            "{args:?}"
+        );
+
+        // a tree parsed apart holds occurrences of its own, which the binding pass never saw
+        assert_eq!(
+            Resolver::new(&g).def(&unseen).map(|_| ()),
+            Err(ReferenceError::UnboundOverride {
+                name: "Written".to_string()
+            })
+        );
+        // its N refuses too, though the global lookup reaches the bound value: only the
+        // binding pass decides what an occurrence of a name the cfg changes reads
+        let mut ns_unseen = Vec::new();
+        occurrences(&unseen.body, "N", &mut ns_unseen);
+        assert_eq!(
+            refs.occurrence(ns_unseen[0]),
+            Err(ReferenceError::UnboundOverride {
+                name: "N".to_string()
+            })
+        );
+
+        // a binder of the overridden name, in a tree the binding pass never saw, is lexical
+        let mut lexical = References::default();
+        lexical.require_bound("N");
+        let shadow = defined(
+            "M",
+            "---- MODULE M ----\nCONSTANT N\nShadow == \\E N \\in {1} : N = 1\n====\n",
+            "Shadow",
+        );
+        let shadowed = Resolver::new(&ns.globals(&lexical))
+            .def(&shadow)
+            .expect("the binder supplies N");
+        assert!(
+            !format!("{shadowed:?}").contains("Unsupported"),
+            "{shadowed:?}"
+        );
+    }
+
+    /// An occurrence the binding pass bound reads its binding though the root declares a
+    /// variable of the same name, as SANY's scope of the module that wrote it selects the
+    /// bound declaration, primed or not; an occurrence it left alone reads the variable
+    #[test]
+    fn a_bound_site_reads_its_binding_before_a_variable_of_its_name() {
+        let def = defined(
+            "M",
+            "---- MODULE M ----\nCONSTANT N\nUses == <<N, N', N>>\n====\n",
+            "Uses",
+        );
+        let Ast::Tuple(items) = &def.body else {
+            panic!("Uses is a tuple: {:?}", def.body);
+        };
+        let Ast::Prime(primed) = &items[1] else {
+            panic!("the second item is primed: {:?}", items[1]);
+        };
+        let (Ast::Ident(first), Ast::Ident(second), Ast::Ident(third)) =
+            (&items[0], &**primed, &items[2])
+        else {
+            panic!("bare names: {items:?}");
+        };
+        let value = valued(ConstId::from_index(0));
+        let var = VarId::from_index(0);
+        let mut refs = References::new(HashMap::from([("N".to_string(), var)]));
+        refs.bind(first, value).expect("one binding");
+        refs.bind(second, value).expect("one binding");
+        assert_eq!(refs.occurrence(first), Ok(Occurrence::Bound(value)));
+        assert_eq!(refs.occurrence(second), Ok(Occurrence::Bound(value)));
+        assert_eq!(refs.occurrence(third), Ok(Occurrence::Variable(var)));
+
+        let ns = Namespace::default();
+        let e = Resolver::new(&ns.globals(&refs))
+            .def(&def)
+            .expect("Uses resolves");
+        let ExprKind::Tuple(items) = &e.kind else {
+            panic!("Uses resolves to a tuple: {e:?}");
+        };
+        let c = ConstId::from_index(0);
+        assert!(
+            matches!(items[0].kind, ExprKind::Const(k) if k == c),
+            "{items:?}"
+        );
+        assert!(
+            matches!(&items[1].kind, ExprKind::Prime(x) if matches!(x.kind, ExprKind::Const(k) if k == c)),
+            "{items:?}"
+        );
+        assert!(
+            matches!(items[2].kind, ExprKind::Var(v) if v == var),
+            "{items:?}"
+        );
+    }
+
+    /// Whichever comes first, binding a site or requiring its name, only the bound site reads
+    /// its target: another occurrence of the name, or a qualified one ending in it, refuses,
+    /// and a name the cfg leaves alone takes the global lookup
+    #[test]
+    fn a_site_lookup_refuses_every_unbound_occurrence_of_a_required_name() {
+        let value = valued(ConstId::from_index(0));
+        let (bound, copy) = (Name::new("N"), Name::new("N"));
+        let (qualified, other) = (Name::new("I!N"), Name::new("Other"));
+        let unbound = |name: &str| {
+            Err(ReferenceError::UnboundOverride {
+                name: name.to_owned(),
+            })
+        };
+        for bind_first in [true, false] {
+            let mut refs = References::default();
+            if bind_first {
+                refs.bind(&bound, value).expect("one binding");
+                refs.require_bound("N");
+            } else {
+                refs.require_bound("N");
+                refs.bind(&bound, value).expect("one binding");
+            }
+            assert_eq!(refs.occurrence(&bound), Ok(Occurrence::Bound(value)));
+            assert_eq!(refs.occurrence(&copy), unbound("N"));
+            assert_eq!(refs.occurrence(&qualified), unbound("I!N"));
+            assert_eq!(refs.occurrence(&other), Ok(Occurrence::Global));
+            // a name the loader made reads as an occurrence the pass never saw
+            assert_eq!(refs.made("N"), unbound("N"));
+            // a symbol's instance path ends at its first `!` past an identifier
+            refs.require_bound("!!");
+            let (symbol, named) = (Name::new("!!"), Name::new("I!!!"));
+            assert_eq!(refs.occurrence(&symbol), unbound("!!"));
+            assert_eq!(refs.occurrence(&named), unbound("I!!!"));
+            assert_eq!(refs.occurrence(&other), Ok(Occurrence::Global));
+        }
+    }
+
+    /// A clone of a lowered tree keeps its occurrences: every name in the copy reads what the
+    /// binding pass recorded for the original, its ENABLED keeps its placed scope, and the
+    /// copy resolves as the original does; a second record that differs is refused
+    #[test]
+    fn a_cloned_tree_keeps_its_occurrence_bindings_and_fresh_scopes() {
+        let text = "---- MODULE M ----
+CONSTANT N
+VARIABLE x
+Uses == N /\\ ENABLED (x' = N)
+====
+";
+        let module = parse_module("M", text).expect("the module parses");
+        let original = module
+            .defs
+            .iter()
+            .find(|d| d.name == "Uses")
+            .expect("Uses is defined")
+            .clone();
+        let value = valued(ConstId::from_index(0));
+        let var = VarId::from_index(0);
+        let mut refs = References::new(HashMap::from([("x".to_string(), var)]));
+        bind_all(&original.body, &mut refs, "N", value);
+        refs.require_bound("N");
+        let scope = DefScope::Inside(Rc::new(BTreeSet::from(["x".to_string()])));
+        let mut fresh = FreshScopes::new(HashMap::new(), Vec::new(), HashMap::new());
+        let enabled = |a: &Ast| -> Ast {
+            let Ast::And(xs) = a else {
+                panic!("Uses is a conjunction: {a:?}");
+            };
+            xs[1].clone()
+        };
+        fresh.place(&enabled(&original.body), &DefScope::Outside);
+
+        // a deep copy of the module and of the definition, as the loader's copies make
+        let cloned_module = module.clone();
+        let copy = Def {
+            name: original.name.clone(),
+            params: original.params.clone(),
+            op_arity: original.op_arity.clone(),
+            body: original.body.clone(),
+            in_recursive: original.in_recursive,
+            instance: original.instance,
+            origin: original.origin.clone(),
+        };
+        let module_copy = cloned_module
+            .defs
+            .iter()
+            .find(|d| d.name == "Uses")
+            .expect("the cloned module defines Uses");
+        for body in [&copy.body, &module_copy.body] {
+            let (mut was, mut now) = (Vec::new(), Vec::new());
+            occurrences(&original.body, "N", &mut was);
+            occurrences(body, "N", &mut now);
+            assert_eq!(now.len(), 2);
+            for (a, b) in was.iter().zip(&now) {
+                assert_eq!(a.site(), b.site());
+                assert_eq!(refs.occurrence(b), Ok(Occurrence::Bound(value)));
+            }
+            assert_eq!(
+                fresh.scope_at(&enabled(body)),
+                Some(&DefScope::Outside),
+                "the copy's ENABLED keeps its placed scope"
+            );
+        }
+
+        let ns = Namespace {
+            fresh,
+            ..Namespace::default()
+        };
+        // both read `N` as its value and prime `x` in the ENABLED as the variable
+        for d in [&copy, &*original] {
+            let e = Resolver::new(&ns.globals(&refs))
+                .def(d)
+                .expect("the tree resolves");
+            let c = ConstId::from_index(0);
+            let ExprKind::And(xs) = &e.kind else {
+                panic!("a conjunction: {e:?}");
+            };
+            let [n, ExprKind::Enabled(inner)] = [&xs[0].kind, &xs[1].kind] else {
+                panic!("N and an ENABLED: {e:?}");
+            };
+            assert!(matches!(n, ExprKind::Const(k) if *k == c), "{e:?}");
+            assert!(
+                matches!(&inner.kind, ExprKind::Eq(l, r)
+                    if matches!(l.kind, ExprKind::Primed(v) if v == var)
+                        && matches!(r.kind, ExprKind::Const(k) if k == c)),
+                "{e:?}"
+            );
+        }
+
+        // the copy is the same occurrence, so a binding that differs from the original's is
+        // refused rather than replacing it
+        let mut copied = Vec::new();
+        occurrences(&copy.body, "N", &mut copied);
+        assert_eq!(
+            refs.bind(copied[0], valued(ConstId::from_index(1))),
+            Err(ReferenceError::Conflicting {
+                name: "N".to_string()
+            })
+        );
+        // and one ENABLED placed in two scopes primes apart nowhere
+        let mut fresh = FreshScopes::new(HashMap::new(), Vec::new(), HashMap::new());
+        fresh.place(&enabled(&original.body), &DefScope::Outside);
+        fresh.place(&enabled(&copy.body), &scope);
+        assert_eq!(
+            fresh.scope_at(&enabled(&original.body)),
+            Some(&DefScope::Ambiguous)
         );
     }
 }

@@ -1756,7 +1756,9 @@ Show == [n |-> x]"#,
                 },
             );
             if omit_first {
-                assert!(matches!(r,Err(Stop::FaultAfterStartup{startup,..}) if startup==[["17"]]));
+                assert!(
+                    matches!(r,Err(Stop::Startup {stop: reason, prints: startup, ..}) if matches!(*reason,Stop::Fault(_)) && startup==[["17"]])
+                );
             } else {
                 let r = r.unwrap();
                 assert_eq!(

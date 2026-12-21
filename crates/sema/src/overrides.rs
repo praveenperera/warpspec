@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use warpspec_syntax::lower::canonical_name;
 
-use crate::{DeclId, JvmProperties, OverrideEntry, OverrideKind, shadow};
+use crate::{DeclId, JvmProperties, shadow};
 
 /// Intrinsic effect, in addition to the effects of evaluated arguments and callbacks
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,6 +196,9 @@ catalog! {
         TlcGetOrDefault: "TLCGetOrDefault", 2, Registers, Operator;
         TlcGetAndSet: "TLCGetAndSet", 4, Registers, Wrapper;
     }
+    // TLC loads its Strings class into the root table, so `STRING` on the right of a `<-` is
+    // this method, not a value
+    "Strings" { Strings: "STRING", 0, Pure, Method; }
     "AnySet" { AnySet: "ANY", 0, Pure, Method; }
     "Bags" {
         EmptyBag: "EmptyBag", 0, Pure, Method;
@@ -335,6 +338,214 @@ catalog! {
     }
 }
 
+impl JavaOverride {
+    /// The Java method TLC installs, as its error messages print it after `public static `;
+    /// none for a binding no `<-` reaches with another number of arguments
+    pub const fn java_method(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Nat => "tlc2.value.impl.Value tlc2.module.Integers.Nat()",
+            Self::NatAdd => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Plus(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::NatSub => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Minus(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::NatMul => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Times(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::NatLt => {
+                "tlc2.value.IBoolValue tlc2.module.Integers.LT(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::NatLe => {
+                "tlc2.value.IBoolValue tlc2.module.Integers.LE(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::NatGt => {
+                "tlc2.value.impl.BoolValue tlc2.module.Integers.GT(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::NatGe => {
+                "tlc2.value.IBoolValue tlc2.module.Integers.GEQ(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::NatRange => {
+                "tlc2.value.impl.IntervalValue tlc2.module.Integers.DotDot(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::NatDiv => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Divide(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::NatMod => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Mod(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::NatPow => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Expt(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::Int => "tlc2.value.impl.Value tlc2.module.Integers.Int()",
+            Self::IntNat => "tlc2.value.impl.Value tlc2.module.Integers.Nat()",
+            Self::IntAdd => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Plus(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::IntSub => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Minus(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::IntMul => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Times(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::IntLt => {
+                "tlc2.value.IBoolValue tlc2.module.Integers.LT(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::IntLe => {
+                "tlc2.value.IBoolValue tlc2.module.Integers.LE(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::IntGt => {
+                "tlc2.value.impl.BoolValue tlc2.module.Integers.GT(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::IntGe => {
+                "tlc2.value.IBoolValue tlc2.module.Integers.GEQ(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::IntRange => {
+                "tlc2.value.impl.IntervalValue tlc2.module.Integers.DotDot(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::IntNeg => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Neg(tlc2.value.impl.IntValue)"
+            }
+            Self::IntDiv => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Divide(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::IntMod => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Mod(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::IntPow => {
+                "tlc2.value.impl.IntValue tlc2.module.Integers.Expt(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue)"
+            }
+            Self::Seq => "tlc2.value.impl.Value tlc2.module.Sequences.Seq(tlc2.value.impl.Value)",
+            Self::Len => {
+                "tlc2.value.impl.IntValue tlc2.module.Sequences.Len(tlc2.value.impl.Value)"
+            }
+            Self::Head => "tlc2.value.impl.Value tlc2.module.Sequences.Head(tlc2.value.impl.Value)",
+            Self::Tail => "tlc2.value.impl.Value tlc2.module.Sequences.Tail(tlc2.value.impl.Value)",
+            Self::Append => {
+                "tlc2.value.impl.Value tlc2.module.Sequences.Append(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::Concat => {
+                "tlc2.value.impl.Value tlc2.module.Sequences.Concat(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::SubSeq => {
+                "tlc2.value.impl.Value tlc2.module.Sequences.SubSeq(tlc2.value.impl.Value,tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::SelectSeq => {
+                "tlc2.value.impl.Value tlc2.module.Sequences.SelectSeq(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::IsFiniteSet => {
+                "tlc2.value.IBoolValue tlc2.module.FiniteSets.IsFiniteSet(tlc2.value.impl.Value)"
+            }
+            Self::Cardinality => {
+                "tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value)"
+            }
+            Self::Print => {
+                "tlc2.value.impl.Value tlc2.module.TLC.Print(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::PrintT => "tlc2.value.impl.Value tlc2.module.TLC.PrintT(tlc2.value.impl.Value)",
+            Self::ToString => {
+                "tlc2.value.impl.Value tlc2.module.TLC.ToString(tlc2.value.impl.Value)"
+            }
+            Self::Assert => {
+                "tlc2.value.impl.Value tlc2.module.TLC.Assert(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::JavaTime => "tlc2.value.impl.Value tlc2.module.TLC.JavaTime()",
+            Self::MakeFcn => {
+                "tlc2.value.impl.Value tlc2.module.TLC.MakeFcn(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::CombineFcn => {
+                "tlc2.value.impl.Value tlc2.module.TLC.CombineFcn(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::SortSeq => {
+                "tlc2.value.impl.Value tlc2.module.TLC.SortSeq(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::Permutations => {
+                "tlc2.value.impl.Value tlc2.module.TLC.Permutations(tlc2.value.impl.Value)"
+            }
+            Self::RandomElement => {
+                "tlc2.value.impl.Value tlc2.module.TLC.RandomElement(tlc2.value.impl.Value)"
+            }
+            Self::Any => "tlc2.value.impl.Value tlc2.module.TLC.Any()",
+            Self::Strings => "tlc2.value.impl.Value tlc2.module.Strings.STRING()",
+            Self::EmptyBag => "tlc2.value.impl.Value tlc2.module.Bags.EmptyBag()",
+            Self::IsABag => "tlc2.value.IBoolValue tlc2.module.Bags.IsABag(tlc2.value.impl.Value)",
+            Self::BagCardinality => {
+                "tlc2.value.impl.IntValue tlc2.module.Bags.BagCardinality(tlc2.value.impl.Value)"
+            }
+            Self::BagIn => {
+                "tlc2.value.IBoolValue tlc2.module.Bags.BagIn(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::CopiesIn => {
+                "tlc2.value.impl.IntValue tlc2.module.Bags.CopiesIn(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::BagCup => {
+                "tlc2.value.impl.Value tlc2.module.Bags.BagCup(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::BagDiff => {
+                "tlc2.value.impl.Value tlc2.module.Bags.BagDiff(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::BagUnion => {
+                "tlc2.value.impl.Value tlc2.module.Bags.BagUnion(tlc2.value.impl.Value)"
+            }
+            Self::SubBagEq => {
+                "tlc2.value.IBoolValue tlc2.module.Bags.SqSubseteq(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::BagOfAll => {
+                "tlc2.value.impl.Value tlc2.module.Bags.BagOfAll(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::BagToSet => {
+                "tlc2.value.impl.Value tlc2.module.Bags.BagToSet(tlc2.value.impl.Value)"
+            }
+            Self::SetToBag => {
+                "tlc2.value.impl.Value tlc2.module.Bags.SetToBag(tlc2.value.impl.Value)"
+            }
+            Self::RandomSubset => {
+                "tlc2.value.impl.Value tlc2.module.Randomization.RandomSubset(tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            Self::RandomSetOfSubsets => {
+                "tlc2.value.impl.Value tlc2.module.Randomization.RandomSetOfSubsets(tlc2.value.impl.Value,tlc2.value.impl.Value,tlc2.value.impl.Value)"
+            }
+            _ => return None,
+        })
+    }
+
+    /// How TLC prints the method value it holds for a name a `<-` replaced by this Java method,
+    /// as a cfg check that finds it in a field's place reports it; none for a method whose
+    /// signature the catalog does not record
+    pub fn method_value(self) -> Option<String> {
+        let method = match self {
+            // TLC binds Trace as an evaluation method, whose signature only its method value shows
+            Self::Trace => {
+                "tlc2.value.impl.TupleValue tlc2.module.TLCExt.getTrace(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel) throws java.io.IOException"
+            }
+            // TLC's fingerprint method is synchronized, which its method value shows
+            Self::TlcFp => {
+                "synchronized tlc2.value.impl.IntValue tlc2.module.TLCExt.tlcFingerprint(tlc2.value.impl.Value)"
+            }
+            _ => self.java_method()?,
+        };
+        Some(format!("<Java Method: public static {method}>"))
+    }
+
+    /// The error TLC stops with when a `<-` puts this Java method where `given` arguments are
+    /// applied, after evaluating them: the method handle refuses the call
+    pub fn arity_error(self, given: usize) -> Option<String> {
+        let method = self.java_method()?;
+        let detail = match (self.operator().arity, given) {
+            (0, _) => "cannot convert MethodHandle()Value to (Value[])Value".to_owned(),
+            (_, 0) => {
+                let ret = method.split(' ').next()?;
+                let ret = ret.rsplit('.').next()?;
+                format!("handle's method type (IValue[]){ret} but found ()Value")
+            }
+            (k, _) => format!("array is not of length {k}"),
+        };
+        Some(format!(
+            "Attempted to apply the operator overridden by the Java method\npublic static {method},\nbut it produced the following error:\n{detail}"
+        ))
+    }
+}
+
 /// Point at which the JVM first enters IOUtils and interns its environment
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvironmentInit {
@@ -409,15 +620,6 @@ pub enum ConfigBinding {
     Direct,
     /// A module-scoped value installed on the body before Java methods
     ScopedValue,
-}
-
-impl From<&OverrideEntry> for ConfigBinding {
-    fn from(entry: &OverrideEntry) -> Self {
-        match (&entry.module, &entry.kind) {
-            (Some(_), OverrideKind::Value(_)) => Self::ScopedValue,
-            _ => Self::Direct,
-        }
-    }
 }
 
 /// Run-wide Java class policy, checked before evaluating any declaration
@@ -644,7 +846,11 @@ pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
         };
         let d = &**def;
         let mut args = vec![Ast::Str(d.name.clone())];
-        args.extend(d.params.iter().cloned().map(Ast::Ident));
+        args.extend(
+            d.params
+                .iter()
+                .map(|p| Ast::Ident(warpspec_syntax::lower::Name::new(p.as_str()))),
+        );
         args.push(d.body.clone());
         *def = Arc::new(warpspec_syntax::lower::Def {
             name: d.name.clone(),

@@ -116,6 +116,7 @@ pub(crate) struct ScopedTemporal<'p> {
 
 /// All cfg INVARIANTs and PROPERTYs resolved in TLC's `SpecProcessor.processConfigProps`
 /// order, once startup definitions have run
+#[derive(Default)]
 pub(crate) struct ResolvedProps<'p> {
     /// The cfg's INVARIANTs, then each `[]P` of a PROPERTY (including inside `\A`, `LET`,
     /// or operator calls), in exact TLC order
@@ -150,39 +151,53 @@ impl From<Fault> for PlanError {
 /// Resolves all cfg INVARIANTs and PROPERTYs in TLC's `SpecProcessor.processConfigProps`
 /// order after startup definitions have been evaluated
 pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, StartupFail> {
-    let prog = m.prog;
-    let mut out = ResolvedProps {
-        invariants: prog
-            .plan
-            .invariants
-            .iter()
-            .map(|(n, e)| ScopedProp {
-                name: n.clone(),
-                property: n.clone(),
-                expr: e,
-                env: None,
-            })
-            .collect(),
-        init_props: Vec::new(),
-        action_props: Vec::new(),
-        temporal: Vec::new(),
-        notes: Vec::new(),
-    };
-    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-    let res = resolve_props_inner(m, &mut out);
-    m.effects.set(was);
-    res?;
+    let mut out = ResolvedProps::default();
+    for (n, e) in &m.prog.plan.invariants {
+        if !matches!(e.kind, ExprKind::Call(id,_) if m.root_written(id)) {
+            out.invariant(n, e);
+        }
+    }
+    for step in &m.prog.plan.startup.steps {
+        if let warpspec_sema::plan::StartupStep::Property(r, range) = step
+            && !m.root_written(r.op)
+        {
+            out.property(m, range.clone())?;
+        }
+    }
     Ok(out)
+}
+
+impl<'p> ResolvedProps<'p> {
+    pub(crate) fn invariant(&mut self, name: &str, expr: &'p Expr) {
+        self.invariants.push(ScopedProp {
+            name: name.into(),
+            property: name.into(),
+            expr,
+            env: None,
+        });
+    }
+
+    pub(crate) fn property(
+        &mut self,
+        m: &Machine<'p>,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), StartupFail> {
+        let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+        let res = resolve_props_inner(m, range, self);
+        m.effects.set(was);
+        res
+    }
 }
 
 fn resolve_props_inner<'p>(
     m: &Machine<'p>,
+    range: std::ops::Range<usize>,
     out: &mut ResolvedProps<'p>,
 ) -> Result<(), StartupFail> {
     let prog = m.prog;
     let skip = prog.skip_liveness;
     let mut skipped_opaque: Vec<String> = Vec::new();
-    for part in &prog.prop_parts {
+    for part in &prog.prop_parts[range] {
         // the loader has already classified unscoped leaves. Only expand the deferred scopes
         let (property, name, target) = match part {
             PropPart::Always { name, expr } => (name, name, Property::Invariant(expr)),

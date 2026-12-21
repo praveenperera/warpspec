@@ -491,6 +491,18 @@ fn execute(
         Err(error) => match lower_decline(error)? {
             // no state exists for a runner; let the original Init walk report its exact fault
             DeclineReason::InitialEvaluation => {
+                let stop_past_init = if plan.storage.checkpoint.active() {
+                    Some("checkpoint recovery requires a compiled CPU search".to_string())
+                } else {
+                    plan.interpreter(None)
+                        .err()
+                        .map(|stop| stop.message().into_owned())
+                };
+                if let Some(why) = stop_past_init {
+                    let (run, exit) = ready.initial_only(why)?;
+                    output.start(Path::Interpreter);
+                    return Ok(report::Completion::finished(run.finish(exit)?));
+                }
                 return interpret(ready, plan, None, output);
             }
             DeclineReason::Encoding { name, limit } => {

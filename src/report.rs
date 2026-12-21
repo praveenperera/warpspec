@@ -280,9 +280,10 @@ mod tests {
         const CHILD: &str = "WARPSPEC_TEST_FAULT_REPORT";
         if std::env::var_os(CHILD).is_some() {
             let startup = vec![vec!["17".into()]];
-            let fault = Stop::FaultAfterStartup {
-                why: "damaged evidence".into(),
-                startup: startup.clone(),
+            let fault = Stop::Startup {
+                stop: Box::new(Stop::Fault("damaged evidence".into())),
+                prints: startup.clone(),
+                warned: Vec::new(),
             };
             let output = Output {
                 json: true,

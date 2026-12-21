@@ -121,11 +121,14 @@ impl LetOverrides {
                 Arc::new(Def {
                     name: format!("$root/{}", r.name),
                     body: if params.is_empty() {
-                        Ast::Ident(r.name.clone())
+                        Ast::Ident(lower::Name::new(r.name.as_str()))
                     } else {
                         Ast::Apply(
-                            r.name.clone(),
-                            params.iter().cloned().map(Ast::Ident).collect(),
+                            lower::Name::new(r.name.as_str()),
+                            params
+                                .iter()
+                                .map(|p| Ast::Ident(lower::Name::new(p.as_str())))
+                                .collect(),
                         )
                     },
                     params,
@@ -166,14 +169,14 @@ impl LetOverrides {
             let mut reached = HashSet::new();
             while let Some(a) = pending.pop() {
                 match a {
-                    Ast::Temporal("ENABLED" | "WF" | "SF", _) if has_vars => {
+                    Ast::Temporal("ENABLED" | "WF" | "SF", _, _) if has_vars => {
                         return Err(format!(
                             "INSTANCE {} in LET with ENABLED/WF/SF",
                             inst.module
                         ));
                     }
-                    Ast::Ident(n) | Ast::Apply(n, _) if reached.insert(n.clone()) => {
-                        if needs_context.contains(n) {
+                    Ast::Ident(n) | Ast::Apply(n, _) if reached.insert(n.to_string()) => {
+                        if needs_context.contains(n.as_str()) {
                             return Err(format!(
                                 "{n} calls a cfg replacement under an INSTANCE substitution"
                             ));

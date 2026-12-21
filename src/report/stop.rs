@@ -77,12 +77,16 @@ fn shown(
             prints,
             warned,
         } => return shown(output, *stop, prints, &warned, post),
-        Stop::UnsupportedAfterStartup { startup, .. } => {
-            (StopTag::Reason(StopDisposition::Unsupported), startup)
-        }
         Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), startup),
-        Stop::FaultAfterStartup { startup, .. } => {
-            (StopTag::Reason(StopDisposition::Fault), startup)
+        Stop::InvariantLevel { name, .. } => {
+            return publish(
+                output,
+                StopTag::Kind(StopKind::InvariantLevel),
+                &message,
+                Some("Check temporal formulas with PROPERTY."),
+                &startup,
+                Evidence::Invariant(name),
+            );
         }
         Stop::Unsupported(_) => (StopTag::Reason(StopDisposition::Unsupported), startup),
         Stop::MaybeEval(_) => (StopTag::Reason(StopDisposition::Unsettled), startup),
@@ -150,13 +154,19 @@ fn publish(
     }
     let kind = tag.kind();
     if output.json {
-        let mut out = output.envelope("stopped", kind.exit_code(), prints);
+        let result = if matches!(evidence, Evidence::Invariant(_)) {
+            "error"
+        } else {
+            "stopped"
+        };
+        let mut out = output.envelope(result, kind.exit_code(), prints);
         out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":hint});
         if let Some(reason) = tag.reason() {
             out["error"]["reason"] = json!(reason);
         }
         match evidence {
             Evidence::None => {}
+            Evidence::Invariant(name) => out["error"]["invariant"] = json!(name),
             Evidence::Post(post) => out["postcondition"] = post,
             Evidence::Overflow(overflow) => overflow.write(output, &mut out),
             Evidence::Encoding { name, limit } => {
@@ -184,6 +194,7 @@ fn publish(
 }
 
 enum Evidence {
+    Invariant(String),
     None,
     Post(Value),
     Overflow(Overflow),

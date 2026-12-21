@@ -125,7 +125,7 @@ Next == Step(Print(2,2)) \/ Step(1)",
         CoreVerifyError::ActionPlan(1)
     );
     let mut bad = p.clone();
-    bad.next[1].source = input.plan.next.id();
+    bad.next[1].source = input.plan.next.as_ref().unwrap().id();
     assert_eq!(
         bad.verify_startup(&input),
         Err(CoreVerifyError::ActionPlan(1))

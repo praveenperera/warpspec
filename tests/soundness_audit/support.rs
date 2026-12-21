@@ -552,6 +552,17 @@ pub enum Verdict {
     SpillRefusesPrints,
 }
 
+/// Check a startup-dependent verdict across every backend and storage mode
+pub fn assert_startup_verdict(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    want: Verdict,
+) {
+    assert_verdict(what, tla, cfg, others, want);
+}
+
 /// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `want` on every
 /// backend and storage mode, `what` naming the case
 pub fn assert_verdict(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: Verdict) {

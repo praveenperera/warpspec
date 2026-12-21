@@ -986,19 +986,8 @@ pub enum Stop {
     Unsupported(String),
     /// A compiler, engine, evidence or output failure, never a fallback request
     Fault(String),
-    /// A fault after startup printed one or more lines, before any answer was committed
-    FaultAfterStartup {
-        why: String,
-        startup: Vec<Vec<String>>,
-    },
-    /// The search, its finalizers or their writes need what the interpreter does not
-    /// evaluate, for `why`, once startup printed `startup`, which the stop keeps as TLC
-    /// printed it and which is never empty: a refusal after a silent startup is
-    /// [`Stop::Unsupported`]
-    UnsupportedAfterStartup {
-        why: String,
-        startup: Vec<Vec<String>>,
-    },
+    /// An invariant is above state level (TLC exit 76)
+    InvariantLevel { name: String, message: String },
     /// SANY rejects the spec, with its messages
     Spec(String),
     /// TLC rejects an oversized numeral before startup
@@ -1047,9 +1036,7 @@ impl Stop {
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
             | Stop::Memory(m) => m.as_str().into(),
-            Stop::UnsupportedAfterStartup { why, .. } | Stop::FaultAfterStartup { why, .. } => {
-                why.as_str().into()
-            }
+            Stop::InvariantLevel { message, .. } => message.as_str().into(),
             Stop::TableFull(_) => "table full".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
@@ -2523,13 +2510,8 @@ pub(crate) fn conclude<T>(
     notes: Vec<String>,
     r: Result<(Found, T), Stop>,
 ) -> Result<(Report, T), Stop> {
-    if let Some(why) = m.memory.stopped()
-        && r.is_ok()
-    {
-        return Err(Stop::Memory(why));
-    }
     let ((verdict, stats, trace, under_symmetry, coverage, dump), after) =
-        r.map_err(|e| settle(m, limits, e))?;
+        settle_result(m, limits, r)?;
     // the finalizers' writes follow the trace TLC printed, once each
     let searched = m
         .pending_writes
@@ -2580,56 +2562,44 @@ pub(crate) fn conclude<T>(
     Ok((report, after))
 }
 
-/// Keep only startup's prints on a later refusal or fault
+/// Keep only the committed startup prefix. Capacity stops with a full table own their output
 pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
-    let count = m.startup_prints();
-    if count == 0 {
+    let n = m.startup_prints();
+    let messages = m.messages.borrow();
+    if (n == 0 && messages.constant_invariants.is_empty())
+        || matches!(e, Stop::TableFull(_) | Stop::Startup { .. })
+        || matches!(m.authority, crate::capability::Authority::NoEffects(_))
+    {
         return e;
     }
-    let startup = || m.prints.borrow()[..count].to_vec();
-    match e {
-        Stop::Unsupported(why) => Stop::UnsupportedAfterStartup {
-            why,
-            startup: startup(),
-        },
-        Stop::Fault(why) => Stop::FaultAfterStartup {
-            why,
-            startup: startup(),
-        },
-        e => e,
+    Stop::Startup {
+        stop: Box::new(e),
+        prints: m.prints.borrow()[..n].to_vec(),
+        warned: messages.constant_invariants.clone(),
     }
 }
 
-/// The stop a check on `m` under `limits` reports for `e`, whatever caught it
-pub(crate) fn settle(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
-    // an unseeded draw can steer the compiled pipeline onto another branch, so
-    // do not record a cross-backend dispute for this evaluation
-    match settle_limits(m, limits, e) {
-        Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
-        e => e,
-    }
-}
-
-/// Apply search and simulation limits without disguising faults as resource stops
-pub(crate) fn settle_limits(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
-    // evaluation that stopped short of the memory it may hold stopped for it, whatever it
-    // was evaluating and whatever caught the fault on the way out
+/// Normalize resource failures before attaching any output, for every execution mode
+pub(crate) fn settle_result<T>(
+    m: &Machine<'_>,
+    limits: &Limits,
+    result: Result<T, Stop>,
+) -> Result<T, Stop> {
     if let Some(why) = m.memory.stopped()
-        && !matches!(
-            e,
-            Stop::TableFull(_) | Stop::Fault(_) | Stop::FaultAfterStartup { .. }
-        )
+        && !matches!(result, Err(Stop::TableFull(_) | Stop::Fault(_)))
     {
-        return Stop::Memory(why);
+        return Err(after_startup(m, Stop::Memory(why)));
     }
-    match e {
-        Stop::Unsupported(_) | Stop::MaybeEval(_) | Stop::UnsupportedAfterStartup { .. }
-            if m.expired() =>
-        {
-            Stop::Limit(limits.passed())
-        }
-        e => e,
-    }
+    result.map_err(|e| {
+        let reason = match e {
+            Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => {
+                Stop::Limit(limits.passed())
+            }
+            Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
+            e => e,
+        };
+        after_startup(m, reason)
+    })
 }
 
 /// `_POSSIBLE`'s register as `m`'s search left it, and as Init's states did, which a search
@@ -2761,8 +2731,7 @@ fn run_with<'a, F: FnMut(Progress)>(
             finalizing,
             input: SearchInput::Full,
         },
-    )
-    .map_err(|e| after_startup(m, e))?;
+    )?;
     let finalized = ending
         .map(|ending| finish_search(m, &found.0, &found.1, ending))
         .transpose()?;
@@ -3442,9 +3411,6 @@ pub(crate) fn check_view_symmetry_order(
 pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
     let members = set.members(m.budget())?;
-    if members.len() < 2 {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
     for p in members.iter() {
         let mut map = HashMap::new();
@@ -3478,6 +3444,9 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<At
             )));
         }
         out.push(map);
+    }
+    if out.len() < 2 {
+        return Ok(Vec::new());
     }
     group(out, &|| m.past_deadline())
 }

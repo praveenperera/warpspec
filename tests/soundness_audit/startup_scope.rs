@@ -574,22 +574,20 @@ Show == [same |-> x = Pick]
 
 /// Without `-seed`, substituting a `RandomElement` operator for a constant declared in an
 /// extended module (as `MCReachabilityTestRandomGraphs` does) is unobservable when computed
-/// once vs per extending module, so tier 0 checks it with TLC's counts (0 distinct, 0
-/// generated, exit 0) while the compiled pipeline still refuses it; a print in the same
-/// substitution stays refused everywhere
+/// once vs per extending module. Startup finishes without a search on every backend
+/// (0 distinct, 0 generated, exit 0)
 #[test]
 fn an_extended_constant_substituted_by_unseeded_random_draw_checks_on_tier0() {
     let base = "---- MODULE Base ----\nEXTENDS Naturals, TLC\nCONSTANT S\nTest == \\A n \\in S : n \\in 1..4\n====\n";
     let main =
         "---- MODULE M ----\nEXTENDS Base\nDraw == {RandomElement(1..4)}\nASSUME Test\n====\n";
     let cfg = "CONSTANT S <- Draw\n";
-    assert_verdict_past(
+    crate::startup_checks::assert_tlc_or_stop(
         "extended_random_sub",
         main,
         cfg,
         &[("Base", base)],
-        Verdict::Refused,
-        Verdict::Ok(0, 0),
+        crate::startup_checks::Answer::Ok(0, 0),
     );
 }
 

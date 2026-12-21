@@ -1,6 +1,7 @@
 //! Specs on which the interpreter once departed from TLC, each with what TLC 2026.11.28
 //! reports for it: a verdict, TLC's counts, or the cfg error TLC stops with
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -8,9 +9,13 @@ use serde_json::{Value as Json, json};
 use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::ReplayCheck;
 
+#[path = "support/effects.rs"]
+mod effects;
+
 use warpspec_interp::{
-    AfterAssigned, Cancel, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause,
-    Options, PropertyKind, Pruner, Replay, Report, Stop, Verdict, check,
+    AfterAssigned, Cancel, InitCount, InitStep, InitTotals, IntegerPolicy, InvariantErrorAt,
+    Limits, NextCause, Options, PossibleRegisters, PropertyKind, Pruner, Replay, Report, Stop,
+    Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -28,6 +33,14 @@ fn run_with(module: &str, config: &str, opts: &Options) -> Result<Report, Stop> 
 
 fn run(name: &str) -> Result<Report, Stop> {
     run_with(name, name, &Options::default())
+}
+
+/// Select TLC's size limit for cases where the overflow itself is observable
+fn tlc_integers() -> Options {
+    Options {
+        integers: IntegerPolicy::Tlc32,
+        ..Options::default()
+    }
 }
 
 fn violated(r: Result<Report, Stop>) -> String {
@@ -130,7 +143,10 @@ fn unchanged_evaluates_its_operands_in_order() {
         Ok(Report {
             verdict: Verdict::NextError { message, .. },
             ..
-        }) => assert!(message.contains("x'"), "{message}"),
+        }) => assert_eq!(
+            message.to_string(),
+            "In evaluation, the identifier x is either undefined or not an operator.\nline 6, col 21 to line 6, col 21 of module UnchangedOrder"
+        ),
         other => panic!("expected an error in Next, got {other:?}"),
     }
 }
@@ -471,8 +487,7 @@ fn a_false_assert_in_next_is_told_apart() {
 
 #[test]
 fn except_at_a_key_of_the_wrong_type_is_refused() {
-    // TLC fails `[<<0>> EXCEPT ![A] = @]` on the tuple, but leaves a function over {1} as
-    // it is, and the interpreter holds the two alike
+    // TLC counts the second state only when its diagnostic pass built the tuple
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
     let r = check(
         &dir.join("RuntimeTupleModelKey.tla"),
@@ -481,7 +496,10 @@ fn except_at_a_key_of_the_wrong_type_is_refused() {
         Limits::default(),
     );
     match r {
-        Err(Stop::Unsupported(why)) => assert!(why.contains("EXCEPT at the key"), "{why}"),
+        Err(Stop::Unsupported(why)) => assert_eq!(
+            why,
+            "an error checking an initial state, on a value whose source the interpreter does not track, where Init gives more initial states after it and TLC counts them only when its second pass built that value"
+        ),
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
@@ -549,13 +567,16 @@ fn a_local_copy_of_a_proof_module_is_refused() {
 fn a_local_definition_never_reaches_an_importer() {
     // TLC reads Sequences' Len outside the helper that defines its own LOCAL Len, as the
     // helper's own extends, instance or LOCAL INSTANCE brings it (exit 12 at x = 1)
-    for name in ["LocalLen", "LocalLenInst", "LocalInstLen"] {
+    for name in ["LocalLen", "LocalLenInst"] {
         let m = refused(name);
         assert!(
             m.contains("Len, which a module defines LOCALly"),
             "{name}: {m}"
         );
     }
+    // a LOCAL INSTANCE in the helper keeps the instanced module's Len out of the root's
+    // scope, which the binding plan reads, so the root's Len is Sequences' as TLC finds it
+    assert_eq!(violated(run("LocalInstLen")), "Inv");
 }
 
 #[test]
@@ -714,10 +735,27 @@ fn a_recursive_specification_or_property_is_refused_without_overflow() {
 
 #[test]
 fn a_boxed_property_is_an_invariant_only_one_box_deep() {
-    // TLC checks `[][](x = 0)` through its tableau as it expands each state, so the deadlock
-    // at x = 1 comes first (exit 11)
-    let r = run("BoxBox").expect("BoxBox");
-    assert_eq!(r.verdict, Verdict::Deadlock);
+    // TLC prints both a deadlock and a temporal counterexample (exit 11).
+    // the report cannot carry two traces, but without the deadlock it gives the second
+    assert_eq!(
+        run("BoxBox").unwrap_err(),
+        Stop::Unsupported(
+            "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error".into()
+        )
+    );
+    let opts = Options {
+        no_deadlock: true,
+        ..Options::default()
+    };
+    let r = run_with("BoxBox", "BoxBox", &opts).expect("BoxBox without deadlock");
+    assert_eq!(
+        r.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            property: "Prop".into(),
+        }
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 2));
     assert_eq!(trace_xs(&r), vec![json!(0), json!(1)]);
     // TLC names `[]P` by P whenever P is a bare name, TRUE and FALSE among them
     assert_eq!(violated(run("BoxFalse")), "FALSE");
@@ -925,7 +963,7 @@ fn the_cfg_never_names_another_modules_local_definition() {
     // exit 151, "The invariant Hidden specified in the configuration file is not defined")
     assert_eq!(
         config_error(run("LocalCfg")),
-        "the INVARIANT Hidden named in the cfg is not defined in the spec"
+        "The invariant Hidden specified in the configuration file\nis not defined in the specification."
     );
 }
 
@@ -933,7 +971,7 @@ fn the_cfg_never_names_another_modules_local_definition() {
 fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
     // the product of seven intervals holds 2^64 - 1 tuples, which TLC fails to count at
     // x = 0 (exit 75) rather than wrap to -1 and pass
-    match run("CardWrap") {
+    match run_with("CardWrap", "CardWrap", &tlc_integers()) {
         Ok(Report {
             verdict:
                 Verdict::InvariantError {
@@ -959,7 +997,7 @@ fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
             "CardWrap",
             &tla,
             include_str!("specs/CardWrap.cfg"),
-            &Options::default(),
+            &tlc_integers(),
         )
         .expect("CardWrap checks");
         assert!(
@@ -1448,7 +1486,11 @@ fn promotion_deadline_bounds_large_set_construction() {
 /// Asserts `name`'s invariant `Inv` fails to evaluate on an initial state, which is TLC's
 /// exit 75, returning the error's message
 fn inv_error_on_init(name: &str) -> String {
-    match run(name) {
+    initial_inv_error(name, run(name))
+}
+
+fn initial_inv_error(name: &str, result: Result<Report, Stop>) -> String {
+    match result {
         Ok(Report {
             verdict:
                 Verdict::InvariantError {
@@ -1494,10 +1536,16 @@ fn cardinality_asks_each_part_its_size_as_tlc_does() {
         "FunSetRangeOverflow",
         "ProductOverflowFirst",
     ] {
-        let message = inv_error_on_init(name);
+        let message = initial_inv_error(name, run_with(name, name, &tlc_integers()));
         assert!(message.contains("2147483647"), "{name}: {message}");
     }
-    assert_eq!(passed("ProductEmptyFirst"), (1, 2, 1));
+    let name = "ProductEmptyFirst";
+    let r = run_with(name, name, &tlc_integers()).expect("empty factor before overflow");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
 }
 
 #[test]
@@ -2434,7 +2482,7 @@ Next == UNCHANGED x
         "FpOverflowInit",
         fp_init,
         "INIT Init\nNEXT Next\n",
-        &Options::default(),
+        &tlc_integers(),
     )
     .expect("FpOverflowInit checks");
     assert!(
@@ -2460,7 +2508,7 @@ Next == UNCHANGED x
         "FpOverflowInit",
         &more,
         "INIT Init\nNEXT Next\n",
-        &Options::default(),
+        &tlc_integers(),
     )
     .expect("FpOverflowInit with more initial states checks");
     assert!(
@@ -2490,8 +2538,15 @@ Next == UNCHANGED x
             &tla,
             "INIT Init\nNEXT Next\n",
             &Options::default(),
-        )
-        .unwrap_or_else(|e| panic!("FpInf{tag}: {e:?}"));
+        );
+        if tag != "Nat" {
+            // the error state must show the original expression, not a placeholder
+            assert_eq!(r.unwrap_err(), Stop::Unsupported(
+                "printing a state containing a lazy function or filter whose TLA+ text is not preserved".into()
+            ));
+            continue;
+        }
+        let r = r.unwrap_or_else(|e| panic!("FpInf{tag}: {e:?}"));
         assert!(
             matches!(
                 &r.verdict,
@@ -2604,7 +2659,7 @@ fn lazy_equality_and_ordering_preserve_tlc_left_operand_dispatch() {
             &format!("LazyEq{tag}"),
             &tla,
             "CONSTANT M = M\nINIT Init\nNEXT Next\n",
-            &Options::default(),
+            &tlc_integers(),
         )
         .unwrap_or_else(|e| panic!("LazyEq{tag}: {e:?}"));
         assert!(
@@ -2632,7 +2687,7 @@ Next == x' = x
         "ModelEqLazyRight",
         right_passes,
         "CONSTANT M = M\nINIT Init\nNEXT Next\n",
-        &Options::default(),
+        &tlc_integers(),
     )
     .expect("ModelEqLazyRight checks");
     assert_eq!(r.verdict, Verdict::Passed);
@@ -3014,8 +3069,13 @@ fn let_instance_hygiene_action_labels_and_rec_fn_startup_domain() {
             assert!(
                 match &err {
                     Stop::Unsupported(m) => m.contains("unbuilt union"),
-                    Stop::UnsupportedAfterStartup { why, startup } =>
-                        why.contains("unbuilt union") && *startup == warm,
+                    Stop::Startup {
+                        stop: reason,
+                        prints: startup,
+                        ..
+                    } =>
+                        matches!(&**reason,Stop::Unsupported(why) if why.contains("unbuilt union"))
+                            && *startup == warm,
                     _ => false,
                 },
                 "{name} workers={workers}: {err:?}"
@@ -3640,5 +3700,705 @@ Next == x' = x
             vec!["\"early\"".into(), "2".into()],
             domain,
         ]
+    );
+}
+
+/// Checks the module `M` with `text` under `cfg`, both written to a fresh directory
+fn run_text(name: &str, text: &str, cfg: &str, opts: &Options) -> Result<Report, Stop> {
+    run_texts(name, text, &[], cfg, opts)
+}
+
+/// [`run_text`] with `others`, each a module's name and text, beside `M`
+fn run_texts(
+    name: &str,
+    text: &str,
+    others: &[(&str, &str)],
+    cfg: &str,
+    opts: &Options,
+) -> Result<Report, Stop> {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec_interp_review_{}_{name}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("a spec directory");
+    for (module, text) in others {
+        std::fs::write(dir.join(format!("{module}.tla")), text).expect("write a module");
+    }
+    let (spec, conf) = (dir.join("M.tla"), dir.join("M.cfg"));
+    std::fs::write(&spec, text).expect("write the spec");
+    std::fs::write(&conf, cfg).expect("write the cfg");
+    let report = check(&spec, &conf, opts, Limits::default());
+    std::fs::remove_dir_all(&dir).expect("remove the spec directory");
+    report
+}
+
+fn counts(r: Result<Report, Stop>) -> (u64, u64) {
+    match r {
+        Ok(Report {
+            verdict: Verdict::Passed,
+            stats,
+            ..
+        }) => (stats.distinct, stats.generated),
+        other => panic!("expected a pass, got {other:?}"),
+    }
+}
+
+/// TLC loads `_TLCTrace` and the modules it extends to write a trace, so its root table holds
+/// their Java methods by bare name, and with `-noGenerateSpecTE` loads none of them: then a
+/// `<-` naming `Nat` with no module importing Naturals is undefined, and the root's `Len` and
+/// `Head` are the root's own definitions
+#[test]
+fn tlcs_trace_modules_decide_what_its_root_table_holds() {
+    let no_te = Options {
+        generate_spec_te: false,
+        ..Options::default()
+    };
+    let defs = |defs: &str| {
+        format!(
+            "---- MODULE M ----\nCONSTANT K\nVARIABLE x\n{defs}Init == x = 0\nNext == x' = x\n====\n"
+        )
+    };
+    let cfg = |rest: &str| format!("INIT Init\nNEXT Next\n{rest}");
+
+    let nat = (
+        defs("Inv == K = K\n"),
+        cfg("CONSTANT K <- Nat\nINVARIANT Inv\n"),
+    );
+    assert_eq!(
+        counts(run_text("nat", &nat.0, &nat.1, &Options::default())),
+        (1, 2)
+    );
+    assert_eq!(
+        config_error(run_text("nat_no_te", &nat.0, &nat.1, &no_te)),
+        "The configuration file substitutes for K with the undefined identifier Nat."
+    );
+
+    let len = (
+        defs("Len(s) == 0\nInv == TRUE\n"),
+        cfg("INVARIANT Inv\nCONSTANT K <- Len\n"),
+    );
+    assert_eq!(
+        counts(run_text("len", &len.0, &len.1, &Options::default())),
+        (1, 2)
+    );
+    assert_eq!(
+        config_error(run_text("len_no_te", &len.0, &len.1, &no_te)),
+        "The configuration file substitutes for K with Len of different number of arguments."
+    );
+
+    let head = (
+        "---- MODULE M ----\nVARIABLE x\nHead == TRUE\nInit == x = 0\nNext == x' = x\n====\n"
+            .to_owned(),
+        cfg("INVARIANT Head\n"),
+    );
+    assert_eq!(
+        config_error(run_text("head", &head.0, &head.1, &Options::default())),
+        "The invariant of Head is equal to <Java Method: public static tlc2.value.impl.Value \
+         tlc2.module.Sequences.Head(tlc2.value.impl.Value)>"
+    );
+    assert_eq!(
+        counts(run_text("head_no_te", &head.0, &head.1, &no_te)),
+        (1, 2)
+    );
+}
+
+/// TLC looks a `_POSSIBLE` predicate up in its generated wrapper after the cfg is processed, so
+/// a module-scoped binding on the predicate's body is what it tracks
+#[test]
+fn a_possible_predicate_reads_its_scoped_binding() {
+    let text = "---- MODULE M ----\nVARIABLE x\nP == x = 0\nInit == x = 0\nNext == x' = x\n====\n";
+    let tracked = |name: &str, cfg: &str| match run_text(name, text, cfg, &Options::default()) {
+        Ok(Report {
+            verdict: Verdict::Passed,
+            stats,
+            possible: Some(PossibleRegisters::Counts { explorer, .. }),
+            ..
+        }) => ((stats.distinct, stats.generated), explorer),
+        other => panic!("expected a pass with _POSSIBLE counts, got {other:?}"),
+    };
+    let (plain_counts, plain) = tracked("possible_plain", "INIT Init\nNEXT Next\n_POSSIBLE P\n");
+    assert_eq!(plain_counts, (1, 2));
+    assert_eq!(plain, Some(BTreeMap::from([("P".to_owned(), 2)])));
+    let (scoped_counts, scoped) = tracked(
+        "possible_scoped",
+        "INIT Init\nNEXT Next\nCONSTANT P <-[M] FALSE\n_POSSIBLE P\n",
+    );
+    assert_eq!(scoped_counts, (1, 2));
+    assert_eq!(scoped, Some(BTreeMap::from([("P".to_owned(), 0)])));
+}
+
+/// TLC's processing of a CONSTRAINT or ACTION_CONSTRAINT stores it on the named definition's
+/// node in the place of a module-scoped binding on its body, which the reference a cfg
+/// `_POSSIBLE` makes then misses too (TLC answers 2 generated, 1 distinct where the binding
+/// would leave the possible untouched), so a constraint over a binding `_POSSIBLE` reads is
+/// refused; one over a definition the cfg leaves alone is tracked
+#[test]
+fn a_constraint_over_a_scoped_binding_a_possible_reads_is_refused() {
+    let text = "---- MODULE M ----\nVARIABLE x\nF == FALSE\nC == x = 0\nInit == x = 0\nNext == x' = x\n====\n";
+    for field in ["CONSTRAINT", "ACTION_CONSTRAINT"] {
+        for binding in ["C = [M] FALSE", "C <- [M] F"] {
+            let cfg = format!("INIT Init\nNEXT Next\n{field} C\n_POSSIBLE C\nCONSTANT {binding}\n");
+            let refused = warpspec_sema::binding::PlanRefusal::ConstraintOverScopedBinding {
+                field,
+                name: "C".into(),
+            }
+            .to_string();
+            match run_text("possible_constraint", text, &cfg, &Options::default()) {
+                Err(Stop::Unsupported(why)) => assert_eq!(why, refused, "{field} under {binding}"),
+                other => panic!("{field} under {binding}: expected the refusal, got {other:?}"),
+            }
+        }
+        let cfg = format!("INIT Init\nNEXT Next\n{field} C\n_POSSIBLE C\n");
+        match run_text("possible_constraint_plain", text, &cfg, &Options::default()) {
+            Ok(Report {
+                verdict: Verdict::Passed,
+                stats,
+                possible: Some(PossibleRegisters::Counts { explorer, .. }),
+                ..
+            }) => {
+                assert_eq!((stats.distinct, stats.generated), (1, 2), "{field}");
+                assert_eq!(
+                    explorer,
+                    Some(BTreeMap::from([("C".to_owned(), 2)])),
+                    "{field}"
+                );
+            }
+            other => panic!("{field}: expected a pass with _POSSIBLE counts, got {other:?}"),
+        }
+    }
+}
+
+/// With `-noGenerateSpecTE` TLC loads no trace module, so a constant named `Head` is the
+/// constant alone in its root table and an INVARIANT naming it reads its value; a `LOCAL
+/// INSTANCE Sequences` puts the method back over it there, while the spec's reads still take
+/// the cfg value (TLC 2026.11.28: 1 distinct, 2 generated, or exit 151 for the INVARIANT)
+#[test]
+fn a_constant_named_like_a_java_method_without_trace_modules() {
+    let no_te = Options {
+        generate_spec_te: false,
+        ..Options::default()
+    };
+    let a = [("A", "---- MODULE A ----\nLOCAL INSTANCE Sequences\n====\n")];
+    let value = "---- MODULE M ----\nCONSTANT Head\nVARIABLE x\nInit == x = Head\nNext == x' = x\nInv == x = 1\n====\n";
+    let table = "---- MODULE M ----\nCONSTANT Head(_)\nVARIABLE x\nInit == x = Head(1)\nNext == x' = x\nInv == x = 2\n====\n";
+    let inv =
+        "---- MODULE M ----\nCONSTANT Head\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n";
+    let extending = |text: &str| text.replace("CONSTANT", "EXTENDS A\nCONSTANT");
+    let cfg = |entry: &str| format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT {entry}\n");
+    let inv_cfg = "INIT Init\nNEXT Next\nINVARIANT Head\nCONSTANT Head = TRUE\n";
+    assert_eq!(
+        counts(run_text("head_value", value, &cfg("Head = 1"), &no_te)),
+        (1, 2)
+    );
+    assert_eq!(counts(run_text("head_inv", inv, inv_cfg, &no_te)), (1, 2));
+    for (name, text, entry) in [
+        ("nte_value", value, "Head = 1"),
+        ("nte_table", table, "Head(1) = 2"),
+    ] {
+        let r = run_texts(name, &extending(text), &a, &cfg(entry), &no_te);
+        assert_eq!(counts(r), (1, 2), "{entry}");
+    }
+    assert_eq!(
+        config_error(run_texts("nte_inv", &extending(inv), &a, inv_cfg, &no_te)),
+        "The invariant of Head is equal to <Java Method: public static tlc2.value.impl.Value tlc2.module.Sequences.Head(tlc2.value.impl.Value)>"
+    );
+}
+
+/// A constant INVARIANT operator that fails at startup stops TLC before it reads a later
+/// CONSTRAINT (TLC 2026.11.28 prints `"inv_probe"  FALSE` and exits 151 with
+/// `The invariant of BadInv is equal to FALSE`), so a missing CONSTRAINT after it must not
+/// report the later config error first; without the missing CONSTRAINT, the startup check
+/// reports the invariant error and keeps its startup print
+#[test]
+fn a_constant_invariant_op_defers_later_constraint_errors() {
+    let text = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nBadInv == Print(\"inv_probe\", FALSE)\n====\n";
+    let with_missing = "INIT Init\nNEXT Next\nINVARIANT BadInv\nCONSTRAINT MissingC\n";
+    for cfg in [with_missing, "INIT Init\nNEXT Next\nINVARIANT BadInv\n"] {
+        match run_text(
+            "const_inv_defers_constraint",
+            text,
+            cfg,
+            &Options::default(),
+        ) {
+            Err(Stop::Startup {
+                stop: reason,
+                prints: startup,
+                ..
+            }) => {
+                let Stop::ConstantCheck { message: why } = *reason else {
+                    panic!("{reason:?}")
+                };
+                assert_eq!(why, "The invariant of BadInv is equal to FALSE");
+                assert_eq!(
+                    startup,
+                    vec![vec!["\"inv_probe\"".to_owned(), "FALSE".to_owned()]]
+                );
+            }
+            other => panic!("expected the startup error for BadInv, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_live_startup_reaches_the_svg_write_but_not_unused_let_operators() {
+    use warpspec_interp::{RunConfig, check_with};
+
+    let dir = std::env::temp_dir().join(format!("startup_svg_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("M.tla");
+    let cfg = dir.join("M.cfg");
+    let prefix = dir.join("f_");
+    let model = format!(
+        r#"---- MODULE M ----
+EXTENDS SVG
+VARIABLE x
+Frame == SVGSerialize(Svg(<<>>, [width |-> "10"]), "{}", 1)
+Init == x = 1
+Next == UNCHANGED x
+Inv == x = 1
+====
+"#,
+        prefix.display()
+    );
+    std::fs::write(&spec, model).unwrap();
+    std::fs::write(&cfg, "INIT Init NEXT Next INVARIANT Inv").unwrap();
+    let config = RunConfig {
+        grant: effects::startup(),
+        limits: Limits::default(),
+        options: Options::default(),
+    };
+    assert_eq!(counts(check_with(&spec, &cfg, config)), (1, 2));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("f_001.svg")).unwrap(),
+        "<svg width='10'></svg>"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+const STARTUP_MODEL: &str = r#"---- MODULE M ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Boot == PrintT("boot")
+Bad == FALSE
+Good == TRUE
+Act == x' = x
+LOCAL H == x = 0
+F(i) == i
+S == FALSE /\ Init /\ [][Next]_x
+====
+"#;
+
+fn startup_stops(name: &str, text: &str, cfg: &str, opts: &Options) -> [Result<(), Stop>; 3] {
+    use warpspec_interp::{RunConfig, SimOptions, simulate, startup};
+    let dir = std::env::temp_dir().join(format!("startup_stops_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("M.tla");
+    let conf = dir.join("M.cfg");
+    std::fs::write(&spec, text).unwrap();
+    std::fs::write(&conf, cfg).unwrap();
+    let config = || RunConfig::recorded(opts.clone(), Limits::default());
+    let sim = SimOptions {
+        traces: 1,
+        depth: 2,
+        seed: 1,
+        startup_seed: 1,
+        replay: None,
+        refuse_draws: false,
+        file: None,
+        workers: 1,
+        per_worker: None,
+    };
+    let results = [
+        check(&spec, &conf, opts, Limits::default()).map(|_| ()),
+        startup(&spec, &conf, config(), |_| Ok(())),
+        simulate(&spec, &conf, &sim, config()).map(|_| ()),
+    ];
+    std::fs::remove_dir_all(dir).unwrap();
+    results
+}
+
+#[test]
+fn ordered_startup_keeps_the_first_error_and_one_print_in_every_mode() {
+    let invariant = "The invariant of Bad is equal to FALSE";
+    let missing = |field: &str| {
+        format!(
+            "The {field} Missing specified in the configuration file\nis not defined in the specification."
+        )
+    };
+    let violation =
+        "The invariant Act is not a state predicate (one with no primes or temporal operators).";
+    for (cfg,expected) in [
+        ("INVARIANT Bad _POSSIBLE H",Stop::ConstantCheck { message: invariant.into() }),
+        ("INVARIANT Bad VIEW Missing",Stop::ConstantCheck { message: invariant.into() }),
+        ("PROPERTY Bad VIEW Missing",Stop::ConstantCheck { message: "The property of Bad is equal to FALSE".into() }),
+        ("PROPERTY Act Missing",Stop::Config("The formula Act is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES.".into())),
+        ("SPECIFICATION S PROPERTY F",Stop::Config("The spec is trivially false because FALSE is false.".into())),
+        ("CONSTRAINT Missing",Stop::Config(missing("constraint"))),
+        ("_RL_REWARD Missing _POSSIBLE H",Stop::Config(missing("rlreward"))),
+        ("_POSSIBLE H Missing",Stop::Config(missing("possible"))),
+        ("_POSSIBLE Good",Stop::Config("The possible Good cannot be a constant.".into())),
+        ("VIEW Good",Stop::Config("The view function Good cannot be a constant.".into())),
+        ("INVARIANT Act",Stop::InvariantLevel { name: "Act".into(), message: violation.into() }),
+        ("INVARIANT Bad _PERIODIC Missing",Stop::ConstantCheck { message: invariant.into() }),
+        ("_PERIODIC Missing",Stop::Config(missing("periodic"))),
+        ("_POSSIBLE H",Stop::Spec(warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED.into())),
+    ] {
+        let cfg = if cfg.starts_with("SPECIFICATION") {cfg.to_owned()} else {format!("INIT Init NEXT Next {cfg}")};
+        for (mode,actual) in startup_stops("ordered",STARTUP_MODEL,&cfg,&Options::default()).into_iter().enumerate(){
+            assert_eq!(actual,Err(Stop::Startup{stop:Box::new(expected.clone()),warned:vec![],prints:vec![vec!["\"boot\"".into()]]}),"{cfg} mode {mode}");
+        }
+    }
+}
+
+#[test]
+fn ordered_startup_keeps_output_on_mode_refusals() {
+    let opts = Options {
+        continue_search: true,
+        ..Options::default()
+    };
+    for (field, reason) in [
+        ("_POSSIBLE Act", "the cfg's _POSSIBLE"),
+        (
+            "POSTCONDITION Good",
+            "an ALIAS or POSTCONDITION after a search that continues past its failures",
+        ),
+    ] {
+        let cfg = format!("INIT Init NEXT Next {field}");
+        let [_, result, _] = startup_stops("continue_finalizer", STARTUP_MODEL, &cfg, &opts);
+        assert_eq!(
+            result,
+            Err(Stop::Startup {
+                stop: Box::new(Stop::Unsupported(reason.into())),
+                prints: vec![vec!["\"boot\"".into()]],
+                warned: vec![],
+            }),
+            "{field}"
+        );
+    }
+    let results = startup_stops(
+        "continue",
+        STARTUP_MODEL,
+        "INIT Init NEXT Next PROPERTY H",
+        &opts,
+    );
+    for result in &results[..2] {
+        assert!(
+            matches!(result,Err(Stop::Startup {stop: reason, prints: startup, ..}) if matches!(&**reason,Stop::Unsupported(m) if m.contains("--continue")) && *startup==[["\"boot\""]]),
+            "{result:?}"
+        );
+    }
+    let temporal = STARTUP_MODEL.replace("====", "T == []<>(x = 0)\nU == []<>(x = 1)\n====");
+    let [_, _, result] = startup_stops(
+        "multiple",
+        &temporal,
+        "INIT Init NEXT Next PROPERTY T U",
+        &Options::default(),
+    );
+    assert!(
+        matches!(&result,Err(Stop::Startup {stop: reason, prints: startup, ..}) if matches!(&**reason,Stop::Unsupported(m) if m.contains("multiple temporal")) && *startup==[["\"boot\""]]),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn ordered_startup_resolves_the_implicit_graph_without_exporting_it() {
+    let trace = "---- MODULE M ----\nEXTENDS TLCExt\nVARIABLE x\nInit == x = AssertEq(1,2)\nNext == x' = x\n====\n";
+    let plain = "---- MODULE M ----\nVARIABLE x\nF(i) == i\nInit == x = 0\nNext == x' = x\n====\n";
+    let cfg = "INIT Init NEXT Next CONSTANT Len <-[Sequences] F";
+    let opts = Options::default();
+    assert_eq!(
+        counts(run_text(
+            "trace_body",
+            trace,
+            "INIT Init NEXT Next CONSTANT AssertEq = [_TLCTrace] TRUE",
+            &opts
+        )),
+        (1, 2)
+    );
+    assert_eq!(counts(run_text("trace_module", plain, cfg, &opts)), (1, 2));
+    let off = Options {
+        generate_spec_te: false,
+        ..opts
+    };
+    assert_eq!(
+        config_error(run_text("no_trace", plain, cfg, &off)),
+        "In the configuration file, the module name Sequences is not a module in the specification."
+    );
+}
+
+#[test]
+fn ordered_startup_tracks_the_selected_level_and_exported_scope() {
+    let opts = Options::default();
+    let model = "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x = 1 /\\ x' = x\nA == x' = x\nP == x = 0 /\\ A\n====\n";
+    let report = run_text(
+        "action_possible",
+        model,
+        "INIT Init NEXT Next CONSTANT A = [M] TRUE _POSSIBLE P CHECK_DEADLOCK FALSE",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!((report.stats.distinct, report.stats.generated), (1, 1));
+    let warpspec_interp::Postconditions::Ran { outcomes } =
+        report.finalized.unwrap().postconditions
+    else {
+        panic!("expected a witness check")
+    };
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::False);
+    let m =
+        "---- MODULE M ----\nVARIABLE x\nLOCAL INSTANCE Z\nInit == x = 0\nNext == x' = x\n====\n";
+    let z = [("Z", "---- MODULE Z ----\nVARIABLE x\nH == x = 0\n====\n")];
+    assert_eq!(
+        counts(run_texts(
+            "private",
+            m,
+            &z,
+            "INIT Init NEXT Next INVARIANT H",
+            &opts
+        )),
+        (1, 2)
+    );
+    assert!(
+        matches!(run_texts("exported",m,&z,"INIT Init NEXT Next INVARIANT H _POSSIBLE H",&opts),Err(Stop::Spec(m)) if m==warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED)
+    );
+    let replay = "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE x\nZero(i) == 0\nInit == x = Len(<<1>>)\nNext == x' = x\nP == x = 0\n====\n";
+    let entry = "INIT Init NEXT Next CONSTANT Len <-[Sequences] Zero INVARIANT P";
+    assert_eq!(counts(run_text("no_replay", replay, entry, &opts)), (1, 2));
+    assert_eq!(
+        run_text("replay", replay, &format!("{entry} _POSSIBLE P"), &opts).unwrap_err(),
+        Stop::Unsupported(
+            warpspec_sema::PlanRefusal::PossibleRebind {
+                module: "Sequences".into(),
+                name: "Len".into()
+            }
+            .to_string()
+        )
+    );
+}
+
+#[test]
+fn ordered_startup_distinguishes_declaration_and_root_writes() {
+    let opts = Options::default();
+    let len = "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = x\nR(a) == 5\nInv == Len(<<x>>) = 5\n====\n";
+    let r = run_text(
+        "discarded_operand",
+        len,
+        "INIT Init NEXT Next CONSTANT Len = 7 CONSTANT Len <-[Sequences] R INVARIANT Inv",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_xs(&r), [json!(0)]);
+    let m = "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nBad == FALSE\nInv == x = 1\n====\n";
+    let r = run_text(
+        "post_written",
+        m,
+        "INIT Init NEXT Next CONSTANT Bad = [M] TRUE POSTCONDITION Bad",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    let warpspec_interp::Postconditions::Ran { outcomes } = r.finalized.unwrap().postconditions
+    else {
+        panic!("expected the written postcondition")
+    };
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::False);
+    let r = run_text(
+        "alias_written",
+        m,
+        "INIT Init NEXT Next CONSTANT Bad = [M] TRUE ALIAS Bad INVARIANT Inv",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        r.finalized.unwrap().alias.unwrap().rows[0].shown.text,
+        "x = 0"
+    );
+    let m = m.replace("Bad == FALSE", "CONSTANT C\nD == FALSE");
+    let r = run_text(
+        "declaration_only",
+        &m,
+        "INIT Init NEXT Next CONSTANT C <- D INVARIANT D",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "D".into()
+        }
+    );
+    assert_eq!(trace_xs(&r), [json!(0)]);
+    let rec = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit[i \\in CHOOSE j \\in {}: TRUE] == IF i = 0 THEN 0 ELSE Init[0]\nNext == x' = x\nASSUME PrintT(\"assume\")\n====\n";
+    let r = run_text("domain", rec, "INIT Init NEXT Next", &opts).unwrap();
+    assert!(matches!(r.verdict, Verdict::InitError { .. }), "{r:?}");
+    assert_eq!((r.stats.distinct, r.stats.generated), (0, 0));
+    assert_eq!(r.prints, [["\"assume\""]]);
+}
+
+#[test]
+fn ordered_startup_validates_symmetry_before_assumptions() {
+    let m = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSym == {1}\nASSUME PrintT(\"assume\")\n====\n";
+    let cfg = "INIT Init NEXT Next SYMMETRY Sym";
+    let opts = Options::default();
+    assert_eq!(
+        run_text("singleton", m, cfg, &opts).unwrap_err(),
+        Stop::Unsupported("a SYMMETRY whose members are not functions".into())
+    );
+    let r = run_text("twice", &m.replace("{1}", "Print(\"sym\", {})"), cfg, &opts).unwrap();
+    assert_eq!(
+        r.prints,
+        [
+            vec!["\"sym\"", "{}"],
+            vec!["\"sym\"", "{}"],
+            vec!["\"assume\""]
+        ]
+    );
+    assert_eq!(counts(Ok(r)), (1, 2));
+}
+
+#[test]
+fn ordered_startup_requires_only_the_effective_behavior() {
+    let opts = Options::default();
+    for field in ["INVARIANT", "PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT"] {
+        let m = "---- MODULE M ----\nEXTENDS TLC\nGood == TRUE\nASSUME PrintT(\"assume\")\n====\n";
+        let r = run_text("absent", m, &format!("{field} Good"), &opts).unwrap();
+        assert_eq!(r.prints, [["\"assume\""]]);
+        assert_eq!(counts(Ok(r)), (0, 0));
+    }
+    let folded = STARTUP_MODEL.replace("====", "Inv == Act\n====");
+    let r = run_text(
+        "folded_action",
+        &folded,
+        "INIT Init NEXT Next CONSTANT Act = TRUE INVARIANT Inv",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(r.prints, [["\"boot\""]]);
+    assert_eq!(counts(Ok(r)), (1, 2));
+    let r = run_text("missing_next", STARTUP_MODEL, "INIT Init", &opts).unwrap();
+    assert_eq!(r.verdict, Verdict::NoNextAction);
+    assert_eq!(r.prints, [["\"boot\""]]);
+    let m = "---- MODULE M ----\nEXTENDS Z\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x' = x\nF(i) == i\nG == IF TRUE THEN TRUE ELSE x = 0\n====\n";
+    let z = [(
+        "Z",
+        "---- MODULE Z ----\nEXTENDS TLC\nS == PrintT(\"dep\")\n====\n",
+    )];
+    assert_eq!(
+        run_texts("arity", m, &z, "INIT Init NEXT Next CONSTANT C <- F", &opts).unwrap_err(),
+        Stop::Startup {
+            warned: vec![],
+            stop: Box::new(Stop::Config(
+                "The configuration file substitutes for C with F of different number of arguments."
+                    .into()
+            )),
+            prints: vec![vec!["\"dep\"".into()]]
+        }
+    );
+    let r = run_texts(
+        "dynamic",
+        m,
+        &z,
+        "INIT Init NEXT Next CONSTANT C <- G",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(r.prints, [["\"dep\""]]);
+    assert_eq!(counts(Ok(r)), (1, 2));
+}
+
+#[test]
+fn ordered_startup_keeps_distinct_declarations_and_body_bindings() {
+    let opts = Options::default();
+    // a bare local instance imports Out, not the private Foo that Out still reads
+    let deps = [
+        (
+            "Z",
+            "---- MODULE Z ----\nLOCAL Foo == 1\nOut == Foo\n====\n",
+        ),
+        (
+            "A",
+            "---- MODULE A ----\nLOCAL INSTANCE Z\nOther == Out\n====\n",
+        ),
+    ];
+    let root = "---- MODULE M ----\nEXTENDS Z, A\nCONSTANT Foo\nVARIABLE x\nInit == x = <<Out, Other, Foo>>\nNext == x' = x\nInv == x = <<1,1,2>>\n====\n";
+    let cfg = "INIT Init NEXT Next INVARIANT Inv CONSTANT Foo = 2";
+    assert_eq!(
+        counts(run_texts("private_copy", root, &deps, cfg, &opts)),
+        (1, 2)
+    );
+    for (name, head, z, init, inv, entry) in [
+        (
+            "private_local",
+            "EXTENDS Z\nCONSTANT Foo",
+            "LOCAL Foo == 1\nOut == Foo",
+            "<<Out,Foo>>",
+            "<<1,2>>",
+            "Foo = 2",
+        ),
+        (
+            "qualified_replace",
+            "I == INSTANCE Z\nTwo == 2",
+            "Foo == 1",
+            "I!Foo",
+            "2",
+            "I!Foo <- Two",
+        ),
+        (
+            "qualified_value",
+            "I == INSTANCE Z",
+            "Foo == 1",
+            "I!Foo",
+            "2",
+            "I!Foo = 2",
+        ),
+        (
+            "scoped_table",
+            "G(i) == i",
+            "Foo == 1",
+            "G(1)",
+            "2",
+            "G(1) = [M] 2",
+        ),
+        (
+            "separate",
+            "F(i) == i\nG(i) == i",
+            "Foo == 1",
+            "<<F(1),G(1)>>",
+            "<<1,2>>",
+            "F <- G G = [M] 2",
+        ),
+    ] {
+        let m = format!(
+            "---- MODULE M ----\n{head}\nVARIABLE x\nInit == x = {init}\nNext == x' = x\nInv == x = {inv}\n====\n"
+        );
+        let z = format!("---- MODULE Z ----\n{z}\n====\n");
+        let cfg = format!("INIT Init NEXT Next INVARIANT Inv CONSTANT {entry}");
+        let r = run_texts(name, &m, &[("Z", &z)], &cfg, &opts);
+        assert_eq!(counts(r), (1, 2), "{name}");
+    }
+    let m = "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nP == x = 0\nQ == x = 1\nR == x = 0\nInv == Q\n====\n";
+    assert_eq!(
+        counts(run_text(
+            "constraint_identity",
+            m,
+            "INIT Init NEXT Next CONSTANT P <-[M] R Q <-[M] R CONSTRAINT P INVARIANT Inv",
+            &opts
+        )),
+        (1, 2)
     );
 }

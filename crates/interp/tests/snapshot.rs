@@ -324,9 +324,15 @@ fn compiler_input_exposes_canonical_startup_constants_and_registers() {
                 .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
                 .expect("compiler input");
             assert!(input.startup.had_effects);
-            assert_eq!(input.startup.cfg.len(), 1);
-            let n = input.startup.cfg[0].as_ref().expect("canonical N");
-            assert_eq!(n.to_string(), "3");
+            let cfg: Vec<String> = input
+                .startup
+                .cfg
+                .iter()
+                .map(|v| v.as_ref().expect("a canonical value").to_string())
+                .collect();
+            // the binding plan's values by their ids: the built-in TRUE, FALSE and BOOLEAN,
+            // then the cfg's N
+            assert_eq!(cfg, ["TRUE", "FALSE", "{FALSE, TRUE}", "3"]);
             assert_eq!(input.startup.registers.len(), 1);
             assert_eq!(
                 input.startup.registers[0].0,
@@ -968,7 +974,7 @@ fn exact_runtime_witness_bypasses_the_limit() {
         );
         if case == "wrong" {
             assert!(
-                matches!(&result,Err(Stop::FaultAfterStartup{startup,..}) if *startup==[["17"]]),
+                matches!(&result,Err(Stop::Startup {stop: reason, prints: startup, ..}) if matches!(&**reason,Stop::Fault(_)) && *startup==[["17"]]),
                 "{result:?}"
             );
         } else {

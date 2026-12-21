@@ -12,7 +12,7 @@
 //! assigns the variable `e` names through them, and `UNCHANGED v` keeps it
 
 use super::{
-    Ast, Bound, Def, Expanded, Instance, Module, children, constant_arity, map_children,
+    Ast, Bound, Def, Expanded, Instance, Module, Name, children, constant_arity, map_children,
     operator_substitute, rename,
 };
 use std::collections::{HashMap, HashSet};
@@ -124,7 +124,8 @@ pub fn variable_params(inst: &Instance, group: &[Module]) -> Result<Instance, St
             *e = rename(e, p, &fresh).map_err(|w| format!("WITH {x}: {w}"))?;
         }
         if !explicit {
-            inst.subs.push((p.clone(), Ast::Ident(fresh.clone())));
+            inst.subs
+                .push((p.clone(), Ast::Ident(Name::new(fresh.as_str()))));
         }
         *p = fresh;
     }
@@ -268,23 +269,30 @@ pub fn parameterize(inst: &Instance, group: &[Module], x: Expanded) -> Result<Ex
 fn thread(a: &Ast, ps: &[String], arity: &HashMap<String, usize>) -> Ast {
     let args = |rest: Vec<Ast>| -> Vec<Ast> {
         ps.iter()
-            .map(|p| Ast::Ident(p.clone()))
+            .map(|p| Ast::Ident(Name::new(p.as_str())))
             .chain(rest)
             .collect()
     };
     match a {
         // an operator passed as an argument takes the parameters bound in: `LAMBDA a : n(ps, a)`,
         // whose names hold a `!`, so they capture nothing
-        Ast::Ident(n) if arity.get(n).is_some_and(|k| *k > 0) => {
-            let fresh: Vec<String> = (1..=arity[n]).map(|i| format!("{n}!/{i}")).collect();
+        Ast::Ident(n) if arity.get(n.as_str()).is_some_and(|k| *k > 0) => {
+            let fresh: Vec<String> = (1..=arity[n.as_str()])
+                .map(|i| format!("{n}!/{i}"))
+                .collect();
             let call = Ast::Apply(
                 n.clone(),
-                args(fresh.iter().cloned().map(Ast::Ident).collect()),
+                args(
+                    fresh
+                        .iter()
+                        .map(|f| Ast::Ident(Name::new(f.as_str())))
+                        .collect(),
+                ),
             );
             Ast::Lambda(fresh, Box::new(call))
         }
-        Ast::Ident(n) if arity.contains_key(n) => Ast::Apply(n.clone(), args(vec![])),
-        Ast::Apply(n, xs) if arity.contains_key(n) => Ast::Apply(
+        Ast::Ident(n) if arity.contains_key(n.as_str()) => Ast::Apply(n.clone(), args(vec![])),
+        Ast::Apply(n, xs) if arity.contains_key(n.as_str()) => Ast::Apply(
             n.clone(),
             args(xs.iter().map(|x| thread(x, ps, arity)).collect()),
         ),

@@ -366,6 +366,10 @@ pub struct Module {
     /// The `OpDefNode`s in the module's top-level context that are definitions
     /// (`UserDefinedOpKind`, `ModuleInstanceKind`) in context order, for `levelCheck`
     pub context_defs: Vec<NodeId>,
+    /// Every non-built-in symbol the module's body can name, as SANY's symbol table resolves it
+    /// once the module is generated: its own context first, then each enclosing module's,
+    /// with the module whose context holds the symbol
+    pub scope: BTreeMap<Rc<str>, (NodeId, NodeId)>,
 }
 
 /// `ThmOrAssumpDefNode`

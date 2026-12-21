@@ -1033,9 +1033,15 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
         (
             "LocalCfg",
             &[],
-            Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
-            Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
-            Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
+            Config(
+                "The invariant Hidden specified in the configuration file\nis not defined in the specification.",
+            ),
+            Config(
+                "The invariant Hidden specified in the configuration file\nis not defined in the specification.",
+            ),
+            Config(
+                "The invariant Hidden specified in the configuration file\nis not defined in the specification.",
+            ),
         ),
         // TLC traces both failures into the successor and distinguishes division by zero
         // (exit 255) from a non-Boolean constraint (exit 75)
