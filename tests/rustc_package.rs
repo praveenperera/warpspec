@@ -496,6 +496,7 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
             let mut dfid_small = request.clone();
             dfid_small.search = Search::Dfid {
                 bound: NonZeroU64::new(1).unwrap(),
+                max_set_size: NonZeroU64::new(1_000_000).unwrap(),
             };
             assert!(matches!(
                 rustc::prepare(&cpu, &dfid_small),
@@ -504,6 +505,7 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
             let mut dfid_ok = request.clone();
             dfid_ok.search = Search::Dfid {
                 bound: NonZeroU64::new(2).unwrap(),
+                max_set_size: NonZeroU64::new(1_000_000).unwrap(),
             };
             assert!(rustc::prepare(&cpu, &dfid_ok).is_ok());
             for bad_walk in [

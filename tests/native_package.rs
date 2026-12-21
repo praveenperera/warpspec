@@ -331,6 +331,7 @@ fn mismatched_request_checks_and_search_modes_are_refused_before_compile() {
     let mut dfid_small = base.clone();
     dfid_small.search = Search::Dfid {
         bound: NonZeroU64::new(1).unwrap(),
+        max_set_size: NonZeroU64::new(1_000_000).unwrap(),
     };
     assert!(matches!(
         JitRun::new(&cut, &dfid_small),

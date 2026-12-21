@@ -756,6 +756,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.request_with(input, Some(model))
     }
 
+    /// Configured TLC `-maxSetSize` bound for this run
+    pub fn max_set_size(&self) -> u64 {
+        self.prog.max_set_size
+    }
+
     fn request_with(
         &self,
         input: &BoundInput<'run, '_>,
@@ -793,6 +798,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             search: if let Some(depth) = self.prog.dfid {
                 claim::Search::Dfid {
                     bound: depth.into(),
+                    max_set_size: NonZeroU64::new(self.prog.max_set_size)
+                        .ok_or_else(|| self.rejected())?,
                 }
             } else if self.prog.continue_search {
                 claim::Search::Continue

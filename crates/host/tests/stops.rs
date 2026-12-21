@@ -354,6 +354,7 @@ fn original_init_stops_before_the_next_check() {
         "trace_initinv",
         Search::Dfid {
             bound: 3.try_into().unwrap(),
+            max_set_size: 1_000_000.try_into().unwrap(),
         },
     );
     assert!(matches!(
@@ -724,7 +725,10 @@ fn depth_limits_on_branching_models_match_tlc() {
             words: 1.try_into().unwrap(),
             deadlock: true,
             liveness: false,
-            search: Search::Dfid { bound: depth.try_into().unwrap() },
+            search: Search::Dfid {
+                bound: depth.try_into().unwrap(),
+                max_set_size: 1_000_000.try_into().unwrap(),
+            },
         };
         let exit = Builtins::with(model, ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap();
         let claim = exit.claim();

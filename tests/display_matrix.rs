@@ -483,7 +483,7 @@ Show == IF x = 1 THEN [r |-> 1 \div (1-x)] ELSE IF x = 2 THEN <<x>> ELSE [z |-> 
 }
 
 #[test]
-fn dfid_uses_raw_rows_in_tlc_and_stops_before_search_here() {
+fn dfid_uses_raw_rows_and_preserves_interval_form() {
     let tmp = tempfile::tempdir().unwrap();
     for alias in ["", "ALIAS Show"] {
         model(
@@ -501,14 +501,27 @@ fn dfid_uses_raw_rows_in_tlc_and_stops_before_search_here() {
             assert!(log.contains("/\\ x = 1..2\n/\\ y = 0"), "{log}");
             assert!(!log.contains("text =") && !log.contains("\"post\""));
         }
-        let out = check(tmp.path(), AUTO_COLD, &["--json", "--dfid", "5"]);
-        stopped(&out);
-        assert!(
-            harness::json(&out)["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("--dfid")
-        );
+        for backend in BACKENDS {
+            let out = check(tmp.path(), backend, &["--json", "--dfid", "5"]);
+            let v = harness::json(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["result"], "violation", "{backend}: {v}");
+            assert_eq!(v["mode"], "dfid", "{backend}: {v}");
+            assert_eq!(harness::counts(&v), (2, 2, 2), "{backend}: {v}");
+            assert_eq!(
+                v["trace"][0]["tla"],
+                json!({"x": "{}", "y": "0"}),
+                "{backend}: {v}"
+            );
+            assert_eq!(
+                v["trace"][1]["tla"],
+                json!({"x": "1..2", "y": "0"}),
+                "{backend}: {v}"
+            );
+            assert!(v["trace"][0].get("unaliased").is_none(), "{backend}: {v}");
+            assert!(v["postcondition"].is_null(), "{backend}: {v}");
+            assert_eq!(v["prints"], json!([]), "{backend}: {v}");
+        }
     }
 }
 

@@ -363,6 +363,11 @@ fn outcome(v: &Verdict, mode: CheckMode) -> VerdictOutcome {
             O::answered(13, AnswerKind::Violation, property.clone())
         }
         Verdict::NextError {
+            cause: warpspec_interp::NextCause::Incomplete,
+            message,
+            ..
+        } => O::error(Some(75), message.to_string()),
+        Verdict::NextError {
             cause,
             message,
             keep_call_stack,

@@ -2844,6 +2844,14 @@ fn search_indexed<P: Spec>(
     if batch && meta.init_error.is_some() {
         return Ok(refusal("incomplete Init batch", Progress::Unavailable));
     }
+    if let Search::Dfid { max_set_size, .. } = request.search
+        && meta.init_generated > max_set_size.get()
+    {
+        return Ok(refusal(
+            "depth-first initial states exceed max-set-size",
+            Progress::Unavailable,
+        ));
+    }
     rt_begin::<P>(
         1,
         if batch {
@@ -2975,9 +2983,15 @@ fn search_indexed<P: Spec>(
     let mut frontier = BreadthFirst::begin(prefix);
     let mut level_end = seen.states.len();
     let mut level = 1u64;
-    let mut dfid = match request.search {
-        Search::Dfid { bound } => Some(crate::dfid::Iterations::begin(bound, level_end, prefix.emitted)?),
-        _ => None,
+    let (mut dfid, dfid_max_set_size) = match request.search {
+        Search::Dfid {
+            bound,
+            max_set_size,
+        } => (
+            Some(crate::dfid::Iterations::begin(bound, level_end, prefix.emitted)?),
+            Some(max_set_size.get()),
+        ),
+        _ => (None, None),
     };
     table.start_level(level_end);
     let mut widest = level_end as u64;
@@ -3126,6 +3140,7 @@ fn search_indexed<P: Spec>(
         let mut stop = None;
         let mut built = 0u64;
         let mut failed_action = None;
+        let mut action_state: Option<(u32, u64)> = None;
         let mut replay = ReplayCursor::default();
         if dfid.is_none() { rows.prepare::<P>(&seen.states[index..level_end]); }
         let walk = rows.walk::<P>(&state, &mut |b| {
@@ -3147,6 +3162,26 @@ fn search_indexed<P: Spec>(
                 stop = Some(RowStop::Damaged("missing TLC action evidence"));
                 return true;
             };
+            if let Some(limit) = dfid_max_set_size
+                && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
+            {
+                let count = match &mut action_state {
+                    Some((prev, n)) if *prev == action => {
+                        *n = n.saturating_add(u64::from(b.copies));
+                        *n
+                    }
+                    slot => {
+                        *slot = Some((action, u64::from(b.copies)));
+                        u64::from(b.copies)
+                    }
+                };
+                if count > limit {
+                    stop = Some(RowStop::Refusal(
+                        "depth-first action exceeds max-set-size",
+                    ));
+                    return true;
+                }
+            }
             // DFID builds the entire action vector before checking its first element
             if let Some(failed) = failed_action {
                 if action != failed {

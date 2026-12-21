@@ -94,7 +94,10 @@ fn exact_counts_preserve_discoveries_or_verification_obligation() {
         distinct: 2,
     };
     let claim = ExitClaim::new(
-        request(Search::Dfid { bound }),
+        request(Search::Dfid {
+            bound,
+            max_set_size: 1_000_000.try_into().unwrap(),
+        }),
         SearchExit::Dfid(DfidExit::Finished {
             bound,
             completion: Completion::Exhausted,

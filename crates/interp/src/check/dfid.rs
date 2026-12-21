@@ -11,20 +11,25 @@ impl Batch {
     pub(super) fn collect(
         &mut self,
         m: &Machine<'_>,
-        t: Succ<'_>,
+        vars: &[Option<Value>],
         act: &crate::action::Act,
     ) -> R<bool> {
+        if self.0.len() as u64 >= m.prog.max_set_size {
+            return Err(Fault::eval(format!(
+                "Too many possible next states for the last state in the trace (>{}).",
+                m.prog.max_set_size
+            )));
+        }
         let label = || "DFID action vector".to_owned();
-        let vars = t.iter().len();
         m.memory.admit_value_growth(
-            (vars as u64).saturating_mul(std::mem::size_of::<Option<Value>>() as u64),
+            (vars.len() as u64).saturating_mul(std::mem::size_of::<Option<Value>>() as u64),
             label,
         )?;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(vars)
+            .try_reserve_exact(vars.len())
             .map_err(|_| m.memory.refuse(label()))?;
-        values.extend(t.iter().cloned().map(Some));
+        values.extend_from_slice(vars);
         self.0.push((values, act.clone()), Some(&m.memory), label)?;
         Ok(true)
     }
@@ -122,7 +127,7 @@ impl Search<'_, '_> {
         for index in 0..self.recovery_actions()? {
             let mut batch = Batch::default();
             let mut collect =
-                |t: Succ<'_>, act: &crate::action::Act, _: &Known| batch.collect(m, t, act);
+                |vars: &[Option<Value>], act: &crate::action::Act| batch.collect(m, vars, act);
             m.level.set(depth);
             m.enter_stage(crate::eval::Stage::Ordered);
             let result = crate::action::action_states(
@@ -130,7 +135,7 @@ impl Search<'_, '_> {
                 &source,
                 &mut buf,
                 index,
-                &mut Sink::new(&mut collect),
+                &mut Sink::Batch(&mut collect),
             );
             m.enter_stage(crate::eval::Stage::Search);
             buf.fill(None);
@@ -159,7 +164,33 @@ impl Search<'_, '_> {
             let batch = batch.states();
             self.credit(batch.len() as u64)?;
             for (values, act) in batch {
-                let t = Succ::complete(&values).ok_or_else(mismatch)?;
+                let Some(t) = Succ::complete(&values) else {
+                    if let Some(a) = self.replay.as_deref_mut() {
+                        a.generation(Some(act.split()))?;
+                    }
+                    let missing: Vec<&str> = values
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.is_none())
+                        .map(|(j, _)| self.prog.hir.vars[j].as_str())
+                        .collect();
+                    let (noun, verb) = match missing.len() {
+                        1 => ("variable", "is"),
+                        _ => ("variables", "are"),
+                    };
+                    let message = CheckError::Incomplete(format!(
+                        "Successor state is not completely specified by the next-state action. The following {noun} {verb} not defined: {}.",
+                        missing.join(", ")
+                    ));
+                    return self.dfid_failure(Failure::Next(Broken {
+                        from: id,
+                        action: Some(act.name.clone()),
+                        message,
+                        cause: NextCause::Incomplete,
+                        successor: Some((Rc::from(values), act.label())),
+                        then_deadlocked: false,
+                    }));
+                };
                 let fault = self.successor(
                     id,
                     0,
@@ -172,7 +203,7 @@ impl Search<'_, '_> {
                     &mut fresh,
                 )?;
                 if let Some(f) = fault {
-                    if replay && matches!(f, Failure::Invariant(_, _, Breach::Error { .. })) {
+                    if replay && f.keeps_call_stack() {
                         // the next iteration starts by diagnosing this parent, with a fresh error latch
                         if self.replay.is_some() {
                             return Err(mismatch());

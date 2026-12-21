@@ -510,9 +510,8 @@ fn execute(
         .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
     let request = ready.packed_request(&bound, &package)?;
     let request = match plan.depth {
-        Some(depth) => {
-            dfid::request(request, depth).map_err(|e| Stop::Unsupported(e.to_string()))?
-        }
+        Some(depth) => dfid::request(request, depth, ready.max_set_size())
+            .map_err(|e| Stop::Unsupported(e.to_string()))?,
         None => request,
     };
     let engine = match policy {

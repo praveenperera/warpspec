@@ -2324,7 +2324,7 @@ pub mod claim {
         pub fn admit_search(&self) -> Result<(), SearchRefusal> {
             match &self.search {
                 Search::Bfs | Search::Continue => Ok(()),
-                Search::Dfid { bound } => {
+                Search::Dfid { bound, .. } => {
                     if self.liveness || bound.get() < 2 {
                         Err(SearchRefusal::DepthLimited)
                     } else {
@@ -2341,6 +2341,9 @@ pub mod claim {
             }
         }
     }
+    fn default_max_set_size() -> NonZeroU64 {
+        NonZeroU64::new(1_000_000).expect("nonzero default")
+    }
     /// Settings that select a search
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(
@@ -2353,7 +2356,11 @@ pub mod claim {
         /// Breadth first
         Bfs,
         /// Depth limited
-        Dfid { bound: NonZeroU64 },
+        Dfid {
+            bound: NonZeroU64,
+            #[serde(default = "default_max_set_size")]
+            max_set_size: NonZeroU64,
+        },
         /// Report nonfatal violations
         Continue,
         /// Random walks
@@ -3307,7 +3314,7 @@ pub mod claim {
                         depth,
                         unchecked,
                     } => {
-                        let Search::Dfid { bound } = self.request.search else {
+                        let Search::Dfid { bound, .. } = self.request.search else {
                             return Err(ClaimError::WrongMode);
                         };
                         marks.enter(row.parent, depth, current, bound, init.inserted)?;
@@ -3339,7 +3346,7 @@ pub mod claim {
                     ClosingTotals::Dfid(t) => {
                         // TLC replays earlier action vectors only when a deeper iteration remains
                         let replay = matches!((stop, &row.visit, &self.request.search),
-                            (Some(ExpansionFault::Next { .. }), Visit::Iteration { limit, .. }, Search::Dfid { bound }) if limit < bound);
+                            (Some(ExpansionFault::Next { .. }), Visit::Iteration { limit, .. }, Search::Dfid { bound, .. }) if limit < bound);
                         let generated = if replay {
                             delta.generated.checked_mul(2).ok_or(ClaimError::Counts)?
                         } else {
@@ -3657,7 +3664,7 @@ pub mod claim {
                             bfs && f.reachable_with_deadlock(self.request.deadlock)
                         }
                         Progress::DfidIteration(i) => {
-                            matches!(self.request.search, Search::Dfid { bound } if bound == i.bound)
+                            matches!(self.request.search, Search::Dfid { bound, .. } if bound == i.bound)
                                 && (2..=i.bound.get()).contains(&i.iteration.get())
                                 && i.counts.distinct <= i.counts.generated
                         }
@@ -3689,7 +3696,7 @@ pub mod claim {
                     }
                 }
                 SearchExit::Dfid(d) => {
-                    let Search::Dfid { bound } = self.request.search else {
+                    let Search::Dfid { bound, .. } = self.request.search else {
                         return Err(ClaimError::WrongMode);
                     };
                     if self.request.liveness {
