@@ -386,7 +386,7 @@ pub struct FrozenProgram {
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub(crate) dump: Option<crate::diag::DumpOption>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
-    pub(crate) continue_search: bool,
+    pub(crate) continue_search: Option<warpspec_abi::check_order::ContinueExitPolicy>,
     /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
     pub(crate) simulate_mode: bool,
     /// The bound is set before ASSUMEs because DFID exposes different TLCGet counters
@@ -653,6 +653,8 @@ pub struct Options {
     pub dump: Option<crate::diag::DumpOption>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub continue_search: bool,
+    /// How to group continued failures and choose the exit code
+    pub continue_policy: warpspec_abi::check_order::ContinueExitPolicy,
     /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
     pub simulate_mode: bool,
     /// Maximum behavior length in states for iterative deepening
@@ -687,6 +689,7 @@ impl Default for Options {
             coverage: false,
             dump: None,
             continue_search: false,
+            continue_policy: warpspec_abi::check_order::ContinueExitPolicy::RankedPrimary,
             simulate_mode: false,
             dfid: None,
             jvm: warpspec_sema::JvmProperties::default(),
@@ -4236,7 +4239,12 @@ impl<'a> Loader<'a> {
                     "an ALIAS or POSTCONDITION after a search that continues past its failures",
                 ));
             }
-            LoadMode::Finalized => !opts.continue_search,
+            // the TLC stream needs a display schedule for each continued trace
+            LoadMode::Finalized => {
+                !opts.continue_search
+                    || opts.continue_policy
+                        == warpspec_abi::check_order::ContinueExitPolicy::TlcLastRaise
+            }
             LoadMode::Bfs => {
                 !opts.continue_search && opts.finalizers == FinalizerOwner::Interpreter
             }
@@ -4377,7 +4385,7 @@ impl<'a> Loader<'a> {
             finalizes,
             coverage: opts.coverage,
             dump: opts.dump.clone(),
-            continue_search: opts.continue_search,
+            continue_search: opts.continue_search.then_some(opts.continue_policy),
             simulate_mode: opts.simulate_mode,
             dfid: opts.dfid,
             jvm: opts.jvm.clone(),

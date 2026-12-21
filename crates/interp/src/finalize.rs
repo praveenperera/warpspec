@@ -241,6 +241,22 @@ impl Finalized {
 pub struct Transcript(Vec<OutputEvent<Vec<String>>>);
 
 impl Transcript {
+    /// Separate the trace TLC prints under a second error header
+    pub(crate) fn split_repeat(&mut self) -> Option<Self> {
+        let second = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, OutputEvent::Header))
+            .nth(1)?
+            .0;
+        Some(Self(self.0.split_off(second)))
+    }
+
+    pub(crate) fn append(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
     /// The events, in TLC's order
     pub fn events(&self) -> &[OutputEvent<Vec<String>>] {
         &self.0
@@ -422,7 +438,7 @@ impl Finalizers {
 
     /// The transcript once finalizing is done, whose prints leave the machine's: those are
     /// what the search printed
-    fn transcript(&self, m: &Machine<'_>) -> Transcript {
+    pub(crate) fn transcript(&self, m: &Machine<'_>) -> Transcript {
         let mut output = self.output.borrow_mut();
         let Some((start, _)) = output.from else {
             return Transcript::default();

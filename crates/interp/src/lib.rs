@@ -84,8 +84,8 @@ pub use check::{
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
-    ActionCoverage, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport, DumpFormat,
-    DumpOption, DumpReport,
+    ActionCoverage, ContinueDisplay, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport,
+    DumpFormat, DumpOption, DumpReport,
 };
 pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
 pub use eval::Draws;

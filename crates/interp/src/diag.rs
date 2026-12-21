@@ -8,8 +8,9 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::capability::Authority;
-use crate::check::Trace;
+use crate::check::{CheckError, InitTotals, Trace};
 use crate::error::{Fault, R};
+use crate::finalize::Transcript;
 use crate::host::OutputPermit;
 use crate::load::Program;
 use crate::render::show_state;
@@ -386,35 +387,48 @@ pub(crate) fn dump_writer(opt: &DumpOption, authority: &Authority<'_>) -> R<Dump
 }
 
 /// Kind of failure recorded by `--continue` on tier 0.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContinueKind {
     Invariant(String),
     InvariantError {
         name: String,
-        initial: bool,
-    },
-    /// An invariant's error on a successor the constraints prune, with its class
-    PrunedInvariantError {
-        name: String,
-        raised: warpspec_abi::RaisedKind,
+        at: ContinueRaise,
+        message: CheckError,
     },
     InitError {
-        message: String,
+        message: CheckError,
+        totals: InitTotals,
     },
     InitIncomplete {
         message: String,
     },
     NextError {
+        message: CheckError,
         action: Option<String>,
         cause: crate::check::NextCause,
     },
     Deadlock,
 }
 
+/// The search boundary and the trace walks printed at one continued failure
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContinueDisplay {
+    /// Number of prints before recovery began
+    pub before: usize,
+    /// The first trace, including the prints between its rows
+    pub first: Transcript,
+    /// The trace TLC recovered under a second error header
+    pub repeated: Option<Transcript>,
+}
+
 /// One kind of failure collected during a `--continue` search on tier 0.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContinueFailure {
     pub kind: ContinueKind,
+    /// Search prints before this violation and the events during its recovery
+    pub display: Option<ContinueDisplay>,
+    /// Violations printed only during the diagnostic pass after this stop
+    pub diagnostics: Vec<(String, Trace)>,
     pub states: u64,
     pub depth: u64,
     pub trace: Option<Trace>,
@@ -425,40 +439,68 @@ pub struct ContinueFailure {
     /// TLC's closing totals when this failure is the first fatal stop (deadlock / error)
     /// where TLC's `-continue` stops.
     pub stop_totals: Option<crate::check::Stats>,
-    /// What `-continue` records where an invariant's error on a later state stops it
-    pub raised: Option<ContinueRaise>,
 }
 
-/// What TLC's `-continue` records where an invariant's error on a later state stops it
+impl ContinueFailure {
+    /// Whether TLC reports this failure before the initial counts
+    pub fn initial(&self) -> bool {
+        match self.kind {
+            ContinueKind::Invariant(_) => self.depth == 1,
+            ContinueKind::InvariantError { at, .. } => matches!(at, ContinueRaise::Initial(_)),
+            ContinueKind::InitError { .. } | ContinueKind::InitIncomplete { .. } => true,
+            ContinueKind::NextError { .. } | ContinueKind::Deadlock => false,
+        }
+    }
+}
+
+/// The site of a continued invariant error determines its closing totals and exit
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContinueRaise {
-    /// The error's own class, which `ModelChecker.doNextFailed` records again
-    pub own: warpspec_abi::RaisedKind,
-    /// What TLC's replay of the state it expanded met, whose first raise replaces that
-    pub replay: crate::check::Replay,
+pub enum ContinueRaise {
+    /// The diagnostic pass over Init determines the generated count
+    Initial(InitTotals),
+    /// The worker records the error again before replaying the expansion
+    Kept {
+        own: warpspec_abi::RaisedKind,
+        replay: crate::check::Replay,
+    },
+    /// A pruned successor stops with the error's own class
+    Pruned(warpspec_abi::RaisedKind),
 }
 
 /// Collects all distinct failure kinds during `--continue` BFS.
 #[derive(Default)]
 pub(crate) struct ContinueTracker {
+    every_occurrence: bool,
     entries: Vec<ContinueFailure>,
-    index: HashMap<ContinueKind, usize>,
+    index: HashMap<String, usize>,
+    diagnostics: Vec<(String, Trace)>,
     has_fatal_stop: bool,
     seq: u64,
 }
 
 impl ContinueTracker {
+    pub(crate) fn new(policy: warpspec_abi::check_order::ContinueExitPolicy) -> Self {
+        Self {
+            every_occurrence: policy == warpspec_abi::check_order::ContinueExitPolicy::TlcLastRaise,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn record(
         &mut self,
         kind: ContinueKind,
         depth: u64,
         first: (u64, u64, u64),
         stop_totals: Option<crate::check::Stats>,
-        make_trace: impl FnOnce() -> Option<Trace>,
+        trace: Option<Trace>,
+        display: Option<ContinueDisplay>,
     ) {
         self.seq += 1;
         let seq = self.seq;
-        if let Some(&idx) = self.index.get(&kind) {
+        if !self.every_occurrence
+            && let ContinueKind::Invariant(name) = &kind
+            && let Some(&idx) = self.index.get(name)
+        {
             self.entries[idx].states += 1;
             if depth < self.entries[idx].depth {
                 self.entries[idx].depth = depth;
@@ -471,27 +513,38 @@ impl ContinueTracker {
                 None
             };
             let idx = self.entries.len();
-            self.index.insert(kind.clone(), idx);
+            if !self.every_occurrence
+                && let ContinueKind::Invariant(name) = &kind
+            {
+                self.index.insert(name.clone(), idx);
+            }
             self.entries.push(ContinueFailure {
+                display,
+                diagnostics: std::mem::take(&mut self.diagnostics),
                 kind,
                 states: 1,
                 depth,
-                trace: make_trace(),
+                trace: trace.map(|mut trace| {
+                    // the TLC stream renders structured rows, never the native text copy
+                    if self.every_occurrence {
+                        trace.text = String::new();
+                    }
+                    trace
+                }),
                 first,
                 first_seq: seq,
                 stop_totals,
-                raised: None,
             });
         }
     }
 
-    /// Notes what `-continue` records for the invariant's error it stops at, the failure
-    /// that took TLC's closing totals
-    pub(crate) fn stopped_raising(&mut self, raise: ContinueRaise) {
-        if let Some(e) = self.entries.iter_mut().find(|e| {
-            e.stop_totals.is_some() && matches!(e.kind, ContinueKind::InvariantError { .. })
-        }) {
-            e.raised = Some(raise);
+    pub(crate) fn shows_diagnostics(&self) -> bool {
+        self.every_occurrence
+    }
+
+    pub(crate) fn diagnostic(&mut self, name: String, trace: Trace) {
+        if self.every_occurrence {
+            self.diagnostics.push((name, trace));
         }
     }
 

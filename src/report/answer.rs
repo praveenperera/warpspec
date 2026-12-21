@@ -149,7 +149,7 @@ pub(crate) struct Resolved<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum AnswerKind {
+pub(super) enum AnswerKind {
     Passed,
     Violation,
     Deadlock,
@@ -212,6 +212,24 @@ fn closing_stats(
         }
         | Verdict::InitPropertyError { totals: t, .. }
         | Verdict::InitTemporalError { totals: t, .. } => *t,
+        Verdict::Continued(items) => {
+            use warpspec_interp::{ContinueKind as K, ContinueRaise};
+            match &super::continued::primary(items)?.kind {
+                K::InvariantError {
+                    at: ContinueRaise::Initial(t),
+                    ..
+                }
+                | K::InitError { totals: t, .. } => *t,
+                K::InitIncomplete { .. } => return None,
+                K::Invariant(_)
+                | K::InvariantError {
+                    at: ContinueRaise::Kept { .. } | ContinueRaise::Pruned(_),
+                    ..
+                }
+                | K::NextError { .. }
+                | K::Deadlock => InitTotals::SoFar,
+            }
+        }
         _ => InitTotals::SoFar,
     };
     match totals {
@@ -313,7 +331,7 @@ fn replace_rows(states: &mut Value, rows: &[warpspec_interp::DisplayRow]) -> Res
 /// What a verdict gives the report: an answer TLC's exit is known for, or a stop with no
 /// answer where it is not
 #[derive(Debug, PartialEq, Eq)]
-enum VerdictOutcome {
+pub(super) enum VerdictOutcome {
     Answered {
         code: u8,
         result: AnswerKind,
@@ -324,7 +342,7 @@ enum VerdictOutcome {
 }
 
 impl VerdictOutcome {
-    fn answered(code: u8, result: AnswerKind, message: impl Into<String>) -> Self {
+    pub(super) fn answered(code: u8, result: AnswerKind, message: impl Into<String>) -> Self {
         Self::Answered {
             code,
             result,
@@ -333,7 +351,7 @@ impl VerdictOutcome {
     }
 
     /// An error with the exit TLC gives it, or a stop where that exit is unknown
-    fn error(code: Option<u8>, message: String) -> Self {
+    pub(super) fn error(code: Option<u8>, message: String) -> Self {
         match code {
             Some(code) => Self::answered(code, AnswerKind::Error, message),
             None => Self::Stopped(message),
@@ -341,7 +359,11 @@ impl VerdictOutcome {
     }
 }
 
-fn outcome(v: &Verdict, mode: CheckMode) -> VerdictOutcome {
+fn outcome(
+    v: &Verdict,
+    mode: CheckMode,
+    policy: Option<warpspec_abi::check_order::ContinueExitPolicy>,
+) -> VerdictOutcome {
     use VerdictOutcome as O;
     match v {
         Verdict::NoNextAction => O::answered(
@@ -441,11 +463,14 @@ fn outcome(v: &Verdict, mode: CheckMode) -> VerdictOutcome {
             AnswerKind::Error,
             error.to_string(),
         ),
-        Verdict::Continued(_) => O::Stopped(format!("{v:?}")),
+        Verdict::Continued(items) => match policy {
+            Some(policy) => super::continued::outcome(items, policy),
+            None => O::Stopped("unexpected continued search".into()),
+        },
     }
 }
 
-fn stats(s: &Stats) -> Value {
+pub(super) fn stats(s: &Stats) -> Value {
     let init = s.init.unwrap_or(warpspec_interp::InitCount {
         generated: s.generated,
         distinct: s.distinct,
@@ -457,7 +482,9 @@ fn stats(s: &Stats) -> Value {
 }
 
 fn error(v: &Verdict, message: &str) -> Value {
-    use warpspec_interp::NextCause;
+    use warpspec_interp::{CheckError, NextCause};
+    use warpspec_trace::gen_meta::IntError;
+    use warpspec_value::ArithmeticFault;
     let mut e = json!({"invariant":null,"message":message,"hint":null});
     let kind = match v {
         Verdict::NoNextAction => "no_next_action",
@@ -498,13 +525,33 @@ fn error(v: &Verdict, message: &str) -> Value {
                 "action_property_evaluation"
             }
         }
-        Verdict::NextError { action, cause, .. } => {
+        Verdict::NextError {
+            action,
+            cause,
+            message,
+            ..
+        } => {
             e["action"] = json!(action);
+            if let CheckError::Raised(TlcError::Overflow(detail)) = message {
+                e["site"] = json!("next");
+                if let Some(IntError::Overflow { computing }) = IntError::parse(detail) {
+                    e["computing"] = json!(computing);
+                }
+            }
             match cause {
                 NextCause::Assert | NextCause::ConstraintAssert(_) => "assert",
                 NextCause::Composed => "composed_evaluation",
                 NextCause::Incomplete => "incomplete_successor",
                 NextCause::Overflow | NextCause::ConstraintOverflow(_) => "int_overflow",
+                NextCause::Module | NextCause::ConstraintModule(_)
+                    if matches!(
+                        message,
+                        CheckError::Raised(TlcError::Arithmetic(ArithmeticFault::InvalidPower, _))
+                    ) =>
+                {
+                    e["site"] = json!("next");
+                    "int_error"
+                }
                 NextCause::Eval
                 | NextCause::Module
                 | NextCause::ConstraintNotBoolean(_)
@@ -536,15 +583,16 @@ fn check_name(kind: CheckKind) -> &'static str {
 }
 
 impl Answer {
-    fn resolve(&self, mode: CheckMode) -> Result<Resolved<'_>, String> {
-        let (mut code, mut result, message) = match outcome(self.verdict(), mode) {
-            VerdictOutcome::Answered {
-                code,
-                result,
-                message,
-            } => (code, result, message),
-            VerdictOutcome::Stopped(why) => return Err(why),
-        };
+    fn resolve(&self, output: &Output) -> Result<Resolved<'_>, String> {
+        let (mut code, mut result, message) =
+            match outcome(self.verdict(), output.check_mode(), output.continued) {
+                VerdictOutcome::Answered {
+                    code,
+                    result,
+                    message,
+                } => (code, result, message),
+                VerdictOutcome::Stopped(why) => return Err(why),
+            };
         if self.simulation().is_some() {
             code = super::simulate::exit(self.verdict(), code);
         }
@@ -661,7 +709,7 @@ impl Answer {
                     .unwrap_or_default(),
             )),
         };
-        let resolved = match self.resolve(output.check_mode()) {
+        let resolved = match self.resolve(output) {
             Ok(a) => a,
             Err(why) => {
                 return stop::show(
@@ -766,11 +814,8 @@ impl Resolved<'_> {
         if let Some(alias) = a.alias() {
             out["alias"] = json!({"name":alias.name,"error":null,"warnings":a.alias_warnings()});
         }
+        let v = a.verdict();
         if let Some(s) = &self.stats {
-            out["stats"] = stats(s);
-            if let Some(dfid) = output.dfid {
-                out["stats"]["dfid"] = dfid.json(self, s);
-            }
             out["timings"]["search_s"] = json!(s.seconds);
         }
         match &self.disposition {
@@ -783,7 +828,19 @@ impl Resolved<'_> {
             }
             Publication::Primary => {}
         }
-        let v = a.verdict();
+        if let Verdict::Continued(items) = v {
+            super::continued::json(&mut out, items, output, &self.message, self.stats.as_ref());
+            return out;
+        }
+        if let Some(s) = &self.stats {
+            out["stats"] = stats(s);
+            if let Some(dfid) = output.dfid {
+                out["stats"]["dfid"] = dfid.json(self, s);
+            }
+        }
+        if output.continued.is_some() && matches!(v, Verdict::Passed) {
+            out["violations"] = json!([]);
+        }
         if !matches!(self.disposition, Publication::Postcondition(_)) {
             if self.result == AnswerKind::Error && matches!(self.disposition, Publication::Primary)
             {
@@ -820,7 +877,9 @@ impl Resolved<'_> {
         if output.dfid.is_some() && !output.quiet {
             println!("Running depth-first search on the CPU (1 thread).");
         }
-        if (output.dfid.is_none() && matches!(self.disposition, Publication::Primary))
+        if let Verdict::Continued(items) = a.verdict() {
+            super::continued::text(items, output);
+        } else if (output.dfid.is_none() && matches!(self.disposition, Publication::Primary))
             || !matches!(a.verdict(), Verdict::Passed)
         {
             println!("{}", self.message);
@@ -858,6 +917,12 @@ impl Resolved<'_> {
                 "{} states generated, {} distinct states found, {} states left on queue.",
                 s.generated, s.distinct, s.queue
             );
+            if output.continued.is_some() {
+                println!(
+                    "The depth of the complete state graph search is {}.",
+                    s.depth
+                );
+            }
         }
     }
 }
@@ -930,7 +995,7 @@ mod tests {
 
     /// The exit a verdict answers with, which every verdict here has
     fn exit(v: &Verdict) -> u8 {
-        match outcome(v, CheckMode::Bfs) {
+        match outcome(v, CheckMode::Bfs, None) {
             VerdictOutcome::Answered { code, .. } => code,
             VerdictOutcome::Stopped(why) => panic!("stopped: {why}"),
         }
@@ -1019,15 +1084,15 @@ mod tests {
             message: CheckError::Raised(TlcError::Eval("bad".into())),
         };
         assert_eq!(
-            outcome(&unknown, CheckMode::Bfs),
+            outcome(&unknown, CheckMode::Bfs, None),
             VerdictOutcome::Stopped("bad".into())
         );
         assert!(matches!(
-            outcome(&Verdict::Continued(Vec::new()), CheckMode::Bfs),
+            outcome(&Verdict::Continued(Vec::new()), CheckMode::Bfs, None),
             VerdictOutcome::Stopped(_)
         ));
         assert_eq!(
-            outcome(&Verdict::Deadlock, CheckMode::Bfs),
+            outcome(&Verdict::Deadlock, CheckMode::Bfs, None),
             VerdictOutcome::answered(11, AnswerKind::Deadlock, "Deadlock reached.")
         );
     }

@@ -21,13 +21,14 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -config FILE  -workers N|auto  -deadlock  -fp N  -seed N  -maxSetSize N
   -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal  -noGenerateSpecTE
   -noGenerateSpecTEBin  -noTE  -noTEBin
+  -continue  (continue after invariant violations on the CPU)
   -dfid N  (depth-first safety check on one worker)
   -simulate|-generate [num=N,file=PREFIX,stats=off]
   -depth N  -aril N  (ignored outside simulation and generation)
   --cpu-backend auto|interp|jit|rustc
   --max-code-mb N  --max-temps N  (0 removes the limit)
 Recognized but not available:
-  -lncheck off  -continue
+  -lncheck off
   -checkpoint MIN  -recover DIR  -metadir DIR  -coverage MIN  -view  -difftrace
   -dump [dot] FILE  -dumpTrace json|tla FILE  -postCondition MOD!OP";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
@@ -500,6 +501,7 @@ fn parse(
         Search::Generate(options) => walk(true, options, depth, aril, &opts)?,
     };
     opts.continue_search = matches!(mode, Mode::Continue);
+    opts.continue_policy = warpspec_abi::check_order::ContinueExitPolicy::TlcLastRaise;
     opts.simulate_mode = matches!(mode, Mode::Walk(_));
     if !opts.simulate_mode {
         for (given, flag) in [(depth.is_some(), "-depth"), (aril.is_some(), "-aril")] {

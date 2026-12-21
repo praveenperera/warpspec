@@ -534,6 +534,10 @@ fn recorded_registers_and_invalid_state_sets() {
 warpspec_host::models!(register_model => "fixtures/register_model.rs" [runtime], missing_walk => "fixtures/missing_walk.rs");
 
 fn search_model<M: warpspec_host::generated::Registry>(model: &str, words: u64) -> warpspec_host::HostExit {
+    search_mode::<M>(model, words, Search::Bfs)
+}
+
+fn search_mode<M: warpspec_host::generated::Registry>(model: &str, words: u64, search: Search) -> warpspec_host::HostExit {
     let request = Request {
         startup: warpspec_abi::wire::claim::StartupId::fresh(),
         execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
@@ -542,7 +546,7 @@ fn search_model<M: warpspec_host::generated::Registry>(model: &str, words: u64) 
         words: words.try_into().unwrap(),
         deadlock: true,
         liveness: false,
-        search: Search::Bfs,
+        search,
     };
     M::with(model, warpspec_host::generated::ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap()
 }
@@ -633,6 +637,18 @@ fn an_ordered_family_model_settles_a_kept_violation_in_replay_coordinates() {
     assert_eq!(row.iter().map(|(o, _, a)| (o.clone(), a.clone())).collect::<Vec<_>>(), [(replayed(0, 0), Admission::New), (replayed(0, 1), Admission::New)]);
     assert_ne!(row[0].1, row[1].1);
     assert_eq!(run.claim().unverified_totals(), ClosingTotals::Bfs(WorkerStop { initial: 1, generated: 3, distinct: 3, queue: 1, diameter: 2 }));
+}
+
+#[test]
+fn continued_search_records_a_pruned_successor() {
+    use warpspec_abi::check_order::Fate;
+    use warpspec_abi::wire::claim::{Event, SuccessorCheck};
+    let run = search_mode::<ordered::Models>("ordered_cut", 1, Search::Continue);
+    let SearchExit::Continue(ContinueExit::Finished { violations, .. }) = run.claim().outcome() else { panic!("{run:?}") };
+    assert!(matches!(violations.as_slice(), [
+        Event::Successor { row: 1, emission: 0, failure: SuccessorCheck::Invariant { which, fate: Fate::Pruned, .. } }
+    ] if which.name.as_str() == "Inv"));
+    assert_eq!(run.claim().unverified_totals(), ClosingTotals::Bfs(WorkerStop { initial: 1, generated: 3, distinct: 2, queue: 0, diameter: 2 }));
 }
 
 #[test]

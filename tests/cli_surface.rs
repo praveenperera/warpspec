@@ -1,4 +1,6 @@
 //! Exercise CLI parsing, preflight refusals and backend selection
+#[path = "support/harness.rs"]
+mod harness;
 use serde_json::{Value, json};
 use std::{fs, process::Command};
 use tempfile::TempDir;
@@ -75,11 +77,98 @@ fn backend_selection() {
 }
 
 #[test]
+fn continued_search_reports_shortest_traces() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let r = run(
+            check(&dir).args(["--continue", "--cpu-backend", backend]),
+            12,
+        );
+        assert_eq!(r["stats"]["generated"], 4);
+        assert_eq!(r["violations"][0]["name"], "Inv");
+        assert_eq!(r["violations"][0]["depth"], 3);
+        assert_eq!(r["trace"][2]["vars"]["x"], 2);
+    }
+}
+
+#[test]
+fn continued_next_error_reuses_the_admitted_trace() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        r#"---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1 \div (1 - x)
+Inv == x # 1
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        for (flags, code) in [(&[][..], 11), (&["--no-deadlock"], 255)] {
+            let r = run(
+                check(&dir)
+                    .args(["--continue", "--cpu-backend", backend])
+                    .args(flags),
+                code,
+            );
+            assert_eq!(r["invariants_before_stop"], json!(["Inv"]));
+            assert_eq!(harness::continued_stop(&r)["generated"], 2);
+            assert_eq!(harness::continued_stop(&r)["distinct"], 2);
+            assert_eq!(harness::continued_stop(&r)["queue"], 0);
+            assert_eq!(r["trace"][1]["vars"]["x"], 1);
+            let error = if code == 11 {
+                "error_before_stop"
+            } else {
+                "error"
+            };
+            assert_eq!(r[error]["kind"], "next_evaluation");
+        }
+    }
+}
+
+#[test]
+fn tlc_continues_in_occurrence_order_and_exits_zero() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["tlc", "-workers", "1", "-continue", "-tool", "Ring.tla"])
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert_eq!(text.matches("@!@!@STARTMSG 2110:1").count(), 1, "{text}");
+        assert!(
+            text.contains("4 states generated, 3 distinct states found"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_requests_stop_without_search_results() {
     let dir = model();
     for flags in [
         &["--gpu", "--simulate"][..],
-        &["--continue"],
         &[
             "--gpu",
             "--generate",
@@ -130,6 +219,8 @@ fn usage_errors_exit_1_and_report_json_when_requested() {
         &["--slots", "2^64"],
         &["--dfid", "0"],
         &["--dfid", "1", "--continue"],
+        &["--simulate", "--continue"],
+        &["--generate", "--continue"],
         &["--simulate", "--generate"],
         &["--simulate", "--compact", "10"],
         &["--simulate", "--depth", "0"],
@@ -595,5 +686,116 @@ fn environment_policies_cannot_be_silently_ignored() {
             r["error"]["message"].as_str().unwrap().contains(key),
             "{key}: {r}"
         );
+    }
+}
+
+#[test]
+fn continued_initial_totals_follow_the_raising_operation() {
+    let dir = model();
+    for (site, x, expr, generated) in [
+        ("INVARIANT", 1, "<<1>>[x+4]", 4),
+        ("CONSTRAINT", 2, "<<1>>[x+4]", 4),
+        ("INVARIANT", 1, "1 \\div 0", 2),
+    ] {
+        fs::write(
+            dir.path().join("Ring.tla"),
+            format!(
+                r#"---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in 0..3
+Next == x' = x
+Earlier == x # 0
+Bad == IF x = {x} THEN {expr} = 1 ELSE TRUE
+====
+"#
+            ),
+        )
+        .unwrap();
+        for earlier in ["", "INVARIANT Earlier"] {
+            fs::write(
+                dir.path().join("Ring.cfg"),
+                format!("INIT Init NEXT Next {earlier} {site} Bad"),
+            )
+            .unwrap();
+            for backend in ["auto", "interp"] {
+                let report = run(
+                    check(&dir).args(["--cpu", "--continue", "--cpu-backend", backend]),
+                    75,
+                );
+                let totals = if earlier.is_empty() && site == "CONSTRAINT" {
+                    &report["stats"]
+                } else {
+                    harness::continued_stop(&report)
+                };
+                assert_eq!(totals["generated"], generated, "{report}");
+                assert_eq!(totals["distinct"], 2, "{report}");
+                assert_eq!(totals["queue"], 2, "{report}");
+                if !earlier.is_empty() {
+                    assert_eq!(report["invariants_before_stop"], json!(["Earlier"]));
+                    assert_eq!(report["violations"][0]["states"], 1);
+                }
+                let reason = report["error"]["message"].as_str().unwrap();
+                assert!(
+                    reason.contains(if generated == 4 {
+                        "out of bounds"
+                    } else {
+                        "\\div is 0"
+                    }),
+                    "{report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn continued_diagnostics_are_not_search_violations() {
+    let dir = model();
+    for (next, inv, cfg, code, earlier) in [
+        (
+            "x' = 1 \\/ x' = <<1>>[x+4]",
+            "x # 1",
+            "CONSTRAINT Keep",
+            75,
+            json!(["Inv"]),
+        ),
+        (
+            "x = 0 /\\ x' \\in {1,2}",
+            "IF x = 1 THEN <<1>>[x+4] = 1 ELSE x # 2",
+            "",
+            255,
+            json!([]),
+        ),
+    ] {
+        fs::write(dir.path().join("Ring.tla"),format!("---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == {next}\nKeep == x # 1\nInv == {inv}\n====\n")).unwrap();
+        fs::write(
+            dir.path().join("Ring.cfg"),
+            format!("INIT Init NEXT Next INVARIANT Inv {cfg} CHECK_DEADLOCK FALSE"),
+        )
+        .unwrap();
+        for backend in ["auto", "interp"] {
+            let report = run(
+                check(&dir).args(["--cpu", "--continue", "--cpu-backend", backend]),
+                code,
+            );
+            assert_eq!(report["invariants_before_stop"], earlier, "{report}");
+            assert_eq!(harness::continued_stop(&report)["generated"], 2);
+            assert!(
+                report["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("out of bounds"),
+                "{report}"
+            );
+            if code == 75 {
+                let failure = &report["failures_before_stop"][0];
+                assert_eq!(failure["states"], 1);
+                assert_eq!(failure["trace"][1]["vars"]["x"], 1);
+            } else {
+                assert_eq!(report["trace"][1]["vars"]["x"], 1);
+                assert_eq!(report["violations"].as_array().unwrap().len(), 1);
+            }
+        }
     }
 }

@@ -90,7 +90,7 @@ impl Plan {
 fn preflight(r: &Request) -> Result<Plan, Refusal> {
     let depth = match &r.mode {
         Mode::Bfs => None,
-        Mode::Continue => return Err(Refusal::Search("--continue")),
+        Mode::Continue => None,
         Mode::Dfid(n) if n.get() < 2 => {
             return Err(Refusal::Storage(
                 "DFID needs a depth of at least two states".into(),
@@ -127,7 +127,10 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         (*build_only, "--build-only"),
         (*install_nvrtc, "--install-nvrtc"),
         (gpu_device.is_some(), "--gpu-device"),
-        (trace_limit.is_some(), "--trace-limit"),
+        (
+            trace_limit.is_some() && !matches!(r.mode, Mode::Continue),
+            "--trace-limit",
+        ),
         (dump_dot.is_some(), "--dump-dot"),
         (dump_states.is_some(), "--dump-states"),
         (*coverage, "--coverage"),
@@ -170,7 +173,9 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
     } else {
         r.options.workers
     };
-    let cpu_option = if depth.is_some() {
+    let cpu_option = if matches!(r.mode, Mode::Continue) {
+        Some("--continue")
+    } else if depth.is_some() {
         Some("--dfid")
     } else if matches!(memory, Memory::AutoRam(_)) {
         Some("--auto-ram")
@@ -255,6 +260,14 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     }
     r.options.slots = plan.storage.slots.map(NonZeroU64::get);
     r.options.dfid = plan.depth;
+    r.options.continue_search = matches!(r.mode, Mode::Continue);
+    if r.options.continue_search
+        && let Backend::Gpu { cuda } = r.backend
+    {
+        let stop =
+            eligibility::mode_without_cpu(cuda, "--continue requires a CPU search", &mut output);
+        return output.stop(stop);
+    }
     if plan.depth.is_some() {
         r.options.workers = 1;
     }
@@ -313,7 +326,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     }
                 }
                 // the TLC protocol needs the run's own events, not just a compiled verdict
-                if output.tlc.is_some()
+                if !matches!(r.mode, Mode::Continue)
+                    && output.tlc.is_some()
                     && ready.needs_tlc_runtime()
                     && (plan.depth.is_none()
                         || matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp)))
@@ -458,6 +472,13 @@ fn execute(
     };
     let fallback =
         |ready, why, output| policy.decline(ready, plan, Retry::Unsupported(why), output);
+    if ready.continue_needs_interpreter() {
+        return fallback(
+            ready,
+            "continued checks with properties or runtime effects require the interpreter".into(),
+            output,
+        );
+    }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
@@ -557,6 +578,9 @@ fn execute(
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
     if let SearchExit::Stopped(stop) = claim.outcome() {
+        if matches!(stop.reason, ClaimStop::Capacity { .. }) && plan.storage.slots.is_some() {
+            output.hint = Some("Increase --slots or use a growing table");
+        }
         let reason = claim_decline(engine, &stop.reason)?;
         return policy.decline(ready, plan, reason, output);
     }

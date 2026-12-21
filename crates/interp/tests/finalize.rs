@@ -1448,29 +1448,67 @@ mod compiled {
             );
             assert!(matches!(result, Err(Stop::Unsupported(_))));
         }
+        let inv_event = || Event::Initial {
+            ordinal: 0,
+            failure: InitialCheck::Invariant {
+                which: Check {
+                    index: 0,
+                    name: "Inv".to_owned().try_into().unwrap(),
+                },
+                fate: Fate::Kept,
+                predicate: Predicate::Violated {},
+            },
+        };
         let result = run(
             "BadContinue",
-            "Init == x = 0\nNext == x' = x\nInv == x = 1",
+            "Init == x = 0\nNext == x' = x\nInv == x = 0",
             "INIT Init NEXT Next INVARIANT Inv",
             true,
             |_| {
                 SearchExit::Continue(ContinueExit::Finished {
-                    violations: vec![Event::Initial {
-                        ordinal: 0,
-                        failure: InitialCheck::Invariant {
-                            which: Check {
-                                index: 0,
-                                name: "Inv".to_owned().try_into().unwrap(),
-                            },
-                            fate: Fate::Kept,
-                            predicate: Predicate::Violated {},
-                        },
-                    }],
+                    violations: vec![inv_event()],
                     counts: FinishedCounts::Recorded(self_loop()),
                 })
             },
         );
         assert!(matches!(result, Err(Stop::Fault(_))));
+        let missing = run(
+            "MissingContinueViolation",
+            "Init == x = 0\nNext == x' = x\nInv == x = 1",
+            "INIT Init NEXT Next INVARIANT Inv",
+            true,
+            |_| {
+                SearchExit::Continue(ContinueExit::Finished {
+                    violations: vec![],
+                    counts: FinishedCounts::Recorded(self_loop()),
+                })
+            },
+        );
+        assert!(matches!(missing, Err(Stop::Fault(_))));
+        let matched = run(
+            "MatchedContinueViolation",
+            "Init == x = 0\nNext == x' = x\nInv == x = 1",
+            "INIT Init NEXT Next INVARIANT Inv",
+            true,
+            |_| {
+                SearchExit::Continue(ContinueExit::Finished {
+                    violations: vec![inv_event()],
+                    counts: FinishedCounts::Recorded(self_loop()),
+                })
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            matched.report.verdict,
+            Verdict::Continued(ref failures) if failures.len() == 1
+        ));
+        assert_eq!(
+            (
+                matched.report.stats.generated,
+                matched.report.stats.distinct
+            ),
+            (2, 1)
+        );
     }
 
     fn expansion(parent: u64, states: Vec<Candidate>) -> Expansion {
