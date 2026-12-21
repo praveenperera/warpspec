@@ -34,6 +34,53 @@ pub struct TraceCounts {
     pub npruned: Vec<u32>,
 }
 
+impl TraceCounts {
+    fn agrees(&self, i: usize, row: &[Build], flags: PrunedCodes) -> bool {
+        if row.len() != self.generated[i] as usize || row.first().is_some_and(|b| b.copy != 0) {
+            return false;
+        }
+        let kept = row
+            .iter()
+            .filter(|b| matches!(b.result, Candidate::Kept { .. }))
+            .count();
+        // the full walk reports a failed pruned build once, where the ordered walk writes
+        // each of its copies
+        let failed_prunes = row
+            .iter()
+            .filter(|b| b.copy == 0)
+            .filter(|b| match b.result {
+                Candidate::Pruned { code, .. } => counted_prune(flags, code),
+                _ => false,
+            })
+            .count();
+        // the full walk counts a fork's copy as kept and checks it when pruned, where the
+        // ordered walk reports the fork alone
+        let forks = row
+            .iter()
+            .filter(|b| match b.result {
+                Candidate::Overflow { site, .. } => site == TraceSlots::FORK_SITE,
+                _ => false,
+            })
+            .count();
+        let failure = row.iter().find_map(|b| match b.result {
+            Candidate::Overflow { site, .. }
+            | Candidate::Fault { site, .. }
+            | Candidate::BeforeInsertion { site, .. } => Some((b.slot, site)),
+            Candidate::Pruned { code, .. } if cut_short(flags, code) => {
+                Some((b.slot, TRUNCATED_SITE))
+            }
+            Candidate::Kept { .. } | Candidate::Pruned { .. } | Candidate::Incomplete(_) => None,
+        });
+        // one fork can hide a kept copy or a failed prune, never both
+        let hidden = (self.kids[i] as usize)
+            .checked_sub(kept)
+            .and_then(|k| k.checked_add((self.npruned[i] as usize).checked_sub(failed_prunes)?));
+        hidden.is_some_and(|n| n <= forks)
+            && failure.map_or(NO_SLOT, |f| f.0) == self.over[i]
+            && failure.is_none_or(|(_, site)| self.site[i] == NO_SITE || self.site[i] == site)
+    }
+}
+
 /// Backend adapter for the shared two-pass GPU tracer ([`Tracer`]).
 pub trait TraceDevice {
     /// Holds the uploaded parent states buffer from [`Self::count`] so [`Self::emit`] reuses
@@ -222,7 +269,9 @@ impl OrderedRecords {
             self.site.len(),
             self.key.len(),
             self.inv.len(),
-        ] != [n; 6]
+        ]
+        .into_iter()
+        .any(|len| len != n)
             || Some(self.cursor.len()) != n.checked_mul(cursor_words)
             || Some(self.words.len()) != n.checked_mul(words)
         {
@@ -239,7 +288,9 @@ impl OrderedRecords {
                     && self.outcome[before] == self.outcome[at]
                     && out.last().is_some_and(|b: &Build| b.cursor == cursor)
             });
-            if copy != 0 && !follows {
+            if copy != 0
+                && (!follows || self.outcome[at] == warpspec_abi::TracedBuild::Fork.as_wire())
+            {
                 return Err(OrderedRecordError::Copy { at });
             }
             let state = self.words[at * words..(at + 1) * words].to_vec();
@@ -321,6 +372,18 @@ fn counted_prune(flags: PrunedCodes, code: u32) -> bool {
 /// as an overflow at `TRUNCATED_SITE`
 fn cut_short(flags: PrunedCodes, code: u32) -> bool {
     flags.truncated != 0 && code == flags.truncated
+}
+
+// even a model without families has a one-word cursor in the trace ABI
+fn cursor_width(family_words: usize) -> usize {
+    family_words.max(1)
+}
+
+// the first parent can exceed the budget, but its device and host buffers must still fit
+fn column_fits(records: usize, width: usize) -> bool {
+    records
+        .checked_mul(width)
+        .is_some_and(|words| words <= isize::MAX as usize / size_of::<u64>())
 }
 
 /// Platform-independent two-pass GPU tracer implementing [`warpspec_trace::Expand`].
@@ -408,7 +471,7 @@ impl<D: TraceDevice> Tracer<D> {
             actions: meta.tlc_action_ids.clone(),
             init_generated: meta.init_generated,
             // every ordered record carries the whole cursor, pruned or not
-            cursor_words: meta.cursor_words.max(1),
+            cursor_words: cursor_width(meta.cursor_words),
             check_deadlock: meta.check_deadlock,
             max_run: max_run.clamp(1, MAX_RUN),
             flags: meta.check_flags(),
@@ -478,6 +541,9 @@ impl<D: TraceDevice> Expand for Tracer<D> {
         );
         let offsets = OrderedOffsets::new(&c.generated, KIDS_BYTES as usize / bytes)
             .map_err(|e| D::stopped_error(e.to_string()))?;
+        if !column_fits(offsets.total(), self.words.max(self.cursor_words)) {
+            return Err(D::stopped_error("ordered trace buffer too large".into()));
+        }
         let records = if offsets.total() == 0 {
             Vec::new()
         } else {
@@ -487,50 +553,8 @@ impl<D: TraceDevice> Expand for Tracer<D> {
         let rows = offsets
             .rows(records)
             .map_err(|e| D::stopped_error(e.into()))?;
-        let flags = self.flags;
         for (i, row) in rows.iter().enumerate() {
-            let kept = row
-                .iter()
-                .filter(|b| matches!(b.result, Candidate::Kept { .. }))
-                .count();
-            // the full walk reports a failed pruned build once, where the ordered walk writes
-            // each of its copies
-            let failed_prunes = row
-                .iter()
-                .filter(|b| b.copy == 0)
-                .filter(|b| match b.result {
-                    Candidate::Pruned { code, .. } => counted_prune(flags, code),
-                    _ => false,
-                })
-                .count();
-            // the full walk counts a fork's copy as kept and checks it when pruned, where the
-            // ordered walk reports the fork alone
-            let forks = row
-                .iter()
-                .filter(|b| match b.result {
-                    Candidate::Overflow { site, .. } => site == TraceSlots::FORK_SITE,
-                    _ => false,
-                })
-                .count();
-            let failure = row.iter().find_map(|b| match b.result {
-                Candidate::Overflow { site, .. }
-                | Candidate::Fault { site, .. }
-                | Candidate::BeforeInsertion { site, .. } => Some((b.slot, site)),
-                Candidate::Pruned { code, .. } if cut_short(flags, code) => {
-                    Some((b.slot, TRUNCATED_SITE))
-                }
-                Candidate::Kept { .. } | Candidate::Pruned { .. } | Candidate::Incomplete(_) => {
-                    None
-                }
-            });
-            let within = |ordered: usize, counted: u32| {
-                (ordered..=ordered + forks).contains(&(counted as usize))
-            };
-            if !within(kept, c.kids[i])
-                || !within(failed_prunes, c.npruned[i])
-                || failure.map_or(NO_SLOT, |f| f.0) != c.over[i]
-                || failure.is_some_and(|(_, site)| c.site[i] != NO_SITE && c.site[i] != site)
-            {
+            if !c.agrees(i, row, self.flags) {
                 return Err(D::stopped_error(
                     "ordered stream contradicts count pass".into(),
                 ));
@@ -589,6 +613,9 @@ impl<D: TraceDevice> Expand for Tracer<D> {
         // A successor's words, fingerprint, code and slot; a pruned record's code, slot,
         // kept-before count and cursor.
         let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 12, KIDS_BYTES);
+        if !column_fits(o.total_kids, w) || !column_fits(o.total_pruned, cw) {
+            return Err(D::stopped_error("trace buffer too large".into()));
+        }
         let mut e = Emitted::default();
         if o.total_kids + o.total_pruned > 0 {
             e = self.dev.emit(&uploaded, &o, w, cw)?;
@@ -610,6 +637,10 @@ impl<D: TraceDevice> Expand for Tracer<D> {
         Ok(counted.expansion(&o, self.check_deadlock, cw, e))
     }
 }
+
+#[cfg(kani)]
+#[path = "kani_trace.rs"]
+mod kani_trace;
 
 #[cfg(test)]
 mod tests {
@@ -810,6 +841,33 @@ mod tests {
         r.site[fork] = TraceSlots::FORK_SITE;
         r.cursor[fork] = 9;
         r
+    }
+
+    #[test]
+    fn copies_cannot_cross_parents_or_repeat_a_fork() {
+        let mut r = records();
+        let builds = r.builds(2, 1).unwrap();
+        let mut c = TraceCounts {
+            kids: vec![1],
+            generated: vec![1],
+            npruned: vec![0],
+            over: vec![NO_SLOT],
+            site: vec![NO_SITE],
+        };
+        let flags = PrunedCodes::CANONICAL;
+        assert!(c.agrees(0, &builds[..1], flags));
+        assert!(!c.agrees(0, &builds[1..2], flags));
+        c.over[0] = 4;
+        c.site[0] = TraceSlots::FORK_SITE;
+        assert!(c.agrees(0, &builds[6..], flags));
+        c.npruned[0] = 1;
+        assert!(!c.agrees(0, &builds[6..], flags));
+        r.outcome[..2].fill(TracedBuild::Fork.as_wire());
+        r.site[..2].fill(TraceSlots::FORK_SITE);
+        assert!(matches!(
+            r.builds(2, 1),
+            Err(OrderedRecordError::Copy { at: 1 })
+        ));
     }
 
     #[test]
@@ -1064,6 +1122,12 @@ mod tests {
             }
             r.builds(words, cursor_words).map_err(|e| e.to_string())
         }
+    }
+
+    #[test]
+    fn cursor_column_must_fit_in_bytes() {
+        assert!(!column_fits(1 << 31, 1 << 30));
+        assert!(column_fits(1024, 3));
     }
 
     #[test]

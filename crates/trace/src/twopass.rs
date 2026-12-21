@@ -185,7 +185,12 @@ impl Counted {
         let (mut total, mut ptotal) = (0u64, 0u64);
         for (&c, &p) in self.kids.iter().zip(&self.pruned) {
             let (more, pmore) = (total + u64::from(c), ptotal + u64::from(p));
-            if !kids.is_empty() && more * kid_bytes + pmore * pruned_bytes > budget {
+            if !kids.is_empty()
+                && more
+                    .checked_mul(kid_bytes)
+                    .and_then(|k| k.checked_add(pmore.checked_mul(pruned_bytes)?))
+                    .is_none_or(|bytes| bytes > budget)
+            {
                 break;
             }
             kids.push(total);
@@ -291,6 +296,19 @@ mod tests {
     }
 
     #[test]
+    fn byte_overflow_cannot_admit_another_parent() {
+        let counts = Counted::new(
+            vec![0, 0],
+            vec![1, 1],
+            vec![NO_SLOT; 2],
+            vec![NO_SITE; 2],
+            vec![1, 1],
+        )
+        .unwrap();
+        assert_eq!(counts.offsets(8, 1 << 63, u64::MAX).done, 1);
+    }
+
+    #[test]
     fn lays_out_a_prefix_and_groups_by_parent() {
         let c = Counted {
             kids: vec![2, 0, 3],
@@ -365,3 +383,7 @@ mod tests {
         assert_eq!(quiet.dead, None);
     }
 }
+
+#[cfg(kani)]
+#[path = "kani_offsets.rs"]
+mod kani_offsets;
