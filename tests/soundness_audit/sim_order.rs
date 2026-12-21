@@ -28,12 +28,21 @@ fn simulation_checks_invariants_before_constraint_errors() {
     for (name, cfg) in cases {
         let tla = SPEC.replace("SimOrder", name);
         write_spec(d, name, &tla, &format!("INIT Init\nNEXT Next\n{cfg}"));
-        for b in BACKENDS {
+        for b in ["interp"].into_iter().chain(BACKENDS) {
             let (code, text) = tlc(
                 d,
                 b,
                 &["-simulate", "num=1", "-depth", "3", "-seed", "1", name],
             );
+            if matches!(b, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{name} {b}: {text}");
+                assert!(
+                    text.contains("requires the interpreter")
+                        && !text.contains("The number of states generated:"),
+                    "{text}"
+                );
+                continue;
+            }
             assert_eq!(code, Some(12), "{name} {b}: {text}");
             assert!(
                 text.contains("Invariant Inv is violated.")
@@ -58,6 +67,15 @@ fn simulation_checks_invariants_before_constraint_errors() {
                 b,
                 &["-simulate", "num=1", "-depth", "3", "-seed", "1", name],
             );
+            if matches!(b, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{name} {b}: {text}");
+                assert!(
+                    text.contains("requires the interpreter")
+                        && !text.contains("The number of states generated:"),
+                    "{text}"
+                );
+                continue;
+            }
             assert_eq!(code, Some(255), "{name} {b}: {text}");
             assert!(
                 text.contains("TLC threw an unexpected exception.")
@@ -107,7 +125,7 @@ Second == x # 1
         sim_rank,
         "INIT Init\nNEXT Next\nINVARIANTS First Second\n",
     );
-    for b in BACKENDS {
+    for b in ["interp"].into_iter().chain(BACKENDS) {
         let (code, text) = tlc(
             d,
             b,
@@ -121,17 +139,18 @@ Second == x # 1
                 "SimInitialProperty",
             ],
         );
-        assert_eq!(code, Some(0), "SimInitialProperty {b}: {text}");
-        assert!(
-            !text.contains("InitProp is violated"),
-            "SimInitialProperty {b}: {text}"
-        );
+        if matches!(b, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{b}: {text}");
+            assert!(text.contains("requires the interpreter"), "{text}");
+        } else {
+            assert_eq!(code, Some(0), "SimInitialProperty {b}: {text}");
+            assert!(
+                !text.contains("InitProp is violated"),
+                "SimInitialProperty {b}: {text}"
+            );
+        }
 
-        let (code, text) = tlc(
-            d,
-            b,
-            &["-simulate", "num=2", "-depth", "4", "-seed", "1", "SimRank"],
-        );
+        let (code, text) = tlc(d, b, &["-simulate", "num=2", "-depth", "4", "SimRank"]);
         assert_eq!(code, Some(12), "SimRank {b}: {text}");
         assert!(
             text.contains("Error: Invariant Second is violated.")

@@ -9,6 +9,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 use warpspec_abi::check_order::KeepCallStack;
+use warpspec_abi::search_counts::WalkStats;
+use warpspec_abi::wire::claim;
 
 use serde_json::json;
 use warpspec_abi::check_order::{
@@ -19,8 +21,8 @@ use crate::action::{
     Act, Label, NextFault, Sink, Succ, action_states, enumerate_init, enumerate_named,
 };
 use crate::check::{
-    CheckError, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind, Pruner,
-    Replay, Stop, Trace, Verdict, stop_without_verdict,
+    CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind,
+    Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
 use crate::diag::sim_behavior_file;
 use crate::early::Known;
@@ -271,6 +273,18 @@ pub(crate) fn search<'a>(
     start: Instant,
     files: &mut Vec<crate::HeldWrite>,
 ) -> Result<WalkResult, Stop> {
+    walk(m, started, sim, kind, start, files, None)
+}
+
+fn walk<'a>(
+    m: &Machine<'a>,
+    started: Started<'a>,
+    sim: &SimOptions,
+    kind: WalkKind,
+    start: Instant,
+    files: &mut Vec<crate::HeldWrite>,
+    witness: Option<&Witness>,
+) -> Result<WalkResult, Stop> {
     let prog = m.prog;
     let Started {
         init: init_expr,
@@ -305,18 +319,31 @@ pub(crate) fn search<'a>(
     m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
+        let mut ordinal = 0;
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
             m.budget().tick()?;
+            if let Some(w) = witness {
+                if ordinal != w.ordinal {
+                    ordinal += 1;
+                    return Ok(true);
+                }
+                if !replay_matches(m.budget(), t.iter(), &w.initial)? {
+                    return Err(mismatch());
+                }
+            }
             raw_init.push(t.iter().cloned().collect(), Some(&m.memory), || {
                 "simulation initial states".into()
             })?;
             m.level.set(0);
-            Ok(true)
+            Ok(witness.is_none())
         };
         let mut sink = Sink::new(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
     m.enter_stage(Stage::Search);
+    if witness.is_some() && init_res.is_ok() && raw_init.is_empty() {
+        return Err(invalid());
+    }
 
     if let Err(e) = init_res {
         return match e.fault {
@@ -376,7 +403,15 @@ pub(crate) fn search<'a>(
             Ok(Fate::Seen) => unreachable!("TLC's simulator puts no state in a fingerprint set"),
             Err(fail) => {
                 let initial_rows = vec![st_vals.as_slice().into()];
-                let (verdict, trace) = match fail {
+                // as on a successor, only an effect-free constraint may annotate a violation
+                let pruned = matches!(fail, SimFail::Invariant(_, SimBreach::False))
+                    && prog
+                        .plan
+                        .constraints
+                        .iter()
+                        .all(|c| prog.uses.expr(c).is_pure())
+                    && matches!(checks.constraint(), Ok(false));
+                let (verdict, mut trace) = match fail {
                     SimFail::Constraint(_, f) => (
                         Verdict::InitError {
                             message: CheckError::raised(f.clone()).map_err(crate::check::stop)?,
@@ -430,6 +465,9 @@ pub(crate) fn search<'a>(
                         unreachable!("an initial state has no step and its faults returned above")
                     }
                 };
+                if pruned {
+                    trace.json["trace"][0]["pruned"] = json!(true);
+                }
                 let secs = start.elapsed().as_secs_f64();
                 return Ok(WalkResult {
                     verdict,
@@ -458,8 +496,12 @@ pub(crate) fn search<'a>(
 
     // Once trace workers start, TLCGet("diameter") returns the worker's trace count, which
     // depends on worker scheduling; refuse cleanly during trace walks
-    m.diameter.set(None);
-    m.init_end.set(Some(m.prints.borrow().len()));
+    if let Some(w) = witness
+        && (matches!(w.end, Claimed::Init(_)) || init_states.is_empty())
+    {
+        return Err(invalid());
+    }
+    start_behaviors(m);
     if init_states.is_empty() {
         return Err(Stop::Unsupported(
             "no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk".into(),
@@ -520,7 +562,15 @@ pub(crate) fn search<'a>(
         }
         let mut rng = Rng::for_trace(sim.seed, trace_id);
         let mut retries = Rng::retries(sim.seed, trace_id);
-        let init_idx = rng.below(init_states.len() as u64) as usize;
+        let init_idx = if let Some(w) = witness {
+            // only the selected initial occurrence was retained for replay
+            if rng.below(w.initial_count) != w.ordinal {
+                return Err(invalid());
+            }
+            0
+        } else {
+            rng.below(init_states.len() as u64) as usize
+        };
 
         let mut path: BudgetedVec<(Vec<Value>, Option<Label>)> = BudgetedVec::new();
         path.push(
@@ -545,15 +595,26 @@ pub(crate) fn search<'a>(
                 None
             };
 
-            let mut kept_succs: BudgetedVec<(Vec<Value>, Label)> = BudgetedVec::new();
+            let mut kept_succs = BudgetedVec::new();
+            let endpoint = witness.filter(|w| step == w.steps.len() as u64);
             let mut step_fail: Option<(Verdict, Trace)> = None;
             let mut step_emitted: u64 = 0;
             let mut failure_rows = Vec::new();
 
             let step_res = {
-                let mut visit = |next_vals: Vec<Value>, act: &Act| {
+                let mut visit = |next_vals: Vec<Value>, act: &Act, emission: u64| {
                     let out = (|| -> Result<bool, Fault> {
                         m.budget().tick()?;
+                        let position = Position {
+                            action: act.split(),
+                            emission,
+                        };
+                        if let Some(w) = endpoint {
+                            w.successors
+                                .get(step_emitted as usize)
+                                .ok_or_else(mismatch)?
+                                .verify(m, position, &next_vals)?;
+                        }
                         step_emitted += 1;
                         states_generated = states_generated.checked_add(1).ok_or_else(|| {
                             Fault::unsupported("simulation state count exceeds 64 bits")
@@ -623,7 +684,7 @@ pub(crate) fn search<'a>(
                             }
                             return Ok(sim.refuse_draws && multi_action);
                         }
-                        kept_succs.push((next_vals, label), Some(&m.memory), || {
+                        kept_succs.push((next_vals, label, position), Some(&m.memory), || {
                             "simulation step successors".into()
                         })?;
                         Ok(true)
@@ -646,13 +707,35 @@ pub(crate) fn search<'a>(
                         &mut visit,
                     )?
                 } else {
-                    let mut emit =
-                        |t: Succ<'_>, act: &Act, _: &Known| visit(t.iter().cloned().collect(), act);
+                    let mut cursor = Cursor::default();
+                    let mut emit = |t: Succ<'_>, act: &Act, _: &Known| {
+                        visit(
+                            t.iter().cloned().collect(),
+                            act,
+                            cursor.advance(act.split())?,
+                        )
+                    };
                     enumerate_named(m, &cur, &mut buf, &mut Sink::new(&mut emit))
+                        .map_err(|fault| (fault, cursor))
                 }
             };
 
-            if let Err(e) = step_res {
+            if let Some(w) = endpoint
+                && step_emitted != w.successors.len() as u64
+            {
+                return Err(invalid());
+            }
+            if let Err((e, mut cursor)) = step_res {
+                if let Some(w) = endpoint
+                    && let Claimed::Next(position, _) = w.end
+                    && (e.split != Some(position.action)
+                        || cursor
+                            .advance(position.action)
+                            .map_err(crate::check::stop)?
+                            != position.emission)
+                {
+                    return Err(invalid());
+                }
                 return match e.fault {
                     f if f.is_refusal() => Err(crate::check::stop(f)),
                     _ if sim.refuse_draws && (multi_action || step_emitted > 0) => {
@@ -772,7 +855,14 @@ pub(crate) fn search<'a>(
             let pick_idx = rng.pick(kept_succs.len());
             let last = kept_succs.len() - 1;
             kept_succs.as_mut_slice().swap(pick_idx, last);
-            let (next_st, next_label) = kept_succs.pop().expect("non-empty kept_succs");
+            let (next_st, next_label, position) = kept_succs.pop().expect("non-empty kept_succs");
+            if let Some(w) = witness {
+                w.steps
+                    .get(step as usize)
+                    .ok_or_else(invalid)?
+                    .verify(m, position, &next_st)
+                    .map_err(crate::check::stop)?;
+            }
             path.push((next_st, Some(next_label)), Some(&m.memory), || {
                 "simulation trace path".into()
             })
@@ -860,6 +950,11 @@ pub(crate) fn search<'a>(
     })
 }
 
+fn start_behaviors(m: &Machine<'_>) {
+    m.diameter.set(None);
+    m.init_end.set(Some(m.prints.borrow().len()));
+}
+
 /// LiveCheck.checkTrace merges repeated states of this walk, not states from other walks
 fn check_behavior<'p>(
     m: &Machine<'p>,
@@ -920,13 +1015,14 @@ fn generate_one(
     buf: &mut Vec<Option<Value>>,
     level: u64,
     draw: Draw<'_>,
-    visit: &mut impl FnMut(Vec<Value>, &Act) -> R<bool>,
-) -> Result<Result<u64, NextFault>, Stop> {
+    visit: &mut impl FnMut(Vec<Value>, &Act, u64) -> R<bool>,
+) -> Result<Result<u64, (NextFault, Cursor)>, Stop> {
     let mut kept = Vec::new();
     let mut other = Vec::new();
     let mut emitted = 0usize;
     for index in 0..m.actions.get().expect("startup split").len() {
         buf.fill(None);
+        let mut cursor = Cursor::default();
         let mut collect = |t: Succ<'_>, act: &Act, _: &Known| {
             m.budget().tick()?;
             emitted += 1;
@@ -940,7 +1036,7 @@ fn generate_one(
                 }
             });
             m.level.set(level);
-            let item = (state, act.clone());
+            let item = (state, act.clone(), cursor.advance(act.split())?);
             if matches!(eligible, Ok(true)) {
                 kept.push(item);
             } else {
@@ -952,7 +1048,7 @@ fn generate_one(
             if e.fault.is_refusal() {
                 return Err(crate::check::stop(e.fault));
             }
-            other.push(Err(e));
+            other.push(Err((e, cursor)));
         }
     }
     if emitted > 1 && m.prog.uses.expr(&m.prog.plan.next).observable() {
@@ -963,17 +1059,17 @@ fn generate_one(
     }
     let chosen = draw.rng.pick(kept.len());
     while let Some(i) = draw.retries.retry(kept.len(), other.len()) {
-        let (state, act) = match other.swap_remove(i) {
+        let (state, act, emission) = match other.swap_remove(i) {
             Ok(pair) => pair,
             Err(fault) => return Ok(Err(fault)),
         };
-        if !visit(state, &act).map_err(stop_without_verdict)? {
+        if !visit(state, &act, emission).map_err(stop_without_verdict)? {
             return Ok(Ok(0));
         }
     }
     if !kept.is_empty() {
-        let (state, act) = kept.swap_remove(chosen);
-        visit(state, &act).map_err(stop_without_verdict)?;
+        let (state, act, emission) = kept.swap_remove(chosen);
+        visit(state, &act, emission).map_err(stop_without_verdict)?;
     }
     Ok(Ok(0))
 }
@@ -1384,32 +1480,75 @@ fn mean(total: u128, count: u64) -> f64 {
     }
 }
 
-/// Only evidence a compiled safety walk can establish, decoded against the active startup
-pub(crate) struct Evidence {
-    stats: warpspec_abi::search_counts::WalkStats,
-    end: Claimed,
-    states: Vec<Vec<Value>>,
+fn invalid() -> Stop {
+    crate::check::stop(mismatch())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Position {
+    action: u64,
+    emission: u64,
+}
+
+impl From<&claim::Occurrence> for Position {
+    fn from(o: &claim::Occurrence) -> Self {
+        Self {
+            action: u64::from(o.action),
+            emission: o.emission,
+        }
+    }
+}
+
+struct Transition {
+    position: Position,
+    state: Vec<Value>,
+}
+
+impl Transition {
+    fn verify(&self, m: &Machine<'_>, position: Position, state: &[Value]) -> R<()> {
+        if self.position != position || !replay_matches(m.budget(), state.iter(), &self.state)? {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
 }
 
 enum Claimed {
-    Pass,
-    Invariant(String),
+    Init(claim::Check),
+    Invariant(claim::Check),
     Deadlock,
-    Next(warpspec_abi::RaisedKind),
+    Next(Position, warpspec_abi::RaisedKind),
+}
+
+struct Witness {
+    initial_count: u64,
+    ordinal: u64,
+    initial: Vec<Value>,
+    steps: Vec<Transition>,
+    successors: Vec<Transition>,
+    end: Claimed,
+}
+
+/// Admitted counts and, only on failure, the behavior to replay
+pub(crate) struct Evidence {
+    stats: WalkStats,
+    witness: Option<Witness>,
 }
 
 impl Evidence {
     pub(crate) fn decode(
-        exit: &warpspec_abi::wire::claim::SimulationExit,
+        exit: &claim::SimulationExit,
         mut decode: impl FnMut(&[u64]) -> Result<Vec<Value>, Stop>,
     ) -> Result<Self, Stop> {
-        use warpspec_abi::wire::claim::{
-            ExpansionFault, InitialCheck, Predicate, SuccessorCheck, WalkEnd, WalkInit,
-        };
-        let invalid = || Stop::Fault("unexpected simulation evidence".into());
-        let mut states = Vec::new();
-        let end = match &exit.end {
-            WalkEnd::Completed => Claimed::Pass,
+        use claim::{ExpansionFault, InitialCheck, Predicate, SuccessorCheck, WalkEnd, WalkInit};
+        let stats = exit.stats;
+        let (initial, steps, successors, end) = match &exit.end {
+            WalkEnd::Completed => {
+                return Ok(Self {
+                    stats,
+                    witness: None,
+                });
+            }
             WalkEnd::Init(WalkInit::Check {
                 initial,
                 failure:
@@ -1418,68 +1557,160 @@ impl Evidence {
                         predicate: Predicate::Violated {},
                         ..
                     },
-            }) => {
-                states.push(decode(&initial.state)?);
-                Claimed::Invariant(which.name.as_str().into())
-            }
+            }) => (initial, &[][..], &[][..], Claimed::Init(which.clone())),
             WalkEnd::Failure {
                 path,
                 successors,
                 failure,
             } => {
-                states.push(decode(&path.initial.state)?);
-                for step in &path.steps {
-                    states.push(decode(&step.state)?);
-                }
-                match failure {
+                let end = match failure {
                     ExpansionFault::Deadlock => Claimed::Deadlock,
-                    ExpansionFault::Next { fault, .. } => Claimed::Next(fault.raised),
+                    ExpansionFault::Next { occurrence, fault } => {
+                        Claimed::Next(occurrence.into(), fault.raised)
+                    }
                     ExpansionFault::Check(SuccessorCheck::Invariant {
                         which,
                         predicate: Predicate::Violated {},
                         ..
-                    }) => {
-                        states.push(decode(&successors.last().ok_or_else(invalid)?.state)?);
-                        Claimed::Invariant(which.name.as_str().into())
-                    }
+                    }) if !successors.is_empty() => Claimed::Invariant(which.clone()),
                     _ => return Err(invalid()),
-                }
+                };
+                (
+                    &path.initial,
+                    path.steps.as_slice(),
+                    successors.as_slice(),
+                    end,
+                )
             }
             _ => return Err(invalid()),
         };
+        let state = decode(&initial.state)?;
+        let mut transition = |step: &claim::Step| {
+            Ok(Transition {
+                position: (&step.occurrence).into(),
+                state: decode(&step.state)?,
+            })
+        };
         Ok(Self {
-            stats: exit.stats,
-            end,
-            states,
+            stats,
+            witness: Some(Witness {
+                initial_count: stats.initial,
+                ordinal: initial.ordinal,
+                initial: state,
+                steps: steps
+                    .iter()
+                    .map(&mut transition)
+                    .collect::<Result<_, Stop>>()?,
+                successors: successors
+                    .iter()
+                    .map(transition)
+                    .collect::<Result<_, Stop>>()?,
+                end,
+            }),
         })
     }
 
-    pub(crate) fn verify(self, found: &WalkResult) -> Result<(), Stop> {
-        let matches = match (&found.verdict, self.end) {
-            (Verdict::Passed, Claimed::Pass) | (Verdict::Deadlock, Claimed::Deadlock) => true,
-            (Verdict::Violated { invariant }, Claimed::Invariant(name)) => *invariant == name,
-            (Verdict::NextError { cause, .. }, Claimed::Next(raised)) => cause.raised() == raised,
-            _ => false,
-        };
-        if !matches
-            || self.stats.initial
-                != found
-                    .stats
-                    .initial
-                    .map_or(found.stats.states_generated, |i| i.0)
-            || self.stats.generated != found.stats.states_generated
-            || self.stats.completed_walks != found.stats.traces_completed
-            || !self
-                .states
-                .iter()
-                .map(Vec::as_slice)
-                .eq(found.states.iter().map(|s| &s[..]))
+    pub(crate) fn verify<'p>(
+        self,
+        m: &Machine<'p>,
+        started: Started<'p>,
+        plan: &WalkPlan,
+        start: Instant,
+    ) -> Result<WalkResult, Stop> {
+        let stats = self.stats;
+        let sim = &plan.options;
+        // wire admission binds the completed count and depth bounds to this request
+        // with deadlock checks enabled, only a full-depth behavior can complete
+        if m.prog.check_deadlock
+            && stats.completed_walks.checked_mul(sim.depth) != Some(stats.total_depth)
         {
-            return Err(Stop::Fault(
-                "compiled simulation disagrees with seeded replay".into(),
-            ));
+            return Err(invalid());
         }
-        Ok(())
+        let mut found = if let Some(w) = self.witness {
+            let id = sim.replay.unwrap_or(stats.completed_walks);
+            let depth = w.steps.len() as u64 + 1;
+            if depth > sim.depth {
+                return Err(invalid());
+            }
+            if let Claimed::Init(which) | Claimed::Invariant(which) = &w.end
+                && !started
+                    .props
+                    .invariants
+                    .get(which.index as usize)
+                    .is_some_and(|inv| inv.name == which.name.as_str())
+            {
+                return Err(invalid());
+            }
+            let replay = SimOptions {
+                replay: Some(id),
+                depth,
+                ..sim.clone()
+            };
+            let found = walk(
+                m,
+                started,
+                &replay,
+                plan.kind,
+                start,
+                &mut Vec::new(),
+                Some(&w),
+            )?;
+            let matches = match (&found.verdict, &w.end) {
+                (Verdict::Violated { invariant }, Claimed::Init(which)) => {
+                    found.stats.initial.is_none() && invariant == which.name.as_str()
+                }
+                (Verdict::Violated { invariant }, Claimed::Invariant(which)) => {
+                    found.stats.initial.is_some() && invariant == which.name.as_str()
+                }
+                (Verdict::Deadlock, Claimed::Deadlock) => true,
+                (Verdict::NextError { cause, .. }, Claimed::Next(_, raised)) => {
+                    cause.raised_before_deadlock() && cause.raised() == *raised
+                }
+                _ => false,
+            };
+            // replay retained one initial state, not the complete compiled vector
+            let emissions = found
+                .stats
+                .states_generated
+                .checked_sub(1)
+                .ok_or_else(invalid)?;
+            let available = stats.successors().ok_or_else(invalid)?;
+            if !matches
+                || found.states.len()
+                    != w.steps.len() + 1 + usize::from(matches!(w.end, Claimed::Invariant(_)))
+                || available
+                    .checked_sub(emissions)
+                    .is_none_or(|n| n < stats.total_depth || (stats.completed_walks == 0 && n != 0))
+            {
+                return Err(invalid());
+            }
+            found
+        } else {
+            m.enter_stage(Stage::Search);
+            start_behaviors(m);
+            WalkResult {
+                verdict: Verdict::Passed,
+                stats: SimStats {
+                    initial: Some((stats.initial, stats.initial)),
+                    ..Default::default()
+                },
+                trace: None,
+                states: Vec::new(),
+            }
+        };
+        let seconds = start.elapsed().as_secs_f64();
+        found.stats = SimStats {
+            initial: found.stats.initial.map(|_| (stats.initial, stats.initial)),
+            traces_completed: stats.completed_walks,
+            states_generated: stats.generated,
+            max_depth_reached: stats.max_depth_reached,
+            mean_depth: mean(u128::from(stats.total_depth), stats.completed_walks),
+            failing_trace: found.stats.failing_trace,
+            seconds,
+            states_per_s: rate(stats.generated, seconds),
+            temporal_checks: 0,
+        };
+        Ok(found)
     }
 }
 

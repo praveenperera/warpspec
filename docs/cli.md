@@ -114,6 +114,10 @@ warpspec tlc -generate num=2,file=walk,stats=off -depth 30 tests/specs/Jugs
 
 Behavior numbers start at zero. Keep the mode, seed, depth, trace count and optional `--aril` unchanged for replay. Each behavior has its own SplitMix64 stream. A positive aril changes this stream, not the seed for startup. The first failure in behavior order wins, even with several workers. JSON reports the number in `simulation.failing_trace`. Replay cannot reproduce model draws or register writes shared between behaviors. Generation stops if candidate effects cannot be isolated. GPU walk requests stop with exit 1.
 
+With automatic CPU selection, behavior files, TLC's `-seed`, initial and action properties, and checks that need the TLC runtime use the interpreter. If you force `--cpu-backend jit` or `--cpu-backend rustc` for these cases, the command stops with exit 1 and no verdict. The native `warpspec check --seed` option works with either compiled backend.
+
+Compiled safety checks do not repeat successful behaviors in the interpreter. If a behavior fails, only that behavior is replayed to check the trace. The maximum and mean depths count steps after the initial state in completed behaviors only. Both are zero if no behavior completed.
+
 For `warpspec tlc`, `num` is per worker. A nonpositive count still runs one behavior per worker. With a finite `num`, `file=PREFIX` writes each completed behavior to `PREFIX_worker_id`, with both numbers starting at zero. Use `stats=off` or omit it. Action-flow statistics (`basic` and `full`) are not available. A postcondition can read `TLCGet("stats").traces` after success. Statistics that depend on TLC's own random choices or the scheduling of a failure are not available.
 
 ### What runs where

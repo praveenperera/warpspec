@@ -5,6 +5,7 @@
 //! walk is now refused. A walk that never draws, and a run without `-seed`, still answer, and
 //! TLC's signed seed prints as TLC prints it
 
+use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, tlc, write_spec};
 
 /// TLC (2026.11.28) `-simulate num=1 -depth 2 -seed 5` walks 0 -> 1 -> 3 and exits 12 on Inv
@@ -61,7 +62,7 @@ fn a_seeded_walk_that_draws_is_refused() {
     write_spec(d, "SimDraw", DRAW, CFG);
     write_spec(d, "SimBranch", BRANCH, CFG);
     write_spec(d, "GuardErr", GUARD, "INIT Init\nNEXT Next\n");
-    for b in BACKENDS {
+    for b in ["interp", AUTO_COLD] {
         for (name, seed) in [("SimDraw", "5"), ("SimBranch", "2")] {
             let (code, text) = tlc(
                 d,
@@ -92,9 +93,13 @@ fn a_seeded_walk_that_draws_is_refused() {
         );
         assert_eq!(code, Some(1), "GuardErr {b}: {text}");
         assert!(
-            text.contains("the state at level 1 has 2 successors or errors"),
+            text.contains(
+                "a step where action order determines whether a fault or successor is observed"
+            ),
             "GuardErr {b}: {text}"
         );
+    }
+    for b in BACKENDS {
         // without -seed the walk is warpspec's own, and SimDraw's walks reach x = 3 or stay
         // at 2, either a verdict TLC gives for some seed
         let (code, text) = tlc(d, b, &["-simulate", "num=1", "-depth", "2", "SimDraw"]);
@@ -123,13 +128,10 @@ fn a_seeded_walk_from_one_of_several_initial_states_is_refused() {
         .replace("Inv == x \\in {0, 1}", "Inv == x # 1");
     write_spec(d, "SimTwoInitInv", &failing, CFG);
     let args = |name| ["-simulate", "num=1", "-depth", "2", "-seed", "1", name];
-    for b in BACKENDS {
+    for b in ["interp", AUTO_COLD] {
         let (code, text) = tlc(d, b, &args("SimTwoInit"));
         assert_eq!(code, Some(1), "{b}: {text}");
-        assert!(
-            text.contains("starts at one of 2 initial states"),
-            "{b}: {text}"
-        );
+        assert!(text.contains("multiple initial states"), "{b}: {text}");
         let (code, text) = tlc(d, b, &args("SimTwoInitInv"));
         assert_eq!(code, Some(12), "{b}: {text}");
         assert!(
@@ -144,7 +146,7 @@ fn a_signed_seed_prints_as_tlc_prints_it() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     write_spec(d, "SimSigned", SIGNED, CFG);
-    for b in BACKENDS {
+    for b in ["interp", AUTO_COLD] {
         let (code, text) = tlc(
             d,
             b,

@@ -5,6 +5,8 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "../src/runner.rs"]
+pub mod runner;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -184,7 +186,7 @@ fn generate_counts_one_successor_per_step_vs_simulate_and_matches_tlc() {
         );
     }
 
-    for backend in ["jit", "rustc"] {
+    for backend in ["interp", "jit", "rustc"] {
         let gen_out = check_on(
             backend,
             dir.path(),
@@ -231,7 +233,11 @@ fn generate_counts_one_successor_per_step_vs_simulate_and_matches_tlc() {
         );
         assert_eq!(sim_out.status.code(), Some(0), "{backend}");
         let sv = json(&sim_out);
+        assert_eq!(sv["cpu_backend"], backend);
+        assert_eq!(sv["simulation"]["traces_completed"], 2);
         assert_eq!(sv["simulation"]["states_generated"], 22, "{backend}: {sv}");
+        assert_eq!(sv["simulation"]["max_depth_reached"], 5);
+        assert_eq!(sv["simulation"]["mean_depth"], 5.0);
     }
 
     if let Some(tlc_out) = run_real_tlc(
@@ -606,6 +612,82 @@ fn generate_pruned_constraint_retries_and_all_pruned_deadlocks() {
 }
 
 #[test]
+fn forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    write_file(
+        cwd,
+        "Walk.tla",
+        "---- MODULE Walk ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nStart == x = 0\nStep == [][x' = 0]_x\n====\n",
+    );
+    for property in ["", "PROPERTY Start", "PROPERTY Step"] {
+        write_file(
+            cwd,
+            "Walk.cfg",
+            &format!("INIT Init\nNEXT Next\n{property}\n"),
+        );
+        for backend in ["auto", "jit", "rustc"] {
+            let mut args = vec![
+                "tlc",
+                "--cpu-backend",
+                backend,
+                "-workers",
+                "1",
+                "-simulate",
+                "num=2",
+                "-depth",
+                "3",
+            ];
+            if property.is_empty() {
+                args.extend(["-seed", "7"]);
+            }
+            args.push("Walk");
+            let out = run_raw(cwd, &args, &[]);
+            let text = stdout(&out);
+            if backend == "auto" {
+                assert_eq!(out.status.code(), Some(0), "{property}: {text}");
+                assert!(
+                    text.contains("The number of states generated: 7\n"),
+                    "{text}"
+                );
+            } else {
+                assert_eq!(out.status.code(), Some(1), "{backend} {property}: {text}");
+                assert!(
+                    text.contains("requires the interpreter")
+                        && !text.contains("The number of states generated:"),
+                    "{text}"
+                );
+            }
+            if !property.is_empty() {
+                let out = check_on(
+                    backend,
+                    cwd,
+                    &[
+                        "Walk.tla",
+                        "--simulate",
+                        "--traces",
+                        "2",
+                        "--depth",
+                        "3",
+                        "--json",
+                    ],
+                );
+                let report = json(&out);
+                if backend == "auto" {
+                    assert_eq!(out.status.code(), Some(0), "{report}");
+                    assert_eq!(report["cpu_backend"], "interp");
+                    assert_eq!(report["simulation"]["states_generated"], 7);
+                } else {
+                    assert_eq!(out.status.code(), Some(1), "{report}");
+                    assert_eq!(report["error"]["reason"], "unsupported");
+                    assert!(report["simulation"].is_null());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_file(
@@ -637,7 +719,7 @@ fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
 
-    for backend in ["jit", "rustc"] {
+    for backend in ["interp", AUTO_COLD] {
         // -generate num=3,file=PREFIX,stats=off writes 3 valid TLA+ modules
         let out_dir = tempfile::tempdir().expect("out_dir");
         let prefix = out_dir.path().join("gen");
@@ -731,6 +813,17 @@ fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
             "{backend}: {}",
             stdout(&refused)
         );
+    }
+
+    for backend in ["jit", "rustc"] {
+        let refused = tlc_on(
+            backend,
+            dir.path(),
+            &["-generate", "num=3,file=gen", "-depth", "4", "TwoVar"],
+        );
+        assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+        assert!(stdout(&refused).contains("compiled walks do not emit behavior trace files"));
+        assert!(!dir.path().join("gen_0_0").exists());
 
         // --generate --seed + --aril + --replay reproducibility
         let run1 = check_on(
@@ -855,7 +948,7 @@ fn generate_postcondition_liveness_and_soundness_guards() {
         "INIT Init\nNEXT Next\nCONSTRAINT Stats\nPOSTCONDITION Post\n",
     );
 
-    for backend in ["jit", "rustc"] {
+    for backend in ["interp", AUTO_COLD] {
         let live = tlc_on(
             backend,
             dir.path(),
@@ -999,31 +1092,32 @@ fn generate_postcondition_liveness_and_soundness_guards() {
             let mut args = options.to_vec();
             args.extend(generate);
             args.extend([cfg, "DiningPhilosophers.tla"]);
-            tlc_on("jit", &dp_dir, &args)
+            tlc_on(AUTO_COLD, &dp_dir, &args)
         };
         // warpspec cannot report NoLivelock and NoStarvation jointly. TLC checks both
         // on generated behaviors even with exhaustive cycle checking disabled
-        for options in [&["-tool"][..], &["-tool", "-lncheck", "off"]] {
-            let refused = run("DiningPhilosophers.cfg", options);
-            let text = stdout(&refused);
-            assert_eq!(
-                refused.status.code(),
-                Some(1),
-                "DiningPhilosophers: {text}\n{}",
-                stderr(&refused)
-            );
-            // distinguish a simulation refusal from failure to load the spec or config
-            assert!(
-                text.contains("@!@!@ENDMSG 2185 @!@!@\n@!@!@STARTMSG 1000:1 @!@!@"),
-                "{text}"
-            );
-        }
+        let refused = run("DiningPhilosophers.cfg", &["-tool"]);
+        let text = stdout(&refused);
+        assert_eq!(refused.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("@!@!@ENDMSG 2185 @!@!@\n@!@!@STARTMSG 1000:1 @!@!@"),
+            "{text}"
+        );
+        let off = run("DiningPhilosophers.cfg", &["-tool", "-lncheck", "off"]);
+        let text = stdout(&off);
+        assert_eq!(off.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("@!@!@STARTMSG 1102:1 @!@!@")
+                && text.contains("the TLC option -lncheck off is not supported")
+                && !text.contains("@!@!@STARTMSG 2185:"),
+            "{text}"
+        );
         let safety = write_file(
             dir.path(),
             "Safety.cfg",
             "CONSTANTS N = 5\nSPECIFICATION Spec\nINVARIANT TypeOK NoDeadlock\n",
         );
-        let out = run(safety.to_str().unwrap(), &["-lncheck", "off"]);
+        let out = run(safety.to_str().unwrap(), &[]);
         let text = stdout(&out);
         assert_eq!(
             out.status.code(),
@@ -1038,7 +1132,7 @@ fn generate_postcondition_liveness_and_soundness_guards() {
 
         // Real DiningPhilosophers_stats.tla reads TLCGet("config").mode = "generate" -> exit 1 refusal
         let stats_out = tlc_on(
-            "jit",
+            AUTO_COLD,
             &dp_dir,
             &[
                 "-workers",
@@ -1128,7 +1222,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
     );
     write_file(dir.path(), "SimTwo.cfg", "INIT Init\nNEXT Next\n");
 
-    for backend in ["jit", "rustc"] {
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         // 1. Disabled-branch register write with only 1 generated successor is refused
         let fb = tlc_on(
             backend,
@@ -1145,8 +1239,11 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
         );
         assert_eq!(fb.status.code(), Some(1), "{backend}: {}", stdout(&fb));
         assert!(
-            stdout(&fb)
-                .contains("cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"),
+            stdout(&fb).contains(if matches!(backend, "jit" | "rustc") {
+                "requires the interpreter"
+            } else {
+                "cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"
+            }),
             "{backend}: {}",
             stdout(&fb)
         );
@@ -1167,8 +1264,11 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
         );
         assert_eq!(sc.status.code(), Some(1), "{backend}: {}", stdout(&sc));
         assert!(
-            stdout(&sc)
-                .contains("cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"),
+            stdout(&sc).contains(if matches!(backend, "jit" | "rustc") {
+                "requires the interpreter"
+            } else {
+                "cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"
+            }),
             "{backend}: {}",
             stdout(&sc)
         );
@@ -1219,7 +1319,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
         let prefix = out_dir.path().join("pk");
         let opt = format!("num=1,file={}", prefix.display());
         let pk = tlc_on(
-            backend,
+            AUTO_COLD,
             dir.path(),
             &[
                 "-workers",
@@ -1308,19 +1408,23 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
                 "SolePrint",
             ],
         );
-        assert_eq!(
-            sole.status.code(),
-            Some(0),
-            "{backend}: {}\n{}",
-            stdout(&sole),
-            stderr(&sole)
-        );
-        assert!(
-            stdout(&sole).contains("The number of states generated: 4\n"),
-            "{backend}: {}",
-            stdout(&sole)
-        );
-
+        if matches!(backend, "jit" | "rustc") {
+            assert_eq!(sole.status.code(), Some(1), "{}", stdout(&sole));
+            assert!(stdout(&sole).contains("requires the interpreter"));
+        } else {
+            assert_eq!(
+                sole.status.code(),
+                Some(0),
+                "{backend}: {}\n{}",
+                stdout(&sole),
+                stderr(&sole)
+            );
+            assert!(
+                stdout(&sole).contains("The number of states generated: 4\n"),
+                "{backend}: {}",
+                stdout(&sole)
+            );
+        }
         // 5. Inherited WARPSPEC_SIMULATE_GENERATE=1 must NOT override explicit --simulate
         let mut env = vec![
             ("WARPSPEC_SIMULATE_GENERATE", "1"),
@@ -1355,6 +1459,190 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
             sv["simulation"]["states_generated"], 22,
             "{backend}: inherited WARPSPEC_SIMULATE_GENERATE=1 hijacked --simulate: {sv}"
         );
+    }
+}
+
+#[test]
+fn completed_depths_and_initial_failures_match_the_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    write_file(
+        cwd,
+        "Short.tla",
+        "---- MODULE Short ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext == x < 1 /\\ x' = 1\nZero == x = 0\n====\n",
+    );
+    write_file(cwd, "Short.cfg", "INIT Init NEXT Next");
+    write_file(cwd, "Fail.cfg", "INIT Init NEXT Next INVARIANT Zero");
+    for backend in ["interp", "jit", "rustc"] {
+        let run = |cfg| {
+            check_on(
+                backend,
+                cwd,
+                &[
+                    "Short.tla",
+                    cfg,
+                    "--simulate",
+                    "--no-deadlock",
+                    "--traces",
+                    "4",
+                    "--depth",
+                    "3",
+                    "--seed",
+                    "7",
+                    "--json",
+                ],
+            )
+        };
+        // the four starts are 0, 0, 1, 1, so the walk depths are 1, 1, 0, 0
+        let pass = run("Short.cfg");
+        let report = json(&pass);
+        assert_eq!(pass.status.code(), Some(0), "{report}");
+        assert_eq!(report["cpu_backend"], backend);
+        let stats = &report["simulation"];
+        assert_eq!(stats["traces_completed"], 4);
+        assert_eq!(stats["states_generated"], 4);
+        assert_eq!(stats["max_depth_reached"], 1);
+        assert_eq!(stats["mean_depth"], 0.5);
+        let failed = run("Fail.cfg");
+        let report = json(&failed);
+        assert_eq!(failed.status.code(), Some(12), "{report}");
+        assert_eq!(report["cpu_backend"], backend);
+        assert_eq!(report["violation"]["property"], "Zero");
+        assert_eq!(report["trace"][0]["vars"]["x"], 1);
+        let stats = &report["simulation"];
+        assert_eq!(stats["failing_trace"], 0);
+        assert_eq!(stats["traces_completed"], 0);
+        assert_eq!(stats["states_generated"], 2);
+        assert_eq!(stats["max_depth_reached"], 0);
+        assert_eq!(stats["mean_depth"], 0.0);
+    }
+}
+
+#[test]
+fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
+    use runner::jit::JitRun;
+    use warpspec_abi::wire::claim::{ExitClaim, ExpansionFault, SearchExit, WalkEnd};
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant, compile};
+    use warpspec_interp::{
+        RunConfig, SimOptions, StartupOutcome, Stop, Verdict, WalkKind, WalkPlan, startup_walk,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_file(
+        dir.path(),
+        "Steps.tla",
+        "---- MODULE Steps ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nAdvance == x' = (x + 1) % 4\nNext == Advance\nInv == x # 3\n====\n",
+    );
+    let cfg = write_file(
+        dir.path(),
+        "Steps.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        None,
+        Count,
+        State,
+        Emission,
+        Verdict,
+        Endpoint,
+    }
+    for change in [
+        Change::None,
+        Change::Count,
+        Change::State,
+        Change::Emission,
+        Change::Verdict,
+        Change::Endpoint,
+    ] {
+        let plan = WalkPlan {
+            kind: WalkKind::Simulate,
+            configured_traces: 5,
+            aril: 0,
+            options: SimOptions {
+                traces: 5,
+                depth: 4,
+                seed: 7,
+                startup_seed: 7,
+                replay: None,
+                refuse_draws: false,
+                file: None,
+                workers: 1,
+                per_worker: None,
+            },
+        };
+        let result = startup_walk(
+            &spec,
+            &cfg,
+            RunConfig::recorded(Default::default(), Default::default()),
+            plan,
+            move |out| {
+                let StartupOutcome::Ready(ready) = out else {
+                    panic!("expected walk")
+                };
+                let snapshot = ready.snapshot().unwrap().clone();
+                let input = snapshot
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let package = compile(&input, Default::default()).unwrap();
+                let bound = ready.bind_input(&input).unwrap();
+                let request = ready.walk_request(&bound, &package)?;
+                let exit = JitRun::new(&package, &request).unwrap().search().unwrap();
+                let SearchExit::Simulate(mut walk) = exit.claim().outcome().clone() else {
+                    panic!("{:?}", exit.claim())
+                };
+                let WalkEnd::Failure {
+                    path,
+                    successors,
+                    failure,
+                } = &mut walk.end
+                else {
+                    panic!("{walk:?}")
+                };
+                match change {
+                    Change::None => (),
+                    Change::Count => walk.stats.completed_walks = 1,
+                    Change::State => path.steps[0].state.clone_from(&path.initial.state),
+                    Change::Emission => path.steps[0].occurrence.emission += 1,
+                    Change::Verdict => *failure = ExpansionFault::Deadlock,
+                    Change::Endpoint => successors
+                        .last_mut()
+                        .unwrap()
+                        .state
+                        .clone_from(&path.initial.state),
+                }
+                let claim = ExitClaim::new(request, SearchExit::Simulate(walk)).unwrap();
+                ready.accept_walk(
+                    &bound,
+                    &package,
+                    package.lir().unwrap().meta.init_generated,
+                    claim,
+                )
+            },
+        );
+        if matches!(change, Change::None) {
+            let report = result.unwrap();
+            assert_eq!(
+                report.report.verdict,
+                Verdict::Violated {
+                    invariant: "Inv".into()
+                }
+            );
+            let stats = report.simulation.unwrap().stats;
+            assert_eq!((stats.failing_trace, stats.states_generated), (Some(0), 4));
+            let trace = report.report.trace.unwrap().json;
+            for (i, label) in ["Initial predicate", "Advance", "Advance", "Advance"]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(trace["trace"][i]["action"], label);
+                assert_eq!(trace["trace"][i]["vars"]["x"], i);
+            }
+        } else {
+            assert!(matches!(result, Err(Stop::Fault(_))), "{change:?}");
+        }
     }
 }
 
@@ -1396,6 +1684,14 @@ fn seeded_walks_replay_the_same_failure_across_cpu_backends() {
             if backend == "auto" { "jit" } else { backend }
         );
         assert_eq!(v["simulation"]["failing_trace"], 256);
+        assert_eq!(
+            v["simulation"]["max_depth_reached"],
+            if replay { 0 } else { 30 }
+        );
+        assert_eq!(
+            v["simulation"]["mean_depth"],
+            if replay { 0.0 } else { 30.0 }
+        );
         assert_eq!(
             v["simulation"]["traces_completed"],
             if replay { 0 } else { 256 }

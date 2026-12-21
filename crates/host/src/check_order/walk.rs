@@ -56,7 +56,7 @@ fn builds<P: Spec>(cur: &P::St) -> Result<Vec<Candidate<P::St>>> {
 }
 
 enum End {
-    Done,
+    Done { depth: u64 },
     Failed(WalkEnd),
     Declined(&'static str),
 }
@@ -172,7 +172,7 @@ fn behavior<P: Spec>(
         cur = next.state;
         path.steps.push(next.step);
     }
-    Ok((generated, End::Done))
+    Ok((generated, End::Done { depth: path.steps.len() as u64 }))
 }
 
 /// Consume workers' results in behavior order, including only the first failing prefix
@@ -186,6 +186,8 @@ pub(super) fn search<P: Spec>(
         initial,
         generated: initial,
         completed_walks: 0,
+        max_depth_reached: 0,
+        total_depth: 0,
     };
     let mut start = w.selected_walk.unwrap_or(0);
     let end = w.selected_walk.map_or(w.requested.get(), |id| id + 1);
@@ -208,7 +210,12 @@ pub(super) fn search<P: Spec>(
                 .checked_add(count)
                 .ok_or_else(|| eyre!("simulation count overflow"))?;
             match end {
-                End::Done => stats.completed_walks += 1,
+                End::Done { depth } => {
+                    stats.completed_walks += 1;
+                    stats.max_depth_reached = stats.max_depth_reached.max(depth);
+                    stats.total_depth = stats.total_depth.checked_add(depth)
+                        .ok_or_else(|| eyre!("simulation depth overflow"))?;
+                }
                 End::Failed(end) => return Ok(SearchExit::Simulate(SimulationExit { stats, end })),
                 End::Declined(why) => return Ok(claim_refusal(why, Progress::Unavailable)),
             }

@@ -9,14 +9,14 @@
 
 use crate::support::{BACKENDS, tlc, write_module};
 
-/// The exit code and output of simulating `name` twice to depth 3 with seed 1, plus `more`
+/// The exit code and output of simulating `name` twice to depth 3, plus `more`
 fn simulate(
     dir: &std::path::Path,
     backend: &str,
     name: &str,
     more: &[&str],
 ) -> (Option<i32>, String) {
-    let mut args = vec!["-simulate", "num=2", "-depth", "3", "-seed", "1"];
+    let mut args = vec!["-simulate", "num=2", "-depth", "3"];
     args.extend_from_slice(more);
     args.push(name);
     tlc(dir, backend, &args)
@@ -164,8 +164,6 @@ fn a_failed_simulation_s_traces_are_refused() {
                     "num=5",
                     "-depth",
                     "3",
-                    "-seed",
-                    "1",
                     "SimFailTraces",
                 ],
             );
@@ -214,8 +212,6 @@ fn a_simulation_count_of_zero_or_less_walks_one_behavior_a_worker() {
                     num,
                     "-depth",
                     "3",
-                    "-seed",
-                    "1",
                     "SimZero",
                 ],
             );

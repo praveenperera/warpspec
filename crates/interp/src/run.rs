@@ -516,6 +516,14 @@ impl<'run, P: Phase, C: RunGrant> ReferenceMachine<'run, P, C> {
 }
 
 impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
+    /// Whether each completed behavior must produce a trace file
+    pub fn writes_behavior_files(&self) -> bool {
+        self.phase
+            .walk
+            .as_ref()
+            .is_some_and(|plan| plan.options.file.is_some())
+    }
+
     /// Bind the active model and every choice of the random walk to the runner request
     pub fn walk_request(
         &self,
@@ -544,14 +552,22 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
+        init_generated: u64,
         claim: claim::ExitClaim,
     ) -> Result<FinalReport, Stop> {
-        if claim.request() != &self.walk_request(input, model)? {
+        if claim.request() != &self.walk_request(input, model)?
+            || !model.matches_slots(&claim)
+            || self.writes_behavior_files()
+            || self.needs_tlc_runtime()
+        {
             return Err(self.rejected());
         }
         let claim::SearchExit::Simulate(exit) = claim.outcome() else {
             return Err(self.rejected());
         };
+        if init_generated == 0 || exit.stats.initial != init_generated {
+            return Err(self.rejected());
+        }
         let evidence = crate::simulate::Evidence::decode(exit, |words| {
             let row = model
                 .decode(&input.input.startup.tree, words)
@@ -574,18 +590,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
         let sim = &plan.options;
         let mut files = Vec::new();
-        let found = crate::simulate::search(
-            m,
-            *self.phase.started,
-            sim,
-            context.kind,
-            self.start,
-            &mut files,
-        )
-        .map_err(|e| settle(m, &self.limits, after_startup(m, e)))?;
-        if let Some(evidence) = evidence {
-            evidence.verify(&found)?;
+        let found = match evidence {
+            Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
+            None => crate::simulate::search(
+                m,
+                *self.phase.started,
+                sim,
+                context.kind,
+                self.start,
+                &mut files,
+            ),
         }
+        .map_err(|e| settle(m, &self.limits, after_startup(m, e)))?;
         context.completed =
             matches!(found.verdict, Verdict::Passed).then_some(found.stats.traces_completed);
         m.walk.set(Some(context));

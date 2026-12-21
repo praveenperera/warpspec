@@ -92,8 +92,7 @@ fn execute(
     cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
 ) -> Result<FinalReport, Stop> {
-    let tlc = output.tlc.is_some();
-    if cpu == Cpu::Interp || (tlc && ready.needs_tlc_runtime()) {
+    if cpu == Cpu::Interp {
         output.start(Path::Interpreter);
         return ready.walk();
     }
@@ -110,6 +109,16 @@ fn execute(
             Err(Stop::Unsupported(why))
         }
     };
+    if ready.writes_behavior_files() {
+        return decline(
+            ready,
+            "compiled walks do not emit behavior trace files".into(),
+            output,
+        );
+    }
+    if ready.needs_tlc_runtime() {
+        return decline(ready, "this walk requires the interpreter for TLC runtime operations, properties or seeded draws".into(), output);
+    }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
@@ -199,5 +208,5 @@ fn execute(
             output,
         );
     }
-    ready.accept_walk(&bound, &package, claim)
+    ready.accept_walk(&bound, &package, meta.init_generated, claim)
 }

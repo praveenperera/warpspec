@@ -1529,7 +1529,7 @@ pub mod claim {
     use std::vec::Vec;
 
     /// JSON claim schema, independent of the C model table version
-    pub const VERSION: u64 = 5;
+    pub const VERSION: u64 = 6;
 
     /// Why a record cannot enter replay
     #[derive(Debug)]
@@ -3525,6 +3525,15 @@ pub mod claim {
                 w.requested.get()
             };
             let available = stats.successors().ok_or(ClaimError::Simulation)?;
+            counts(
+                stats.max_depth_reached <= w.depth.get()
+                    && stats.max_depth_reached <= stats.total_depth
+                    && stats.total_depth
+                        <= stats
+                            .completed_walks
+                            .saturating_mul(stats.max_depth_reached)
+                    && stats.total_depth <= available,
+            )?;
             let init = stats.initial;
             match &s.end {
                 WalkEnd::EmptyInit => {
@@ -3634,7 +3643,7 @@ pub mod claim {
                         | WalkEnd::EmptyInit
                         | WalkEnd::AllPrunedInit => return Err(ClaimError::Simulation),
                     };
-                    counts(needed <= available)?;
+                    counts(needed <= available - stats.total_depth)?;
                 }
             }
             Ok(ClosingTotals::Unavailable)
@@ -3932,6 +3941,8 @@ pub mod claim {
                     initial: 1,
                     generated: 2,
                     completed_walks: 0,
+                    max_depth_reached: 0,
+                    total_depth: 0,
                 },
                 end: WalkEnd::Failure {
                     path: Path {

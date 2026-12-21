@@ -2945,6 +2945,8 @@ fn search_indexed<P: Spec>(
                             initial: meta.init_generated,
                             generated: meta.init_generated,
                             completed_walks: 0,
+                            max_depth_reached: 0,
+                            total_depth: 0,
                         },
                         end: WalkEnd::Init(WalkInit::Check {
                             initial: Initial {
@@ -2968,6 +2970,8 @@ fn search_indexed<P: Spec>(
                 initial: meta.init_generated,
                 generated: meta.init_generated,
                 completed_walks: 0,
+                max_depth_reached: 0,
+                total_depth: 0,
             },
             end: WalkEnd::EmptyInit,
         }));

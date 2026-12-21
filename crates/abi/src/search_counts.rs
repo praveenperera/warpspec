@@ -317,6 +317,10 @@ pub struct WalkStats {
     pub generated: u64,
     /// Number finished before the current exit
     pub completed_walks: u64,
+    /// Largest step count among completed behaviors, or zero if none completed
+    pub max_depth_reached: u64,
+    /// Sum of step counts of completed behaviors only
+    pub total_depth: u64,
 }
 
 impl WalkStats {

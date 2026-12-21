@@ -38,6 +38,8 @@ fn walks() -> HostExit {
             initial: 2,
             generated: 11,
             completed_walks: 3,
+            max_depth_reached: 1,
+            total_depth: 3,
         },
         end: WalkEnd::Completed,
     });
