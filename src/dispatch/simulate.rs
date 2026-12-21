@@ -132,7 +132,7 @@ fn execute(
         Ok(i) => i,
         Err(e) => return decline(ready, e.to_string(), output),
     };
-    let package = match pipeline::compile(&input, opts) {
+    let mut package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
         Err(e) => {
             let reason = super::lower_decline(e)?;
@@ -148,16 +148,22 @@ fn execute(
             return decline(ready, reason.to_string(), output);
         }
     };
-    let meta = &package
-        .lir()
-        .ok_or_else(|| Stop::Fault("probe in simulation".into()))?
-        .meta;
-    if package.checks_liveness()
-        || meta.view
-        || meta.init.is_empty()
-        || !meta.init_pruned.is_empty()
-        || meta.init_stop.is_some()
-    {
+    let uses_intern = package.layout().uses_intern();
+    let (init_generated, unsupported_walk) = {
+        let meta = &package
+            .lir()
+            .ok_or_else(|| Stop::Fault("probe in simulation".into()))?
+            .meta;
+        (
+            meta.init_generated,
+            package.checks_liveness()
+                || meta.view
+                || meta.init.is_empty()
+                || !meta.init_pruned.is_empty()
+                || meta.init_stop.is_some(),
+        )
+    };
+    if unsupported_walk {
         return decline(
             ready,
             "compiled walks require safety checks and a complete initial vector without VIEW"
@@ -170,11 +176,17 @@ fn execute(
         .ok_or_else(|| Stop::Fault("foreign simulation input".into()))?;
     let request = ready.walk_request(&bound, &package)?;
     let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
-    let exit = match super::run(engine, &package, &request, cache, keyed.as_ref(), output) {
+    let mut exit = match super::run(engine, &package, &request, cache, keyed.as_ref(), output) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return decline(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
+    if !matches!(exit.claim().outcome(), SearchExit::Stopped(_)) {
+        package
+            .install_arena(exit.take_arena().as_deref())
+            .map_err(Stop::Fault)?;
+        output.handles = uses_intern;
+    }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
         let why = match super::claim_decline(engine, &stop.reason)? {
@@ -208,5 +220,5 @@ fn execute(
             output,
         );
     }
-    ready.accept_walk(&bound, &package, meta.init_generated, claim)
+    ready.accept_walk(&bound, &package, init_generated, claim)
 }
