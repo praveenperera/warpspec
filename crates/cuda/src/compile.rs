@@ -227,6 +227,7 @@ fn check_nvrtc_model(model: &Model, limit: u32) -> Result<(), CompileError> {
 enum Producer<'a> {
     Direct {
         driver: Option<(i32, i32)>,
+        opt_level: Option<u32>,
     },
     Nvrtc {
         version: &'a str,
@@ -252,11 +253,14 @@ impl Producer<'_> {
         add(name);
         add(digest);
         match self {
-            Self::Direct { driver } => {
+            Self::Direct { driver, opt_level } => {
                 add("ptx");
                 add(warpspec_ptx::SOURCES);
                 if let Some((major, minor)) = driver {
                     add(&format!("driver {major}.{minor}"));
+                }
+                if let Some(level) = opt_level {
+                    add(&format!("opt {level}"));
                 }
             }
             Self::Nvrtc {
@@ -423,11 +427,17 @@ fn direct(
     let ir_digest = warpspec_lir::wire::module_digest(lir)
         .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
 
+    let opt_level = crate::driver::ptx_opt_level().map_err(|why| {
+        CompileError::Driver(DriverError::Invalid {
+            call: "cuLinkCreate",
+            why,
+        })
+    })?;
     let driver = device
         .map(Device::compiler_version)
         .transpose()
         .map_err(CompileError::Driver)?;
-    let key = Producer::Direct { driver }.key(
+    let key = Producer::Direct { driver, opt_level }.key(
         arch,
         program,
         &meta.name,
@@ -790,8 +800,9 @@ mod tests {
     fn a_binary_belongs_to_one_compiler_target_program_and_abi() {
         let dir = tempfile::tempdir().unwrap();
         let cache = CacheDir::root(dir.path());
-        let direct = |version| Producer::Direct {
+        let direct = |version, opt_level| Producer::Direct {
             driver: Some(version),
+            opt_level,
         };
         let nvrtc = |version| Producer::Nvrtc {
             version,
@@ -802,7 +813,7 @@ mod tests {
             producer.key(arch, program, "M", "module", abi)
         };
         let current = |producer| key(producer, "sm_120", Program::Search, GENERATOR_CONTRACT_HASH);
-        let ptx = direct((13, 2));
+        let ptx = direct((13, 2), None);
         let binary = b"\x7fELFmodel";
         let path = |key: &str| dir.path().join(format!("{key}.cubin"));
         let original = current(ptx);
@@ -813,21 +824,22 @@ mod tests {
         );
         for other in [
             current(nvrtc("13.2")),
-            current(direct((13, 1))),
+            current(direct((13, 1), None)),
+            current(direct((13, 2), Some(1))),
             key(
-                direct((13, 2)),
+                direct((13, 2), None),
                 "sm_121",
                 Program::Search,
                 GENERATOR_CONTRACT_HASH,
             ),
             key(
-                direct((13, 2)),
+                direct((13, 2), None),
                 "sm_120",
                 Program::Simulate,
                 GENERATOR_CONTRACT_HASH,
             ),
             key(
-                direct((13, 2)),
+                direct((13, 2), None),
                 "sm_120",
                 Program::Search,
                 GENERATOR_CONTRACT_HASH ^ 1,
