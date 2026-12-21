@@ -2,7 +2,7 @@
 use std::cmp::Ordering;
 use warpspec_tlc_value::{Budget, Dom, Interner, Items, LookupStrategy, Value, cmp, tlc_order};
 
-const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+const B: Budget<'static> = Budget::TLC32_TEST;
 
 fn corpus(i: &Interner) -> Vec<Value> {
     let (a, b) = (i.atom("a"), i.atom("b"));

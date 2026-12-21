@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn equivalent_inputs_share_one_entry_without_merging_draws() {
-        let budget = Budget::OUTSIDE_EVAL;
+        let budget = Budget::TLC32_TEST;
         let interval = |a, b| Value::Lazy(Lazy::Interval(a, b).into());
         let listed = Value::set(vec![Value::Int(2), Value::Int(1)], budget, false).unwrap();
         let mut recorder = DrawRecorder::default();
@@ -287,7 +287,7 @@ mod tests {
         let key = |n| {
             let base = Value::Lazy(Lazy::Interval(1, n).into());
             let domain = Value::Lazy(Lazy::Subset(base).into());
-            Input::new(&domain, Budget::OUTSIDE_EVAL).unwrap()
+            Input::new(&domain, Budget::TLC32_TEST).unwrap()
         };
         let limit = LISTED_SUBSET_BASE as i64;
         assert!(matches!(&*key(limit).0, Key::Set(xs) if xs.len() == 1 << LISTED_SUBSET_BASE));

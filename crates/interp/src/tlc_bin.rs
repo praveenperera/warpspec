@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn equal_records_and_functions_keep_their_binary_and_printed_forms() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let interner = Interner::with_order(["0".to_owned()]);
         let name = interner.atom("0");
         let rec = Value::rec(vec![(name.clone(), Value::Int(1))], b).unwrap();
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn binary_values_preserve_tuple_and_interval_function_forms() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let interner = Interner::with_order(Vec::<String>::new());
         for (form, tag) in [(Dom::Tuple, TUPLE_VALUE), (Dom::Interval, FCN_RCD_VALUE)] {
             let v = Value::Seq(Items::small(vec![Value::TRUE]), form);
@@ -904,7 +904,7 @@ mod tests {
         let interner = Interner::with_order(["a", "b", "hello", "m1"].map(String::from));
         let models = vec!["m1".to_string()];
         let mv_idx = |name: &str| models.iter().position(|m| m == name).unwrap_or(0);
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
 
         let val = Value::rec(
             vec![
@@ -939,7 +939,7 @@ mod tests {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect();
         let interner = Interner::with_order(std::iter::empty::<String>());
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let got = decode(&bytes, false, &interner, &[], b).unwrap();
         let s = Value::set_sorted(Items::small(vec![Value::Int(1), Value::Int(2)]));
         let want = Value::tuple(Items::small(vec![s.clone(), s]));
@@ -955,7 +955,7 @@ mod tests {
             .map(|i| u8::from_str_radix(&recs_hex[i..i + 2], 16).unwrap())
             .collect();
         let interner = Interner::with_order(["a", "b"].map(String::from));
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let got = decode(&bytes, false, &interner, &[], b).unwrap();
         let r1 = Value::rec(
             vec![

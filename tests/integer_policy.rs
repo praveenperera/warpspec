@@ -98,7 +98,7 @@ fn unsupported(v: &Value) {
     assert_eq!(v["error"]["reason"], "unsupported", "{v}");
 }
 
-fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)) {
+fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)) -> String {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("Policy.tla"), tla).unwrap();
     fs::write(dir.path().join("Policy.cfg"), cfg).unwrap();
@@ -125,10 +125,11 @@ fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)
     }
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .current_dir(dir.path())
-        .args(["tlc", "Policy"])
+        .args(["tlc", "-tool", "Policy"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(tlc), "{tla} {cfg} {out:?}");
+    String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap()
 }
 
 fn counts(v: &Value, distinct: u64) {
@@ -200,26 +201,62 @@ fn configuration_and_unused_module_literals() {
         "9223372036854775808",
         "-9223372036854775809",
     ] {
-        check_modes(
+        let negative = n.starts_with('-');
+        let tool = each_mode(
             "---- MODULE Policy ----\nCONSTANT K\nVARIABLE x\nInit == x = K\nNext == UNCHANGED x\n====\n",
             &format!("INIT Init\nNEXT Next\nCONSTANT K = {n}\n"),
-            if n.parse::<i64>().is_ok() { 0 } else { 1 },
-            255,
-            Some((1, 255)),
-            |v| counts(v, 1),
+            if negative { 1 } else { 255 },
+            |backend, compat, v| {
+                if compat && !negative {
+                    numeral_failure(v, "cfg", n);
+                } else if compat || n.parse::<i64>().is_err() || matches!(backend, "jit" | "rustc")
+                {
+                    assert_eq!(v["exit_code"], 1, "{v}");
+                    unsupported(v);
+                    assert!(!v.to_string().contains("NumberFormatException"));
+                } else {
+                    assert_eq!(v["exit_code"], 0, "{v}");
+                    counts(v, 1);
+                }
+            },
         );
+        if negative {
+            assert!(!tool.contains("NumberFormatException"), "{tool}");
+        } else {
+            assert!(tool.contains("STARTMSG 1000:1"), "{tool}");
+            assert!(tool.contains("java.lang.NumberFormatException"), "{tool}");
+        }
     }
     for (n, exit) in [("2147483648", 0), ("9223372036854775808", 1)] {
-        run(
+        let tool = each_mode(
             &format!(
                 "---- MODULE Policy ----\nVARIABLE x\nUnused == {n}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
             ),
             "INIT Init\nNEXT Next\n",
-            exit,
             255,
-            |v| counts(v, 1),
+            |_, compat, v| {
+                if compat {
+                    numeral_failure(v, "spec", n);
+                } else {
+                    assert_eq!(v["exit_code"], exit, "{v}");
+                    if exit == 1 {
+                        unsupported(v);
+                    } else {
+                        counts(v, 1);
+                    }
+                }
+            },
         );
+        assert!(tool.contains("STARTMSG 2265:1"), "{tool}");
     }
+}
+
+fn numeral_failure(v: &Value, site: &str, n: &str) {
+    assert_eq!(v["exit_code"], 255, "{v}");
+    assert_eq!(v["result"], "error", "{v}");
+    assert_eq!(v["error"]["kind"], "number_too_big", "{v}");
+    assert_eq!(v["error"]["site"], site, "{v}");
+    assert_eq!(v["error"]["numeral"], n, "{v}");
 }
 
 #[test]
@@ -388,7 +425,7 @@ fn wide_operands_do_not_wrap() {
             ),
             "INIT Init\nNEXT Next\nCONSTANT K = -9223372036854775808\n",
             1,
-            255,
+            1,
             |_| panic!("overflow produced an answer"),
         );
     }
@@ -407,8 +444,138 @@ Next == UNCHANGED x
 ====",
         "INIT Init\nNEXT Next\nCONSTANT K = -9223372036854775808\n",
         0,
-        255,
-        Some((1, 255)),
+        1,
+        Some((1, 1)),
         |v| counts(v, 1),
+    );
+}
+
+#[test]
+fn bag_counts_and_set_sizes_use_the_selected_range() {
+    for (expr, tlc, math_stop, tlc_stop) in [
+        ("BagCardinality(<<2147483647, 1>>)", 255, "runner", "runner"),
+        (
+            "CopiesIn(1, <<2147483647>> (+) <<1>>)",
+            255,
+            "runner",
+            "runner",
+        ),
+        ("Cardinality(0..2147483647)", 75, "runner", "capacity"),
+        ("Cardinality(SUBSET (1..31))", 75, "capacity", "capacity"),
+        (
+            "Cardinality([1..31 -> BOOLEAN])",
+            75,
+            "capacity",
+            "capacity",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE Policy ----\nEXTENDS Integers, Bags, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ ({expr}) - 1 = 2147483647\n====\n"
+        );
+        each_mode(&tla, "INIT Init\nNEXT Next\n", tlc, |backend, compat, v| {
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(v["exit_code"], 1, "{expr} {v}");
+                let kind = if compat { tlc_stop } else { math_stop };
+                assert_eq!(v["error"]["kind"], kind, "{v}");
+                assert_eq!(v["result"], "stopped", "{v}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+                if kind == "runner" {
+                    unsupported(v);
+                }
+            } else if compat {
+                assert_eq!(v["exit_code"], tlc, "{expr} {v}");
+                assert_eq!(v["result"], "error", "{v}");
+                assert_eq!(
+                    v["error"]["kind"],
+                    if tlc == 255 {
+                        "int_overflow"
+                    } else {
+                        "next_evaluation"
+                    },
+                    "{v}"
+                );
+                assert_eq!(v["stats"]["generated"], 1, "{v}");
+                assert_eq!(v["stats"]["distinct"], 1, "{v}");
+                assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+            } else {
+                assert_eq!(v["exit_code"], 0, "{expr} {v}");
+                counts(v, 1);
+            }
+        });
+    }
+    for expr in [
+        "BagCardinality(<<9223372036854775807, 1>>)",
+        "CopiesIn(1, <<9223372036854775807>> (+) <<1>>)",
+        "Cardinality(0..9223372036854775807)",
+        "Cardinality(SUBSET (1..63))",
+        "Cardinality([1..63 -> BOOLEAN])",
+    ] {
+        let v = java_check("Bags, FiniteSets", expr, false, 1);
+        assert!(!v.to_string().contains("Overflow when computing"), "{v}");
+    }
+}
+
+#[test]
+fn invariant_constants_cover_pruned_initial_and_successor_states() {
+    for (init, next, length) in [(r"x \in {0, 1}", "x' = 0", 1), ("x = 0", "x' = 1", 2)] {
+        let tla = format!(
+            r"---- MODULE Policy ----
+EXTENDS Integers
+VARIABLES x, y
+Init == {init} /\ y = 0
+Next == {next} /\ UNCHANGED y
+Keep == x = 0
+Inv == IF y = 0 THEN x = 0 ELSE 2147483647 + 1 > 0
+===="
+        );
+        each_mode(
+            &tla,
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
+            12,
+            |backend, _, v| {
+                let forced = matches!(backend, "jit" | "rustc");
+                if forced && length == 1 {
+                    // forced runners cannot replay a pruned initial state
+                    assert_eq!(v["exit_code"], 1, "{backend} {v}");
+                    unsupported(v);
+                    return;
+                }
+                assert_eq!(v["exit_code"], 12, "{backend} {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{v}");
+                if forced {
+                    assert_eq!(v["cpu_backend"], backend, "{v}");
+                }
+                let trace = v["trace"].as_array().unwrap();
+                assert_eq!(trace.len(), length, "{v}");
+                assert_eq!(trace[length - 1]["pruned"], true, "{v}");
+                if length == 2 {
+                    assert_eq!(v["stats"]["distinct"], 1, "{v}");
+                    assert_eq!(v["stats"]["generated"], 2, "{v}");
+                    assert_eq!(v["stats"]["depth"], 1, "{v}");
+                    assert_eq!(trace[0]["vars"], serde_json::json!({"x":0, "y":0}), "{v}");
+                } else {
+                    assert!(v["stats"].is_null(), "{v}");
+                }
+                assert_eq!(
+                    trace[length - 1]["vars"],
+                    serde_json::json!({"x":1, "y":0}),
+                    "{v}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn negative_table_entries_follow_the_configuration_range() {
+    let tla = "---- MODULE Policy ----\nEXTENDS Integers\nCONSTANT F(_)\nVARIABLE x\nInit == x = F(-5)\nNext == UNCHANGED x\nInv == x = -5\n====\n";
+    each_mode(
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F(-5) = -5\n",
+        0,
+        |backend, _, v| {
+            assert_eq!(v["exit_code"], 0, "{backend} {v}");
+            counts(v, 1);
+        },
     );
 }

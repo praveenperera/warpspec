@@ -269,7 +269,7 @@ impl From<Stop> for Failure {
         };
         Self {
             kind,
-            message: s.message().to_owned(),
+            message: s.message().into_owned(),
         }
     }
 }

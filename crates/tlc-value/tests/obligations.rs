@@ -11,7 +11,7 @@ use warpspec_tlc_value::{
 };
 use warpspec_value::{Fault, FaultClass, TlcError};
 
-const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+const B: Budget<'static> = Budget::TLC32_TEST;
 
 thread_local! {
     static SITES: RefCell<HashMap<String, Site>> = RefCell::new(HashMap::new());

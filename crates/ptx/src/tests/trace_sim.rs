@@ -606,6 +606,31 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
     }
 }
 
+#[test]
+fn arithmetic_limit_stops_the_trace_and_search() {
+    let m = model("arithmetic_limit");
+    let it = Interp::new(&m).unwrap();
+    let p = ptx(&m);
+    for x in [0, 1] {
+        let s = [x];
+        let got = ptx_traced(&p, m.meta.words, 1, &s).unwrap();
+        assert_eq!(got, interp_traced(&m, &it, &s).unwrap());
+        if x == 0 {
+            assert_eq!(got.kept[0].1, [0]);
+        } else {
+            assert!(got.kept.is_empty());
+            assert_eq!(
+                fault_code(&p, &it, &s, got.over),
+                warpspec_abi::FaultKind::EncodingLimit.to_code()
+            );
+        }
+    }
+    let levels = ptx_search(&m, &p, 4, 0, u64::MAX);
+    assert_eq!(levels, interp_search(&m, &it, 4, false));
+    let (stats, _) = levels.last().and_then(Clone::clone).unwrap();
+    assert_eq!(stats[3], ERR_ENCODING);
+}
+
 /// abi_faults covers every `warpspec_abi::FaultKind` class (`AssertFalse`, `EvalError`,
 /// `ModuleError`, `ConstraintError`, `ActionConstraintError`, `EncodingLimit`) across both
 /// the PTX trace kernels and the LIR interpreter.

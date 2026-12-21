@@ -1793,7 +1793,7 @@ impl<'p> Machine<'p> {
             Held::Unknown => return Err(unheld(op, opts)),
             Held::Plain => {}
         }
-        match formats::txt_options(opts, &short)? {
+        match formats::txt_options(opts, &short, self.budget())? {
             Some(o) => Ok(Ok(o)),
             None => Err(Fault::unsupported(format!(
                 "{name} of the options {opts}, which TLC's Java does not read as the TXT format"

@@ -301,6 +301,7 @@ impl FrozenSemanticStore {
         &self,
         atoms: &[Atom],
         interner: &warpspec_sema::Interner,
+        integers: crate::IntegerPolicy,
     ) -> R<Vec<Value>> {
         self.cfg
             .iter()
@@ -311,7 +312,7 @@ impl FrozenSemanticStore {
                     &self.buf[range.clone()],
                     atoms,
                     interner,
-                    Budget::OUTSIDE_EVAL,
+                    Budget::outside_eval(integers),
                 )
             })
             .collect()
@@ -394,15 +395,16 @@ impl FrozenSemanticStore {
     /// admission for the encoded values it reads
     fn canonicalize<T>(
         &self,
+        integers: crate::IntegerPolicy,
         also: impl FnOnce(&dyn Fn(&[u8]) -> Result<CanonValue, AdmissionError>) -> T,
     ) -> (CanonStartup, T) {
         let interner = Interner::with_order(self.names.iter().cloned());
         let atoms: Vec<Atom> = self.names.iter().map(|n| interner.atom(n)).collect();
         let tree = Tree::new(NameTable::new(self.names.iter().map(String::as_str)));
         let admit_bytes = |bytes: &[u8]| -> Result<CanonValue, AdmissionError> {
-            let v = decode_value(bytes, &atoms, &interner, Budget::OUTSIDE_EVAL)
+            let v = decode_value(bytes, &atoms, &interner, Budget::outside_eval(integers))
                 .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))?;
-            v.to_canon(&interner, &tree, Budget::OUTSIDE_EVAL)
+            v.to_canon(&interner, &tree, Budget::outside_eval(integers))
         };
         let admit = |range: &Range<usize>| admit_bytes(&self.buf[range.clone()]);
         let cfg = self.cfg.iter().map(admit).collect();
@@ -590,9 +592,9 @@ unsafe impl StartupSource for StartupSnapshot {
             Draws::None | Draws::Other => {}
         }
         let (exprs, let_groups) = program_nodes(&self.program);
-        let (startup, thawed) = self
-            .store
-            .canonicalize(|admit| self.checks.thaw(&exprs, admit));
+        let (startup, thawed) = self.store.canonicalize(self.program.integers, |admit| {
+            self.checks.thaw(&exprs, admit)
+        });
         let (checks, actions, temporal) = thawed?;
         let permutations = self
             .permutations

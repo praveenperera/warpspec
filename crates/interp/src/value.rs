@@ -253,7 +253,7 @@ mod tests {
         let base = Value::unreduced_walk(items, false, Origin::Enum);
         let passed = Items::small(vec![Value::Int(1)]);
         assert!(!can_reuse_filter(&base, &passed));
-        let sorted = base.members(Budget::OUTSIDE_EVAL).unwrap();
+        let sorted = base.members(Budget::TLC32_TEST).unwrap();
         assert_eq!(&*sorted, &[Value::Int(1), Value::Int(2)]);
         assert!(can_reuse_filter(&base, &passed));
         let singleton = Value::unreduced_walk(passed.clone(), false, Origin::Enum);
@@ -263,7 +263,7 @@ mod tests {
         assert!(!can_reuse_filter(&union, &passed));
         let f = Value::insertion_function(
             vec![(Value::Int(2), Value::TRUE), (Value::Int(1), Value::TRUE)],
-            Budget::OUTSIDE_EVAL,
+            Budget::TLC32_TEST,
         )
         .unwrap();
         let nested = Value::tuple(Items::small(vec![f.clone()]));
@@ -272,7 +272,7 @@ mod tests {
             &base,
             &Items::small(vec![nested.clone()])
         ));
-        f.normalize_order().unwrap();
+        f.normalize_order_in(Budget::TLC32_TEST).unwrap();
         assert!(!can_reuse(&nested));
     }
 

@@ -177,7 +177,7 @@ mod tests {
     fn value_fp64_matches_tlc_fp0_exact() {
         let fp = ValueFp64::new(0).unwrap();
         let interner = Interner::with_order(["a", "b", "x", "y", "hello", "m1"].map(String::from));
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
 
         assert_eq!(
             fp.fingerprint(&Value::Int(42), b).unwrap() as i32,
@@ -243,7 +243,7 @@ mod tests {
     fn value_fp64_matches_tlc_fp3_in_every_form() {
         let fp = ValueFp64::new(3).unwrap();
         let i = Interner::with_order(["zeta", "alpha"].map(String::from));
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let low = |v: &Value| fp.fingerprint(v, b).map(|x| x as i32);
         let st = |x: &str| Value::Str(i.atom(x));
         let set = |xs: Vec<Value>| Value::set(xs, b, true).expect("a set");

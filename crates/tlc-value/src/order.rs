@@ -447,7 +447,7 @@ pub fn fields_in_tlc_order(
 ///
 /// ```
 /// use warpspec_tlc_value::{Budget, Value, order::settle};
-/// let kept = settle(Value::Int(1), Budget::OUTSIDE_EVAL).unwrap();
+/// let kept = settle(Value::Int(1), Budget::TLC32_TEST).unwrap();
 /// assert_eq!(*kept, Value::Int(1));
 /// ```
 ///
@@ -501,9 +501,9 @@ pub fn settle_listed(mut v: Value, b: Budget<'_>) -> R<Settled> {
 /// state it fingerprints: one the state holds as it is, or as a member of a set, function or held
 /// set it lists, but not one a held set was built from, which TLC walks without listing
 pub fn fingerprinted(v: &Value) {
-    let _ = v.order().map_or(Ok(()), |order| {
-        Normalizer::of(Budget::OUTSIDE_EVAL).normalize(order)
-    });
+    let _ = v
+        .order()
+        .map_or(Ok(()), |order| Normalizer::permanent().normalize(order));
     crate::val::mark_union_listed(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
@@ -516,7 +516,7 @@ pub fn fingerprinted(v: &Value) {
         Value::Lazy(l) => match &**l {
             Lazy::Held(xs, held) => {
                 crate::val::mark_union_listed(held);
-                l.list_permutations(Budget::OUTSIDE_EVAL);
+                l.mark_permutations_listed();
                 if let Value::Lazy(h) = held
                     && let Lazy::Unreduced(_, _, Origin::Filter(_, listed)) = &**h
                 {
@@ -1071,7 +1071,7 @@ mod tests {
     #[test]
     fn speculative_normalization_preserves_observable_order() {
         let journal = OrderLog::default();
-        let b = Budget::OUTSIDE_EVAL.with_order_log(&journal);
+        let b = Budget::TLC32_TEST.with_order_log(&journal);
         let names = Interner::default();
         let a = names.atom("a");
         let z = names.atom("z");
@@ -1124,7 +1124,7 @@ mod tests {
 
     #[test]
     fn settle_reaches_a_written_record_under_every_lazy_set() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let names = Interner::default();
         let (a, z) = (names.atom("a"), names.atom("z"));
         let rec = || {
@@ -1196,7 +1196,7 @@ mod tests {
 
     #[test]
     fn insertion_slots_must_be_a_permutation() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         assert_eq!(Slots::invert(&[2, 0, 1], b).unwrap().as_slice(), [1, 2, 0]);
         assert!(Slots::invert(&[1, 1], b).is_err());
         assert!(Slots::invert(&[0, 2], b).is_err());
@@ -1217,7 +1217,7 @@ mod tests {
 
     #[test]
     fn every_order_survives_the_wire() {
-        let b = Budget::OUTSIDE_EVAL;
+        let b = Budget::TLC32_TEST;
         let slots = || Slots::visiting(vec![2, 0, 1]).unwrap();
         let normalized = Order::written(slots());
         Normalizer::permanent().normalize(&normalized).unwrap();

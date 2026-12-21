@@ -13,7 +13,7 @@ use warpspec_intern::{DynVal, Handle, InternArena, NameOrder, RtError};
 use warpspec_sema::Interner;
 use warpspec_tlc_value::{Budget, Dom, Lazy, LazySet, Value, cmp, eq, member};
 
-const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+const B: Budget<'static> = Budget::TLC32_TEST;
 
 /// The reference's answer must be the core's wherever the core answers, the reference must
 /// raise TLC's error wherever the core does, and the core may decline anything else
