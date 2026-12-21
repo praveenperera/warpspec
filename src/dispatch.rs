@@ -582,3 +582,6 @@ fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
         seconds: 0.0,
     })
 }
+
+#[cfg(test)]
+mod tests;
