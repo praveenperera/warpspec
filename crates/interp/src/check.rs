@@ -34,11 +34,12 @@ use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
 use crate::finalize::{
-    Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values, finish_search,
+    Finalized, Finalizers, LassoStates, LivenessRecovery, Printer, Rows, TraceSteps, Unreplayed,
+    Values, finish_search, liveness_postconditions, recover_liveness,
 };
 use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
-use crate::live::{self, AtomFault, Plan, Recorder, ResolvedProps, ScheduleError};
+use crate::live::{self, AtomFault, Expansion, Plan, Recorder, ResolvedProps, WalkReplay};
 use crate::load::{OnFull, Program};
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendFault, SuccEntry};
@@ -393,9 +394,15 @@ enum InitReplay {
         context: Box<InitialContext>,
     },
     Live {
-        atom: String,
-        error: TlcError,
+        error: InitAtomError,
+        first: usize,
     },
+}
+
+struct InitAtomError {
+    state: u32,
+    atom: String,
+    error: TlcError,
 }
 
 /// A false check TLC reports during its second pass over Init after a temporal state
@@ -868,8 +875,9 @@ pub struct Report {
     pub draws: Draws,
     /// Additional messages from TLC's replay of an initial-state error
     pub init_diagnostic: Option<InitDiagnostic>,
-    /// Output from the diagnostic expansion after the worker trace
-    pub stack_prints: Vec<Vec<String>>,
+    /// What TLC's liveness step on the state the search stopped expanding printed, which
+    /// TLC prints after the trace and its finalizers
+    pub liveness_prints: Vec<Vec<String>>,
     /// Inputs for finalizers or the reason replay is unavailable
     pub replay_inputs: Result<crate::ReplayInputs, String>,
     /// Per-action coverage counts when `Options::coverage` was set
@@ -1172,7 +1180,6 @@ struct InitFan<'a, 'm, 'p> {
     m: &'m Machine<'p>,
     prog: &'p Program,
     limits: Limits,
-    has_live: bool,
     /// Whether the workers may evaluate the invariants: they read no `TLCGet("level")`
     check_invs: bool,
     /// When the walk reached the choice
@@ -1198,13 +1205,7 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
             return false;
         }
         if self.pool.is_none() {
-            *self.pool = ParPool::new(
-                self.m,
-                self.prog,
-                &self.limits,
-                self.m.deadline(),
-                self.has_live,
-            );
+            *self.pool = ParPool::new(self.m, self.prog, &self.limits, self.m.deadline());
             self.no_pool = self.pool.is_none();
         }
         self.pool.is_some()
@@ -2073,6 +2074,8 @@ struct Search<'m, 'p> {
     /// Whether a second search over every state checks the temporal PROPERTIES (a SYMMETRY
     /// without VIEW), so this one records no graph to run TLC's liveness step on
     live_deferred: bool,
+    /// What each phase of the check may do
+    exec: crate::uses::ExecutionPlan,
     /// What the search checks
     checks: Checks,
     /// Per-action coverage tracker (`--coverage`)
@@ -2219,7 +2222,7 @@ pub(crate) fn conclude<T>(
         under_symmetry,
         draws: m.draws.get(),
         init_diagnostic: m.init_diagnostic.take(),
-        stack_prints: m.stack_prints.take(),
+        liveness_prints: m.liveness_prints.take(),
         replay_inputs: m.take_replay_inputs(),
         coverage,
         dump,
@@ -2420,6 +2423,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         init,
         props,
         plan,
+        exec,
         mut under_symmetry,
         perms,
     } = started;
@@ -2443,11 +2447,14 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
                 under_symmetry = Some(UnderSymmetry {
                     tableau: Vec::new(),
                 });
-                (Some(Recorder::new(p, true)), None)
+                (Some(Recorder::new(p, true, exec.counters.clone())), None)
             }
         },
         Some(p) if !perms.is_empty() => (None, Some(p)),
-        p => (p.map(|p| Recorder::new(p, prog.plan.view.is_some())), None),
+        p => (
+            p.map(|p| Recorder::new(p, prog.plan.view.is_some(), exec.counters.clone())),
+            None,
+        ),
     };
     let cov = prog
         .coverage
@@ -2484,6 +2491,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         all_initial: None,
         live,
         live_deferred: unreduced.is_some(),
+        exec: exec.clone(),
         checks: Checks::All,
         cov,
         dump,
@@ -2573,18 +2581,32 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         .map_err(stop)?;
     // the temporal properties are checked once the search found every state, and nothing
     // else, as TLC checks them
-    let mut ending = s.finalizing.take().map(|f| match f.done.into_inner() {
-        Some(finalized) => Ending::Failure(finalized),
-        None => Ending::NoTrace {
-            initial: s.stats.init.map_or(s.stats.generated, |i| i.generated),
-        },
-    });
-    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
-        && let Some((property, lasso, states)) =
-            live::check(m, g, Some(&ViewReplay::new(&s))).map_err(stop)?
-    {
-        verdict = Verdict::LivenessViolated { property, lasso };
-        ending = ending.map(|_| Ending::Lasso(states));
+    let finalizing = s.finalizing.take();
+    let mut ending = finalizing
+        .as_ref()
+        .map(|f| match f.done.borrow_mut().take() {
+            Some(finalized) => Ending::Failure(finalized),
+            None => Ending::NoTrace {
+                initial: s.stats.init.map_or(s.stats.generated, |i| i.generated),
+            },
+        });
+    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live) {
+        let rp = ViewReplay::new(&s);
+        if let Some(found) =
+            live::check(m, g, Some(&rp), live::Recovery::Rerun(&s.exec)).map_err(stop)?
+        {
+            // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
+            // finalized here, while the search that replays it is still held
+            let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
+            let finalized = found
+                .print(m, g, &rp, finalizers, s.stop_counts())
+                .map_err(stop)?;
+            let live::Violation {
+                property, lasso, ..
+            } = found;
+            verdict = Verdict::LivenessViolated { property, lasso };
+            ending = finalized.map(Ending::Failure);
+        }
     }
     if let Some(a) = &s.replay {
         require(a.verified.get()).map_err(stop)?;
@@ -2594,7 +2616,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
         && let Some((property, lasso, states)) =
-            unreduced_liveness(m, prog, &props, init, plan, limits, start)?
+            unreduced_liveness(m, &props, init, plan, exec, limits, start)?
     {
         verdict = Verdict::LivenessViolated { property, lasso };
         ending = ending.map(|_| Ending::Lasso(states));
@@ -2619,13 +2641,14 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
 /// the states a second time, and the counts stay the first search's, as TLC's are
 fn unreduced_liveness<'p>(
     m: &Machine<'p>,
-    prog: &'p Program,
     props: &ResolvedProps<'p>,
     init: &'p Expr,
     plan: Plan<'p>,
+    exec: crate::uses::ExecutionPlan,
     limits: Limits,
     start: Instant,
 ) -> Result<Option<(String, Lasso, LassoStates)>, Stop> {
+    let prog = m.prog;
     let mut s = Search {
         init_rng: m.rng_state(),
         m,
@@ -2644,8 +2667,9 @@ fn unreduced_liveness<'p>(
         past_slots: false,
         since_measured: 0,
         all_initial: None,
-        live: Some(Recorder::new(plan, false)),
+        live: Some(Recorder::new(plan, false, exec.counters.clone())),
         live_deferred: false,
+        exec,
         checks: Checks::Temporal,
         cov: None,
         dump: None,
@@ -2682,7 +2706,10 @@ fn unreduced_liveness<'p>(
         )));
     }
     let g = s.live.as_ref().expect("the search records the graph");
-    live::check(m, g, None).map_err(stop)
+    // with no replay the graph keeps no lasso walk to recover, and the check refuses a
+    // lasso whose recovery could print or write a register
+    let found = live::check(m, g, None, live::Recovery::Rerun(&s.exec)).map_err(stop)?;
+    Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
 /// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
@@ -3257,19 +3284,6 @@ impl Failure {
     }
 }
 
-/// What TLC's liveness step (`LiveCheck.addNextState`) on a state it expanded raises
-enum LiveStep {
-    /// No atom it may evaluate raises
-    Quiet,
-    /// An atom it evaluates whatever the others give raises, the first tier 0 met, and no
-    /// error it may raise first exits apart
-    Raised {
-        atom: String,
-        error: TlcError,
-        stacked: bool,
-    },
-}
-
 /// Computing the successors of kept state `from` failed
 struct Broken {
     from: u32,
@@ -3306,7 +3320,7 @@ enum Initial {
     Unprintable(String),
     /// An error evaluating a temporal PROPERTY's tableau state predicate on this initial state
     /// (`LiveCheck.addInitState`), which triggers TLC's second pass over Init
-    LiveError { atom: String, error: TlcError },
+    LiveError(InitAtomError),
 }
 
 impl Initial {
@@ -3353,6 +3367,26 @@ impl<'m, 'p> Search<'m, 'p> {
             )),
         };
         Ok((key, dk.state))
+    }
+
+    /// The kept state `t`, at TLC level `level`, is by its key, or None where the search
+    /// kept none with its key
+    fn kept_id(&self, t: &List<Value>, level: u64) -> R<Option<u32>> {
+        let held = State::Built(t);
+        let derived = self.derived_key(held, level)?;
+        let effective = match &derived.state {
+            Some(built) => State::Built(built),
+            None => held,
+        };
+        let hash = derived.hash(held);
+        let (nodes, seen) = (&self.nodes, &self.seen);
+        let found = match &derived.key {
+            Some(k) => seen.table.find(hash, |&j| seen.keys[j as usize] == **k),
+            None => seen
+                .table
+                .find(hash, |&j| effective.same_as(&nodes[j as usize].state)),
+        };
+        Ok(found.copied())
     }
 
     /// Keeps state `t` at TLC level `level`, keyed by `derived` ([`Self::derived_key`]),
@@ -3797,6 +3831,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.hir.vars.len()];
+        let before = m.prints.borrow().len();
         let mut replay_check = None;
         m.level.set(0);
         // Init's first choice may be walked on the workers, its states taken here in order;
@@ -3810,12 +3845,11 @@ impl<'m, 'p> Search<'m, 'p> {
             && self.cov.is_none()
             && self.dump.is_none()
             && self.cont.is_none()
-            && par::can_parallelize(self.prog, &self.limits, self.live.is_some()))
+            && par::can_parallelize(self.prog, &self.limits, self.live.as_ref()))
         .then(|| InitFan {
             m,
             prog,
             limits: self.limits.clone(),
-            has_live: self.live.is_some(),
             check_invs: !par::inv_uses_level(prog),
             started: None,
             pool: &mut init_pool,
@@ -3830,7 +3864,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut unprintable: Option<String> = None;
         // an error evaluating a temporal PROPERTY's tableau state predicate during Init
         // (`LiveCheck.addInitState`), which triggers TLC's second pass over Init
-        let mut live_init_err: Option<(String, TlcError)> = None;
+        let mut live_init_err = None;
         // past an error checking an initial state whose totals may count every initial
         // state, Init's states counted so far, which are only counted from there
         let mut past: Option<u64> = None;
@@ -3899,8 +3933,8 @@ impl<'m, 'p> Search<'m, 'p> {
                         this.m.level.set(0);
                         return Ok(false);
                     }
-                    Initial::LiveError { atom, error } => {
-                        *live_init_err = Some((atom, error));
+                    Initial::LiveError(error) => {
+                        *live_init_err = Some(error);
                         this.m.level.set(0);
                         return Ok(false);
                     }
@@ -4059,8 +4093,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 None,
             ));
         }
-        if let Some((atom, error)) = live_init_err {
-            return self.replay_init(InitReplay::Live { atom, error }, &mut level);
+        if let Some(error) = live_init_err {
+            return self.replay_init(
+                InitReplay::Live {
+                    error,
+                    first: before,
+                },
+                &mut level,
+            );
         }
         if let Some((message, raised)) = checking {
             if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
@@ -4152,11 +4192,7 @@ impl<'m, 'p> Search<'m, 'p> {
             && self.cov.is_none()
             && self.dump.is_none()
             && self.cont.is_none()
-            && !self
-                .live
-                .as_ref()
-                .is_some_and(Recorder::has_safety_temporal)
-            && par::can_parallelize(self.prog, &self.limits, self.live.is_some());
+            && par::can_parallelize(self.prog, &self.limits, self.live.as_ref());
         let check_invs_on_kept = self.prog.plan.view.is_none()
             && self.perms.is_empty()
             && !par::inv_uses_level(self.prog);
@@ -4171,13 +4207,7 @@ impl<'m, 'p> Search<'m, 'p> {
 
             let use_par = par_eligible && level.len() >= par::PAR_THRESHOLD;
             if use_par && pool.is_none() {
-                pool = ParPool::new(
-                    self.m,
-                    self.prog,
-                    &self.limits,
-                    self.m.deadline(),
-                    self.live.is_some(),
-                );
+                pool = ParPool::new(self.m, self.prog, &self.limits, self.m.deadline());
                 if pool.is_none() {
                     par_eligible = false;
                 }
@@ -4254,7 +4284,6 @@ impl<'m, 'p> Search<'m, 'p> {
     ) -> R<Option<(Verdict, Option<Trace>)>> {
         let mut found: Option<Failure> = None;
         let parent_start = self.nodes.len();
-        let next_level_start = next_level.len();
         let s = self.nodes[i as usize].state.clone();
         if self.prog.uses_trace {
             let prefix = self.trace_records(i)?;
@@ -4363,9 +4392,7 @@ impl<'m, 'p> Search<'m, 'p> {
             // TLC's -continue stops at that deadlock, after the error
             let deadlock_after = self.cont.is_some() && then_deadlocked;
             let decision = self.recover_failure(&broken, count == 0)?;
-            let steps = self.stopped_steps(&s, None);
-            let replay =
-                self.liveness_replay(&broken, &s, &steps, &next_level[next_level_start..])?;
+            let replay = self.liveness_replay(&broken, i)?;
             let replay = self.replay(
                 i,
                 at as u64,
@@ -4414,8 +4441,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Some(f) = found {
             let decision = self.recover_failure(&f, count == 0)?;
-            let steps = self.stopped_steps(&s, f.kept());
-            let stack = self.liveness_replay(&f, &s, &steps, &next_level[next_level_start..])?;
+            let stack = self.liveness_replay(&f, i)?;
             let replay = self.replay(
                 i,
                 at as u64,
@@ -4525,237 +4551,205 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Some(w) = &mut self.dump {
                     w.stop();
                 }
-                return self.failed(Failure::Deadlock(i)).map(Some);
+                let f = Failure::Deadlock(i);
+                let decision = self.recover_failure(&f, false)?;
+                let replay = self.liveness_replay(&f, i)?;
+                return self.failed_after(f, (replay, None), decision).map(Some);
             }
         }
-        // Match TLC (`ModelChecker.doNext` -> `LiveCheck.addNextState`): after every successor
-        // passes safety and deadlock checks:
-        // 1. Admit newly discovered successors into the recorder (no atoms yet).
-        // 2. Evaluate outgoing step atoms (`oos.checkAction`), including stutter.
-        // 3. Evaluate parent `i`'s source-state atoms (`oos.checkState` + fairness `ENABLED`).
-        // 4. Evaluate newly discovered successors' tableau atoms (`TableauLiveChecker`).
-        // 5. Advance safety-temporal accepting-sink trackers (exit 12 + finite trace).
-        if let Some(g) = &mut self.live {
-            let new_succs = &next_level[next_level_start..];
-            for &id in new_succs {
-                g.admit_state(self.m, id, &self.nodes[id as usize].state, false)?;
+        let expansion = self.liveness_step(i)?;
+        match expansion {
+            Expansion::Complete => {}
+            Expansion::AtomFault { atom, fault } => {
+                if self.cont.is_some() {
+                    return Err(Fault::unsupported(
+                        "a liveness error during continued search",
+                    ));
+                }
+                let error = TlcError::of(fault.fault()).ok_or_else(|| fault.fault().clone())?;
+                if let Some(w) = &mut self.dump {
+                    w.stop();
+                }
+                let f = Failure::Liveness {
+                    from: i,
+                    atom,
+                    error,
+                    stacked: matches!(fault, AtomFault::Raised(_)),
+                };
+                let decision = self.recover_failure(&f, false)?;
+                // TLC expands the state again after the trace only to rebuild a call stack, so
+                // what that diagnostic expansion prints is not part of the answer, and the check
+                // does not repeat it where it can fail where the search did not
+                self.exec
+                    .diagnostic_expansion()
+                    .map_err(|r| Fault::unsupported(r.to_string()))?;
+                return self
+                    .failed_after(f, (Replay::Quiet, None), decision)
+                    .map(Some);
             }
-            let safety_hit = if g.use_tlc_schedule() {
-                let from_level = self.nodes[i as usize].level;
-                match g.expanded_schedule(self.m, i, from_level) {
-                    Ok(hit) => hit,
-                    Err(ScheduleError::Atom(e)) => {
-                        let fresh = next_level[next_level_start..].to_vec();
-                        return self.liveness_failed(i, &s, &fresh, e).map(Some);
-                    }
-                    Err(ScheduleError::Refuse(e)) => return Err(e),
-                }
-            } else if g.has_safety_temporal() {
-                g.expanded_with_safety(self.m, i, new_succs)?
-            } else {
-                let res = g
-                    .expanded(self.m, i)
-                    .and_then(|()| g.eval_source_state(self.m, i))
-                    .and_then(|()| {
-                        new_succs
-                            .iter()
-                            .try_for_each(|&id| g.eval_tableau_state(self.m, id))
-                    });
-                if let Err(e) = res {
-                    let fresh = next_level[next_level_start..].to_vec();
-                    return self.liveness_failed(i, &s, &fresh, e).map(Some);
-                }
-                None
-            };
-            if let Some((property, trace_ids)) = safety_hit {
-                let mut steps: Vec<Step> = Vec::with_capacity(trace_ids.len());
-                for (pos, &sid) in trace_ids.iter().enumerate() {
-                    let lbl = if pos == 0 {
-                        None
-                    } else {
-                        let prev = trace_ids[pos - 1];
-                        g.edge_between(prev, sid)
-                            .and_then(|e| g.labels[e].clone())
-                            .or_else(|| self.nodes[sid as usize].action.clone())
-                    };
-                    steps.push((self.nodes[sid as usize].state.clone(), lbl, false, None));
-                }
-                // the tableau path can revisit a state, so the BFS parent chain cannot
-                // recover this counterexample
-                let recovered =
-                    self.recovered(&steps, TraceFailure::Liveness, CheckEnd::Answered)?;
-                let mut trace = self.render(
-                    &steps,
-                    Head::Property(PropertyKind::SafetyTemporal, &property),
-                )?;
-                trace.recovery = Some(recovered);
-                return Ok(Some((
-                    Verdict::PropertyViolated {
-                        kind: PropertyKind::SafetyTemporal,
-                        property,
-                    },
-                    Some(trace),
-                )));
+            Expansion::SafetyHit { property, trace } => {
+                return self.safety_temporal(property, &trace).map(Some);
             }
         }
         self.within_limits()?;
         Ok(None)
     }
 
-    /// The kept successors of `s`, whose expansion the search stopped, that TLC's liveness
-    /// step reads (`Worker.isSeenState` puts each in the state's `SetOfStates` before its
-    /// checks): the graph's steps so far, the new one `failed_on` that failed its checks,
-    /// and the stuttering step. Under a VIEW each is the state the step reached
-    fn stopped_steps(&self, s: &List<Value>, failed_on: Option<u32>) -> Vec<List<Value>> {
-        let Some(g) = &self.live else {
-            return Vec::new();
+    /// TLC's report of a safety part of temporal `property` that the graph's trace `path`
+    /// violates: its liveness checker prints the trace as it prints a lasso with no stem,
+    /// recovering the states by running Init and Next again between the ALIAS rows, names the
+    /// property, then runs the POSTCONDITIONs, with no worker walk of the counterexample
+    fn safety_temporal(&mut self, property: String, path: &[u32]) -> R<(Verdict, Option<Trace>)> {
+        if let Some(w) = &mut self.dump {
+            w.stop();
+        }
+        let m = self.m;
+        let Some(g) = self.live.as_ref() else {
+            return Err(Fault::unsupported(
+                "a safety-temporal violation with no liveness graph",
+            ));
         };
-        let mut steps: Vec<List<Value>> = g
-            .pending_steps()
-            .into_iter()
-            .map(|(to, reached)| reached.unwrap_or_else(|| self.nodes[to as usize].state.clone()))
-            .collect();
-        steps.extend(failed_on.map(|id| self.nodes[id as usize].state.clone()));
-        steps.push(s.clone());
-        steps
+        // TLC evaluates the properties again on the trace to name the violated one, which the
+        // interpreter does not repeat
+        self.exec
+            .property_naming()
+            .map_err(|r| Fault::unsupported(r.to_string()))?;
+        // the trace is the search's own path, so Init and Next run again along it whatever
+        // order the graph evaluated its atoms in; a graph of views recovers its concrete
+        // states without repeating what they print
+        let replayed = !g.view;
+        if !replayed {
+            self.exec
+                .unwalked_recovery()
+                .map_err(|r| Fault::unsupported(r.to_string()))?;
+        }
+        let steps = if g.view {
+            ViewReplay::new(self).safety_path(path)?
+        } else {
+            let mut steps = Vec::with_capacity(path.len());
+            for (pos, &sid) in path.iter().enumerate() {
+                let node = &self.nodes[sid as usize];
+                let label = if pos == 0 {
+                    None
+                } else {
+                    g.edge_between(path[pos - 1], sid)
+                        .and_then(|e| g.labels[e].clone())
+                        .or_else(|| node.action.clone())
+                };
+                steps.push((node.state.clone(), label, false, None));
+            }
+            steps
+        };
+        let states: Vec<List<Value>> = steps.iter().map(|step| step.0.clone()).collect();
+        let finalizing = self
+            .finalizing
+            .as_ref()
+            .filter(|f| f.done.borrow().is_none());
+        let fin = finalizing.map(|f| &f.finalizers);
+        let lasso = finalization::Lasso::safety_prefix(
+            states.len(),
+            liveness_postconditions(fin, CheckEnd::Answered),
+        )
+        .ok_or_else(|| Fault::unsupported("an empty safety-temporal trace"))?;
+        let rp = ViewReplay::new(self);
+        let mut walked;
+        let recovery: &mut dyn LivenessRecovery = if replayed {
+            walked = WalkReplay::safety(m, g, &rp, path);
+            &mut walked
+        } else {
+            &mut Unreplayed
+        };
+        let counts = self.stop_counts();
+        match finalizing {
+            Some(f) => {
+                let finalized = f
+                    .finalizers
+                    .print_liveness(m, lasso, &states, counts, recovery)?;
+                *f.done.borrow_mut() = Some(finalized);
+            }
+            None => recover_liveness(lasso, &states, recovery)?,
+        }
+        let kind = PropertyKind::SafetyTemporal;
+        let trace = self.render(&steps, Head::Property(kind, &property))?;
+        Ok((Verdict::PropertyViolated { kind, property }, Some(trace)))
     }
 
-    /// [`LiveStep`] of TLC's liveness step on `s`, expanded into the kept successors `steps`,
-    /// seen or new, with the stuttering step among them, of which `fresh` are new. Tier 0
-    /// evaluates every atom TLC may evaluate there, so it refuses an error TLC may never
-    /// reach (one only a tableau atom on a new successor raises, which TLC evaluates only
-    /// where its node's literals before it hold) and errors TLC exits apart for, as a false
-    /// Assert's, that it may raise in either order. `after_stop` is a step after an error
-    /// stopped the expansion, where what matters is whether TLC's retry under `CallStackTool`
-    /// finds a call stack: a value that is not a Boolean leaves none, so TLC's replay stands
-    fn live_step(
-        &mut self,
-        s: &List<Value>,
-        steps: &[List<Value>],
-        fresh: &[u32],
-        after_stop: bool,
-    ) -> R<LiveStep> {
-        let Some(g) = &mut self.live else {
-            return Ok(LiveStep::Quiet);
+    /// TLC's liveness step on expanded state `from`, with the search to run Next again where
+    /// the step revisits a state
+    fn liveness_step(&mut self, from: u32) -> R<Expansion> {
+        let Some(mut g) = self.live.take() else {
+            return Ok(Expansion::Complete);
         };
-        let fresh: Vec<List<Value>> = fresh
-            .iter()
-            .map(|&id| self.nodes[id as usize].state.clone())
-            .collect();
-        let faults = g.step_faults(self.m, s, steps, &fresh, after_stop);
-        // each fault's atom, its class, and whether it leaves TLC a call stack
-        let classed = |v: &[(String, AtomFault)]| -> R<Vec<(String, TlcError, bool)>> {
-            v.iter()
-                .map(|(atom, f)| {
-                    let stacked = matches!(f, AtomFault::Raised(_));
-                    TlcError::of(f.fault())
-                        .map(|r| (atom.clone(), r, stacked))
-                        .ok_or_else(|| f.fault().clone())
-                })
-                .collect()
-        };
-        let certain = classed(&faults.certain)?;
-        let conditional = classed(&faults.conditional)?;
-        let mut all = certain.iter().chain(&conditional);
-        if after_stop && all.clone().all(|(_, _, stacked)| !stacked) {
-            return Ok(LiveStep::Quiet);
-        }
-        let Some((atom, raised, stacked)) = certain.first().cloned() else {
-            return match faults.conditional.first() {
-                None => Ok(LiveStep::Quiet),
-                Some((atom, f)) => Err(Fault::unsupported(format!(
-                    "an error evaluating the liveness atom {atom} on a new successor, which \
-                     TLC raises only where its tableau node's literals before it hold: {}",
-                    f.fault().message()
-                ))),
-            };
-        };
-        if after_stop && let Some((other, ..)) = all.clone().find(|(.., st)| *st != stacked) {
-            return Err(Fault::unsupported(format!(
-                "errors evaluating the liveness atoms {atom} and {other} after the stop, of \
-                 which TLC's retry finds a call stack for one only, and which it meets first \
-                 is not known"
-            )));
-        }
-        let assert = matches!(raised, TlcError::Assert(_));
-        if let Some((other, ..)) = all.find(|(_, r, _)| matches!(r, TlcError::Assert(_)) != assert)
-        {
-            return Err(Fault::unsupported(format!(
-                "errors evaluating the liveness atoms {atom} and {other}, which TLC exits \
-                 apart for and may raise in either order"
-            )));
-        }
-        Ok(LiveStep::Raised {
-            atom,
-            error: raised,
-            stacked,
-        })
+        let level = self.nodes[from as usize].level;
+        let result = g.expanded_schedule(self.m, from, level, &mut Revisit::new(self));
+        self.live = Some(g);
+        result
     }
 
-    /// What TLC's liveness step on `s`, whose expansion stopped at `f`, leaves of its replay
-    /// of `s` ([`KeepCallStack`]): [`Replay::Skipped`] where TLC records `f` with
-    /// `keepCallStack` set and the step raises, else [`Replay::Quiet`], the replay to run.
-    /// `steps` and `fresh` are as [`Self::live_step`] reads them. `-continue` is left as it was
-    fn liveness_replay(
-        &mut self,
-        f: &Failure,
-        s: &List<Value>,
-        steps: &[List<Value>],
-        fresh: &[u32],
-    ) -> R<Replay> {
-        if self.cont.is_some() || !f.keeps_call_stack() {
-            return Ok(Replay::Quiet);
-        }
+    /// TLC's liveness step on kept state `from` after failure `f` stopped its expansion:
+    /// `Worker.run` calls `doNextCheckLiveness` after every stop, a false invariant, a
+    /// deadlock or a violated `[][A]_v` too, on the successors generated so far and the
+    /// stutter, so its prints and writes follow the trace. Only a liveness retry with a call
+    /// stack suppresses the earlier failure's replay. After a failure that keeps no call
+    /// stack, that retry prints a Java call stack, a diagnostic the answer leaves out, and
+    /// evaluates the temporal PROPERTIES again, which the plan must show changes nothing
+    fn liveness_replay(&mut self, f: &Failure, from: u32) -> R<Replay> {
+        let keeps = match f {
+            // the liveness step raised the failure itself
+            Failure::Liveness { .. } => return Ok(Replay::Quiet),
+            _ if self.cont.is_some() => return Ok(Replay::Quiet),
+            f => f.keeps_call_stack(),
+        };
         if self.live.is_none() {
+            // the second search over every state evaluates no liveness step on this one, so
+            // whether TLC's step there raises, prints or writes is unknown after any stop
             if self.live_deferred {
                 return Err(Fault::unsupported(
-                    "an error that stops the search by orbits under the SYMMETRY, after which \
-                     TLC's liveness step on the stopped state may raise and set its exit; the \
-                     interpreter checks the temporal PROPERTIES by a second search over every \
-                     state, so it does not run that step"
-                        .to_string(),
+                    "the liveness step after a stop under SYMMETRY needs the reduced graph",
                 ));
             }
             return Ok(Replay::Quiet);
         }
-        Ok(match self.live_step(s, steps, fresh, true)? {
-            LiveStep::Quiet => Replay::Quiet,
-            LiveStep::Raised { .. } => Replay::Skipped,
-        })
-    }
-
-    /// The verdict where an atom of TLC's liveness step on kept state `i` (`s`), whose new
-    /// successors are `fresh`, failed to evaluate with `e` as the search ran the step: TLC's
-    /// error where it raises one for certain, else `e`, the interpreter's refusal
-    fn liveness_failed(
-        &mut self,
-        i: u32,
-        s: &List<Value>,
-        fresh: &[u32],
-        e: Fault,
-    ) -> R<(Verdict, Option<Trace>)> {
-        if self.cont.is_some() {
-            return Err(e);
-        }
-        let steps = self.stopped_steps(s, None);
-        match self.live_step(s, &steps, fresh, false)? {
-            LiveStep::Raised {
-                atom,
-                error,
-                stacked,
+        let m = self.m;
+        let before = m.prints.borrow().len();
+        let expanded = self.liveness_step(from)?;
+        // TLC prints them after the trace and its finalizers, before the call-stack replay
+        m.liveness_prints
+            .replace(m.prints.borrow_mut().split_off(before));
+        Ok(match expanded {
+            Expansion::AtomFault {
+                fault: AtomFault::Raised(_),
+                ..
+            } if keeps => Replay::Skipped,
+            // TLC prints the call stack of a retry of the step after the trace, which words a
+            // diagnostic only, and keeps the first failure's exit; the retry evaluates the
+            // temporal PROPERTIES again, which changes nothing where they do nothing observable
+            Expansion::AtomFault {
+                fault: AtomFault::Raised(_),
+                ..
+            } if !self.exec.temporal.observable() => Replay::Quiet,
+            Expansion::AtomFault {
+                fault: AtomFault::Raised(_),
+                ..
             } => {
-                if let Some(w) = &mut self.dump {
-                    w.stop();
-                }
-                self.failed(Failure::Liveness {
-                    from: i,
-                    atom,
-                    error,
-                    stacked,
-                })
+                return Err(Fault::unsupported(
+                    "a liveness atom raising after the search stopped, where TLC's retry of \
+                     the step evaluates temporal PROPERTIES that print or write again",
+                ));
             }
-            LiveStep::Quiet => Err(e),
-        }
+            // TLC reports the violation as a second error after the first one's trace
+            Expansion::SafetyHit { .. } => {
+                return Err(Fault::unsupported(
+                    "a safety-temporal violation the liveness step met after the search \
+                     stopped, which TLC reports as a second error",
+                ));
+            }
+            Expansion::Complete
+            | Expansion::AtomFault {
+                fault: AtomFault::AfterEval(_),
+                ..
+            } => Replay::Quiet,
+        })
     }
 
     /// Expands `level[win_start..win_end]` in parallel on `pool` and commits results in exact
@@ -4776,7 +4770,6 @@ impl<'m, 'p> Search<'m, 'p> {
         let base_ranked = pool.base_ranked;
         let atoms = &pool.base_atoms;
         let vars = self.prog.hir.vars.len();
-        let has_live = self.live.is_some();
         let mut fresh_parent = false;
         let mut parents_buf = Vec::with_capacity((win_end - win_start) * 64);
         let mut parent_ranges = Vec::with_capacity(win_end - win_start);
@@ -4793,13 +4786,8 @@ impl<'m, 'p> Search<'m, 'p> {
             return Ok(ParStep::FallbackSeq);
         }
 
-        let mut results = pool.expand_window(
-            parents_buf,
-            parent_ranges,
-            depth,
-            check_invs_on_kept,
-            has_live,
-        )?;
+        let mut results =
+            pool.expand_window(parents_buf, parent_ranges, depth, check_invs_on_kept)?;
 
         for r in results.iter().flatten() {
             if r.interned_fresh {
@@ -5050,25 +5038,12 @@ impl<'m, 'p> Search<'m, 'p> {
 
         // Phase B: deterministic commit in exact 1-worker parent/successor order.
         // Seen duplicates are matched directly against `self.seen` with zero deserialization!
-        let mut live_new_ids: Vec<u32> = Vec::new();
-        let mut live_states_buf: Vec<u8> = Vec::new();
-        let mut live_state_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut live_fresh = false;
-        let mut completed_live_new = 0usize;
-        let mut completed_live_buf = 0usize;
-        let mut completed_live_fresh = false;
-        type LiveEdge = (u32, Option<Label>, Option<Result<Vec<u64>, SendFault>>);
-        let mut live_parents: Vec<(u32, std::ops::Range<usize>, Vec<LiveEdge>)> = Vec::new();
         enum EarlyStop {
             Failure(Box<Failure>, u32),
             Fault(Fault),
         }
         let mut early_stop: Option<EarlyStop> = None;
         let budget = self.m.budget();
-        // the parent being committed: where its new states start, and its steps so far, which
-        // TLC's liveness step reads where the window stops at it
-        let mut parent_live_new_start = 0usize;
-        let mut parent_pending: Vec<LiveEdge> = Vec::new();
 
         // close the previous parent at the next boundary, including an early stop
         let mut parent_start = None;
@@ -5084,8 +5059,6 @@ impl<'m, 'p> Search<'m, 'p> {
             let pbuf = &pr.buf;
             let parent_state = self.nodes[i as usize].state.clone();
             let mut committed_count = 0u64;
-            parent_live_new_start = live_new_ids.len();
-            parent_pending.clear();
 
             for (ei, entry) in pr.entries.into_iter().enumerate() {
                 committed_count += 1;
@@ -5137,7 +5110,6 @@ impl<'m, 'p> Search<'m, 'p> {
                         action,
                         inv_breach,
                         act_prop,
-                        ebits,
                     } => {
                         let s_wire = &pbuf[state_r.clone()];
                         // Zero-allocation probe against `self.seen` first!
@@ -5195,8 +5167,8 @@ impl<'m, 'p> Search<'m, 'p> {
                             break 'commit;
                         }
 
-                        let (went_id, is_new, to) = if let Some(j) = found_seen {
-                            (None, false, j)
+                        let went_id = if found_seen.is_some() {
+                            None
                         } else {
                             // Only decode & recursively pool-intern newly discovered states!
                             let gate = &self.m.memory;
@@ -5261,10 +5233,10 @@ impl<'m, 'p> Search<'m, 'p> {
                             let Seen { table, keys } = seen;
                             table.insert_unique(hash, id, |&j| Seen::hash_of(keys, nodes, j));
                             next_level.push_within_capacity(id);
-                            (Some(id), true, id)
+                            Some(id)
                         };
 
-                        let breach_opt = if !is_new {
+                        let breach_opt = if went_id.is_none() {
                             None
                         } else if check_invs_on_kept {
                             inv_breach
@@ -5367,49 +5339,6 @@ impl<'m, 'p> Search<'m, 'p> {
                                 }
                                 early_stop = Some(EarlyStop::Fault(self.apply_send_fault(sf)));
                                 break 'commit;
-                            }
-                        }
-                        if has_live {
-                            if let Some(id) = went_id {
-                                let r = par::materialize_wire_state(
-                                    s_wire,
-                                    &parent_state,
-                                    vars,
-                                    base_ranked,
-                                    &mut live_fresh,
-                                    &mut live_states_buf,
-                                );
-                                live_new_ids.push(id);
-                                live_state_ranges.push(r);
-                            }
-                            if let Some(bits_res) = ebits {
-                                // Serial liveness evaluates step atoms on the RETAINED target
-                                // state (`self.nodes[to].state`), not a generated duplicate whose
-                                // domain form (`Dom`) may differ; defer recomputation to the
-                                // per-parent flush if `to` was Seen and non-identical.
-                                let deferred_bits = if !is_new
-                                    && let Some(g) = &self.live
-                                    && !g.plan.used_step.is_empty()
-                                    && !par::wire_identical_state(
-                                        s_wire,
-                                        &parent_state,
-                                        &self.nodes[to as usize].state,
-                                        atoms,
-                                        &self.prog.interner,
-                                        budget,
-                                    )? {
-                                    None
-                                } else {
-                                    Some(bits_res)
-                                };
-                                let lbl = par::decode_label(
-                                    pbuf,
-                                    &action,
-                                    atoms,
-                                    &self.prog.interner,
-                                    budget,
-                                )?;
-                                parent_pending.push((to, Some(lbl), deferred_bits));
                             }
                         }
                         self.within_limits()?;
@@ -5562,131 +5491,20 @@ impl<'m, 'p> Search<'m, 'p> {
                 early_stop = Some(EarlyStop::Failure(Box::new(Failure::Deadlock(i)), i));
                 break 'commit;
             }
-            if has_live {
-                let live_new_range = parent_live_new_start..live_new_ids.len();
-                let stutter_bits = pr
-                    .stutter_ebits
-                    .expect("stutter ebits computed when live enabled");
-                parent_pending.push((i, None, Some(stutter_bits)));
-                parent_pending.sort_by_key(|&(t, ..)| t);
-                parent_pending.dedup_by_key(|&mut (t, ..)| t);
-                live_parents.push((i, live_new_range, std::mem::take(&mut parent_pending)));
-                completed_live_new = live_new_ids.len();
-                completed_live_buf = live_states_buf.len();
-                completed_live_fresh = live_fresh;
-            }
             self.within_limits()?;
         }
 
         if let Some(start) = parent_start {
             self.record_outdegree(start);
         }
-
-        // Discard any new-state liveness work staged for a parent that stopped early, then
-        // flush completed parents in ascending parent order matching TLC (`LiveCheck.addNextState`):
-        // 1. Outgoing step atoms (`oos.checkAction`), including deferred Seen recomputation.
-        // 2. Parent's source-state atoms (`oos.checkState` + fairness `ENABLED`).
-        // 3. Parent's newly discovered successors' tableau atoms (`TableauLiveChecker`).
-        let stopped_fresh = live_new_ids
-            .get(parent_live_new_start..)
-            .map(<[u32]>::to_vec)
-            .unwrap_or_default();
-        let stopped_targets: Vec<u32> = parent_pending.iter().map(|&(to, ..)| to).collect();
-        if has_live {
-            live_new_ids.truncate(completed_live_new);
-            live_state_ranges.truncate(completed_live_new);
-            live_states_buf.truncate(completed_live_buf);
-            live_fresh = completed_live_fresh;
-        }
-        if has_live && !live_parents.is_empty() {
-            let (has_source, has_tableau) = self.live.as_ref().map_or((false, false), |g| {
-                (
-                    !g.plan.source_atoms.is_empty(),
-                    !g.plan.tableau_atoms.is_empty(),
-                )
-            });
-            let mut par_tableau_bits = if has_tableau && !live_new_ids.is_empty() && !live_fresh {
-                let res = pool.eval_live_states(
-                    live_states_buf,
-                    live_state_ranges,
-                    par::LiveAtomSet::Tableau,
-                )?;
-                (!res.interned_fresh).then_some(res.state_bits)
-            } else {
-                None
-            };
-            for (from, new_range, edges) in live_parents {
-                // Admit newly kept successors first (zeroed sbits, no atoms evaluated yet)
-                for &id in &live_new_ids[new_range.clone()] {
-                    if let Some(g) = &mut self.live {
-                        g.admit_state(self.m, id, &self.nodes[id as usize].state, false)?;
-                    }
-                }
-                // 1. Outgoing step atoms (`oos.checkAction`)
-                let mut resolved = Vec::with_capacity(edges.len());
-                for (to, lbl, bits_res) in edges {
-                    let bits = match bits_res {
-                        Some(Ok(b)) => b,
-                        Some(Err(sf)) => return Err(self.apply_send_fault(sf)),
-                        None => {
-                            let g = self.live.as_ref().expect("has_live");
-                            Recorder::eval_step_bits(
-                                self.m,
-                                &g.plan,
-                                &self.nodes[from as usize].state,
-                                &self.nodes[to as usize].state,
-                            )?
-                        }
-                    };
-                    resolved.push((to, lbl, bits));
-                }
-                if let Some(g) = &mut self.live {
-                    g.push_expanded_bits(self.m, from, resolved)?;
-                }
-                // 2. Parent's source-state atoms (`oos.checkState` + fairness `ENABLED`)
-                if has_source && let Some(g) = &mut self.live {
-                    g.eval_source_state(self.m, from)?;
-                }
-                // 3. Newly discovered successors' tableau atoms (`TableauLiveChecker`)
-                if has_tableau {
-                    if let Some(ref mut all_bits) = par_tableau_bits {
-                        for idx in new_range {
-                            let id = live_new_ids[idx];
-                            let bits = match std::mem::replace(&mut all_bits[idx], Ok(Vec::new())) {
-                                Ok(b) => b,
-                                Err(sf) => return Err(self.apply_send_fault(sf)),
-                            };
-                            if let Some(g) = &mut self.live {
-                                g.or_state_bits(id, &bits);
-                            }
-                        }
-                    } else {
-                        for &id in &live_new_ids[new_range] {
-                            if let Some(g) = &mut self.live {
-                                g.eval_tableau_state(self.m, id)?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if let Some(stop) = early_stop {
             match stop {
                 EarlyStop::Fault(err) => return Err(err),
                 EarlyStop::Failure(f, parent_id) => {
                     let f = *f;
                     let s = self.nodes[parent_id as usize].state.clone();
-                    let mut steps: Vec<List<Value>> = stopped_targets
-                        .iter()
-                        .chain(&f.kept())
-                        .map(|&to| self.nodes[to as usize].state.clone())
-                        .collect();
-                    steps.push(s.clone());
-                    let mut fresh = stopped_fresh;
-                    fresh.extend(f.kept());
                     let decision = self.recover_failure(&f, false)?;
-                    let stack = self.liveness_replay(&f, &s, &steps, &fresh)?;
+                    let stack = self.liveness_replay(&f, parent_id)?;
                     let replay = self.replay(
                         parent_id,
                         u64::from(parent_id),
@@ -5848,7 +5666,11 @@ impl<'m, 'p> Search<'m, 'p> {
                         g.init_state(self.m, id, &self.nodes[id as usize].state)?
                     {
                         let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
-                        return Ok(Initial::LiveError { atom, error });
+                        return Ok(Initial::LiveError(InitAtomError {
+                            state: id,
+                            atom,
+                            error,
+                        }));
                     }
                 }
                 (At::Kept(id), norm.unwrap_or(t))
@@ -5968,7 +5790,7 @@ impl<'m, 'p> Search<'m, 'p> {
             },
         }
         let (m, prog, init) = (self.m, self.prog, self.init);
-        let effects = (m.prints.borrow().len(), m.regs.borrow().clone());
+        let prints_before = m.prints.borrow().len();
         m.start_diagnostic(DiagnosticPass::Init);
         let mut next = vec![None; prog.hir.vars.len()];
         let mut pass2_gen = 0u64;
@@ -6206,7 +6028,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     context,
                     diagnostic: placed
                         .ok_or_else(|| recovery("an initial check that did not fail again"))?,
-                    prints: m.prints.borrow_mut().split_off(effects.0),
+                    prints: m.prints.borrow_mut().split_off(prints_before),
                 }));
                 None
             }
@@ -6224,7 +6046,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         ));
                     }
                 }
-                let prints = m.prints.borrow_mut().split_off(effects.0);
+                let prints = m.prints.borrow_mut().split_off(prints_before);
                 let mut diagnostic = m.init_diagnostic.borrow_mut();
                 if let Some(caught) = caught {
                     match diagnostic.as_mut() {
@@ -6263,14 +6085,21 @@ impl<'m, 'p> Search<'m, 'p> {
                     None,
                 ));
             }
-            InitReplay::Live { atom, error } => Some((atom, error)),
+            InitReplay::Live { error, first } => {
+                // TLC's retry repeats what the first pass printed before the error, which the
+                // answer shows once, then reaches what the first pass did not
+                let mut prints = m.prints.borrow_mut();
+                let repeated = prints[first..prints_before].len();
+                let repeat = prints.get(prints_before..prints_before + repeated);
+                if repeat != Some(&prints[first..prints_before]) {
+                    return Err(Fault::unsupported(
+                        "a retry of Init that printed otherwise than its first pass",
+                    ));
+                }
+                prints.drain(prints_before..prints_before + repeated);
+                Some(error)
+            }
         };
-        if live.is_some() && (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
-            return Err(Fault::unsupported(
-                "a print or register write in TLC's second pass over Init after a liveness atom \
-                 error, which TLC makes again",
-            ));
-        }
         self.stats.queue = level.len() as u64;
         if let Some(stop) = pass2_stop {
             self.stats.generated = pass2_gen;
@@ -6368,7 +6197,17 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLC resets numberOfInitialStates before Pass 2 and increments it on every emitted
         // initial state, including duplicates and CONSTRAINT-pruned states
         self.stats.generated = pass2_gen;
-        let (atom, error) = live.ok_or_else(|| recovery("initial check did not repeat"))?;
+        let InitAtomError { state, atom, error } =
+            live.ok_or_else(|| recovery("initial check did not repeat"))?;
+        // doInit retains errState for runtime and fingerprint errors, but an EvalException
+        // escapes before the functor can return its state to the model checker
+        let trace =
+            if Raised::of(&error.to_fault()).and_then(Raised::kind) == Some(RaisedKind::Core) {
+                let step = (self.nodes[state as usize].state.clone(), None, false, None);
+                Some(self.render(&[step], Head::InitTemporal(&atom))?)
+            } else {
+                None
+            };
         Ok((
             Verdict::InitTemporalError {
                 atom,
@@ -6376,7 +6215,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 reported,
                 totals: InitTotals::SoFar,
             },
-            None,
+            trace,
         ))
     }
 
@@ -6580,6 +6419,21 @@ impl<'m, 'p> Search<'m, 'p> {
                 action: act.label(),
             },
         };
+        // Worker includes a kept successor even when its own checks stop Next
+        if let (Went::Kept(to) | Went::Seen(to), Some(g)) = (&went, &mut self.live) {
+            let to = *to;
+            if matches!(went, Went::Kept(_)) {
+                g.admit_state(self.m, to, &self.nodes[to as usize].state, false)?;
+            }
+            // equal values can expose different representations through DOMAIN and ToString
+            let concrete = g.view
+                || (matches!(went, Went::Seen(_))
+                    && !State::Held(t)
+                        .values()
+                        .zip(self.nodes[to as usize].state.iter())
+                        .all(|(a, b)| a.identical(b)));
+            g.edge(self.m, i, to, act.label(), concrete.then(eff_list))?;
+        }
         if self.checks != Checks::Temporal {
             // TLC checks the invariants of a state it has not seen, then the PROPERTY's
             // [][A]_v on every step it generates, at the level of the state the step leaves
@@ -6676,12 +6530,6 @@ impl<'m, 'p> Search<'m, 'p> {
             if let Some(f) = prop_res? {
                 return Ok(Some(f));
             }
-        }
-        // Queue the liveness graph edge after the successor's own checks pass; state and step
-        // atoms are evaluated in `expand_parent_seq` once the whole parent passes safety and
-        // deadlock checks, matching TLC (`ModelChecker.doNext`).
-        if let (Went::Kept(to) | Went::Seen(to), Some(g)) = (went, &mut self.live) {
-            g.edge(self.m, i, to, act.label(), eff_list)?;
         }
         Ok(None)
     }
@@ -6814,8 +6662,9 @@ impl<'m, 'p> Search<'m, 'p> {
         {
             return Err(recovery("a different trace during the call-stack replay"));
         }
-        m.stack_prints
-            .replace(m.prints.borrow_mut().split_off(before));
+        // TLC prints these again only while it rebuilds the call stack, so they are diagnostic
+        // and no report publishes them
+        m.prints.borrow_mut().truncate(before);
         Ok((met, caught))
     }
 
@@ -7314,11 +7163,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 None
             }
-            (Some(_), None)
-                if initial || initial_eval_error || failure == TraceFailure::Liveness =>
-            {
-                None
-            }
+            (Some(_), None) if initial || initial_eval_error => None,
             (Some(_), None) => {
                 let ends = match &failure {
                     TraceFailure::Deadlock(_)
@@ -7458,13 +7303,6 @@ impl<'m, 'p> Search<'m, 'p> {
                         fin.after_witness(m, rows, end, (&states, steps), counts)?
                     }
                 };
-                *finalizing.done.borrow_mut() = Some(finalized);
-                decided
-            }
-            (Some(finalizing), None) if failure == TraceFailure::Liveness => {
-                let finalized = finalizing
-                    .finalizers
-                    .safety_temporal(m, &states, steps, counts, follow)?;
                 *finalizing.done.borrow_mut() = Some(finalized);
                 decided
             }
@@ -7785,18 +7623,19 @@ impl<'m, 'p> Search<'m, 'p> {
     /// fingerprint: action by action with no CONSTRAINT, each action's successors in full, the
     /// first that fingerprints alike. What TLC's recovery fails on, an action generating more
     /// than `-maxSetSize` or an error, is refused. The VIEW calls no runtime operator, and
-    /// any effect Next would run is refused rather than run again
-    fn first_of_view(&self, from: &List<Value>, to: u32) -> R<Option<(Label, List<Value>)>> {
+    /// any effect Next would run is refused rather than run again. `from` is at TLC level
+    /// `level`, its depth in the trace
+    fn first_of_view(
+        &self,
+        from: &List<Value>,
+        to: u32,
+        level: u64,
+    ) -> R<Option<(Label, List<Value>)>> {
         let m = self.m;
-        let (prints, regs, level) = (
-            m.prints.borrow().len(),
-            m.regs.borrow().clone(),
-            m.level.get(),
-        );
+        let (prints, regs) = (m.prints.borrow().len(), m.regs.borrow().clone());
         let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-        let r = self.first_of_view_in(from, to);
+        let r = m.with_levels(level, None, || self.first_of_view_in(from, to, level));
         m.effects.set(was);
-        m.level.set(level);
         m.prints.borrow_mut().truncate(prints);
         *m.regs.borrow_mut() = regs;
         r
@@ -7855,8 +7694,23 @@ impl<'m, 'p> Search<'m, 'p> {
         found.ok_or_else(|| recovery("an initial state Init does not give again"))
     }
 
-    /// [`Self::first_of_view`]'s walk over the successors
-    fn first_of_view_in(&self, from: &List<Value>, to: u32) -> R<Option<(Label, List<Value>)>> {
+    /// [`Self::first_of_view`]'s walk over the successors of `from` at TLC level `level`, which
+    /// leaves the machine's level there for the caller to restore
+    /// How many actions TLC splits Next into, which its recovery and its liveness revisit
+    /// generate one at a time
+    fn recovery_actions(&self) -> R<usize> {
+        self.m.next_actions().map(<[_]>::len).map_err(|e| match e {
+            crate::action::split::SplitFailure::Refused(f) => f,
+            crate::action::split::SplitFailure::Startup(m) => Fault::unsupported(m),
+        })
+    }
+
+    fn first_of_view_in(
+        &self,
+        from: &List<Value>,
+        to: u32,
+        level: u64,
+    ) -> R<Option<(Label, List<Value>)>> {
         let (m, prog) = (self.m, self.prog);
         let want = self.replay_key(to);
         let cap = prog.max_set_size;
@@ -7865,7 +7719,11 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut matched: Option<(u64, Label, List<Value>)> = None;
         let mut action: Option<(u64, u64)> = None;
         let mut problem: Option<&'static str> = None;
-        m.level.set(1);
+        m.level.set(level);
+        // set once an action matched or passed the cap: TLC finishes that action and enters
+        // no other
+        let done = std::cell::Cell::new(false);
+        let actions = self.recovery_actions()?;
         let res = {
             let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
             let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
@@ -7885,6 +7743,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 };
                 if count > cap {
                     *problem = Some("an action generating more than -maxSetSize successors");
+                    done.set(true);
                     return Ok(false);
                 }
                 if matched.is_some() {
@@ -7892,15 +7751,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 let t = t.to_list();
                 let saved_rng = prog.uses_random_search.then(|| m.rng_state());
-                let key_res = self.key_and_state(&t, 2);
+                let key_res = self.key_and_state(&t, level + 1);
                 if let Some(r) = saved_rng {
                     m.set_rng_state(r);
                 }
                 let (key, norm_t) = key_res?;
                 let t = norm_t.unwrap_or(t);
-                m.level.set(1);
+                m.level.set(level);
                 if key == want {
                     *matched = Some((split, act.label(), t));
+                    done.set(true);
                 }
                 Ok(true)
             };
@@ -7908,8 +7768,15 @@ impl<'m, 'p> Search<'m, 'p> {
             if prog.uses_random_search {
                 m.seed_state_rng(from);
             }
-
-            enumerate_named(m, from, &mut buf, &mut sink)
+            let mut res = Ok(0);
+            for index in 0..actions {
+                res = crate::action::action_states(m, from, &mut buf, index, &mut sink);
+                buf.iter_mut().for_each(|x| *x = None);
+                if res.is_err() || done.get() {
+                    break;
+                }
+            }
+            res
         };
         let split = matched.as_ref().map(|(s, ..)| *s);
         match res {
@@ -8072,6 +7939,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 Some(x),
                 format!("Error: Temporal property {x} was violated."),
             ),
+            Head::InitTemporal(atom) => (
+                ViolationKind::AtomError.as_wire(),
+                Some(atom),
+                String::new(),
+            ),
             Head::InitIncomplete => (
                 "init evaluation",
                 None,
@@ -8121,8 +7993,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 head,
                 Head::Violated(_) | Head::Property(PropertyKind::Initial, _)
             );
-            if matches!(head, Head::InitIncomplete) {
-                text.push_str("\nWhile working on the initial state:\n");
+            if matches!(head, Head::InitTemporal(_) | Head::InitIncomplete) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str("While working on the initial state:\n");
             } else if initial && n == 1 {
                 text.push_str(" by the initial state:\n");
             } else {
@@ -8181,6 +8056,7 @@ enum Head<'a> {
     Property(PropertyKind, &'a str),
     ActionPropertyError(&'a str),
     InitIncomplete,
+    InitTemporal(&'a str),
     Next(Option<&'a str>, NextCause),
     /// An error evaluating the named liveness atom, `true` for a false Assert
     Liveness(&'a str, bool),
@@ -8231,6 +8107,21 @@ impl<'s, 'm, 'p> ViewReplay<'s, 'm, 'p> {
         }
     }
 
+    /// Recover the concrete states TLC prints for a finite safety counterexample
+    fn safety_path(&self, path: &[u32]) -> R<Vec<Step>> {
+        use live::Replay;
+        let mut current = self.initial(path[0])?;
+        let mut steps = vec![(self.state(current), None, false, None)];
+        for &to in &path[1..] {
+            let (label, target) = self
+                .first_of_view(current, to)?
+                .ok_or_else(|| recovery("a missing safety step"))?;
+            steps.push((self.state(target), Some(label), false, None));
+            current = target;
+        }
+        Ok(steps)
+    }
+
     /// The successors of the state numbered `from`, all of them, as [`ViewReplay::succs`]
     /// keeps them
     fn successors(&self, from: u32) -> R<Option<Rc<[ViewSucc]>>> {
@@ -8259,30 +8150,21 @@ impl<'s, 'm, 'p> ViewReplay<'s, 'm, 'p> {
 }
 
 impl live::Replay for ViewReplay<'_, '_, '_> {
-    fn recover_lasso(&self, path: &[u32]) -> R<List<Value>> {
+    fn recover_step(&self, from: Option<&List<Value>>, to: u32, level: u64) -> R<List<Value>> {
         let s = self.search;
-        let level = s.m.level.get();
-        let next = s.m.next_level.get();
-        let mut from = s.first_initial_of_view_in(path[0])?;
-        for &to in &path[1..] {
-            let (_, state) = s
-                .first_of_view_in(&from, to)?
-                .ok_or_else(|| recovery("a lasso step Next does not give again"))?;
-            from = state;
-        }
-        s.m.level.set(level);
-        s.m.next_level.set(next);
-        Ok(from)
+        s.m.with_levels(0, None, || match from {
+            None => s.first_initial_of_view_in(to),
+            Some(from) => s
+                .first_of_view_in(from, to, level)?
+                .map(|(_, state)| state)
+                .ok_or_else(|| recovery("a lasso step Next does not give again")),
+        })
     }
 
-    fn close_cycle(&self, from: &List<Value>, to: u32) -> R<()> {
+    fn close_cycle(&self, from: &List<Value>, to: u32, level: u64) -> R<()> {
         let s = self.search;
-        let level = s.m.level.get();
-        let next = s.m.next_level.get();
-        let step = s.first_of_view_in(from, to);
-        s.m.level.set(level);
-        s.m.next_level.set(next);
-        step?.ok_or_else(|| recovery("a missing lasso closing action"))?;
+        s.m.with_levels(level, None, || s.first_of_view_in(from, to, level))?
+            .ok_or_else(|| recovery("a missing lasso closing action"))?;
         Ok(())
     }
 
@@ -8370,7 +8252,9 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
             return Ok(hit.clone());
         }
         let s = self.state(from);
-        let r = match self.search.first_of_view(&s, to)? {
+        // the replay's successors are numbered by state alone, as [`Self::successors`] keeps
+        // them, so it steps from each at the level of an initial state's successors
+        let r = match self.search.first_of_view(&s, to, 1)? {
             Some((l, t)) => Some((l, self.number(&t)?)),
             None => None,
         };
@@ -8451,6 +8335,93 @@ fn failure_end(f: &Failure) -> CheckEnd {
             before_deadlock: false,
             then_deadlocked: false,
         },
+    }
+}
+
+/// What TLC's liveness revisit of an expanded state runs again through the search: Next,
+/// action by action, then the CONSTRAINT, ACTION_CONSTRAINT and VIEW on each successor,
+/// adding nothing to the search's counts. An error there, which TLC raises from its liveness
+/// checker, is refused, as is a successor the search never kept, which the search's own
+/// expansion of the state would have kept
+struct Revisit<'s, 'm, 'p> {
+    search: &'s Search<'m, 'p>,
+    buf: Vec<Option<Value>>,
+}
+
+impl<'s, 'm, 'p> Revisit<'s, 'm, 'p> {
+    fn new(search: &'s Search<'m, 'p>) -> Self {
+        let buf = vec![None; search.prog.hir.vars.len()];
+        Revisit { search, buf }
+    }
+}
+
+/// The refusal of an error TLC raises evaluating `what` on a liveness revisit
+fn revisit_error(what: &str, fault: Fault) -> Fault {
+    if fault.is_tlc_error() {
+        Fault::unsupported(format!(
+            "{what} raising on TLC's liveness revisit of an expanded state: {}",
+            fault.message()
+        ))
+    } else {
+        fault
+    }
+}
+
+impl<'p> live::Regenerate<'p> for Revisit<'_, '_, 'p> {
+    fn actions(&mut self) -> R<usize> {
+        self.search.recovery_actions()
+    }
+
+    fn next_states(
+        &mut self,
+        action: usize,
+        s: &[Value],
+        level: u64,
+    ) -> R<Vec<(List<Value>, Label)>> {
+        let (m, prog) = (self.search.m, self.search.prog);
+        m.level.set(level);
+        if prog.uses_random_search {
+            m.seed_state_rng(s);
+        }
+        if prog.uses_trace {
+            return Err(Fault::unsupported(
+                "TLCExt!Trace in Next on TLC's liveness revisit of an expanded state",
+            ));
+        }
+        let mut out = Vec::new();
+        let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
+            out.push((t.to_list(), act.label()));
+            Ok(true)
+        };
+        let mut sink = Sink::new(&mut emit);
+        m.enter_stage(crate::eval::Stage::Ordered);
+        let result = crate::action::action_states(m, s, &mut self.buf, action, &mut sink);
+        m.enter_stage(crate::eval::Stage::Search);
+        result.map_err(|f| revisit_error("Next", f.fault))?;
+        Ok(out)
+    }
+
+    fn kept(&mut self, s: &[Value], t: &List<Value>, level: u64) -> R<Option<u32>> {
+        let search = self.search;
+        let m = search.m;
+        m.enter_stage(crate::eval::Stage::Ordered);
+        let judged = m.judge(Some(s), St::Full(t), level, &Known::NONE, search.checks);
+        m.enter_stage(crate::eval::Stage::Search);
+        match judged {
+            Ok(InModel::Kept) => {}
+            Ok(InModel::Pruned) => return Ok(None),
+            Ok(InModel::NotBoolean(_, why)) => {
+                return Err(revisit_error("a CONSTRAINT", Fault::eval(why.to_string())));
+            }
+            Err((_, fault)) => return Err(revisit_error("a CONSTRAINT", fault)),
+        }
+        match search.kept_id(t, level)? {
+            Some(id) => Ok(Some(id)),
+            None => Err(Fault::unsupported(
+                "a successor TLC's liveness revisit generates that the search's expansion of \
+                 the same state never kept",
+            )),
+        }
     }
 }
 

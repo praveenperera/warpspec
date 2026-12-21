@@ -374,6 +374,7 @@ impl Machine<'_> {
         require_idle: bool,
         context_label: &str,
     ) -> R<Vec<(Value, u32)>> {
+        self.log_shared(|| crate::eval::Shared::Read(None));
         let workers = self.prog.workers.max(1);
         let caller_only = self.post_caller_only.borrow();
         // the failing worker's thread wrote only its own copy, and which of TLC's
@@ -420,6 +421,7 @@ impl Machine<'_> {
     /// registers are TLC's; with more, any other register the search writes depends on which
     /// worker took the step, so it is refused
     fn all_named(&self, role: crate::execution::FinalizerRole) -> R<Value> {
+        self.log_shared(|| crate::eval::Shared::Read(None));
         let context_label = format!("TLCGet(\"all:named\") in {}", role.label());
         let unknown = |why: &str| Fault::unsupported(format!("{context_label}: {why}"));
         let workers = self.prog.workers.max(1);
@@ -1097,6 +1099,7 @@ impl<'p> Machine<'p> {
                 v @ Value::Int(i) if i < 0 => Err(invalid_get_key(&v)),
                 // TLC names a register by the string itself, without quotes, when it is unset
                 k @ (Value::Int(_) | Value::Str(_)) if let Some(r) = Register::of(&k) => {
+                    self.log_shared(|| crate::eval::Shared::Read(Some(r.clone())));
                     self.regs.borrow().get(&r).cloned().ok_or_else(|| {
                         let name = match &k {
                             Value::Str(s) => s.as_str().to_string(),
@@ -1231,6 +1234,7 @@ impl<'p> Machine<'p> {
                         if let Register::Named(name) = &r {
                             self.note_named_write(&r, name, &v);
                         }
+                        self.log_shared(|| crate::eval::Shared::Write(r.clone()));
                         self.regs.borrow_mut().insert(r, v);
                         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
                         Ok(Value::TRUE)

@@ -5,7 +5,7 @@
 //!   `--spill`, `SYMMETRY`, `VIEW`, `--continue`, and multi-violation first-error/trace selection)
 //! - Non-liveness TLC parity fixes (lazy `RandomSubset` over products/intervals/function sets,
 //!   call-by-value random arguments, `AssertError` function-domain & overflow formatting,
-//!   undefined `ALIAS` handling, `_POSSIBLE` with `TLCSet`/`TLCGet`, and 32-bit `SF` DNF limits)
+//!   undefined `ALIAS` handling, `_POSSIBLE` with `TLCSet`/`TLCGet`, and `SF` conjunctions past TLC's 32-bit DNF limit)
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -603,10 +603,11 @@ CheckPossible == _Counts["ReachedTwo"] = 1 /\ _Counts["Stepped"] = 3
     assert_eq!(counts(&v), (4, 4, 4), "{v}");
 }
 
-/// 31+ `SF` fairness conjuncts overflow TLC's 32-bit DNF count (`2^31 > i32::MAX`) and must
-/// stop with exit code 255 on both compiled and tier-0 engines.
+/// 31+ `SF` fairness conjuncts overflow TLC's 32-bit DNF count, an artificial limit where TLC
+/// exits 255. The 36 copies are one SF_x(Next), so the property holds; the compiled search,
+/// which does not check it, refuses cleanly
 #[test]
-fn strong_fairness_dnf_limit_exits_255_like_tlc() {
+fn strong_fairness_past_tlcs_dnf_limit_gives_the_sound_answer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let tla = r#"---- MODULE SfLimit ----
 EXTENDS Integers
@@ -638,7 +639,13 @@ Prop == <>[](x \in BOOLEAN)
         .output()
         .expect("run sf limit");
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 5, 2), "{backend}: {v}");
     }
 }
 

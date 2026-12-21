@@ -8,17 +8,16 @@
 //! how the checks and their tableaux are built are the front end's, so the checks are the
 //! generator's, atom for atom and node for node
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use warpspec_sema::level::LevelSemantics;
-use warpspec_sema::liveness::{self, Form, Property, PropertyScope, Setup};
+use warpspec_sema::liveness::{self, Property, PropertyScope, Setup};
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{
     self, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape, TableauError, TemporalCheck,
     Translator,
 };
+use warpspec_value::ArithmeticFault;
 
 use crate::check::Stop;
 use crate::error::{Fault, R};
@@ -31,7 +30,7 @@ use crate::startup::StartupFail;
 use crate::value::Value;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, Temporal};
 
-pub(crate) use warpspec_tableau::tlc_schedule::{ActionCheck, Fair, Schedule};
+pub(crate) use warpspec_tableau::tlc_schedule::{Fair, Schedule};
 
 /// What an atom tests
 pub(crate) type AtomKind<'p> = frontend::AtomKind<&'p Expr>;
@@ -64,13 +63,9 @@ pub(crate) struct Plan<'p> {
     /// and fairness `ENABLED`): those the checks and the fairness read, less
     /// [`Self::tableau_atoms`], matching TLC's `LiveCheck.addNextState` order
     pub source_atoms: Vec<usize>,
-    /// TLC's `OrderOfSolution[]` evaluation schedule, used to replay liveness atoms with
-    /// exact TLC order and multiplicity when the spec calls runtime operators (`Print`,
-    /// `PrintT`, `TLCSet`, `TLCGet`)
+    /// TLC's evaluation order, shared by graph recording and fault recovery
     pub schedule: Schedule,
-    /// Original atoms and formulas for effectful evaluation in TLC order (when
-    /// the spec calls runtime operators, has no VIEW, and no solution has a multi-node
-    /// tableau whose back-edges TLC's `TableauLiveChecker` would re-expand)
+    /// Original formulas for TLC's counterexample replay on a directly recorded graph
     pub replay: Option<LassoProperties<'p>>,
 }
 
@@ -188,46 +183,16 @@ fn resolve_props_inner<'p>(
     let skip = prog.skip_liveness;
     let mut skipped_opaque: Vec<String> = Vec::new();
     for part in &prog.prop_parts {
-        match part {
-            PropPart::Always { name, expr } => out.invariants.push(ScopedProp {
-                name: name.clone(),
-                property: name.clone(),
-                expr,
-                env: None,
-            }),
+        // the loader has already classified unscoped leaves. Only expand the deferred scopes
+        let (property, name, target) = match part {
+            PropPart::Always { name, expr } => (name, name, Property::Invariant(expr)),
             PropPart::Init {
                 property,
                 name,
                 expr,
-            } => {
-                if !skip {
-                    out.init_props.push(ScopedProp {
-                        name: name.clone(),
-                        property: property.clone(),
-                        expr,
-                        env: None,
-                    });
-                }
-            }
-            PropPart::Action { name, expr } => {
-                if !skip {
-                    out.action_props.push(ScopedProp {
-                        name: name.clone(),
-                        property: name.clone(),
-                        expr,
-                        env: None,
-                    });
-                }
-            }
-            PropPart::Live { property, expr } => {
-                if !skip {
-                    out.temporal.push(ScopedTemporal {
-                        property: property.clone(),
-                        expr,
-                        env: None,
-                    });
-                }
-            }
+            } => (property, name, Property::Initial(expr)),
+            PropPart::Action { name, expr } => (name, name, Property::Step(expr)),
+            PropPart::Live { property, expr } => (property, property, Property::Temporal(expr)),
             PropPart::Opaque {
                 property,
                 name,
@@ -274,8 +239,10 @@ fn resolve_props_inner<'p>(
                     out.notes
                         .push(format!("PROPERTY {property}: {}", how.join(", ")));
                 }
+                continue;
             }
-        }
+        };
+        out.schedule(property, name, target, &None, skip)?;
     }
     if !skipped_opaque.is_empty() {
         out.notes.push(format!(
@@ -738,40 +705,48 @@ fn split_prop<'p>(
         }
         _ => {}
     }
-    let (node, form) = match &e.kind {
-        ExprKind::Label(inner) => (&**inner, Form::Other),
-        ExprKind::Temporal(Temporal::Always, xs) if xs.len() == 1 => match &xs[0].kind {
-            ExprKind::SquareAct(..) => (e, Form::Square(&xs[0])),
-            _ => (e, Form::Always(&xs[0])),
-        },
-        _ => (e, Form::Other),
+    let target = liveness::scoped_property(e, |x| crate::level::bound(prog.hir.ops.defs(), x, env));
+    let invariant;
+    let by = if let Property::Invariant(p) = target {
+        invariant = always_expr_name(prog, name, p, env);
+        scope.symbol(&invariant)
+    } else {
+        name
     };
-    let scoped = |name: String, expr| ScopedProp {
-        name,
-        property: property.to_string(),
-        expr,
-        env: env.clone(),
-    };
-    match liveness::classify(node, form, |x| {
-        crate::level::bound(prog.hir.ops.defs(), x, env)
-    }) {
-        Property::Invariant(p) => out.invariants.push(scoped(
-            scope
-                .symbol(&always_expr_name(prog, name, p, env))
-                .to_string(),
-            p,
-        )),
-        Property::BareAction => return Err(action_level_error(name).into()),
-        _ if skip => *skipped = true,
-        Property::Initial(p) => out.init_props.push(scoped(name.to_string(), p)),
-        Property::Step(p) => out.action_props.push(scoped(name.to_string(), p)),
-        Property::Temporal(expr) => out.temporal.push(ScopedTemporal {
-            property: property.to_string(),
+    *skipped |= out.schedule(property, by, target, env, skip)?;
+    Ok(())
+}
+
+impl<'p> ResolvedProps<'p> {
+    /// Commit each leaf once, before translating or folding any graph formula
+    fn schedule(
+        &mut self,
+        property: &str,
+        name: &str,
+        target: Property<&'p Expr, &'p Expr>,
+        env: &Env<'p>,
+        skip: bool,
+    ) -> Result<bool, StartupFail> {
+        let scoped = |expr| ScopedProp {
+            name: name.to_owned(),
+            property: property.to_owned(),
             expr,
             env: env.clone(),
-        }),
+        };
+        match target {
+            Property::BareAction => return Err(action_level_error(name).into()),
+            Property::Invariant(p) => self.invariants.push(scoped(p)),
+            _ if skip => return Ok(true),
+            Property::Initial(p) => self.init_props.push(scoped(p)),
+            Property::Step(p) => self.action_props.push(scoped(p)),
+            Property::Temporal(expr) => self.temporal.push(ScopedTemporal {
+                property: property.to_owned(),
+                expr,
+                env: env.clone(),
+            }),
+        }
+        Ok(false)
     }
-    Ok(())
 }
 
 impl<'p> Plan<'p> {
@@ -821,14 +796,6 @@ impl<'p> Plan<'p> {
                  checks them, which the compiled pipeline does",
             )));
         }
-        // under a VIEW the lasso is TLC's replay of each view's first successor, which would
-        // run Next's effects again; it evaluates no CONSTRAINT or ACTION_CONSTRAINT, so what
-        // they call is not run again
-        if prog.plan.view.is_some() && prog.live_runtime {
-            return Err(PlanError::Fault(refuse(
-                "temporal PROPERTIES under a VIEW in a spec that calls TLC's runtime operators",
-            )));
-        }
         Ok(Some(plan))
     }
 }
@@ -836,9 +803,6 @@ impl<'p> Plan<'p> {
 /// Tier 0's compiled expressions as the property front end reads them
 struct Host<'m, 'p> {
     m: &'m Machine<'p>,
-    /// The state-level parts already checked ([`Host::probe`]), by expression and frames,
-    /// each holding its frames so no other frames take their address while the plan is built
-    probed: RefCell<HashMap<(ExprId, usize), Env<'p>>>,
 }
 
 fn env_id(env: &Env<'_>) -> usize {
@@ -891,74 +855,6 @@ impl<'m, 'p> Host<'m, 'p> {
         let r = m.eval(e, env, &Ctx::CONSTANT);
         m.effects.set(was);
         r
-    }
-
-    /// The value of the constant part `e` of PROPERTY `name`, which TLC computes as it builds
-    /// the tableau; one that fails or is no Boolean is refused
-    fn constant_part(&self, name: &str, e: &'p Expr, env: &Env<'p>) -> R<bool> {
-        match self.eval_quiet(e, env) {
-            Ok(Value::Bool(b)) => Ok(b),
-            Ok(v) => Err(refuse(format!(
-                "PROPERTY {name} has a constant part that is a {}, no Boolean, which TLC stops on as it builds the tableau",
-                v.describe()
-            ))),
-            Err(f) => Err(refuse(format!(
-                "PROPERTY {name} has a constant part TLC computes as it builds the tableau, which fails: {}",
-                f.message()
-            ))),
-        }
-    }
-
-    /// Checks the state-level formula `e` of PROPERTY `name` as TLC builds it into its
-    /// tableau (`Liveness.astToLive`): it evaluates each constant part it reaches through
-    /// `/\`, `\/`, `~`, `=>`, IF and definitions, whatever the rest would short-circuit, and
-    /// stops on one that fails or is no Boolean (exit 255). Those are refused here, as is any
-    /// such part TLC may not reach, which the compiled pipeline tells apart. Each expression
-    /// is checked once in each frames, so definitions naming one another many times over are
-    /// walked once each
-    fn probe(&self, name: &str, e: &'p Expr, env: &Env<'p>, depth: u32) -> Result<(), PlanError> {
-        if depth > MAX_DEPTH {
-            return Err(PlanError::Fault(refuse(format!(
-                "PROPERTY {name}: its definitions name each other more than {MAX_DEPTH} deep"
-            ))));
-        }
-        let at = (e.id(), env_id(env));
-        if self.probed.borrow().contains_key(&at) {
-            return Ok(());
-        }
-        self.probed.borrow_mut().insert(at, env.clone());
-        if frontend::is_constant(self, e, env) {
-            return self
-                .constant_part(name, e, env)
-                .map(drop)
-                .map_err(PlanError::Fault);
-        }
-        let d = depth + 1;
-        match &e.kind {
-            ExprKind::Label(x) => self.probe(name, x, env, d),
-            ExprKind::And(xs) | ExprKind::Or(xs) => {
-                xs.iter().try_for_each(|x| self.probe(name, x, env, d))
-            }
-            ExprKind::Not(x) => self.probe(name, x, env, d),
-            ExprKind::Implies(p, q) => {
-                self.probe(name, p, env, d)?;
-                self.probe(name, q, env, d)
-            }
-            ExprKind::If(c, x, y) => match self.guard(c, env)? {
-                Some(b) => self.probe(name, if b { x } else { y }, env, d),
-                None => {
-                    self.probe(name, c, env, d)?;
-                    self.probe(name, x, env, d)?;
-                    self.probe(name, y, env, d)
-                }
-            },
-            // an ENABLED and a quantifier are atoms TLC builds without evaluating their parts
-            ExprKind::Enabled(_) | ExprKind::Quant(..) => Ok(()),
-            _ => match self.unfold(e, env)? {
-                Some((b, en)) => self.probe(name, b, &en, d),
-                None => Ok(()),
-            },
-        }
     }
 }
 
@@ -1122,12 +1018,13 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         match self.eval_quiet(e, env) {
             Ok(Value::Bool(b)) => ConstValue::Bool(b),
             Ok(v) => ConstValue::Raised(TableauError::NotBoolean(v.describe().to_string())),
-            Err(Fault::Eval(m) | Fault::Undefined(m) | Fault::Assert(m)) => {
-                ConstValue::Raised(TableauError::Eval(m))
+            Err(Fault::Arithmetic(ArithmeticFault::DivisionByZero, _)) => {
+                ConstValue::Raised(TableauError::DivisionByZero)
             }
-            // what tier 0 cannot evaluate is refused where the part is checked
-            // ([`Host::probe`]), before it could become an atom
-            Err(_) => ConstValue::Unknown,
+            Err(f) if f.is_tlc_error() => {
+                ConstValue::Raised(TableauError::Eval(f.message().to_owned()))
+            }
+            Err(f) => ConstValue::Refused(f.message().to_owned()),
         }
     }
 
@@ -1168,21 +1065,17 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         PlanError::Fault(refuse(why))
     }
 
-    /// Fixed tableau errors need no source locations from the compiled pipeline
+    /// Source locations for non-Boolean values are unavailable here
     fn tableau_error(&self, name: &str, error: TableauError) -> PlanError {
         match error {
-            TableauError::StackOverflow | TableauError::ActionForm => PlanError::Temporal {
+            TableauError::NotBoolean(_) => PlanError::Fault(refuse(format!(
+                "PROPERTY {name}: TLC stops as it builds the tableau: {error}"
+            ))),
+            _ => PlanError::Temporal {
                 property: name.to_string(),
                 error,
             },
-            other => PlanError::Fault(refuse(format!(
-                "PROPERTY {name}: TLC stops as it builds the tableau: {other}"
-            ))),
         }
-    }
-
-    fn check_state_leaf(&self, name: &str, e: &'p Expr, env: &Env<'p>) -> Result<(), PlanError> {
-        self.probe(name, e, env, 0)
     }
 
     fn recursive_call_key(&self, e: &'p Expr, env: &Env<'p>) -> Option<InterpCallKey> {
@@ -1259,10 +1152,7 @@ struct Build<'m, 'p> {
 impl<'m, 'p> Build<'m, 'p> {
     fn new(m: &'m Machine<'p>) -> Self {
         Build {
-            host: Host {
-                m,
-                probed: RefCell::default(),
-            },
+            host: Host { m },
             atoms: Atoms::default(),
             temporal: Vec::new(),
         }
@@ -1279,9 +1169,7 @@ impl<'m, 'p> Build<'m, 'p> {
                 Setup::Assumption(f) => tr.fairness(f, &None, &mut fair, &mut assume)?,
                 Setup::Property(part) => {
                     let f = tr.ordered_formula(&part.property, part.expr, &part.env)?;
-                    if prog.live_runtime {
-                        ordered.push(f.clone());
-                    }
+                    ordered.push(f.clone());
                     let f = f.simplified();
                     self.temporal.push((part.property.clone(), f));
                 }
@@ -1319,26 +1207,6 @@ impl<'m, 'p> Build<'m, 'p> {
         if plan.tautology {
             return Ok(None);
         }
-        // TLC expands each SF into a 2-way disjunction in DNF using 32-bit int counts, so 31
-        // or more SF conjuncts overflow 2^31 > i32::MAX and TLC exits 255
-        if liveness::dnf_overflow(plan.fair.iter().filter(|f| f.strong).count()) {
-            let property = temporal
-                .first()
-                .map(|t| t.property.clone())
-                .unwrap_or_else(|| "SPECIFICATION".to_string());
-            return Err(PlanError::Temporal {
-                property,
-                error: TableauError::Eval(liveness::DNF_ERROR.into()),
-            });
-        }
-        if prog.plan.view.is_some()
-            && plan.fair.is_empty()
-            && plan.checks.iter().any(|c| c.tableau.safety_sink.is_some())
-        {
-            return Err(PlanError::Fault(refuse(
-                "safety-temporal PROPERTIES under a VIEW, where TLC tests each concrete successor's tableau consistency and expands aliased views separately",
-            )));
-        }
         // tier 0 evaluates a tableau node's predicates one atom at a time, so the compound
         // predicates TLC's schedule evaluates whole are not its atoms
         let real = plan.state_order.len();
@@ -1371,10 +1239,9 @@ impl<'m, 'p> Build<'m, 'p> {
                 atom
             })
             .collect();
-        let live_effects = prog.live_runtime
-            && prog.plan.view.is_none()
-            && !prog.uses_trace
-            && plan.schedule.solutions.iter().all(|s| s.tableau_size <= 1);
+        // TLC names the violated properties by evaluating them again on the lasso, which
+        // reads `TLCExt!Trace` with no trace to read
+        let replay = !prog.uses_trace;
         Ok(Some(Plan {
             state,
             used_step: (0..step.len()).collect(),
@@ -1385,7 +1252,7 @@ impl<'m, 'p> Build<'m, 'p> {
             tableau_atoms,
             source_atoms,
             schedule: plan.schedule,
-            replay: live_effects.then_some(LassoProperties {
+            replay: replay.then_some(LassoProperties {
                 atoms: self.atoms,
                 formulas: ordered,
             }),

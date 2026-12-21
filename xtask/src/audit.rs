@@ -438,7 +438,10 @@ const RULES: &[(&str, &[&str])] = &[
         &["tlcget_keys", "tlc_module_errors", "assert_error_text"],
     ),
     ("crates/interp/src/cbor", &["cbor"]),
-    ("crates/interp/src/check", &["lazy_filter_errors"]),
+    (
+        "crates/interp/src/check",
+        &["lazy_filter_errors", "lasso_recovery"],
+    ),
     (
         "crates/tlc-value/src/diagnostic",
         &["assert_error_text", "tlc_module_errors"],
@@ -482,7 +485,12 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/src/level", &["level_bounds"]),
     (
         "crates/interp/src/live",
-        &["skipped_liveness", "property_instances"],
+        &[
+            "skipped_liveness",
+            "property_instances",
+            "lasso_recovery",
+            "liveness_schedule",
+        ],
     ),
     (
         "crates/interp/src/load",
@@ -495,6 +503,10 @@ const RULES: &[(&str, &[&str])] = &[
         &["sim_effects", "tlc_seed", "tlcget_modes"],
     ),
     ("crates/interp/src/tlc_bin.rs", RECORDS),
+    (
+        "crates/interp/src/uses",
+        &["liveness_schedule", "init_effects", "lasso_recovery"],
+    ),
     ("crates/interp/src/value", VALUES),
     ("crates/interp/tests/specs/", VALUES),
     ("crates/kernels/", ENGINE_TESTS),
@@ -561,7 +573,10 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/syntax/",
         &["surrogates", "shadowing", "strict_text", "cfg_reading"],
     ),
-    ("crates/tableau/", &["tableau_constants", "temporal_shape"]),
+    (
+        "crates/tableau/",
+        &["tableau_constants", "temporal_shape", "liveness_schedule"],
+    ),
     (
         "crates/tableau/src/product",
         &[

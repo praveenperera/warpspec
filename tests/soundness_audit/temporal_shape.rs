@@ -1660,8 +1660,11 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
         }
     }
 
-    // 31 strong-fairness conjuncts wrapped inside `IF TRUE` and a label still overflow TLC's
-    // 32-bit `LNN.toDNF` (`2^31 > i32::MAX`, TLC 2026.11.28: exit 255).
+    // 31 strong-fairness conjuncts wrapped inside `IF TRUE` and a label overflow TLC's 32-bit
+    // `LNN.toDNF` count (TLC 2026.11.28: exit 255, and 30 exhaust its heap), an artificial
+    // limit. The copies are one SF_x(Next), which TLC checks with 3 conjuncts: exit 0, 2
+    // distinct, 3 generated. The interpreter checks fairness factored, so it gives that answer,
+    // and the compiled search, which does not check this property, refuses cleanly
     let (sf_tla, sf_cfg) = write_spec(
         dir.path(),
         "SfIfLabelDnfLimit",
@@ -1681,16 +1684,25 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
+        if backend == "jit" {
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "SfIfLabelDnfLimit [{backend}]: {v}"
+            );
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "SfIfLabelDnfLimit [{backend}]: {v}"
+            );
+            continue;
+        }
         assert_eq!(
             out.status.code(),
-            Some(255),
+            Some(0),
             "SfIfLabelDnfLimit [{backend}]: {v}"
         );
-        assert_eq!(v["result"], "error", "SfIfLabelDnfLimit [{backend}]: {v}");
-        assert_eq!(
-            v["error"]["kind"], "temporal_evaluation",
-            "SfIfLabelDnfLimit [{backend}]: {v}"
-        );
+        assert_eq!(v["result"], "ok", "SfIfLabelDnfLimit [{backend}]: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "SfIfLabelDnfLimit [{backend}]: {v}");
     }
 }
 
@@ -1804,14 +1816,8 @@ fn configuration_then_assumptions_then_properties_precede_initial_states() {
                 "--json",
             ]);
             let v = json(&out);
-            // the interpreter refuses tableau errors that require source locations
-            let refused = backend == "interp" && exit == 255;
-            let want = if refused { 1 } else { exit };
-            assert_eq!(out.status.code(), Some(want), "{name} {backend}: {v}");
-            assert_eq!(v["exit_code"], want, "{name} {backend}: {v}");
-            if refused {
-                assert_eq!(v["error"]["kind"], "generation", "{v}");
-            }
+            assert_eq!(out.status.code(), Some(exit), "{name} {backend}: {v}");
+            assert_eq!(v["exit_code"], exit, "{name} {backend}: {v}");
             assert!(
                 v["error"]["message"].as_str().unwrap().contains(expected),
                 "{name} {backend}: {v}"
@@ -2022,6 +2028,57 @@ Prop == {prop}
                 assert_eq!(stopped["distinct"], 2, "{at}");
                 assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}");
             }
+        }
+    }
+}
+
+#[test]
+fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
+    // TLC runs every solution of its liveness step before it reports the safety violation,
+    // so a later atom dividing by zero adds an exception error to it, which no answer can
+    // carry
+    for (next, prop, view, exit, count) in [
+        (
+            "x' = 1",
+            r#"<>(Cardinality({x, "a"}) = 1)"#,
+            "",
+            Some(255),
+            1,
+        ),
+        (
+            r"IF x = 0 THEN x' = 1 ELSE x' = 1 \div 0",
+            "~<>(x = 0)",
+            "VIEW V",
+            Some(12),
+            2,
+        ),
+        (
+            "x' = 1",
+            r"~<>(x = 0) /\ []<>(1 \div x = 0)",
+            "VIEW V",
+            None,
+            2,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == {next}\nV == x\nProp == {prop}\n====\n"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nPROPERTY Prop\n{view}\n");
+        let (p, c) = write_spec(dir.path(), "M", &tla, &cfg);
+        for backend in ["interp"].into_iter().chain(BACKENDS) {
+            let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".into()]);
+            let Some(exit) = exit.filter(|_| !matches!(backend, "jit" | "rustc")) else {
+                super::tableau_constants::refused(code, &v, backend);
+                continue;
+            };
+            assert_eq!(code, Some(exit), "{backend}: {v}");
+            assert_eq!(v["stats"]["generated"], count, "{v}");
+            assert_eq!(v["stats"]["distinct"], count, "{v}");
+            assert_eq!(v["stats"]["queue"], 1, "{v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1);
+            assert_eq!(v["trace"][0]["vars"]["x"], 0);
+            assert_eq!(v["prints"], json!([]));
         }
     }
 }

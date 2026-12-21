@@ -342,9 +342,9 @@ pub struct FrozenProgram {
     pub(crate) possible: bool,
     /// Whether the generator can read the printed states back as values
     pub(crate) replay_trace: bool,
-    /// Whether Init, Next, the VIEW, the fairness or a temporal PROPERTY reaches one of TLC's
-    /// runtime operators, whose effects or values depend on when TLC evaluates them
-    pub(crate) live_runtime: bool,
+    /// What each operator may do beyond computing a value, which every decision that depends
+    /// on it reads
+    pub(crate) uses: crate::uses::Analysis,
     /// How the temporal PROPERTIES are checked under `symmetry`
     pub(crate) symmetry_liveness: SymmetryLiveness,
     /// TLC's `-fp` ([`Options::fp`])
@@ -419,17 +419,6 @@ pub(crate) enum OnFull {
     /// Checks the rest of the level in TLC's order, the states with no slot included, so a
     /// failure there is TLC's first, and stops with `table full` at the level's end
     EndOfLevel,
-}
-
-/// Whether `e` calls one of TLC's runtime operators, whose effects or values depend on when
-/// TLC evaluates them
-fn calls_runtime(e: &Expr) -> bool {
-    if matches!(&e.kind, ExprKind::Builtin(bi, _) if bi.impure()) {
-        return true;
-    }
-    let mut any = false;
-    e.each_child(&mut |c| any = any || calls_runtime(c));
-    any
 }
 
 /// A conjunct of the SPECIFICATION that names a constant, which TLC evaluates as it reads the
@@ -4151,17 +4140,16 @@ impl<'a> Loader<'a> {
         } = self;
         // the compiled tier's liveness pass checks initial-state and [][A]_v PROPERTIES on its
         // own graph and takes no --slots, so a bound on the plain table does not stop those runs
-        let runtime = ops.iter().any(|op| calls_runtime(&op.body))
-            || init.iter().chain([&next]).any(calls_runtime)
-            || invariants.iter().any(|(_, e)| calls_runtime(e))
+        let uses = crate::uses::Analysis::new(&ops, &names);
+        let impure = |e: &Expr| !uses.expr(e).is_pure();
+        let runtime = uses.any_op_impure()
+            || init.iter().chain([&next]).any(impure)
+            || invariants.iter().any(|(_, e)| impure(e))
             || prop_parts
                 .iter()
                 .filter(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. }))
-                .any(|p| calls_runtime(p.expr()))
-            || constraints
-                .iter()
-                .chain(&action_constraints)
-                .any(calls_runtime);
+                .any(|p| impure(p.expr()))
+            || constraints.iter().chain(&action_constraints).any(impure);
         // the check always drives trace printing and post-search finalizers through one
         // schedule where its caller leaves them to it and its search stops at its first
         // failure, even with no ALIAS, `_POSSIBLE` or POSTCONDITION, so trace recovery prints
@@ -4180,12 +4168,12 @@ impl<'a> Loader<'a> {
             LoadMode::Simulate { .. } | LoadMode::Conform => false,
         };
         let observe_counterexample = {
-            let visible = |bi: &BuiltinId| {
-                matches!(bi, BuiltinId::Print | BuiltinId::PrintT)
-                    || matches!(bi, BuiltinId::Java(j) if !j.id().pure())
+            // a walk that prints, writes, draws or reads what can change is one TLC's worker
+            // makes visibly
+            let observed = |e: &Expr| {
+                let u = uses.expr(e);
+                u.observable() || u.varies()
             };
-            let hit = ops_reaching(&ops, visible);
-            let observed = |e: &Expr| expr_reaches(e, &hit, visible);
             let walk = init.iter().chain([&next]).chain(&view).any(observed);
             // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION;
             // without any named finalizer or printing walk, nothing observes the witness walk
@@ -4193,34 +4181,7 @@ impl<'a> Loader<'a> {
                 (finalizes && named) || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
-        let live_runtime = {
-            let leaf = |bi: &BuiltinId| {
-                matches!(
-                    bi,
-                    BuiltinId::TlcGet
-                        | BuiltinId::TlcSet
-                        | BuiltinId::RandomElement
-                        | BuiltinId::Print
-                        | BuiltinId::PrintT
-                        | BuiltinId::JavaTime
-                ) || matches!(bi, BuiltinId::Java(j) if !j.id().pure())
-            };
-            let hit = ops_reaching(&ops, leaf);
-            init.iter()
-                .chain([&next])
-                .chain(&view)
-                .chain(&fairness)
-                .chain(
-                    prop_parts
-                        .iter()
-                        .filter(|p| matches!(p, PropPart::Live { .. } | PropPart::Opaque { .. }))
-                        .map(PropPart::expr),
-                )
-                .any(|e| expr_reaches(e, &hit, leaf))
-        };
         let uses_trace = {
-            let leaf = |bi: &BuiltinId| matches!(bi, BuiltinId::Java(JavaNative::Trace));
-            let hit = ops_reaching(&ops, leaf);
             init.iter()
                 .chain([&next])
                 .chain(invariants.iter().map(|(_, e)| e))
@@ -4229,7 +4190,7 @@ impl<'a> Loader<'a> {
                 .chain(&action_constraints)
                 .chain(&view)
                 .chain(&fairness)
-                .any(|e| expr_reaches(e, &hit, leaf))
+                .any(|e| uses.expr(e).any_of(crate::uses::Uses::TRACE))
         };
         let uses_pick_successor = {
             let leaf = |bi: &BuiltinId| matches!(bi, BuiltinId::Java(JavaNative::PickSuccessor));
@@ -4333,7 +4294,7 @@ impl<'a> Loader<'a> {
             replay_trace: cfg.alias.is_some()
                 || !cfg.postconditions.is_empty()
                 || !cfg.possible.is_empty(),
-            live_runtime,
+            uses,
             symmetry_liveness: opts.symmetry_liveness,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,

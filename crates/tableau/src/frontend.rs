@@ -205,16 +205,6 @@ pub trait PropertyHost<'p> {
     fn refuse(&self, why: String) -> Self::Error;
     /// The engine's error for TLC's error building PROPERTY `name`'s tableau
     fn tableau_error(&self, name: &str, error: TableauError) -> Self::Error;
-    /// Checks a state-level part of PROPERTY `name` before it becomes an atom, where the
-    /// engine cannot tell an error TLC raises building the tableau from one it does not
-    fn check_state_leaf(
-        &self,
-        _name: &str,
-        _e: &'p Self::Node,
-        _env: &Self::Env,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
     /// If `e` in `env` is a call to a recursive operator whose arguments can be soundly
     /// equated across calls in `TLCState.Empty`, returns its call key for cycle detection
     fn recursive_call_key(&self, _e: &'p Self::Node, _env: &Self::Env) -> Option<Self::CallKey> {
@@ -586,20 +576,66 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         (en, st)
     }
 
-    /// The state-level part `e` of PROPERTY `name` as TLC builds it: its Boolean where it is
-    /// constant, else one atom, a compound evaluated with its own short-circuit
-    fn leaf(&mut self, name: &str, e: &'p H::Node, env: &H::Env) -> Result<Tf, H::Error> {
-        if is_constant(self.host, e, env) {
-            match self.host.eval_constant(e, env) {
-                ConstValue::Bool(b) => return Ok(Tf::Bool(b)),
-                ConstValue::Raised(err) => return Err(self.host.tableau_error(name, err)),
-                ConstValue::Refused(why) => {
-                    return Err(self.host.refuse(format!("PROPERTY {name}: {why}")));
-                }
-                ConstValue::Unknown => {}
-            }
+    /// TLC translates Boolean operands in order before it can fold their parent or wrap
+    /// it as one state predicate. A failing operand of a call or bounded quantifier instead
+    /// makes astToLiveAppl fall back to the original expression, evaluated as a whole
+    fn state_constant(
+        &self,
+        name: &str,
+        e: &'p H::Node,
+        env: &H::Env,
+        depth: u32,
+    ) -> Result<Option<bool>, H::Error> {
+        if depth > MAX_UNFOLD_DEPTH {
+            return Err(self.too_deep(name));
         }
-        self.host.check_state_leaf(name, e, env)?;
+        let d = depth + 1;
+        let child = |x| self.state_constant(name, x, env, d);
+        match self.host.shape(e, env) {
+            Shape::Label(x) => return child(x),
+            Shape::Let => {
+                if let Some((body, scope)) = self.host.unfold(e, env)? {
+                    return self.state_constant(name, body, &scope, d);
+                }
+            }
+            Shape::And(xs) | Shape::Or(xs) => {
+                for x in xs {
+                    child(x)?;
+                }
+            }
+            Shape::Implies(p, q) => {
+                child(p)?;
+                child(q)?;
+            }
+            Shape::Not(x) => {
+                child(x)?;
+            }
+            Shape::If(c, x, y) => match self.host.guard(c, env)? {
+                Some(b) => return child(if b { x } else { y }),
+                None => {
+                    child(c)?;
+                    child(x)?;
+                    child(y)?;
+                }
+            },
+            _ => {}
+        }
+        if !is_constant(self.host, e, env) {
+            return Ok(None);
+        }
+        match self.host.eval_constant(e, env) {
+            ConstValue::Bool(b) => Ok(Some(b)),
+            ConstValue::Raised(err) => Err(self.host.tableau_error(name, err)),
+            ConstValue::Refused(why) => Err(self.host.refuse(format!("PROPERTY {name}: {why}"))),
+            ConstValue::Unknown => Ok(None),
+        }
+    }
+
+    /// A compound state predicate keeps its own short-circuit order during search
+    fn leaf(&mut self, name: &str, e: &'p H::Node, env: &H::Env) -> Result<Tf, H::Error> {
+        if let Some(b) = self.state_constant(name, e, env, 0)? {
+            return Ok(Tf::Bool(b));
+        }
         let n = self.atoms.state.len() - self.state_label_offset;
         let k = self.atoms.state_atom(
             AtomKind::Pred(e),
@@ -1106,7 +1142,6 @@ pub fn assemble<X, E>(
         });
         formulas.push(f);
     }
-    let mut schedule = build_solutions(&fair, &formulas, state_order.len(), tick)?;
     // the negation of weak fairness still tests ENABLED before the step
     let mut step_guards = vec![None; step_order.len()];
     for &k in &step_order {
@@ -1114,9 +1149,9 @@ pub fn assemble<X, E>(
             let enabled = at(&st_re, source);
             let step = at(&sp_re, k);
             step_guards[step] = Some(enabled);
-            schedule.guard_step(enabled, step);
         }
     }
+    let schedule = build_solutions(&fair, &formulas, &step_guards, state_order.len(), tick)?;
     // the compounds are read by the tableau nodes alone
     tableau_atoms.extend((0..schedule.compounds.len()).map(|i| schedule.first_compound + i));
     Ok(PropertyPlan {
@@ -1137,9 +1172,68 @@ pub fn assemble<X, E>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn folded_fairness_leaves_no_guard_on_an_unrelated_step() {
+        use crate::tlc_schedule::ActionCheck;
+
+        let mut atoms = Atoms::default();
+        for enabled in [Some(0), Some(1), None] {
+            atoms.step_atom(
+                AtomKind::Angle {
+                    act: (),
+                    sub: (),
+                    enabled,
+                },
+                &(),
+                String::new(),
+            );
+        }
+        let temporal = [
+            (
+                "Folded".into(),
+                Tf::or(vec![Tf::Bool(true), Tf::fairness(false, 0, 0)]),
+            ),
+            ("Weak".into(), Tf::always(Tf::fairness(false, 1, 1))),
+            ("Strong".into(), Tf::fairness(true, 2, 2)),
+        ];
+        let plan = assemble(
+            &PlanInput {
+                state_atoms: 3,
+                step_atoms: &atoms.step,
+                temporal: &temporal,
+                assume: &[],
+                fair: &[],
+                leading_state: &[],
+                extra_step: &[],
+            },
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(plan.state_order, [1, 2]);
+        assert_eq!(plan.step_order, [1, 2]);
+        assert_eq!(plan.step_guards, [Some(0), None]);
+        let [solution] = plan.schedule.solutions.as_slice() else {
+            panic!("one graph solution")
+        };
+        assert_eq!(
+            solution.action_checks,
+            [
+                ActionCheck::Wf {
+                    enabled: 0,
+                    step: 0
+                },
+                ActionCheck::Step(1)
+            ]
+        );
+        assert_eq!(solution.state, [1]);
+    }
+
     #[derive(Clone, Debug)]
     enum FakeNode {
         StateAtom,
+        True,
+        Fault,
+        Or(Vec<FakeNode>),
         Eventually(Box<FakeNode>),
         RecCall(u32),
         DecCall(u32),
@@ -1161,7 +1255,8 @@ mod tests {
         fn shape(&self, e: &'p FakeNode, _env: &u32) -> Shape<'p, FakeNode, ()> {
             match e {
                 FakeNode::Eventually(x) => Shape::Eventually(x),
-                FakeNode::StateAtom | FakeNode::RecCall(_) | FakeNode::DecCall(_) => Shape::Other,
+                FakeNode::Or(xs) => Shape::Or(xs),
+                _ => Shape::Other,
             }
         }
 
@@ -1186,14 +1281,19 @@ mod tests {
         fn level(&self, e: &'p FakeNode, _env: &u32, _sem: LevelSemantics) -> Level {
             match e {
                 FakeNode::StateAtom => Level::State,
+                FakeNode::True | FakeNode::Fault | FakeNode::Or(_) => Level::Constant,
                 FakeNode::Eventually(_) | FakeNode::RecCall(_) | FakeNode::DecCall(_) => {
                     Level::Temporal
                 }
             }
         }
 
-        fn eval_constant(&self, _e: &'p FakeNode, _env: &u32) -> ConstValue {
-            ConstValue::Unknown
+        fn eval_constant(&self, e: &'p FakeNode, _env: &u32) -> ConstValue {
+            match e {
+                FakeNode::True | FakeNode::Or(_) => ConstValue::Bool(true),
+                FakeNode::Fault => ConstValue::Raised(TableauError::DivisionByZero),
+                _ => ConstValue::Unknown,
+            }
         }
 
         fn guard(&self, _e: &'p FakeNode, _env: &u32) -> Result<Option<bool>, TableauError> {
@@ -1223,6 +1323,24 @@ mod tests {
                 _ => None,
             }
         }
+    }
+
+    #[test]
+    fn short_circuit_in_the_parent_cannot_hide_a_tableau_error() {
+        let host = FakeHost {
+            loop_body: &FakeNode::StateAtom,
+            dec_body: &FakeNode::StateAtom,
+            base_body: &FakeNode::StateAtom,
+        };
+        let expr = FakeNode::Eventually(Box::new(FakeNode::Or(vec![
+            FakeNode::True,
+            FakeNode::Fault,
+        ])));
+        let mut atoms = HostAtoms::<FakeHost<'_>>::default();
+        assert_eq!(
+            Translator::new(&host, &mut atoms).formula("Prop", &expr, &0),
+            Err(TableauError::DivisionByZero)
+        );
     }
 
     #[test]

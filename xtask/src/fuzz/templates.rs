@@ -28,9 +28,12 @@
 //!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
 //!   constant-folding temporal branches, nested `IF`s with temporal arms, `WF` and `SF` inside
 //!   a property, constant quantifiers, constant parts that raise as TLC builds the tableau,
-//!   labels, and `WF` and `SF` over an action whose `ENABLED` raises, beside `Next` and `Inv`
-//!   evaluation errors, and folded temporal properties alone or with a remaining action or
-//!   liveness obligation
+//!   including an operand a Boolean fold would short-circuit, written in place, behind a name
+//!   or under a bound variable, labels, and `WF` and `SF` over an action whose `ENABLED`
+//!   raises, beside `Next` and `Inv` evaluation errors, folded temporal properties alone or
+//!   with a remaining action or liveness obligation, the prints of the liveness step after a
+//!   stop beside a printing ALIAS and POSTCONDITION and the replay of `Next`, a particle short
+//!   circuit on states a step reaches under a VIEW, and a safety hit before another solution
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on, plus a POSTCONDITION
@@ -3093,11 +3096,162 @@ Inv == \{op} x, y \in s : IF {first} = {k} THEN {decision} ELSE 1 \div ({k} - {s
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, nested `IF`s with temporal
 /// arms, fairness inside a property, constant quantifiers, constant parts that raise,
-/// labels, fairness over an action whose `ENABLED` raises, and a step atom over a recursive
-/// function read in both arms of an `IF`, beside `Next` and `Inv` evaluation errors
+/// labels, particle short circuits, initial error traces, fairness subscript errors,
+/// register order, equal sets with different representations, a constant operand that raises
+/// where a Boolean fold would short-circuit it, written in place, behind a name or under a
+/// bound variable, a step atom over a recursive function read in both arms of an `IF`, the
+/// liveness step's prints after a stop beside a printing ALIAS and POSTCONDITION, a particle
+/// short circuit on reached states under a VIEW, a safety hit before another solution, the
+/// recovery a printing ALIAS interleaves with on a lasso, a safety hit and a liveness error,
+/// and a printing Next a safety-temporal check runs again on a state it revisits, beside
+/// `Next` and `Inv` evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["temporal"]);
     if rng.chance(1, 6) {
+        if rng.chance(1, 2) {
+            // keep these checks free of other failures that can stop the search first
+            const BROKEN: &str = r#"x' = 1 \/ (PrintT("NEXT_ERR") /\ x' = 1 \div 0)"#;
+            const REGISTER: &str = r"0 /\ TLCSet(1,0)";
+            let (init, next, prop, view, feature) = *rng.pick(&[
+                (REGISTER, "x' = 1", r#"<>[][IF x' = x THEN PrintT("stutter") ELSE (1 \div 0 = 0)]_x"#, false, "print_before_fault"),
+                (REGISTER, "x' = 1", r#"<>[][IF x' = x THEN (PrintT("PRINT_A") /\ Assert(FALSE,"A")) ELSE (PrintT("PRINT_B") /\ Assert(FALSE,"B"))]_x"#, false, "printing_faults"),
+                (REGISTER, "x' = 1", r"<>[][IF x' = x THEN (TLCSet(1,1) /\ (1 \div 0 = 0)) ELSE 1 \div 0 = 0]_x", false, "failing_writes"),
+                (REGISTER, "x' = x", r"<>[][x' = x /\ PrintT(TLCGet(1)) /\ TLCSet(1,TLCGet(1)+1) /\ (1 \div 0 = 0)]_x", false, "retry_increment"),
+                ("0", "x' = 1", r#"<>(Cardinality({x, "a"}) = 1)"#, false, "initial_method"),
+                ("0", r"IF x = 0 THEN x' = 1 ELSE x' = 1 \div 0", "~<>(x = 0)", true, "view_safety_before_next"),
+                ("0", "x' = 1", r"~<>(x = 0) /\ []<>(1 \div x = 0)", true, "view_safety_before_fault"),
+                ("{2}", "x' = 2..2", r#"[][](ToString(x) = "{2}")"#, true, "view_set_representation"),
+                ("0", BROKEN, r"(~<>(x = 0)) /\ ([]<>(1 \div x = 0))", false, "next_safety_first"),
+                ("0", BROKEN, r"([]<>(1 \div x = 0)) /\ (~<>(x = 0))", false, "next_fault_first"),
+                (
+                    "0",
+                    "x' = 1",
+                    r"<>(x = 0) \/ <>(Bad = 1)",
+                    false, "particle_short_circuit",
+                ),
+                ("0", "x' = 1", "WF_Bad(Off)", false, "disabled_weak_subscript"),
+                ("0", "x' = 1", "WF_Bad(A)", false, "enabled_weak_subscript"),
+                ("0", "x' = 1", "SF_Bad(Off)", false, "disabled_strong_subscript"),
+                (
+                    "0",
+                    "x' = 1",
+                    r"<>((CHOOSE i \in {x} : i # x) = 1)",
+                    false, "initial_choose",
+                ),
+                ("0", "x' = 1", "<>([a |-> x].b = 1)", false, "initial_field"),
+                ("0", "x' = 1", "<>(Bad = 1)", false, "initial_division"),
+                (
+                    "0",
+                    "x' = 1",
+                    "<>(Head(IF x = 0 THEN <<>> ELSE <<x>>) = 1)",
+                    false, "initial_head",
+                ),
+                ("0", "x' = 1", r#"<>Assert(x # 0,"bad")"#, false, "initial_assert"),
+                (
+                    r"0 /\ TLCSet(1,0)",
+                    "x' = 1",
+                    r"<>[][IF x' = x THEN TLCSet(1,1) ELSE (TLCGet(1) = 1 \/ 1 \div 0 = 0)]_x",
+                    false, "successor_register_order",
+                ),
+                (
+                    "{2}",
+                    "x' = 2..2",
+                    r#"[][](ToString(x) = "{2}")"#,
+                    false, "safety_set_representation",
+                ),
+                // building the tableau evaluates a constant operand a fold would skip (TLC
+                // exits 255 before Init), but not one behind a name or a bound variable
+                ("0", "x' = 1", r"<>(TRUE \/ 1 \div 0 = 0)", false, "short_circuit_constant_operand"),
+                ("0", "x' = 1", "<>D", false, "short_circuit_named_operand"),
+                (
+                    "0",
+                    "x' = 1",
+                    r"<>(\A i \in {1} : TRUE \/ i \div 0 = 0)",
+                    false, "short_circuit_bound_operand",
+                ),
+                // the liveness step after a stop prints after the trace, its ALIAS rows and the
+                // POSTCONDITIONs' output, and before the replay of Next for its call stack
+                (
+                    "0",
+                    r#"PrintT("NEXT") /\ x' = 1"#,
+                    r#"<>[](PrintT(<<"LIVE", x>>))"#,
+                    false, "stop_prints_after_finalizers",
+                ),
+                (
+                    "0",
+                    r#"PrintT("STEP") /\ IF x = 1 THEN PrintT("ERR") /\ x' = 1 \div 0 ELSE x' = 1"#,
+                    r#"<>[](PrintT(<<"LIVE", x>>))"#,
+                    false, "stop_prints_before_replay",
+                ),
+                // a particle that stops at a false literal leaves the rest untested on the
+                // state a step reaches under a VIEW
+                ("0", r"x' = (x + 1) % 3", r"<>(x = 1 /\ <>(x = 2))", true, "view_reached_short_circuit"),
+                // TLC runs every solution of the liveness step before it reports a safety hit
+                ("0", "x' = 1", r"(~<>(x = 0)) /\ (<>[](x = 1))", false, "safety_hit_then_solution"),
+                // TLC recovers a counterexample's states between its ALIAS rows, prints a
+                // safety hit's and a liveness error's trace with the same schedule and runs
+                // Next again on a state its safety-temporal checker revisits
+                (
+                    "0",
+                    r#"PrintT(<<"N", x>>) /\ x' = IF x < 3 THEN x + 1 ELSE 2"#,
+                    "<>[](x = 2)",
+                    false, "lasso_alias_recovery",
+                ),
+                (
+                    "0",
+                    r#"PrintT(<<"N", x>>) /\ x' = (x + 1) % 4"#,
+                    r"(~<>(x = 2)) /\ (<>[](x = 1))",
+                    false, "safety_hit_alias_recovery",
+                ),
+                (
+                    "0",
+                    r#"PrintT(<<"N", x>>) /\ x' = (x + 1) % 3"#,
+                    r"[](x = 1 => [](x # 5))",
+                    false, "safety_revisit_next",
+                ),
+                (
+                    "0",
+                    r#"PrintT(<<"N", x>>) /\ x' = (x + 1) % 3"#,
+                    r"[]<>(1 \div (x - 2) = 0 \/ TRUE)",
+                    false, "liveness_error_alias_recovery",
+                ),
+            ]);
+            features.insert(feature);
+            // a printing ALIAS and POSTCONDITION, the first beside a false invariant
+            const FINALIZERS: &str = "Al == [x |-> x, p |-> PrintT(<<\"ALIAS\", x>>)]\n\
+                                      Post == PrintT(<<\"POST\", TLCGet(\"stats\").distinct>>)\n";
+            let (named, finalized) = match feature {
+                "short_circuit_named_operand" => ("D == TRUE \\/ 1 \\div 0 = 0\n".into(), ""),
+                "stop_prints_after_finalizers" => (
+                    format!("Inv == x = 0\n{FINALIZERS}"),
+                    "INVARIANT Inv\nALIAS Al\nPOSTCONDITION Post\n",
+                ),
+                "stop_prints_before_replay"
+                | "lasso_alias_recovery"
+                | "safety_hit_alias_recovery"
+                | "liveness_error_alias_recovery" => {
+                    (FINALIZERS.into(), "ALIAS Al\nPOSTCONDITION Post\n")
+                }
+                _ => (String::new(), ""),
+            };
+            let body = format!(
+                r"VARIABLE x
+Init == x = {init}
+Next == {next}
+V == x
+A == x' = 1
+Off == FALSE /\ A
+Bad == 1 \div x
+{named}Prop == {prop}
+"
+            );
+            let view = if view { "VIEW V\n" } else { "" };
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: format!("INIT Init\nNEXT Next\nPROPERTY Prop\n{view}{finalized}"),
+                features,
+            };
+        }
         let (startup, prop, feature) = *rng.pick(&[
             ("ASSUME FALSE", r"TRUE \/ <>(x = 1)", "fold_before_assume"),
             (
@@ -3564,7 +3718,11 @@ mod tests {
     fn each_template_reaches_its_bug_class() {
         let features = |t: Template| -> BTreeSet<&'static str> {
             // the override cases also split on the key class, domain size and value range
-            let seeds = if t == Template::Override { 8192 } else { 200 };
+            let seeds = match t {
+                Template::Override => 8192,
+                Template::Temporal => 2048,
+                _ => 200,
+            };
             (0..seeds)
                 .flat_map(|s| t.generate(s).unwrap().features)
                 .collect()
@@ -3798,6 +3956,38 @@ mod tests {
             (
                 Template::Temporal,
                 &[
+                    "print_before_fault",
+                    "printing_faults",
+                    "failing_writes",
+                    "retry_increment",
+                    "initial_method",
+                    "view_safety_before_next",
+                    "view_safety_before_fault",
+                    "view_set_representation",
+                    "next_safety_first",
+                    "next_fault_first",
+                    "particle_short_circuit",
+                    "disabled_weak_subscript",
+                    "enabled_weak_subscript",
+                    "disabled_strong_subscript",
+                    "initial_choose",
+                    "initial_field",
+                    "initial_division",
+                    "initial_head",
+                    "initial_assert",
+                    "successor_register_order",
+                    "safety_set_representation",
+                    "short_circuit_constant_operand",
+                    "short_circuit_named_operand",
+                    "short_circuit_bound_operand",
+                    "stop_prints_after_finalizers",
+                    "stop_prints_before_replay",
+                    "view_reached_short_circuit",
+                    "safety_hit_then_solution",
+                    "lasso_alias_recovery",
+                    "safety_hit_alias_recovery",
+                    "liveness_error_alias_recovery",
+                    "safety_revisit_next",
                     "fold_before_assume",
                     "empty_before_assume",
                     "action_before_assume",

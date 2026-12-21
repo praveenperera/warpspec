@@ -24,8 +24,8 @@ use super::formula::Fair;
 use super::graph::Recorder;
 
 use warpspec_tableau::product::{
-    Best, Cursor as Cur, Cycle, Judgment, Literal, MAX_NODES, Need, Order, Pairs, Parallel,
-    Relation, Rules, Search, Site, StemLimit, competes, competing, cost, improves, tight,
+    Best, Cursor as Cur, Cycle, Judgment, Literal, MAX_NODES, Need, Order, Pairs, Parallel, Rules,
+    Site, StemLimit, competing, cost, improves, tight,
 };
 
 /// Gives the check up at the machine's deadline, looking at the clock every few thousand
@@ -81,23 +81,50 @@ impl Product<'_, '_> {
     /// Whether node `q`'s literals hold in state `s` itself, as on an initial state, which
     /// is the first of its view and so the one TLC tests
     fn state_ok(&self, q: usize, s: u32) -> bool {
-        let on_s = |l: &Literal| l.holds(|a| self.g.state_bit(s, a as usize));
-        self.state_lits[q].iter().all(on_s) && self.reached_lits[q].iter().all(on_s)
+        all_hold(&[
+            &self.on_state(&self.state_lits[q], s),
+            &self.on_state(&self.reached_lits[q], s),
+        ])
     }
 
     /// Whether node `q`'s literals hold where edge `e` to state `t` arrives
     fn arrives(&self, q: usize, e: usize, t: u32) -> bool {
-        self.state_lits[q]
-            .iter()
-            .all(|&l| l.holds(|a| self.g.state_bit(t, a as usize)))
-            && self.reached_ok(q, e)
+        all_hold(&[
+            &self.on_state(&self.state_lits[q], t),
+            &self.on_reached(q, e),
+        ])
     }
 
-    /// Whether node `q`'s literals over the tableau atoms hold on the state edge `e` reached
+    /// Literals `lits` read on state `s`
+    fn on_state<'l>(
+        &'l self,
+        lits: &'l [Literal],
+        s: u32,
+    ) -> Lits<'l, impl Fn(usize) -> Option<bool> + 'l, impl Fn(usize) -> bool + 'l> {
+        Lits {
+            lits,
+            tested: move |a| self.g.tested_bit(s, a),
+            read: move |a| self.g.state_bit(s, a),
+        }
+    }
+
+    /// Node `q`'s literals over the tableau atoms read on the state edge `e` reached
+    fn on_reached(
+        &self,
+        q: usize,
+        e: usize,
+    ) -> Lits<'_, impl Fn(usize) -> Option<bool> + '_, impl Fn(usize) -> bool + '_> {
+        Lits {
+            lits: &self.reached_lits[q],
+            tested: move |a| self.g.tested_reached_bit(e, a),
+            read: move |a| self.g.reached_bit(e, a),
+        }
+    }
+
+    /// Whether node `q`'s literals over the tableau atoms hold on the state edge `e` reached,
+    /// with [`all_hold`]'s rule for an atom the step never tested
     fn reached_ok(&self, q: usize, e: usize) -> bool {
-        self.reached_lits[q]
-            .iter()
-            .all(|&l| l.holds(|a| self.g.reached_bit(e, a as usize)))
+        all_hold(&[&self.on_reached(q, e)])
     }
 
     /// Whether edge `e` from `s` reaches the pair (t, q2) and is the edge the product keeps
@@ -185,6 +212,41 @@ impl Product<'_, '_> {
     }
 }
 
+/// Literals with how their atoms read: `tested` gives each atom TLC evaluated and `read` every
+/// atom, noting one never tested so the check refuses
+struct Lits<'l, T, F> {
+    lits: &'l [Literal],
+    tested: T,
+    read: F,
+}
+
+/// One slice of a node's literals, as [`all_hold`] reads it
+trait LitSlice {
+    /// Whether TLC tested any literal of the slice false
+    fn tested_false(&self) -> bool;
+    /// Whether every literal holds, reading an untested atom as [`Lits::read`] does
+    fn reads_true(&self) -> bool;
+}
+
+impl<T: Fn(usize) -> Option<bool>, F: Fn(usize) -> bool> LitSlice for Lits<'_, T, F> {
+    fn tested_false(&self) -> bool {
+        self.lits
+            .iter()
+            .any(|l| (self.tested)(l.atom() as usize).is_some_and(|b| b != l.positive()))
+    }
+
+    fn reads_true(&self) -> bool {
+        self.lits
+            .iter()
+            .all(|&l| l.holds(|a| (self.read)(a as usize)))
+    }
+}
+
+/// Whether every literal of `slices` holds: one tested false in any slice decides before one
+/// never tested in any other is read, whose read refuses the check where it could decide
+fn all_hold(slices: &[&dyn LitSlice]) -> bool {
+    !slices.iter().any(|s| s.tested_false()) && slices.iter().all(|s| s.reads_true())
+}
 /// The product of `g` with the tableau `nodes`: the pairs an initial pair reaches
 fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> R<Product<'a, 'p>> {
     let n = g.states.len();
@@ -427,8 +489,6 @@ struct Scc {
     order: Order,
     /// When collecting, the distinct graph states of each fair accepting component found
     comps: Option<BudgetedVec<Vec<u32>>>,
-    /// When a target is given, the nodes from which the outer pass found it reachable
-    reaches_target: Option<BudgetedVec<bool>>,
 }
 
 /// A frame of the components' search: the node, where it is in its successors, and whether
@@ -440,7 +500,7 @@ struct Frame {
 }
 
 impl Scc {
-    fn new(n: usize, order: Order, target: bool, gate: &Gate) -> R<Self> {
+    fn new(n: usize, order: Order, gate: &Gate) -> R<Self> {
         let mut label = BudgetedVec::new();
         let mut rindex = BudgetedVec::new();
         let mut root = BudgetedVec::new();
@@ -450,13 +510,6 @@ impl Scc {
         rindex.resize(n, 0, Some(gate), why)?;
         root.resize(n, false, Some(gate), why)?;
         found.resize(n, false, Some(gate), why)?;
-        let reaches_target = if target {
-            let mut rt = BudgetedVec::new();
-            rt.resize(n, false, Some(gate), why)?;
-            Some(rt)
-        } else {
-            None
-        };
         Ok(Scc {
             label,
             rindex,
@@ -465,8 +518,7 @@ impl Scc {
             next_label: 1,
             found_any: false,
             order,
-            comps: target.then(BudgetedVec::new),
-            reaches_target,
+            comps: (order == Order::All).then(BudgetedVec::new),
         })
     }
 
@@ -485,15 +537,12 @@ impl Scc {
         self.order.done(self.found_any)
     }
 
-    /// One pass over the nodes labeled `lbl`, starting from each of `roots` not yet reached;
-    /// on the outer pass, `target` marks the nodes whose reachers `reaches_target` records
-    #[allow(clippy::too_many_arguments)]
+    /// One pass over the nodes labeled `lbl`, starting from each of `roots` not yet reached
     fn pass(
         &mut self,
         p: &Product,
         roots: &[u32],
         lbl: u32,
-        target: Option<&[bool]>,
         rules: &Rules,
         work: &mut BudgetedVec<u32>,
         clock: &mut Clock,
@@ -558,24 +607,6 @@ impl Scc {
                             }
                             self.rindex[v as usize] = comp;
                             comp -= 1;
-                            if lbl == 0
-                                && let (Some(target), Some(reaches)) =
-                                    (target, self.reaches_target.as_mut())
-                            {
-                                let mut hits = false;
-                                for &u in &members {
-                                    hits = hits || target[u as usize] || {
-                                        let mut h = false;
-                                        p.each(u, |w, _, _| h |= reaches[w as usize]);
-                                        h
-                                    };
-                                }
-                                if hits {
-                                    for &u in &members {
-                                        reaches[u as usize] = true;
-                                    }
-                                }
-                            }
                             self.component(p, &members, looped, rules, work, clock)?;
                             if self.done() {
                                 return Ok(());
@@ -710,7 +741,7 @@ impl Scc {
                 self.rindex[u as usize] = 0;
             }
             if !rest.is_empty() {
-                self.pass(p, &rest, lbl, None, rules, work, clock)?;
+                self.pass(p, &rest, lbl, rules, work, clock)?;
             }
             return Ok(());
         }
@@ -728,19 +759,12 @@ impl Scc {
 
 /// Searches the product's components from its initial pairs `inits`, marking the nodes of
 /// fair accepting ones in `found`: under `Order::First` (VIEW) it stops at the first in
-/// Tarjan's completion order, as TLC does, and under `Search::Compare` it records every one's graph
+/// Tarjan's completion order, as TLC does, and under `Order::All` it records every one's graph
 /// states in `comps`
-fn search(
-    p: &Product,
-    rules: &Rules,
-    inits: &[u32],
-    search: Search<&[bool]>,
-    clock: &mut Clock,
-) -> R<Scc> {
+fn search(p: &Product, rules: &Rules, inits: &[u32], order: Order, clock: &mut Clock) -> R<Scc> {
     let n = p.len();
     let gate = &clock.m.memory;
-    let (order, target) = search.split();
-    let mut scc = Scc::new(n, order, target.is_some(), gate)?;
+    let mut scc = Scc::new(n, order, gate)?;
     // the first pass searches every node, all labeled 0, from the initial pairs on, so the
     // order components complete in is TLC's under a VIEW; each later one, a component strong
     // fairness pruned: its nodes, then their count, on `work`
@@ -757,7 +781,7 @@ fn search(
     for v in 0..n as u32 {
         roots.push_within_capacity(v);
     }
-    scc.pass(p, &roots, 0, target, rules, &mut work, clock)?;
+    scc.pass(p, &roots, 0, rules, &mut work, clock)?;
     drop(roots);
     while let Some(len) = work.pop() {
         let lbl = scc.fresh_label()?;
@@ -773,7 +797,7 @@ fn search(
             scc.rindex[v as usize] = 0;
             set.push_within_capacity(v);
         }
-        scc.pass(p, &set, lbl, None, rules, &mut work, clock)?;
+        scc.pass(p, &set, lbl, rules, &mut work, clock)?;
     }
     Ok(scc)
 }
@@ -789,10 +813,6 @@ pub(super) struct Outcome {
     /// selected one among them: which one TLC selects depends on its fingerprint order, so
     /// each must replay as TLC replays it
     pub accepting: Vec<Vec<u32>>,
-    /// Under a VIEW, whether another fair accepting component can complete before the
-    /// selected one in some order of Tarjan's search, so that TLC's counterexample depends on
-    /// its fingerprint order
-    pub ambiguous: bool,
     /// Under a VIEW, every shortest stem into the selected component
     pub stems: Stems,
 }
@@ -819,8 +839,21 @@ pub(super) fn view_refusal(why: impl std::fmt::Display) -> Fault {
 
 /// Searches one check's product for a fair accepting cycle; returns the lasso's stem and
 /// cycle as graph states when there is one, and under a VIEW what its replay is checked
-/// against
+/// against. A search that read a state atom the run never evaluated refuses
 pub(super) fn check(
+    m: &Machine<'_>,
+    g: &Recorder<'_>,
+    property: &str,
+    t: &Tableau,
+    fair: &[Fair],
+) -> R<Option<Outcome>> {
+    g.take_untested()?;
+    let out = search_product(m, g, property, t, fair);
+    g.take_untested()?;
+    out
+}
+
+fn search_product(
     m: &Machine<'_>,
     g: &Recorder<'_>,
     property: &str,
@@ -851,25 +884,13 @@ pub(super) fn check(
         fair.iter().copied(),
     );
     let inits = p.inits(&clock.m.memory)?;
-    // observable replay must use the first completed component, as LiveCheck does
-    let scc = search(
-        &p,
-        &rules,
-        &inits,
-        if g.use_tlc_schedule() {
-            Search::First
-        } else {
-            Search::check(g.view, m.prog.simulate_mode)
-        },
-        &mut clock,
-    )?;
+    let scc = search(&p, &rules, &inits, Order::First, &mut clock)?;
     if !scc.found_any {
         return Ok(None);
     }
 
-    // the stem: fewest behavior steps from an initial pair into any of the components
-    // (under a VIEW, `found` holds only the first fair accepting component the search
-    // completed)
+    // the shortest stem into the first accepting component the search completed, TLC's
+    // when it is the only fair one
     let Scc {
         label,
         mut rindex,
@@ -913,7 +934,6 @@ pub(super) fn check(
         cycle,
         comp_states: Vec::new(),
         accepting: Vec::new(),
-        ambiguous: false,
         stems: Stems::default(),
     };
     if g.view {
@@ -928,14 +948,10 @@ pub(super) fn check(
         comp_states.sort_unstable();
         comp_states.dedup_by_key(|s| *s);
         out.comp_states = comp_states.into_inner();
-        // the search stopped at the first component; another finds them all, recording
-        // which nodes reach the selected one
-        let all = search(&p, &rules, &inits, Search::Compare(&found), &mut clock)?;
+        // the search stopped at the first component; another finds them all, each of which
+        // TLC may select, so each must replay
+        let all = search(&p, &rules, &inits, Order::All, &mut clock)?;
         out.accepting = all.comps.map(BudgetedVec::into_inner).unwrap_or_default();
-        if out.accepting.len() > 1 {
-            let reaches = all.reaches_target.as_deref().expect("a target was given");
-            out.ambiguous = !unique_first_component(&p, &found, &all.found, reaches, &mut clock)?;
-        }
     }
     Ok(Some(out))
 }
@@ -1060,56 +1076,6 @@ fn stems_into(p: &Product, inits: &[u32], found: &[bool], clock: &mut Clock) -> 
         edges: edges.into_inner(),
         targets: targets.into_inner(),
     })
-}
-
-/// Under a VIEW, whether `first` is the unique minimal fair accepting component: every node
-/// of another fair accepting component reaches `first`, and no node of `first` reaches
-/// another, so every order of Tarjan's search (under any TLC `-fp` seed) completes `first`
-/// first
-fn unique_first_component(
-    p: &Product,
-    first: &[bool],
-    all: &[bool],
-    reaches_first: &[bool],
-    clock: &mut Clock,
-) -> R<bool> {
-    let n = p.len();
-    if (0..n).any(|v| competes(all[v], first[v], Relation::ReachesFirst(reaches_first[v]))) {
-        return Ok(false);
-    }
-    let gate = &clock.m.memory;
-    let why = || format!("the liveness component dominance check of {n} product nodes");
-    let mut seen: BudgetedVec<bool> = BudgetedVec::new();
-    seen.extend_from_slice(first, Some(gate), why)?;
-    let mut queue: BudgetedDeque<u32> = BudgetedDeque::new();
-    for v in 0..n as u32 {
-        if first[v as usize] {
-            queue.push_back(v, Some(gate), why)?;
-        }
-    }
-    // Reuse a single scratch buffer across expanded nodes so bounded runs avoid per-node probes.
-    let mut next: BudgetedVec<u32> = BudgetedVec::new();
-    while let Some(v) = queue.pop_front() {
-        clock.tick()?;
-        next.clear();
-        p.try_each(v, |w, _, _| {
-            if !seen[w as usize] {
-                next.push(w, Some(gate), why)?;
-            }
-            Ok(())
-        })?;
-        for &w in &next {
-            if seen[w as usize] {
-                continue;
-            }
-            if competes(all[w as usize], first[w as usize], Relation::FromFirst) {
-                return Ok(false);
-            }
-            seen[w as usize] = true;
-            queue.push_back(w, Some(gate), why)?;
-        }
-    }
-    Ok(true)
 }
 
 /// A component: its label, its nodes in order and each node's place among them
@@ -1407,12 +1373,10 @@ mod tests {
     use crate::memory::MemoryLimit;
     use crate::value::Cutoff;
 
-    #[test]
-    fn lasso_credits_only_the_chosen_parallel_edge() {
-        let dir = std::env::temp_dir().join(format!(
-            "warpspec-interp-prod-parallel-{}",
-            std::process::id()
-        ));
+    /// A loaded one-variable spec for a machine the graph tests read through
+    fn minimal_program(tag: &str) -> crate::load::Program {
+        let dir =
+            std::env::temp_dir().join(format!("warpspec-interp-prod-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create tempdir");
         let spec = dir.join("M.tla");
@@ -1426,18 +1390,170 @@ mod tests {
         let prog =
             load(&spec, &cfg, &Options::default(), LoadMode::Bfs).expect("load minimal spec");
         let _ = std::fs::remove_dir_all(&dir);
+        prog
+    }
 
+    fn machine(prog: &crate::load::Program) -> Machine<'_> {
         let cutoff = Cutoff {
             deadline: Cell::new(None),
             cancel: None,
         };
-        let m = Machine::with_limits(
-            &prog,
+        Machine::with_limits(
+            prog,
             crate::capability::grant(crate::capability::Recorded::default()),
             cutoff,
             MemoryLimit::default(),
             8 * 1024 * 1024,
+        )
+    }
+
+    fn empty_plan<'p>() -> super::super::formula::Plan<'p> {
+        super::super::formula::Plan {
+            state: Vec::new(),
+            step: Vec::new(),
+            used_step: Vec::new(),
+            fair: Vec::new(),
+            checks: Vec::new(),
+            tableau_props: Vec::new(),
+            tableau_atoms: Vec::new(),
+            source_atoms: Vec::new(),
+            replay: None,
+            schedule: Default::default(),
+        }
+    }
+
+    /// Under a VIEW, a tableau atom the step never evaluated on the state it reached, because
+    /// TLC's particle stopped at an earlier false literal, refuses the check rather than read
+    /// as false, where `~a` would hold; one tested false still decides before it
+    #[test]
+    fn an_untested_atom_on_a_reached_state_refuses() {
+        let prog = minimal_program("reached");
+        let m = machine(&prog);
+        // one node that needs `~a` (atom 0) and a second atom 1, looping on itself
+        let tableau = |lits: Vec<u32>| Tableau {
+            nodes: vec![TNode {
+                init: true,
+                lits,
+                succ: vec![0],
+            }],
+            accept: Vec::new(),
+            safety_sink: None,
+        };
+        let not_a = 0;
+        let b = (1 << 2) | 1;
+        // 0 -> 1 -> 1, where the step into 1 tested `a` (dbits_set) as `set` says
+        let graph = |set: u64, reached: u64| {
+            let mut plan = empty_plan();
+            plan.tableau_atoms = vec![0, 1];
+            let mut g = Recorder::new(plan, true, Vec::new());
+            g.dw = 1;
+            g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
+            g.init = BudgetedVec::from_vec(vec![0]);
+            g.sbits = BudgetedVec::from_vec(vec![0b10, 0b10]);
+            g.sbits_set = BudgetedVec::from_vec(vec![0b11, 0b11]);
+            g.off = BudgetedVec::from_vec(vec![0, 1, 2]);
+            g.dst = BudgetedVec::from_vec(vec![1, 1]);
+            g.ebits = BudgetedVec::from_vec(vec![0, 0]);
+            g.labels = BudgetedVec::from_vec(vec![None, None]);
+            g.own = BudgetedVec::from_vec(vec![true, true]);
+            g.dbits = BudgetedVec::from_vec(vec![reached, 0b10]);
+            g.dbits_set = BudgetedVec::from_vec(vec![set, 0b11]);
+            g
+        };
+        let lasso = |g: &Recorder<'_>, lits: Vec<u32>| {
+            check(&m, g, "P", &tableau(lits), &[]).map(|o| o.map(|o| (o.stem, o.cycle)))
+        };
+        // every atom tested, `a` false: the lasso 0 -> 1 -> 1
+        let tested = graph(0b11, 0b10);
+        assert_eq!(tested.tested_reached_bit(0, 0), Some(false));
+        assert_eq!(
+            lasso(&tested, vec![not_a]).expect("check succeeds"),
+            Some((vec![0], vec![1]))
         );
+        // `a` never evaluated on the step into 1: refused, never read as false
+        let untested = graph(0b10, 0b10);
+        assert_eq!(untested.tested_reached_bit(0, 0), None);
+        let refused = lasso(&untested, vec![not_a]);
+        assert!(matches!(refused, Err(Fault::Unsupported(_))), "{refused:?}");
+        assert!(untested.take_untested().is_ok());
+        // `b` tested false there decides the node before the untested `a`: no lasso, no refusal
+        let decided = graph(0b10, 0b00);
+        assert_eq!(decided.tested_reached_bit(0, 1), Some(false));
+        assert_eq!(
+            lasso(&decided, vec![not_a, b]).expect("check succeeds"),
+            None
+        );
+    }
+
+    /// Under a VIEW, a node's literals split between the state an edge reaches and the
+    /// tableau atoms the step tested there. One tested false in either slice decides the node
+    /// before an untested atom in the other is read, so neither order refuses
+    #[test]
+    fn a_tested_false_literal_in_either_slice_decides_before_an_untested_one() {
+        let prog = minimal_program("slices");
+        let m = machine(&prog);
+        // one node that needs `a` (atom 0, a tableau atom read on the reached state) and `~c`
+        // (atom 1, read on the graph's state), looping on itself
+        let a = 1;
+        let not_c = 1 << 2;
+        let tableau = Tableau {
+            nodes: vec![TNode {
+                init: true,
+                lits: vec![a, not_c],
+                succ: vec![0],
+            }],
+            accept: Vec::new(),
+            safety_sink: None,
+        };
+        // 0 -> 1 -> 1: state 0 has `a` and not `c`, both tested; `state1` and `state1_set`
+        // give `c` on state 1, and `reached`/`reached_set` give `a` on the step into it
+        let graph = |state1: u64, state1_set: u64, reached: u64, reached_set: u64| {
+            let mut plan = empty_plan();
+            plan.tableau_atoms = vec![0];
+            let mut g = Recorder::new(plan, true, Vec::new());
+            g.dw = 1;
+            g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
+            g.init = BudgetedVec::from_vec(vec![0]);
+            g.sbits = BudgetedVec::from_vec(vec![0b01, 0b01 | state1]);
+            g.sbits_set = BudgetedVec::from_vec(vec![0b11, 0b01 | state1_set]);
+            g.off = BudgetedVec::from_vec(vec![0, 1, 2]);
+            g.dst = BudgetedVec::from_vec(vec![1, 1]);
+            g.ebits = BudgetedVec::from_vec(vec![0, 0]);
+            g.labels = BudgetedVec::from_vec(vec![None, None]);
+            g.own = BudgetedVec::from_vec(vec![true, true]);
+            g.dbits = BudgetedVec::from_vec(vec![reached, 0b01]);
+            g.dbits_set = BudgetedVec::from_vec(vec![reached_set, 0b01]);
+            g
+        };
+        let lasso = |g: &Recorder<'_>| {
+            check(&m, g, "P", &tableau, &[]).map(|o| o.map(|o| (o.stem, o.cycle)))
+        };
+        // every atom tested and both literals hold: the lasso 0 -> 1 -> 1
+        let holds = graph(0b00, 0b10, 0b01, 0b01);
+        assert_eq!(
+            lasso(&holds).expect("check succeeds"),
+            Some((vec![0], vec![1]))
+        );
+        // `c` never tested on state 1, `a` tested false on the step into it: decided, no lasso
+        let reached_false = graph(0b00, 0b00, 0b00, 0b01);
+        assert_eq!(reached_false.tested_bit(1, 1), None);
+        assert_eq!(reached_false.tested_reached_bit(0, 0), Some(false));
+        assert_eq!(lasso(&reached_false).expect("check succeeds"), None);
+        // `c` tested true on state 1, so `~c` is false, with `a` never tested on the step
+        let state_false = graph(0b10, 0b10, 0b00, 0b00);
+        assert_eq!(state_false.tested_bit(1, 1), Some(true));
+        assert_eq!(state_false.tested_reached_bit(0, 0), None);
+        assert_eq!(lasso(&state_false).expect("check succeeds"), None);
+        // with neither tested false, the untested `c` still refuses
+        let untested = graph(0b00, 0b00, 0b01, 0b01);
+        let refused = lasso(&untested);
+        assert!(matches!(refused, Err(Fault::Unsupported(_))), "{refused:?}");
+    }
+
+    #[test]
+    fn lasso_credits_only_the_chosen_parallel_edge() {
+        let prog = minimal_program("parallel");
+        let m = machine(&prog);
         let tableau = Tableau {
             nodes: vec![TNode {
                 init: true,
@@ -1460,26 +1576,14 @@ mod tests {
             },
         ];
 
-        let empty_plan = || super::super::formula::Plan {
-            state: Vec::new(),
-            step: Vec::new(),
-            used_step: Vec::new(),
-            fair: Vec::new(),
-            checks: Vec::new(),
-            tableau_props: Vec::new(),
-            tableau_atoms: Vec::new(),
-            source_atoms: Vec::new(),
-            replay: None,
-            schedule: Default::default(),
-        };
-
         // under VIEW without a tableau, two parallel edges 0 -> 1 carry different fairness bits
         // (edge 0 meets atom 0; edge 1 meets atom 1); seeking atom 1 first must take edge 1
         // without crediting edge 0's atom 0, so the cycle takes two trips 0 -> 1
-        let mut g = Recorder::new(empty_plan(), true);
+        let mut g = Recorder::new(empty_plan(), true, Vec::new());
         g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
         g.init = BudgetedVec::from_vec(vec![0]);
         g.sbits = BudgetedVec::from_vec(vec![0b11, 0b11]);
+        g.sbits_set = BudgetedVec::from_vec(vec![0b11, 0b11]);
         g.off = BudgetedVec::from_vec(vec![0, 2, 3]);
         g.dst = BudgetedVec::from_vec(vec![1, 1, 0]);
         g.ebits = BudgetedVec::from_vec(vec![0b01, 0b10, 0b00]);
@@ -1492,10 +1596,11 @@ mod tests {
         assert_eq!(out.cycle, vec![0, 1, 0, 1]);
 
         // parallel self-loops 0 -> 0 with distinct fairness bits likewise require one hop per edge
-        let mut g_self = Recorder::new(empty_plan(), true);
+        let mut g_self = Recorder::new(empty_plan(), true, Vec::new());
         g_self.states = BudgetedVec::from_vec(vec![List::from(Vec::new())]);
         g_self.init = BudgetedVec::from_vec(vec![0]);
         g_self.sbits = BudgetedVec::from_vec(vec![0b11]);
+        g_self.sbits_set = BudgetedVec::from_vec(vec![0b11]);
         g_self.off = BudgetedVec::from_vec(vec![0, 2]);
         g_self.dst = BudgetedVec::from_vec(vec![0, 0]);
         g_self.ebits = BudgetedVec::from_vec(vec![0b01, 0b10]);
@@ -1506,5 +1611,25 @@ mod tests {
             .expect("lasso found");
         assert_eq!(out_self.stem, Vec::<u32>::new());
         assert_eq!(out_self.cycle, vec![0, 0]);
+
+        // the same graph with fairness's ENABLED atom 1 never evaluated on state 1, which the
+        // weak fairness of atom 1's step reads there: refused, never read as false
+        let mut g_untested = Recorder::new(empty_plan(), true, Vec::new());
+        g_untested.states =
+            BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
+        g_untested.init = BudgetedVec::from_vec(vec![0]);
+        g_untested.sbits = BudgetedVec::from_vec(vec![0b11, 0b01]);
+        g_untested.sbits_set = BudgetedVec::from_vec(vec![0b11, 0b01]);
+        g_untested.off = BudgetedVec::from_vec(vec![0, 2, 3]);
+        g_untested.dst = BudgetedVec::from_vec(vec![1, 1, 0]);
+        g_untested.ebits = BudgetedVec::from_vec(vec![0b01, 0b10, 0b00]);
+        g_untested.labels = BudgetedVec::from_vec(vec![None, None, None]);
+        g_untested.own = BudgetedVec::from_vec(vec![true, true, true]);
+        assert_eq!(g_untested.tested_bit(1, 0), Some(true));
+        assert_eq!(g_untested.tested_bit(1, 1), None);
+        let refused = check(&m, &g_untested, "P", &tableau, &fair).map(|o| o.is_some());
+        assert!(matches!(refused, Err(Fault::Unsupported(_))), "{refused:?}");
+        // the refusal is taken with the read, so a later read starts clean
+        assert!(g_untested.take_untested().is_ok());
     }
 }

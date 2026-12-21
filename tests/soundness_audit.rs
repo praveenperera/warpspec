@@ -73,6 +73,9 @@ mod check_order;
 #[path = "soundness_audit/skipped_liveness.rs"]
 mod skipped_liveness;
 
+#[path = "soundness_audit/lasso_recovery.rs"]
+mod lasso_recovery;
+
 #[path = "soundness_audit/function_sets.rs"]
 mod function_sets;
 
@@ -416,3 +419,6 @@ mod interacting_failures;
 
 #[path = "soundness_audit/property_instances.rs"]
 mod property_instances;
+
+#[path = "soundness_audit/liveness_schedule.rs"]
+mod liveness_schedule;

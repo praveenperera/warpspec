@@ -74,6 +74,10 @@ impl Answer {
         before
             .iter()
             .chain(self.events().iter().filter_map(printed))
+            .chain(match self {
+                Self::Settled(_) => [].iter(),
+                Self::Finished(r) => r.report.liveness_prints.iter(),
+            })
     }
 }
 
@@ -295,7 +299,7 @@ fn outcome(v: &Verdict) -> VerdictOutcome {
         Verdict::InitError { message, .. } | Verdict::InitPropertyError { message, .. } => {
             O::answered(75, "error", message.to_string())
         }
-        Verdict::TemporalError { .. } => O::answered(255, "error", format!("{v:?}")),
+        Verdict::TemporalError { failure, .. } => O::answered(255, "error", failure.to_string()),
         Verdict::LivenessError { error, .. } => O::answered(
             if matches!(error, TlcError::Assert(_)) {
                 14

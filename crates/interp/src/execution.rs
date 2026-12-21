@@ -93,6 +93,9 @@ pub(crate) enum TraceBinding {
     /// The records TLC's own lookup finds for the state (`TLCExt.getTrace`), or why that
     /// lookup is not TLC's to reproduce
     Lookup(Result<Vec<Value>, &'static str>),
+    /// No records: TLC's liveness checker binds none on a safety-temporal violation's trace,
+    /// where its own lookup reads past the states it holds
+    Unbound,
 }
 
 /// The state an ALIAS is evaluated on, within the trace TLC shows. Its level and its
@@ -183,6 +186,9 @@ pub(crate) enum Counterexample {
     States(Behavior),
     /// A temporal property's lasso, whose action records the interpreter does not keep
     Lasso,
+    /// A safety-temporal violation's trace, which TLC's liveness checker records under the
+    /// ALIAS with action records the interpreter does not keep
+    SafetyPrefix,
     /// The worker's ALIAS raised on a state, where TLC keeps an `_ALIASEvalError` record
     /// the interpreter does not build
     Unreadable,

@@ -42,12 +42,34 @@ pub enum ActionCheck {
     Wf { enabled: usize, step: usize },
 }
 
+impl ActionCheck {
+    /// Evaluate in TLC order and return the edge bit, if any, to record
+    ///
+    /// A disabled weak action contributes a false edge bit without reading its subscript
+    pub fn evaluate<E>(
+        self,
+        state: impl FnOnce(usize) -> Result<bool, E>,
+        action: impl FnOnce(usize) -> Result<bool, E>,
+    ) -> Result<Option<(usize, bool)>, E> {
+        Ok(match self {
+            Self::State(k) => {
+                state(k)?;
+                None
+            }
+            Self::Step(k) => Some((k, action(k)?)),
+            Self::Wf { enabled, step } => Some((step, state(enabled)? && action(step)?)),
+        })
+    }
+}
+
 /// One TLC `OrderOfSolution`, matching `Liveness.processLiveness` and `LiveCheck`: its
 /// `checkAction` atoms (`atom << 1 | step`, 0 for a state atom and 1 for a step atom), its
 /// structured `action_checks` (preserving `WF`'s short-circuit), its `checkState` state atoms,
-/// and its particle tableau nodes (the first `init_nodes` initial), each its ordered state
-/// predicates as literals `atom << 1 | positive`, cut at its first constant FALSE. A literal's
-/// atom may be a [`Compound`]
+/// and its particle tableau: every particle of TLC's `TBGraph` in its order, the first
+/// `init_particles` initial, with the particles each may step to. `nodes` lists the distinct
+/// predicate lists of the particles that read one, the first `init_nodes` initial, each its
+/// ordered state predicates as literals `atom << 1 | positive`, cut at its first constant
+/// FALSE. A literal's atom may be a [`Compound`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Solution {
     pub action: Vec<u32>,
@@ -55,12 +77,28 @@ pub struct Solution {
     pub state: Vec<u32>,
     pub init_nodes: usize,
     pub nodes: Vec<Vec<u32>>,
-    /// Total particles in TLC's `TBGraph` (0 when this solution has no tableau)
-    pub tableau_size: usize,
-    /// Non-empty particle predicate lists without deduplication, the first `raw_init_nodes`
-    /// initial, for faithful effect multiplicity in `TableauLiveChecker`
-    pub raw_init_nodes: usize,
-    pub raw_nodes: Vec<Vec<u32>>,
+    /// Every particle of TLC's `TBGraph`, in its order, empty when the solution has no tableau
+    pub particles: Vec<Particle>,
+    /// How many of [`Self::particles`] are initial (`TBGraph.getInitCnt`)
+    pub init_particles: usize,
+    /// The checks, ascending, with a disjunct here that has no `[]<>` or `<>[]` part
+    /// (`OrderOfSolution.hasEmptyPEM`), so reaching an accepting particle violates the first
+    pub safety_checks: Vec<usize>,
+}
+
+/// One particle of TLC's tableau graph (`TBGraphNode`): its state predicates in particle
+/// order, the particles it may step to in `TBGraph`'s order, and whether it accepts every
+/// behavior from here on
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Particle {
+    /// The literals `TBGraphNode.isConsistent` tests in order, cut at a constant FALSE
+    pub lits: Vec<u32>,
+    /// Whether a constant FALSE follows `lits`, so no state is consistent with the particle
+    pub blocked: bool,
+    /// The particles `nextAt` gives, as indices into [`Solution::particles`]
+    pub next: Vec<u32>,
+    /// `TBGraphNode.isAccepting`: the particle holds no formula and steps only to itself
+    pub accepting: bool,
 }
 
 /// A conjunction (`and`) or disjunction of two state literals TLC evaluates as one tableau
@@ -82,18 +120,48 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// Keep a weak fairness pair together when a property puts it in an action check
-    pub fn guard_step(&mut self, enabled: usize, step: usize) {
-        for solution in &mut self.solutions {
-            solution.action_checks.retain_mut(|check| match *check {
-                ActionCheck::State(k) if k == enabled => {
-                    *check = ActionCheck::Wf { enabled, step };
-                    true
-                }
-                ActionCheck::Step(k) if k == step => false,
-                _ => true,
-            });
+    /// `TBGraphNode.isConsistent`: tests particle `p`'s predicates in order, including the
+    /// short circuits inside compound predicates, and fails a blocked particle once they hold
+    pub fn consistent<E>(
+        &self,
+        p: &Particle,
+        state: impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        Ok(self.test_node(&p.lits, state)? && !p.blocked)
+    }
+
+    /// Test a particle in TLC order, including short circuits inside compound predicates
+    pub fn test_node<E>(
+        &self,
+        literals: &[u32],
+        mut state: impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        for &lit in literals {
+            if !self.literal(lit, &mut state)? {
+                return Ok(false);
+            }
         }
+        Ok(true)
+    }
+
+    fn literal<E>(
+        &self,
+        lit: u32,
+        state: &mut impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let atom = (lit >> 1) as usize;
+        let value = if atom < self.first_compound {
+            state(atom)?
+        } else {
+            let c = self.compounds[atom - self.first_compound];
+            let left = self.literal(c.parts[0], state)?;
+            if left == c.and {
+                self.literal(c.parts[1], state)?
+            } else {
+                left
+            }
+        };
+        Ok(value == (lit & 1 != 0))
     }
 }
 
@@ -212,19 +280,36 @@ enum NodePred {
     Compound(PForm),
 }
 
+/// One particle of [`tb_graph`]: its state predicates in particle order, whether it holds no
+/// formula at all (`TBPar.isEmpty`), and the particles it steps to
+struct RawParticle {
+    preds: Vec<NodePred>,
+    empty: bool,
+    next: Vec<u32>,
+}
+
 /// TLC's particle tableau (`TBGraph.java`, `TBPar.java`, `TBGraphNode.java`) for `tf`: the
-/// number of initial particles and each particle's state predicates in particle order. `tick`
-/// is called at each step of each particle's closure and of each search for an equal particle
-fn tb_graph(tf: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<(usize, Vec<Vec<NodePred>>)> {
+/// number of initial particles and each particle in `TBGraph`'s order. `tick` is called at
+/// each step of each particle's closure and of each search for an equal particle
+fn tb_graph(tf: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<(usize, Vec<RawParticle>)> {
     /// Whether `pars` holds a particle equal to `par`, calling `tick` at each comparison
     fn known(pars: &[Vec<PForm>], par: &[PForm], tick: &mut dyn FnMut() -> R<()>) -> R<bool> {
-        for p in pars {
+        Ok(find(pars, par, tick)?.is_some())
+    }
+    /// The first particle of `pars` equal to `par` (`TBGraph.findOrCreateNode`), calling
+    /// `tick` at each comparison
+    fn find(
+        pars: &[Vec<PForm>],
+        par: &[PForm],
+        tick: &mut dyn FnMut() -> R<()>,
+    ) -> R<Option<usize>> {
+        for (i, p) in pars.iter().enumerate() {
             tick()?;
             if par_eq(p, par) {
-                return Ok(true);
+                return Ok(Some(i));
             }
         }
-        Ok(false)
+        Ok(None)
     }
     fn par_eq(a: &[PForm], b: &[PForm]) -> bool {
         a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
@@ -385,6 +470,7 @@ fn tb_graph(tf: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<(usize, Vec<Vec<NodeP
     let root = PForm::make_binary(tf);
     let mut pars = particle_closure(vec![root], tick)?;
     let init_cnt = pars.len();
+    let mut nexts: Vec<Vec<u32>> = Vec::new();
     let mut i = 0;
     while i < pars.len() {
         let imps: Vec<PForm> = pars[i]
@@ -394,32 +480,43 @@ fn tb_graph(tf: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<(usize, Vec<Vec<NodeP
                 _ => None,
             })
             .collect();
+        let mut next = Vec::new();
         for s in particle_closure(imps, tick)? {
-            if !known(&pars, &s, tick)? {
-                if pars.len() >= MAX_NODES {
-                    return Err(format!(
-                        "the tableau of a liveness check has more than {MAX_NODES} nodes"
-                    ));
+            let at = match find(&pars, &s, tick)? {
+                Some(at) => at,
+                None => {
+                    if pars.len() >= MAX_NODES {
+                        return Err(format!(
+                            "the tableau of a liveness check has more than {MAX_NODES} nodes"
+                        ));
+                    }
+                    pars.push(s);
+                    pars.len() - 1
                 }
-                pars.push(s);
-            }
+            };
+            next.push(at as u32);
         }
+        nexts.push(next);
         i += 1;
     }
-    let nodes = pars
+    let particles = pars
         .into_iter()
-        .map(|par| {
-            par.into_iter()
+        .zip(nexts)
+        .map(|(par, next)| RawParticle {
+            empty: par.is_empty(),
+            preds: par
+                .into_iter()
                 .filter(|ln| ln.level() <= 1)
                 .map(|ln| match ln {
                     PForm::Bool(b) => NodePred::Bool(b),
                     PForm::State(a, p) => NodePred::Lit(a, p),
                     junction => NodePred::Compound(junction),
                 })
-                .collect()
+                .collect(),
+            next,
         })
         .collect();
-    Ok((init_cnt, nodes))
+    Ok((init_cnt, particles))
 }
 
 /// The compounds a schedule's nodes read, each numbered once
@@ -457,10 +554,12 @@ impl Compounds {
 /// `checks_tf` over `state_atoms` state atoms, grouping DNF disjuncts by their tableau
 /// formula; the SPECIFICATION's `fair` constraints precede each solution's own atoms. `tick` is
 /// called through each DNF expansion and each particle tableau, which a caller with a deadline
-/// stops the build through by returning its error
+/// stops the build through by returning its error. `step_guards` pairs each weak fairness
+/// action with the ENABLED predicate that precedes it in the same action check
 pub fn build_solutions(
     fair: &[Fair],
     checks_tf: &[Tf],
+    step_guards: &[Option<usize>],
     state_atoms: usize,
     tick: &mut dyn FnMut() -> R<()>,
 ) -> R<Schedule> {
@@ -470,12 +569,16 @@ pub fn build_solutions(
         ae_state: Vec<u32>,
         ea_action: Vec<u32>,
         tfs: Vec<Tf>,
+        check: usize,
     }
     let mut tfbin: Vec<Option<Tf>> = Vec::new();
     let mut pembin: Vec<Vec<Pem>> = Vec::new();
-    for f in checks_tf {
+    for (check, f) in checks_tf.iter().enumerate() {
         for conj in to_dnf(f, tick)? {
-            let mut pem = Pem::default();
+            let mut pem = Pem {
+                check,
+                ..Pem::default()
+            };
             for c in conj {
                 match &c {
                     Tf::Eventually(inner) if c.is_promise_free_pem() => {
@@ -546,41 +649,62 @@ pub fn build_solutions(
                 );
             }
         }
-        let to_check = |a: u32| {
-            if a & 1 != 0 {
-                ActionCheck::Step((a >> 1) as usize)
-            } else {
-                ActionCheck::State((a >> 1) as usize)
+        // a weak pair remains adjacent under negation. Keep it together when merging
+        // disjuncts so no later pass needs to rewrite the order of a finished solution
+        let add_checks = |action_checks: &mut Vec<ActionCheck>,
+                          atoms: &[u32],
+                          tick: &mut dyn FnMut() -> R<()>|
+         -> R<()> {
+            let mut atoms = atoms.iter().copied().peekable();
+            while let Some(a) = atoms.next() {
+                tick()?;
+                let k = (a >> 1) as usize;
+                let check = if a & 1 != 0 {
+                    if step_guards.get(k).copied().flatten().is_some() {
+                        return Err("weak fairness action without its ENABLED guard".into());
+                    }
+                    ActionCheck::Step(k)
+                } else if let Some(&next) = atoms.peek()
+                    && next & 1 != 0
+                    && let step = (next >> 1) as usize
+                    && step_guards.get(step) == Some(&Some(k))
+                {
+                    atoms.next();
+                    ActionCheck::Wf { enabled: k, step }
+                } else {
+                    ActionCheck::State(k)
+                };
+                push_uniq(action_checks, check);
             }
+            Ok(())
         };
         // In TLC's DNF (`LNConj.toDNF`) + `addToBin(AEAction); addToBin(EAAction)`:
         // PEM 0 takes every SF's first disjunct (`<>[]~ENABLED`, in EAAction), so order is:
         // WFs -> pems[0].ae_action -> SFs' ENABLED -> pems[0].ea_action -> pems[1..] -> SFs' steps (rightmost first)
         if let Some(first) = pems.first() {
-            for &a in &first.ae_action {
-                tick()?;
-                push_uniq(&mut action_checks, to_check(a));
-            }
+            add_checks(&mut action_checks, &first.ae_action, tick)?;
         }
         for f in fair.iter().filter(|f| f.strong) {
             tick()?;
             push_uniq(&mut action_checks, ActionCheck::State(f.enabled));
         }
         if let Some(first) = pems.first() {
-            for &a in &first.ea_action {
-                tick()?;
-                push_uniq(&mut action_checks, to_check(a));
-            }
+            add_checks(&mut action_checks, &first.ea_action, tick)?;
         }
         for pem in pems.iter().skip(1) {
-            for &a in pem.ae_action.iter().chain(&pem.ea_action) {
-                tick()?;
-                push_uniq(&mut action_checks, to_check(a));
-            }
+            add_checks(&mut action_checks, &pem.ae_action, tick)?;
+            add_checks(&mut action_checks, &pem.ea_action, tick)?;
         }
         for f in fair.iter().rev().filter(|f| f.strong) {
             tick()?;
             push_uniq(&mut action_checks, ActionCheck::Step(f.step));
+        }
+        // fairness puts a `[]<>` part in every disjunct of `livespec /\ ~prop`
+        let mut safety_checks = Vec::new();
+        for p in pems.iter().filter(|_| fair.is_empty()) {
+            if p.ae_action.is_empty() && p.ae_state.is_empty() && p.ea_action.is_empty() {
+                push_uniq(&mut safety_checks, p.check);
+            }
         }
         for pem in pems {
             for a in pem.ae_action.into_iter().chain(pem.ea_action) {
@@ -602,9 +726,9 @@ pub fn build_solutions(
             state,
             init_nodes: tn.init_nodes,
             nodes: tn.nodes,
-            tableau_size: tn.tableau_size,
-            raw_init_nodes: tn.raw_init_nodes,
-            raw_nodes: tn.raw_nodes,
+            particles: tn.particles,
+            init_particles: tn.init_particles,
+            safety_checks,
         });
     }
     Ok(Schedule {
@@ -614,70 +738,70 @@ pub fn build_solutions(
     })
 }
 
-/// Particle tableau nodes extracted for one [`Solution`]
+/// Particle tableau extracted for one [`Solution`]
 #[derive(Default)]
 struct TableauNodes {
-    tableau_size: usize,
     init_nodes: usize,
     nodes: Vec<Vec<u32>>,
-    raw_init_nodes: usize,
-    raw_nodes: Vec<Vec<u32>>,
+    init_particles: usize,
+    particles: Vec<Particle>,
 }
 
-/// The particle tableau of `tf` as literal lists: each node's state predicates in particle
-/// order, a constant TRUE dropped and the list cut at the first constant FALSE, past which
-/// TLC reads nothing; a node that reads nothing is left out, and `nodes` deduplicates
-/// identical lists while `raw_nodes` keeps every non-empty particle. The initial nodes come first
+/// The particle tableau of `tf`: every particle with its literals, each list cut at the
+/// first constant FALSE, past which TLC reads nothing, a constant TRUE dropped. `nodes`
+/// holds the distinct non-empty lists, the initial ones first
 fn node_lits(
     tf: &Tf,
     compounds: &mut Compounds,
     tick: &mut dyn FnMut() -> R<()>,
 ) -> R<TableauNodes> {
     let (init_cnt, pars) = tb_graph(tf, tick)?;
-    let tableau_size = pars.len();
     let mut nodes: Vec<Vec<u32>> = Vec::new();
     let mut init_nodes = 0usize;
-    let mut raw_nodes: Vec<Vec<u32>> = Vec::new();
-    let mut raw_init_nodes = 0usize;
-    for (idx, preds) in pars.into_iter().enumerate() {
+    let mut particles = Vec::with_capacity(pars.len());
+    for (idx, par) in pars.into_iter().enumerate() {
         let mut lits = Vec::new();
-        for p in preds {
+        let mut blocked = false;
+        for p in par.preds {
             match p {
                 NodePred::Bool(true) => {}
-                NodePred::Bool(false) => break,
+                NodePred::Bool(false) => {
+                    blocked = true;
+                    break;
+                }
                 NodePred::Lit(a, pos) => lits.push(((a as u32) << 1) | u32::from(pos)),
                 NodePred::Compound(f) => lits.push(compounds.lit(&f)),
             }
         }
-        if lits.is_empty() {
-            continue;
-        }
-        raw_nodes.push(lits.clone());
-        if idx < init_cnt {
-            raw_init_nodes += 1;
-        }
-        let mut seen = false;
-        for n in &nodes {
-            tick()?;
-            if *n == lits {
-                seen = true;
-                break;
+        let accepting = par.empty && par.next == [idx as u32];
+        if !lits.is_empty() {
+            let mut seen = false;
+            for n in &nodes {
+                tick()?;
+                if *n == lits {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                nodes.push(lits.clone());
+                if idx < init_cnt {
+                    init_nodes += 1;
+                }
             }
         }
-        if seen {
-            continue;
-        }
-        nodes.push(lits);
-        if idx < init_cnt {
-            init_nodes += 1;
-        }
+        particles.push(Particle {
+            lits,
+            blocked,
+            next: par.next,
+            accepting,
+        });
     }
     Ok(TableauNodes {
-        tableau_size,
         init_nodes,
         nodes,
-        raw_init_nodes,
-        raw_nodes,
+        init_particles: init_cnt,
+        particles,
     })
 }
 
@@ -686,7 +810,7 @@ mod tests {
     use super::*;
 
     fn solutions(checks: &[Tf]) -> Vec<Solution> {
-        let s = build_solutions(&[], checks, 4, &mut || Ok(())).unwrap();
+        let s = build_solutions(&[], checks, &[], 4, &mut || Ok(())).unwrap();
         assert!(s.compounds.is_empty(), "{:?}", s.compounds);
         s.solutions
     }
@@ -827,7 +951,7 @@ mod tests {
                 .collect(),
         );
         let mut calls = 0usize;
-        let full = build_solutions(&[], std::slice::from_ref(&f), 10, &mut || {
+        let full = build_solutions(&[], std::slice::from_ref(&f), &[], 10, &mut || {
             calls += 1;
             Ok(())
         })
@@ -839,7 +963,7 @@ mod tests {
         // closure or in a search for an equal particle, with the tick's own error
         for budget in [0, 1, 40, calls / 2, calls - 1] {
             let mut ticks = 0usize;
-            let r = build_solutions(&[], std::slice::from_ref(&f), 10, &mut || {
+            let r = build_solutions(&[], std::slice::from_ref(&f), &[], 10, &mut || {
                 ticks += 1;
                 if ticks > budget {
                     Err("the deadline passed".to_string())
@@ -863,7 +987,7 @@ mod tests {
         let n = 200;
         let f = Tf::or((0..n).map(|i| Tf::always(Tf::State(i, true))).collect());
         let mut calls = 0usize;
-        let s = build_solutions(&[], &[f], n, &mut || {
+        let s = build_solutions(&[], &[f], &[], n, &mut || {
             calls += 1;
             Ok(())
         })
@@ -884,7 +1008,7 @@ mod tests {
             .collect();
         let f = Tf::eventually(Tf::always(Tf::State(0, true)));
         let mut calls = 0usize;
-        let s = build_solutions(&fair, std::slice::from_ref(&f), 501, &mut || {
+        let s = build_solutions(&fair, std::slice::from_ref(&f), &[], 501, &mut || {
             calls += 1;
             Ok(())
         })
@@ -900,7 +1024,7 @@ mod tests {
         // a deadline passing during the merge stops it on the next tick
         let mut ticks = 0usize;
         let before = calls - 500;
-        let r = build_solutions(&fair, &[f], 501, &mut || {
+        let r = build_solutions(&fair, &[f], &[], 501, &mut || {
             ticks += 1;
             if ticks > before {
                 Err("the deadline passed".to_string())
@@ -921,7 +1045,7 @@ mod tests {
             Tf::or(vec![c.clone(), q.neg()]),
             Tf::always(p.neg()),
         ]));
-        let s = build_solutions(&[], &[f], 3, &mut || Ok(())).unwrap();
+        let s = build_solutions(&[], &[f], &[], 3, &mut || Ok(())).unwrap();
         assert_eq!(
             s.compounds,
             vec![Compound {
@@ -941,6 +1065,32 @@ mod tests {
     }
 
     #[test]
+    fn compound_and_particle_short_circuits_precede_a_failing_atom() {
+        let schedule = Schedule {
+            first_compound: 2,
+            compounds: vec![Compound {
+                and: false,
+                parts: [1, 3],
+            }],
+            ..Schedule::default()
+        };
+        let run = |value| schedule.test_node(&[4, 3], |k| if k == 0 { Ok(value) } else { Err(k) });
+        assert_eq!(run(true), Ok(false));
+        assert_eq!(run(false), Err(1));
+    }
+
+    #[test]
+    fn a_weak_guard_decides_whether_the_step_can_raise() {
+        let check = ActionCheck::Wf {
+            enabled: 2,
+            step: 1,
+        };
+        assert_eq!(check.evaluate(|_| Ok(false), Err), Ok(Some((1, false))));
+        assert_eq!(check.evaluate(|_| Ok(true), Err), Err(1));
+        assert_eq!(check.evaluate(Err, Err), Err(2));
+    }
+
+    #[test]
     fn strong_fairness_places_enabled_before_property_and_step_after() {
         let sf = Fair {
             strong: true,
@@ -949,7 +1099,7 @@ mod tests {
         };
         // ~([]<>P) = <>[]~P: PEM 0 has EAAction [~ENABLED, ~P], PEM 1 adds AEAction [step]
         let neg_prop = Tf::eventually(Tf::always(Tf::State(0, false)));
-        let s = build_solutions(&[sf], &[neg_prop], 2, &mut || Ok(())).unwrap();
+        let s = build_solutions(&[sf], &[neg_prop], &[], 2, &mut || Ok(())).unwrap();
         assert_eq!(
             s.solutions[0].action_checks,
             vec![

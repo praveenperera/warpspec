@@ -1,0 +1,1048 @@
+//! TLC 40a7882, one worker. Set WARPSPEC_TEST_BIN to a built CLI to check its process
+//! exit codes in addition to the interpreter's verdicts, counts and counterexamples
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+use warpspec_interp::{
+    CompileRequest, InitTotals, Limits, Options, ProbePlatform, PropertyKind, Report, RunConfig,
+    StartupOutcome, Stop, TableauError, Verdict, check, startup,
+};
+use warpspec_sema::startup::{ActionCheck, CheckKind, TemporalTest};
+use warpspec_value::{ArithmeticFault, EvalErrorKind, TlcError};
+
+struct Model(PathBuf);
+
+impl Model {
+    fn new(formula: &str) -> Self {
+        Self::configured(formula, "x = 0", "x' = 1", "INIT Init\nNEXT Next")
+    }
+
+    fn configured(formula: &str, init: &str, next: &str, config: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec-schedule-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let model = Self(dir.join("T.tla"));
+        fs::write(
+            &model.0,
+            format!(
+                r"---- MODULE T ----
+EXTENDS Integers, TLC, FiniteSets
+VARIABLE x
+Init == {init}
+Next == {next}
+A == x' = 1
+Off == FALSE /\ A
+Stay == x' = x
+Bad == 1 \div x
+Pair == <<x, x+1>>
+Rec == [v |-> x]
+P == x = 0
+Prop == {formula}
+V == x
+Collapsed == IF x < 2 THEN 0 ELSE x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+====
+"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            model.0.with_extension("cfg"),
+            format!("{config}\nPROPERTY Prop\n"),
+        )
+        .unwrap();
+        model
+    }
+
+    fn run(&self, exit: i32) -> Result<Report, Stop> {
+        self.with_workers(exit, 1)
+    }
+
+    fn with_workers(&self, exit: i32, workers: u32) -> Result<Report, Stop> {
+        let cfg = self.0.with_extension("cfg");
+        // the CLI owns exit codes and depends on this library, so Cargo cannot link it here
+        if let Some(bin) = std::env::var_os("WARPSPEC_TEST_BIN") {
+            let output = Command::new(bin)
+                .arg("check")
+                .arg(&self.0)
+                .arg(&cfg)
+                .args([
+                    "--cpu",
+                    "--cpu-backend",
+                    "interp",
+                    "--threads",
+                    &workers.to_string(),
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(exit), "{report}");
+            assert_eq!(report["exit_code"], exit);
+        }
+        check(
+            &self.0,
+            &cfg,
+            &Options {
+                workers,
+                ..Options::default()
+            },
+            Limits::default(),
+        )
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+fn xs(rows: &Value) -> Vec<Value> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["vars"]["x"].clone())
+        .collect()
+}
+
+fn run(formula: &str, exit: i32, counts: (u64, u64), trace: &[i64]) -> Verdict {
+    let r = Model::new(formula)
+        .run(exit)
+        .unwrap_or_else(|e| panic!("{formula}: {e:?}"));
+    assert_eq!((r.stats.generated, r.stats.distinct), counts, "{formula}");
+    let actual = r.trace.as_ref().map(|t| xs(&t.json["trace"]));
+    assert_eq!(
+        actual,
+        (!trace.is_empty()).then(|| trace.iter().map(|v| json!(v)).collect()),
+        "{formula}"
+    );
+    r.verdict
+}
+
+fn passes(formula: &str) {
+    assert_eq!(run(formula, 0, (3, 2), &[]), Verdict::Passed, "{formula}");
+}
+
+fn stutters(formula: &str, at: i64) {
+    let verdict = run(formula, 13, (3, 2), &[]);
+    let Verdict::LivenessViolated { property, lasso } = verdict else {
+        panic!("{formula}: {verdict:?}");
+    };
+    assert_eq!(property, "Prop");
+    let stem = if at == 0 { vec![] } else { vec![json!(0)] };
+    assert_eq!(xs(&lasso.json["stem"]), stem, "{formula}");
+    assert_eq!(xs(&lasso.json["cycle"]), [json!(at)], "{formula}");
+    assert_eq!(lasso.json["back_to"]["state"], stem.len() + 1);
+    assert_eq!(lasso.json["back_to"]["action"], "Stuttering");
+}
+
+fn graph_error(formula: &str, atom: &str, raised: EvalErrorKind) {
+    let exit = if raised == EvalErrorKind::Assert {
+        14
+    } else {
+        255
+    };
+    let verdict = run(formula, exit, (2, 2), &[0]);
+    let Verdict::LivenessError {
+        atom: at, error, ..
+    } = &verdict
+    else {
+        panic!("{formula}: {verdict:?}");
+    };
+    assert_eq!(
+        (at.as_str(), error.eval_error_kind()),
+        (format!("Prop: {atom}").as_str(), raised),
+        "{formula}"
+    );
+}
+
+const MIXED: &str =
+    r"TRUE /\ P /\ (\A i \in {0,1} : [](x >= i - 1)) /\ [][A]_x /\ []WF_x(Off) /\ (L :: []P)";
+
+#[test]
+fn startup_freezes_each_occurrence_before_folding() {
+    let model = Model::new(MIXED);
+    let report = startup(
+        &model.0,
+        &model.0.with_extension("cfg"),
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected search")
+            };
+            let snapshot = ready.snapshot().unwrap();
+            let input = snapshot
+                .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
+                .unwrap();
+            let kinds: Vec<_> = input.checks.all().map(|(kind, _)| kind).collect();
+            assert_eq!(
+                kinds,
+                [
+                    CheckKind::Invariant,
+                    CheckKind::Invariant,
+                    CheckKind::Init,
+                    CheckKind::Action,
+                    CheckKind::Temporal,
+                    CheckKind::Temporal
+                ]
+            );
+            let graph = input.temporal.as_ref().unwrap();
+            assert_eq!(graph.schedule.solutions.len(), 2);
+            assert_eq!(
+                graph.schedule.solutions[0].action_checks,
+                [ActionCheck::Wf {
+                    enabled: 0,
+                    step: 0
+                }]
+            );
+            assert_eq!(graph.schedule.tableau_atoms, [1]);
+            assert_eq!(graph.schedule.source_atoms, [0]);
+            assert!(matches!(
+                graph.step[0].test,
+                TemporalTest::Angle {
+                    enabled: Some(0),
+                    ..
+                }
+            ));
+            let (searched, exit) = ready.search()?;
+            searched.finish(exit)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report.report.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            property: "Prop".into()
+        }
+    );
+}
+
+#[test]
+fn startup_initial_invariant_and_step_failures_stay_distinct() {
+    for f in ["FALSE", "A"] {
+        assert!(
+            matches!(Model::new(f).run(151), Err(Stop::Config(_))),
+            "{f}"
+        );
+    }
+    for (f, kind, counts, trace) in [
+        ("x = 1", PropertyKind::Initial, (1, 1), &[0][..]),
+        ("[][Stay]_x", PropertyKind::Action, (2, 2), &[0, 1][..]),
+    ] {
+        assert_eq!(
+            run(f, 13, counts, trace),
+            Verdict::PropertyViolated {
+                kind,
+                property: "Prop".into()
+            }
+        );
+    }
+    for (f, name) in [
+        ("[]P", "P"),
+        (r"[](TRUE /\ P)", "Prop"),
+        ("[](ENABLED <<A>>_x)", "Prop"),
+        (r"P /\ []P /\ [][Stay]_x /\ <>P", "P"),
+        (r"WF_Bad(Off) /\ []P", "P"),
+    ] {
+        assert_eq!(
+            run(f, 12, (2, 2), &[0, 1]),
+            Verdict::Violated {
+                invariant: name.into()
+            }
+        );
+    }
+    assert_eq!(
+        run(r"\A i \in {0,1} : [](x = i)", 12, (1, 1), &[0]),
+        Verdict::Violated {
+            invariant: "line 13, col 26 to line 13, col 34 of module T".into()
+        }
+    );
+}
+
+#[test]
+fn labels_nested_boxes_and_quantifiers_keep_the_graph_phase() {
+    for f in ["[][]P", "L :: []P", r"\E i \in {0,1} : [](x = i)", MIXED] {
+        assert_eq!(
+            run(f, 12, (3, 2), &[0, 1]),
+            Verdict::PropertyViolated {
+                kind: PropertyKind::SafetyTemporal,
+                property: "Prop".into()
+            }
+        );
+    }
+    for f in ["<>[]P", "[]<>P", "<>ENABLED <<Off>>_Bad"] {
+        stutters(f, 1);
+    }
+    passes("<>TRUE");
+    passes(r"<>(TRUE \/ Bad = 1)");
+}
+
+#[test]
+fn wrapping_fairness_checks_the_expanded_and_simplified_action_form() {
+    for f in [
+        "<>WF_x(A)",
+        "<>WF_x(Off)",
+        "[]SF_x(A)",
+        "[]SF_x(Off)",
+        r"[](WF_x(A) /\ P)",
+        r"P /\ []P /\ [][Stay]_x /\ []SF_x(A)",
+    ] {
+        assert_eq!(
+            run(f, 255, (0, 0), &[]),
+            Verdict::TemporalError {
+                property: "Prop".into(),
+                failure: TableauError::ActionForm
+            }
+        );
+    }
+    for f in [
+        "WF_x(A)",
+        "SF_x(A)",
+        "[]WF_x(A)",
+        r"[](WF_x(A) /\ TRUE)",
+        "WF_Pair(A)",
+        "SF_Rec(A)",
+    ] {
+        stutters(f, 0);
+    }
+    for f in [
+        "WF_x(Off)",
+        "SF_x(Off)",
+        "[]WF_x(Off)",
+        "WF_Pair(Stay)",
+        "SF_Rec(Stay)",
+    ] {
+        passes(f);
+    }
+    stutters("L :: []WF_x(x'=2)", 1);
+}
+
+#[test]
+fn weak_fairness_checks_the_witness_before_the_subscript() {
+    for f in [
+        "WF_Bad(Off)",
+        "[]WF_Bad(Off)",
+        "WF_(<<10,20>>[x+3])(FALSE)",
+        r"WF_(1 \div (1-x))(Off)",
+        r"(TRUE \/ WF_Bad(A)) /\ []WF_Bad(Off)",
+        r"\A i \in {0,1} : []WF_Bad(x > i + 2)",
+        "~ENABLED <<Off>>_Bad",
+        r#"WF_(IF Assert(FALSE, "v") THEN x ELSE x)(Off)"#,
+    ] {
+        passes(f);
+    }
+    assert!(matches!(
+        run("ENABLED <<A>>_Bad", 75, (1, 1), &[]),
+        Verdict::InitPropertyError {
+            totals: InitTotals::SoFar,
+            ..
+        }
+    ));
+    for f in [
+        "WF_Bad(A)",
+        "WF_Bad(Stay)",
+        r"WF_(1 \div (1-x))(A)",
+        r#"WF_Bad(A) /\ WF_x(Assert(FALSE, "later"))"#,
+    ] {
+        graph_error(f, "WF: ENABLED <<A>>_v", EvalErrorKind::Module);
+    }
+    graph_error(
+        "WF_(<<10,20>>[x+3])(TRUE)",
+        "WF: ENABLED <<A>>_v",
+        EvalErrorKind::Core,
+    );
+    for f in [
+        r#"WF_Bad(Assert(FALSE, "act"))"#,
+        r#"WF_x(Assert(FALSE, "first")) /\ WF_Bad(A)"#,
+        r#"WF_(IF Assert(FALSE, "v") THEN x ELSE x)(A)"#,
+    ] {
+        graph_error(f, "WF: ENABLED <<A>>_v", EvalErrorKind::Assert);
+    }
+}
+
+#[test]
+fn strong_fairness_and_angle_steps_compare_subscripts_independently() {
+    for f in [
+        "SF_Bad(Off)",
+        "SF_Bad(A)",
+        r"SF_(1 \div (1-x))(Off)",
+        r#"SF_Bad(Assert(FALSE, "act"))"#,
+        r#"SF_Bad(Off) /\ WF_x(Assert(FALSE, "later"))"#,
+    ] {
+        graph_error(f, "SF: <<A>>_v", EvalErrorKind::Module);
+    }
+    graph_error(
+        r#"SF_(IF Assert(FALSE, "v") THEN x ELSE x)(Off)"#,
+        "SF: <<A>>_v",
+        EvalErrorKind::Assert,
+    );
+    graph_error("[]<><<Off>>_Bad", "<<A>>_v", EvalErrorKind::Module);
+    graph_error("<>[][A]_Bad", "[A]_v", EvalErrorKind::Module);
+    passes("<>[][TRUE]_Bad");
+    passes("[][TRUE]_Bad");
+    stutters(r"[]<><<x' = x /\ Bad = 0>>_x", 1);
+}
+
+#[test]
+fn tableau_checks_constant_operands_before_folding_boolean_expressions() {
+    for f in [
+        r"<>(1 \div 0 = 0)",
+        r"<>(TRUE \/ 1 \div 0 = 0)",
+        r"<>(FALSE /\ 1 \div 0 = 0)",
+        r"<>(FALSE => 1 \div 0 = 0)",
+        r"<>~(TRUE \/ 1 \div 0 = 0)",
+        r"<>(x = 0 \/ 1 \div 0 = 0)",
+        r"<>((x = 0) \/ (L :: (x = 1 \/ (1 \div 0 = 0))))",
+        r"<>(IF x = 0 THEN TRUE ELSE 1 \div 0 = 0)",
+    ] {
+        assert_eq!(
+            run(f, 255, (0, 0), &[]),
+            Verdict::TemporalError {
+                property: "Prop".into(),
+                failure: TableauError::DivisionByZero
+            },
+            "{f}"
+        );
+    }
+    assert!(matches!(
+        run(r#"<>(TRUE \/ Assert(FALSE,"bad"))"#, 255, (0, 0), &[]),
+        Verdict::TemporalError {
+            failure: TableauError::Eval(_),
+            ..
+        }
+    ));
+    passes(r"<>(IF TRUE THEN TRUE ELSE 1 \div 0 = 0)");
+    passes(r"<>(\A i \in {1} : TRUE \/ 1 \div 0 = 0)");
+    passes(r"WF_(1 \div 0)(FALSE)");
+    graph_error(
+        r"<>(LET F(a) == a \/ 1 \div 0 = 0 IN F(x = 0))",
+        "state predicate 0",
+        EvalErrorKind::Module,
+    );
+}
+
+#[test]
+fn particle_order_controls_which_errors_init_and_expansion_reach() {
+    passes(r"<>(x = 0) \/ <>(Bad = 1)");
+    for f in ["<>(Bad = 1)", r"<>(Bad = 1) \/ <>(x = 0)"] {
+        assert!(matches!(
+            run(f, 255, (1, 1), &[]),
+            Verdict::InitTemporalError {
+                totals: InitTotals::SoFar,
+                reported: None,
+                ..
+            }
+        ));
+    }
+    graph_error(
+        r"(x = 0) \/ <>(Bad = 1)",
+        "state predicate 1",
+        EvalErrorKind::Module,
+    );
+    graph_error(
+        r"(x = 0) \/ <>(ENABLED <<A>>_Bad)",
+        "ENABLED <<A>>_v",
+        EvalErrorKind::Module,
+    );
+    graph_error(
+        r"<>(1 \div (1-x) = 1)",
+        "state predicate 0",
+        EvalErrorKind::Module,
+    );
+}
+
+const BFS: &str = "INIT Init\nNEXT Next";
+const VIEW: &str = "INIT Init\nNEXT Next\nVIEW V";
+
+#[test]
+fn four_workers_follow_the_temporal_schedule_on_wide_levels() {
+    let cycle = |formula, cfg| Model::configured(formula, r"x \in 0..31", "x' = (x + 1) % 32", cfg);
+    let prop = "[]((x = 1) => <>(x = 0))";
+    let fair = cycle(prop, "SPECIFICATION Spec")
+        .with_workers(0, 4)
+        .unwrap();
+    assert_eq!(fair.verdict, Verdict::Passed);
+    assert_eq!((fair.stats.generated, fair.stats.distinct), (64, 32));
+    assert!(fair.trace.is_none());
+
+    // without fairness TLC can stutter forever before returning to zero
+    let unfair = cycle(prop, BFS).with_workers(13, 4).unwrap();
+    assert_eq!((unfair.stats.generated, unfair.stats.distinct), (64, 32));
+    let Verdict::LivenessViolated { lasso, .. } = unfair.verdict else {
+        panic!("expected an infinite stutter");
+    };
+    assert_eq!(
+        xs(&lasso.json["stem"]),
+        (1..31).map(Value::from).collect::<Vec<_>>()
+    );
+    assert_eq!(xs(&lasso.json["cycle"]), [json!(31)]);
+    assert_eq!(lasso.json["back_to"]["action"], "Stuttering");
+
+    for (formula, exit, raised) in [
+        (r"(x = 0) \/ <>(Bad = 1)", 255, EvalErrorKind::Module),
+        (r#"WF_x(Assert(FALSE,"bad"))"#, 14, EvalErrorKind::Assert),
+    ] {
+        let r = cycle(formula, BFS).with_workers(exit, 4).unwrap();
+        assert!(
+            matches!(r.verdict, Verdict::LivenessError { error, .. } if error.eval_error_kind() == raised)
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (33, 32, 31)
+        );
+        assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
+    }
+}
+
+#[test]
+fn view_and_safety_particles_short_circuit_on_initial_and_reached_states() {
+    let r = Model::configured(r"<>(x = 0) \/ <>(Bad = 1)", "x = 0", "x' = 1", VIEW)
+        .run(0)
+        .unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (3, 2));
+    assert!(r.trace.is_none());
+    passes(r"[][](x >= 0) /\ (<>(x = 0) \/ <>(Bad = 1))");
+    let printed = Model::configured(
+        r"[][](x >= 0) /\ (<>(x = 0) \/ <>(Bad = 1))",
+        "x = 0",
+        r"PrintT(x) /\ x' = 1",
+        BFS,
+    )
+    .run(0)
+    .unwrap();
+    assert_eq!(printed.verdict, Verdict::Passed);
+    assert_eq!((printed.stats.generated, printed.stats.distinct), (3, 2));
+    assert_eq!(printed.prints, [vec!["0"], vec!["1"]]);
+    graph_error(
+        r"[][](x >= 0) /\ ((x = 0) \/ <>(Bad = 1))",
+        "state predicate 2",
+        EvalErrorKind::Module,
+    );
+    // TLC runs the solution after the safety hit, whose `Bad` raises: it exits 12 but reports
+    // the `\div` error as well as the violation
+    let both = Model::configured(r"~<>(x = 0) /\ []<>(Bad = 0)", "x = 0", "x' = x", BFS);
+    assert!(matches!(both.run(1), Err(Stop::Unsupported(_))));
+    // with nothing after it to evaluate, the violation stands: TLC exits 12 on the trace x = 0
+    let first = Model::configured(r"~<>(x = 0) /\ []<>(x = 1)", "x = 0", "x' = x", BFS)
+        .run(12)
+        .unwrap();
+    assert!(matches!(
+        first.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            ..
+        }
+    ));
+    assert_eq!((first.stats.generated, first.stats.distinct), (2, 1));
+    assert_eq!(xs(&first.trace.unwrap().json["trace"]), [json!(0)]);
+}
+
+#[test]
+fn fault_recovery_keeps_a_previously_seen_successor_under_a_view() {
+    let r = Model::configured(
+        r"(x >= 0) \/ <>(1 \div (x-1) = 1)",
+        r"x \in 0..1",
+        "x' = 1",
+        VIEW,
+    )
+    .run(255)
+    .unwrap();
+    assert_eq!(
+        r.verdict,
+        Verdict::LivenessError {
+            atom: "Prop: state predicate 1".into(),
+            error: TlcError::Arithmetic(
+                ArithmeticFault::DivisionByZero,
+                r"The second argument of \div is 0.".into()
+            ),
+            stacked: true
+        }
+    );
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (3, 2, 1)
+    );
+    assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
+}
+
+#[test]
+fn fault_recovery_uses_the_generated_level_even_for_a_self_loop() {
+    passes(r#"<>(x = 0 /\ (TLCGet("level") = 1 \/ Bad = 1))"#);
+    for (target, distinct) in [(0, 1), (1, 2)] {
+        let prop = format!(r#"<>(x = {target} /\ Assert(TLCGet("level") # 2, "level"))"#);
+        let r = Model::configured(&prop, "x = 0", &format!("x' = {target}"), BFS)
+            .run(14)
+            .unwrap();
+        assert_eq!(
+            r.verdict,
+            Verdict::LivenessError {
+                atom: "Prop: state predicate 0".into(),
+                error: TlcError::Assert(
+                    "The first argument of Assert evaluated to FALSE; the second argument \
+                          was:\n\"level\""
+                        .into()
+                ),
+                stacked: true
+            }
+        );
+        assert_eq!((r.stats.generated, r.stats.distinct), (2, distinct));
+        assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
+    }
+}
+
+#[test]
+fn a_failing_write_cannot_be_replayed_in_isolation() {
+    let prop = r#"<>[][IF x' # x THEN (TLCSet(0,1) /\ Assert(FALSE,"stop")) ELSE (TLCGet(0) = 0 \/ Bad = 1)]_x"#;
+    assert!(matches!(
+        Model::configured(prop, r"x = 0 /\ TLCSet(0,0)", "x' = 1", BFS).run(1),
+        Err(Stop::Unsupported(_))
+    ));
+}
+
+#[test]
+fn init_replay_runs_each_temporal_effect_once_per_distinct_state() {
+    for (init, count) in [("x = 0", 1), (r"x \in 0..1", 2)] {
+        let r = Model::configured(
+            r"<>(PrintT(x) /\ TLCSet(1,x) /\ (Bad = 1))",
+            init,
+            "x' = 1",
+            BFS,
+        )
+        .run(255)
+        .unwrap();
+        assert!(matches!(r.verdict, Verdict::InitTemporalError { .. }));
+        assert_eq!((r.stats.generated, r.stats.distinct), (count, count));
+        assert_eq!(
+            r.prints,
+            (0..count).map(|x| vec![x.to_string()]).collect::<Vec<_>>()
+        );
+        assert_eq!(r.regs.get(&1), Some(&(count - 1).to_string()));
+        assert!(r.trace.is_none());
+    }
+}
+
+#[test]
+fn init_runtime_error_reports_the_state_that_failed() {
+    for (prop, init, x) in [
+        (r"(<<x>>[2] = 1) \/ <>TRUE", "x = 0", 0),
+        (
+            r"<>(PrintT(x) /\ TLCSet(1,x) /\ (<<x>>[x+1] = 1))",
+            r"x \in 0..1",
+            1,
+        ),
+    ] {
+        let r = Model::configured(prop, init, "x' = 1", BFS)
+            .run(255)
+            .unwrap();
+        assert!(matches!(r.verdict, Verdict::InitTemporalError { .. }));
+        assert_eq!((r.stats.generated, r.stats.distinct), (x + 1, x + 1));
+        assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(x)]);
+    }
+}
+
+#[test]
+fn register_writes_cannot_turn_a_probe_fault_into_a_verdict() {
+    let init = r"x = 0 /\ TLCSet(1,0)";
+    for (next, prop) in [
+        // TLC with fp 3 passes (3 generated, 2 distinct), fp 0 divides by zero (2/2)
+        (
+            "x' = 1",
+            r"<>[][IF x' = x THEN TLCSet(1,1) ELSE (TLCGet(1) = 1 \/ 1 \div 0 = 0)]_x",
+        ),
+        (
+            "x' = 1",
+            r"<>[][IF x' # x THEN TLCSet(1,1) ELSE (TLCGet(1) = 1 \/ 1 \div 0 = 0)]_x",
+        ),
+        // the same ordering risk applies to a tableau node on two targets
+        (
+            r"x' = 1 /\ TLCSet(1,0)",
+            r"<>(LET Probe(i) == IF i = 0 THEN (TLCSet(1,1) /\ FALSE) ELSE (TLCGet(1) = 1 \/ 1 \div (i-1) = 0) IN Probe(x))",
+        ),
+        // restarting each check at the initial register value can change the error class
+        (
+            "x' = 1",
+            r#"<>[][TLCSet(1,1) /\ x'=x]_x /\ []<>(LET Probe(i) == IF TLCGet(1)=1 THEN Assert(i # 0,"bad") ELSE 1 \div i=0 IN Probe(x))"#,
+        ),
+        (
+            "x' = 1",
+            r#"<>[][TLCSet(1,1) /\ x'=x]_x /\ <>(LET Probe(i) == IF TLCGet(1)=1 THEN Assert(i # 0,"bad") ELSE TRUE IN Probe(x))"#,
+        ),
+    ] {
+        assert!(
+            matches!(
+                Model::configured(prop, init, next, BFS).run(1),
+                Err(Stop::Unsupported(_))
+            ),
+            "{prop}"
+        );
+    }
+}
+
+#[test]
+fn state_predicates_cannot_merge_different_representations_of_one_set() {
+    for prop in [r#"[][](ToString(x) = "{2}")"#, r#"<>(ToString(x) = "{2}")"#] {
+        let model = Model::configured(prop, "x = {2}", "x' = 2..2", BFS);
+        assert!(matches!(model.run(1), Err(Stop::Unsupported(_))), "{prop}");
+    }
+}
+
+#[test]
+fn successor_order_trials_leave_no_effects_on_the_run() {
+    let init = r"x = 0 /\ TLCSet(1,0)";
+    for (next, prop) in [
+        (
+            "x' = 1",
+            r#"<>[][IF x' = x THEN PrintT("stutter") ELSE (1 \div 0 = 0)]_x"#,
+        ),
+        (
+            "x' = 1",
+            r#"<>[][IF x' = x THEN (PrintT("PRINT_A") /\ Assert(FALSE,"A")) ELSE (PrintT("PRINT_B") /\ Assert(FALSE,"B"))]_x"#,
+        ),
+        (
+            "x' = 1",
+            r"<>[][IF x' = x THEN (TLCSet(1,1) /\ (1 \div 0 = 0)) ELSE 1 \div 0 = 0]_x",
+        ),
+        (
+            "x' = 1",
+            r"<>[][IF x' # x THEN (TLCSet(1,1) /\ (1 \div 0 = 0)) ELSE 1 \div 0 = 0]_x",
+        ),
+        (
+            "x' = x",
+            r"<>[][x' = x /\ PrintT(TLCGet(1)) /\ TLCSet(1,TLCGet(1)+1) /\ (1 \div 0 = 0)]_x",
+        ),
+        (r"x' \in 1..2", r"<>[][PrintT(x') /\ x' >= x]_x"),
+    ] {
+        assert!(
+            matches!(
+                Model::configured(prop, init, next, BFS).run(1),
+                Err(Stop::Unsupported(_))
+            ),
+            "{prop}"
+        );
+    }
+    let prop = r"<>[][PrintT(x) /\ TLCSet(1,TLCGet(1)+1) /\ x' >= x]_x";
+    let r = Model::configured(prop, init, "x' = 1", BFS).run(0).unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (3, 2, 0)
+    );
+    assert_eq!(r.prints, [vec!["0"], vec!["0"], vec!["1"]]);
+    assert_eq!(r.regs[&1], "3");
+}
+
+#[test]
+fn initial_method_failure_retains_the_state() {
+    let r = Model::new(r#"<>(Cardinality({x, "a"}) = 1)"#)
+        .run(255)
+        .unwrap();
+    assert!(matches!(
+        r.verdict,
+        Verdict::InitTemporalError {
+            totals: InitTotals::SoFar,
+            ..
+        }
+    ));
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (1, 1, 1)
+    );
+    assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
+}
+
+#[test]
+fn identity_view_preserves_the_first_safety_trace_and_checks_representation() {
+    let alias = Model::configured(
+        "~<>(x = 1)",
+        "x = 0",
+        "x' = 1",
+        "INIT Init\nNEXT Next\nVIEW Collapsed",
+    );
+    assert!(matches!(alias.run(1), Err(Stop::Unsupported(_))));
+    for (next, prop, generated, trace) in [
+        (
+            r"IF x = 0 THEN x' = 1 ELSE x' = 1 \div 0",
+            "~<>(x = 0)",
+            2,
+            vec![json!(0)],
+        ),
+        ("x' = 1", "~<>(x = 1)", 3, vec![json!(0), json!(1)]),
+    ] {
+        let r = Model::configured(prop, "x = 0", next, VIEW)
+            .run(12)
+            .unwrap();
+        assert_eq!(
+            r.verdict,
+            Verdict::PropertyViolated {
+                kind: PropertyKind::SafetyTemporal,
+                property: "Prop".into()
+            }
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (generated, 2, 3 - generated)
+        );
+        assert_eq!(xs(&r.trace.unwrap().json["trace"]), trace);
+    }
+    let model = Model::configured(r#"[][](ToString(x) = "{2}")"#, "x = {2}", "x' = 2..2", VIEW);
+    assert!(matches!(model.run(1), Err(Stop::Unsupported(_))));
+    // the solution after the safety hit raises: TLC exits 12 but reports the `\div` error as
+    // well as the violation
+    let raising = Model::configured(r"~<>(x = 0) /\ []<>(1 \div x = 0)", "x = 0", "x' = 1", VIEW);
+    assert!(matches!(raising.run(1), Err(Stop::Unsupported(_))));
+}
+
+#[test]
+fn a_raising_solution_after_a_safety_hit_decides_next_replay() {
+    let next = r#"x' = 1 \/ (PrintT("NEXT_ERR") /\ x' = 1 \div 0)"#;
+    // the raising solution first: TLC's liveness step stops there and skips the replay
+    let r = Model::configured(r"([]<>(1 \div x = 0)) /\ (~<>(x = 0))", "x = 0", next, BFS)
+        .run(255)
+        .unwrap();
+    assert!(matches!(r.verdict, Verdict::NextError { .. }), "{r:?}");
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (2, 2, 1)
+    );
+    assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
+    assert_eq!(r.prints, [vec![r#""NEXT_ERR""#]]);
+    // the safety hit first: TLC runs the raising solution too and reports its error and the
+    // violation beside the Next error
+    let both = Model::configured(r"(~<>(x = 0)) /\ ([]<>(1 \div x = 0))", "x = 0", next, BFS);
+    assert!(matches!(both.run(1), Err(Stop::Unsupported(_))));
+}
+
+/// `Worker.run` calls `doNextCheckLiveness` after every stop, not only after an error that
+/// keeps a call stack, so a temporal print follows the trace of a false invariant, a deadlock
+/// or a violated `[][A]_v`. Each TLC answer is from `tools/tla2tools.jar`, one worker, `-fp 0`
+#[test]
+fn the_liveness_step_runs_after_every_stop() {
+    const INV: &str = "INIT Init\nNEXT Next\nINVARIANT P";
+    // the verdict, what the search printed and what the liveness step after the stop printed,
+    // which TLC prints after the trace and its finalizers
+    let printed = |prop, init, next, config, exit, counts: (u64, u64), trace: &[i64]| {
+        let r = Model::configured(prop, init, next, config)
+            .run(exit)
+            .unwrap_or_else(|e| panic!("{prop}: {e:?}"));
+        assert_eq!((r.stats.generated, r.stats.distinct), counts, "{prop}");
+        let want: Vec<Value> = trace.iter().map(|v| json!(v)).collect();
+        assert_eq!(xs(&r.trace.unwrap().json["trace"]), want, "{prop}");
+        (r.verdict, r.prints, r.liveness_prints)
+    };
+    let none: Vec<Vec<String>> = Vec::new();
+    // the state atom on the stopped state, after the trace: TLC prints 0 once
+    let (verdict, prints, live) = printed(
+        r"<>[](PrintT(x))",
+        "x = 0",
+        "x' = 1",
+        INV,
+        12,
+        (2, 2),
+        &[0, 1],
+    );
+    assert_eq!(
+        verdict,
+        Verdict::Violated {
+            invariant: "P".into()
+        }
+    );
+    assert_eq!((prints, live), (none.clone(), vec![vec!["0".to_string()]]));
+    // a deadlock on the initial state runs the step atom on its stutter: TLC prints <<1, 1>>
+    let (verdict, prints, live) = printed(
+        r"<>[][PrintT(<<x, x'>>)]_x",
+        "x = 1",
+        r"x = 0 /\ x' = 1",
+        BFS,
+        11,
+        (1, 1),
+        &[1],
+    );
+    assert_eq!(verdict, Verdict::Deadlock);
+    assert_eq!(
+        (prints, live),
+        (none.clone(), vec![vec!["<<1, 1>>".to_string()]])
+    );
+    // a deadlock after a step: TLC prints 0 expanding x = 0, then 1 after the trace
+    let (verdict, prints, live) = printed(
+        r"<>[](PrintT(x))",
+        "x = 0",
+        r"x = 0 /\ x' = 1",
+        BFS,
+        11,
+        (2, 2),
+        &[0, 1],
+    );
+    assert_eq!(verdict, Verdict::Deadlock);
+    assert_eq!(
+        (prints, live),
+        (vec![vec!["0".to_string()]], vec![vec!["1".to_string()]])
+    );
+    // a violated [][A]_v conjunct of the same PROPERTY: TLC prints 0 after the trace
+    let (verdict, prints, live) = printed(
+        r"[][x' = x]_x /\ <>[](PrintT(x))",
+        "x = 0",
+        "x' = 1",
+        BFS,
+        13,
+        (2, 2),
+        &[0, 1],
+    );
+    assert!(
+        matches!(
+            verdict,
+            Verdict::PropertyViolated {
+                kind: PropertyKind::Action,
+                ..
+            }
+        ),
+        "{verdict:?}"
+    );
+    assert_eq!((prints, live), (none.clone(), vec![vec!["0".to_string()]]));
+    // A not a Boolean once evaluated returns no call stack, so TLC prints nothing more
+    let (verdict, prints, live) = printed(
+        r"[]<><<x' + 1>>_x",
+        "x = 0",
+        "x' = 1",
+        INV,
+        12,
+        (2, 2),
+        &[0, 1],
+    );
+    assert_eq!(
+        verdict,
+        Verdict::Violated {
+            invariant: "P".into()
+        }
+    );
+    assert_eq!((prints, live), (none.clone(), none.clone()));
+    // TLC exits 12 for each of these, but prints the call stack of `\div` by 0 after the trace,
+    // or the step prints in the order its set of successors hashes them (<<0, 1>> then <<0, 0>>)
+    for prop in [
+        r"<>[][x' \div (1 - x') = 0]_x",
+        r"<>[][PrintT(<<x, x'>>)]_x",
+    ] {
+        assert!(
+            matches!(
+                Model::configured(prop, "x = 0", "x' = 1", INV).run(1),
+                Err(Stop::Unsupported(_))
+            ),
+            "{prop}"
+        );
+    }
+}
+
+/// The liveness step after an error in Next prints after the trace: TLC prints "STEP",
+/// <<"LIVE", 0>>, "STEP", "ERR" as it searches, then, after the trace and its recovery's
+/// prints, <<"LIVE", 1>>. TLC prints "STEP" and "ERR" again only while it expands x = 1 to
+/// rebuild the call stack, which is diagnostic, so the check prints each once. Its recovery
+/// prints are the CLI's, which finalizes them
+#[test]
+fn the_liveness_step_prints_after_the_trace() {
+    let r = Model::configured(
+        r#"<>[](PrintT(<<"LIVE", x>>))"#,
+        "x = 0",
+        r#"PrintT("STEP") /\ IF x = 1 THEN PrintT("ERR") /\ x' = 1 \div 0 ELSE x' = 1"#,
+        BFS,
+    )
+    .run(255)
+    .unwrap();
+    assert!(matches!(r.verdict, Verdict::NextError { .. }), "{r:?}");
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (2, 2, 0)
+    );
+    assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0), json!(1)]);
+    let lines = |ps: &[&str]| ps.iter().map(|p| vec![p.to_string()]).collect::<Vec<_>>();
+    assert_eq!(
+        r.prints,
+        lines(&[r#""STEP""#, r#"<<"LIVE", 0>>"#, r#""STEP""#, r#""ERR""#])
+    );
+    assert_eq!(r.liveness_prints, lines(&[r#"<<"LIVE", 1>>"#]));
+}
+
+/// TLC's liveness step runs every solution before it reports a safety-temporal violation:
+/// with nothing more to evaluate, TLC exits 12 on the trace x = 0 with 1 state left on the
+/// queue; where the rest print, TLC prints <<"LIVE", 0>> first, which this schedule refuses;
+/// and after a false invariant TLC reports the violation as a second error
+#[test]
+fn a_safety_hit_waits_for_the_rest_of_the_liveness_step() {
+    let r = Model::configured(r"(~<>(x = 0)) /\ (<>[](x = 1))", "x = 0", "x' = 1", BFS)
+        .run(12)
+        .unwrap();
+    assert_eq!(
+        r.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            property: "Prop".into()
+        }
+    );
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (2, 2, 1)
+    );
+    assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
+    for (prop, config) in [
+        (r#"(~<>(x = 0)) /\ (<>[](PrintT(<<"LIVE", x>>)))"#, BFS),
+        (r"(~<>(x = 0)) /\ (<>[](1 \div (x - x) = 0))", BFS),
+        (r"~<>(x = 0)", "INIT Init\nNEXT Next\nINVARIANT P"),
+    ] {
+        assert!(
+            matches!(
+                Model::configured(prop, "x = 0", "x' = 1", config).run(1),
+                Err(Stop::Unsupported(_))
+            ),
+            "{prop}"
+        );
+    }
+}
+
+/// TLC 2026.11.28 prints <<"N", 0>>, <<"N", 1>>, <<"N", 2>> as it searches, <<"N", 0>> and
+/// <<"N", 1>> recovering the trace to x = 2, and exits 255. It prints <<"N", 2>> again only
+/// while it expands x = 2 to rebuild the liveness error's call stack, which is diagnostic, so
+/// the search's prints appear once. Where Next reads a register, that expansion may fail where
+/// the search did not and TLC exits 14, so the check refuses it
+#[test]
+fn a_liveness_error_prints_next_once() {
+    let next =
+        r#"(x < 2 /\ x' = x + 1 /\ PrintT(<<"N", x>>)) \/ (x = 2 /\ x' = 2 /\ PrintT(<<"N", x>>))"#;
+    let r = Model::configured(r"[]<>(1 \div (x - 2) = 0 \/ TRUE)", "x = 0", next, BFS)
+        .run(255)
+        .unwrap();
+    assert!(
+        matches!(r.verdict, Verdict::LivenessError { ref error, .. } if error.eval_error_kind() == EvalErrorKind::Module),
+        "{r:?}"
+    );
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (4, 3, 0)
+    );
+    assert_eq!(
+        xs(&r.trace.unwrap().json["trace"]),
+        [json!(0), json!(1), json!(2)]
+    );
+    let lines = |ps: &[&str]| ps.iter().map(|p| vec![p.to_string()]).collect::<Vec<_>>();
+    assert_eq!(
+        r.prints,
+        lines(&[r#"<<"N", 0>>"#, r#"<<"N", 1>>"#, r#"<<"N", 2>>"#])
+    );
+    assert!(r.liveness_prints.is_empty());
+    let prop = r"[]<>(1 \div (x - 2) = 0 \/ TRUE)";
+    let reading = r#"(x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 2 /\ TLCSet(1, TLCGet(1) + 1) /\ Assert(TLCGet(1) < 2, "boom"))"#;
+    let model = Model::configured(prop, r"x = 0 /\ TLCSet(1, 0)", reading, BFS);
+    assert!(matches!(model.run(1), Err(Stop::Unsupported(_))));
+    // writing a register cannot make the expansion raise, so TLC's exit stays 255
+    let writing = r#"(x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 2 /\ TLCSet(1, 1))"#;
+    let model = Model::configured(prop, r"x = 0 /\ TLCSet(1, 0)", writing, BFS);
+    assert!(matches!(model.run(255), Ok(r) if matches!(r.verdict, Verdict::LivenessError { .. })));
+}

@@ -5,6 +5,7 @@
 //! temporal atom can change when TLC evaluates a neighboring predicate
 
 use crate::Level;
+use crate::hir::{Expr, ExprKind, Temporal};
 use warpspec_syntax::lower::Ast;
 use warpspec_value::{Fault, TlcException};
 
@@ -129,6 +130,25 @@ pub fn property<'a>(
     classify(a, outer(a), bound)
 }
 
+/// Classify a leaf that needs its lexical bindings before TLC can determine its level
+///
+/// A label hides the outer operator from SpecProcessor. Remove it only after choosing the
+/// form, so the liveness translator still gets the complete labeled formula
+pub fn scoped_property<'a>(
+    e: &'a Expr,
+    bound: impl FnOnce(&'a Expr) -> Level,
+) -> Property<&'a Expr, &'a Expr> {
+    let (node, form) = match &e.kind {
+        ExprKind::Label(inner) => (&**inner, Form::Other),
+        ExprKind::Temporal(Temporal::Always, xs) if let [p] = xs.as_slice() => match &p.kind {
+            ExprKind::SquareAct(..) => (e, Form::Square(p)),
+            _ => (e, Form::Always(p)),
+        },
+        _ => (e, Form::Other),
+    };
+    classify(node, form, bound)
+}
+
 /// The bare operand names an invariant even when it names a variable or Boolean
 pub fn always_name<'a>(by: &'a str, p: &'a Ast) -> &'a str {
     match p {
@@ -208,14 +228,6 @@ pub fn setup<'a, 'p, F, P>(
         .map(Setup::Assumption)
         .chain(properties.iter().map(Setup::Property))
 }
-
-/// Each strong fairness clause doubles the disjunct count in TLC's signed Java int
-pub fn dnf_overflow(strong: usize) -> bool {
-    strong >= (i32::BITS - 1) as usize
-}
-
-/// TLC's diagnostic when the fairness expansion exceeds its disjunct counter
-pub const DNF_ERROR: &str = "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.";
 
 #[cfg(test)]
 mod tests {

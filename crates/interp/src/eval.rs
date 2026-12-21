@@ -885,6 +885,18 @@ impl Register {
     }
 }
 
+/// One access to the run's shared registers or `TLCCache` a liveness row records
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Shared {
+    /// A read of one register, or of every register where `None`
+    Read(Option<Register>),
+    Write(Register),
+    /// A `TLCCache` entry found
+    CacheHit(TlcCacheKey),
+    /// A `TLCCache` entry filled
+    CacheFill(TlcCacheKey),
+}
+
 /// What starts the name of a register TLC names rather than numbers
 pub(crate) const NAMED_PREFIX: &str = "s:";
 
@@ -914,6 +926,9 @@ pub(crate) struct Machine<'p> {
     pub(crate) post_caller_only: RefCell<HashMap<Register, crate::execution::FinalizerRole>>,
     /// Count of writes to `regs` (`TLCSet` / `TLCGetAndSet`), for O(1) mutation detection
     pub reg_writes: Cell<u64>,
+    /// The registers and `TLCCache` entries read and written while a liveness row records
+    /// them, in order
+    pub(crate) shared_log: RefCell<Option<Vec<Shared>>>,
     /// The depth of the state being expanded, which `TLCGet("level")` reads
     pub level: Cell<u64>,
     /// Explicit level of the next state (`TLCGet("level")'`), when it differs from `level + 1`
@@ -938,7 +953,7 @@ pub(crate) struct Machine<'p> {
     stack_budget: usize,
     /// What the check may hold in memory, which the search's tables and the large values
     /// evaluation builds are admitted against
-    pub(crate) memory: Gate,
+    pub(crate) memory: Rc<Gate>,
     /// Whether a builtin with an effect or a varying value may run where it is evaluated
     pub effects: Cell<Effects>,
     /// The unbuilt unions with a member on both sides that constant definitions computed,
@@ -998,7 +1013,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) init_diagnostic: RefCell<Option<crate::check::InitDiagnostic>>,
     pub(crate) init_end: Cell<Option<usize>>,
     pub(crate) messages: RefCell<crate::check::CheckMessages>,
-    pub(crate) stack_prints: RefCell<Vec<Vec<String>>>,
+    pub(crate) liveness_prints: RefCell<Vec<Vec<String>>>,
     startup_draws: RefCell<Result<DrawRecorder, String>>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     lazy_depth: Cell<u32>,
@@ -1202,6 +1217,7 @@ impl<'p> Machine<'p> {
             post_named: RefCell::new(HashMap::new()),
             post_caller_only: RefCell::new(HashMap::new()),
             reg_writes: Cell::new(0),
+            shared_log: RefCell::new(None),
             level: Cell::new(0),
             next_level: Cell::new(None),
             distinct: Cell::new(None),
@@ -1212,7 +1228,7 @@ impl<'p> Machine<'p> {
             expired: Cell::new(false),
             stack_base: stack_here(),
             stack_budget: stack_budget(stack),
-            memory: Gate::new(memory),
+            memory: Rc::new(Gate::new(memory)),
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
@@ -1239,7 +1255,7 @@ impl<'p> Machine<'p> {
             init_diagnostic: RefCell::default(),
             init_end: Cell::default(),
             messages: RefCell::default(),
-            stack_prints: RefCell::default(),
+            liveness_prints: RefCell::default(),
             startup_draws: RefCell::new(Ok(DrawRecorder::default())),
             lazy_depth: Cell::new(0),
             keep_lazy: Cell::new(false),
@@ -1283,6 +1299,13 @@ impl<'p> Machine<'p> {
 
     pub(crate) fn set_rng_state(&self, state: u64) {
         self.rng.set(state);
+    }
+
+    /// Records `access` where a liveness row is recording
+    pub(crate) fn log_shared(&self, access: impl FnOnce() -> Shared) {
+        if let Some(log) = self.shared_log.borrow_mut().as_mut() {
+            log.push(access());
+        }
     }
 
     pub(crate) fn record_draw(&self, call: DrawCall<&Value>, value: Value) -> R<Value> {

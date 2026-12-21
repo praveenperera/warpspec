@@ -178,7 +178,7 @@ impl JvmProperties {
 }
 
 /// Java's Random stream used by TLC's RandomEnumerableValues, independent of walk choices
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnumerableRandom(u64);
 
 impl EnumerableRandom {

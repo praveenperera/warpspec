@@ -475,7 +475,7 @@ pub struct Compound {
     pub parts: [u32; 2],
 }
 
-/// One of TLC's ordered solutions, including the repeated evaluations needed for effects
+/// One of TLC's ordered solutions, as the compiled pipeline evaluates it
 #[derive(Debug, PartialEq, Eq)]
 pub struct TemporalSolution {
     /// Packed action atoms (step in the low bit)
@@ -488,12 +488,6 @@ pub struct TemporalSolution {
     pub init_nodes: usize,
     /// Ordered state literals per node (polarity in the low bit)
     pub nodes: Vec<Vec<u32>>,
-    /// Number of particles before empty nodes are omitted
-    pub tableau_size: usize,
-    /// Number of initial nodes before deduplication
-    pub raw_init_nodes: usize,
-    /// Nonempty node predicates before deduplication
-    pub raw_nodes: Vec<Vec<u32>>,
 }
 
 /// A formula over the atom numbering of its check or replay

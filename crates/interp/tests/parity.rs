@@ -1372,7 +1372,8 @@ Inv == PickSuccessor(FALSE)
         r.verdict
     );
 
-    // Parallel liveness evaluates step atoms on the retained target state (not generated duplicate's Dom)
+    // TLC reads the generated function's listed domain {2} on each step, even though
+    // the equal initial function it kept has the interval domain 2..2
     let live_dom_tla = r#"---- MODULE ParLiveDom ----
 EXTENDS Naturals, TLC
 VARIABLES id, b, f
@@ -1383,36 +1384,38 @@ Spec == Init /\ [][Next]_<<id, b, f>>
 Prop == <>[][ToString(DOMAIN f') = "2..2"]_b
 ====
 "#;
-    let o1 = Options {
-        workers: 1,
-        ..Options::default()
-    };
-    let o4 = Options {
-        workers: 4,
-        ..Options::default()
-    };
-    let r1 = check_temp(
-        "ParLiveDom",
-        live_dom_tla,
-        "SPECIFICATION Spec\nPROPERTY Prop\n",
-        &o1,
-        Limits::default(),
-    )
-    .expect("ParLiveDom w1");
-    let r4 = check_temp(
-        "ParLiveDom",
-        live_dom_tla,
-        "SPECIFICATION Spec\nPROPERTY Prop\n",
-        &o4,
-        Limits::default(),
-    )
-    .expect("ParLiveDom w4");
-    assert_eq!(r1.verdict, Verdict::Passed);
-    assert_eq!(r4.verdict, Verdict::Passed);
-    assert_eq!(
-        (r1.stats.distinct, r1.stats.generated),
-        (r4.stats.distinct, r4.stats.generated)
-    );
+    for workers in [1, 4] {
+        let r = check_temp(
+            "ParLiveDom",
+            live_dom_tla,
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            &Options {
+                workers,
+                ..Options::default()
+            },
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (160, 80, 0)
+        );
+        let Verdict::LivenessViolated { property, lasso } = r.verdict else {
+            panic!("ParLiveDom with {workers} workers: {:?}", r.verdict);
+        };
+        assert_eq!(property, "Prop");
+        assert_eq!((lasso.stem, lasso.cycle), (0, 2));
+        for (i, b) in [false, true].into_iter().enumerate() {
+            assert_eq!(
+                lasso.json["cycle"][i]["vars"],
+                serde_json::json!({"id": 0, "b": b, "f": {"2": 0}})
+            );
+        }
+        assert_eq!(
+            lasso.json["back_to"],
+            serde_json::json!({"state": 1, "action": "Next"})
+        );
+    }
 
     // Empty product `{} \X Nat` enumerates 0 successors without listing `Nat`
     let r = check_temp(
@@ -2798,25 +2801,30 @@ Prop == <>((x = 35 /\ y = 1) => (1 % (x - 35) = 0))
 ====
 "#;
     let earlier_sib_next_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
-    // TLC runs its liveness step on x = 35 after the Next error, and only the tableau atom on
-    // the new (35, 1) raises there, which TLC evaluates only where its node's literals before
-    // it hold, so whether TLC replays x = 35 is unknown and both worker counts decline
+    // the failed tableau check during recovery preserves the original Next error
     for o in [&o1, &o4] {
-        let e = check_temp(
+        let r = check_temp(
             "LiveEarlierSiblingNextErr",
             earlier_sib_next_tla,
             earlier_sib_next_cfg,
             o,
             Limits::default(),
         )
-        .expect_err("LiveEarlierSiblingNextErr must decline");
-        let Stop::Unsupported(m) = e else {
-            panic!("expected Unsupported, got {e:?}");
-        };
-        assert!(
-            m.contains("on a new successor"),
-            "workers={}: {m}",
-            o.workers
+        .unwrap();
+        assert!(matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: warpspec_interp::NextCause::Module,
+                ..
+            }
+        ));
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (76, 76, 40)
+        );
+        assert_eq!(
+            r.trace.unwrap().json["trace"][0]["vars"],
+            serde_json::json!({"x":35, "y":0})
         );
     }
 
@@ -2905,53 +2913,34 @@ Prop == <>((y = 1 /\ x = 5) => (1 \div (x - 5) = 0))
 ====
 "#;
     let earlier_parent_err_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
-    let r1 = check_temp(
-        "LiveEarlierParentErrBeforeLaterInv",
-        earlier_parent_err_tla,
-        earlier_parent_err_cfg,
-        &o1,
-        Limits::default(),
-    )
-    .expect("the first tableau predicate is reached before the later invariant");
-    assert_eq!(
-        r1.verdict,
-        Verdict::LivenessError {
-            atom: "Prop: state predicate 0".into(),
-            error: warpspec_value::TlcError::Arithmetic(
-                warpspec_value::ArithmeticFault::DivisionByZero,
-                "The second argument of \\div is 0.".into(),
-            ),
-            stacked: true,
-        }
-    );
-    assert_eq!(
-        (
-            r1.stats.generated,
-            r1.stats.distinct,
-            r1.stats.queue,
-            r1.stats.depth
-        ),
-        (46, 46, 40, 2)
-    );
-    let trace = r1.trace.expect("trace to the failing parent");
-    let states = trace.json["trace"].as_array().unwrap();
-    assert_eq!(states.len(), 1);
-    assert_eq!(states[0]["vars"]["x"], 5);
-    assert_eq!(states[0]["vars"]["y"], 0);
-
-    // the parallel flush cannot reconstruct the totals at the failing parent
-    let e4 = check_temp(
-        "LiveEarlierParentErrBeforeLaterInv",
-        earlier_parent_err_tla,
-        earlier_parent_err_cfg,
-        &o4,
-        Limits::default(),
-    )
-    .expect_err("earlier completed parent's liveness atom error must fire before later Inv (w4)");
-    let Stop::Unsupported(m4) = e4 else {
-        panic!("expected Unsupported liveness atom error");
-    };
-    assert!(m4.contains("The second argument of \\div is 0."), "{m4}");
+    for o in [&o1, &o4] {
+        let r = check_temp(
+            "LiveEarlierParentErrBeforeLaterInv",
+            earlier_parent_err_tla,
+            earlier_parent_err_cfg,
+            o,
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            r.verdict,
+            Verdict::LivenessError {
+                error: warpspec_value::TlcError::Arithmetic(
+                    warpspec_value::ArithmeticFault::DivisionByZero,
+                    _
+                ),
+                ..
+            }
+        ));
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (46, 46, 40)
+        );
+        assert_eq!(
+            r.trace.unwrap().json["trace"][0]["vars"],
+            serde_json::json!({"x":5, "y":0})
+        );
+    }
 
     // 8a. Init ordering with tableau (`<>(...)`): TLC calls `TableauLiveChecker.addInitState`
     //     before initial-state invariants, so the tableau atom error fires first.
@@ -3145,38 +3134,31 @@ Prop == []<>(phase # 1 \/ Len(ToString(2000 + phase)) = 4)
     }
 }
 
-/// Checks that parent 0's step-atom error (`\div 0` in `StepProp`) wins over later errors on
-/// both worker counts: one worker gives TLC's error, as TLC evaluates a step atom whatever the
-/// others give, and four decline it from the parallel flush, which cannot give the totals at
-/// the stop, on the same error. `counts` are TLC's distinct and generated at the stop
-fn step_error_first(name: &str, tla: &str, cfg: &str, counts: Option<(u64, u64)>) {
-    let opts = |workers| Options {
-        workers,
-        ..Options::default()
-    };
-    let r1 = check_temp(name, tla, cfg, &opts(1), Limits::default())
-        .unwrap_or_else(|e| panic!("{name} w1 must give TLC's liveness error: {e:?}"));
-    assert!(
-        matches!(&r1.verdict, Verdict::LivenessError { atom, .. } if atom.starts_with("StepProp")),
-        "{name} w1: {:?}",
-        r1.verdict
-    );
-    if let Some(c) = counts {
-        assert_eq!((r1.stats.distinct, r1.stats.generated), c, "{name} w1");
+/// The first parent's step error precedes later errors at either worker count
+fn step_error_first(name: &str, tla: &str, cfg: &str) {
+    for workers in [1, 4] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_temp(name, tla, cfg, &opts, Limits::default()).unwrap();
+        assert!(
+            matches!(&r.verdict, Verdict::LivenessError { atom, error, .. } if atom.starts_with("StepProp") && error.eval_error_kind() == warpspec_value::EvalErrorKind::Module && error.message() == r"The second argument of \div is 0."),
+            "{name}: {:?}",
+            r.verdict
+        );
+        assert_eq!((r.stats.generated, r.stats.distinct), (41, 41), "{name}");
+        assert_eq!(
+            r.trace.unwrap().json["trace"][0]["vars"],
+            serde_json::json!({"x":0,"phase":0})
+        );
     }
-    let Err(Stop::Unsupported(m4)) = check_temp(name, tla, cfg, &opts(4), Limits::default()) else {
-        panic!("{name} w4 must decline the liveness atom error");
-    };
-    assert!(
-        m4.contains("StepProp") && m4.contains("The second argument of \\div is 0."),
-        "{name} w4: {m4}"
-    );
 }
 
 #[test]
-fn parallel_liveness_flush_preserves_cross_parent_step_vs_state_error_order() {
+fn ordered_liveness_preserves_cross_parent_step_vs_state_error_order() {
     // 1. Parent 0 step-atom `\div 0` takes precedence over parent 1 state-atom `% 0` across
-    //    a parallel window (>32 initial states), matching single-worker BFS and TLC.
+    //    a wide level (>32 initial states), matching single-worker BFS and TLC.
     let cross_parent_tla = r#"---- MODULE LiveCrossParentStepVsState ----
 EXTENDS Naturals
 VARIABLES x, phase
@@ -3195,7 +3177,6 @@ StateProp == []<>(phase = 1 /\ x = 1 => (1 % (x - 1) = 0))
         "LiveCrossParentStepVsState",
         cross_parent_tla,
         cross_parent_cfg,
-        Some((41, 41)),
     );
 
     // 2. Within the same parent, TLC (`LiveCheck.addNextState`) evaluates `oos.checkAction`
@@ -3220,11 +3201,9 @@ StateProp == []<>(phase = 1 /\ x = 0 => (1 % x = 0))
         "LiveSameParentStepBeforeState",
         same_parent_tla,
         same_parent_cfg,
-        None,
     );
 
-    // 3. Recomputed step-atom error on a non-identical Seen duplicate target of parent 0 also
-    //    takes precedence over parent 1's state-atom error.
+    // the concrete duplicate has domain {2}, so the later StateProp error wins
     let seen_non_id_tla = r#"---- MODULE LiveSeenNonIdStepBeforeNextParentState ----
 EXTENDS Naturals, TLC
 VARIABLES id, f, phase
@@ -3241,15 +3220,53 @@ StateProp == []<>(phase = 1 /\ id = 1 => (1 % (id - 1) = 0))
 ====
 "#;
     let seen_non_id_cfg = "SPECIFICATION Spec\nPROPERTIES StepProp StateProp\n";
-    step_error_first(
-        "LiveSeenNonIdStepBeforeNextParentState",
-        seen_non_id_tla,
-        seen_non_id_cfg,
-        None,
-    );
+    for workers in [1, 4] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_temp(
+            "LiveSeenNonIdStepBeforeNextParentState",
+            seen_non_id_tla,
+            seen_non_id_cfg,
+            &opts,
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            r.verdict,
+            Verdict::LivenessError {
+                atom: "StateProp: state predicate 0".into(),
+                error: warpspec_value::TlcError::Arithmetic(
+                    warpspec_value::ArithmeticFault::InvalidModulo,
+                    "The second argument of % should be a positive number, but instead it \
+                          is:\n0"
+                        .into()
+                ),
+                stacked: true
+            }
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (81, 79, 38)
+        );
+        let trace = r.trace.unwrap();
+        let vars: Vec<_> = trace.json["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["vars"]["id"].as_i64().unwrap(),
+                    row["vars"]["phase"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(vars, [(1, 0), (1, 1)]);
+    }
 
     // 4. Parent 0 step-atom `\div 0` takes precedence over parent 1's unsupported Next fault in
-    //    the same parallel window.
+    //    the same wide level.
     let step_vs_fault_tla = r#"---- MODULE LiveStepBeforeLaterFault ----
 EXTENDS Naturals
 VARIABLES x, phase
@@ -3268,7 +3285,6 @@ StepProp == []<><<phase = 0 /\ phase' = 1 /\ x = 0 /\ (1 \div x = 0)>>_vars
         "LiveStepBeforeLaterFault",
         step_vs_fault_tla,
         step_vs_fault_cfg,
-        None,
     );
 }
 

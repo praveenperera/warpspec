@@ -509,6 +509,7 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
             },
             states,
         )?;
+        out.prints(&report.liveness_prints);
         if let Some(why) = resolved.resolution_error() {
             out.emit(1000, 1, why);
         }

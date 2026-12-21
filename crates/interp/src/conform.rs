@@ -201,7 +201,7 @@ fn walk<'a>(
     start: Instant,
 ) -> Result<Json, ConformStop> {
     let prog = m.prog;
-    let gate = Some(&m.memory);
+    let gate = Some(m.memory.as_ref());
     let Started {
         init: init_expr,
         props,

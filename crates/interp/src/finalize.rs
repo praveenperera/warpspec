@@ -686,6 +686,7 @@ fn alias_on(
             Lookup::Stored => Ok(records(at.state() + 1)?),
             Lookup::Rebuilt => Err("a state the worker rebuilt by equality"),
         }),
+        TraceSource::Unbound => TraceBinding::Unbound,
     };
     let executor = request.executor();
     let frame = Frame {
@@ -813,6 +814,7 @@ impl Finalizers {
                         None => Counterexample::Unreadable,
                     },
                     CounterexampleKind::Lasso { .. } => Counterexample::Lasso,
+                    CounterexampleKind::SafetyPrefix(_) => Counterexample::SafetyPrefix,
                     CounterexampleKind::Empty => Counterexample::Empty,
                 };
                 let post = match ce.postconditions(tlc_workers(m), StopCounts::AtStop(counts)) {
@@ -858,98 +860,11 @@ impl Finalizers {
         self.after_witness(m, Some(Rows(vec![row])), witness, trace, counts)
     }
 
-    /// TableauLiveChecker pairs the last row with itself and gives the finite sequence
-    /// of displayed states to the POSTCONDITIONs without another worker walk
-    pub(crate) fn safety_temporal(
-        &self,
-        m: &Machine<'_>,
-        states: &[List<Value>],
-        steps: TraceSteps<'_>,
-        counts: SearchCounts,
-        follow: bool,
-    ) -> R<Finalized> {
-        let schedule = Lasso::new(states.len(), states.len(), LassoClose::Stutter, follow)
-            .ok_or_else(|| Fault::unsupported("an empty tableau counterexample"))?;
-        let mut display = schedule.display(Rows::default());
-        let mut aliases = Values::default();
-        self.begin(m);
-        let (rows, witness) = loop {
-            match display.next() {
-                LassoNext::Show(pending) => {
-                    let request = pending.request();
-                    let state = &states[request.state()];
-                    let row = if self.has_alias() {
-                        let value = self.alias_row(m, request, states, counts)?;
-                        let row = Self::shown_alias(m, state, &value)?;
-                        aliases.push(value);
-                        row
-                    } else {
-                        raw_row(m, state)?
-                    };
-                    display = pending.shown(row);
-                }
-                LassoNext::Done(rows, witness) => break (rows, witness),
-            }
-        };
+    /// The header and rows TLC's liveness printer prints once it has evaluated every row
+    fn print_rows(&self, m: &Machine<'_>, rows: usize) {
         self.emit(m, OutputEvent::Header);
-        self.emit(m, OutputEvent::Behavior);
-        for _ in &rows.0 {
+        for _ in 0..rows {
             self.emit(m, OutputEvent::Row);
-        }
-        let WitnessEnd::Ready(ce) = witness else {
-            unreachable!("the complete tableau path is the witness")
-        };
-        let postconditions = match ce.postconditions(tlc_workers(m), StopCounts::AtStop(counts)) {
-            Some(post) => {
-                let values = if self.has_alias() {
-                    aliases
-                        .values(m, states)?
-                        .ok_or_else(|| Fault::unsupported("an unreadable tableau ALIAS"))?
-                } else {
-                    records(m, states)?
-                };
-                self.postconditions(m, post, Counterexample::States(steps.behavior(values)?))?
-            }
-            None => self.not_run(),
-        };
-        Ok(Finalized {
-            alias: self.alias.as_ref().map(|op| AliasedTrace {
-                name: op.name.clone(),
-                rows: rows.0,
-            }),
-            witness: WitnessOutcome::Ready,
-            postconditions,
-            transcript: self.transcript(m),
-        })
-    }
-
-    /// TLC's liveness printer over `lasso`, then the POSTCONDITIONs on its raw states
-    pub(crate) fn lasso<'p>(
-        &self,
-        m: &Machine<'_>,
-        lasso: Lasso<'p>,
-        states: &[List<Value>],
-        counts: SearchCounts,
-    ) -> R<Finalized> {
-        let mut display = lasso.display(Rows::default());
-        self.begin(m);
-        loop {
-            match display.next() {
-                LassoNext::Show(pending) => {
-                    let row = self.row(m, pending.request(), states, counts)?;
-                    display = pending.shown(row);
-                }
-                // TLC's liveness printer evaluates every row before it prints its error
-                LassoNext::Done(rows, witness) => {
-                    self.emit(m, OutputEvent::Header);
-                    for _ in &rows.0 {
-                        self.emit(m, OutputEvent::Row);
-                    }
-                    // a lasso's counterexample keeps no steps the interpreter reads
-                    let trace = (states, TraceSteps::INITIAL);
-                    return self.after_witness(m, Some(rows), witness, trace, counts);
-                }
-            }
         }
     }
 
@@ -969,6 +884,165 @@ impl Finalizers {
                 }
                 AliasNext::Done(end) => return Ok(end),
             }
+        }
+    }
+}
+
+/// What TLC's liveness printer runs again as it prints a lasso or a safety-temporal
+/// violation's trace, at the points [`LassoNext`] schedules
+/// The states a counterexample's printer shows, as one walk: each as TLC's recovery rebuilt
+/// it once it is recovered, which can be built otherwise than the state the graph keeps for
+/// its fingerprint, and the graph's state until then
+pub(crate) struct RecoveredWalk(Vec<List<Value>>);
+
+impl RecoveredWalk {
+    /// The walk over the graph's `states`, none recovered yet
+    pub(crate) fn of(states: &[List<Value>]) -> Self {
+        Self(states.to_vec())
+    }
+
+    /// Its states, by index
+    pub(crate) fn states(&self) -> &[List<Value>] {
+        &self.0
+    }
+
+    /// Records state `i` as the recovery rebuilt it
+    pub(crate) fn recovered(&mut self, i: usize, state: List<Value>) -> R<()> {
+        let slot = self
+            .0
+            .get_mut(i)
+            .ok_or_else(|| Fault::unsupported("a recovered state past the trace"))?;
+        *slot = state;
+        Ok(())
+    }
+}
+
+pub(crate) trait LivenessRecovery {
+    /// Recover the trace's states `from..=through` into `walk`: the first state by Init, each
+    /// later one by Next from the state before it
+    fn recover(&mut self, from: usize, through: usize, walk: &mut RecoveredWalk) -> R<()>;
+    /// Evaluate the temporal properties again on the trace to name the violated one, on a
+    /// safety-temporal violation's finite trace where `safety_prefix`
+    fn name(&mut self, safety_prefix: bool) -> R<()>;
+    /// Recover the closing step from the last state back to the state at index `to`
+    fn close(&mut self, to: usize) -> R<()>;
+}
+
+/// The recovery of a graph that does not keep TLC's schedule, which runs nothing again: the
+/// liveness check refuses its trace wherever running Init and Next again could print or
+/// write a register
+pub(crate) struct Unreplayed;
+
+impl LivenessRecovery for Unreplayed {
+    fn recover(&mut self, _: usize, _: usize, _: &mut RecoveredWalk) -> R<()> {
+        Ok(())
+    }
+
+    fn name(&mut self, _: bool) -> R<()> {
+        Ok(())
+    }
+
+    fn close(&mut self, _: usize) -> R<()> {
+        Ok(())
+    }
+}
+
+/// Rows the printer shows with no finalizer to evaluate them
+#[derive(Default)]
+struct NoRows(usize);
+
+impl RowSink for NoRows {
+    type Row = ();
+    fn push(&mut self, (): ()) {
+        self.0 += 1;
+    }
+}
+
+/// Whether the POSTCONDITIONs of `finalizers` follow a temporal property's violation that
+/// ends as `end`
+pub(crate) fn liveness_postconditions(finalizers: Option<&Finalizers>, end: CheckEnd) -> bool {
+    finalizers.is_some_and(|f| f.has_checks() && fin::finalizers_follow(CheckMode::Bfs, end))
+}
+
+/// TLC's liveness printer over `lasso` where no finalizer runs: only the recovery `recovery`
+/// makes, in TLC's order
+pub(crate) fn recover_liveness(
+    lasso: Lasso<'_>,
+    states: &[List<Value>],
+    recovery: &mut dyn LivenessRecovery,
+) -> R<()> {
+    let mut walk = RecoveredWalk::of(states);
+    let mut display = lasso.display(NoRows::default());
+    loop {
+        display = match display.next() {
+            LassoNext::Recover(r) => {
+                recovery.recover(r.from(), r.through(), &mut walk)?;
+                r.recovered()
+            }
+            LassoNext::Show(pending) => pending.shown(()),
+            LassoNext::Name(n) => {
+                recovery.name(n.safety_prefix())?;
+                n.named()
+            }
+            LassoNext::Close(c) => {
+                recovery.close(c.to())?;
+                c.closed()
+            }
+            LassoNext::Done(..) => return Ok(()),
+        };
+    }
+}
+
+impl Finalizers {
+    /// TLC's liveness printer over `lasso`, whose states are `states`: the recovery
+    /// `recovery` makes, interleaved with the ALIAS rows in TLC's order, the naming of the
+    /// property and the closing step, then the POSTCONDITIONs on its raw states with the
+    /// search's `counts`
+    pub(crate) fn print_liveness(
+        &self,
+        m: &Machine<'_>,
+        lasso: Lasso<'_>,
+        states: &[List<Value>],
+        counts: SearchCounts,
+        recovery: &mut dyn LivenessRecovery,
+    ) -> R<Finalized> {
+        let f = self;
+        // the rows and the POSTCONDITIONs read the states as the recovery rebuilt them
+        let mut walk = RecoveredWalk::of(states);
+        let mut display = lasso.display(Rows::default());
+        let mut printed = false;
+        f.begin(m);
+        loop {
+            display = match display.next() {
+                LassoNext::Recover(r) => {
+                    recovery.recover(r.from(), r.through(), &mut walk)?;
+                    r.recovered()
+                }
+                LassoNext::Show(pending) => {
+                    let row = f.row(m, pending.request(), walk.states(), counts)?;
+                    pending.shown(row)
+                }
+                // TLC names the property before it prints its error and the rows
+                LassoNext::Name(n) => {
+                    recovery.name(n.safety_prefix())?;
+                    n.named()
+                }
+                // and recovers the closing step once it printed them, before "Back to state"
+                LassoNext::Close(c) => {
+                    f.print_rows(m, states.len());
+                    printed = true;
+                    recovery.close(c.to())?;
+                    c.closed()
+                }
+                LassoNext::Done(rows, witness) => {
+                    if !printed {
+                        f.print_rows(m, rows.0.len());
+                    }
+                    // a lasso's counterexample keeps no steps the interpreter reads
+                    let trace = (walk.states(), TraceSteps::INITIAL);
+                    return f.after_witness(m, Some(rows), witness, trace, counts);
+                }
+            };
         }
     }
 }
@@ -1193,7 +1267,11 @@ fn finalize_ending(
             .ok_or_else(|| {
                 Stop::Unsupported("a lasso TLC's liveness printer cannot show".into())
             })?;
-            finalizers.lasso(m, lasso, &states, counts).map_err(stop)
+            // only a search whose graph keeps TLC's schedule runs the recovery again, and it
+            // finalizes its lasso where it meets it
+            finalizers
+                .print_liveness(m, lasso, &states, counts, &mut Unreplayed)
+                .map_err(stop)
         }
         Ending::NoTrace { .. } if !follow(verdict_end(verdict)) => {
             let post = finalizers.not_run();
