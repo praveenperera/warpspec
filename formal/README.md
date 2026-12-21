@@ -7,6 +7,7 @@
 - [Parallel search](tla/parallel-search/) checks CPU work order, fingerprint publication and GPU capacity handling.
 - [CPU admission and cancellation](tla/cpu-spill-cancel/) checks spill visibility, duplicate requests and speculative effects.
 - [Ranked breadth-first search](ranked-bfs/) shows when a search can discard earlier layers.
+- [Stopped reports and DFID](tla/report-dfid/) checks which results a stop can retain, when search is complete and which failure comes first.
 - [Symmetry and liveness](sym-liveness/) shows how to recover fair cycles from a reduced graph.
 
 The optional [Lean proofs workflow](../.github/workflows/lean.yml) checks all Lean files with warnings treated as errors and replays the symmetry examples. It runs on proof, toolchain or workflow changes and can also run manually.
@@ -18,7 +19,7 @@ warpspec check formal/tla/parallel-search/CpuParallelOrderedSearch.tla --cpu --c
 lean -DwarningAsError=true formal/ranked-bfs/lean/RankedBfs.lean
 ```
 
-Run `cargo test --test protocol_models` to check all ten baseline configurations and twenty-six injected faults.
+Run `cargo test --test protocol_models` to check all twelve baseline configurations and thirty injected faults.
 Each directory gives the full commands and the limits of the results.
 
 ## CPU admission and cancellation

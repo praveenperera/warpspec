@@ -203,3 +203,17 @@ fn spill_and_speculative_cancellation() {
     probe.check("ReuseSkippedEffect", Some("CleanReuse"), (62, 40, 5));
     probe.check("LeakProbePrint", Some("Private"), (2, 2, 2));
 }
+
+#[test]
+fn stopped_reports_and_dfid_ordering() {
+    const DIR: &str = "formal/tla/report-dfid";
+    let report = Model(DIR, "ReportStopFinalization");
+    report.baseline((84, 65, 6));
+    report.fault("LeakFinalizerAnswer", "StopEvidence", 6);
+    report.fault("DropStartupPrints", "StartupPreserved", 5);
+
+    let dfid = Model(DIR, "DfidOrdering");
+    dfid.baseline((245, 220, 36));
+    dfid.fault("AcceptTruncatedFrontier", "Exhaustion", 8);
+    dfid.fault("DeeperFailureFirst", "ShallowestFirst", 14);
+}

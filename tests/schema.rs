@@ -1118,12 +1118,14 @@ fn overflow_keeps_the_path_and_partial_counts_only() {
     std::fs::write(
         &spec,
         r#"---- MODULE Overflow ----
-EXTENDS Sequences, Naturals
+EXTENDS FiniteSets, Naturals, TLC
 VARIABLE q,x
+ASSUME PrintT("start")
 Init == q = <<1,2>> /\ x = 0
 Next == q' = q /\ x' = 1
 Keep == x = 0
-Inv == x = 0 \/ Len(Append(q, 3)) = 3
+\* the computed member 41 lies outside the compiled set domain
+Inv == x = 0 \/ Cardinality({x + 40, 1}) = 2
 ====
 "#,
     )
@@ -1141,7 +1143,8 @@ Inv == x = 0 \/ Len(Append(q, 3)) = 3
             1,
             "stopped",
         );
-        assert_closed_stop(&r, 0);
+        assert_closed_stop(&r, 1);
+        assert_eq!(r["prints"], serde_json::json!(["\"start\""]));
         assert_eq!(r["error"]["kind"], "encoding_overflow");
         assert_eq!(r["error"]["invariant"], "Inv");
         assert_eq!(r["cpu_backend"], "jit");
