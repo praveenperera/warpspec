@@ -10,7 +10,11 @@
 //! last state at a successor the CONSTRAINT prunes, or at a pruned initial state, which TLC
 //! checks but never explores
 
-use std::collections::{HashMap, HashSet};
+#[cfg(kani)]
+use kani_keys::{HashSet, Index};
+use std::collections::HashMap;
+#[cfg(not(kani))]
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use warpspec_abi::{
@@ -890,10 +894,13 @@ impl Display {
     }
 }
 
+#[cfg(not(kani))]
+type Index<K> = HashMap<K, u32, BuildHasherDefault<IdHash>>;
+
 #[derive(Default)]
 struct Evidence {
-    narrow: HashMap<u64, u32, BuildHasherDefault<IdHash>>,
-    wide: HashMap<u128, u32, BuildHasherDefault<IdHash>>,
+    narrow: Index<u64>,
+    wide: Index<u128>,
     origins: Vec<Origin>,
 }
 
@@ -2768,3 +2775,7 @@ mod tests {
         assert!(matches!(e, Err(Error::Unreached(1))), "{e:?}");
     }
 }
+
+#[cfg(kani)]
+#[path = "kani_keys.rs"]
+mod kani_keys;
