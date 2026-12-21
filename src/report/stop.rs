@@ -2,7 +2,10 @@
 use super::Output;
 use serde_json::{Value, json};
 use std::process::ExitCode;
-use warpspec_abi::{stop::StopKind, wire::StopDisposition};
+use warpspec_abi::{
+    stop::StopKind,
+    wire::{StopDisposition, StopTag},
+};
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::Stop;
 
@@ -12,8 +15,7 @@ pub(crate) fn usage(message: &str) {
             json: true,
             ..Default::default()
         },
-        StopKind::Usage,
-        None,
+        StopTag::Kind(StopKind::Usage),
         message,
         None,
         &[],
@@ -25,8 +27,7 @@ pub(crate) fn usage(message: &str) {
 pub(super) fn pin(output: &Output, e: &crate::install::PinError) -> ExitCode {
     publish(
         output,
-        StopKind::Usage,
-        None,
+        StopTag::Kind(StopKind::Usage),
         &e.message(),
         e.hint(),
         &[],
@@ -42,8 +43,7 @@ pub(super) fn fault(
 ) -> ExitCode {
     publish(
         output,
-        StopKind::Runner,
-        Some(StopDisposition::Fault),
+        StopTag::Reason(StopDisposition::Fault),
         &error.to_string(),
         None,
         startup,
@@ -70,28 +70,22 @@ fn shown(
     post: Option<Value>,
 ) -> ExitCode {
     let message = stop.message().into_owned();
-    let (mut kind, mut reason, prints) = match stop {
+    let (mut tag, prints) = match stop {
         Stop::Startup {
             stop,
             prints,
             warned,
         } => return shown(output, *stop, prints, &warned, post),
-        Stop::UnsupportedAfterStartup { startup, .. } => (
-            StopKind::Runner,
-            Some(StopDisposition::Unsupported),
-            startup,
-        ),
-        Stop::Fault(_) => (StopKind::Runner, Some(StopDisposition::Fault), startup),
-        Stop::FaultAfterStartup { startup, .. } => {
-            (StopKind::Runner, Some(StopDisposition::Fault), startup)
+        Stop::UnsupportedAfterStartup { startup, .. } => {
+            (StopTag::Reason(StopDisposition::Unsupported), startup)
         }
-        Stop::Unsupported(_) => (
-            StopKind::Runner,
-            Some(StopDisposition::Unsupported),
-            startup,
-        ),
-        Stop::MaybeEval(_) => (StopKind::Runner, Some(StopDisposition::Unsettled), startup),
-        Stop::Spec(_) => (StopKind::Spec, None, startup),
+        Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), startup),
+        Stop::FaultAfterStartup { startup, .. } => {
+            (StopTag::Reason(StopDisposition::Fault), startup)
+        }
+        Stop::Unsupported(_) => (StopTag::Reason(StopDisposition::Unsupported), startup),
+        Stop::MaybeEval(_) => (StopTag::Reason(StopDisposition::Unsettled), startup),
+        Stop::Spec(_) => (StopTag::Kind(StopKind::Spec), startup),
         Stop::NumberTooBig { site, numeral } => {
             return super::answer::number_too_big(output, site, &numeral, &message, &startup);
         }
@@ -99,43 +93,42 @@ fn shown(
             if let Some(tlc) = &output.tlc {
                 return tlc.configuration(2230, &message, &startup, warned);
             }
-            (StopKind::Config, None, startup)
+            (StopTag::Kind(StopKind::Config), startup)
         }
         Stop::MissingNext => {
             if let Some(tlc) = &output.tlc {
                 return tlc.configuration(2232, &message, &startup, warned);
             }
-            (StopKind::Config, None, startup)
+            (StopTag::Kind(StopKind::Config), startup)
         }
         Stop::ConfigFile(kind, _) => {
             if let Some(tlc) = &output.tlc {
                 return tlc.config_error(kind, &message);
             }
-            (StopKind::Config, None, startup)
+            (StopTag::Kind(StopKind::Config), startup)
         }
         Stop::Config(_) => {
             if let Some(tlc) = &output.tlc {
                 return tlc.configuration(5002, &message, &startup, warned);
             }
-            (StopKind::Config, None, startup)
+            (StopTag::Kind(StopKind::Config), startup)
         }
-        Stop::TableFull(p) => (StopKind::Capacity, None, p.prints),
-        Stop::Memory(_) | Stop::Limit(_) => (StopKind::Capacity, None, startup),
+        Stop::TableFull(p) => (StopTag::Kind(StopKind::Capacity), p.prints),
+        Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), startup),
     };
     let mut hint = None;
-    if reason == Some(StopDisposition::Unsupported)
+    if tag == StopTag::Reason(StopDisposition::Unsupported)
         && let Some(decline) = output.decline.as_ref().filter(|d| d.is_refused())
     {
-        kind = decline.stop_kind();
+        let kind = decline.stop_kind();
         if kind != StopKind::Runner {
-            reason = None;
+            tag = StopTag::Kind(kind);
         }
         hint = decline.hint();
     }
     publish(
         output,
-        kind,
-        reason,
+        tag,
         &message,
         hint,
         &prints,
@@ -143,34 +136,22 @@ fn shown(
     )
 }
 
-pub(super) fn runner_fault(output: &Output, startup: &[Vec<String>], message: &str) -> ExitCode {
-    publish(
-        output,
-        StopKind::Runner,
-        Some(StopDisposition::Fault),
-        message,
-        None,
-        startup,
-        Evidence::None,
-    )
-}
-
 fn publish(
     output: &Output,
-    kind: StopKind,
-    reason: Option<StopDisposition>,
+    tag: StopTag,
     message: &str,
     hint: Option<&str>,
     prints: &[Vec<String>],
     evidence: Evidence,
 ) -> ExitCode {
     if let Some(tlc) = &output.tlc {
-        return tlc.stop(kind, message, prints);
+        return tlc.stop(tag, message, prints);
     }
+    let kind = tag.kind();
     if output.json {
         let mut out = output.envelope("stopped", kind.exit_code(), prints);
         out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":hint});
-        if let Some(reason) = reason {
+        if let Some(reason) = tag.reason() {
             out["error"]["reason"] = json!(reason);
         }
         match evidence {
@@ -183,7 +164,6 @@ fn publish(
                     EncodingLimit::Sequence { .. } => "seq_len",
                     EncodingLimit::Set { .. } => "set_cap",
                 };
-                out["error"]["kind"] = json!("encoding_overflow");
                 out["error"]["invariant"] = Value::Null;
                 out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
             }
@@ -194,10 +174,7 @@ fn publish(
         for p in prints {
             println!("{}", warpspec_interp::print_text(p));
         }
-        eprintln!(
-            "{}: {message}",
-            reason.map_or(kind.as_wire(), StopDisposition::as_wire)
-        );
+        eprintln!("{}: {message}", tag.as_wire());
         if let Some(hint) = hint {
             eprintln!("hint: {hint}");
         }
@@ -220,8 +197,7 @@ pub(super) fn encoding(
 ) -> ExitCode {
     publish(
         output,
-        StopKind::Generation,
-        None,
+        StopTag::Kind(StopKind::EncodingOverflow),
         &format!("Encoding overflow: {name} {limit}"),
         None,
         startup,
@@ -302,12 +278,11 @@ impl Overflow {
                 println!("{}", warpspec_interp::print_text(&p));
             }
             eprint!("{}", self.path.text);
-            return ExitCode::from(StopKind::Runner.exit_code());
+            return ExitCode::from(StopKind::EncodingOverflow.exit_code());
         }
         publish(
             output,
-            StopKind::Runner,
-            None,
+            StopTag::Kind(StopKind::EncodingOverflow),
             &message,
             None,
             &startup,
@@ -317,7 +292,6 @@ impl Overflow {
 
     fn write(self, output: &Output, out: &mut Value) {
         let s = self.stats;
-        out["error"]["kind"] = json!("encoding_overflow");
         out["error"]["invariant"] = json!(self.name);
         out["error"]["cause"] = Value::Null;
         out["compiled_bfs"] = json!({"generated":s.generated,"distinct":s.distinct,"queue":s.queue,
@@ -328,6 +302,87 @@ impl Overflow {
         }
         if !output.no_trace {
             out["trace"] = self.path.json["trace"].clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::Completion;
+
+    #[test]
+    fn json_and_tlc_publish_the_same_stop() {
+        const CHILD: &str = "WARPSPEC_TEST_STOP_FORMAT";
+        if let Ok(format) = std::env::var(CHILD) {
+            let runs = [
+                Err(Stop::Fault("broken claim".into())),
+                Ok(Completion::RunnerFault("failed runner".into())),
+                Ok(Completion::Encoding {
+                    name: "x".into(),
+                    limit: EncodingLimit::Integer {
+                        bits: 9,
+                        available: 8,
+                    },
+                }),
+                Ok(Completion::Overflow(Overflow {
+                    name: "Inv".into(),
+                    stats: Default::default(),
+                    path: warpspec_trace::Rendered {
+                        text: String::new(),
+                        json: json!({"trace":[]}),
+                    },
+                })),
+            ];
+            for run in runs {
+                let output = Output {
+                    json: format == "json",
+                    tlc: (format == "tlc").then(crate::tlc::tests::printer),
+                    ..Default::default()
+                };
+                let effects = crate::dispatch::CheckEffects::new().unwrap();
+                assert_eq!(output.show(run, vec![], &effects), ExitCode::FAILURE);
+            }
+            return;
+        }
+        let run = |format: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "report::stop::tests::json_and_tlc_publish_the_same_stop",
+                    "--nocapture",
+                ])
+                .env(CHILD, format)
+                .env(warpspec_abi::stop::TLC_STOP_TAG_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out
+        };
+        let json = String::from_utf8(run("json").stdout).unwrap();
+        let errors: Vec<_> = json
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
+            .map(|v| v["error"].clone())
+            .collect();
+        assert_eq!(errors.len(), 4, "{json}");
+        let stderr = String::from_utf8(run("tlc").stderr).unwrap();
+        let lines: Vec<_> = stderr.lines().collect();
+        assert_eq!(lines.len(), 4, "{stderr}");
+        for (i, (error, line)) in errors.iter().zip(lines).enumerate() {
+            let tag = if i < 2 {
+                assert_eq!(error["kind"], "runner");
+                assert_eq!(error["reason"], "fault");
+                "fault"
+            } else {
+                assert_eq!(error["kind"], "encoding_overflow");
+                assert!(error["reason"].is_null());
+                "encoding_overflow"
+            };
+            assert_eq!(
+                line,
+                format!("{tag}: {}", error["message"].as_str().unwrap())
+            );
         }
     }
 }

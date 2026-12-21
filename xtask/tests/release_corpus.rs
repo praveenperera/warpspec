@@ -12,6 +12,13 @@ use std::process::{Command, Output};
 const CANDIDATE: &str = "0123456789abcdef0123456789abcdef01234567";
 const EXAMPLES: &str = include_str!("../../results/examples-revision.txt");
 const MODELS: &str = include_str!("../../results/examples-models.tsv");
+const ORACLE: &str = include_str!("../../results/examples-oracle.tsv");
+const CONFIGS: [(&str, &str); 4] = [
+    ("default", "interp"),
+    ("jit", "jit"),
+    ("cpu", "rustc"),
+    ("cpu_jit", "jit"),
+];
 
 fn script(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
@@ -49,19 +56,28 @@ test "$*" = "build --locked --release -p warpspec --target-dir $7"
 mkdir -p "$7/release"
 cp "$ROOT/bin/check" "$7/release/warpspec""#,
     );
+    fs::write(root.join("oracle.tsv"), ORACLE).unwrap();
+    // a stub that names each configuration's backend and gives TLC's totals where the
+    // Examples oracle has them
     script(
         &bin,
         "check",
         r#"
 test "$1" = check
-test "$4 $5 $6 $7 $8" = "--json --threads 1 --cpu --cpu-backend"
-case "$9" in
-    auto) test "${10}" = --no-cache; engine=interp ;;
-    jit) engine=jit ;;
+cfg=$3
+test "$4 $5 $6" = "--json --threads 1"
+shift 6
+case "$*" in
+    --no-cache) config=default; engine=interp ;;
+    '--cpu-backend jit') config=jit; engine=jit ;;
+    '--cpu --cpu-backend auto --no-cache') config=cpu; engine=rustc ;;
+    '--cpu --cpu-backend jit') config=cpu_jit; engine=jit ;;
     *) exit 1 ;;
 esac
-echo "$9 $3" >> "$ROOT/runs"
-echo '{"tool":"warpspec","exit_code":0,"result":"ok","cpu_backend":"'"$engine"'","stats":{"distinct":3,"generated":5,"depth":2},"violation":null,"trace":null,"lasso_trace":null,"error":null}'"#,
+echo "$config $cfg" >> "$ROOT/runs"
+counts=$(awk -F'\t' -v c="$cfg" 'NR > 1 && substr(c, length(c) - length($1)) == "/" $1 && $6 == "success" { print "\"distinct\":" $2 ",\"generated\":" $3 ",\"depth\":" $4 }' "$ROOT/oracle.tsv")
+test -n "$counts" || counts='"distinct":3,"generated":5,"depth":2'
+echo '{"tool":"warpspec","version":"0.5.0","exit_code":0,"result":"ok","backend":"cpu","cpu_backend":"'"$engine"'","prints":["\"x\""],"stats":{'"$counts"'},"violation":null,"trace":null,"lasso_trace":null,"error":null}'"#,
     );
     script(
         &bin,
@@ -141,17 +157,34 @@ fn release_record_reuses_only_complete_unchanged_captures() {
             .unwrap()
             .lines()
             .count(),
-        models.len() * 4
+        models.len() * CONFIGS.len() * 2
     );
-    for (mode, engine) in [("default", "interp"), ("jit", "jit")] {
-        let checks = &saved["checks"][mode];
-        assert_eq!(checks.as_object().unwrap().len(), models.len());
+    for (config, engine) in CONFIGS {
+        let checks = &saved["checks"][config];
+        let cpu = config.starts_with("cpu");
+        let cpu_backend = if config.ends_with("jit") {
+            "jit"
+        } else {
+            "auto"
+        };
+        assert_eq!(
+            checks["requested"],
+            json!({"cpu":cpu,"cpu_backend":cpu_backend}),
+            "{config}"
+        );
+        let rows = &checks["rows"];
+        assert_eq!(rows.as_object().unwrap().len(), models.len());
         for side in ["baseline", "candidate"] {
-            assert_eq!(checks[cfg][side]["engine"], engine);
-            let answer = &checks[cfg][side]["answer"];
+            assert_eq!(rows[cfg][side]["result"], "answer");
+            let answer = &rows[cfg][side]["answer"];
+            assert_eq!(answer["backend"], engine, "{config}");
             assert_eq!(answer["exit_code"], 0);
             assert_eq!(answer["verdict"], "ok");
-            assert_eq!(answer["totals"]["counts"]["generated"], 5);
+            assert_eq!(answer["witness"], "none");
+            assert_eq!(
+                answer["prints_sha256"],
+                rows[cfg]["baseline"]["answer"]["prints_sha256"]
+            );
         }
     }
 
@@ -164,7 +197,7 @@ fn release_record_reuses_only_complete_unchanged_captures() {
             .unwrap()
             .lines()
             .count(),
-        models.len() * 4
+        models.len() * CONFIGS.len() * 2
     );
     // any attempted build on reuse now fails
     script(&root.join("bin"), "cargo", "exit 89");
@@ -173,8 +206,8 @@ fn release_record_reuses_only_complete_unchanged_captures() {
     assert_eq!(assembled.status.code(), Some(0), "{assembled:?}");
     let actual: Value = serde_json::from_slice(&assembled.stdout).unwrap();
     assert_eq!(
-        actual["summaries"]["corpus"]["jit"][cfg]["candidate"]["answer"]["totals"]["counts"]["distinct"],
-        3
+        actual["summaries"]["corpus"]["jit"]["rows"][cfg]["candidate"]["answer"]["totals"],
+        saved["checks"]["jit"]["rows"][cfg]["candidate"]["answer"]["totals"]
     );
     assert_eq!(assembled.stdout, fresh.stdout);
 
@@ -200,16 +233,19 @@ fn release_record_reuses_only_complete_unchanged_captures() {
     bad["inputs"]["models"][cfg] = json!("other.tla");
     reject(&serde_json::to_vec(&bad).unwrap(), "spec/config inventory");
     let mut bad = saved.clone();
-    bad["checks"]["jit"].as_object_mut().unwrap().remove(cfg);
+    bad["checks"]["jit"]["rows"]
+        .as_object_mut()
+        .unwrap()
+        .remove(cfg);
     reject(
         &serde_json::to_vec(&bad).unwrap(),
         "incomplete jit corpus inventory",
     );
     let mut bad = saved.clone();
-    bad["checks"].as_object_mut().unwrap().remove("default");
+    bad["checks"].as_object_mut().unwrap().remove("cpu_jit");
     reject(
         &serde_json::to_vec(&bad).unwrap(),
-        "missing field `default`",
+        "missing field `cpu_jit`",
     );
     for (key, value) in [
         ("threads", json!(2)),
@@ -223,17 +259,59 @@ fn release_record_reuses_only_complete_unchanged_captures() {
         );
     }
     let mut bad = saved.clone();
-    bad["checks"]["jit"][cfg]["candidate"]["engine"] = json!("interp");
-    reject(&serde_json::to_vec(&bad).unwrap(), "CPU engine");
-    let mut bad = saved.clone();
-    bad["checks"]["default"][cfg]["candidate"]["answer"]["exit_code"] = json!(11);
+    bad["checks"]["cpu_jit"]["rows"][cfg]["candidate"]["answer"]["backend"] = json!("interp");
     reject(
         &serde_json::to_vec(&bad).unwrap(),
-        "invalid default corpus answer",
+        "which the cpu_jit configuration does not request",
     );
     let mut bad = saved.clone();
+    bad["checks"]["cpu"]["requested"]["cpu"] = json!(false);
+    reject(
+        &serde_json::to_vec(&bad).unwrap(),
+        "cpu corpus runs record another requested backend",
+    );
+    let passing = "specifications/transaction_commit/PaxosCommit.cfg";
+    let mut wrong = saved["checks"]["jit"]["rows"][passing]["baseline"].clone();
+    wrong["answer"]["totals"]["counts"]["depth"] = json!(29);
+    let stop =
+        |kind: &str, exit| json!({"result":"stopped","stop":kind,"backend":"jit","exit_code":exit});
+    for baseline in [wrong, stop("capacity", 1), json!({"result":"timeout"})] {
+        let mut changed = saved.clone();
+        changed["checks"]["jit"]["rows"][passing]["baseline"] = baseline;
+        for (kind, exit, reason) in [
+            ("build", 1, "invalid corpus stop build"),
+            ("runner", 1, "invalid corpus stop runner"),
+            ("runner:fault", 1, "invalid corpus stop runner:fault"),
+            ("usage", 1, "invalid corpus stop usage"),
+            ("spec", 150, "invalid stopped exit code 150"),
+            ("config", 151, "invalid stopped exit code 151"),
+            // a valid change reaches the independent receipt check
+            ("runner:unsupported", 1, "no matching capture checksum"),
+        ] {
+            changed["checks"]["jit"]["rows"][passing]["candidate"] = stop(kind, exit);
+            reject(&serde_json::to_vec(&changed).unwrap(), reason);
+        }
+    }
+    // every invalid run is reported, not just the first
+    let mut bad = saved.clone();
+    bad["checks"]["default"]["rows"][cfg]["candidate"]["answer"]["exit_code"] = json!(11);
+    bad["checks"]["jit"]["rows"][cfg]["baseline"] = stop("generation", 0);
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let out = reuse();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    for reason in [
+        "default corpus answer for",
+        "invalid baseline run",
+        "invalid stopped exit code 0",
+    ] {
+        assert!(stderr.contains(reason), "{reason}: {stderr}");
+    }
+    let mut bad = saved.clone();
     for side in ["baseline", "candidate"] {
-        bad["checks"]["default"][cfg][side]["answer"]["totals"]["counts"]["depth"] = json!(9);
+        // a consistent edit only the capture's checksum can catch
+        bad["checks"]["default"]["rows"][cfg][side]["answer"]["prints_sha256"] =
+            json!("c".repeat(64));
     }
     reject(
         &serde_json::to_vec(&bad).unwrap(),
@@ -246,6 +324,6 @@ fn release_record_reuses_only_complete_unchanged_captures() {
             .unwrap()
             .lines()
             .count(),
-        models.len() * 4
+        models.len() * CONFIGS.len() * 2
     );
 }

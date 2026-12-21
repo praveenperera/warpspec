@@ -1386,7 +1386,15 @@ impl Value {
     }
 
     /// A record from its fields, in any order and distinct
-    pub fn rec(mut fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
+    pub fn rec(fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
+        Self::rec_with_form(fs, RecordForm::Record, budget)
+    }
+
+    pub(crate) fn rec_with_form(
+        mut fs: Vec<(Atom, Value)>,
+        form: RecordForm,
+        budget: Budget<'_>,
+    ) -> R<Value> {
         for (_, v) in &mut fs {
             normalize_in_place(v, budget)?;
         }
@@ -1394,7 +1402,7 @@ impl Value {
             return Ok(Value::empty_seq());
         }
         fs.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Value::Rec(budget.items(fs)?, RecordForm::Record))
+        Ok(Value::Rec(budget.items(fs)?, form))
     }
 
     /// A record literal in written field order, as TLC's RcdConstructor builds it: the

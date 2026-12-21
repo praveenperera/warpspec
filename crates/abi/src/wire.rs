@@ -1234,8 +1234,7 @@ pub enum Temporal {
 }
 
 /// Why a check gave no answer, independent of diagnostic wording
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopDisposition {
     /// This backend cannot execute the model
     Unsupported,
@@ -1247,7 +1246,21 @@ pub enum StopDisposition {
     Fault,
 }
 
+tags!(StopDisposition);
+
 impl StopDisposition {
+    /// Reads a reason emitted by either report format
+    pub fn from_wire(tag: &str) -> Option<Self> {
+        [
+            Self::Unsupported,
+            Self::Unsettled,
+            Self::InitEncoding,
+            Self::Fault,
+        ]
+        .into_iter()
+        .find(|r| r.as_wire() == tag)
+    }
+
     /// Stable reason tag for stopped reports and text diagnostics
     pub const fn as_wire(self) -> &'static str {
         match self {
@@ -1255,6 +1268,75 @@ impl StopDisposition {
             Self::Unsettled => "unsettled",
             Self::InitEncoding => "init_encoding",
             Self::Fault => "fault",
+        }
+    }
+}
+
+/// A stop has either a bare kind or a reason that determines its kind
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopTag {
+    /// A stop without a more specific reason
+    Kind(crate::StopKind),
+    /// A reason emitted instead of the kind on stderr
+    Reason(StopDisposition),
+}
+
+impl StopTag {
+    /// Reads the first diagnostic after any fallback notes
+    pub fn diagnostic(stderr: &str) -> Option<Self> {
+        let line = stderr
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.starts_with("note: "))?;
+        let (tag, _) = line.split_once(": ")?;
+        Self::from_text(tag)
+    }
+
+    /// Parses a diagnostic prefix without inspecting the message
+    pub fn from_text(tag: &str) -> Option<Self> {
+        if let Some((kind, reason)) = tag.split_once(':') {
+            return Self::from_error(kind, Some(reason));
+        }
+        crate::StopKind::from_wire(tag)
+            .map(Self::Kind)
+            .or_else(|| StopDisposition::from_wire(tag).map(Self::Reason))
+    }
+
+    /// Reads a JSON stop, rejecting a reason paired with the wrong kind
+    pub fn from_error(kind: &str, reason: Option<&str>) -> Option<Self> {
+        let kind = crate::StopKind::from_wire(kind)?;
+        match reason {
+            None => Some(Self::Kind(kind)),
+            Some(reason) => {
+                let tag = Self::Reason(StopDisposition::from_wire(reason)?);
+                (tag.kind() == kind).then_some(tag)
+            }
+        }
+    }
+
+    /// The JSON error kind that determines the exit status
+    pub const fn kind(self) -> crate::StopKind {
+        match self {
+            Self::Kind(kind) => kind,
+            Self::Reason(StopDisposition::InitEncoding) => crate::StopKind::Generation,
+            Self::Reason(
+                StopDisposition::Fault | StopDisposition::Unsupported | StopDisposition::Unsettled,
+            ) => crate::StopKind::Runner,
+        }
+    }
+
+    /// The optional JSON error reason
+    pub const fn reason(self) -> Option<StopDisposition> {
+        match self {
+            Self::Kind(_) => None,
+            Self::Reason(reason) => Some(reason),
+        }
+    }
+
+    /// The prefix for a diagnostic on stderr
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Kind(kind) => kind.as_wire(),
+            Self::Reason(reason) => reason.as_wire(),
         }
     }
 }

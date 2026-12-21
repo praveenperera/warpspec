@@ -4,6 +4,7 @@
 pub mod bundle;
 pub mod compact;
 pub mod conformance;
+pub mod expected;
 pub mod handoff;
 pub mod pcal_parity;
 pub mod release_record;
@@ -25,8 +26,17 @@ use std::sync::LazyLock;
 use color_eyre::eyre::{Context, Result, bail, eyre};
 use regex::Regex;
 use serde_json::Value;
+use warpspec_abi::wire::{StopDisposition, StopTag};
 
 use crate::util::{Counts, last_chars, py_strip, strip_ansi};
+
+/// A tool failure takes precedence over any partial output
+fn check_diagnostic(stderr: &str) -> Result<()> {
+    if StopTag::diagnostic(stderr) == Some(StopTag::Reason(StopDisposition::Fault)) {
+        bail!("runner fault: {stderr}");
+    }
+    Ok(())
+}
 
 /// TLC's verdict on a model, from a manifest's `result` or a TLC log
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +178,27 @@ impl Outcome {
     }
 }
 
+/// Whether one answer could give both verdicts: the same kind, with the same name and counts
+/// wherever both record one
+impl expected::Agrees<Outcome> for Outcome {
+    fn agrees(&self, other: &Outcome) -> bool {
+        fn same<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+            a.is_none() || b.is_none() || a == b
+        }
+        match (self, other) {
+            (Self::Success(a), Self::Success(b)) => same(a, b),
+            (Self::SafetyFailure(a), Self::SafetyFailure(b))
+            | (Self::EvaluationError(a), Self::EvaluationError(b))
+            | (Self::LivenessFailure(a), Self::LivenessFailure(b))
+            | (Self::ActionPropertyFailure(a), Self::ActionPropertyFailure(b)) => same(a, b),
+            (Self::Deadlock, Self::Deadlock)
+            | (Self::InitialPropertyFailure, Self::InitialPropertyFailure) => true,
+            (Self::Other(a), Self::Other(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 fn parse_counts(text: &str) -> Option<Counts> {
     let mut parts = text.split('/').map(|p| p.parse::<u64>().ok());
     let c = Counts {
@@ -253,11 +284,15 @@ pub fn parse_run(
     both: &str,
     crash_chars: usize,
 ) -> Result<(Got, Option<Value>)> {
+    check_diagnostic(both.strip_prefix(stdout).unwrap_or(both))?;
     // the liveness pass prints its verdict as JSON even when it exits nonzero
     let json_line = stdout.lines().rev().find(|l| l.starts_with('{'));
     if let Some(line) = json_line
         && let Ok(v) = serde_json::from_str::<Value>(line)
     {
+        if v["result"] == "stopped" {
+            bail!("the checker stopped without a verdict: {}", v["error"]);
+        }
         let status = v.get("status").and_then(Value::as_str).unwrap_or("ok");
         if success && status == "ok" {
             let (c, v) = summary_counts(line)?;

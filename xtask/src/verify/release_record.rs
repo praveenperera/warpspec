@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The only record layout this module reads and writes
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The release asset listing every archive's SHA-256, as `warpspec upgrade` reads it
 pub const SUMS_FILE: &str = "SHA256SUMS.txt";
@@ -2206,7 +2206,12 @@ mod tests {
             ("/summaries/tlc_suite/revision", json!(OTHER)),
             ("/summaries/corpus/examples", json!(OTHER)),
             ("/summaries/corpus/previous", json!(OTHER)),
-            ("/summaries/corpus/jit", json!({})),
+            ("/summaries/corpus/jit/rows", json!({})),
+            ("/summaries/corpus/cpu/requested/cpu", json!(false)),
+            (
+                "/summaries/corpus/cpu_jit/requested/cpu_backend",
+                json!("auto"),
+            ),
             ("/summaries/fuzz_diff/0/specs", json!(1)),
             (
                 "/summaries/fuzz_diff/0/per_check/jit/actual_backend",
@@ -2269,41 +2274,71 @@ mod tests {
         ));
     }
 
+    const PAXOS: &str = "specifications/transaction_commit/PaxosCommit.cfg";
+
+    /// The checked-in TLC-suite baseline
+    fn tlc_baseline() -> crate::verify::tlc_suite::BaselineFile {
+        crate::verify::tlc_suite::parse_baseline(include_str!(
+            "../../../results/tlc-suite/baseline.tsv"
+        ))
+        .unwrap()
+    }
+
+    /// The run of `config` on corpus model `cfg` by the `side` release
+    fn corpus_run<'v>(v: &'v mut Value, config: &str, cfg: &str, side: &str) -> &'v mut Value {
+        &mut v["summaries"]["corpus"][config]["rows"][cfg][side]
+    }
+
+    /// Exactly one invalid summary
+    fn one_invalid(v: &Value) -> bool {
+        matches!(violations(v).as_slice(), [Violation::InvalidSummary { .. }])
+    }
+
+    /// A corpus model the Examples oracle records no TLC success for
+    fn unjudged_model() -> &'static str {
+        let oracle: BTreeSet<&str> = include_str!("../../../results/examples-oracle.tsv")
+            .lines()
+            .filter_map(|l| l.split('\t').next())
+            .collect();
+        include_str!("../../../results/examples-models.tsv")
+            .lines()
+            .filter_map(|l| {
+                let mut fields = l.split('\t');
+                let cfg = fields.nth(1)?;
+                (fields.next()? == "exhaustive search" && !oracle.contains(cfg)).then_some(cfg)
+            })
+            .next()
+            .unwrap()
+    }
+
     #[test]
     fn baseline_matches_cannot_be_replaced_by_other_matches() {
+        use crate::verify::tlc_suite::Recorded;
         let mut v = good();
+        let baseline = tlc_baseline();
         let models = v["summaries"]["tlc_suite"]["models"]
             .as_object_mut()
             .unwrap();
-        let baseline = crate::verify::tlc_suite::parse_baseline(include_str!(
-            "../../../results/tlc-suite/baseline.tsv"
-        ))
-        .unwrap();
-        let name = baseline
-            .models
-            .iter()
-            .find(|(_, b)| b.class == crate::verify::tlc_suite::Recorded::Match)
-            .unwrap()
-            .0;
-        models.values_mut().for_each(|v| *v = json!("match"));
-        models.insert(name.clone(), json!("timeout"));
-        assert!(matches!(
-            &violations(&v)[..],
-            [Violation::InvalidSummary { .. }]
-        ));
+        let matched = fixture::tlc_suite_result(&Recorded::Match);
+        let mut lost = None;
+        for (name, b) in &baseline.models {
+            match b.class {
+                Recorded::Match if lost.is_none() => lost = Some(name),
+                Recorded::TlcBug(_) | Recorded::Match => {}
+                // every refusal, timeout and mismatch now matching TLC is an improvement
+                _ => models[name.as_str()] = matched.clone(),
+            }
+        }
+        models[lost.unwrap().as_str()] = json!({"class":"timeout","tlc":null,"warpspec":null});
+        assert!(one_invalid(&v));
         for (field, bad) in [
             ("generated", json!(6)),
-            ("trace_sha256", json!("b".repeat(64))),
+            ("prints_sha256", json!("c".repeat(64))),
+            ("failure_sha256", json!("c".repeat(64))),
             ("verdict", json!("deadlock")),
         ] {
             let mut v = good();
-            let pair = v["summaries"]["corpus"]["default"]
-                .as_object_mut()
-                .unwrap()
-                .values_mut()
-                .next()
-                .unwrap();
-            let answer = &mut pair["candidate"]["answer"];
+            let answer = &mut corpus_run(&mut v, "default", PAXOS, "candidate")["answer"];
             if field == "generated" {
                 answer["totals"]["counts"][field] = bad;
             } else {
@@ -2314,60 +2349,553 @@ mod tests {
     }
 
     #[test]
+    fn the_tlc_suite_fails_every_known_wrong_tlc_answer() {
+        use crate::verify::tlc_suite::{Class, ModelResult, Recorded};
+        let baseline = tlc_baseline();
+        let mut bugs = 0;
+        for (name, b) in &baseline.models {
+            let Recorded::TlcBug(c) = &b.class else {
+                continue;
+            };
+            bugs += 1;
+            let wrong = c.known_wrong_tlc().clone();
+            let sound = c.expected_sound().clone();
+            let other = crate::verify::tlc_suite::SuiteAnswer::parse("exit=75").unwrap();
+            let stopped =
+                crate::verify::tlc_suite::SuiteAnswer::parse("exit=1 stop=generation").unwrap();
+            for (class, ws, ok) in [
+                // copying TLC is a match by comparison, and still fails
+                (Class::Match, Some(wrong.clone()), false),
+                (Class::Mismatch, Some(sound), true),
+                (Class::Mismatch, Some(other), false),
+                (Class::ExpectedUnsupported, Some(stopped), false),
+                (Class::Timeout, None, false),
+            ] {
+                let mut v = good();
+                v["summaries"]["tlc_suite"]["models"][name.as_str()] =
+                    json!(ModelResult::new(class, Some(wrong.clone()), ws.clone()).unwrap());
+                assert_eq!(violations(&v).is_empty(), ok, "{name}: {class:?} {ws:?}");
+            }
+        }
+        assert_eq!(bugs, 10);
+    }
+
+    #[test]
+    fn a_tlc_suite_result_its_answers_contradict_is_no_record() {
+        use crate::verify::tlc_suite::Recorded;
+        let baseline = tlc_baseline();
+        let named = |want: &Recorded| {
+            baseline
+                .models
+                .iter()
+                .find(|(_, b)| &b.class == want)
+                .map(|(n, _)| n.clone())
+                .unwrap()
+        };
+        let (matched, refused) = (
+            named(&Recorded::Match),
+            named(&Recorded::ExpectedUnsupported),
+        );
+        let tlc = json!({"exit": 0, "distinct": 10, "generated": 20, "depth": 5});
+        for (model, class, ws) in [
+            (&matched, "match", json!({"exit": 12})),
+            (
+                &matched,
+                "match",
+                json!({"exit": 0, "distinct": 9, "generated": 20, "depth": 5}),
+            ),
+            (
+                &matched,
+                "match",
+                json!({"exit": 1, "stop": "runner:fault"}),
+            ),
+            (
+                &refused,
+                "expected_unsupported",
+                json!({"exit": 1, "stop": "runner:fault"}),
+            ),
+            (
+                &refused,
+                "expected_unsupported",
+                json!({"exit": 12, "stop": "generation"}),
+            ),
+            (
+                &refused,
+                "expected_unsupported",
+                json!({"exit": 1, "stop": "build"}),
+            ),
+        ] {
+            let mut v = good();
+            v["summaries"]["tlc_suite"]["models"][model.as_str()] =
+                json!({"class": class, "tlc": tlc, "warpspec": ws});
+            // the record cannot even be read, so no contradictory entry counts as verified
+            assert!(parse(&v).is_err(), "{model}: {class} {ws}");
+        }
+        // the same entries with answers that fit their classes are read and pass
+        for (model, class, ws) in [
+            (&matched, "match", tlc.clone()),
+            (
+                &refused,
+                "expected_unsupported",
+                json!({"exit": 1, "stop": "generation"}),
+            ),
+        ] {
+            let mut v = good();
+            v["summaries"]["tlc_suite"]["models"][model.as_str()] =
+                json!({"class": class, "tlc": tlc, "warpspec": ws});
+            assert_eq!(violations(&v), [], "{model}: {class} {ws}");
+        }
+    }
+
+    #[test]
+    fn only_verified_tlc_suite_answers_count_as_compared() {
+        use crate::verify::tlc_suite::Recorded;
+        let baseline = tlc_baseline();
+        // TLC's matches and the documented bugs' sound answers; never a recorded mismatch
+        // repeated, a refusal or a timeout
+        let verified = baseline
+            .models
+            .values()
+            .filter(|b| matches!(b.class, Recorded::Match | Recorded::TlcBug(_)))
+            .count() as u64;
+        let record = parse(&good()).unwrap();
+        let check = |min: u64| {
+            let mut policy = Policy::release();
+            policy.raise_min_compared(ComparisonSuite::TlcSuite, NonZeroU64::new(min).unwrap());
+            verify(&record, &expected(), &policy, None)
+                .unwrap()
+                .violations()
+                .to_vec()
+        };
+        assert_eq!(check(verified), []);
+        assert_eq!(
+            check(verified + 1),
+            [Violation::ComparisonTooFew {
+                suite: ComparisonSuite::TlcSuite,
+                compared: verified,
+                min_compared: verified + 1,
+            }]
+        );
+    }
+
+    #[test]
     fn a_corrected_answer_needs_tlcs_counts() {
         let mut v = good();
-        let cfg = "specifications/transaction_commit/PaxosCommit.cfg";
-        v["summaries"]["corpus"]["jit"][cfg]["candidate"]["answer"]["totals"]["counts"] =
-            json!({"distinct":1321761,"generated":16959159,"depth":28});
+        let depth = |v: &mut Value, side, n: u64| {
+            corpus_run(v, "jit", PAXOS, side)["answer"]["totals"]["counts"]["depth"] = json!(n);
+        };
+        // the previous release's wrong answer corrected
+        depth(&mut v, "baseline", 29);
         assert_eq!(violations(&v), []);
-        v["summaries"]["corpus"]["jit"][cfg]["candidate"]["answer"]["totals"]["counts"]["depth"] =
-            json!(29);
-        assert!(matches!(
-            violations(&v).as_slice(),
-            [Violation::InvalidSummary { .. }]
-        ));
-        v["summaries"]["corpus"]["jit"][cfg]["candidate"] = json!("stopped");
-        assert!(matches!(
-            violations(&v).as_slice(),
-            [Violation::InvalidSummary { .. }]
-        ));
+        // the wrong answer kept is a regression even though it is unchanged
+        depth(&mut v, "candidate", 29);
+        assert!(one_invalid(&v));
+        *corpus_run(&mut v, "jit", PAXOS, "candidate") = json!("timeout");
+        assert!(one_invalid(&v));
+        let mut v = good();
+        *corpus_run(&mut v, "jit", PAXOS, "candidate") =
+            json!({"stopped":{"stop":"generation","exit_code":1,"backend":"jit"}});
+        assert!(one_invalid(&v));
     }
 
     #[test]
     fn new_answers_must_match_the_known_tlc_success() {
-        for baseline in ["timeout", "stopped"] {
+        for baseline in [
+            json!("timeout"),
+            json!({"stopped":{"stop":"generation","exit_code":1,"backend":null}}),
+        ] {
             let mut v = good();
-            let cfg = "specifications/transaction_commit/PaxosCommit.cfg";
-            v["summaries"]["corpus"]["default"][cfg]["baseline"] = json!(baseline);
-            assert!(matches!(
-                violations(&v).as_slice(),
-                [Violation::InvalidSummary { .. }]
-            ));
-            v["summaries"]["corpus"]["default"][cfg]["candidate"]["answer"]["totals"]["counts"] =
-                json!({"distinct":1321761,"generated":16959159,"depth":28});
+            *corpus_run(&mut v, "default", PAXOS, "baseline") = baseline.clone();
+            assert_eq!(violations(&v), []);
+            corpus_run(&mut v, "default", PAXOS, "candidate")["answer"]["totals"]["counts"]["generated"] =
+                json!(1);
+            assert!(one_invalid(&v));
+            *corpus_run(&mut v, "default", PAXOS, "candidate") = json!("timeout");
             assert_eq!(violations(&v), []);
         }
     }
 
     #[test]
-    fn a_recorded_mismatch_cannot_hide_a_new_one() {
+    fn unjudged_corpus_answers_may_only_repeat_and_never_count() {
+        let cfg = unjudged_model();
         let mut v = good();
-        let models = &mut v["summaries"]["tlc_suite"]["models"];
-        assert_eq!(
-            models
-                .as_object()
-                .unwrap()
-                .values()
-                .filter(|v| **v == "mismatch")
-                .count(),
-            39
+        corpus_run(&mut v, "cpu", cfg, "candidate")["answer"]["totals"]["counts"]["distinct"] =
+            json!(4);
+        assert!(one_invalid(&v));
+        // with every oracle model stopped, the unjudged answers alone are too few
+        let mut v = good();
+        let rows = v["summaries"]["corpus"]["cpu"]["rows"]
+            .as_object_mut()
+            .unwrap();
+        let oracle: BTreeSet<&str> = include_str!("../../../results/examples-oracle.tsv")
+            .lines()
+            .filter_map(|l| l.split('\t').next())
+            .collect();
+        for (name, pair) in rows.iter_mut() {
+            if oracle.contains(name.as_str()) {
+                pair["baseline"] = json!("timeout");
+                pair["candidate"] = json!("timeout");
+            }
+        }
+        let found = violations(&v);
+        assert!(
+            matches!(found.as_slice(), [Violation::InvalidSummary { detail }] if detail.contains("cpu verified only 0")),
+            "{found:?}"
         );
-        assert_eq!(models["AS/AS"], "expected_unsupported");
-        models["AS/AS"] = json!("mismatch");
-        assert!(matches!(
-            violations(&v).as_slice(),
-            [Violation::InvalidSummary { .. }]
-        ));
+    }
+
+    #[test]
+    fn a_different_valid_witness_with_the_same_prints_passes() {
+        let cfg = unjudged_model();
+        let violation = |sha: &str, check: &str| {
+            json!({"answer":{
+                "verdict":"violation","exit_code":12,"backend":"jit","origin":"check",
+                "totals":{"counts":{"distinct":3,"generated":5,"depth":2}},
+                "failure_sha256":"a".repeat(64),
+                "witness":{"trace":{"sha256":sha.repeat(64),"check":check}},
+                "prints_sha256":"b".repeat(64),
+            }})
+        };
+        let run = |baseline: Value, candidate: Value| {
+            let mut v = good();
+            *corpus_run(&mut v, "cpu_jit", cfg, "baseline") = baseline;
+            *corpus_run(&mut v, "cpu_jit", cfg, "candidate") = candidate;
+            v
+        };
+        let confirmed = violation("c", "confirmed");
+        assert_eq!(violations(&run(confirmed.clone(), confirmed.clone())), []);
+        assert_eq!(
+            violations(&run(confirmed.clone(), violation("d", "confirmed"))),
+            []
+        );
+        // the same trace needs no replay to be the same witness
+        assert_eq!(
+            violations(&run(
+                violation("c", "unavailable"),
+                violation("c", "unavailable")
+            )),
+            []
+        );
+        for bad in [
+            violation("d", "unavailable"),
+            violation("d", "refuted"),
+            violation("c", "refuted"),
+        ] {
+            assert!(one_invalid(&run(confirmed.clone(), bad.clone())), "{bad}");
+        }
+        let mut prints = violation("d", "confirmed");
+        prints["answer"]["prints_sha256"] = json!("e".repeat(64));
+        assert!(one_invalid(&run(confirmed.clone(), prints)));
+        let mut failure = violation("d", "confirmed");
+        failure["answer"]["failure_sha256"] = json!("e".repeat(64));
+        assert!(one_invalid(&run(confirmed.clone(), failure.clone())));
+        // a counterexample TLC refuted may give way to one it confirms, and only that changes
+        let refuted = violation("c", "refuted");
+        let stop = json!({"stopped":{"stop":"capacity","backend":null,"exit_code":1}});
+        let pair = serde_json::from_value(json!({"baseline":refuted,"candidate":stop})).unwrap();
+        assert_eq!(
+            summaries::judge_pair(summaries::CorpusConfig::CpuJit, &pair, None),
+            Ok(false)
+        );
+        assert!(one_invalid(&run(confirmed.clone(), stop)));
+        assert!(one_invalid(&run(refuted.clone(), json!("timeout"))));
+        for fixed in [violation("c", "confirmed"), violation("d", "confirmed")] {
+            assert_eq!(
+                violations(&run(refuted.clone(), fixed.clone())),
+                [],
+                "{fixed}"
+            );
+        }
+        assert!(one_invalid(&run(refuted.clone(), failure)));
+        assert!(one_invalid(&run(
+            refuted.clone(),
+            violation("d", "unavailable")
+        )));
+        assert!(one_invalid(&run(refuted, violation("d", "refuted"))));
+    }
+
+    #[test]
+    fn only_old_baselines_can_record_legacy_gpu_and_stop_reports() {
+        use summaries::{CorpusConfig, Pair, judge_pair};
+        let judge = |baseline: &Value, candidate: &Value| {
+            let pair: Pair =
+                serde_json::from_value(json!({"baseline":baseline,"candidate":candidate})).unwrap();
+            judge_pair(CorpusConfig::Jit, &pair, None)
+        };
+        let violation = |backend| {
+            json!({"answer":{
+                "verdict":"violation","exit_code":12,"backend":backend,"origin":"check",
+                "totals":"unreported","failure_sha256":"a".repeat(64),
+                "witness":"none","prints_sha256":"b".repeat(64),
+            }})
+        };
+        let legacy_violation = violation("cuda");
+        let candidate_violation = violation("jit");
+        let legacy_stop =
+            json!({"stopped":{"stop":"encoding_overflow","backend":"cuda","exit_code":1}});
+        let candidate_stop =
+            json!({"stopped":{"stop":"encoding_overflow","backend":"jit","exit_code":1}});
+        for (key, mut baseline, candidate, engine) in [
+            (
+                "answer",
+                legacy_violation.clone(),
+                &candidate_violation,
+                Some("jit"),
+            ),
+            ("stopped", legacy_stop.clone(), &candidate_stop, Some("jit")),
+            (
+                "stopped",
+                json!({"stopped":{"stop":"usage","exit_code":1}}),
+                &candidate_stop,
+                None,
+            ),
+            (
+                "stopped",
+                json!({"stopped":{"stop":"runner","exit_code":1}}),
+                &candidate_stop,
+                None,
+            ),
+        ] {
+            baseline[key]["legacy"] = json!({"version":"0.4.0","cpu_backend":engine});
+            assert_eq!(judge(&baseline, candidate), Ok(false));
+            assert!(judge(candidate, &baseline).is_err());
+            baseline[key]["legacy"]["version"] = json!("0.5.0");
+            assert!(judge(&baseline, candidate).is_err());
+            assert!(judge(candidate, &baseline).is_err());
+        }
+        // a current candidate answering or stopping on a GPU is never valid JIT evidence
+        let mut old_base = legacy_violation.clone();
+        old_base["answer"]["legacy"] = json!({"version":"0.4.0","cpu_backend":"jit"});
+        assert!(judge(&old_base, &legacy_violation).is_err());
+        let mut old_stop = legacy_stop.clone();
+        old_stop["stopped"]["legacy"] = json!({"version":"0.4.0","cpu_backend":"jit"});
+        assert!(judge(&old_stop, &legacy_stop).is_err());
+        for (kind, exit) in [
+            ("usage", 2),
+            ("runner", 2),
+            ("runner:fault", 1),
+            ("build", 1),
+            ("spec", 1),
+            ("config", 1),
+        ] {
+            let invalid =
+                json!({"stopped":{"legacy":{"version":"0.4.0"},"stop":kind,"exit_code":exit}});
+            assert!(judge(&invalid, &candidate_stop).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_stop_may_replace_a_wrong_answer_but_never_counts() {
+        use summaries::{CorpusConfig, Pair, Totals, judge_pair};
+        let mut v = good();
+        let right = corpus_run(&mut v, "jit", PAXOS, "baseline").clone();
+        let tlc: Totals = serde_json::from_value(right["answer"]["totals"].clone()).unwrap();
+        let judge = |baseline: &Value, candidate: &Value| {
+            let pair: Pair =
+                serde_json::from_value(json!({"baseline": baseline, "candidate": candidate}))
+                    .unwrap();
+            judge_pair(CorpusConfig::Jit, &pair, Some(&tlc))
+        };
+        let mut wrong = right.clone();
+        wrong["answer"]["totals"]["counts"]["depth"] = json!(29);
+        let stop = json!({"stopped":{"stop":"generation","exit_code":1,"backend":"jit"}});
+        for baseline in [&wrong, &stop, &json!("timeout")] {
+            for (kind, exit) in [
+                ("build", 1),
+                ("usage", 1),
+                ("runner", 1),
+                ("runner:fault", 1),
+                ("spec", 150),
+                ("config", 151),
+                ("generation", 150),
+            ] {
+                let candidate = json!({"stopped":{"backend":null,"stop":kind,"exit_code":exit}});
+                assert!(judge(baseline, &candidate).is_err(), "{kind}");
+            }
+            for kind in [
+                "generation",
+                "capacity",
+                "encoding_overflow",
+                "recount_limit",
+                "init_encoding",
+                "runner:unsupported",
+                "runner:unsettled",
+            ] {
+                let candidate = json!({"stopped":{"backend":null,"stop":kind,"exit_code":1}});
+                assert_eq!(judge(baseline, &candidate), Ok(false), "{kind}");
+            }
+        }
+        assert_eq!(judge(&wrong, &right), Ok(true));
+        assert!(judge(&wrong, &wrong).is_err());
+        assert!(judge(&wrong, &json!("timeout")).is_err());
+        // TLC's answer, once given, may not give way to a stop
+        assert!(judge(&right, &stop).is_err());
+        *corpus_run(&mut v, "jit", PAXOS, "baseline") = wrong;
+        *corpus_run(&mut v, "jit", PAXOS, "candidate") = stop;
+        assert_eq!(violations(&v), []);
+    }
+
+    #[test]
+    fn only_startup_errors_without_totals_can_omit_the_backend() {
+        use summaries::{CorpusConfig, Outcome};
+        let mut v = good();
+        let mut run = corpus_run(&mut v, "jit", PAXOS, "candidate").clone();
+        run["answer"]["verdict"] = json!("error");
+        run["answer"]["exit_code"] = json!(75);
+        run["answer"]["backend"] = Value::Null;
+        for origin in ["startup", "check", "init_fault"] {
+            run["answer"]["origin"] = json!(origin);
+            let with_counts: Outcome = serde_json::from_value(run.clone()).unwrap();
+            let mut without = run.clone();
+            without["answer"]["totals"] = json!("unreported");
+            let without: Outcome = serde_json::from_value(without).unwrap();
+            for config in CorpusConfig::ALL {
+                assert!(
+                    with_counts
+                        .inconsistency(config, summaries::Side::Candidate)
+                        .is_some()
+                );
+                assert_eq!(
+                    without
+                        .inconsistency(config, summaries::Side::Candidate)
+                        .is_none(),
+                    origin == "startup"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_corpus_config_records_its_requested_and_actual_backend() {
+        for (config, backend, ok) in [
+            ("default", "metal", true),
+            ("default", "rustc", true),
+            ("jit", "jit", true),
+            ("jit", "metal", false),
+            ("jit", "cuda", false),
+            ("jit", "interp", false),
+            ("cpu", "rustc", true),
+            ("cpu", "cuda", false),
+            ("cpu_jit", "jit", true),
+            ("cpu_jit", "interp", false),
+            ("cpu_jit", "metal", false),
+            ("cpu_jit", "cuda", false),
+        ] {
+            let mut v = good();
+            corpus_run(&mut v, config, PAXOS, "candidate")["answer"]["backend"] = json!(backend);
+            assert_eq!(violations(&v).is_empty(), ok, "{config} on {backend}");
+            // the interpreter runs a model the compiler declines for Init's fault, and may stop
+            // there under any configuration
+            let mut v = good();
+            *corpus_run(&mut v, config, PAXOS, "baseline") =
+                json!({"stopped":{"stop":"generation","exit_code":1,"backend":backend}});
+            assert_eq!(
+                violations(&v).is_empty(),
+                ok || backend == "interp",
+                "{config} stopped on {backend}"
+            );
+        }
+        // pre-0.5 baselines could still run on a GPU under --cpu-backend jit, never under --cpu
+        for (backend, cpu_backend) in [("metal", None), ("cuda", Some("jit"))] {
+            let legacy = match cpu_backend {
+                Some(cpu) => json!({"version": "0.4.0", "cpu_backend": cpu}),
+                None => json!({"version": "0.4.0"}),
+            };
+            let mut v = good();
+            let base = corpus_run(&mut v, "jit", PAXOS, "baseline");
+            base["answer"]["backend"] = json!(backend);
+            base["answer"]["legacy"] = legacy.clone();
+            assert!(
+                violations(&v).is_empty(),
+                "legacy baseline jit on {backend}"
+            );
+            let mut v = good();
+            let base = corpus_run(&mut v, "cpu_jit", PAXOS, "baseline");
+            base["answer"]["backend"] = json!(backend);
+            base["answer"]["legacy"] = legacy;
+            assert!(one_invalid(&v), "legacy baseline cpu_jit on {backend}");
+        }
+        let mut v = good();
+        corpus_run(&mut v, "cpu", PAXOS, "candidate")["answer"]["backend"] = Value::Null;
+        assert!(one_invalid(&v));
+        // only startup settles a check before any backend runs, and only with an error; under
+        // a compiled backend the interpreter answers only with Init's own fault
+        let cfg = unjudged_model();
+        for (verdict, exit, backend, origin, ok) in [
+            ("error", 75, Value::Null, "check", false),
+            ("error", 75, json!("interp"), "init_fault", true),
+            ("violation", 12, Value::Null, "check", false),
+            ("deadlock", 11, Value::Null, "check", false),
+            ("error", 75, json!("interp"), "check", false),
+            ("violation", 12, json!("interp"), "init_fault", false),
+            ("error", 75, json!("jit"), "init_fault", false),
+        ] {
+            let mut v = good();
+            for side in ["baseline", "candidate"] {
+                let answer = &mut corpus_run(&mut v, "cpu_jit", cfg, side)["answer"];
+                answer["verdict"] = json!(verdict);
+                answer["exit_code"] = json!(exit);
+                answer["backend"] = backend.clone();
+                answer["origin"] = json!(origin);
+            }
+            assert_eq!(
+                violations(&v).is_empty(),
+                ok,
+                "{verdict} on {backend} from {origin}"
+            );
+        }
+        // an automatic CPU backend may answer anything on the interpreter
+        let mut v = good();
+        for side in ["baseline", "candidate"] {
+            let answer = &mut corpus_run(&mut v, "cpu", cfg, side)["answer"];
+            answer["verdict"] = json!("error");
+            answer["exit_code"] = json!(75);
+            answer["backend"] = json!("interp");
+        }
+        assert_eq!(violations(&v), []);
+        let mut v = good();
+        v["summaries"]["corpus"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cpu_jit");
+        assert!(parse(&v).is_err());
+    }
+
+    #[test]
+    fn every_corpus_regression_is_reported() {
+        let mut v = good();
+        for config in ["default", "jit", "cpu", "cpu_jit"] {
+            corpus_run(&mut v, config, PAXOS, "candidate")["answer"]["exit_code"] = json!(12);
+        }
+        assert_eq!(violations(&v).len(), 4);
+    }
+
+    #[test]
+    fn a_recorded_mismatch_cannot_hide_a_new_one() {
+        use crate::verify::tlc_suite::Recorded;
+        let baseline = tlc_baseline();
+        assert_eq!(
+            baseline
+                .models
+                .values()
+                .filter(|b| matches!(b.class, Recorded::Mismatch(_)))
+                .count(),
+            13
+        );
+        assert_eq!(
+            baseline.models["AS/AS"].class,
+            Recorded::ExpectedUnsupported
+        );
+        let mut v = good();
+        v["summaries"]["tlc_suite"]["models"]["AS/AS"] = json!({
+            "class":"mismatch","tlc":{"exit":0,"distinct":1},"warpspec":{"exit":12}
+        });
+        assert!(one_invalid(&v));
+        // a recorded mismatch giving another wrong answer fails too
+        let mut v = good();
+        v["summaries"]["tlc_suite"]["models"]["AliasSafetyProp"]["warpspec"] =
+            json!({"exit":13,"distinct":4,"generated":5,"depth":4});
+        assert!(one_invalid(&v));
     }
 
     #[test]
@@ -2475,7 +3003,7 @@ mod tests {
         }
 
         let bad = [
-            ("/schema_version", json!(1), "schema 2, not 1"),
+            ("/schema_version", json!(2), "schema 3, not 2"),
             ("/commit_sha", json!(COMMIT.to_uppercase()), "lowercase hex"),
             ("/commit_sha", json!(&COMMIT[..12]), "lowercase hex"),
             ("/version", json!("v0.5.0"), "no leading v"),

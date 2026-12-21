@@ -14,6 +14,7 @@ use warpspec_abi::{
     finalization::OutputEvent,
     stop::StopKind,
     trace_recovery::{InvariantSite, TraceFailure},
+    wire::{StopDisposition, StopTag},
 };
 use warpspec_interp::{
     AfterAssigned, CheckError, DiagnosticStack, EvaluationDiagnostic, InitDiagnostic,
@@ -210,8 +211,7 @@ impl Printer {
     ) -> ExitCode {
         self.preamble();
         if let Err(e) = self.write_user(prints) {
-            self.stream.emit(1000, 1, e);
-            return self.finish(1);
+            return self.write_fault(e);
         }
         self.start(&[]);
         self.prints(prints);
@@ -256,14 +256,14 @@ impl Printer {
         }
     }
 
-    pub(crate) fn stop(&self, kind: StopKind, message: &str, prints: &[Vec<String>]) -> ExitCode {
+    pub(crate) fn stop(&self, tag: StopTag, message: &str, prints: &[Vec<String>]) -> ExitCode {
+        let kind = tag.kind();
         if kind == StopKind::Config {
             return self.configuration(5002, message, prints, &[]);
         }
         self.preamble();
         if let Err(e) = self.write_user(prints) {
-            self.stream.emit(1000, 1, e);
-            return self.finish(1);
+            return self.write_fault(e);
         }
         self.prints(prints);
         match kind {
@@ -277,6 +277,22 @@ impl Printer {
             }
 
             _ => self.stream.emit(1000, 1, message),
+        }
+        self.finish_stop(tag, message)
+    }
+
+    fn write_fault(&self, e: std::io::Error) -> ExitCode {
+        self.stream.emit(1000, 1, &e);
+        self.finish_stop(StopTag::Reason(StopDisposition::Fault), &e.to_string())
+    }
+
+    fn finish_stop(&self, tag: StopTag, message: &str) -> ExitCode {
+        let kind = tag.kind();
+        // only the harness needs the stop identity that TLC message 1000 omits
+        if kind.exit_code() == 1
+            && std::env::var(warpspec_abi::stop::TLC_STOP_TAG_ENV).as_deref() == Ok("1")
+        {
+            eprintln!("{}: {message}", tag.as_wire());
         }
         self.finish(kind.exit_code())
     }
@@ -298,8 +314,7 @@ impl Printer {
         };
         if let Err(e) = self.write_user(a.prints()) {
             self.preamble();
-            s.emit(1000, 1, e);
-            return self.finish(1);
+            return self.write_fault(e);
         }
         self.preamble();
         self.start(&resolved.warnings);

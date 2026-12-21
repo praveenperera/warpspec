@@ -169,7 +169,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     };
     let effects = match CheckEffects::new() {
         Ok(owner) => owner,
-        Err(stop) => return output.stop(stop),
+        Err(e) => return output.stop(Stop::Fault(format!("the check's effects: {e}"))),
     };
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner

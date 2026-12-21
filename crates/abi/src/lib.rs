@@ -299,6 +299,7 @@ mod tests {
             StopKind::GpuUnavailable,
             StopKind::Capacity,
             StopKind::RecountLimit,
+            StopKind::EncodingOverflow,
             StopKind::Runner,
         ] {
             assert_eq!(StopKind::from_wire(kind.as_wire()), Some(kind));

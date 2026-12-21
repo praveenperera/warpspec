@@ -12,7 +12,8 @@
 
 use warpspec_value::R;
 use warpspec_value::canon::{
-    AdmissionError, CanonValue, CheckError, Decline, Function, Name, Node, OpError, Tree,
+    AdmissionError, CanonValue, CheckError, Decline, Function, Name, Node, OpError, Reader, Tree,
+    prints_as_record,
 };
 use warpspec_value::is_name;
 
@@ -69,7 +70,13 @@ impl Value {
                         Ok((interner.atom(n.as_str()), Self::from_canon(x, interner, b)?))
                     })
                     .collect::<R<Vec<_>>>()?;
-                Value::rec(fields, b)
+                // canonical records also store functions on arbitrary string keys
+                let form = if prints_as_record(&Reader, fs) {
+                    RecordForm::Record
+                } else {
+                    RecordForm::Function
+                };
+                Value::rec_with_form(fields, form, b)
             }
             Node::Fun(kv) => {
                 b.admit_items::<(Value, Value)>(kv.len())?;

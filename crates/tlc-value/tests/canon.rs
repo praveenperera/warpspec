@@ -137,6 +137,20 @@ fn admitted_values_print_as_the_object_model_prints_them() {
 }
 
 #[test]
+fn decoded_string_functions_quote_keys_that_are_not_names() {
+    let i = Interner::default();
+    let t = tree();
+    let field = |name, value| (t.names().name(name), t.int(value));
+    let record = t.record(vec![field("a", 1)]).unwrap();
+    let graph = t.record(vec![field("a", 1), field("$x", 2)]).unwrap();
+    let decode = |v| Value::from_canon(v, &i, B).unwrap();
+    assert_eq!(decode(&record).to_string(), "[a |-> 1]");
+    let f = decode(&graph);
+    assert_eq!(f.runtime_class(), RuntimeClass::FcnRcd);
+    assert_eq!(f.to_string(), r#"("a" :> 1 @@ "$x" :> 2)"#);
+}
+
+#[test]
 fn admitted_values_order_as_the_object_model_does_for_both_receivers() {
     let i = Interner::default();
     let t = tree();
@@ -237,8 +251,11 @@ fn values_whose_heap_form_matters_are_declined() {
     assert_eq!(node.to_string(), "[node-1 |-> 1]");
     assert!(matches!(declined(&i, &t, &node), Decline::Identity(_)));
     // an integer past TLC's 32 bits
-    let big = Value::Int(i64::from(i32::MAX) + 1);
-    assert!(matches!(declined(&i, &t, &big), Decline::Identity(_)));
+    let big = i64::from(i32::MAX) + 1;
+    assert_eq!(
+        Value::Int(big).to_canon(&i, &t, B),
+        Err(AdmissionError::IntegerWidth(big))
+    );
 }
 
 #[test]

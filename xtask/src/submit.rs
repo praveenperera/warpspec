@@ -10,6 +10,7 @@ use clap::error::ErrorKind;
 use clap::{Args, Subcommand};
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::bench::host::{self, RepoRoot, Tag};
 
@@ -278,11 +279,8 @@ fn gpu(root: &RepoRoot, args: &GpuSubmitArgs) -> Result<()> {
         Some(timeout) => timeout,
         None => "1h".parse().map_err(|e: String| eyre!(e))?,
     };
-    let id = fs::read_to_string("/proc/sys/kernel/random/uuid")
-        .wrap_err("could not read a random uuid")?
-        .trim()
-        .to_owned();
-    let short = id.get(..8).unwrap_or(&id);
+    let id = Uuid::new_v4().to_string();
+    let short = &id[..8];
     let jobs = root.join("jobs");
     fs::create_dir_all(&jobs)?;
     let log = jobs.join(format!("{}-{short}.log", args.tag));

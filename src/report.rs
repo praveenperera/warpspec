@@ -114,7 +114,7 @@ impl Output {
         effects: &CheckEffects,
     ) -> ExitCode {
         match run {
-            Ok(Completion::RunnerFault(message)) => stop::runner_fault(&self, &startup, &message),
+            Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::Answer(answer)) => answer.settle(&self, startup, effects),
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, startup),
             Ok(Completion::Encoding { name, limit }) => {

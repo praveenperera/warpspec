@@ -7,7 +7,14 @@ use std::io::Write;
 pub(super) const THREADS: NonZeroU32 = NonZeroU32::MIN;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 
-json_objects!(Evidence, Inputs, Execution, Checks, Comparison);
+json_objects!(
+    Evidence,
+    Inputs,
+    Execution,
+    Checks,
+    ConfigChecks,
+    Comparison
+);
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
@@ -48,10 +55,19 @@ enum Profile {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Checks {
+    default: ConfigChecks,
+    jit: ConfigChecks,
+    cpu: ConfigChecks,
+    cpu_jit: ConfigChecks,
+}
+
+/// One configuration's requested backend and every model's runs under it
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct ConfigChecks {
+    requested: Requested,
     #[serde(deserialize_with = "unique_map")]
-    default: BTreeMap<String, Comparison>,
-    #[serde(deserialize_with = "unique_map")]
-    jit: BTreeMap<String, Comparison>,
+    rows: BTreeMap<String, Comparison>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,53 +77,56 @@ struct Comparison {
     candidate: Run,
 }
 
-// the record intentionally drops engine identity and stopped exit codes;
-// retain both until reuse has checked the full capture
+impl Checks {
+    fn take(&mut self, config: CorpusConfig) -> ConfigChecks {
+        let slot = match config {
+            CorpusConfig::Default => &mut self.default,
+            CorpusConfig::Jit => &mut self.jit,
+            CorpusConfig::Cpu => &mut self.cpu,
+            CorpusConfig::CpuJit => &mut self.cpu_jit,
+        };
+        std::mem::replace(
+            slot,
+            ConfigChecks {
+                requested: config.requested(),
+                rows: BTreeMap::new(),
+            },
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Run {
     Timeout,
     Stopped {
-        engine: Option<Engine>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy: Option<LegacyReport>,
+        stop: SuiteStop,
+        backend: Option<Backend>,
         exit_code: i32,
     },
     Answer {
-        engine: Option<Engine>,
         answer: Answer,
     },
 }
 
 impl Run {
-    pub(super) fn check_backend(&self, jit: bool) -> Result<()> {
-        if let Self::Answer { engine, answer } = self {
-            ensure!(
-                !jit || answer.verdict == WarpspecResult::Error || *engine == Some(Engine::Jit),
-                Mismatch::Invalid("wrong CPU engine for jit".into())
-            );
-        }
-        Ok(())
-    }
-
-    fn check_capture(&self, jit: bool) -> Result<()> {
-        match self {
-            Self::Timeout => (),
-            Self::Stopped { exit_code, .. } => ensure!(
-                WarpspecResult::Stopped.exits().contains(exit_code),
-                Mismatch::Invalid(format!("invalid stopped exit code {exit_code}"))
-            ),
-            Self::Answer { engine, answer } => ensure!(
-                engine.is_some() || answer.verdict == WarpspecResult::Error,
-                Mismatch::Invalid("missing CPU engine".into())
-            ),
-        }
-        self.check_backend(jit)
-    }
-
-    fn outcome(self) -> Outcome {
+    pub(super) fn outcome(&self) -> Outcome {
         match self {
             Self::Timeout => Outcome::Timeout,
-            Self::Stopped { .. } => Outcome::Stopped,
-            Self::Answer { answer, .. } => Outcome::Answer(answer),
+            Self::Stopped {
+                legacy,
+                backend,
+                stop,
+                exit_code,
+            } => Outcome::Stopped {
+                legacy: legacy.clone(),
+                backend: *backend,
+                stop: *stop,
+                exit_code: *exit_code,
+            },
+            Self::Answer { answer } => Outcome::Answer(answer.clone()),
         }
     }
 }
@@ -153,20 +172,6 @@ impl Inputs {
 
     fn pinned(root: &Path, head: &CommitSha) -> Result<Self> {
         let inputs = Self::current(root, head)?;
-        // an untracked module beside a spec can change the code it loads
-        ensure!(
-            git(
-                &root.join("corpus/examples"),
-                &[
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=normal",
-                    "--ignore-submodules=none"
-                ]
-            )?
-            .is_empty(),
-            "modified Examples checkout"
-        );
         ensure!(
             inputs.corpus_rev.as_str() == EXAMPLES.trim(),
             Mismatch::Revision
@@ -179,51 +184,67 @@ impl Inputs {
         let examples = root.join("corpus/examples");
         let old = isolated(root, &self.previous_commit, &work.join("previous"))?;
         let new = isolated(root, &self.candidate_commit, &work.join("candidate"))?;
-        let compare = |jit| -> Result<_> {
-            self.models
-                .iter()
-                .map(|(cfg, spec)| {
-                    Ok((
-                        cfg.clone(),
-                        Comparison {
-                            baseline: check(&old, &examples, spec, cfg, jit)?,
-                            candidate: check(&new, &examples, spec, cfg, jit)?,
-                        },
-                    ))
-                })
-                .collect()
-        };
+        let witnesses = Witnesses::new(root, work.join("witnesses"))?;
+        let mut configs = BTreeMap::new();
+        for config in CorpusConfig::ALL {
+            let mut rows = BTreeMap::new();
+            for (cfg, spec) in &self.models {
+                let run =
+                    |side, bin: &Path| check(side, bin, &examples, spec, cfg, config, &witnesses);
+                rows.insert(
+                    cfg.clone(),
+                    Comparison {
+                        baseline: run(Side::Baseline, &old)?,
+                        candidate: run(Side::Candidate, &new)?,
+                    },
+                );
+            }
+            configs.insert(
+                config,
+                ConfigChecks {
+                    requested: config.requested(),
+                    rows,
+                },
+            );
+        }
+        let mut take = |c: CorpusConfig| configs.remove(&c).expect("every configuration ran");
         let checks = Checks {
-            default: compare(false)?,
-            jit: compare(true)?,
+            default: take(CorpusConfig::Default),
+            jit: take(CorpusConfig::Jit),
+            cpu: take(CorpusConfig::Cpu),
+            cpu_jit: take(CorpusConfig::CpuJit),
         };
+        // the same check as before the run, untracked files included
         ensure!(
-            revision(&examples)? == self.corpus_rev,
+            corpus_revision(root)? == self.corpus_rev,
             "Examples changed during run"
         );
         Ok(checks)
     }
 
-    fn summary(&self, checks: Checks) -> Corpus {
-        let pairs = |rows: BTreeMap<String, Comparison>| {
-            rows.into_iter()
-                .map(|(cfg, row)| {
-                    (
-                        cfg,
-                        Pair {
-                            baseline: row.baseline.outcome(),
-                            candidate: row.candidate.outcome(),
-                        },
-                    )
-                })
-                .collect()
-        };
-        Corpus {
-            examples: self.corpus_rev.clone(),
-            previous: self.previous_commit.clone(),
-            default: pairs(checks.default),
-            jit: pairs(checks.jit),
-        }
+    fn summary(&self, mut checks: Checks) -> Corpus {
+        Corpus::from_configs(
+            self.corpus_rev.clone(),
+            self.previous_commit.clone(),
+            |config| {
+                let ConfigChecks { requested, rows } = checks.take(config);
+                CorpusRuns {
+                    requested,
+                    rows: rows
+                        .into_iter()
+                        .map(|(cfg, row)| {
+                            (
+                                cfg,
+                                Pair {
+                                    baseline: row.baseline.outcome(),
+                                    candidate: row.candidate.outcome(),
+                                },
+                            )
+                        })
+                        .collect(),
+                }
+            },
+        )
     }
 }
 
@@ -283,25 +304,16 @@ impl Evidence {
         );
         ensure!(self.inputs.models == expected.models, Mismatch::Inventory);
         ensure!(self.execution == *execution, Mismatch::Execution);
-        for (jit, rows) in [(false, &self.checks.default), (true, &self.checks.jit)] {
-            for (cfg, row) in rows {
-                row.baseline
-                    .check_capture(jit)
-                    .wrap_err_with(|| format!("baseline for {cfg}"))?;
-                row.candidate
-                    .check_capture(jit)
-                    .wrap_err_with(|| format!("candidate for {cfg}"))?;
-            }
-        }
-        let corpus = expected.summary(self.checks);
         let mut errors = Vec::new();
+        let corpus = expected.summary(self.checks);
         corpus.check(
             &expected.previous_commit,
             &expected.candidate_commit,
             &mut |detail| errors.push(detail),
         )?;
-        if let Some(detail) = errors.into_iter().next() {
-            return Err(Mismatch::Invalid(detail).into());
+        // every regression at once, so one rerun can fix them all
+        if !errors.is_empty() {
+            return Err(Mismatch::Invalid(errors.join("; ")).into());
         }
         Ok(corpus)
     }
@@ -352,5 +364,14 @@ pub(super) fn load(root: &Path, head: &CommitSha, path: &Path) -> Result<Corpus>
 
 pub(super) fn fresh(root: &Path, head: &CommitSha, work: &Path) -> Result<Corpus> {
     let inputs = Inputs::current(root, head)?;
-    Ok(inputs.summary(inputs.compare(root, work)?))
+    let execution = Execution::current()?;
+    let checks = inputs.compare(root, work)?;
+    let expected = Inputs::current(root, head)?;
+    // every invalid run at once, as a capture reports them
+    Evidence {
+        inputs,
+        execution,
+        checks,
+    }
+    .verify(&expected, &Execution::current()?)
 }

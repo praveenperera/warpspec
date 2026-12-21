@@ -1,581 +1,581 @@
 # tlaplus faafd1753ce53f89ea378419a697cfd2c905f3b7
-model	class	note
-AS/AS	expected_unsupported	SPECIFICATION has no [][Next]_vars
-ActionLevelPropA	expected_unsupported	PROPERTY ActionLivePropA has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)
-ActionLevelPropB	expected_unsupported	PROPERTY ActionLivePropB has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)
-ActionLevelPropC	expected_unsupported	PROPERTY ActionLivePropC has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)
-ActionLevelPropD	expected_unsupported	PROPERTY ActionLivePropD: temporal formula outside the supported fragment: BoxAction(Ident("Next"), Ident("vars")) (--skip-liveness checks safety only)
-ActionLevelPropE	expected_unsupported	PROPERTY ActionLivePropE: temporal formula outside the supported fragment: Temporal("<<>>_", [Ident("Next"), Ident("vars")]) (--skip-liveness checks safety only
-AliasLasso	expected_unsupported	POSTCONDITION PostConditionLasso is not supported
-AliasSafetyProp	mismatch	exit code: TLC files a safety-shaped PROPERTY ([](P => []Q)) found by its liveness checker as 12, warpspec as 13; both find the violation
-AliasStuttering	expected_unsupported	POSTCONDITION PostConditionStuttering is not supported
-AliasStutteringSimu	match	
-AssertExpressionStack	mismatch	exit code: a failed Assert in Next is TLC's 14; warpspec raises one flag for it and the encoding's overflow, 75 (documented departure)
-AssignmentInit	match	
-AssignmentInitExpensive	match	
-AssignmentInitNeg	match	
-AssignmentNext	match	
-AssignmentNext2	match	
-AssignmentNext3	match	
-BagsTest	mismatch	warpspec bug (false alarm): IsABag compares "a" with the members of Nat where TLC's Java Bags override does not
-BidirectionalTransitions1	match	
-BidirectionalTransitions1Bx	match	
-BidirectionalTransitions1By	match	
-BidirectionalTransitions2	match	
-BidirectionalTransitions2Cx	match	
-BidirectionalTransitions2Cy	match	
-Bug156/TE	match	
-Bug279/InitStateBug	expected_unsupported	a constant set of 1048576 members meets a sparse set, past the 260 the generator unrolls
-Calculator	expected_unsupported	POSTCONDITION Stats is not supported
-CodePlexBug08/AgentRing790MC	match	
-CodePlexBug08/AgentRingMC	expected_unsupported	POSTCONDITION PostCondition is not supported
-CodePlexBug08/EWD840MC1	match	
-CodePlexBug08/EWD840MC2	match	
-CodePlexBug08/EWD840MC3	match	
-CodePlexBug08/EWD840MC4	match	
-CodePlexBug08/InlineMC	match	
-CodePlexBug08/MC	match	
-CodePlexBug08/MCa	expected_unsupported	POSTCONDITION PostCondition is not supported
-CodePlexBug21	match	
-ConstantContextTLCCache	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 17 of module ConstantContextTLCCache (TLCExt!TLCCache is implemented by 
-ConstantOperatorConfiguration	match	
-Continue	match	
-CyclicRedefineInit	expected_unsupported	the cfg substitutes ReDefInv for Inv, and ReDefInv refers back to Inv through the cfg's substitutions, on which TLC overflows its stack
-CyclicRedefineInstance	match	
-CyclicRedefineNext	expected_unsupported	the cfg substitutes ReDefNext for Next, and ReDefNext refers back to Next through the cfg's substitutions, on which TLC overflows its stack
-CyclicRedefineOp	expected_unsupported	TLC overflows its stack on the cyclic Op <- ReDefOp (255); warpspec follows the substitution into the operator argument and refuses the endless recursion
-CyclicRedefineSubAction	expected_unsupported	A: calls nest past 4096; RECURSIVE over a runtime value with too many cases does not unroll at generation time
-CyclicRedefineVars	expected_unsupported	the cfg substitutes ReDefB for B, and ReDefB refers back to B through the cfg's substitutions, on which TLC overflows its stack
-DepthFirstErrorTrace	match	
-DepthFirstTerminate	match	
-DieHard	match	
-DieHardAliasSub	match	
-DieHardAliasSub2	match	
-DieHardAliasSup	expected_unsupported	ALIAS AliasSup cannot be evaluated: TLCGet("level") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the ca
-DieHardTLA	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-DieHardTLAPA	expected_unsupported	POSTCONDITION PostCondition is not supported
-DiffTrace	match	
-DiffTraceAlias	match	
-DiffTraceAliasLasso	match	
-DiffTraceAliasSafetyProp	match	
-DiffTraceFailingAlias	expected_unsupported	ALIAS FailingAlias: no operator FailingAlias is defined
-DiffTraceLasso	match	
-DiffTraceMixedAlias	expected_unsupported	ALIAS MixedAlias: no operator MixedAlias is defined
-DiffTraceMixedAliasLasso	match	
-DiffTraceSafetyProp	match	
-DiffTraceThreeStates	match	
-DiffTraceTwoStates	match	
-DiffTraceTypeChange	match	
-DiffTraceTypeChangeLasso	match	
-DistributedTrace	match	
-DoInitFunctor/DoInitFunctorEvalException	expected_unsupported	constraint const_4711 on an initial state is not constant: C(Set([]))
-DoInitFunctor/DoInitFunctorInvariant	match	
-DoInitFunctor/DoInitFunctorInvariantContinue	match	
-DoInitFunctor/DoInitFunctorMinimalErrorStack	expected_unsupported	invariant Inv: expected an integer, got Fun([(Int(1), I("v7")), (Int(2), I("v9"))])
-DoInitFunctor/DoInitFunctorProperty	match	
-EWD840/MC	timeout	both timed out
-EWD840/MC02	expected_unsupported	unsupported temporal operator ENABLED in SPECIFICATION
-EWD840/MC03Sim	match	
-EWD840/MC06	match	
-EWD998/EWD998	timeout	warpspec timed out
-EWD998/EWD998Chan	expected_unsupported	POSTCONDITION PostCondition is not supported
-Echo/MCEcho	expected_unsupported	POSTCONDITION PostCondition is not supported
-Empty	match	
-EmptyOrderOfSolutions	match	both reject the tautological PROPERTY (77)
-EmptySetEqAssume	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 44, col 8 to line 44, col 26 of module EmptySetEqAssume (cannot enumerate the infinite set Nat), a
-EmptySetEqStates	expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
-EmptySetEqStatesRcd	expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
-EmptySubsetEq	match
-EvalOrder/InitEvalOrder1	match	
-EvalOrder/InitEvalOrder2	match	
-EvalOrder/InitEvalOrder3	match	
-EvalOrder/InitEvalOrder4	match	
-EvalOrder/InitEvalOrderBasic	match	
-EvaluatingValueTest	mismatch	unconfirmed: TLC fails evaluating the invariant (76) where warpspec stops on its encoding's flag computing the successor (75)
-FingerprintExceptionHang	expected_unsupported	expected a set, got 1
-FingerprintExceptionInit	expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
-FingerprintExceptionNext	match	both stop fingerprinting a successor holding an infinite set (75)
-Github1037	match	
-Github1145	match	
-Github1145b	match	
-Github1147	expected_unsupported	POSTCONDITION Post is not supported
-Github1161	expected_unsupported	PROPERTY PropertyG: unknown operator Op (--skip-liveness checks safety only)
-Github1161Violated	match	
-Github1198a	match	
-Github1198b	match	
-Github1198c	match	
-Github1198d	match	
-Github1198e	match	
-Github1198f	match	
-Github1198g	match	
-Github1198h	match	
-Github1244b	expected_unsupported	SPECIFICATION has no [][Next]_vars
-Github1244c	match	
-Github1389	match	
-Github1389Counting	expected_unsupported	POSTCONDITION PostCondition is not supported
-Github1389Loops	timeout	warpspec timed out
-Github1389StateGuard	timeout	warpspec timed out
-Github1389Violated	match	
-Github1389ViolatedB	match	
-Github1389ViolatedC	expected_unsupported	POSTCONDITION PostCondition is not supported
-Github1445	expected_unsupported	generated code is 314 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)
-Github1445b	match	
-Github1445c	match	
-Github1445d	match	
-Github1445e	match	
-Github1445f	expected_unsupported	PROPERTY LazyPred: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)
-Github1445g	match	
-Github1445h	match	
-Github1445i	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([Int(1), Int(2), Int(3), Int(4), Int(5), Int(6), Int(7), Int(8), Int(9), Int(10)
-Github1445j	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([]))): only integer registers are supported
-Github1445k	expected_unsupported	PROPERTY CtxPred: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)
-Github1445l	match	
-Github1455	match	
-Github1487	expected_unsupported	no `fcns \in S` or `fcns \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: fcns: Init gives it a set with no finite l
-Github1487Infinite	expected_unsupported	nat: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
-Github1497	match	
-Github1515Enabled	mismatch	TLC bug (tlaplus#1515): F[2] is TRUE, so ENABLED (F[2] /\ pc' = 1) holds and Inv is violated, as warpspec reports
-Github1515Initial	mismatch	TLC bug (tlaplus#1515): F[{1}] is TRUE, so pc = 0 is initial and A violates Inv, as warpspec reports
-Github1515Liveness	mismatch	TLC bug (tlaplus#1515): F[2] is TRUE, so F[2] ~> FALSE is violated, as warpspec reports
-Github1515Nested	mismatch	TLC bug (tlaplus#1515): EXCEPT on a function over SUBSET; warpspec's violation is right
-Github1515Successor	mismatch	TLC bug (tlaplus#1515): EXCEPT on a function over SUBSET; warpspec's violation is right
-Github1521	match	
-Github1521A	match	
-Github1521B	match	
-Github1521C	match	
-Github1521D	match	
-Github1521E	match	
-Github1521F	match	
-Github1521G	match	
-Github1521H	match	
-Github1521I	match	
-Github1521J	match	
-Github1521K	match	
-Github1521L	match	
-Github1524GotoDone	match	
-Github179a	match	
-Github179b	expected_unsupported	v: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot compare C(Int(1)) and C(Set([Int(1)])), which TLC stops on
-Github179c	expected_unsupported	evaluation error: cannot compare C(Int(1)) and C(Set([Int(1)])), which TLC stops on
-Github361	match	
-Github391	match	
-Github407	match	
-Github432	match	
-Github461	mismatch	exit code: a failed Assert in Next is TLC's 14; warpspec raises one flag for it and the encoding's overflow, 75 (documented departure)
-Github525	expected_unsupported	[] of something other than [Next]_vars
-Github607	expected_unsupported	Prop: state predicate 1: evaluation error: cannot compare I("v3") and C(Str("abc")), which TLC stops on (--skip-liveness checks safety only)
-Github648	expected_unsupported	RandomElement needs a new value each time TLC evaluates Graph, which the cfg substitutes by TestGraph; the generated model does not track it yet (move the call 
-Github687specA	expected_unsupported	SPECIFICATION has no [][Next]_vars
-Github687specB	match	
-Github687specC	match	
-Github687specD	expected_unsupported	SPECIFICATION has no [][Next]_vars
-Github687specInitNext	match	
-Github687specPrime	match	
-Github696	expected_unsupported	TLC errors comparing differently typed model values (75); warpspec refuses TLCExt!AssertError, whose Java catches its argument's error
-Github696b	expected_unsupported	v: no TypeOK type, and Init does not enumerate before a layout: TLCExt!TLCModelValue is implemented by TLC in Java (I/O, randomness, the trace or its own value 
-Github702	match	
-Github710b	timeout	warpspec timed out
-Github710d	match	
-Github710dFair	match	
-Github710e	match	
-Github710eFair	match	
-Github715	match	
-Github715b	expected_unsupported	SPECIFICATION has no [][Next]_vars
-Github715c	match	
-Github715d	match	
-Github725	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-Github725b	match	
-Github725c	expected_unsupported	invariant Inv: a' read before it is assigned
-Github725d	expected_unsupported	invariant Inv: a' read before it is assigned
-Github725e	match	
-Github725f	expected_unsupported	expected an aggregate, got Seq(Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Encoding, hi_e: Encoding }, cap: Some(3), cap_c: false }, "v36")
-Github725g	match	
-Github725h	match	
-Github726	match	
-Github742	mismatch	TLC limit: the temporal formula exceeds TLC's DNF size; warpspec checks it
-Github743	match	
-Github746	match	
-Github790	match	
-Github817b	match	
-Github817c	match	
-Github817d	match	
-Github817e	match	
-Github971a	mismatch	exit code: TLC files a safety-shaped PROPERTY violation as 12, warpspec as 13; both find the violation
-Github971b	mismatch	exit code: TLC files a safety-shaped PROPERTY violation as 12, warpspec as 13; both find the violation
-Github971c	mismatch	exit code: TLC files a safety-shaped PROPERTY violation as 12, warpspec as 13; both find the violation
-Github971d	match	
-IncompleteNext	match	
-IncompleteNextMultipleActions	match	
-InitialLivenessEvaluationError	expected_unsupported	Prop: state predicate 0: x' read before it is assigned (--skip-liveness checks safety only)
-InitialLivenessEvaluationErrorInvariantOnly	match	
-KSubsetAssume	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 29, col 8 to line 29, col 25 of module KSubsetAssume (cannot enumerate the infinite set Nat), and 
-LazySetPredDiskStateQueue	match	
-LazySetPredDiskStateQueueb	match	
-LazyValueDiskStateQueue	match	
-LetDef1Boxedb	match	
-LetDef1Boxedc	expected_unsupported	SPECIFICATION has no [][Next]_vars
-LetDef1Boxedd	expected_unsupported	SPECIFICATION has no [][Next]_vars
-LetDef2Boxedb	match	
-LetDef2Boxedc	expected_unsupported	SPECIFICATION has no [][Next]_vars
-LetDef2Boxedd	expected_unsupported	SPECIFICATION has no [][Next]_vars
-LivenessConstraintWarning	match	
-Loop/SystemLoop	match	
-Loop/SystemLoopWeakFair	match	
-MinimalSetOfInitStates	match	
-MinimalSetOfNextStates	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-MinimumDiameter	match	
-ModuleOverwrites/ModuleOverwrites	match	
-ModuleSemanticsAssume	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 11, col 8 to line 11, col 22 of module ModuleSemanticsAssume (Randomization!RandomSubset is implem
-MongoReplBenchmark/MongoReplBenchmark	match	
-NoFairnessButLivePropA	match	
-NoFairnessButLivePropB	match	
-NoFairnessButLivePropD	match	
-NoFairnessButLivePropG	match	
-NoFairnessButLivePropH	match	
-NoFairnessButLivePropNoWarningCustomFair	expected_unsupported	unsupported temporal operator <> in SPECIFICATION
-NoFairnessButLivePropNoWarningNoFair	match	
-NoFairnessButLivePropNoWarningWithFair	match	
-NoFairnessButLivePropO	match	
-NoFairnessButLivePropP	match	
-NormalizationAssume	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 20, col 8 to line 20, col 18 of module NormalizationAssume (TLCExt!TLCModelValue is implemented by
-NormalizationLiveness	match	
-NormalizationTLCSet	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Tup([Set([Int(1), Str("a")])]))): only integer registers are supported
-PlusCalOptions	match	
-PossibleCountsTest	mismatch	unsupported cfg section: warpspec rejects TLC's _POSSIBLE with exit 151 where it should refuse it (exit 1)
-PossibleFailActionTest	mismatch	unsupported cfg section: warpspec rejects TLC's _POSSIBLE with exit 151 where it should refuse it (exit 1)
-PossibleFailMixedTest	mismatch	unsupported cfg section: warpspec rejects TLC's _POSSIBLE with exit 151 where it should refuse it (exit 1)
-PossibleFailNoTransTest	mismatch	unsupported cfg section: warpspec rejects TLC's _POSSIBLE with exit 151 where it should refuse it (exit 1)
-PossibleFailStateTest	mismatch	unsupported cfg section: warpspec rejects TLC's _POSSIBLE with exit 151 where it should refuse it (exit 1)
-PossibleTest	mismatch	unsupported cfg section: warpspec rejects TLC's _POSSIBLE with exit 151 where it should refuse it (exit 1)
-PostConditionsTest	expected_unsupported	POSTCONDITION Post1 is not supported
-PrintTraceException	match	
-PrintTraceRace/MC	expected_unsupported	expected a set, got I("v1")
-RandomElement	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: RandomElement needs a new value each time TLC evaluates it, for each state; the generated model 
-RandomElementXandY	expected_unsupported	RandomElement needs a new value each time TLC evaluates it, for each state; the generated model does not track it yet (move the call into an ASSUME or a constan
-RandomSubset	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 33, col 8 to line 33, col 54 of module RandomSubset (Randomization!RandomSubset is implemented by 
-RandomSubsetEmpty	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 13, col 35 of module RandomSubsetEmpty (cannot enumerate the infinite set Nat), 
-RandomSubsetNext	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: Randomization!RandomSubset is implemented by TLC in Java (I/O, randomness, the trace or its own 
-RandomSubsetNextTuples	expected_unsupported	Randomization!RandomSubset is implemented by TLC in Java (I/O, randomness, the trace or its own value order), which the generator does not reproduce
-RandomSubsetSetOfFcns	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 22, col 8 to line 22, col 54 of module RandomSubsetSetOfFcns (Randomization!RandomSubset is implem
-SccResizeLiveness	match	
-SetPredValue	match	
-StandardModules	expected_unsupported	no `now \in S` or `now \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: now: Init gives it no value
-StringDeserialize	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 27, col 8 to line 27, col 33 of module StringDeserialize (IOUtils!IODeserialize is implemented by 
-SubsetEq	expected_unsupported	SUBSET of 23 elements is too large to enumerate
-SubseteqNextState	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-TESpecTest/TESpecDeadlockTest	match	
-TESpecTest/TESpecDependencyTest	match	
-TESpecTest/TESpecNoErrorTest	match	
-TESpecTest/TESpecPlusCalTest	mismatch	exit code: a failed Assert in Next is TLC's 14; warpspec raises one flag for it and the encoding's overflow, 75 (documented departure)
-TESpecTest/TESpecRuntimeErrorTest	match	
-TLCExtTraceAlias	expected_unsupported	ALIAS Alias cannot be evaluated: TLCExt!Trace is implemented by TLC in Java (I/O, randomness, the trace or its own value order), which the generator does not re
-TLCGetLevel	expected_unsupported	POSTCONDITION PostCondition is not supported
-TLCGetNamedUndefined	match	both reject the cfg substitution reading TLCGet before a search exists (151)
-TLCGetNonDeterminism	expected_unsupported	TLCSet, TLCGet(i) with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)
-TLCServerExitStatus/AssertNext	mismatch	exit code: a failed Assert in Next is TLC's 14; warpspec raises one flag for it and the encoding's overflow, 75 (documented departure)
-TLCServerExitStatus/BadInit	match	
-TLCServerExitStatus/BadNext	match	
-TLCServerExitStatus/Safe	match	
-TLCSet	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 204 of module TLCSet (TLCGet("spec") is not supported), and TLC checks eve
-TLCSetInit	mismatch	unsupported cfg section: warpspec rejects TLC's _POSSIBLE with exit 151 where it should refuse it (exit 1)
-TLCSetPost	expected_unsupported	POSTCONDITION PostCondition is not supported
-TSnapShot/MC	mismatch	unconfirmed: TLC fails evaluating the invariant (76) where warpspec stops on its encoding's flag computing the successor (75)
-TemporalDoubleNegationAlwaysDoubleNegation	match	
-TemporalDoubleNegationAlwaysDual	match	
-TemporalDoubleNegationEventuallyDoubleNegation	match	
-TemporalDoubleNegationFairEventuallyDoubleNegation	match	
-TemporalDoubleNegationFairLeadsToDual	match	
-TemporalDoubleNegationImplicationDoubleNegation	match	
-TemporalDoubleNegationImplicationTautology	match	
-TemporalDoubleNegationLeadsToDual	match	
-Test2	expected_unsupported	POSTCONDITION PostCondition is not supported
-Test2PostCondition	expected_unsupported	POSTCONDITION PostConditionViolated is not supported
-Test2a	match	
-Test3	expected_unsupported	POSTCONDITION PostCondition is not supported
-Test4	match	
-TraceWithLargeSetOfInitialStatesTest	match	
-UnicodeFunctionFingerprint	mismatch	TLC bug: TLC fingerprints distinct Unicode strings alike and finds 1 state; warpspec's 2 are right
-UnicodeRecordFingerprint	mismatch	TLC bug: TLC fingerprints distinct Unicode strings alike and finds 1 state; warpspec's 2 are right
-UnicodeStringDiskStateQueue	expected_unsupported	invariant Inv: ToString needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the 
-UnicodeStringFingerprint	mismatch	TLC bug: TLC fingerprints distinct Unicode strings alike and finds 1 state; warpspec's 2 are right
-UserModuleOverride	expected_unsupported	Prop: state predicate 0: TLCGet("diameter") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into 
-UserModuleOverrideAnnotation	expected_unsupported	Prop: state predicate 0: TLCGet("diameter") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into 
-UserModuleOverrideBase	match	
-ValueSemanticsAssume	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 24 of module ValueSemanticsAssume (TLCExt!TLCFP is implemented by TLC in
-ViewMap	expected_unsupported	POSTCONDITION PostCondition is not supported
-VoteProof/MC	mismatch	exit code: TLC's 3s periodic liveness check (AbstractChecker.wait(3000)) finds TRUE ~> FALSE (13) before reaching depth-6 deadlock; with -lncheck final TLC finds the exact same 6-state deadlock (11) as warpspec
-cdot/ActionCompositionA	expected_unsupported	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])
-cdot/ActionCompositionB	expected_unsupported	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])
-cdot/ActionCompositionDistributiveA	expected_unsupported	\cdot followed by more conjuncts
-cdot/ActionCompositionDistributiveB	expected_unsupported	\cdot followed by more conjuncts
-cdot/CdotWithContextA	match	
-cdot/CdotWithContextB	expected_unsupported	Prop: [A]_v: \cdot in a liveness action (--skip-liveness checks safety only)
-cdot/CdotWithContextC	expected_unsupported	\cdot followed by more conjuncts
-cdot/CdotWithContextD	expected_unsupported	Prop: [A]_v: \cdot in a liveness action (--skip-liveness checks safety only)
-cdot/ChainedCdots	expected_unsupported	POSTCONDITION PostCondition is not supported
-checkpoint/InfiniteStateSpace	timeout	both timed out
-coverage/A	match	
-coverage/B	match	
-coverage/C	expected_unsupported	x' read before it is assigned
-coverage/CoverageStatistics	expected_unsupported	x' read before it is assigned
-coverage/D	match	
-coverage/E	match	
-coverage/F	match	
-coverage/G	match	
-coverage/Github314	expected_unsupported	CONSTANT Nat <-[Naturals] MyNat: no module Naturals is loaded
-coverage/Github377	match	
-coverage/Github649	match	
-coverage/H	match	
-coverage/I	expected_unsupported	x' read before it is assigned
-coverage/Implied	match	
-coverage/J	match	
-coverage/K	match	
-coverage/L	match	
-coverage/M	match	
-coverage/O	match	
-examples/BlockingQueue/BlockingQueuePoisonApple	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/CoffeeCan/CoffeeCan100Beans	match	
-examples/FiniteMonotonic/MCDistributedReplicatedLog	expected_unsupported	liveness PROPERTIES under VIEW DropCommonPrefix are not supported: TLC checks them on the graph of views, whose cycles need not be behaviors' (--skip-liveness c
-examples/Huang/Huang	expected_unsupported	generated code is 91 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)
-examples/Prisoners/Prisoners	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/SDP_Verification/SDP_Attack_New_Solution_Spec/MC	expected_unsupported	Range of a sequence whose elements have no known range: Rec([("CliIP", I("v1466")), ("CliPort", I("v1468")), ("ClientID", I("v1470")), ("HMAC", I("v1472")), ("M
-examples/SDP_Verification/SDP_Attack_Spec/MC	expected_unsupported	Range of a sequence whose elements have no known range: Rec([("ClientID", I("v856")), ("HMAC", I("v858")), ("MsgID", C(Str("SPA_AUTH"))), ("SvrIP", I("v860")), 
-examples/SingleLaneBridge/MC	match	
-examples/SpanningTree/SpanTree	timeout	warpspec timed out
-examples/SpanningTree/SpanTreeRandom	expected_unsupported	generated code is 26 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)
-examples/SpanningTree/SpanTreeTest4Nodes	timeout	warpspec timed out
-examples/SpanningTree/SpanTreeTest5Nodes	timeout	TLC timed out
-examples/SpecifyingSystems/CachingMemory/MCWriteThroughCache	expected_unsupported	generated code is 21 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)
-examples/SpecifyingSystems/Liveness/LiveHourClock	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/SpecifyingSystems/Liveness/MCLiveInternalMemory	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/SpecifyingSystems/Liveness/MCLiveWriteThroughCache	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/SpecifyingSystems/TLC/ABCorrectness	match	
-examples/SpecifyingSystems/TLC/MCAlternatingBit	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/YoYo/MCYoYoNoPruning	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/aba-asyn-byz/aba_asyn_byz	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/acp/ACP_NB_TLC	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/acp/ACP_NB_WRONG_TLC	match	
-examples/acp/ACP_SB_TLC	match	
-examples/allocator/SchedulingAllocator	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/allocator/SimpleAllocator	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/bcastByz/bcastByz	match	needs CommunityModules on TLC's classpath
-examples/bcastFolklore/bcastFolklore	expected_unsupported	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a
-examples/braf/BufferedRandomAccessFile	expected_unsupported	POSTCONDITION Postcondition is not supported
-examples/cf1s-folklore/cf1s_folklore	expected_unsupported	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a
-examples/detector_chan96/EnvironmentController	expected_unsupported	inTransit: cannot enumerate the infinite set Int
-examples/ewd687a/MCEWD687a	match	
-examples/ewd840/EWD840	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/ewd840/SyncTerminationDetection	match	
-examples/ewd998/AsyncTerminationDetection	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/ewd998/EWD998	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/ewd998/EWD998Chan	expected_unsupported	Error: Encoding overflow computing a successor with action SendMsg: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.
-examples/ewd998/EWD998ChanID	expected_unsupported	POSTCONDITION PostCondition is not supported
-examples/locks_auxiliary_vars/Lock	match	
-examples/locks_auxiliary_vars/LockHS	match	
-examples/locks_auxiliary_vars/Peterson	match	
-examples/nbacg_guer01/nbacg_guer01	match	
-gh1134/MCa	match	
-gh1134/MCb	match	
-gh1134/MCc	match	
-gh1134/MCd	expected_unsupported	prop_SingleUserP3: initial predicate: evaluation error: 3 outside the domain (--skip-liveness checks safety only)
-gh1134/MCe	match	
-gh1134/MCf	expected_unsupported	prop_SingleUserAll3: initial predicate: evaluation error: 3 outside the domain (--skip-liveness checks safety only)
-pcal/Bakery	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/CBakery	match	
-pcal/CDiningPhilosophers	match	
-pcal/DetlefSpec	match	
-pcal/DetlefTest	match	
-pcal/Detlefs	expected_unsupported	stack[p1]: SYMMETRY over a sequence wider than a word whose elements it permutes is not supported
-pcal/Dijkstra1	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/DiningPhilosophers	match	
-pcal/Euclid	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/Euclid3	expected_unsupported	PrintT with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)
-pcal/EvenOdd	mismatch	warpspec bug: its cfg parser rejects a line TLC reads (151)
-pcal/FairSeq	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/FastMutex	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/FastMutex2	match	
-pcal/FastMutex3	match	
-pcal/FastMutexWithGoto	match	
-pcal/FastMutexWithGoto2	match	
-pcal/Fischer	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/Github136	match	
-pcal/Github1524	match	
-pcal/Github776	expected_unsupported	Error: Encoding overflow computing a successor with action step2: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.
-pcal/MacroQuicksort	expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
-pcal/MacroRealQuicksort	expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
-pcal/MergeSort	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/PcalPaxos	match	
-pcal/Peterson	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/Quicksort	expected_unsupported	a..b with runtime bounds whose ranges are unknown
-pcal/Quicksort2Procs	expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
-pcal/QuicksortMacro	expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
-pcal/RAB	match	
-pcal/RealQuicksort	expected_unsupported	function set over a runtime domain with many values
-pcal/RealQuicksort2	expected_unsupported	function set over a runtime domain with many values
-pcal/SBB	expected_unsupported	expected a set, got "Modify"
-pcal/SemaphoreMutex	expected_unsupported	POSTCONDITION PossibleCounts is not supported
-pcal/StarkMutex	match	
-pcal/SyncCons	expected_unsupported	no `value \in S` or `value \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: value[_]: Init gives it values of differ
-pcal/TreeBarrier	match	
-pcal/ULEuclid	match	
-pcal/ULEvenOdd	expected_unsupported	PrintT with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)
-pcal/ULQuicksortMacro	expected_unsupported	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
-qlearning/Counter	match	needs CommunityModules on TLC's classpath; both fail its ASSUME
-simulation/BasicMultiTrace/MC	match	
-simulation/BasicMultiTrace/MCActionProp	match	
-simulation/BasicMultiTrace/MCActionPropBadEval	mismatch	exit code: an error evaluating an action property is 75 in TLC, 76 in warpspec; both stop on it
-simulation/BasicMultiTrace/MCBadInvInitState	mismatch	exit code: an error evaluating an invariant here is 75 in TLC, 76 in warpspec; both stop on it
-simulation/BasicMultiTrace/MCBadInvNonInitState	mismatch	exit code: an error evaluating an invariant here is 75 in TLC, 76 in warpspec; both stop on it
-simulation/BasicMultiTrace/MCInv	match	
-simulation/BasicMultiTrace/MCInvInitState	match	
-simulation/BasicMultiTrace/MCLivenessProp	match	
-simulation/BasicMultiTrace/MCUnderspecInit	expected_unsupported	no `depth \in S` or `depth \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: depth: Init gives it no value
-simulation/BasicMultiTrace/MCUnderspecNext	match	
-simulation/BasicMultiTrace/MCWithActionConstraint	match	
-simulation/BasicMultiTrace/MCWithConstraint	match	
-simulation/BenchmarkSpec/MCInv	match	
-simulation/Example1	expected_unsupported	POSTCONDITION PostCondition is not supported
-simulation/Example2	expected_unsupported	POSTCONDITION PostCondition is not supported
-simulation/NQSpec/MC	expected_unsupported	after: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([]))): only integer registers are supported
-suite/etest1	match	
-suite/etest10	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "a" compared with the members of Int
-suite/etest11	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: 1 compared with the members of Str
-suite/etest12	timeout	warpspec timed out
-suite/etest13	timeout	warpspec timed out
-suite/etest14	match	
-suite/etest15	match	
-suite/etest16	match	
-suite/etest2	match	
-suite/etest3	match	
-suite/etest4	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply ModelValue to 1
-suite/etest5	match	
-suite/etest6	expected_unsupported	x' read before it is assigned
-suite/etest7	expected_unsupported	the cfg substitutes Foo, which is not a constant, for the constant C, which TLC refuses ("substitutes constant C with non-constant Foo")
-suite/etest8	match	
-suite/etest9	expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "a" compared with the members of Nat
-suite/test	match	
-suite/test1	match	
-suite/test10	expected_unsupported	invariant Inv: cannot enumerate the infinite set Int
-suite/test11	expected_unsupported	invariant Inv: cannot enumerate the infinite set Int
-suite/test12	expected_unsupported	invariant Inv: cannot enumerate the infinite set Int
-suite/test13	expected_unsupported	invariant Inv: cannot enumerate the infinite set Int
-suite/test14	match	
-suite/test15	match	
-suite/test16	match	
-suite/test17	expected_unsupported	cannot enumerate the infinite set Nat
-suite/test18	match	
-suite/test19	match	
-suite/test2	match	
-suite/test20	expected_unsupported	invariant Inv: temporal operator inside an action
-suite/test201	match	
-suite/test201a	match	
-suite/test202	match	
-suite/test203	match	
-suite/test203a	match	
-suite/test204	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 174, col 8 to line 174, col 18 of module test204 (unsupported operator \in on [C(Int(1)), C(Set([I
-suite/test205	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 10, col 8 to line 10, col 30 of module test205 (unsupported operator F!- on [C(Int(4)), C(Int(6))]
-suite/test206	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 29, col 8 to line 29, col 24 of module test206 (unsupported operator Foo!: on [C(Int(5))]), and TL
-suite/test206a	match	
-suite/test207	match	
-suite/test208	match	
-suite/test209	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 11, col 8 to line 11, col 32 of module test209 (unsupported operator F!3 on [C(Int(2))]), and TLC 
-suite/test21	match	
-suite/test210	match	
-suite/test212	match	
-suite/test213	match	
-suite/test214	match	
-suite/test215	match	
-suite/test216	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 53, col 8 to line 53, col 18 of module test216 (unknown name Thm2!1), and TLC checks every ASSUME 
-suite/test217	match	
-suite/test219	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 15, col 8 to line 15, col 18 of module test219 (unknown name J!Thm2!lab3), and TLC checks every AS
-suite/test219a	match	
-suite/test22	match	
-suite/test220	match	
-suite/test23	match	
-suite/test23bis	match	
-suite/test24	expected_unsupported	equality on a set literal whose runtime elements have no known range
-suite/test25	match	
-suite/test26	match	
-suite/test27	mismatch	warpspec bug (false alarm): out \in [Proc -> Seq(Data \X Addr)] is FALSE for <<<<<<d1, a1>>>>, <<>>>> though it holds
-suite/test28	match	
-suite/test29	match	
-suite/test3	expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat
-suite/test30	expected_unsupported	CONSTANT ++: an entry for ++, which is not a plain name, is not supported
-suite/test30-true	match	
-suite/test31	match	
-suite/test32	expected_unsupported	temporal formula outside SPECIFICATION: BoxAction(Bin("#", Ident("x"), Ident("x")), Tuple([Ident("x"), Ident("y")]))
-suite/test33	match	
-suite/test34	match	
-suite/test35	match	
-suite/test36	match	
-suite/test37	match	
-suite/test38	match	
-suite/test39	match	
-suite/test4	expected_unsupported	no `z \in S` or `z \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: z: Init gives it a set with no finite listing
-suite/test40	match	
-suite/test41	match	
-suite/test42	match	
-suite/test43	match	
-suite/test44	expected_unsupported	invariant Inv: expected a set, got 1
-suite/test45	expected_unsupported	invariant Inv: f!app: calls nest past 4096; RECURSIVE over a runtime value with too many cases does not unroll at generation time
-suite/test46	expected_unsupported	SUBSET of X(Product([Set(Univ { list: [Rec([("idx", Int(1)), ("proc", Model("p1"))]), Rec([("idx", Int(1)), ("proc", Model("p2"))]), Rec([("idx", Int(2)), ("pro
-suite/test47	match	
-suite/test48	expected_unsupported	integer operator ^ on runtime values
-suite/test49	expected_unsupported	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")
-suite/test49a	expected_unsupported	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")
-suite/test49b	match	
-suite/test49c	match	
-suite/test5	expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat
-suite/test50	match	
-suite/test51	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 98, col 3 to line 384, col 43 of module test51 (expected an integer, got C(Str("a"))), and TLC che
-suite/test52	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 22, col 3 to line 30, col 34 of module test52 (expected an integer, got C(Set([Set([Str("b")]), Se
-suite/test53	expected_unsupported	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")
-suite/test54	expected_unsupported	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")
-suite/test55	match	
-suite/test56	match	
-suite/test57	mismatch	warpspec bug (missed violation): ENABLED of an operator argument through INSTANCE WITH u <- x, v <- x (I!C == B(A)) is TRUE where TLC's FALSE breaks Invariant1
-suite/test58	match	
-suite/test59	expected_unsupported	unknown name M!xplus1
-suite/test6	match	
-suite/test60	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 9, col 8 to line 9, col 24 of module test60 (Len of a non-sequence), and TLC checks every ASSUME b
-suite/test61	expected_unsupported	SPECIFICATION has no [][Next]_vars
-suite/test62	match	
-suite/test63	expected_unsupported	temporal operator inside an action
-suite/test63a	match	
-suite/test64	match	
-suite/test64a	match	
-suite/test65	match	
-suite/test65a	match	
-suite/test7	match	
-suite/test8	expected_unsupported	invariant Inv: cannot enumerate the infinite set Int
-suite/test9	expected_unsupported	invariant Inv: cannot enumerate the infinite set Int
-suite/test99	match	
-suite/test999	expected_unsupported	CONSTANT ++: an entry for ++, which is not a plain name, is not supported
-suite/testa	match	
-suite/testfoo	match	
-symmetry/April20aMC	match	
-symmetry/April20bMC	match	
-symmetry/April21MC	match	
-symmetry/April22MC	mismatch	unconfirmed: TLC finds a liveness violation under SYMMETRY that warpspec does not; TLC documents liveness under SYMMETRY as possibly unsound
-symmetry/April25MC	match	
-symmetry/April29MC	match	
-symmetry/April29dMC	mismatch	unconfirmed: TLC finds a liveness violation under SYMMETRY that warpspec does not; TLC documents liveness under SYMMETRY as possibly unsound
-symmetry/ChooseTableauSymmetryMC	match	
-symmetry/ChooseTableauSymmetryMCa	match	
-symmetry/ErrorTraceConstructionMC	match	
-symmetry/LongMC	match	
-symmetry/LongMCa	match	
-symmetry/MC	match	
-symmetry/MCa	match	
-symmetry/May09MC	match	
-symmetry/May09dMC	mismatch	unconfirmed: TLC finds a liveness violation under SYMMETRY that warpspec does not; TLC documents liveness under SYMMETRY as possibly unsound
-symmetry/NQ/MC	mismatch	TLC bug (SYMMETRY liveness): TLC finds a spurious liveness violation under SYMMETRY; without SYMMETRY both TLC and warpspec pass (631 distinct)
-symmetry/NQ/MCa	match	
-symmetry/NoSymmetryLivenessTableauMC	match	
-symmetry/OneBitMutex/OneBitMutexMC	match	
-symmetry/OneBitMutex/OneBitMutexNoSymmetryMC	expected_unsupported	POSTCONDITION PostCondition is not supported
-symmetry/SymmetryLivenessTableauMC	match	
-symmetry/TableauSymmetryMC	match	
-symmetry/TwoPhaseCommit/MC	match	
-symmetry/UnsymmetricMCA	match	
-symmetry/UnsymmetricMCB	mismatch	unconfirmed: warpspec finds a liveness violation under a SYMMETRY that is not a symmetry, where TLC passes
-testinvalidinvariant	match	both reject the invariant that is not a state predicate (76)
+model	class	answer	tlc	note
+AS/AS	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+ActionLevelPropA	expected_unsupported	-	-	PROPERTY ActionLivePropA has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)
+ActionLevelPropB	expected_unsupported	-	-	PROPERTY ActionLivePropB has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)
+ActionLevelPropC	expected_unsupported	-	-	PROPERTY ActionLivePropC has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v (--skip-liveness checks safety only)
+ActionLevelPropD	expected_unsupported	-	-	PROPERTY ActionLivePropD: temporal formula outside the supported fragment: BoxAction(Ident("Next"), Ident("vars")) (--skip-liveness checks safety only)
+ActionLevelPropE	expected_unsupported	-	-	PROPERTY ActionLivePropE: temporal formula outside the supported fragment: Temporal("<<>>_", [Ident("Next"), Ident("vars")]) (--skip-liveness checks safety only
+AliasLasso	expected_unsupported	-	-	POSTCONDITION PostConditionLasso is not supported
+AliasSafetyProp	mismatch	exit=12 distinct=4 generated=5 depth=4	-	unconfirmed: both find the violation (exit 12), but TLC's counterexample has 4 states and warpspec's 5
+AliasStuttering	expected_unsupported	-	-	POSTCONDITION PostConditionStuttering is not supported
+AliasStutteringSimu	match	-	-
+AssertExpressionStack	match	-	-
+AssignmentInit	match	-	-
+AssignmentInitExpensive	match	-	-
+AssignmentInitNeg	match	-	-
+AssignmentNext	match	-	-
+AssignmentNext2	match	-	-
+AssignmentNext3	match	-	-
+BagsTest	match	-	-
+BidirectionalTransitions1	match	-	-
+BidirectionalTransitions1Bx	match	-	-
+BidirectionalTransitions1By	match	-	-
+BidirectionalTransitions2	match	-	-
+BidirectionalTransitions2Cx	match	-	-
+BidirectionalTransitions2Cy	match	-	-
+Bug156/TE	match	-	-
+Bug279/InitStateBug	expected_unsupported	-	-	a constant set of 1048576 members meets a sparse set, past the 260 the generator unrolls
+Calculator	expected_unsupported	-	-	POSTCONDITION Stats is not supported
+CodePlexBug08/AgentRing790MC	match	-	-
+CodePlexBug08/AgentRingMC	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+CodePlexBug08/EWD840MC1	match	-	-
+CodePlexBug08/EWD840MC2	match	-	-
+CodePlexBug08/EWD840MC3	match	-	-
+CodePlexBug08/EWD840MC4	match	-	-
+CodePlexBug08/InlineMC	match	-	-
+CodePlexBug08/MC	match	-	-
+CodePlexBug08/MCa	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+CodePlexBug21	match	-	-
+ConstantContextTLCCache	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 17 of module ConstantContextTLCCache (TLCExt!TLCCache is implemented by
+ConstantOperatorConfiguration	match	-	-
+Continue	match	-	-
+CyclicRedefineInit	expected_unsupported	-	-	the cfg substitutes ReDefInv for Inv, and ReDefInv refers back to Inv through the cfg's substitutions, on which TLC overflows its stack
+CyclicRedefineInstance	match	-	-
+CyclicRedefineNext	expected_unsupported	-	-	the cfg substitutes ReDefNext for Next, and ReDefNext refers back to Next through the cfg's substitutions, on which TLC overflows its stack
+CyclicRedefineOp	expected_unsupported	-	-	TLC overflows its stack on the cyclic Op <- ReDefOp (255); warpspec follows the substitution into the operator argument and refuses the endless recursion
+CyclicRedefineSubAction	expected_unsupported	-	-	A: calls nest past 4096; RECURSIVE over a runtime value with too many cases does not unroll at generation time
+CyclicRedefineVars	expected_unsupported	-	-	the cfg substitutes ReDefB for B, and ReDefB refers back to B through the cfg's substitutions, on which TLC overflows its stack
+DepthFirstErrorTrace	match	-	-
+DepthFirstTerminate	match	-	-
+DieHard	match	-	-
+DieHardAliasSub	match	-	-
+DieHardAliasSub2	match	-	-
+DieHardAliasSup	expected_unsupported	-	-	ALIAS AliasSup cannot be evaluated: TLCGet("level") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the ca
+DieHardTLA	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+DieHardTLAPA	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+DiffTrace	match	-	-
+DiffTraceAlias	match	-	-
+DiffTraceAliasLasso	match	-	-
+DiffTraceAliasSafetyProp	match	-	-
+DiffTraceFailingAlias	expected_unsupported	-	-	ALIAS FailingAlias: no operator FailingAlias is defined
+DiffTraceLasso	match	-	-
+DiffTraceMixedAlias	expected_unsupported	-	-	ALIAS MixedAlias: no operator MixedAlias is defined
+DiffTraceMixedAliasLasso	match	-	-
+DiffTraceSafetyProp	match	-	-
+DiffTraceThreeStates	match	-	-
+DiffTraceTwoStates	match	-	-
+DiffTraceTypeChange	match	-	-
+DiffTraceTypeChangeLasso	match	-	-
+DistributedTrace	match	-	-
+DoInitFunctor/DoInitFunctorEvalException	expected_unsupported	-	-	constraint const_4711 on an initial state is not constant: C(Set([]))
+DoInitFunctor/DoInitFunctorInvariant	match	-	-
+DoInitFunctor/DoInitFunctorInvariantContinue	match	-	-
+DoInitFunctor/DoInitFunctorMinimalErrorStack	expected_unsupported	-	-	invariant Inv: expected an integer, got Fun([(Int(1), I("v7")), (Int(2), I("v9"))])
+DoInitFunctor/DoInitFunctorProperty	match	-	-
+EWD840/MC	timeout	-	-	both timed out
+EWD840/MC02	expected_unsupported	-	-	unsupported temporal operator ENABLED in SPECIFICATION
+EWD840/MC03Sim	match	-	-
+EWD840/MC06	match	-	-
+EWD998/EWD998	timeout	-	-	warpspec timed out
+EWD998/EWD998Chan	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+Echo/MCEcho	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+Empty	match	-	-
+EmptyOrderOfSolutions	match	-	-	both reject the tautological PROPERTY (77)
+EmptySetEqAssume	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 44, col 8 to line 44, col 26 of module EmptySetEqAssume (cannot enumerate the infinite set Nat), a
+EmptySetEqStates	expected_unsupported	-	-	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
+EmptySetEqStatesRcd	expected_unsupported	-	-	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
+EmptySubsetEq	match	-	-
+EvalOrder/InitEvalOrder1	match	-	-
+EvalOrder/InitEvalOrder2	match	-	-
+EvalOrder/InitEvalOrder3	match	-	-
+EvalOrder/InitEvalOrder4	match	-	-
+EvalOrder/InitEvalOrderBasic	match	-	-
+EvaluatingValueTest	match	-	-
+FingerprintExceptionHang	expected_unsupported	-	-	expected a set, got 1
+FingerprintExceptionInit	expected_unsupported	-	-	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing
+FingerprintExceptionNext	match	-	-	both stop fingerprinting a successor holding an infinite set (75)
+Github1037	match	-	-
+Github1145	match	-	-
+Github1145b	match	-	-
+Github1147	expected_unsupported	-	-	POSTCONDITION Post is not supported
+Github1161	expected_unsupported	-	-	PROPERTY PropertyG: unknown operator Op (--skip-liveness checks safety only)
+Github1161Violated	match	-	-
+Github1198a	match	-	-
+Github1198b	match	-	-
+Github1198c	match	-	-
+Github1198d	match	-	-
+Github1198e	match	-	-
+Github1198f	match	-	-
+Github1198g	match	-	-
+Github1198h	match	-	-
+Github1244b	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+Github1244c	match	-	-
+Github1389	match	-	-
+Github1389Counting	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+Github1389Loops	timeout	-	-	warpspec timed out
+Github1389StateGuard	timeout	-	-	warpspec timed out
+Github1389Violated	match	-	-
+Github1389ViolatedB	match	-	-
+Github1389ViolatedC	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+Github1445	expected_unsupported	-	-	generated code is 314 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)
+Github1445b	match	-	-
+Github1445c	match	-	-
+Github1445d	match	-	-
+Github1445e	match	-	-
+Github1445f	expected_unsupported	-	-	PROPERTY LazyPred: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)
+Github1445g	match	-	-
+Github1445h	match	-	-
+Github1445i	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([Int(1), Int(2), Int(3), Int(4), Int(5), Int(6), Int(7), Int(8), Int(9), Int(10)
+Github1445j	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([]))): only integer registers are supported
+Github1445k	expected_unsupported	-	-	PROPERTY CtxPred: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)
+Github1445l	match	-	-
+Github1455	match	-	-
+Github1487	expected_unsupported	-	-	no `fcns \in S` or `fcns \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: fcns: Init gives it a set with no finite l
+Github1487Infinite	expected_unsupported	-	-	nat: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
+Github1497	match	-	-
+Github1515Enabled	tlc_bug:lazy_except	exit=12 witness={"result":"violation","violation":{"property":"Inv"},"trace":[{"action":"Initial predicate","state":1,"tla":{"pc":"0"},"vars":{"pc":0}}]}	exit=0 distinct=1 generated=2 depth=1	TLC bug (tlaplus#1515): F[2] is TRUE, so ENABLED (F[2] /\ pc' = 1) holds and Inv is violated, as warpspec reports
+Github1515Initial	tlc_bug:lazy_except	exit=12 distinct=3 generated=3 depth=2 witness={"result":"violation","violation":{"property":"Inv"},"trace":[{"action":"Initial predicate","state":1,"tla":{"pc":"0"},"vars":{"pc":0}},{"action":"A","state":2,"tla":{"pc":"2"},"vars":{"pc":2}}]}	exit=0 distinct=1 generated=2 depth=1	TLC bug (tlaplus#1515): F[{1}] is TRUE, so pc = 0 is initial and A violates Inv, as warpspec reports
+Github1515Liveness	tlc_bug:lazy_except	exit=13 distinct=1 generated=2 depth=1 witness={"result":"violation","violation":{"kind":"temporal","property":"Prop","lasso":{"stem":0,"cycle":1}},"lasso_trace":{"stem":[],"cycle":[{"state":1,"vars":{"pc":0},"tla":{"pc":"0"},"action":"Initial predicate"}],"back_to":{"state":1,"action":"Stuttering"}}}	exit=0 distinct=1 generated=2 depth=1	TLC bug (tlaplus#1515): F[2] is TRUE, so F[2] ~> FALSE is violated, as warpspec reports
+Github1515Nested	tlc_bug:lazy_except	exit=12 distinct=2 generated=2 depth=2 witness={"result":"violation","violation":{"property":"Inv"},"trace":[{"action":"Initial predicate","state":1,"tla":{"pc":"0"},"vars":{"pc":0}},{"action":"Next","state":2,"tla":{"pc":"1"},"vars":{"pc":1}}]}	exit=0 distinct=1 generated=1 depth=1	TLC bug (tlaplus#1515): EXCEPT on a function over SUBSET; warpspec's violation is right
+Github1515Successor	tlc_bug:lazy_except	exit=12 distinct=3 generated=3 depth=3 witness={"result":"violation","violation":{"property":"Inv"},"trace":[{"action":"Initial predicate","state":1,"tla":{"f":"<<FALSE, FALSE>>","pc":"0"},"vars":{"f":[false,false],"pc":0}},{"action":"Create","state":2,"tla":{"f":"<<FALSE, TRUE>>","pc":"1"},"vars":{"f":[false,true],"pc":1}},{"action":"Use","state":3,"tla":{"f":"<<FALSE, TRUE>>","pc":"2"},"vars":{"f":[false,true],"pc":2}}]}	exit=0 distinct=2 generated=3 depth=2	TLC bug (tlaplus#1515): EXCEPT on a function over SUBSET; warpspec's violation is right
+Github1521	match	-	-
+Github1521A	match	-	-
+Github1521B	match	-	-
+Github1521C	match	-	-
+Github1521D	match	-	-
+Github1521E	match	-	-
+Github1521F	match	-	-
+Github1521G	match	-	-
+Github1521H	match	-	-
+Github1521I	match	-	-
+Github1521J	match	-	-
+Github1521K	match	-	-
+Github1521L	match	-	-
+Github1524GotoDone	match	-	-
+Github179a	match	-	-
+Github179b	expected_unsupported	-	-	v: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot compare C(Int(1)) and C(Set([Int(1)])), which TLC stops on
+Github179c	expected_unsupported	-	-	evaluation error: cannot compare C(Int(1)) and C(Set([Int(1)])), which TLC stops on
+Github361	match	-	-
+Github391	match	-	-
+Github407	match	-	-
+Github432	match	-	-
+Github461	match	-	-
+Github525	expected_unsupported	-	-	[] of something other than [Next]_vars
+Github607	expected_unsupported	-	-	Prop: state predicate 1: evaluation error: cannot compare I("v3") and C(Str("abc")), which TLC stops on (--skip-liveness checks safety only)
+Github648	expected_unsupported	-	-	RandomElement needs a new value each time TLC evaluates Graph, which the cfg substitutes by TestGraph; the generated model does not track it yet (move the call
+Github687specA	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+Github687specB	match	-	-
+Github687specC	match	-	-
+Github687specD	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+Github687specInitNext	match	-	-
+Github687specPrime	match	-	-
+Github696	expected_unsupported	-	-	TLC errors comparing differently typed model values (75); warpspec refuses TLCExt!AssertError, whose Java catches its argument's error
+Github696b	expected_unsupported	-	-	v: no TypeOK type, and Init does not enumerate before a layout: TLCExt!TLCModelValue is implemented by TLC in Java (I/O, randomness, the trace or its own value
+Github702	match	-	-
+Github710b	timeout	-	-	warpspec timed out
+Github710d	match	-	-
+Github710dFair	match	-	-
+Github710e	match	-	-
+Github710eFair	match	-	-
+Github715	match	-	-
+Github715b	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+Github715c	match	-	-
+Github715d	match	-	-
+Github725	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+Github725b	match	-	-
+Github725c	expected_unsupported	-	-	invariant Inv: a' read before it is assigned
+Github725d	expected_unsupported	-	-	invariant Inv: a' read before it is assigned
+Github725e	match	-	-
+Github725f	expected_unsupported	-	-	expected an aggregate, got Seq(Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Encoding, hi_e: Encoding }, cap: Some(3), cap_c: false }, "v36")
+Github725g	match	-	-
+Github725h	match	-	-
+Github726	match	-	-
+Github742	tlc_bug:temporal_dnf_limit	exit=0 distinct=2 generated=5	exit=255	TLC limit: TLC overflows sizing the temporal formula's disjunctive normal form and stops (255); Prop <>[](x \in BOOLEAN) holds, so the sound answer is a pass
+Github743	match	-	-
+Github746	match	-	-
+Github790	match	-	-
+Github817b	match	-	-
+Github817c	match	-	-
+Github817d	match	-	-
+Github817e	match	-	-
+Github971a	match	-	-
+Github971b	match	-	-
+Github971c	match	-	-
+Github971d	match	-	-
+IncompleteNext	match	-	-
+IncompleteNextMultipleActions	match	-	-
+InitialLivenessEvaluationError	expected_unsupported	-	-	Prop: state predicate 0: x' read before it is assigned (--skip-liveness checks safety only)
+InitialLivenessEvaluationErrorInvariantOnly	match	-	-
+KSubsetAssume	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 29, col 8 to line 29, col 25 of module KSubsetAssume (cannot enumerate the infinite set Nat), and
+LazySetPredDiskStateQueue	match	-	-
+LazySetPredDiskStateQueueb	match	-	-
+LazyValueDiskStateQueue	match	-	-
+LetDef1Boxedb	match	-	-
+LetDef1Boxedc	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+LetDef1Boxedd	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+LetDef2Boxedb	match	-	-
+LetDef2Boxedc	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+LetDef2Boxedd	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+LivenessConstraintWarning	match	-	-
+Loop/SystemLoop	match	-	-
+Loop/SystemLoopWeakFair	match	-	-
+MinimalSetOfInitStates	match	-	-
+MinimalSetOfNextStates	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+MinimumDiameter	match	-	-
+ModuleOverwrites/ModuleOverwrites	match	-	-
+ModuleSemanticsAssume	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 11, col 8 to line 11, col 22 of module ModuleSemanticsAssume (Randomization!RandomSubset is implem
+MongoReplBenchmark/MongoReplBenchmark	match	-	-
+NoFairnessButLivePropA	match	-	-
+NoFairnessButLivePropB	match	-	-
+NoFairnessButLivePropD	match	-	-
+NoFairnessButLivePropG	match	-	-
+NoFairnessButLivePropH	match	-	-
+NoFairnessButLivePropNoWarningCustomFair	expected_unsupported	-	-	unsupported temporal operator <> in SPECIFICATION
+NoFairnessButLivePropNoWarningNoFair	match	-	-
+NoFairnessButLivePropNoWarningWithFair	match	-	-
+NoFairnessButLivePropO	match	-	-
+NoFairnessButLivePropP	match	-	-
+NormalizationAssume	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 20, col 8 to line 20, col 18 of module NormalizationAssume (TLCExt!TLCModelValue is implemented by
+NormalizationLiveness	match	-	-
+NormalizationTLCSet	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Tup([Set([Int(1), Str("a")])]))): only integer registers are supported
+PlusCalOptions	match	-	-
+PossibleCountsTest	mismatch	exit=1 stop=runner:unsupported	-	warpspec stops at its runner on the cfg's _POSSIBLE predicates (exit 1) where TLC answers
+PossibleFailActionTest	mismatch	exit=1 stop=runner:unsupported	-	warpspec stops at its runner on the cfg's _POSSIBLE predicates (exit 1) where TLC answers
+PossibleFailMixedTest	mismatch	exit=1 stop=runner:unsupported	-	warpspec stops at its runner on the cfg's _POSSIBLE predicates (exit 1) where TLC answers
+PossibleFailNoTransTest	mismatch	exit=1 stop=runner:unsupported	-	warpspec stops at its runner on the cfg's _POSSIBLE predicates (exit 1) where TLC answers
+PossibleFailStateTest	mismatch	exit=1 stop=runner:unsupported	-	warpspec stops at its runner on the cfg's _POSSIBLE predicates (exit 1) where TLC answers
+PossibleTest	mismatch	exit=1 stop=runner:unsupported	-	warpspec stops at its runner on the cfg's _POSSIBLE predicates (exit 1) where TLC answers
+PostConditionsTest	expected_unsupported	-	-	POSTCONDITION Post1 is not supported
+PrintTraceException	match	-	-
+PrintTraceRace/MC	expected_unsupported	-	-	expected a set, got I("v1")
+RandomElement	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: RandomElement needs a new value each time TLC evaluates it, for each state; the generated model
+RandomElementXandY	expected_unsupported	-	-	RandomElement needs a new value each time TLC evaluates it, for each state; the generated model does not track it yet (move the call into an ASSUME or a constan
+RandomSubset	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 33, col 8 to line 33, col 54 of module RandomSubset (Randomization!RandomSubset is implemented by
+RandomSubsetEmpty	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 13, col 35 of module RandomSubsetEmpty (cannot enumerate the infinite set Nat),
+RandomSubsetNext	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: Randomization!RandomSubset is implemented by TLC in Java (I/O, randomness, the trace or its own
+RandomSubsetNextTuples	expected_unsupported	-	-	Randomization!RandomSubset is implemented by TLC in Java (I/O, randomness, the trace or its own value order), which the generator does not reproduce
+RandomSubsetSetOfFcns	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 22, col 8 to line 22, col 54 of module RandomSubsetSetOfFcns (Randomization!RandomSubset is implem
+SccResizeLiveness	match	-	-
+SetPredValue	match	-	-
+StandardModules	expected_unsupported	-	-	no `now \in S` or `now \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: now: Init gives it no value
+StringDeserialize	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 27, col 8 to line 27, col 33 of module StringDeserialize (IOUtils!IODeserialize is implemented by
+SubsetEq	expected_unsupported	-	-	SUBSET of 23 elements is too large to enumerate
+SubseteqNextState	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+TESpecTest/TESpecDeadlockTest	match	-	-
+TESpecTest/TESpecDependencyTest	match	-	-
+TESpecTest/TESpecNoErrorTest	match	-	-
+TESpecTest/TESpecPlusCalTest	match	-	-
+TESpecTest/TESpecRuntimeErrorTest	match	-	-
+TLCExtTraceAlias	expected_unsupported	-	-	ALIAS Alias cannot be evaluated: TLCExt!Trace is implemented by TLC in Java (I/O, randomness, the trace or its own value order), which the generator does not re
+TLCGetLevel	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+TLCGetNamedUndefined	match	-	-	both reject the cfg substitution reading TLCGet before a search exists (151)
+TLCGetNonDeterminism	expected_unsupported	-	-	TLCSet, TLCGet(i) with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)
+TLCServerExitStatus/AssertNext	match	-	-
+TLCServerExitStatus/BadInit	match	-	-
+TLCServerExitStatus/BadNext	match	-	-
+TLCServerExitStatus/Safe	match	-	-
+TLCSet	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 204 of module TLCSet (TLCGet("spec") is not supported), and TLC checks eve
+TLCSetInit	mismatch	exit=1 stop=runner:unsupported	-	warpspec stops at its runner on the cfg's _POSSIBLE predicates (exit 1) where TLC answers
+TLCSetPost	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+TSnapShot/MC	match	-	-
+TemporalDoubleNegationAlwaysDoubleNegation	match	-	-
+TemporalDoubleNegationAlwaysDual	match	-	-
+TemporalDoubleNegationEventuallyDoubleNegation	match	-	-
+TemporalDoubleNegationFairEventuallyDoubleNegation	match	-	-
+TemporalDoubleNegationFairLeadsToDual	match	-	-
+TemporalDoubleNegationImplicationDoubleNegation	match	-	-
+TemporalDoubleNegationImplicationTautology	match	-	-
+TemporalDoubleNegationLeadsToDual	match	-	-
+Test2	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+Test2PostCondition	expected_unsupported	-	-	POSTCONDITION PostConditionViolated is not supported
+Test2a	match	-	-
+Test3	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+Test4	match	-	-
+TraceWithLargeSetOfInitialStatesTest	match	-	-
+UnicodeFunctionFingerprint	tlc_bug:unicode_fingerprint	exit=0 distinct=2 generated=4 depth=1	exit=0 distinct=1 generated=3 depth=1	TLC bug: TLC fingerprints distinct Unicode strings alike and finds 1 state; warpspec's 2 are right
+UnicodeRecordFingerprint	tlc_bug:unicode_fingerprint	exit=0 distinct=2 generated=4 depth=1	exit=0 distinct=1 generated=3 depth=1	TLC bug: TLC fingerprints distinct Unicode strings alike and finds 1 state; warpspec's 2 are right
+UnicodeStringDiskStateQueue	match	-	-
+UnicodeStringFingerprint	tlc_bug:unicode_fingerprint	exit=0 distinct=2 generated=4 depth=1	exit=0 distinct=1 generated=3 depth=1	TLC bug: TLC fingerprints distinct Unicode strings alike and finds 1 state; warpspec's 2 are right
+UserModuleOverride	expected_unsupported	-	-	Prop: state predicate 0: TLCGet("diameter") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into
+UserModuleOverrideAnnotation	expected_unsupported	-	-	Prop: state predicate 0: TLCGet("diameter") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into
+UserModuleOverrideBase	match	-	-
+ValueSemanticsAssume	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 24 of module ValueSemanticsAssume (TLCExt!TLCFP is implemented by TLC in
+ViewMap	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+VoteProof/MC	match	-	-
+cdot/ActionCompositionA	expected_unsupported	-	-	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])
+cdot/ActionCompositionB	expected_unsupported	-	-	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])
+cdot/ActionCompositionDistributiveA	expected_unsupported	-	-	\cdot followed by more conjuncts
+cdot/ActionCompositionDistributiveB	expected_unsupported	-	-	\cdot followed by more conjuncts
+cdot/CdotWithContextA	match	-	-
+cdot/CdotWithContextB	expected_unsupported	-	-	Prop: [A]_v: \cdot in a liveness action (--skip-liveness checks safety only)
+cdot/CdotWithContextC	expected_unsupported	-	-	\cdot followed by more conjuncts
+cdot/CdotWithContextD	expected_unsupported	-	-	Prop: [A]_v: \cdot in a liveness action (--skip-liveness checks safety only)
+cdot/ChainedCdots	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+checkpoint/InfiniteStateSpace	timeout	-	-	both timed out
+coverage/A	match	-	-
+coverage/B	match	-	-
+coverage/C	expected_unsupported	-	-	x' read before it is assigned
+coverage/CoverageStatistics	expected_unsupported	-	-	x' read before it is assigned
+coverage/D	match	-	-
+coverage/E	match	-	-
+coverage/F	match	-	-
+coverage/G	match	-	-
+coverage/Github314	expected_unsupported	-	-	CONSTANT Nat <-[Naturals] MyNat: no module Naturals is loaded
+coverage/Github377	match	-	-
+coverage/Github649	match	-	-
+coverage/H	match	-	-
+coverage/I	expected_unsupported	-	-	x' read before it is assigned
+coverage/Implied	match	-	-
+coverage/J	match	-	-
+coverage/K	match	-	-
+coverage/L	match	-	-
+coverage/M	match	-	-
+coverage/O	match	-	-
+examples/BlockingQueue/BlockingQueuePoisonApple	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/CoffeeCan/CoffeeCan100Beans	match	-	-
+examples/FiniteMonotonic/MCDistributedReplicatedLog	expected_unsupported	-	-	liveness PROPERTIES under VIEW DropCommonPrefix are not supported: TLC checks them on the graph of views, whose cycles need not be behaviors' (--skip-liveness c
+examples/Huang/Huang	expected_unsupported	-	-	generated code is 91 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)
+examples/Prisoners/Prisoners	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/SDP_Verification/SDP_Attack_New_Solution_Spec/MC	expected_unsupported	-	-	Range of a sequence whose elements have no known range: Rec([("CliIP", I("v1466")), ("CliPort", I("v1468")), ("ClientID", I("v1470")), ("HMAC", I("v1472")), ("M
+examples/SDP_Verification/SDP_Attack_Spec/MC	expected_unsupported	-	-	Range of a sequence whose elements have no known range: Rec([("ClientID", I("v856")), ("HMAC", I("v858")), ("MsgID", C(Str("SPA_AUTH"))), ("SvrIP", I("v860")),
+examples/SingleLaneBridge/MC	match	-	-
+examples/SpanningTree/SpanTree	timeout	-	-	warpspec timed out
+examples/SpanningTree/SpanTreeRandom	expected_unsupported	-	-	generated code is 26 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)
+examples/SpanningTree/SpanTreeTest4Nodes	timeout	-	-	warpspec timed out
+examples/SpanningTree/SpanTreeTest5Nodes	timeout	-	-	TLC timed out
+examples/SpecifyingSystems/CachingMemory/MCWriteThroughCache	expected_unsupported	-	-	generated code is 21 MB, over the 16 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)
+examples/SpecifyingSystems/Liveness/LiveHourClock	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/SpecifyingSystems/Liveness/MCLiveInternalMemory	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/SpecifyingSystems/Liveness/MCLiveWriteThroughCache	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/SpecifyingSystems/TLC/ABCorrectness	match	-	-
+examples/SpecifyingSystems/TLC/MCAlternatingBit	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/YoYo/MCYoYoNoPruning	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/aba-asyn-byz/aba_asyn_byz	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/acp/ACP_NB_TLC	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/acp/ACP_NB_WRONG_TLC	match	-	-
+examples/acp/ACP_SB_TLC	match	-	-
+examples/allocator/SchedulingAllocator	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/allocator/SimpleAllocator	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/bcastByz/bcastByz	match	-	-	needs CommunityModules on TLC's classpath
+examples/bcastFolklore/bcastFolklore	expected_unsupported	-	-	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a
+examples/braf/BufferedRandomAccessFile	expected_unsupported	-	-	POSTCONDITION Postcondition is not supported
+examples/cf1s-folklore/cf1s_folklore	expected_unsupported	-	-	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a
+examples/detector_chan96/EnvironmentController	expected_unsupported	-	-	inTransit: cannot enumerate the infinite set Int
+examples/ewd687a/MCEWD687a	match	-	-
+examples/ewd840/EWD840	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/ewd840/SyncTerminationDetection	match	-	-
+examples/ewd998/AsyncTerminationDetection	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/ewd998/EWD998	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/ewd998/EWD998Chan	expected_unsupported	-	-	Error: Encoding overflow computing a successor with action SendMsg: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.
+examples/ewd998/EWD998ChanID	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+examples/locks_auxiliary_vars/Lock	match	-	-
+examples/locks_auxiliary_vars/LockHS	match	-	-
+examples/locks_auxiliary_vars/Peterson	match	-	-
+examples/nbacg_guer01/nbacg_guer01	match	-	-
+gh1134/MCa	match	-	-
+gh1134/MCb	match	-	-
+gh1134/MCc	match	-	-
+gh1134/MCd	expected_unsupported	-	-	prop_SingleUserP3: initial predicate: evaluation error: 3 outside the domain (--skip-liveness checks safety only)
+gh1134/MCe	match	-	-
+gh1134/MCf	expected_unsupported	-	-	prop_SingleUserAll3: initial predicate: evaluation error: 3 outside the domain (--skip-liveness checks safety only)
+pcal/Bakery	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/CBakery	match	-	-
+pcal/CDiningPhilosophers	match	-	-
+pcal/DetlefSpec	match	-	-
+pcal/DetlefTest	match	-	-
+pcal/Detlefs	expected_unsupported	-	-	stack[p1]: SYMMETRY over a sequence wider than a word whose elements it permutes is not supported
+pcal/Dijkstra1	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/DiningPhilosophers	match	-	-
+pcal/Euclid	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/Euclid3	expected_unsupported	-	-	PrintT with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)
+pcal/EvenOdd	mismatch	exit=1 stop=runner:unsupported	-	warpspec stops at its runner on the cfg's _POSSIBLE predicates (exit 1) where TLC answers
+pcal/FairSeq	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/FastMutex	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/FastMutex2	match	-	-
+pcal/FastMutex3	match	-	-
+pcal/FastMutexWithGoto	match	-	-
+pcal/FastMutexWithGoto2	match	-	-
+pcal/Fischer	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/Github136	match	-	-
+pcal/Github1524	match	-	-
+pcal/Github776	expected_unsupported	-	-	Error: Encoding overflow computing a successor with action step2: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed.
+pcal/MacroQuicksort	expected_unsupported	-	-	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
+pcal/MacroRealQuicksort	expected_unsupported	-	-	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
+pcal/MergeSort	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/PcalPaxos	match	-	-
+pcal/Peterson	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/Quicksort	expected_unsupported	-	-	a..b with runtime bounds whose ranges are unknown
+pcal/Quicksort2Procs	expected_unsupported	-	-	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
+pcal/QuicksortMacro	expected_unsupported	-	-	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
+pcal/RAB	match	-	-
+pcal/RealQuicksort	expected_unsupported	-	-	function set over a runtime domain with many values
+pcal/RealQuicksort2	expected_unsupported	-	-	function set over a runtime domain with many values
+pcal/SBB	expected_unsupported	-	-	expected a set, got "Modify"
+pcal/SemaphoreMutex	expected_unsupported	-	-	POSTCONDITION PossibleCounts is not supported
+pcal/StarkMutex	match	-	-
+pcal/SyncCons	expected_unsupported	-	-	no `value \in S` or `value \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: value[_]: Init gives it values of differ
+pcal/TreeBarrier	match	-	-
+pcal/ULEuclid	match	-	-
+pcal/ULEvenOdd	expected_unsupported	-	-	PrintT with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)
+pcal/ULQuicksortMacro	expected_unsupported	-	-	fairness 0 (WF): ENABLED <<A>>_v: a liveness atom ranges over a sparse set (--skip-liveness checks safety only)
+qlearning/Counter	match	-	-	needs CommunityModules on TLC's classpath; both fail its ASSUME
+simulation/BasicMultiTrace/MC	match	-	-
+simulation/BasicMultiTrace/MCActionProp	match	-	-
+simulation/BasicMultiTrace/MCActionPropBadEval	match	-	-
+simulation/BasicMultiTrace/MCBadInvInitState	match	-	-
+simulation/BasicMultiTrace/MCBadInvNonInitState	match	-	-
+simulation/BasicMultiTrace/MCInv	match	-	-
+simulation/BasicMultiTrace/MCInvInitState	match	-	-
+simulation/BasicMultiTrace/MCLivenessProp	match	-	-
+simulation/BasicMultiTrace/MCUnderspecInit	expected_unsupported	-	-	no `depth \in S` or `depth \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: depth: Init gives it no value
+simulation/BasicMultiTrace/MCUnderspecNext	match	-	-
+simulation/BasicMultiTrace/MCWithActionConstraint	match	-	-
+simulation/BasicMultiTrace/MCWithConstraint	match	-	-
+simulation/BenchmarkSpec/MCInv	match	-	-
+simulation/Example1	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+simulation/Example2	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+simulation/NQSpec/MC	expected_unsupported	-	-	after: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Set([]))): only integer registers are supported
+suite/etest1	match	-	-
+suite/etest10	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "a" compared with the members of Int
+suite/etest11	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: 1 compared with the members of Str
+suite/etest12	timeout	-	-	warpspec timed out
+suite/etest13	timeout	-	-	warpspec timed out
+suite/etest14	match	-	-
+suite/etest15	match	-	-
+suite/etest16	match	-	-
+suite/etest2	match	-	-
+suite/etest3	match	-	-
+suite/etest4	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply ModelValue to 1
+suite/etest5	match	-	-
+suite/etest6	expected_unsupported	-	-	x' read before it is assigned
+suite/etest7	expected_unsupported	-	-	the cfg substitutes Foo, which is not a constant, for the constant C, which TLC refuses ("substitutes constant C with non-constant Foo")
+suite/etest8	match	-	-
+suite/etest9	expected_unsupported	-	-	x: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "a" compared with the members of Nat
+suite/test	match	-	-
+suite/test1	match	-	-
+suite/test10	expected_unsupported	-	-	invariant Inv: cannot enumerate the infinite set Int
+suite/test11	expected_unsupported	-	-	invariant Inv: cannot enumerate the infinite set Int
+suite/test12	expected_unsupported	-	-	invariant Inv: cannot enumerate the infinite set Int
+suite/test13	expected_unsupported	-	-	invariant Inv: cannot enumerate the infinite set Int
+suite/test14	match	-	-
+suite/test15	match	-	-
+suite/test16	match	-	-
+suite/test17	expected_unsupported	-	-	cannot enumerate the infinite set Nat
+suite/test18	match	-	-
+suite/test19	match	-	-
+suite/test2	match	-	-
+suite/test20	expected_unsupported	-	-	invariant Inv: temporal operator inside an action
+suite/test201	match	-	-
+suite/test201a	match	-	-
+suite/test202	match	-	-
+suite/test203	match	-	-
+suite/test203a	match	-	-
+suite/test204	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 174, col 8 to line 174, col 18 of module test204 (unsupported operator \in on [C(Int(1)), C(Set([I
+suite/test205	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 10, col 8 to line 10, col 30 of module test205 (unsupported operator F!- on [C(Int(4)), C(Int(6))]
+suite/test206	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 29, col 8 to line 29, col 24 of module test206 (unsupported operator Foo!: on [C(Int(5))]), and TL
+suite/test206a	match	-	-
+suite/test207	match	-	-
+suite/test208	match	-	-
+suite/test209	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 11, col 8 to line 11, col 32 of module test209 (unsupported operator F!3 on [C(Int(2))]), and TLC
+suite/test21	match	-	-
+suite/test210	match	-	-
+suite/test212	match	-	-
+suite/test213	match	-	-
+suite/test214	match	-	-
+suite/test215	match	-	-
+suite/test216	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 53, col 8 to line 53, col 18 of module test216 (unknown name Thm2!1), and TLC checks every ASSUME
+suite/test217	match	-	-
+suite/test219	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 15, col 8 to line 15, col 18 of module test219 (unknown name J!Thm2!lab3), and TLC checks every AS
+suite/test219a	match	-	-
+suite/test22	match	-	-
+suite/test220	match	-	-
+suite/test23	match	-	-
+suite/test23bis	match	-	-
+suite/test24	expected_unsupported	-	-	equality on a set literal whose runtime elements have no known range
+suite/test25	match	-	-
+suite/test26	match	-	-
+suite/test27	match	-	-
+suite/test28	match	-	-
+suite/test29	match	-	-
+suite/test3	expected_unsupported	-	-	invariant Inv: cannot enumerate the infinite set Nat
+suite/test30	expected_unsupported	-	-	CONSTANT ++: an entry for ++, which is not a plain name, is not supported
+suite/test30-true	match	-	-
+suite/test31	match	-	-
+suite/test32	expected_unsupported	-	-	temporal formula outside SPECIFICATION: BoxAction(Bin("#", Ident("x"), Ident("x")), Tuple([Ident("x"), Ident("y")]))
+suite/test33	match	-	-
+suite/test34	match	-	-
+suite/test35	match	-	-
+suite/test36	match	-	-
+suite/test37	match	-	-
+suite/test38	match	-	-
+suite/test39	match	-	-
+suite/test4	expected_unsupported	-	-	no `z \in S` or `z \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: z: Init gives it a set with no finite listing
+suite/test40	match	-	-
+suite/test41	match	-	-
+suite/test42	match	-	-
+suite/test43	match	-	-
+suite/test44	expected_unsupported	-	-	invariant Inv: expected a set, got 1
+suite/test45	expected_unsupported	-	-	invariant Inv: f!app: calls nest past 4096; RECURSIVE over a runtime value with too many cases does not unroll at generation time
+suite/test46	expected_unsupported	-	-	SUBSET of X(Product([Set(Univ { list: [Rec([("idx", Int(1)), ("proc", Model("p1"))]), Rec([("idx", Int(1)), ("proc", Model("p2"))]), Rec([("idx", Int(2)), ("pro
+suite/test47	match	-	-
+suite/test48	expected_unsupported	-	-	integer operator ^ on runtime values
+suite/test49	expected_unsupported	-	-	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")
+suite/test49a	expected_unsupported	-	-	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")
+suite/test49b	match	-	-
+suite/test49c	match	-	-
+suite/test5	expected_unsupported	-	-	invariant Inv: cannot enumerate the infinite set Nat
+suite/test50	match	-	-
+suite/test51	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 98, col 3 to line 384, col 43 of module test51 (expected an integer, got C(Str("a"))), and TLC che
+suite/test52	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 22, col 3 to line 30, col 34 of module test52 (expected an integer, got C(Set([Set([Str("b")]), Se
+suite/test53	expected_unsupported	-	-	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")
+suite/test54	expected_unsupported	-	-	expected an integer for Int { lo: Some(0), hi: Some(31), lo_e: Inferred { leaf: "x", reopen: false }, hi_e: Inferred { leaf: "x", reopen: false } }, got B("v4")
+suite/test55	match	-	-
+suite/test56	match	-	-
+suite/test57	match	-	-
+suite/test58	match	-	-
+suite/test59	expected_unsupported	-	-	unknown name M!xplus1
+suite/test6	match	-	-
+suite/test60	expected_unsupported	-	-	unsupported: the generator cannot evaluate the ASSUME at line 9, col 8 to line 9, col 24 of module test60 (Len of a non-sequence), and TLC checks every ASSUME b
+suite/test61	expected_unsupported	-	-	SPECIFICATION has no [][Next]_vars
+suite/test62	match	-	-
+suite/test63	expected_unsupported	-	-	temporal operator inside an action
+suite/test63a	match	-	-
+suite/test64	match	-	-
+suite/test64a	match	-	-
+suite/test65	match	-	-
+suite/test65a	match	-	-
+suite/test7	match	-	-
+suite/test8	expected_unsupported	-	-	invariant Inv: cannot enumerate the infinite set Int
+suite/test9	expected_unsupported	-	-	invariant Inv: cannot enumerate the infinite set Int
+suite/test99	match	-	-
+suite/test999	expected_unsupported	-	-	CONSTANT ++: an entry for ++, which is not a plain name, is not supported
+suite/testa	match	-	-
+suite/testfoo	match	-	-
+symmetry/April20aMC	match	-	-
+symmetry/April20bMC	match	-	-
+symmetry/April21MC	match	-	-
+symmetry/April22MC	mismatch	exit=0 distinct=1 generated=4 depth=1	-	unconfirmed: TLC finds a liveness violation under SYMMETRY that warpspec does not; TLC documents liveness under SYMMETRY as possibly unsound
+symmetry/April25MC	match	-	-
+symmetry/April29MC	match	-	-
+symmetry/April29dMC	mismatch	exit=0 distinct=2 generated=5 depth=2	-	unconfirmed: TLC finds a liveness violation under SYMMETRY that warpspec does not; TLC documents liveness under SYMMETRY as possibly unsound
+symmetry/ChooseTableauSymmetryMC	match	-	-
+symmetry/ChooseTableauSymmetryMCa	match	-	-
+symmetry/ErrorTraceConstructionMC	match	-	-
+symmetry/LongMC	match	-	-
+symmetry/LongMCa	match	-	-
+symmetry/MC	match	-	-
+symmetry/MCa	match	-	-
+symmetry/May09MC	match	-	-
+symmetry/May09dMC	mismatch	exit=0 distinct=6 generated=8 depth=6	-	unconfirmed: TLC finds a liveness violation under SYMMETRY that warpspec does not; TLC documents liveness under SYMMETRY as possibly unsound
+symmetry/NQ/MC	tlc_bug:symmetry_liveness	exit=0 distinct=363 generated=1049 depth=12	exit=13 distinct=363 generated=1049 depth=12	TLC bug (SYMMETRY liveness): TLC finds a spurious liveness violation under SYMMETRY; without SYMMETRY both TLC and warpspec pass (631 distinct)
+symmetry/NQ/MCa	match	-	-
+symmetry/NoSymmetryLivenessTableauMC	match	-	-
+symmetry/OneBitMutex/OneBitMutexMC	match	-	-
+symmetry/OneBitMutex/OneBitMutexNoSymmetryMC	expected_unsupported	-	-	POSTCONDITION PostCondition is not supported
+symmetry/SymmetryLivenessTableauMC	match	-	-
+symmetry/TableauSymmetryMC	match	-	-
+symmetry/TwoPhaseCommit/MC	match	-	-
+symmetry/UnsymmetricMCA	match	-	-
+symmetry/UnsymmetricMCB	mismatch	exit=13 distinct=2 generated=5 depth=2	-	unconfirmed: warpspec finds a liveness violation under a SYMMETRY that is not a symmetry, where TLC passes
+testinvalidinvariant	match	-	-	both reject the invariant that is not a state predicate (76)

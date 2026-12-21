@@ -17,7 +17,11 @@ Each CI audit shard runs two tests at a time by default to limit concurrent
 compiler memory use. Pass `-- --test-threads=N` to `scripts/ci_tests.py run`
 to override this limit.
 Follow [Release records](../xtask/README.md#release-records) to collect the suite
-outputs and separate direct PTX, NVRTC and Metal measurements. Compare both CPU modes with the previous stable release. Schema 2 requires the complete suite inventories.
+outputs and separate direct PTX, NVRTC and Metal measurements. Compare the corpus with the previous stable release under the default backend, `--cpu-backend jit`, `--cpu` and `--cpu --cpu-backend jit`; each run records the backend it requested and the one it answered on. In the TLC suite, a known-wrong TLC answer for a documented TLC soundness bug fails the record; in the corpus, a candidate that disagrees with TLC's recorded success fails it even where the previous release gave the same answer. Schema 3 requires the complete suite inventories.
+
+Only a baseline from before 0.5 can report both a GPU and a CPU engine or stop at exit 1 with `usage` or `runner` without a reason. The record keeps the old version and any CPU engine that the GPU report echoed. These stops supply no verified evidence. The text stop `init_encoding` corresponds to JSON kind `generation` with reason `init_encoding`.
+
+A runner fault fails verification on either side, regardless of version. For a corrected TLC violation, the suite record must include the concrete counterexample. The release check compares the failure and the full path with the independently established witness, not only the exit code and counts.
 
 On a fresh checkout, fetch the pinned test inputs. Then use the
 [audit runner](../xtask/README.md#run-soundness-audit-shards) locally or in the cloud:

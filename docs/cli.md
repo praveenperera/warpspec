@@ -233,6 +233,8 @@ warpspec tlc -tool -userFile prints.txt MySpec
 warpspec tlc -help
 ```
 
+Set `WARPSPEC_TLC_STOP_TAG=1` to also write the stop reason or kind and message to standard error when a check stops with exit 1. This leaves the TLC transcript unchanged. The prefix is the JSON error reason when present, otherwise the error kind. An internal failure prints `fault:` (JSON kind `runner`, reason `fault`). A value outside the compiled encoding prints `encoding_overflow:` (JSON kind `encoding_overflow`).
+
 Use `--cpu-backend auto|interp|jit|rustc` to select the CPU backend. In plain text and `-tool` output, the interpreter counts the new states found from each expanded state. The outdegree summary (2268) includes zero counts and groups counts of 31 or more at 31. Compiled searches omit this summary.
 
 The state-level warning (2255) names each configured property once. A temporal property can include a state predicate without this warning. A stuttering counterexample can carry a warning (2257) after its last state. Use `-nowarning` to suppress both warnings.
@@ -386,6 +388,8 @@ Use `--cpu --cpu-backend interp` for records with field names that are not TLC i
 If a JSON record introduces several new field names during the search, the compiled backends can stop with exit 1 because the field order depends on the search. The interpreter keeps the order that it observed in each state or register.
 
 `Print` and `PrintT` normalize copies of records and functions. A print can fail if TLC cannot sort the keys of a function. Printing leaves the original function in its previous order for a later `ToString` call. A single key needs no comparison, so a record used as the only key keeps its field order.
+
+Counterexample traces print a function on string keys as a record only if every key is a valid name. For example, a function with keys `"a"` and `"$x"` prints as `("a" :> 1 @@ "$x" :> 2)`.
 
 In a `POSTCONDITION`, `PrintT` orders fields in `CounterExample` and `TLCGet("stats")` by the order in which TLC first saw each name. For example, an action normally prints `name` before `location`. A spec that mentions `location` first can reverse that order. For a completed breadth-first search, the default statistics order is `worker`, `duration`, `generated`, `diameter`, `distinct`, `initial`, `queue`. Calling `ToString` on a fresh record preserves the order in which TLC built it.
 

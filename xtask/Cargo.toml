@@ -34,4 +34,5 @@ toml = "1"
 # GitHub workflow structure checks (verify workflows)
 yaml-rust2 = { version = "0.13", default-features = false }
 url = "2"
+uuid = { version = "1", default-features = false, features = ["v4"] }
 zip = { version = "2.4", default-features = false, features = ["deflate-flate2", "flate2"] }

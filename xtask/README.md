@@ -41,7 +41,7 @@ Run these commands from the checkout root.
 | Command | Result |
 | --- | --- |
 | `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
-| `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. Use `--cpu` for a CPU run. |
+| `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. A documented TLC soundness bug (`soundResult` in the manifest) must report its sound verdict and TLC's counts; TLC's known-wrong verdict fails. Use `--cpu` for a CPU run. |
 | `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
 | `cargo xtask check-arch` | Check the compiler's layering: forbidden and required crate dependencies, retired modules, compiled backends that walk slots themselves, and legacy staging mechanisms in `crates/gen/src`. The rules live in `xtask/src/arch.rs`. |
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
@@ -181,7 +181,7 @@ The class is `expected_unsupported` for an exit 1 refusal at generation
 limit (`stopped:recount_limit`) with more than one thread. Other classes are
 `mismatch` for a difference, `timeout` (`--timeout`
 seconds, 120 by default, for either checker), or a `harness_error` when either report is
-missing or malformed, as when the JVM cannot load TLC, so there is no verdict. The summary
+missing or malformed, or the runner reports a fault. A fault cannot become an expected refusal or a recorded mismatch. The summary
 counts the compared models as matches plus mismatches, with refusals, timeouts, harness
 errors and skipped models (cfgs with no spec, models `--only` leaves out) apart.
 By default, two models run at once (`--jobs 2`). Both checkers use one worker
@@ -202,16 +202,24 @@ anything the suite fails when that pin, the `TLAPLUS_REV` xtask is built with, a
 tlaplus/tlaplus git checkout; `tla2tools.jar`'s manifest `X-Git-Revision` is required to
 match `TLAPLUS_REV` lazily whenever TLC is needed), and, on a run without `--only`, when the suite has models the baseline lacks or the baseline
 lists models the suite lacks. It writes `results/tlc-suite/tlc-suite.tsv` (model, class,
-both exits, both distinct, generated and depth counts, detail) and exits nonzero on a
-regression against the baseline: any harness error, a mismatch the baseline does not list,
-a baseline match that is now anything else (a timeout or a refusal included), or a baseline
-mismatch that now times out, which leaves it unresolved rather than fixed. Each failure
-stands until the baseline row is edited to record it. A baseline that lists a model twice
-is refused. `--update-baseline` rewrites the baseline from the run and pins it to
-`TLAPLUS_REV`, keeping each model's note and, where the model now times out, its earlier
-finished class, so a slow run never records a timeout over a verdict; it refuses a run with
-a harness error, and only a full run can move the pin.
-`results/tlc-suite/README.md` gives the counts and what each mismatch is.
+both exits, both distinct, generated and depth counts, detail, timings and the witness for a corrected violation).
+
+Each baseline row is `model`, `class`, `answer`, `tlc` and `note`. A `mismatch` records
+warpspec's answer (`exit=N` and any `stop=KIND[:REASON]`, which must match the run's stop or its absence exactly, `distinct=N`, `generated=N`, `depth=N`), and a
+`tlc_bug:<bug>` row, required for every TLC soundness bug `docs/tlc-compatibility.md`
+documents in the suite and allowed for no other model, records the sound answer and TLC's
+known-wrong one. A corrected violation requires `witness=<JSON>` with the specific failure and its concrete counterexample. The suite and release record compare the parsed states, actions and any loop closure with this independent reference. The run exits nonzero on a regression against the baseline: any harness
+error, a mismatch the baseline does not list, a baseline match that is now anything else (a
+timeout or a refusal included), a baseline mismatch that now times out or gives another wrong
+answer, and for a TLC bug, TLC's known-wrong answer (even though the comparison classes it a
+match), any other wrong answer, a refusal, a timeout, or TLC no longer giving its recorded
+answer. Each failure stands until the baseline row is edited to record it. A baseline that
+lists a model twice is refused. `--update-baseline` rewrites the baseline from the run and
+pins it to `TLAPLUS_REV`, keeping each model's note and, where the model now times out, its
+earlier finished class, so a slow run never records a timeout over a verdict; it never
+rewrites a `tlc_bug` row, refuses a run with a harness error or one that fails a TLC bug,
+and only a full run can move the pin. `results/tlc-suite/README.md` gives the counts and
+what each mismatch and TLC bug is.
 
 ## Conformance suites
 
@@ -263,6 +271,8 @@ the gitignored `third_party/suites/` (shallow and sparse) and turned into models
 the first two. `--only` takes substrings of model names.
 
 ## Differential fuzzing against TLC
+
+The fuzz tools set `WARPSPEC_TLC_STOP_TAG=1` for `warpspec tlc` so that the stop tag on standard error identifies a refusal even when the model prints similar text. The `fault` tag signals a tool failure, never a refusal. Both encoding limits and invariant overflows use `encoding_overflow`.
 
 `cargo xtask fuzz` runs FuzzTLA campaigns with warpspec as its generic checker (`setup`,
 `init`, `run`, `report`, `extract`, `recheck`, `adapter`). `cargo xtask fuzz diff` needs no
@@ -436,6 +446,8 @@ Run `cargo fetch-corpus` to fetch the pinned Examples checkout and its
 submodules. Install Java, `tla2tools.jar`, `CommunityModules-deps.jar` and the GitHub CLI. Use a new input directory for each commit. Run long jobs and
 all GPU checks through the hardware queue.
 
+`cargo xtask submit gpu` generates a random UUID on the submitting host. The job specification and log filenames use the first eight digits of that ID.
+
 Collect these inputs in `$inputs` on the candidate commit.
 
 - `metadata.json` contains `tlc_version` and `workflows`. Each workflow object has
@@ -492,8 +504,13 @@ The collector also accepts older campaigns that have no seed.
 
 The collector checks the exact test list of each audit shard. It builds the previous
 stable release and candidate from Git archives and runs every exhaustive Examples model
-with the default cold backend and with JIT. Allow 120 seconds per invocation.
-The record uses schema 2. It contains `version` without a leading v, `commit_sha`,
+in four configurations: `default` (no backend flags, cold), `jit` (`--cpu-backend jit`),
+`cpu` (`--cpu`, cold) and `cpu_jit` (`--cpu --cpu-backend jit`). Allow 120 seconds per
+invocation. `--run corpus` saves the capture as `corpus.json` and `--reuse-corpus` reads it
+back, holding a reused capture to the same checks as a fresh one and reporting every
+invalid run at once. With `tools/tla2tools.jar` present, each counterexample is replayed
+through TLC as `verify validate-traces` does.
+The record uses schema 3. It contains `version` without a leading v, `commit_sha`,
 `created_at_utc`, `schema_version`, `tlc_version`, `workflows`, `hardware_checks`,
 `soundness_audit`, `summaries` and `archives`. The audit has `total_shards` and
 `shards` with `index` (1 through 18), `platform` (`macos` or `linux`), `commit_sha`, `tests_sha256`, `passed`, `failed`
@@ -513,11 +530,11 @@ rules to the other summary fields.
 
 | Field | Required evidence |
 | --- | --- |
-| `tlc_suite` | `revision` and `models` mapping every pinned baseline model to its TLC suite class. Require at least 324 matches, all previous matches, no new mismatches, no harness errors and no lost matches. A recorded mismatch may remain or improve. |
+| `tlc_suite` | `revision` and `models` mapping every pinned baseline model to its result: `class` and the `tlc` and `warpspec` answers (`exit` and any `stop`, `distinct`, `generated`, `depth` and `witness` for a corrected violation). The class must fit the answers by the suite's own comparison rule: a `match` has the same exit, no stop of warpspec's own (only a spec or cfg rejection at its own exit, 150 or 151) and the same counts, TLC's answer never has a stop, an `expected_unsupported` has warpspec's generation, encoding or replay-limit stop at exit 1, and a record that breaks this does not parse. A model that draws at random records no counts. Each is judged against its baseline record as the suite's gate judges it. Require at least 324 verified answers (TLC's matches and documented TLC bugs' sound answers; never a recorded mismatch, refusal or timeout), all previous matches, no new or changed mismatches, no harness errors, and no known-wrong TLC answer. |
 | `fuzz_diff` | One `summary.json` per family, including random. Retain `template`, `specs`, `passed`, `failures`, `comparisons` and `per_check`. Each check has `mode`, `mandatory`, `threshold`, `outcomes`, `actual_backend`, `matched_backend` and `cache`. Require 100 specs per family, 1,000 comparisons overall, and 25 matches and 25% coverage per runnable check or its stricter threshold. Require 25 backend matches each for BFS (rustc), JIT, forced interpreter and cold auto when selected by the template. Cold auto cannot reuse a cached runner. Only template-defined skips are allowed. |
 | `fuzztla` | Complete stock `AggregateSummary` including every shard. The sibling fields `matrix_run_id` and `matrix_attempt` identify the recorded GitHub run. Require at least two comparisons per shard, 100 overall and 25% coverage of attempted TLC-valid entries. Reject faults, unchecked entries, TLC-valid mismatches and soundness disagreements on rejected inputs. |
 | `cross_product` | The full sorted `tests` list includes all 12 combinations of packed, sparse, interned and nullable values with cold auto, JIT and rustc. |
-| `corpus` | Pinned `examples` and `previous` SHAs, plus `default` and `jit` maps keyed by configuration. Each has `baseline` and `candidate` outcomes of `timeout`, `stopped` or an `answer` object. Compare `verdict`, `exit_code`, `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals) and `trace_sha256` over the violation, trace, lasso and error. Require at least 25 matching answers per backend and no lost or changed answer. A correction is accepted if the candidate alone matches a complete success in `results/examples-oracle.tsv`. A new answer after a timeout or stop must match the recorded TLC success when available. Diagnostic wording is excluded from the digest. |
+| `corpus` | Pinned `examples` and `previous` SHAs, plus `default`, `jit`, `cpu` and `cpu_jit`, each with its `requested` mode and CPU backend and `rows` keyed by configuration. Each row has `baseline` and `candidate` outcomes of `timeout`, `stopped` (with `backend`, `exit_code` and `stop` as `kind` or `kind:reason`) or an `answer` object with `verdict`, `exit_code`, the `backend` it answered on, its `origin` (`check`, `startup` for an error before search, or `init_fault` for Init's own `init_evaluation` error on the interpreter), `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals), `failure_sha256` over the violation and error identity, `witness` (`none`, or a `trace` digest with TLC's replay `confirmed`, `refuted` or `unavailable`) and `prints_sha256` over everything the run printed, in order: the search's prints, then the POSTCONDITIONs' (a report before 0.5 keeps the POSTCONDITIONs' only in `postcondition.printed`, a later one also ends `prints` with them, so both hash the same sequence). A run on a backend its configuration does not request fails, except Init's own fault on the interpreter, which runs any model the compiler declines because Init fails before the first state, and a stop there; only an error settled at startup with no search totals may name no backend. A report before 0.5 names the CPU with no engine on a stop or a startup error, which counts as no backend; an answer the search gave must name its engine. Only exit 1 with `generation`, `capacity`, `encoding_overflow`, `generation:init_encoding`, `recount_limit`, `runner:unsupported` or `runner:unsettled` qualifies as a corpus refusal. Only a baseline before 0.5 can include `legacy` with its `version` and the `cpu_backend` echoed on a GPU run. Such a baseline may also stop at exit 1 with bare `runner` or `usage`. Neither stop counts as evidence. Faults and input rejections fail verification. Where `results/examples-oracle.tsv` records TLC's success, the candidate must give it, even if the previous release gave the same wrong answer; a candidate that stops after the previous release gave TLC's answer fails (a narrow stop may replace a wrong answer, and is not evidence), a timeout after any previous answer fails, and where both releases gave TLC's answer the prints, failure and witness must hold. Without an oracle the candidate may only repeat an answer the previous release gave, or replace a counterexample TLC refuted with a narrow refusal or the same answer with a confirmed counterexample (after a previous timeout or stop, any answer is allowed), and it is never evidence. A different counterexample passes only when TLC confirms both; a refuted one always fails. Require at least 25 answers verified against TLC per configuration. Diagnostic wording is excluded from the digests. |
 
 Every fuzz tally includes `attempted`, `compared`, `matched`, `mismatched`, `refused`,
 `unsupported`, `timed_out`, `no_reference` and `skipped`. The verifier recomputes

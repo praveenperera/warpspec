@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
+use uuid::{Uuid, Version};
 
 /// Variables the commands read, cleared so the caller's environment can't leak into a test
 const ENV_INPUTS: [&str; 19] = [
@@ -39,8 +40,10 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
+        // the shell reports the physical working directory even if the temp root is a symlink
+        let temp = std::env::temp_dir().canonicalize().expect("temp root");
         let sandbox = Self {
-            dir: TempDir::new().expect("temp dir"),
+            dir: TempDir::new_in(temp).expect("temp dir"),
         };
         fs::create_dir_all(sandbox.bin()).expect("bin dir");
         fs::create_dir_all(sandbox.root()).expect("root dir");
@@ -513,7 +516,9 @@ fn submit_gpu_writes_the_job_spec_and_submits_it() {
         ["resource", "job", "submit", "--job-id", args[4].as_str()]
     );
     let id = &args[4];
-    assert_eq!(id.len(), 36, "uuid {id}");
+    let uuid = Uuid::parse_str(id).unwrap();
+    assert_eq!(uuid.get_version(), Some(Version::Random));
+    assert_eq!(uuid.to_string(), *id);
     let jobs = sb.root().join("jobs");
     let spec_path = jobs.join(format!("lm big-{}.json", &id[..8]));
     let log = jobs.join(format!("lm big-{}.log", &id[..8]));
