@@ -12,7 +12,8 @@ use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim::{
     BfsExit, Check, Discovery, ExitClaim, ExpansionExit, ExpansionFault, InitExit, InitFault,
-    InitialCheck, Predicate, Request as ClaimRequest, SearchExit, SuccessorCheck,
+    InitialCheck, Predicate, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
+    SuccessorCheck,
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
@@ -90,7 +91,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         checkpoint,
         checkpoint_interval,
         recover,
-        unsafe_symmetry_liveness,
         trace_limit,
         dump_dot,
         dump_states,
@@ -113,7 +113,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         (checkpoint.is_some(), "--checkpoint"),
         (recover.is_some(), "--recover"),
         (checkpoint_interval.is_some(), "--checkpoint-interval"),
-        (*unsafe_symmetry_liveness, "--unsafe-symmetry-liveness"),
         (trace_limit.is_some(), "--trace-limit"),
         (dump_dot.is_some(), "--dump-dot"),
         (dump_states.is_some(), "--dump-states"),
@@ -163,7 +162,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     let bounded = r.options.slots.is_some() || r.options.workers > 1;
     let cache = match crate::cache::Store::for_check(&r, &pinned) {
         Ok(cache) => cache,
-        Err(e) => return output.show(Err(Stop::Unsupported(e.to_string())), startup_prints),
+        Err(e) => return output.show(Err(Stop::Fault(e.to_string())), startup_prints),
     };
     let run = interp::startup(
         &r.spec,
@@ -239,6 +238,11 @@ fn interpret(
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
+enum Retry {
+    Unsupported(String),
+    Limit(String),
+}
+
 enum Policy {
     PreferJit,
     Require(Engine),
@@ -252,13 +256,33 @@ impl Policy {
     fn decline(
         &self,
         ready: ReadyRun<'_, Recorded>,
-        reason: Stop,
+        reason: Retry,
         output: &mut report::Output,
     ) -> Result<report::Completion, Stop> {
+        let reason = match reason {
+            Retry::Unsupported(why) => Stop::Unsupported(why),
+            Retry::Limit(why) => Stop::Limit(why),
+        };
         if self.permits_fallback() {
             return interpret(ready, Some(reason.message().into_owned()), output);
         }
         Err(reason)
+    }
+}
+
+pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
+    match error {
+        LowerError::Declined(reason) => Ok(reason),
+        LowerError::Internal(message) => Err(Stop::Fault(format!("compiler defect: {message}"))),
+    }
+}
+
+fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
+    let why = format!("the {} runner stopped: {reason:?}", engine.name());
+    match reason {
+        ClaimStop::Internal { message } => Err(Stop::Fault(message.as_str().into())),
+        ClaimStop::Refusal { .. } => Ok(Retry::Unsupported(why)),
+        ClaimStop::Capacity { .. } | ClaimStop::Encoding { .. } => Ok(Retry::Limit(why)),
     }
 }
 
@@ -276,7 +300,7 @@ fn execute(
         Cpu::Jit => Policy::Require(Engine::Jit),
         Cpu::Rustc => Policy::Require(Engine::Rustc),
     };
-    let fallback = |ready, why, output| policy.decline(ready, Stop::Unsupported(why), output);
+    let fallback = |ready, why, output| policy.decline(ready, Retry::Unsupported(why), output);
     if bounded {
         return fallback(ready, BOUNDED_REASON.into(), output);
     }
@@ -294,33 +318,32 @@ fn execute(
     };
     let package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
-        // no state exists for a runner; let the original Init walk report its exact fault
-        Err(LowerError::Declined(DeclineReason::InitialEvaluation)) => {
-            return interpret(ready, None, output);
-        }
-        Err(LowerError::Declined(DeclineReason::Encoding { name, limit })) => {
-            return Ok(report::Completion::Encoding { name, limit });
-        }
-        Err(LowerError::Declined(d @ DeclineReason::Budget { limit, .. })) => {
-            let stop = Stop::Limit(d.to_string());
-            return match limit {
-                GenerationLimit::Automatic(_) => policy.decline(ready, stop, output),
-                GenerationLimit::Requested(_) => Err(stop),
-            };
-        }
-        Err(LowerError::Declined(DeclineReason::ResourceLimit { stop, .. }))
-            if !policy.permits_fallback() =>
-        {
-            return Err(Stop::Limit(stop.to_string()));
-        }
-        Err(LowerError::Declined(d)) => return fallback(ready, d.to_string(), output),
-        Err(LowerError::Internal(e)) => {
-            return Err(Stop::Unsupported(format!("compiler defect: {e}")));
-        }
+        Err(error) => match lower_decline(error)? {
+            // no state exists for a runner; let the original Init walk report its exact fault
+            DeclineReason::InitialEvaluation => {
+                return interpret(ready, None, output);
+            }
+            DeclineReason::Encoding { name, limit } => {
+                return Ok(report::Completion::Encoding { name, limit });
+            }
+            d @ DeclineReason::Budget { limit, .. } => {
+                let why = d.to_string();
+                return match limit {
+                    GenerationLimit::Automatic(_) => {
+                        policy.decline(ready, Retry::Limit(why), output)
+                    }
+                    GenerationLimit::Requested(_) => Err(Stop::Limit(why)),
+                };
+            }
+            DeclineReason::ResourceLimit { stop, .. } if !policy.permits_fallback() => {
+                return Err(Stop::Limit(stop.to_string()));
+            }
+            d => return fallback(ready, d.to_string(), output),
+        },
     };
     let model = package
         .lir()
-        .ok_or_else(|| Stop::Unsupported("probe in verdict search".into()))?;
+        .ok_or_else(|| Stop::Fault("probe in verdict search".into()))?;
     let layout = package.layout();
     if model.meta.view
         || model.meta.init.is_empty()
@@ -331,7 +354,7 @@ fn execute(
     }
     let bound = ready
         .bind_input(&input)
-        .ok_or_else(|| Stop::Unsupported("the compiler input is not this run's".into()))?;
+        .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
     let request = ready.packed_request(&bound, &package)?;
     let engine = match policy {
         Policy::PreferJit => Engine::Jit,
@@ -342,14 +365,13 @@ fn execute(
     let exit = match run(engine, &package, &request, cache, keyed.as_ref(), output) {
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return fallback(ready, why, output),
-        Err(Run::Failed(why)) => return Err(Stop::Unsupported(why)),
+        Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
     let (claim, registers, seen_states) = exit.into_parts();
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let why = format!("the {} runner stopped: {:?}", engine.name(), stop.reason);
-        return policy.decline(ready, Stop::Unsupported(why), output);
+        return policy.decline(ready, claim_decline(engine, &stop.reason)?, output);
     }
     if let Some((which, path)) = invariant_overflow(&claim, &package)? {
         if policy.permits_fallback() {
@@ -373,7 +395,7 @@ fn execute(
             CompiledRegisters::Supplied(entries)
         }
         (other, _) => {
-            return Err(Stop::Unsupported(format!(
+            return Err(Stop::Fault(format!(
                 "the {} runner changed registers it may not: {other:?}",
                 engine.name()
             )));
@@ -387,10 +409,10 @@ fn execute(
                 .iter()
                 .map(|s| package.decode(tree, s))
                 .collect::<Result<_, _>>()
-                .map_err(|e| Stop::Unsupported(format!("decode the seen states: {e}")))?,
+                .map_err(|e| Stop::Fault(format!("decode the seen states: {e}")))?,
         ),
         (None, other) => {
-            return Err(Stop::Unsupported(format!(
+            return Err(Stop::Fault(format!(
                 "the {} runner kept no seen states: {other:?}",
                 engine.name()
             )));
@@ -402,11 +424,40 @@ fn execute(
 }
 
 /// Why a compiled runner gave no exit
-enum Run {
+pub(crate) enum Run {
     /// Refused before any of the model's code ran, which the interpreter may answer instead
     Declined(String),
     /// The runner ran and failed, or gave evidence that cannot be admitted
     Failed(String),
+}
+
+impl From<JitError> for Run {
+    fn from(e: JitError) -> Self {
+        use crate::runner::native::Refusal;
+        match e {
+            JitError::Lowering(_) | JitError::Refused(Refusal::Width(_)) => {
+                Self::Declined(e.to_string())
+            }
+            JitError::Host(_)
+            | JitError::Compile(_)
+            | JitError::Probe
+            | JitError::Target(_)
+            | JitError::Refused(
+                Refusal::Request(_) | Refusal::Model { .. } | Refusal::Words { .. },
+            ) => Self::Failed(e.to_string()),
+        }
+    }
+}
+
+impl From<rustc::Refused> for Run {
+    fn from(e: rustc::Refused) -> Self {
+        match e {
+            rustc::Refused::Emit(_) => Self::Declined(e.to_string()),
+            rustc::Refused::Probe | rustc::Refused::Target(_) | rustc::Refused::Request(_) => {
+                Self::Failed(e.to_string())
+            }
+        }
+    }
 }
 
 /// The exit of `engine`'s run of `package` for `request`, decoded and bound to the request,
@@ -427,10 +478,7 @@ fn run(
                 used = Some(code);
                 Some(artifact)
             };
-            let jit = JitRun::with_image(package, request, image).map_err(|e| match e {
-                JitError::Host(_) => Run::Failed(format!("the JIT runner failed: {e}")),
-                _ => Run::Declined(e.to_string()),
-            })?;
+            let jit = JitRun::with_image(package, request, image).map_err(Run::from)?;
             output.start(Path::Compiled(engine));
             let exit = jit
                 .search()
@@ -439,8 +487,7 @@ fn run(
             Ok(exit)
         }
         Engine::Rustc => {
-            let source =
-                rustc::prepare(package, request).map_err(|e| Run::Declined(e.to_string()))?;
+            let source = rustc::prepare(package, request).map_err(Run::from)?;
             output.start(Path::Compiled(engine));
             let failed =
                 |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));
@@ -475,7 +522,7 @@ fn invariant_overflow<'c>(
     claim: &'c ExitClaim,
     package: &CompiledPackage,
 ) -> Result<Option<(&'c Check, report::OverflowPath<'c>)>, Stop> {
-    let broken = || Stop::Unsupported("a malformed encoding overflow claim".into());
+    let broken = || Stop::Fault("a malformed encoding overflow claim".into());
     match claim.outcome() {
         SearchExit::Bfs(BfsExit::InitFailure(InitExit {
             failure:
@@ -564,7 +611,7 @@ fn invariant_overflow<'c>(
 /// The compiled search's counts where its claim stopped
 fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
     let ClosingTotals::Bfs(t) = claim.unverified_totals() else {
-        return Err(Stop::Unsupported(
+        return Err(Stop::Fault(
             "an encoding overflow claim without totals".into(),
         ));
     };

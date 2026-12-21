@@ -984,6 +984,13 @@ pub enum Stop {
     MaybeEval(String),
     /// The spec needs what the interpreter does not evaluate
     Unsupported(String),
+    /// A compiler, engine, evidence or output failure, never a fallback request
+    Fault(String),
+    /// A fault after startup printed one or more lines, before any answer was committed
+    FaultAfterStartup {
+        why: String,
+        startup: Vec<Vec<String>>,
+    },
     /// The search, its finalizers or their writes need what the interpreter does not
     /// evaluate, for `why`, once startup printed `startup`, which the stop keeps as TLC
     /// printed it and which is never empty: a refusal after a silent startup is
@@ -1033,13 +1040,16 @@ impl Stop {
             Stop::Startup { stop, .. } => stop.message(),
             Stop::Limit(m)
             | Stop::MaybeEval(m)
+            | Stop::Fault(m)
             | Stop::Unsupported(m)
             | Stop::Spec(m)
             | Stop::Config(m)
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
             | Stop::Memory(m) => m.as_str().into(),
-            Stop::UnsupportedAfterStartup { why, .. } => why.as_str().into(),
+            Stop::UnsupportedAfterStartup { why, .. } | Stop::FaultAfterStartup { why, .. } => {
+                why.as_str().into()
+            }
             Stop::TableFull(_) => "table full".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
@@ -1461,7 +1471,7 @@ pub(crate) struct WireReplay {
 }
 
 fn mismatch() -> Fault {
-    Fault::unsupported("compiled evidence differs from the started interpreter")
+    Fault::Internal("compiled evidence differs from the started interpreter".into())
 }
 
 fn require(ok: bool) -> R<()> {
@@ -2299,9 +2309,7 @@ pub(crate) fn conclude<T>(
         .collect();
     let report = Report {
         messages: m.messages.take(),
-        pending_writes: m
-            .prepare_writes()
-            .map_err(|f| after_startup(m, Stop::Unsupported(f.message().into())))?,
+        pending_writes: m.prepare_writes().map_err(|f| after_startup(m, stop(f)))?,
         verdict,
         stats,
         trace,
@@ -2324,42 +2332,54 @@ pub(crate) fn conclude<T>(
     Ok((report, after))
 }
 
-/// The stop for `e`, met once `m`'s startup was done, where a refusal keeps what startup
-/// printed
+/// Keep only startup's prints on a later refusal or fault
 pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
+    let count = m.startup_prints();
+    if count == 0 {
+        return e;
+    }
+    let startup = || m.prints.borrow()[..count].to_vec();
     match e {
-        Stop::Unsupported(why) => {
-            let startup = m.prints.borrow()[..m.startup_prints()].to_vec();
-            // a startup that printed nothing leaves nothing to keep, so the refusal stays
-            // the one shape every caller already reads
-            if startup.is_empty() {
-                return Stop::Unsupported(why);
-            }
-            Stop::UnsupportedAfterStartup { why, startup }
-        }
+        Stop::Unsupported(why) => Stop::UnsupportedAfterStartup {
+            why,
+            startup: startup(),
+        },
+        Stop::Fault(why) => Stop::FaultAfterStartup {
+            why,
+            startup: startup(),
+        },
         e => e,
     }
 }
 
 /// The stop a check on `m` under `limits` reports for `e`, whatever caught it
 pub(crate) fn settle(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
+    // an unseeded draw can steer the compiled pipeline onto another branch, so
+    // do not record a cross-backend dispute for this evaluation
+    match settle_limits(m, limits, e) {
+        Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
+        e => e,
+    }
+}
+
+/// Apply search and simulation limits without disguising faults as resource stops
+pub(crate) fn settle_limits(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
     // was evaluating and whatever caught the fault on the way out
     if let Some(why) = m.memory.stopped()
-        && !matches!(e, Stop::TableFull(_))
+        && !matches!(
+            e,
+            Stop::TableFull(_) | Stop::Fault(_) | Stop::FaultAfterStartup { .. }
+        )
     {
         return Stop::Memory(why);
     }
-    // evaluation that gives up at the deadline passed the limit, whatever it was evaluating;
-    // an unseeded RandomElement draw can steer execution onto a branch the compiled pipeline's
-    // own independent draw does not take, so do not record a cross-backend dispute there
     match e {
         Stop::Unsupported(_) | Stop::MaybeEval(_) | Stop::UnsupportedAfterStartup { .. }
             if m.expired() =>
         {
             Stop::Limit(limits.passed())
         }
-        Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
         e => e,
     }
 }
@@ -2410,9 +2430,19 @@ pub(crate) type Found = (
     Option<crate::diag::DumpReport>,
 );
 
+/// Keep operational failures distinct when an evaluation cannot supply a verdict
+pub(crate) fn stop_without_verdict(f: Fault) -> Stop {
+    if f.is_refusal() {
+        stop(f)
+    } else {
+        Stop::Unsupported(f.message().to_string())
+    }
+}
+
 /// An error outside the search's own handling: one the interpreter cannot rank as TLC does
 pub(crate) fn stop(f: Fault) -> Stop {
     match f {
+        Fault::Internal(w) => Stop::Fault(w),
         Fault::MaybeEval(w) => Stop::MaybeEval(w),
         Fault::EffectRequired => Stop::Unsupported(f.to_string()),
         Fault::Unsupported(w) => Stop::Unsupported(w),
@@ -2515,37 +2545,27 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         props,
         plan,
         exec,
-        mut under_symmetry,
+        under_symmetry,
         perms,
     } = started;
-    // under a SYMMETRY without VIEW a cycle of orbits need not be one of any behavior, so
-    // the temporal PROPERTIES are checked over every state by a second search. With BOTH
-    // VIEW and SYMMETRY, dropping SYMMETRY while keeping VIEW is neither a full-state check
-    // nor TLC's VIEW(min_orbit(s)) graph, so `Unreduced` refuses cleanly and `Orbits`
-    // (`--unsafe-symmetry-liveness` / `warpspec tlc`) checks TLC's VIEW(min_orbit(s)) graph
-    // directly
+    use warpspec_abi::check_order::TemporalGraph;
     let (live, unreduced) = match plan {
-        Some(p) if !perms.is_empty() && prog.plan.view.is_some() => match prog.symmetry_liveness {
-            crate::load::SymmetryLiveness::Unreduced => {
-                return Err(Stop::Unsupported(
-                    "liveness: temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked \
-                     unreduced while keeping VIEW; use --unsafe-symmetry-liveness to check TLC's \
-                     VIEW+SYMMETRY graph, or --skip-liveness"
-                        .to_string(),
-                ));
+        None => (None, None),
+        Some(p) => {
+            match TemporalGraph::select(!perms.is_empty(), prog.plan.view.is_some())
+                .map_err(|why| Stop::Unsupported(why.into()))?
+            {
+                TemporalGraph::Direct => (
+                    Some(Recorder::new(
+                        p,
+                        prog.plan.view.is_some(),
+                        exec.counters.clone(),
+                    )),
+                    None,
+                ),
+                TemporalGraph::FullStates => (None, Some(p)),
             }
-            crate::load::SymmetryLiveness::Orbits => {
-                under_symmetry = Some(UnderSymmetry {
-                    tableau: Vec::new(),
-                });
-                (Some(Recorder::new(p, true, exec.counters.clone())), None)
-            }
-        },
-        Some(p) if !perms.is_empty() => (None, Some(p)),
-        p => (
-            p.map(|p| Recorder::new(p, prog.plan.view.is_some(), exec.counters.clone())),
-            None,
-        ),
+        }
     };
     let cov = prog
         .coverage
@@ -5757,8 +5777,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Some(a) = self.replay.as_deref_mut() {
                     a.candidate(State::Built(&t), None, admitted.disposition())?;
                 }
-                let Admitted::New(id) = admitted else {
-                    return Ok(Initial::Checked(None));
+                let id = match admitted {
+                    Admitted::New(id) => id,
+                    Admitted::Seen(id) => {
+                        if let Some(g) = &mut self.live
+                            && g.view
+                        {
+                            g.check_alias(self.m, id, norm.as_ref().unwrap_or(&t))?;
+                        }
+                        return Ok(Initial::Checked(None));
+                    }
                 };
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
@@ -6070,10 +6098,16 @@ impl<'m, 'p> Search<'m, 'p> {
                         Pass2::InitPropError { k, message, .. } => {
                             (InitialSite::Property(*k), message)
                         }
-                        _ => return Err(recovery("a different error checking an initial state")),
+                        _ => {
+                            return Err(Fault::Internal(
+                                "a different error checking an initial state".into(),
+                            ));
+                        }
                     };
                     if replayed_site != *site || !fault.replayed_as(replayed_fault) {
-                        return Err(recovery("a different failure replaying initial checks"));
+                        return Err(Fault::Internal(
+                            "a different failure replaying initial checks".into(),
+                        ));
                     }
                     // a pass that goes past the error keeps pushing onto TLC's frozen stack
                     // an error of unknown source counts as TLC's only if no state follows it,
@@ -6127,12 +6161,15 @@ impl<'m, 'p> Search<'m, 'p> {
                     return Err(f.fault);
                 }
                 if pass2_gen != self.stats.generated || level.len() as u64 != self.stats.queue {
-                    return Err(recovery("different counts replaying initial checks"));
+                    return Err(Fault::Internal(
+                        "different counts replaying initial checks".into(),
+                    ));
                 }
                 m.init_diagnostic.replace(Some(InitDiagnostic::Evaluation {
                     context,
-                    diagnostic: placed
-                        .ok_or_else(|| recovery("an initial check that did not fail again"))?,
+                    diagnostic: placed.ok_or_else(|| {
+                        Fault::Internal("an initial check that did not fail again".into())
+                    })?,
                     prints: m.prints.borrow_mut().split_off(prints_before),
                 }));
                 None
@@ -8326,11 +8363,6 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
         let n = self.number(&t)?;
         self.initial.borrow_mut().insert(node, n);
         Ok(n)
-    }
-
-    fn complete(&self) -> bool {
-        let prog = self.search.prog;
-        prog.user_conjuncts == 0 && prog.user_action_constraints == 0
     }
 
     fn first_of_view(&self, from: u32, to: u32) -> R<Option<(Label, u32)>> {

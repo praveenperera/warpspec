@@ -722,9 +722,6 @@ pub(crate) struct Features {
     /// Resume a checkpoint saved in DIR
     #[arg(long, value_name = "DIR", conflicts_with_all = ["gpu", "continue_search", "dfid"])]
     pub recover: Option<PathBuf>,
-    /// Check temporal PROPERTIES on the symmetry-reduced graph like TLC
-    #[arg(long, conflicts_with = "skip_liveness")]
-    pub unsafe_symmetry_liveness: bool,
     /// Maximum states kept during trace reconstruction, e.g. 2^20
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub trace_limit: Option<u64>,
@@ -996,7 +993,6 @@ mod tests {
             &["--simulate", "--generate"],
             &["--build-only", "--no-cache"],
             &["--checkpoint-interval", "10"],
-            &["--unsafe-symmetry-liveness", "--skip-liveness"],
             &["--seq-words", "0"],
             &["--seq-words", "17"],
             &["--set-cap", "0"],

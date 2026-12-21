@@ -382,7 +382,7 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         }
         Tlc::Refused => {
             assert_eq!(code, Some(1), "{at}");
-            assert_eq!(v["error"]["kind"], "generation", "{at}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}");
         }
         Tlc::Stopped(kind) => {
             assert_eq!(code, Some(1), "{at}");

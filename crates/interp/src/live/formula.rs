@@ -19,13 +19,13 @@ use warpspec_tableau::frontend::{
 };
 use warpspec_value::ArithmeticFault;
 
-use crate::check::Stop;
+use crate::check::{Stop, stop_without_verdict};
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Deferral, Effects, Env, LetFrom, Machine, let_frame, lookup, push,
 };
 use crate::level::{Level, Outer};
-use crate::load::{PropPart, SymmetryLiveness};
+use crate::load::PropPart;
 use crate::startup::StartupFail;
 use crate::value::Value;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, Temporal};
@@ -253,13 +253,6 @@ fn resolve_props_inner<'p>(
     Ok(())
 }
 
-fn fault_to_stop(f: Fault) -> Stop {
-    match f {
-        Fault::MaybeEval(m) => Stop::MaybeEval(m),
-        other => Stop::Unsupported(other.message().to_string()),
-    }
-}
-
 fn action_level_error(name: &str) -> Stop {
     Stop::Config(format!(
         "The formula {name} is an action-level formula (i.e., it contains no temporal operators). \
@@ -417,7 +410,7 @@ fn split_prop<'p>(
                         error: TableauError::Eval(f.message().to_owned()),
                     });
                 }
-                Err(f) => return Err(fault_to_stop(f).into()),
+                Err(f) => return Err(stop_without_verdict(f).into()),
             };
             if let Some(all) = contexts {
                 if all.is_empty() {
@@ -450,7 +443,7 @@ fn split_prop<'p>(
                     // pure startup values can still be pending when the cfg first reads them
                     match m.constant_value(*id) {
                         Ok(Some(v)) => return held_property(&op.name, &v),
-                        Err(f) if f.is_refusal() => return Err(fault_to_stop(f).into()),
+                        Err(f) if f.is_refusal() => return Err(stop_without_verdict(f).into()),
                         _ => {}
                     }
                     if let ExprKind::Lit(l) = &op.body.kind {
@@ -475,7 +468,7 @@ fn split_prop<'p>(
                     .zip(&op.params)
                     .map(|(a, &k)| m.arg_binding(a, k, env, &Ctx::CONSTANT, Defer::Once))
                     .collect::<R<_>>()
-                    .map_err(fault_to_stop)?;
+                    .map_err(stop_without_verdict)?;
                 let call_env = push(&None, bindings);
                 return split_prop(
                     m,
@@ -584,7 +577,7 @@ fn split_prop<'p>(
                             .zip(&ld.params)
                             .map(|(a, &k)| m.arg_binding(a, k, env, &Ctx::CONSTANT, Defer::Once))
                             .collect::<R<_>>()
-                            .map_err(fault_to_stop)?;
+                            .map_err(stop_without_verdict)?;
                         push(&fenv, bindings)
                     };
                     return split_prop(
@@ -623,7 +616,7 @@ fn split_prop<'p>(
                                             m.arg_binding(a, k, env, &Ctx::CONSTANT, Defer::Once)
                                         })
                                         .collect::<R<_>>()
-                                        .map_err(fault_to_stop)?;
+                                        .map_err(stop_without_verdict)?;
                                     push(&None, bindings)
                                 };
                                 return split_prop(
@@ -653,7 +646,7 @@ fn split_prop<'p>(
                                         m.arg_binding(a, k, env, &Ctx::CONSTANT, Defer::Once)
                                     })
                                     .collect::<R<_>>()
-                                    .map_err(fault_to_stop)?;
+                                    .map_err(stop_without_verdict)?;
                                 push(&fenv, bindings)
                             };
                             return split_prop(
@@ -678,7 +671,7 @@ fn split_prop<'p>(
                                     .iter()
                                     .map(|a| m.arg_binding(a, 0, env, &Ctx::CONSTANT, Defer::Once))
                                     .collect::<R<_>>()
-                                    .map_err(fault_to_stop)?;
+                                    .map_err(stop_without_verdict)?;
                                 push(&f, bindings)
                             };
                             return split_prop(
@@ -772,7 +765,6 @@ impl<'p> Plan<'p> {
         m: &Machine<'p>,
         temporal: &[ScopedTemporal<'p>],
     ) -> Result<Option<Self>, PlanError> {
-        let prog = m.prog;
         let Some(plan) = Self::build(m, temporal)? else {
             // ModelChecker alone rejects zero solutions when liveness was enabled
             return if temporal.is_empty() {
@@ -781,21 +773,6 @@ impl<'p> Plan<'p> {
                 Err(PlanError::Fault(tautology()))
             };
         };
-        // over every state the checks are the spec's without SYMMETRY, which the search makes
-        // once a search by orbits has given the counts and the safety verdicts; over the
-        // orbits without a VIEW, only a check needing no tableau is, and only the compiled
-        // pipeline checks that graph (with a VIEW, tier 0 checks TLC's VIEW(min_orbit(s))
-        // graph directly under `SymmetryLiveness::Orbits`)
-        if prog.plan.view.is_none()
-            && prog.plan.symmetry.is_some()
-            && prog.symmetry_liveness == SymmetryLiveness::Orbits
-            && plan.tableau_props.is_empty()
-        {
-            return Err(PlanError::Fault(refuse(
-                "temporal PROPERTIES under a SYMMETRY checked over its orbits, as TLC \
-                 checks them, which the compiled pipeline does",
-            )));
-        }
         Ok(Some(plan))
     }
 }

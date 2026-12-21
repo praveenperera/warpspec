@@ -2,8 +2,7 @@
 use super::Output;
 use serde_json::{Value, json};
 use std::process::ExitCode;
-use warpspec_abi::stop::StopKind;
-use warpspec_abi::wire::StopDisposition;
+use warpspec_abi::{stop::StopKind, wire::StopDisposition};
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::Stop;
 
@@ -65,6 +64,10 @@ fn shown(
             Some(StopDisposition::Unsupported),
             startup,
         ),
+        Stop::Fault(_) => (StopKind::Runner, Some(StopDisposition::Fault), startup),
+        Stop::FaultAfterStartup { startup, .. } => {
+            (StopKind::Runner, Some(StopDisposition::Fault), startup)
+        }
         Stop::Unsupported(_) => (
             StopKind::Runner,
             Some(StopDisposition::Unsupported),
@@ -103,7 +106,7 @@ fn shown(
         Stop::Memory(_) | Stop::Limit(_) => (StopKind::Capacity, None, startup),
     };
     let mut hint = None;
-    if kind == StopKind::Runner
+    if reason == Some(StopDisposition::Unsupported)
         && let Some(decline) = output.decline.as_ref().filter(|d| d.is_refused())
     {
         kind = decline.stop_kind();
@@ -174,14 +177,10 @@ fn publish(
         for p in prints {
             println!("{}", warpspec_interp::print_text(p));
         }
-        let label = match reason {
-            Some(StopDisposition::Unsupported) => "unsupported",
-            Some(StopDisposition::Unsettled) => "unsettled",
-            Some(StopDisposition::Fault) => "fault",
-            Some(StopDisposition::InitEncoding) => "init_encoding",
-            None => kind.as_wire(),
-        };
-        eprintln!("{label}: {message}");
+        eprintln!(
+            "{}: {message}",
+            reason.map_or(kind.as_wire(), StopDisposition::as_wire)
+        );
         if let Some(hint) = hint {
             eprintln!("hint: {hint}");
         }
@@ -237,7 +236,7 @@ pub(crate) fn overflow(
     mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
     use warpspec_trace::{End, Failure, InvKind, Path, render};
-    let undecodable = |e: String| Stop::Unsupported(format!("decode the overflow trace: {e}"));
+    let undecodable = |e: String| Stop::Fault(format!("decode the overflow trace: {e}"));
     let (end, values) = match path.pruned {
         Some((end, state)) => {
             let values = layout
@@ -270,7 +269,7 @@ pub(crate) fn overflow(
     if path.len() == 1 {
         stats.init = None;
     }
-    let rendered = render(layout, &path, &failure, values.as_deref()).map_err(Stop::Unsupported)?;
+    let rendered = render(layout, &path, &failure, values.as_deref()).map_err(Stop::Fault)?;
     Ok(super::Completion::Overflow(Overflow {
         name,
         stats,

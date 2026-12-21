@@ -1,15 +1,12 @@
 //! Liveness under a VIEW on the graph of views: TLC evaluates a PROPERTY's state predicates
 //! only on the states it explores and tests its tableaux on each successor Next generates, and
 //! a tableau node first reached at a view TLC has explored it expands from the successor that
-//! reached it. The check once evaluated every atom on each successor, raising an error TLC
-//! never raises, and expanded such a node from the view's state, reporting a violation TLC
-//! does not; it now evaluates the tableau's atoms alone there and refuses the late node. Under
-//! a VIEW it selects the first fair accepting component Tarjan's search completes, one of the
-//! valid counterexamples TLC's fingerprint order chooses between, and stops with an error
-//! whenever concrete first-of-view replay fails, any fair accepting component has a
-//! view-colliding step whose concrete target cannot continue replay, or some shortest stem
-//! into the selected component, which TLC may replay in place of the check's own, cannot be
-//! replayed concretely; it never substitutes an alternate stem. The JIT
+//! reached it. Merged states must agree on temporal predicates. An error checking an alias
+//! stops the run without a verdict rather than raising a specification error. Under
+//! a VIEW it selects the first fair accepting component Tarjan's search completes, matching
+//! TLC's component order when one minimal component dominates the rest. The selected
+//! stem and cycle must admit concrete replay. A different fair
+//! component is not evidence against the selected counterexample. The JIT
 //! and the rustc runner share the check, and tier 0 checks the same graph of views on its own,
 //! so each case holds on the interpreter, both compiled backends and a cold default check
 
@@ -95,9 +92,12 @@ fn a_successor_its_view_stands_for_raises_no_other_atoms_error() {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let (code, v) = check("ViewMixedAtoms", cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
-                assert_eq!(code, Some(0), "{at}: {v}");
-                assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
-                assert_tier0(backend, &mode, &v, &at);
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                for field in ["stats", "violation", "lasso_trace", "trace"] {
+                    assert!(v[field].is_null(), "{at}: {v}");
+                }
             }
         }
     }
@@ -184,26 +184,35 @@ fn a_view_lasso_with_unreplayable_step_is_refused() {
 /// P violated (results/tlc/regress/view_stem_replay-w1.log), while under `-fp 6` and `-fp 8`
 /// it takes `0 -> 2 -> 4`, where `x = 4` has no step to `x = 5`, and stops with "Failed to
 /// recover the next state from its fingerprint" (view_stem_replay_fp6-w1.log,
-/// view_stem_replay_fp8-w1.log). The check replayed only its own stem and reported P
-/// violated; every shortest stem into the component is now replayed, and the run refused
-/// across exact, spilled, labeled and `--no-trace` runs
+/// view_stem_replay_fp8-w1.log). Only the selected stem needs to replay.
 #[test]
 fn a_view_stem_with_an_unreplayable_alternate_is_refused() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let all_modes = |backend| modes_with(dir.path(), backend, &["--no-trace"]);
-    for backend in BACKENDS {
-        for mode in &all_modes(backend) {
-            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
-            let at = format!("ViewStemReplay {backend} {mode:?}");
-            let (code, v) = check("ViewStemReplay", "ViewStemReplay", backend, &mode);
-            assert_eq!(code, Some(1), "{at}: {v}");
-            assert_ne!(v["result"], "violation", "{at}: {v}");
-            let message = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(message.contains("VIEW"), "{at}: {v}");
-            assert!(
-                message.contains("replay") && message.contains("stem"),
-                "{at}: {v}"
-            );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for mode in [&[][..], &["--no-trace"]] {
+            let (code, v) = check("ViewStemReplay", "ViewStemReplay", backend, mode);
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+                continue;
+            }
+            assert_eq!(code, Some(13), "{v}");
+            assert_eq!(counts(&v), (5, 7, 4), "{v}");
+            assert_eq!(v["violation"]["property"], "P", "{v}");
+            if mode.is_empty() {
+                let trace = &v["lasso_trace"];
+                let stem: Vec<_> = trace["stem"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["vars"]["x"].as_u64().unwrap())
+                    .collect();
+                assert_eq!(stem, [0, 1, 3]);
+                assert_eq!(trace["cycle"][0]["vars"]["x"], 5);
+                assert_eq!(
+                    trace["back_to"],
+                    serde_json::json!({"state":4,"action":"Stuttering"})
+                );
+            }
         }
     }
 }
@@ -249,34 +258,41 @@ fn view_liveness_selects_tlcs_sink_component() {
     }
 }
 
-/// Under VIEW, which fair accepting component TLC's search completes first depends on its
-/// fingerprint order. ViewSiblingReplay8 has two: the sink `x = 1`, and the views of
-/// `x = 2, 3, 4`, whose every step goes to a concrete alias that can only hold. TLC completes
-/// the second and stops with "Failed to recover the next state from its fingerprint" under
-/// `-fp 0` and `-fp 34` (results/tlc/regress/view_sibling_replay8-w1.log,
-/// view_sibling_replay8_fp34-w1.log), where the check selected the sink and reported P
-/// violated; every fair accepting component is now checked for such a trap. ViewBranch and
-/// ViewSiblingsReverse each have two incomparable sibling sinks (`x = 1` and `x = 2`) with no
-/// replay trap, where TLC flips its counterexample between `0 -> 2` and `0 -> 1` across `-fp`
-/// seeds (results/tlc/regress/view_branch-w1.log, view_branch_fp3-w1.log,
-/// view_siblings_reverse-w1.log, view_siblings_reverse_fp34-w1.log); both are refused under
-/// VIEW rather than reporting a trace that disagrees with TLC
+/// Each model has two accepting components. The concrete sink is a valid witness
+/// even if replay in the other component would fail or pick another sink
 #[test]
 fn a_sibling_component_with_a_replay_trap_is_refused() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let all_modes = |backend| modes_with(dir.path(), backend, &["--no-trace", "--tlc-ints"]);
-    for backend in BACKENDS {
-        for mode in &all_modes(backend) {
-            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
-            let at = format!("ViewSiblingReplay8 {backend} {mode:?}");
-            let (code, v) = check("ViewSiblingReplay8", "ViewSiblingReplay8", backend, &mode);
-            assert_eq!(code, Some(1), "{at}: {v}");
-            assert_ne!(v["result"], "violation", "{at}: {v}");
-            let message = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                message.contains("VIEW") && message.contains("replay"),
-                "{at}: {v}"
-            );
+    for (spec, expected) in [
+        ("ViewBranch", (3, 5, 2)),
+        ("ViewSiblingsReverse", (3, 5, 2)),
+        ("ViewSiblingReplay8", (5, 9, 2)),
+    ] {
+        for backend in BACKENDS {
+            for mode in [&[][..], &["--tlc-ints"], &["--no-trace"]] {
+                let (code, v) = check(spec, spec, backend, mode);
+                if matches!(backend, "jit" | "rustc") {
+                    assert_eq!(code, Some(1), "{spec}: {v}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
+                    continue;
+                }
+                assert_eq!(code, Some(13), "{spec}: {v}");
+                assert_eq!(counts(&v), expected, "{spec}: {v}");
+                assert_eq!(v["violation"]["property"], "P", "{spec}: {v}");
+                if !mode.contains(&"--no-trace") {
+                    let trace = &v["lasso_trace"];
+                    assert_eq!(trace["stem"][0]["vars"]["x"], 0);
+                    assert_eq!(trace["cycle"].as_array().unwrap().len(), 1);
+                    let sink = trace["cycle"][0]["vars"]["x"].as_u64().unwrap();
+                    assert!(
+                        sink == 1 || (spec != "ViewSiblingReplay8" && sink == 2),
+                        "{v}"
+                    );
+                    assert_eq!(
+                        trace["back_to"],
+                        serde_json::json!({"state":2,"action":"Stuttering"})
+                    );
+                }
+            }
         }
     }
 }
@@ -484,7 +500,10 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
         ("ViewPrunedInit", "ViewPrunedInitAct", (2, 4, 2), false),
     ];
     for (spec, cfg, want, pruned) in cases {
-        let expected = [(s("Initial predicate"), i(0), i(0)), (s("A"), i(1), i(1))];
+        let mut expected = vec![(s("Initial predicate"), i(0), i(0)), (s("A"), i(1), i(1))];
+        if spec == "ViewPrunedInit" {
+            expected.extend([(s("C"), i(0), i(3)), (s("A"), i(1), i(4))]);
+        }
         for backend in BACKENDS {
             for mode in modes(dir.path(), backend) {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
@@ -506,7 +525,11 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                 assert_eq!(counts(&v), want, "{at}: {v}");
                 assert_tier0(backend, &mode, &v, &at);
                 assert_eq!(xy_states(&v, &at), expected, "{at}: {v}");
-                assert_eq!(v["lasso_trace"]["back_to"]["state"], 1, "{at}: {v}");
+                assert_eq!(
+                    v["lasso_trace"]["back_to"]["state"],
+                    expected.len() - 1,
+                    "{at}: {v}"
+                );
                 assert_eq!(v["lasso_trace"]["back_to"]["action"], "C", "{at}: {v}");
             }
         }

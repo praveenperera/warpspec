@@ -202,6 +202,7 @@ pub(crate) struct Recorder<'p> {
     pub labels: BudgetedVec<Option<Label>>,
     /// Whether the graph is one of views
     pub view: bool,
+    pub(super) agreement: warpspec_tableau::product::ViewAgreement,
     /// Under a VIEW with a tableau reading a state atom, `dw` words per edge of the atoms of
     /// [`Plan::tableau_atoms`] on the successor the step reached; else 0 and empty
     pub dbits: BudgetedVec<u64>,
@@ -434,6 +435,7 @@ impl<'p> Recorder<'p> {
             ew,
             labels: BudgetedVec::new(),
             view,
+            agreement: Default::default(),
             dbits: BudgetedVec::new(),
             dbits_set: BudgetedVec::new(),
             dw,
@@ -600,7 +602,7 @@ impl<'p> Recorder<'p> {
         m: &Machine<'p>,
         plan: &Plan<'p>,
         atoms: &[usize],
-        t: &List<Value>,
+        t: &[Value],
     ) -> R<Vec<u64>> {
         let sw = plan.state.len().div_ceil(64).max(1);
         let mut bits = vec![0u64; sw];
@@ -1064,6 +1066,101 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
+    /// A merged state must preserve all temporal predicates, including ENABLED
+    pub fn check_alias(&mut self, m: &Machine<'p>, id: u32, s: &[Value]) -> R<()> {
+        if same_state(s, &self.states[id as usize]) {
+            return Ok(());
+        }
+        if !self.plan.tableau_atoms.is_empty() {
+            let arrival = match Self::eval_state_atoms(m, &self.plan, &self.plan.tableau_atoms, s) {
+                Ok(bits) => bits,
+                Err(f @ Fault::Internal(_)) => return Err(f),
+                Err(_) => {
+                    self.agreement.observe(false);
+                    return Ok(());
+                }
+            };
+            if !self.plan.checks.iter().any(|check| {
+                warpspec_tableau::product::ViewAgreement::live_in(
+                    check.tableau.nodes.iter().map(|node| node.lits.as_slice()),
+                    |k| self.plan.tableau_atoms.binary_search(&(k as usize)).is_ok(),
+                    &arrival,
+                )
+            }) {
+                return Ok(());
+            }
+        }
+        let agrees = self.alias_agrees(m, id, s)?;
+        self.agreement.observe(agrees);
+        Ok(())
+    }
+
+    fn alias_agrees(&self, m: &Machine<'p>, id: u32, s: &[Value]) -> R<bool> {
+        let rep = &self.states[id as usize];
+        if !same_state(s, rep) {
+            for &k in self
+                .plan
+                .source_atoms
+                .iter()
+                .chain(&self.plan.tableau_atoms)
+            {
+                let atom = &self.plan.state[k];
+                let compare = || {
+                    let expected = match self.tested_bit(id, k) {
+                        Some(bit) => bit,
+                        None => eval_state(m, atom, rep)?,
+                    };
+                    Ok(eval_state(m, atom, s)? == expected)
+                };
+                match compare() {
+                    Ok(true) => {}
+                    Err(f @ Fault::Internal(_)) => return Err(f),
+                    Ok(false) | Err(_) => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Each lifted step must carry the recorded action and fairness bits
+    pub(super) fn check_view_step(
+        &self,
+        m: &Machine<'p>,
+        from: u32,
+        to: u32,
+        s: &[Value],
+        t: &[Value],
+    ) -> R<()> {
+        if !self.alias_agrees(m, from, s)? {
+            return Err(super::product::view_refusal(
+                ": replay changes a temporal predicate",
+            ));
+        }
+        for e in self
+            .edges(from)
+            .filter(|&e| self.dst[e] == to && (from != to || self.reaches_own(e)))
+        {
+            // a tableau can read the actual arrival rather than the view representative
+            for &k in &self.plan.tableau_atoms {
+                if let Some(bit) = self.tested_reached_bit(e, k)
+                    && eval_state(m, &self.plan.state[k], t)? != bit
+                {
+                    return Err(super::product::view_refusal(
+                        ": replay changes a tableau predicate",
+                    ));
+                }
+            }
+            for &k in &self.plan.used_step {
+                if eval_step(m, &self.plan, k, s, t)? != self.step_bit(e, k) {
+                    return Err(super::product::view_refusal(
+                        ": replay changes a temporal action or fairness predicate",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Record a generated step with its optional concrete target
     pub fn edge(
         &mut self,
@@ -1075,6 +1172,11 @@ impl<'p> Recorder<'p> {
     ) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
         debug_assert!(!self.view || reached.is_some());
+        if self.view
+            && let Some(t) = &reached
+        {
+            self.check_alias(m, to, t)?;
+        }
         let kept = self.states.len();
         self.pending
             .push((to, Some(label), reached), Some(&m.memory), || {
@@ -1267,6 +1369,9 @@ fn guarded<T>(m: &Machine<'_>, a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
     let r = f();
     m.effects.set(was);
     r.map_err(|e| {
+        if matches!(e, Fault::Internal(_)) {
+            return e;
+        }
         Fault::unsupported(format!(
             "an error evaluating the liveness atom {}, which TLC words its own way: {}",
             a.label,

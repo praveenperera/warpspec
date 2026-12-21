@@ -2680,13 +2680,15 @@ enum RowStop {
     Encoding(std::num::NonZeroU64),
     /// A new kept successor whose invariants gave no evidence the claim can carry
     Unchecked,
+    /// Invalid evidence from the runner
+    Damaged(&'static str),
     /// Evidence the claim cannot carry
     Refusal(&'static str),
 }
 
 impl RowStop {
     fn encoding(site: u64) -> Self {
-        std::num::NonZeroU64::new(site).map_or(Self::Refusal("invalid encoding site"), Self::Encoding)
+        std::num::NonZeroU64::new(site).map_or(Self::Damaged("invalid encoding site"), Self::Encoding)
     }
 }
 
@@ -2698,7 +2700,7 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
     use warpspec_abi::check_order::Fate;
     use warpspec_abi::wire::claim::{Check, ExpansionFault, Predicate, SuccessorCheck};
     let Some(check) = PrunedCheck::from_code(code) else {
-        return RowStop::Refusal("invalid pruned check code");
+        return RowStop::Damaged("invalid pruned check code");
     };
     let code = match check {
         PrunedCheck::Truncated => return RowStop::encoding(warpspec_abi::TRUNCATED_SITE),
@@ -2708,7 +2710,7 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
         PrunedCheck::Invariant { code, .. } => code,
     };
     let Some(decoded) = decode_inv_code(code) else {
-        return RowStop::Refusal("invalid pruned check code");
+        return RowStop::Damaged("invalid pruned check code");
     };
     let predicate = match decoded.kind {
         // a pruned code names one invariant, where -continue checks them all
@@ -2736,7 +2738,7 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
                     fate: Fate::Pruned,
                     predicate,
                 })),
-                None => RowStop::Refusal("missing invariant"),
+                None => RowStop::Damaged("missing invariant"),
             }
     }
 }
@@ -2749,7 +2751,7 @@ fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Oc
     use warpspec_abi::wire::claim::{ExpansionFault, Fault as ClaimFault};
     use warpspec_abi::{FaultKind, SiteRef, classify_site};
     let Some(kind) = FaultKind::from_code(fault) else {
-        return RowStop::Refusal("unknown build fault");
+        return RowStop::Damaged("unknown build fault");
     };
     if kind.is_pruning() {
         return RowStop::Refusal("missing constraint fault evidence");
@@ -2765,7 +2767,7 @@ fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Oc
             | SiteRef::Generated
             | SiteRef::Fork
             | SiteRef::Truncated,
-        ) => RowStop::Refusal("invalid encoding limit site"),
+        ) => RowStop::Damaged("invalid encoding limit site"),
         (Some(RaisedKind::Unknown), _) => RowStop::Refusal("missing raised fault evidence"),
         (
             Some(raised @ (RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined)),
@@ -2779,7 +2781,7 @@ fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Oc
         (
             Some(RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined),
             SiteRef::Generated | SiteRef::None | SiteRef::Fork | SiteRef::Truncated,
-        ) => RowStop::Refusal("invalid raised fault site"),
+        ) => RowStop::Damaged("invalid raised fault site"),
     }
 }
 
@@ -2810,6 +2812,10 @@ pub(crate) fn original_search<P: Spec>(
             reason: Stop::Capacity { limit }, progress: Progress::Unavailable,
         })),
     };
+    let damaged = |why: &'static str| SearchExit::Stopped(EngineStop {
+        reason: Stop::Internal { message: why.to_owned().try_into().expect("nonempty fault") },
+        progress: Progress::Unavailable,
+    });
     let batch = mode.init_batch() == InitBatch::Whole;
     use crate::generated::claim_refusal as refusal;
     if batch && meta.init_error.is_some() {
@@ -2988,12 +2994,12 @@ pub(crate) fn original_search<P: Spec>(
         if dfid.is_none() { rows.prepare::<P>(&seen.states[index..level_end]); }
         let walk = rows.walk::<P>(&state, &mut |b| {
             if b.copies == 0 {
-                stop = Some(RowStop::Refusal("malformed original build evidence"));
+                stop = Some(RowStop::Damaged("malformed original build evidence"));
                 return true;
             }
             built = built.saturating_add(u64::from(b.copies));
             if built >= u64::from(u32::MAX) {
-                stop = Some(RowStop::Refusal("missing original build evidence"));
+                stop = Some(RowStop::Damaged("missing original build evidence"));
                 return true;
             }
             let Some(action) = meta
@@ -3002,7 +3008,7 @@ pub(crate) fn original_search<P: Spec>(
                 .copied()
                 .filter(|a| *a != warpspec_abi::NO_SLOT)
             else {
-                stop = Some(RowStop::Refusal("missing TLC action evidence"));
+                stop = Some(RowStop::Damaged("missing TLC action evidence"));
                 return true;
             };
             // DFID builds the entire action vector before checking its first element
@@ -3023,7 +3029,7 @@ pub(crate) fn original_search<P: Spec>(
                 BuildOutcome::Kept => {
                     for copy in 0..b.copies {
                         let Some(occurrence) = replay.next(action, b.slot, b.cursor, copy) else {
-                            stop = Some(RowStop::Refusal(ACTIONS_OUT_OF_ORDER));
+                            stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
                         let candidate = match seen.admit(&mut table, *b.state) {
@@ -3080,7 +3086,7 @@ pub(crate) fn original_search<P: Spec>(
                 BuildOutcome::Pruned { code } => {
                     for copy in 0..b.copies {
                         let Some(occurrence) = replay.next(action, b.slot, b.cursor, copy) else {
-                            stop = Some(RowStop::Refusal(ACTIONS_OUT_OF_ORDER));
+                            stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
                         row.emissions.push(Emission {
@@ -3106,7 +3112,7 @@ pub(crate) fn original_search<P: Spec>(
                 BuildOutcome::Failed { fault, site } => {
                     stop = Some(match replay.next(action, b.slot, b.cursor, 0) {
                         Some(occurrence) => failed_build(fault, site, occurrence),
-                        None => RowStop::Refusal(ACTIONS_OUT_OF_ORDER),
+                        None => RowStop::Damaged(ACTIONS_OUT_OF_ORDER),
                     });
                     true
                 }
@@ -3121,25 +3127,12 @@ pub(crate) fn original_search<P: Spec>(
         history.rows.push(row);
         let count = match walk {
             OrderedWalk::Walked(count) => count,
-            OrderedWalk::Missing => {
-                return Ok(refusal(
-                    "missing original build evidence",
-                    Progress::Unavailable,
-                ));
-            }
-            OrderedWalk::Malformed => {
-                return Ok(refusal(
-                    "malformed original build evidence",
-                    Progress::Unavailable,
-                ));
-            }
+            OrderedWalk::Missing => return Ok(damaged("missing original build evidence")),
+            OrderedWalk::Malformed => return Ok(damaged("malformed original build evidence")),
         };
         // a saturated count can hide builds the walk never reported
         if count == u32::MAX || u64::from(count) != built {
-            return Ok(refusal(
-                "missing original build evidence",
-                Progress::Unavailable,
-            ));
+            return Ok(damaged("missing original build evidence"));
         }
         // pruned successors count as generated, so only a row with no emission deadlocks
         if stop.is_none() && emitted == 0 && request.deadlock {
@@ -3188,6 +3181,7 @@ pub(crate) fn original_search<P: Spec>(
                     progress,
                 }));
             }
+            Some(RowStop::Damaged(why)) => return Ok(damaged(why)),
             Some(RowStop::Refusal(why)) => return Ok(refusal(why, Progress::Unavailable)),
         }
         if let Some(iterations) = &mut dfid {
@@ -4130,6 +4124,7 @@ mod tests {
             Exact,
             Saturated,
             OneShort,
+            Missing,
         }
 
         struct Script {
@@ -4292,6 +4287,7 @@ mod tests {
                         Count::Exact => n,
                         Count::Saturated => u32::MAX,
                         Count::OneShort => n - 1,
+                        Count::Missing => return OrderedWalk::Missing,
                     })
                 })
             }
@@ -4341,6 +4337,13 @@ mod tests {
 
         fn settle(builds: Vec<(u32, u32, BuildOutcome, u64)>) -> SearchExit {
             settle_with(builds, Count::Exact, Search::Bfs, false)
+        }
+
+        fn damage(exit: &SearchExit) -> &str {
+            match exit {
+                SearchExit::Stopped(EngineStop { reason: Stop::Internal { message }, .. }) => message.as_str(),
+                other => panic!("{other:?}"),
+            }
         }
 
         fn refusal(exit: &SearchExit) -> &str {
@@ -4460,9 +4463,9 @@ mod tests {
             );
             assert!(matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, fate: Fate::Kept, .. }) if which.name.as_str() == "Inv"));
             // actions out of order, or a slot naming none, cannot be replayed
-            assert_eq!(refusal(&settle(vec![(1, 1, KEPT, 1), (0, 1, KEPT, 2)])), ACTIONS_OUT_OF_ORDER);
-            assert_eq!(refusal(&settle(vec![(2, 1, KEPT, 1)])), "missing TLC action evidence");
-            assert_eq!(refusal(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
+            assert_eq!(damage(&settle(vec![(1, 1, KEPT, 1), (0, 1, KEPT, 2)])), ACTIONS_OUT_OF_ORDER);
+            assert_eq!(damage(&settle(vec![(2, 1, KEPT, 1)])), "missing TLC action evidence");
+            assert_eq!(damage(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
         }
 
         fn indexed_claim(storage: &crate::Storage, word: u64) -> SearchExit {
@@ -4544,8 +4547,8 @@ mod tests {
             assert_eq!(e.history.rows[0].emissions[1].candidate, Candidate { state: vec![5], admission: Admission::Pruned });
             assert_eq!(refusal(&pruned(1 | INV_EVAL)), "missing pruned invariant fault evidence");
             assert_eq!(refusal(&pruned(PRUNED_PROP | 1)), "missing pruned property evidence");
-            assert_eq!(refusal(&pruned(PRUNED_PROP)), "invalid pruned check code");
-            assert_eq!(refusal(&pruned(2)), "missing invariant");
+            assert_eq!(damage(&pruned(PRUNED_PROP)), "invalid pruned check code");
+            assert_eq!(damage(&pruned(2)), "missing invariant");
             // a pruned code names one invariant, where -continue checks every one
             let exit = settle_with(vec![(1, 1, BuildOutcome::Pruned { code: 1 }, 5)], Count::Exact, Search::Continue, false);
             assert_eq!(refusal(&exit), "missing continued pruned invariant evidence");
@@ -4568,17 +4571,17 @@ mod tests {
             assert_eq!(encoding(&failed(FAULT_OVERFLOW, 4)), 4);
             assert_eq!(encoding(&failed(FAULT_OVERFLOW, warpspec_abi::NO_SITE)), warpspec_abi::NO_SITE);
             for site in [0, warpspec_abi::COMPOSED_SITE, warpspec_abi::GENERATED_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
-                assert_eq!(refusal(&failed(FAULT_OVERFLOW, site)), "invalid encoding limit site");
+                assert_eq!(damage(&failed(FAULT_OVERFLOW, site)), "invalid encoding limit site");
             }
             for site in [warpspec_abi::GENERATED_SITE, warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
-                assert_eq!(refusal(&failed(FAULT_EVAL, site)), "invalid raised fault site");
+                assert_eq!(damage(&failed(FAULT_EVAL, site)), "invalid raised fault site");
             }
             assert_eq!(refusal(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
             assert_eq!(refusal(&failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
             assert_eq!(refusal(&failed(FAULT_EVAL | FAULT_ACTION_CONSTRAINT, 0)), "missing constraint fault evidence");
             assert_eq!(refusal(&failed(FAULT_ASSERT | FAULT_CONSTRAINT, 0)), "missing constraint fault evidence");
-            assert_eq!(refusal(&failed(0, 0)), "unknown build fault");
-            assert_eq!(refusal(&failed(1 << 20, 0)), "unknown build fault");
+            assert_eq!(damage(&failed(0, 0)), "unknown build fault");
+            assert_eq!(damage(&failed(1 << 20, 0)), "unknown build fault");
             assert_eq!(refusal(&failed(FAULT_EVAL | warpspec_abi::FAULT_UNKNOWN, 0)), "missing raised fault evidence");
         }
 
@@ -4600,12 +4603,12 @@ mod tests {
         }
 
         #[test]
-        fn counts_the_walk_cannot_vouch_for_are_refused() {
+        fn damaged_walks_are_internal_faults() {
             let _runtime = crate::rt::test_support::runtime_alone();
             let builds = || vec![(0, 1, KEPT, 1), (0, 1, KEPT, 2)];
             assert!(matches!(settle_with(builds(), Count::Exact, Search::Bfs, false), SearchExit::Bfs(BfsExit::Finished { .. })));
-            for count in [Count::Saturated, Count::OneShort] {
-                assert_eq!(refusal(&settle_with(builds(), count, Search::Bfs, false)), "missing original build evidence");
+            for count in [Count::Saturated, Count::OneShort, Count::Missing] {
+                assert_eq!(damage(&settle_with(builds(), count, Search::Bfs, false)), "missing original build evidence");
             }
             SCRIPT.with_borrow_mut(|s| s.malformed = true);
             let request = Request {
@@ -4619,7 +4622,7 @@ mod tests {
                 search: Search::Bfs,
             };
             let exit = original_search::<Scripted>(&mut Discoveries::new(), &request, &Default::default()).unwrap();
-            assert_eq!(refusal(&exit), "malformed original build evidence");
+            assert_eq!(damage(&exit), "malformed original build evidence");
         }
 
     }

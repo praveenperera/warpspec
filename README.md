@@ -97,6 +97,8 @@ An `ALIAS` can write a file for each state in a counterexample. For example, `SV
 
 The CPU JIT also supports packed sets stored inside interned values, such as a sequence of sequences of sets. These models run on the CPU. With `SYMMETRY`, the checker compares interned values, not their allocation order. If it cannot determine whether TLC would reach a comparison error, it stops without a verdict.
 
+With `SYMMETRY`, WarpSpec checks temporal properties on the full state graph and reports reduced safety counts. With `VIEW`, it checks temporal predicates on merged states that remain in a temporal check and follows concrete steps until the cycle closes or it reaches the limit of 64 trips. With both `VIEW` and active `SYMMETRY`, it stops without a temporal verdict. Use `--skip-liveness` to check safety only. See [TLC compatibility](docs/tlc-compatibility.md).
+
 ## Commands
 
 ```bash

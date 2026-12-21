@@ -968,7 +968,7 @@ fn exact_runtime_witness_bypasses_the_limit() {
         );
         if case == "wrong" {
             assert!(
-                matches!(&result,Err(Stop::UnsupportedAfterStartup{startup,..}) if *startup==[["17"]]),
+                matches!(&result,Err(Stop::FaultAfterStartup{startup,..}) if *startup==[["17"]]),
                 "{result:?}"
             );
         } else {
@@ -1064,7 +1064,7 @@ fn wire_pass_requires_complete_seen_states() {
             assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
         } else {
             assert!(
-                matches!(result, Err(Stop::Unsupported(_))),
+                matches!(result, Err(Stop::Fault(_))),
                 "{change}: {result:?}"
             );
         }

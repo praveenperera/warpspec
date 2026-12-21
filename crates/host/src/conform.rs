@@ -497,7 +497,7 @@ impl<P: Spec> Engine<'_, P> {
         let walk = P::ordered_builds(s, &mut |b| {
             let result = (|| -> Result<()> {
                 if b.slot as usize >= P::meta().slot_names.len() || !(1..=MULT_MAX).contains(&b.copies) {
-                    bail!(MatchStop::Incomplete("invalid successor slot or copy count".into()));
+                    bail!("invalid successor slot or copy count");
                 }
                 if b.copies > 1 && in_order::<P>(1).is_some() {
                     bail!(MatchStop::Incomplete("cannot repeat an effectful successor".into()));
@@ -521,10 +521,10 @@ impl<P: Spec> Engine<'_, P> {
             return Err(error);
         }
         match walk {
-            OrderedWalk::Malformed => bail!(MatchStop::Incomplete("malformed ordered successor walk".into())),
-            OrderedWalk::Missing => bail!(MatchStop::Incomplete("model lacks an ordered successor walk".into())),
+            OrderedWalk::Malformed => bail!("malformed ordered successor walk"),
+            OrderedWalk::Missing => bail!("model lacks an ordered successor walk"),
             OrderedWalk::Walked(n) if n != generated || n == u32::MAX => {
-                bail!(MatchStop::Incomplete("incomplete successor count".into()));
+                bail!("incomplete successor count");
             }
             OrderedWalk::Walked(_) => Ok(Expansion { edges, generated }),
         }

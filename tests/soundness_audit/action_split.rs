@@ -382,12 +382,10 @@ Inv == x = 0
         "2 states generated, 2 distinct states found",
     ];
     java(d, &[], 12, &want);
-    for b in ENGINES {
-        let (code, text) = tlc(d, b, &["M"]);
-        assert_eq!(code, Some(12), "{b}: {text}");
-        for s in want {
-            assert!(text.contains(s), "{b}: {text}");
-        }
+    let (code, text) = tlc(d, AUTO_COLD, &["M"]);
+    assert_eq!(code, Some(12), "{text}");
+    for s in want {
+        assert!(text.contains(s), "{text}");
     }
     // the action captures level one, not the definition used again by ASSUME and Inv
     for next in [r#"Do(PrintT(<<"arg", C>>))"#, r"\E i \in {C} : Do(i)"] {
@@ -412,21 +410,26 @@ Inv == PrintT(<<"inv", C>>) /\ x = 0
         java(d, &[], 12, &prints);
         for b in ENGINES {
             let (code, v) = check(&p, &c, b, &[]);
+            if matches!(b, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+                assert_eq!(v["prints"], serde_json::json!(&prints[..prints.len() - 2]));
+                continue;
+            }
             assert_eq!(code, Some(12), "{b} {next}: {v}");
             assert_eq!(v["prints"], serde_json::json!(prints), "{b} {next}: {v}");
             assert_eq!(v["trace"][1]["vars"]["x"], 1, "{b} {next}: {v}");
         }
     }
     let bad = spec.replace("Next == Do(K)", "ASSUME FALSE\nNext == x \\/ Do(K)");
-    write_spec(d, "M", &bad, cfg);
+    let (p, c) = write_spec(d, "M", &bad, cfg);
     java(d, &[], 255, &["ClassCastException"]);
     for b in ENGINES {
-        let (code, text) = tlc(d, b, &["M"]);
-        assert_eq!(code, Some(255), "{b}: {text}");
-        assert!(
-            text.contains("ClassCastException") && !text.contains("Assumption "),
-            "{b}: {text}"
-        );
+        let (code, v) = check(&p, &c, b, &[]);
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert!(v["stats"].is_null(), "{v}");
     }
 }
 

@@ -1247,6 +1247,18 @@ pub enum StopDisposition {
     Fault,
 }
 
+impl StopDisposition {
+    /// Stable reason tag for stopped reports and text diagnostics
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Unsettled => "unsettled",
+            Self::InitEncoding => "init_encoding",
+            Self::Fault => "fault",
+        }
+    }
+}
+
 /// Random seed in native or TLC notation
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(untagged)]

@@ -2646,12 +2646,6 @@ pub struct GenArgs {
     /// How the liveness pass searches the state graph for a fair cycle
     #[arg(long, value_enum, default_value_t)]
     pub liveness_engine: crate::fair::LiveEngine,
-    /// How the liveness pass checks temporal PROPERTIES under the cfg's SYMMETRY: over every
-    /// state (sound), or over the symmetry-reduced graph as TLC does (unsound). An internal
-    /// flag: the model does not say which of its checks need a tableau, so `orbits` is taken
-    /// as given, and the CLI asks for it only for a model whose checks need none
-    #[arg(long, value_enum, default_value_t)]
-    pub symmetry_liveness: crate::liveness::SymmetryLiveness,
     #[command(flatten)]
     pub live_caps: crate::fair::LiveCaps,
     /// Report no deadlock, whatever the cfg's CHECK_DEADLOCK says
@@ -5307,7 +5301,7 @@ fn cpu_live<P: Spec>(args: &GenArgs, threads: usize, slots: u64, live: &dyn Fn()
         use crate::fair::LiveEngine;
         let (inline, caps, decode, deadlock) = (args.inline, &args.live_caps, !args.trace.no_trace, args.deadlock::<P>());
         Some(match args.liveness_engine {
-            LiveEngine::Tarjan => live().and_then(|l| crate::liveness::run::<P>(inline, threads, decode, deadlock, &l, args.symmetry_liveness)),
+            LiveEngine::Tarjan => live().and_then(|l| crate::liveness::run::<P>(inline, threads, decode, deadlock, &l)),
             // the other passes expand states out of the search's order, some more than once
             _ if P::meta().runtime.is_some() => Err(eyre!("{RUNTIME_OPERATORS}, which only the tarjan liveness pass runs as TLC does; use --liveness-engine tarjan")),
             _ if P::meta().symmetry => Err(eyre!("the coloring pass does not check liveness under SYMMETRY; use --liveness-engine tarjan")),
@@ -7460,7 +7454,7 @@ mod tests {
     fn a_wide_dump_names_each_state_it_keeps_apart() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let dot = std::env::temp_dir().join(format!("warpspec-wide-dump-{}.dot", std::process::id()));
-        let args = GenArgs { model: None, lib: None, installed: false, inline: false, skip_liveness: true, no_deadlock: false, fp128: true, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: TraceArgs { trace: false, no_trace: true, trace_limit: 1 << 20, counterexample: false, max_set_size: TLC_MAX_SET_SIZE } };
+        let args = GenArgs { model: None, lib: None, installed: false, inline: false, skip_liveness: true, no_deadlock: false, fp128: true, liveness_engine: Default::default(), live_caps: Default::default(), trace: TraceArgs { trace: false, no_trace: true, trace_limit: 1 << 20, counterexample: false, max_set_size: TLC_MAX_SET_SIZE } };
         let diag = crate::explore::DiagArgs { dump_dot: Some(dot.clone()), ..Default::default() };
         let v = crate::explore::run::<Wide<Collide<false>>>(&args, 2, &diag, &|| bail!("no liveness pass")).unwrap();
         let n = (1u64 << (TREE_LEVELS + 1)) - 1;

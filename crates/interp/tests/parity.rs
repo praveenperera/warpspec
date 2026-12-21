@@ -3846,7 +3846,7 @@ Next == y < 3 /\ x' \in {s1, s2} /\ y' = y + 1
     );
 
     // 5. Liveness under VIEW + SYMMETRY:
-    // Unreduced mode refuses cleanly; Orbits mode checks TLC's exact VIEW(min_orbit(s)) graph
+    // neither a passing nor a failing property can use the projected orbit graph
     let live_tla = r#"---- MODULE ViewSymLive ----
 EXTENDS Naturals, TLC
 CONSTANTS s1, s2
@@ -3864,45 +3864,12 @@ PropFail == <>(step = 3)
 "#;
     let live_pass_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropPass\n";
     let live_fail_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropFail\n";
-    let o_orbits = Options {
-        workers: 1,
-        symmetry_liveness: warpspec_interp::SymmetryLiveness::Orbits,
-        ..Options::default()
-    };
-    assert!(matches!(
-        check_temp("ViewSymLive", live_tla, live_pass_cfg, &o1, Limits::default()),
-        Err(Stop::Unsupported(ref m)) if m.contains("VIEW and SYMMETRY")
-    ));
-    let rp = check_temp(
-        "ViewSymLive",
-        live_tla,
-        live_pass_cfg,
-        &o_orbits,
-        Limits::default(),
-    )
-    .expect("live pass");
-    assert_eq!(rp.verdict, Verdict::Passed);
-    assert_eq!(
-        (rp.stats.distinct, rp.stats.generated, rp.stats.depth),
-        (3, 4, 3)
-    );
-    let rf = check_temp(
-        "ViewSymLive",
-        live_tla,
-        live_fail_cfg,
-        &o_orbits,
-        Limits::default(),
-    )
-    .expect("live fail");
-    assert!(
-        matches!(&rf.verdict, Verdict::LivenessViolated { property, .. } if property == "PropFail"),
-        "expected PropFail violation, got {:?}",
-        rf.verdict
-    );
-    assert_eq!(
-        (rf.stats.distinct, rf.stats.generated, rf.stats.depth),
-        (3, 4, 3)
-    );
+    for cfg in [live_pass_cfg, live_fail_cfg] {
+        assert!(matches!(
+            check_temp("ViewSymLive", live_tla, cfg, &o1, Limits::default()),
+            Err(Stop::Unsupported(_))
+        ));
+    }
 
     // 5b. Asymmetric Next where TLC's VIEW+SYMMETRY graph aliases (s2, 0) to (s1, 0) and passes:
     let f5_tla = r#"---- MODULE ViewSymLiveAlias ----
@@ -3920,16 +3887,10 @@ Prop == <>[](phase = 0)
 ====
 "#;
     let f5_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES Prop\n";
-    let r_f5 = check_temp(
-        "ViewSymLiveAlias",
-        f5_tla,
-        f5_cfg,
-        &o_orbits,
-        Limits::default(),
-    )
-    .expect("f5 orbits");
-    assert_eq!(r_f5.verdict, Verdict::Passed);
-    assert_eq!((r_f5.stats.distinct, r_f5.stats.generated), (1, 2));
+    assert!(matches!(
+        check_temp("ViewSymLiveAlias", f5_tla, f5_cfg, &o1, Limits::default()),
+        Err(Stop::Unsupported(_))
+    ));
 
     // 6. Parallel >32 initial states under VIEW + SYMMETRY (single moving tuple variable `st`)
     let par_tla = r#"---- MODULE ViewSymPar ----
@@ -5525,4 +5486,212 @@ Next == UNCHANGED x
         matches!(stop, warpspec_interp::Stop::Unsupported(_)),
         "expected Unsupported stop, got {stop:?}"
     );
+}
+
+#[test]
+fn view_liveness_requires_a_concrete_cycle() {
+    let model = r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = IF x < 2 THEN x + 1 ELSE x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+V == x % 2
+P == <>[](x = 2)
+====
+";
+    let cfg = "SPECIFICATION Spec VIEW V PROPERTY P";
+    let run = |source: &str| check_temp("M", source, cfg, &Options::default(), Limits::default());
+    assert!(matches!(run(model), Err(Stop::Unsupported(_))));
+    let collapsed = model.replace("x % 2", "x % 1");
+    assert!(matches!(run(&collapsed), Err(Stop::Unsupported(_))));
+    let still = collapsed.replace(r" /\ WF_x(Next)", "");
+    let Verdict::LivenessViolated { lasso, .. } = run(&still).unwrap().verdict else {
+        panic!("without fairness, x = 0 can stutter forever");
+    };
+    assert_eq!(
+        (lasso.stem, lasso.cycle, lasso.back_action()),
+        (0, 1, Some("Stuttering"))
+    );
+    assert_eq!(lasso.json["cycle"][0]["vars"]["x"], 0);
+    let ring = model.replace("IF x < 2 THEN x + 1 ELSE x", "(x + 1) % 2");
+    let Verdict::LivenessViolated { lasso, .. } = run(&ring).unwrap().verdict else {
+        panic!("the concrete ring never reaches 2");
+    };
+    assert_eq!(
+        (lasso.stem, lasso.cycle, lasso.back_action()),
+        (0, 2, Some("Next"))
+    );
+    assert_eq!(lasso.json["cycle"][0]["vars"]["x"], 0);
+    assert_eq!(lasso.json["cycle"][1]["vars"]["x"], 1);
+    assert_eq!(lasso.json["back_to"]["state"], 1);
+}
+
+#[test]
+fn view_aliases_preserve_temporal_atoms_and_close_at_a_concrete_entry() {
+    let cfg = "SPECIFICATION Spec VIEW V PROPERTY P";
+    let run = |model: &str| check_temp("M", model, cfg, &Options::default(), Limits::default());
+    for (name, model) in [
+        (
+            "ViewAtomsBranch",
+            include_str!("../../../specs/regress/ViewAtomsBranch.tla"),
+        ),
+        (
+            "ViewPass",
+            include_str!("../../../specs/regress/ViewPass.tla"),
+        ),
+    ] {
+        assert!(matches!(
+            run(&model.replace(name, "M")),
+            Err(Stop::Unsupported(_))
+        ));
+    }
+    let model = include_str!("../../../specs/regress/ViewLive.tla")
+        .replace("ViewLive", "M")
+        .replace("View ==", "V ==")
+        .replace("Settles ==", "P ==");
+    let Verdict::LivenessViolated { lasso, .. } = run(&model).unwrap().verdict else {
+        panic!("the fair ring never settles");
+    };
+    assert_eq!((lasso.stem, lasso.cycle), (0, 4));
+    for n in 0..4 {
+        assert_eq!(lasso.json["cycle"][n]["vars"]["n"], n);
+        assert_eq!(lasso.json["cycle"][n]["vars"]["x"], n % 2);
+    }
+    assert_eq!(lasso.json["back_to"]["state"], 1);
+    // the search only sees n = 0, 1, 2; the next trip must check n = 3 too
+    let changed = model.replace("P == <>[](x = 0)", "P == <>[](n = 3)");
+    assert!(matches!(run(&changed), Err(Stop::Unsupported(_))));
+    let changed_action = model.replace(
+        "WF_vars(Next)",
+        r"WF_vars((n # 2 /\ Next) \/ (n = 2 /\ x' = x /\ n' = 0))",
+    );
+    assert!(matches!(run(&changed_action), Err(Stop::Unsupported(_))));
+    let drifting = model.replace("(n + 1) % 4", "n + 1");
+    assert!(matches!(run(&drifting), Err(Stop::Unsupported(_))));
+    let transient = include_str!("../../../specs/regress/ViewPrunedInit.tla")
+        .replace("ViewPrunedInit", "M")
+        .replace("View ==", "V ==")
+        .replace("Live ==", "P ==");
+    let Verdict::LivenessViolated { lasso, .. } = check_temp(
+        "M",
+        &transient,
+        &format!("{cfg} CONSTRAINT Constr"),
+        &Options::default(),
+        Limits::default(),
+    )
+    .unwrap()
+    .verdict
+    else {
+        panic!("no state reaches 5");
+    };
+    assert_eq!((lasso.stem, lasso.cycle), (2, 2));
+    assert_eq!(lasso.json["cycle"][0]["vars"]["y"], 3);
+    assert_eq!(lasso.json["cycle"][1]["vars"]["y"], 4);
+    assert_eq!(lasso.json["back_to"]["state"], 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn simulation_output_distinguishes_denial_from_write_failure() {
+    use warpspec_interp::{SimOptions, SimReport, simulate};
+
+    let dir = std::env::temp_dir().join(format!("warpspec-sim-write-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let spec = dir.join("SimWrite.tla");
+    let cfg = dir.join("SimWrite.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE SimWrite ----\nVARIABLE x\nInit == x = 0\nNext == x' = 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init NEXT Next\n").unwrap();
+    let run = |file, grant| {
+        simulate(
+            &spec,
+            &cfg,
+            &SimOptions {
+                file: Some(file),
+                traces: 1,
+                depth: 1,
+                seed: 1,
+                startup_seed: 1,
+                replay: None,
+                refuse_draws: false,
+                workers: 1,
+                per_worker: Some(1),
+            },
+            RunConfig {
+                grant,
+                limits: Limits::default(),
+                options: Options::default(),
+            },
+        )
+    };
+    let failed = run("/dev/null/SimWrite".into(), effects::startup());
+    assert!(matches!(failed, Err(Stop::Fault(_))), "{failed:?}");
+    let granted = run(dir.join("Allowed"), effects::startup());
+    assert!(
+        matches!(
+            granted,
+            Ok(SimReport {
+                verdict: Verdict::Passed,
+                ..
+            })
+        ),
+        "{granted:?}"
+    );
+    let text = std::fs::read_to_string(dir.join("Allowed_0_0")).unwrap();
+    assert!(
+        text.contains("STATE_1 ==") && text.contains("x = 0"),
+        "{text}"
+    );
+    let denied = run(dir.join("Denied"), effects::startup_denying_output());
+    assert!(matches!(denied, Err(Stop::Unsupported(_))), "{denied:?}");
+    assert!(!dir.join("Denied_0_0").exists());
+    std::fs::write(
+        &spec,
+        "---- MODULE SimWrite ----\nEXTENDS TLC\nVARIABLE x\nASSUME PrintT(17)\nInit == x = 0\nNext == PrintT(23) /\\ x' = 1\n====\n",
+    )
+    .unwrap();
+    let printed = run("/dev/null/SimWrite".into(), effects::startup());
+    assert!(
+        matches!(&printed, Err(Stop::FaultAfterStartup { startup, .. }) if *startup == [["17"]]),
+        "{printed:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn view_aliases_only_need_agreement_while_a_check_remains_live() {
+    let dir = repo().join("specs/regress");
+    let run = |model: &str, cfg: &str| {
+        check(
+            &dir.join(format!("{model}.tla")),
+            &dir.join(format!("{cfg}.cfg")),
+            &Options::default(),
+            Limits::default(),
+        )
+    };
+    for (model, cfg, counts) in [
+        ("ViewAbi", "ViewAbi", (1, 2, 1)),
+        ("ViewTableau", "ViewTableauReaches", (1, 2, 1)),
+        ("ViewLive", "ViewLive", (2, 3, 2)),
+    ] {
+        let r = run(model, cfg).unwrap();
+        assert_eq!(r.verdict, Verdict::Passed, "{cfg}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            counts,
+            "{cfg}"
+        );
+    }
+    for (model, cfg) in [
+        ("ViewPass", "ViewPass"),
+        ("ViewMixedAtoms", "ViewMixedAtoms"),
+        ("ViewMixedAtoms", "ViewMixedAtomsRecurring"),
+    ] {
+        let r = run(model, cfg);
+        assert!(matches!(r, Err(Stop::Unsupported(_))), "{cfg}: {r:?}");
+    }
 }

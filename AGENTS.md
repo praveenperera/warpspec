@@ -7,8 +7,8 @@ contract except where a documented TLC soundness bug (recorded in
 64-bit arithmetic by default. With `--tlc-ints` or `warpspec tlc`, use TLC’s signed
 32-bit literals, arithmetic, open bounds and stage-specific errors throughout the run.
 See `docs/cli.md` and `docs/architecture.md`. Never copy a known TLC soundness bug for parity;
-do not extend the deprecated legacy `--unsafe-symmetry-liveness` /
-`SymmetryLiveness::Orbits` path (scheduled for removal from verdict paths).
+use the full state graph for temporal verdicts under SYMMETRY. Refuse temporal
+checks with both VIEW and SYMMETRY rather than checking cycles of orbits.
 
 ## TLC compatibility boundary
 
@@ -26,10 +26,9 @@ Classify every TLC difference before changing code or test expectations:
    emulations already on `master` (such as OpenJDK `System.getenv()` order in
    `warpspec-sema`, Java TimSort in `warpspec-tlc-value` and `warpspec-interp`, SANY
    `Hashtable` symbol order in `warpspec-syntax`, lazy-set source/cache tracking in
-   `warpspec-tlc-value`, oversized cfg integer general-error exit 255 under `--tlc-ints`,
-   and legacy `StackOverflowError`/`ClassCastException` paths in `warpspec-interp`) are
-   frozen: do not expand them into new compiler features, and replace accidental crash
-   emulations with narrow typed refusals as those areas are updated.
+   `warpspec-tlc-value`, the recursive temporal operator stack overflow diagnostic and oversized cfg integer general-error exit 255 under `--tlc-ints`)
+   are frozen. Refuse cyclic action subscripts and uncaught action casts of non-definitions
+   rather than reporting JVM crashes as specification errors.
 3. **Known TLC soundness bugs and artificial implementation limits.** Compute the
    mathematically sound result where supported; otherwise refuse. Artificial limits are
    JVM or TLC implementation ceilings (such as TLC's integer overflow when sizing temporal

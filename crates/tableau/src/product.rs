@@ -286,6 +286,30 @@ impl Rules {
             fair: fair.into_iter().collect(),
         }
     }
+    /// A repeated view disappears from the printed cycle. A concrete stutter must
+    /// preserve the selected tableau transition and every fairness credit it earned
+    pub fn check_view_hops(
+        &self,
+        states: &[u32],
+        mut from: u32,
+        hops: &[(u32, usize)],
+        stutter: impl Fn(usize, usize, usize) -> Option<usize>,
+        taken: impl Fn(usize, usize) -> bool,
+    ) -> Result<(), &'static str> {
+        for &(to, edge) in hops {
+            if states[from as usize] == states[to as usize]
+                && !stutter(from as usize, to as usize, edge).is_some_and(|same| {
+                    self.fair
+                        .iter()
+                        .all(|f| !taken(edge, f.step) || taken(same, f.step))
+                })
+            {
+                return Err("a VIEW cycle needs a non-stuttering step within one view");
+            }
+            from = to;
+        }
+        Ok(())
+    }
     /// Only cyclic components can witness a behavior
     pub fn component(&self, size: usize, looped: bool) -> Option<States<'_>> {
         (size > 1 || size == 1 && looped).then(|| States {
@@ -483,35 +507,6 @@ impl Best {
     }
 }
 
-/// The shortest-stem search includes the entire last distance group
-pub struct StemLimit {
-    remaining: usize,
-    farthest: u32,
-}
-impl StemLimit {
-    /// Starts with every target outstanding
-    pub fn new(targets: usize) -> Self {
-        Self {
-            remaining: targets,
-            farthest: 0,
-        }
-    }
-    /// Records the distance of a newly settled target
-    pub fn settle(&mut self, distance: u32) {
-        self.remaining -= 1;
-        self.farthest = distance
-    }
-    /// Stops only beyond the farthest settled target
-    pub fn past(&self, distance: u32) -> bool {
-        self.remaining == 0 && distance > self.farthest
-    }
-}
-
-/// Whether a settled edge can extend a shortest stem
-pub fn tight(from: u32, to: u32, s: u32, t: u32) -> bool {
-    to == from + cost(s, t)
-}
-
 /// Ordered obligations that the walk has not yet witnessed
 pub struct Cycle<'a> {
     outstanding: Vec<Option<Need<'a>>>,
@@ -566,6 +561,132 @@ impl<'a> Cycle<'a> {
             self.sought = Some(i);
             (need, remaining.next().is_none().then_some(back))
         }))
+    }
+}
+
+/// A concrete witness. Each state carries its incoming label except the initial state
+pub struct ViewWitness<S, L> {
+    /// Concrete states in order, without the duplicated closing target
+    pub path: Vec<(S, Option<L>)>,
+    /// Index of the concrete state the final step reaches
+    pub first: usize,
+    /// The closing action, or none for stuttering
+    pub back: Option<L>,
+}
+
+/// Lift a normalized view walk to a concrete cycle at the same product position.
+/// A first trip may be transient, so only a repeated concrete cycle entry closes it
+pub fn replay_view<S, L, E>(
+    stem: &[u32],
+    cycle: &[u32],
+    initial: S,
+    same: impl Fn(&S, &S) -> bool,
+    step: impl Fn(&S, u32) -> Result<(L, S), E>,
+    validate: impl Fn(u32, u32, &S, &S) -> Result<(), E>,
+    exhausted: impl FnOnce() -> E,
+) -> Result<ViewWitness<S, L>, E> {
+    let mut path = vec![(initial, None)];
+    let mut from = stem.first().copied().unwrap_or(cycle[0]);
+    for &to in stem.iter().chain(cycle).skip(1).take(stem.len()) {
+        let s = &path.last().unwrap().0;
+        let (label, t) = step(s, to)?;
+        validate(from, to, s, &t)?;
+        path.push((t, Some(label)));
+        from = to;
+    }
+    if cycle.len() == 1 {
+        let s = &path.last().unwrap().0;
+        validate(from, from, s, s)?;
+        return Ok(ViewWitness {
+            path,
+            first: stem.len(),
+            back: None,
+        });
+    }
+    // a lossy view may hide an unbounded counter
+    for _ in 0..64 {
+        for (offset, &to) in cycle
+            .iter()
+            .enumerate()
+            .skip(1)
+            .chain(std::iter::once((0, &cycle[0])))
+        {
+            let s = &path.last().unwrap().0;
+            let (label, t) = step(s, to)?;
+            validate(from, to, s, &t)?;
+            if offset == 0
+                && let Some(first) = (stem.len()..path.len())
+                    .step_by(cycle.len())
+                    .find(|&i| same(&path[i].0, &t))
+            {
+                return Ok(ViewWitness {
+                    path,
+                    first,
+                    back: Some(label),
+                });
+            }
+            path.push((t, Some(label)));
+            from = to;
+        }
+    }
+    Err(exhausted())
+}
+
+/// Remove consecutive repeated views without changing the cycle entry
+pub fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>) {
+    cycle.dedup();
+    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
+        cycle.pop();
+    }
+    stem.dedup();
+    if stem.last() == cycle.first() {
+        stem.pop();
+    }
+}
+
+/// A pass needs agreement across the whole graph. A violation instead needs
+/// a concrete witness and must not depend on aliases in unrelated components
+#[derive(Default)]
+pub enum ViewAgreement {
+    /// Every observed alias preserved the temporal predicates
+    #[default]
+    Consistent,
+    /// At least one alias changed a predicate or prevented its evaluation
+    Unproven,
+}
+
+impl ViewAgreement {
+    /// An arrival that leaves every tableau node cannot affect this check's
+    /// future. A check without tableau predicates has no such exit condition
+    pub fn live_in<'a>(
+        mut nodes: impl Iterator<Item = &'a [u32]>,
+        tableau: impl Fn(u32) -> bool,
+        arrival: &[u64],
+    ) -> bool {
+        nodes.any(|lits| {
+            lits.iter().all(|&raw| {
+                let lit = Literal::decode(raw);
+                !lit.tableau(&tableau)
+                    || lit.holds(|k| arrival[k as usize / 64] >> (k % 64) & 1 != 0)
+            })
+        })
+    }
+
+    /// A later match cannot restore an earlier loss of information
+    pub fn observe(&mut self, agrees: bool) {
+        if !agrees {
+            *self = Self::Unproven;
+        }
+    }
+
+    /// Require a complete proof before accepting a graph with no counterexample
+    pub fn require_pass(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Consistent => Ok(()),
+            Self::Unproven => {
+                Err("merged states could not be shown to agree on temporal predicates")
+            }
+        }
     }
 }
 
@@ -736,11 +857,6 @@ mod tests {
         best.offer(3, 0, 6, None);
         assert!(best.done(3));
         assert_eq!(best.finish(), Some((4, Some((5, 7)))));
-        let mut limit = StemLimit::new(1);
-        limit.settle(3);
-        assert!(!limit.past(3));
-        assert!(limit.past(4));
-        assert!(tight(2, 2, 1, 1));
         assert!(!improves(2, 2));
     }
 

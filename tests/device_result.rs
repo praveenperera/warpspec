@@ -20,7 +20,7 @@ use device::{
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, Candidate as Checked, Check, Emission, EngineStop, Expansion,
+    Admission, BfsExit, Candidate as Checked, Check, ClaimError, Emission, EngineStop, Expansion,
     ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck,
     Occurrence, Predicate, Progress, Request, Search, SearchExit, Stop as ClaimStop,
     SuccessorCheck, Visit,
@@ -988,13 +988,21 @@ fn incomplete_or_corrupted_metadata_is_refused() {
     )
     .unwrap_err();
     assert!(matches!(driver, DeviceStop::Device(ref m) if m == "no GPU"));
-    assert!(matches!(
-        driver.claim(&admitted).unwrap().outcome(),
-        SearchExit::Stopped(EngineStop {
-            reason: ClaimStop::Internal { .. },
-            ..
-        })
-    ));
+    for stop in [
+        driver,
+        DeviceStop::Load("kernel unavailable".into()),
+        DeviceStop::Memory("allocation failed".into()),
+        DeviceStop::Driver("execution failed".into()),
+        DeviceStop::Claim(ClaimError::Evidence),
+    ] {
+        assert!(matches!(
+            stop.claim(&admitted).unwrap().outcome(),
+            SearchExit::Stopped(EngineStop {
+                reason: ClaimStop::Internal { .. },
+                progress: Progress::Unavailable,
+            })
+        ));
+    }
 }
 
 /// A model of another name, one with a liveness pass the request did not ask about, and one
@@ -1542,7 +1550,7 @@ fn kept_only_tracers_decline_pruned_init_for_passes_and_failures() {
             "{stop:?}"
         );
         assert_eq!(
-            stop.into_decline_blocker().unwrap().kind,
+            stop.decline_blocker().unwrap().kind,
             Kind::UnsupportedConstruct
         );
     }
@@ -1580,7 +1588,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             listed: 1
         }))
     ));
-    assert!(stop.into_decline_blocker().is_err());
+    assert!(stop.decline_blocker().is_none());
 
     let failure = with_pruned_init(meta(vec![], true), vec![1], vec![0], 1);
     let mut search = level_search(&failure, &device(), None);
@@ -1588,7 +1596,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
     let stop = settle(&request(&failure), Ok(search), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
-    assert!(stop.into_decline_blocker().is_err());
+    assert!(stop.decline_blocker().is_none());
 
     // an Init cutoff cannot admit more distinct states than kept Init states or partial totals
     let corrupt_cut = outcome(
@@ -1610,7 +1618,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
     let stop = settle(&request(&failure), Ok(corrupt_cut), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
-    assert!(stop.into_decline_blocker().is_err());
+    assert!(stop.decline_blocker().is_none());
 
     let corrupt_distinct = outcome(
         Totals {
@@ -1631,7 +1639,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
     let stop = settle(&request(&failure), Ok(corrupt_distinct), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
-    assert!(stop.into_decline_blocker().is_err());
+    assert!(stop.decline_blocker().is_none());
 
     let valid_cut = outcome(
         Totals {
@@ -1657,7 +1665,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             warpspec_gpu::trace::OrderedRecordError::PrunedInit
         ))
     ));
-    assert!(stop.into_decline_blocker().is_ok());
+    assert!(stop.decline_blocker().is_some());
 
     // partially pruned Init: distinct states cannot exceed kept Init states + generated successors
     let partial_failure = with_pruned_init(meta(vec![0], true), vec![1], vec![0, 1], 2);
@@ -1685,7 +1693,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     )
     .unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
-    assert!(stop.into_decline_blocker().is_err());
+    assert!(stop.decline_blocker().is_none());
 
     // non-symmetric failures must still report the kept Init count
     let corrupt_nonsym_init = outcome(
@@ -1713,7 +1721,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     )
     .unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
-    assert!(stop.into_decline_blocker().is_err());
+    assert!(stop.decline_blocker().is_none());
 
     let valid_partial = outcome(
         Totals {
@@ -1739,7 +1747,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             warpspec_gpu::trace::OrderedRecordError::PrunedInit
         ))
     ));
-    assert!(stop.into_decline_blocker().is_ok());
+    assert!(stop.decline_blocker().is_some());
 
     let corrupt_finished_distinct = outcome(
         Totals {
@@ -1754,7 +1762,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     let mut tracer = Tracer::new(device(), &m, 2).unwrap();
     let stop = settle(&request(&m), Ok(corrupt_finished_distinct), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
-    assert!(stop.into_decline_blocker().is_err());
+    assert!(stop.decline_blocker().is_none());
 
     for (init, gen_all) in [(2, 6), (1, 1)] {
         let mut search = level_search(&m, &device(), None);
@@ -1767,7 +1775,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             DeviceStop::Evidence(Evidence::Disagree(Disagreement::Seeded { .. }))
                 | DeviceStop::Claim(_)
         ));
-        assert!(stop.into_decline_blocker().is_err());
+        assert!(stop.decline_blocker().is_none());
     }
     let dev = Device {
         stream: Some(vec![kept(0, 0, 0).result]),
@@ -1775,7 +1783,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     };
     let stop = run(&m, dev, None).unwrap_err();
     assert!(matches!(stop, DeviceStop::Evidence(Evidence::Trace(_))));
-    assert!(stop.into_decline_blocker().is_err());
+    assert!(stop.decline_blocker().is_none());
 }
 
 #[test]

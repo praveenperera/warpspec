@@ -662,6 +662,9 @@ impl<'a> Spec<'a> {
                 Err(DeclineReason::StateArithmetic.into())
             }
             Err(f) => match f.class() {
+                FaultClass::Internal => {
+                    unreachable!("pure integer operations have no engine state")
+                }
                 FaultClass::Module | FaultClass::Overflow => {
                     let label = f.message().to_owned();
                     self.fail(FaultCause::ModuleError, label, id)

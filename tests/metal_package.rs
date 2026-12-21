@@ -597,7 +597,7 @@ Inv == x \\in {0, 1}
             "{:?}",
             c.settled.err()
         );
-        assert!(matches!(stop_reason(&c), ClaimStop::Internal { .. }));
+        assert!(matches!(stop_reason(&c), ClaimStop::Refusal { .. }));
         assert_eq!(c.archive, None);
     }
 

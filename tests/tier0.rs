@@ -259,29 +259,7 @@ fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
 }
 
 #[test]
-fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
-    // a liveness property with no tableau under SYMMETRY checked over its orbits, which auto
-    // leaves to the compiled model
-    let s = "tests/specs/tier0_liveness/SymLive.tla";
-    let c = "tests/specs/tier0_liveness/SymLiveOrbits.cfg";
-    let orbits = "--unsafe-symmetry-liveness";
-    let out = tier0(&["check", s, c, "--cpu", "--no-cache", "--json", orbits])
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    assert_eq!(outcome(&v), "declined", "{v}");
-    assert_eq!(v["result"], "ok", "{v}");
-    assert_eq!(counts(&v), (3, 4, 3));
-
-    let out = tier0(&["check", s, c, "--cpu-backend", "interp", "--json", orbits])
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(msg.starts_with("unsupported by the interpreter"), "{msg}");
-
+fn forced_interpreter_checks_without_a_limit() {
     // forced, it checks with no limit
     let out = tier0(&[
         "check",
@@ -294,7 +272,8 @@ fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
     .output()
     .expect("run warpspec");
     let v = json(&out);
-    assert_eq!(outcome(&v), "checked", "{v}");
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(counts(&v), (64, 193, 7));
 }
 

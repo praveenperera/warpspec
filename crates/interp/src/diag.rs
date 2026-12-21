@@ -209,7 +209,7 @@ impl DumpWriter {
     /// Creates the dump `opt` names, with the live gate owner's permit for it
     pub(crate) fn create(opt: &DumpOption, permit: OutputPermit<'_>) -> R<Self> {
         let file = permit.create().map_err(|e| {
-            Fault::unsupported(format!("create dump file {}: {e}", opt.path.display()))
+            Fault::Internal(format!("create dump file {}: {e}", opt.path.display()))
         })?;
         let mut w = Self {
             out: BufWriter::with_capacity(1 << 16, file),
@@ -235,13 +235,13 @@ impl DumpWriter {
     fn write_bytes(&mut self, b: &[u8]) -> R<()> {
         self.out
             .write_all(b)
-            .map_err(|e| Fault::unsupported(format!("write dump {}: {e}", self.path.display())))
+            .map_err(|e| Fault::Internal(format!("write dump {}: {e}", self.path.display())))
     }
 
     fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> R<()> {
         self.out
             .write_fmt(args)
-            .map_err(|e| Fault::unsupported(format!("write dump {}: {e}", self.path.display())))
+            .map_err(|e| Fault::Internal(format!("write dump {}: {e}", self.path.display())))
     }
 
     pub(crate) fn stop(&mut self) {
@@ -356,7 +356,7 @@ impl DumpWriter {
         }
         self.out
             .flush()
-            .map_err(|e| Fault::unsupported(format!("flush dump {}: {e}", self.path.display())))?;
+            .map_err(|e| Fault::Internal(format!("flush dump {}: {e}", self.path.display())))?;
         Ok(match self.format {
             DumpFormat::Dot { .. } => DumpReport::Dot {
                 path: self.path,
@@ -555,5 +555,5 @@ pub(crate) fn write_sim_behavior_file(
     let permit = authority.output_file(&path).map_err(Fault::unsupported)?;
     permit
         .write_creating_parents(out.as_bytes())
-        .map_err(|e| Fault::unsupported(format!("write simulated trace {}: {e}", path.display())))
+        .map_err(|e| Fault::Internal(format!("write simulated trace {}: {e}", path.display())))
 }

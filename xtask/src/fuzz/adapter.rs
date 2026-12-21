@@ -1134,6 +1134,13 @@ mod tests {
     }
 
     #[test]
+    fn runner_fault_is_not_a_refusal() {
+        let error: super::ReportError =
+            serde_json::from_str(r#"{"kind":"runner","reason":"fault"}"#).unwrap();
+        assert!(matches!(error.stopped(1), super::Stopped::Fault));
+    }
+
+    #[test]
     fn encoding_stop_is_no_tlc_failure() {
         let o = Outcome::from_report(
             r#"{"result":"stopped","exit_code":1,"error":{"kind":"encoding_overflow","message":"Encoding overflow"}}"#,

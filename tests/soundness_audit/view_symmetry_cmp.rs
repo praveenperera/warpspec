@@ -693,7 +693,7 @@ Next == (x' = s2 /\ y' = 0) \/ (x' = s1 /\ y' = 1)
         inv_pass_tla,
         inv_cfg,
         &Tlc::Passed((2, 5, 2)),
-        &Tlc::Passed((2, 5, 2)),
+        &Tlc::Refused,
         &Tlc::Stopped("runner"),
     );
 
@@ -719,7 +719,7 @@ Next == x' = s2 /\ y' = 1
         inv_fail_tla,
         inv_cfg,
         &Tlc::Violated("Inv", &inv_trace),
-        &Tlc::Violated("Inv", &inv_trace),
+        &Tlc::Refused,
         &Tlc::Stopped("runner"),
     );
 
@@ -743,7 +743,7 @@ Next == y < 3 /\ x' \in {s1, s2} /\ y' = y + 1
         con_tla,
         con_cfg,
         &Tlc::Passed((3, 8, 3)),
-        &Tlc::Passed((3, 8, 3)),
+        &Tlc::Refused,
         &Tlc::Stopped("runner"),
     );
 
@@ -795,8 +795,6 @@ Next == x = s1 /\ x' = s2
     );
 
     // 5. Liveness PROPERTIES under VIEW + SYMMETRY:
-    // Default unreduced mode refuses cleanly; `--unsafe-symmetry-liveness` checks TLC's
-    // exact VIEW(min_orbit(s)) graph (pass, violation with lasso, and aliased-orbit pass)
     let live_pass_tla = r#"---- MODULE ViewSymLivePass ----
 EXTENDS Naturals, TLC
 CONSTANTS s1, s2
@@ -821,38 +819,14 @@ PropPass == <>[](step \in {1, 2})
         &Tlc::Refused,
         &Tlc::Refused,
     );
-    let (spec_p, conf_p) = write_spec(
-        dir.path(),
-        "ViewSymLivePassOrbits",
-        &live_pass_tla.replace("ViewSymLivePass", "ViewSymLivePassOrbits"),
-        live_pass_cfg,
+    let (spec, conf) = write_spec(dir.path(), "ViewSymLivePass", live_pass_tla, live_pass_cfg);
+    let (code, v) = check_with(
+        &spec,
+        &conf,
+        &["--cpu-backend", "interp", "--skip-liveness"],
+        &[],
     );
-    for (tag, args, env) in [
-        (
-            "interp",
-            &["--cpu-backend", "interp", "--unsafe-symmetry-liveness"][..],
-            &[][..],
-        ),
-        (
-            "auto-cold",
-            &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"][..],
-            &[][..],
-        ),
-        (
-            "auto-promoted",
-            &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"][..],
-            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
-        ),
-    ] {
-        let (code, v) = check_with(&spec_p, &conf_p, args, env);
-        assert_report(
-            &format!("ViewSymLivePass orbits {tag}"),
-            code,
-            v,
-            &Tlc::Passed((3, 4, 3)),
-        );
-    }
-
+    assert_report("safety only", code, v, &Tlc::Passed((3, 4, 3)));
     let live_fail_tla = r#"---- MODULE ViewSymLiveFail ----
 EXTENDS Naturals, TLC
 CONSTANTS s1, s2
@@ -869,67 +843,11 @@ PropFail == <>(step = 3)
 "#;
     let live_fail_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropFail\n";
     let (spec, conf) = write_spec(dir.path(), "ViewSymLiveFail", live_fail_tla, live_fail_cfg);
-    for (tag, args, env) in [
-        (
-            "interp",
-            &["--cpu-backend", "interp", "--unsafe-symmetry-liveness"][..],
-            &[][..],
-        ),
-        (
-            "auto-cold",
-            &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"][..],
-            &[][..],
-        ),
-        (
-            "auto-promoted",
-            &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"][..],
-            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
-        ),
-    ] {
-        let (code, v) = check_with(&spec, &conf, args, env);
-        assert_eq!(code, Some(13), "{tag}: {v}");
-        assert_eq!(v["result"], "violation", "{tag}: {v}");
-        assert_eq!(v["violation"]["property"], "PropFail", "{tag}: {v}");
-        assert_eq!(counts(&v), (3, 4, 3), "{tag}: {v}");
-        let stem: Vec<Value> = v["lasso_trace"]["stem"]
-            .as_array()
-            .unwrap_or_else(|| panic!("lasso stem: {v}"))
-            .iter()
-            .map(|s| s["vars"].clone())
-            .collect();
-        let cycle: Vec<Value> = v["lasso_trace"]["cycle"]
-            .as_array()
-            .unwrap_or_else(|| panic!("lasso cycle: {v}"))
-            .iter()
-            .map(|s| s["vars"].clone())
-            .collect();
-        assert_eq!(
-            stem,
-            vec![serde_json::json!({"step": 0, "x": "s1"})],
-            "{tag}: unexpected lasso stem {v}"
-        );
-        assert_eq!(
-            cycle,
-            vec![
-                serde_json::json!({"step": 1, "x": "s2"}),
-                serde_json::json!({"step": 2, "x": "s2"}),
-            ],
-            "{tag}: unexpected lasso cycle {v}"
-        );
-    }
-    for backend in ["jit", "rustc"] {
-        let (code, v) = check_with(
-            &spec,
-            &conf,
-            &["--cpu-backend", backend, "--unsafe-symmetry-liveness"],
-            &[],
-        );
-        assert_report(
-            &format!("ViewSymLiveFail {backend}"),
-            code,
-            v,
-            &Tlc::Refused,
-        );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
+        assert_report(backend, code, v.clone(), &Tlc::Refused);
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        assert!(v["stats"].is_null() && v["lasso_trace"].is_null(), "{v}");
     }
 
     // 5b. Asymmetric Next where TLC's VIEW+SYMMETRY graph aliases (s2, 0) to (s1, 0) and passes
@@ -956,24 +874,6 @@ Prop == <>[](phase = 0)
         &Tlc::Refused,
         &Tlc::Refused,
         &Tlc::Refused,
-    );
-    let (spec_a, conf_a) = write_spec(
-        dir.path(),
-        "ViewSymLiveAliasOrbits",
-        &alias_live_tla.replace("ViewSymLiveAlias", "ViewSymLiveAliasOrbits"),
-        alias_live_cfg,
-    );
-    let (code, v) = check_with(
-        &spec_a,
-        &conf_a,
-        &["--cpu-backend", AUTO_COLD, "--unsafe-symmetry-liveness"],
-        &[],
-    );
-    assert_report(
-        "ViewSymLiveAlias orbits auto-cold",
-        code,
-        v,
-        &Tlc::Passed((1, 2, 1)),
     );
 }
 

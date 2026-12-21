@@ -12,7 +12,7 @@
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_tableau::product::{
     Best, Cursor as Cur, Cycle, Judgment, Literal, MAX_NODES, Need, Order, Pairs, Parallel,
-    Rules, Site, StemLimit, competing, cost, improves, tight,
+    Rules, Site, competing, cost, improves,
 };
 use warpspec_tableau::tlc_schedule::Fair;
 
@@ -61,7 +61,7 @@ impl Graph<'_> {
     }
 
     #[inline]
-    fn reached_bit(&self, e: usize, atom: u32) -> bool {
+    pub(super) fn reached_bit(&self, e: usize, atom: u32) -> bool {
         self.db[e * self.dbw + atom as usize / 8] >> (atom % 8) & 1 != 0
     }
 
@@ -429,29 +429,6 @@ pub(super) struct Outcome {
     pub nodes: usize,
     /// The graph states of a counterexample's stem and cycle
     pub lasso: Option<(Vec<u32>, Vec<u32>)>,
-    /// Under a VIEW, the distinct graph states of the selected accepting component
-    pub comp_states: Vec<u32>,
-    /// Under a VIEW with a violation, the distinct graph states of every fair accepting
-    /// component, the selected one included: which one TLC selects depends on its
-    /// fingerprint order, so each must replay as TLC replays it
-    pub accepting: Vec<Vec<u32>>,
-    /// Under a VIEW with a violation, every shortest stem into the selected component, which
-    /// TLC's trace recovery may replay
-    pub stems: Stems,
-}
-
-/// The product edges on a shortest stem, in behavior steps as `zero_one` counts them, from
-/// an initial pair to a node of the selected fair accepting component. Which one TLC's trace
-/// recovery takes depends on its fingerprint order, as its breadth-first search for a path
-/// to the cycle takes successors in that order, so each must replay as TLC replays it
-#[derive(Default)]
-pub(super) struct Stems {
-    /// The initial pairs that start one: (node, state)
-    pub roots: Vec<(u32, u32)>,
-    /// Their edges, (from node, from state, to node, to state), by from node
-    pub edges: Vec<(u32, u32, u32, u32)>,
-    /// The component's nodes, ascending
-    pub targets: Vec<u32>,
 }
 
 /// The components' search: Pearce's index per node, its root bit, each node's label and the
@@ -467,8 +444,6 @@ struct Scc {
     next_label: u32,
     found_any: bool,
     order: Order,
-    /// When collecting, the distinct graph states of each fair accepting component found
-    comps: Option<Vec<Vec<u32>>>,
 }
 
 impl Scc {
@@ -605,19 +580,10 @@ impl Scc {
             Judgment::Prune(prune) => prune,
             Judgment::Accept => {
                 self.found_any = true;
-                let mut states = self.comps.is_some().then(Vec::new);
                 each_member(members, &mut |u| {
                     set_bit(&mut self.found, u as usize);
-                    if let Some(st) = states.as_mut() {
-                        st.push(p.st[u as usize]);
-                    }
                     Ok(())
                 })?;
-                if let (Some(comps), Some(mut st)) = (self.comps.as_mut(), states) {
-                    st.sort_unstable();
-                    st.dedup();
-                    comps.push(st);
-                }
                 return Ok(());
             }
         };
@@ -778,7 +744,7 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     }
     let m = p.len();
     if m == 0 {
-        return Ok(Outcome { nodes: 0, lasso: None, comp_states: Vec::new(), accepting: Vec::new(), stems: Stems::default() });
+        return Ok(Outcome { nodes: 0, lasso: None });
     }
 
     let rules = Rules::new(nodes.len(), accept.iter().map(|set| set.iter().map(|&q| q as usize)),
@@ -786,7 +752,7 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     let inits = p.inits();
     let scc = search(&p, &rules, &inits, Order::First, mem)?;
     if !scc.found_any {
-        return Ok(Outcome { nodes: m, lasso: None, comp_states: Vec::new(), accepting: Vec::new(), stems: Stems::default() });
+        return Ok(Outcome { nodes: m, lasso: None });
     }
 
     let Scc { label, mut rindex, root, found, .. } = scc;
@@ -802,124 +768,12 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     let comp = component(&label, &mut rindex, cl, mem)?;
     let k = Comp { label: &label[..], cl, nodes: &comp[..], local: &rindex[..] };
     let cycle = lasso(&p, &k, &rules, start, mem)?;
-    let mut comp_states = Vec::new();
-    let mut accepting = Vec::new();
-    let mut stems = Stems::default();
-    if g.view {
-        stems = stems_into(&p, &inits, &found[..], mem)?;
-        comp_states = comp.iter().map(|&v| p.st[v as usize]).collect();
-        comp_states.sort_unstable();
-        comp_states.dedup();
-        drop(comp);
-        drop(label);
-        drop(rindex);
-        // the search stopped at the first component; another search finds them all
-        accepting = search(&p, &rules, &inits, Order::All, mem)?.comps.unwrap_or_default();
-    }
-
-    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)), comp_states, accepting, stems })
-}
-
-/// Every shortest stem from the initial pairs `inits` into the nodes `found`, by behavior
-/// steps as `zero_one` counts them. A breadth-first search gives each node its distance; an
-/// edge is on a shortest stem when it adds exactly its cost and leads, by such edges, to a
-/// node of `found` no farther than the farthest
-fn stems_into(p: &Product, inits: &[u32], found: &[u64], mem: &Mem) -> Result<Stems> {
-    let m = p.len();
-    let words = m.div_ceil(64);
-    let targets: Vec<u32> = (0..m as u32).filter(|&v| bit(found, v as usize)).collect();
-    // distances plus 1, 0 for not yet reached, and the nodes settled, by distance
-    let (mut dist, mut settled) = (mem.zeroed::<u32>(m)?, mem.zeroed::<u64>(words)?);
-    let mut seq = Column::<u32>::new();
-    let mut queue = SpillDeque::<u32>::new(mem);
-    for &s in inits {
-        dist[s as usize] = 1;
-        queue.push_back(s, mem)?;
-    }
-    let mut limit = StemLimit::new(targets.len());
-    while let Some(v) = queue.pop_front()? {
-        if bit(&settled, v as usize) {
-            continue;
-        }
-        let dv = dist[v as usize];
-        // past the farthest target no node is on a shortest stem to one
-        if limit.past(dv) {
-            break;
-        }
-        set_bit(&mut settled, v as usize);
-        seq.push(v);
-        seq.flush_if_full(mem)?;
-        if bit(found, v as usize) {
-            limit.settle(dv);
-        }
-        let sv = p.st[v as usize];
-        let mut push = Ok(());
-        p.each(v, |w, _, t| {
-            let c = cost(sv, t);
-            let d = dv + c;
-            if push.is_ok() && improves(dist[w as usize], d) {
-                dist[w as usize] = d;
-                push = if c == 0 { queue.push_front(w, mem) } else { queue.push_back(w, mem) };
-            }
-        });
-        push?;
-    }
-    drop(queue);
-    let seq = seq.finish(mem)?;
-    let tight = |v: u32, w: u32, t: u32| bit(&settled, w as usize) && tight(dist[v as usize], dist[w as usize], p.st[v as usize], t);
-    // the nodes on a shortest stem, marked from the farthest back: a group of one distance
-    // is passed over again until no stuttering edge inside it marks another
-    let mut on = mem.zeroed::<u64>(words)?;
-    let mut hi = seq.len();
-    while hi > 0 {
-        let d = dist[seq[hi - 1] as usize];
-        let mut lo = hi;
-        while lo > 0 && dist[seq[lo - 1] as usize] == d {
-            lo -= 1;
-        }
-        loop {
-            let mut changed = false;
-            for &v in seq[lo..hi].iter().rev() {
-                if bit(&on, v as usize) {
-                    continue;
-                }
-                let mut hit = bit(found, v as usize);
-                if !hit {
-                    p.each(v, |w, _, t| hit |= tight(v, w, t) && bit(&on, w as usize));
-                }
-                if hit {
-                    set_bit(&mut on, v as usize);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        hi = lo;
-    }
-    let roots = inits.iter().filter(|&&v| bit(&on, v as usize)).map(|&v| (v, p.st[v as usize])).collect();
-    let mut edges = Vec::new();
-    for &v in seq.iter() {
-        if !bit(&on, v as usize) {
-            continue;
-        }
-        let sv = p.st[v as usize];
-        p.each(v, |w, _, t| {
-            // a node's edge to itself replays nothing
-            if w != v && tight(v, w, t) && bit(&on, w as usize) {
-                edges.push((v, sv, w, t));
-            }
-        });
-    }
-    edges.sort_unstable();
-    edges.dedup();
-    Ok(Stems { roots, edges, targets })
+    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)) })
 }
 
 /// Searches the product's components from its initial pairs `inits`, marking the nodes of
 /// fair accepting ones in `found`: under `Order::First` (VIEW) it stops at the first in Tarjan
-/// order, as TLC does, and under `Order::All` it records every one's graph states in `comps`
+/// order, as TLC does
 fn search(p: &Product, rules: &Rules, inits: &[u32], order: Order, mem: &Mem) -> Result<Scc> {
     let m = p.len();
     let words = m.div_ceil(64);
@@ -931,7 +785,6 @@ fn search(p: &Product, rules: &Rules, inits: &[u32], order: Order, mem: &Mem) ->
         next_label: 1,
         found_any: false,
         order,
-        comps: (order == Order::All).then(Vec::new),
     };
     // the first pass searches every node, all labeled 0, starting from initial pairs so
     // Tarjan completion order matches TLC under VIEW; each later pass searches a component
@@ -1086,7 +939,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
     visit(&mut cycle, None, start);
     while let Some((need, closing)) = cycle.target(&back).map_err(|why| eyre!("checker error: {why}"))? {
         let from = *walk.last().expect("the walk starts at start");
-        let seg = seek(p, k, from, &need, closing, mem)?;
+        let seg = seek(p, k, rules, from, &need, closing, mem)?;
         for &(v, e) in &seg {
             visit(&mut cycle, Some(e), v);
         }
@@ -1095,7 +948,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
 
     for (need, closing) in Cycle::close(start, walk.len() > 1, &back) {
         let from = *walk.last().expect("a nonempty walk");
-        let seg = seek(p, k, from, &need, closing, mem)?;
+        let seg = seek(p, k, rules, from, &need, closing, mem)?;
         walk.extend(seg.into_iter().map(|(v, _)| v));
     }
     // the walk ends where it began, which the cycle's last step returns to
@@ -1174,6 +1027,7 @@ fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
 fn seek(
     p: &Product,
     k: &Comp,
+    rules: &Rules,
     from: u32,
     need: &Need,
     back: Option<&[u32]>,
@@ -1245,6 +1099,16 @@ fn seek(
     if let Some(last) = past {
         hops.push(last);
     }
+    if p.g.view {
+        rules.check_view_hops(&p.st, from, &hops, |a, b, edge| {
+            let s = p.st[a];
+            if p.g.reaches_own(edge, s) {
+                return Some(edge);
+            }
+            p.g.edges(s).find(|&e| p.g.dst[e] == s && p.g.reaches_own(e, s)
+                && p.step_ok(p.q[a] as usize, e) && p.arrives(p.q[b] as usize, e, s))
+        }, |e, step| p.g.step_bit(e, step as u32)).map_err(crate::HostStop::unsupported)?;
+    }
     Ok(hops)
 }
 
@@ -1271,7 +1135,33 @@ mod tests {
     }
 
     #[test]
-    fn view_stems_hold_every_shortest_stem_into_the_component() {
+    fn view_selects_one_of_two_accepting_sinks() {
+        let spill = super::super::LiveSpill { dir: std::env::temp_dir().join("warpspec-prod-unit"), ram: u64::MAX };
+        let mem = Mem::new(&spill);
+        const NODES: &[TNode] = &[(true, &[], &[0])];
+        let c: LiveCheck = ("P", NODES, &[]);
+
+        // 0 -> {1, 2}, 1 -> 1, 2 -> 2: two incomparable sink accepting components
+        let off = [0u64, 2, 3, 4];
+        let dst = [1u32, 2, 1, 2];
+        let eb = [0u8; 4];
+        let sb = [0u8; 3];
+        let g_view = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let out = check(&g_view, &c, &[], 0, &mem).unwrap();
+        assert!(matches!(out.lasso, Some((ref stem, ref cycle)) if stem == &[0] && (cycle == &[1] || cycle == &[2])));
+
+        // 0 -> {0, 1}, 1 -> 1: upstream component {0} reaches sink {1}, so {1} is uniquely first
+        let off_chain = [0u64, 2, 3];
+        let dst_chain = [0u32, 1, 1];
+        let eb_chain = [0u8; 3];
+        let sb_chain = [0u8; 2];
+        let g_chain = Graph { off: &off_chain, dst: &dst_chain, eb: &eb_chain, ebw: 1, sb: &sb_chain, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let out = check(&g_chain, &c, &[], 0, &mem).unwrap();
+        assert_eq!(out.lasso, Some((vec![0], vec![1])));
+    }
+
+    #[test]
+    fn view_selects_a_shortest_stem_into_the_component() {
         let spill = super::super::LiveSpill { dir: std::env::temp_dir().join("warpspec-prod-unit"), ram: u64::MAX };
         let mem = Mem::new(&spill);
         const NODES: &[TNode] = &[(true, &[], &[0])];
@@ -1287,14 +1177,6 @@ mod tests {
         let g = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let out = check(&g, &c, &[], 0, &mem).unwrap();
         assert_eq!(out.lasso, Some((vec![0, 1, 3], vec![4])));
-        assert_eq!(out.stems.roots, [(0, 0)]);
-        assert_eq!(out.stems.edges, [(0, 0, 1, 1), (0, 0, 2, 2), (1, 1, 3, 3), (2, 2, 3, 3), (3, 3, 4, 4)]);
-        assert_eq!(out.stems.targets, [4]);
-
-        // without VIEW no stem is kept
-        let plain = Graph { view: false, ..g };
-        let out = check(&plain, &c, &[], 0, &mem).unwrap();
-        assert!(out.stems.edges.is_empty() && out.stems.roots.is_empty());
     }
 
     #[test]

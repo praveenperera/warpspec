@@ -81,7 +81,7 @@ impl ConformStop {
             | Verdict::InitTemporalError { .. }
             | Verdict::ActionPropertyError { .. }
             | Verdict::Continued(_) => {
-                return Self::Stop(Stop::Unsupported(
+                return Self::Stop(Stop::Fault(
                     "startup returned a search verdict before matching the log".into(),
                 ));
             }
@@ -402,7 +402,7 @@ fn walk<'a>(
             opts.nearest,
             m.budget(),
         )
-        .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+        .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
         return Ok(build_run_json(
             opts,
             observations,
@@ -439,7 +439,7 @@ fn walk<'a>(
         }
         let (_, f) = frontier[0].violated.as_ref().expect("violated entry");
         let trace = build_trace(prog, nodes.as_slice(), f.node)
-            .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+            .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
         return Ok(build_run_json(
             opts,
             observations,
@@ -503,7 +503,7 @@ fn walk<'a>(
                         &mut next_frontier,
                         gate,
                     )
-                    .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+                    .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
                     if (next_frontier.len() as u64) > opts.max_frontier {
                         return Err(ConformStop::Stop(Stop::Limit(format!(
                             "log line {} matched more than --max-frontier ({}) states",
@@ -527,9 +527,7 @@ fn walk<'a>(
                             gate,
                             || "conformance mismatch candidates".into(),
                         )
-                        .map_err(|f| {
-                            ConformStop::Stop(Stop::Unsupported(f.message().to_string()))
-                        })?;
+                        .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
                 }
             }
         }
@@ -766,7 +764,7 @@ fn walk<'a>(
                 .take(opts.nearest)
                 .map(|fe| state_vals_json(prog, &fe.state))
                 .collect::<R<Vec<_>>>()
-                .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+                .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
             let (nearest, from_node) = rank_step_candidates(
                 prog,
                 candidates.drain(..).collect(),
@@ -774,14 +772,14 @@ fn walk<'a>(
                 opts.nearest,
                 m.budget(),
             )
-            .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+            .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
             // with no candidate, as when a matched state deadlocks, show how the first was reached
             let trace = build_trace(
                 prog,
                 nodes.as_slice(),
                 from_node.unwrap_or_else(|| frontier[0].rep_node()),
             )
-            .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+            .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
             return Ok(build_run_json(
                 opts,
                 observations,
@@ -827,7 +825,7 @@ fn walk<'a>(
             }
             let (_, f) = frontier[0].violated.as_ref().expect("violated entry");
             let trace = build_trace(prog, nodes.as_slice(), f.node)
-                .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?;
+                .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
             let hidden = nodes[f.node].line.is_none();
             return Ok(build_run_json(
                 opts,
@@ -880,7 +878,7 @@ fn walk<'a>(
             .unwrap_or_else(|| frontier[0].rep_node());
         Some(
             build_trace(prog, nodes.as_slice(), clean_node)
-                .map_err(|f| ConformStop::Stop(Stop::Unsupported(f.message().to_string())))?,
+                .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?,
         )
     } else {
         None
