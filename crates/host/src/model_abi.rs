@@ -3084,6 +3084,27 @@ mod tests {
         });
     }
 
+    #[test]
+    fn view_cycle_cannot_close_on_an_alias() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        type P = generated::live_counter::Params;
+        unsafe extern "C" fn parity(_: *mut c_void, s: *const u64) -> u64 {
+            1 + Bridge::<P>::state(s)[0] % 2
+        }
+        // the fair counter reaches 3, but the view sends 1 -> 2 back to the view of 0
+        let vt = Bridge::<P>::vtable(true).cast_mut();
+        unsafe {
+            (*(*vt).meta.cast_mut()).has_view = true;
+            (*vt).fingerprint = Some(parity);
+            install(vt, None, P::meta().code).unwrap();
+        }
+        for decode in [true, false] {
+            let err = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::auto(None).unwrap()).unwrap_err();
+            assert_eq!(err.downcast_ref::<crate::HostStop>().unwrap().reason, warpspec_abi::StopReason::Unsupported);
+        }
+    }
+
     /// A library that fingerprints a VIEW gets its liveness checked on the graph of views, as
     /// TLC does, unless it also has SYMMETRY, whose liveness pass walks single states
     #[test]

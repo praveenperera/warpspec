@@ -3329,6 +3329,25 @@ Inv == \{op} x, y \in s : IF {first} = {k} THEN {decision} ELSE 1 \div ({k} - {s
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["temporal"]);
     if rng.chance(1, 6) {
+        if rng.chance(1, 12) {
+            // a fair counter cannot loop before its bound, even if the view repeats
+            features.insert("view_cycle_closure");
+            let modulus = rng.pick(&[1, 2, 3]);
+            let body = format!(
+                r"VARIABLE x
+Init == x = 0
+Next == x' = IF x < 2 THEN x + 1 ELSE x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+V == x % {modulus}
+Prop == <>[](x = 2)
+"
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: "SPECIFICATION Spec\nVIEW V\nPROPERTY Prop\n".into(),
+                features,
+            };
+        }
         if rng.chance(1, 2) {
             // keep these checks free of other failures that can stop the search first
             const BROKEN: &str = r#"x' = 1 \/ (PrintT("NEXT_ERR") /\ x' = 1 \div 0)"#;
@@ -4213,6 +4232,7 @@ mod tests {
                     "stop_prints_after_finalizers",
                     "stop_prints_before_replay",
                     "view_reached_short_circuit",
+                    "view_cycle_closure",
                     "safety_hit_then_solution",
                     "lasso_alias_recovery",
                     "safety_hit_alias_recovery",

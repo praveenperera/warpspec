@@ -5487,3 +5487,42 @@ Next == UNCHANGED x
         "expected Unsupported stop, got {stop:?}"
     );
 }
+
+#[test]
+fn view_liveness_requires_a_concrete_cycle() {
+    let model = r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = IF x < 2 THEN x + 1 ELSE x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+V == x % 2
+P == <>[](x = 2)
+====
+";
+    let cfg = "SPECIFICATION Spec VIEW V PROPERTY P";
+    let run = |source: &str| check_temp("M", source, cfg, &Options::default(), Limits::default());
+    assert!(matches!(run(model), Err(Stop::Unsupported(_))));
+    let collapsed = model.replace("x % 2", "x % 1");
+    assert!(matches!(run(&collapsed), Err(Stop::Unsupported(_))));
+    let still = collapsed.replace(r" /\ WF_x(Next)", "");
+    let Verdict::LivenessViolated { lasso, .. } = run(&still).unwrap().verdict else {
+        panic!("without fairness, x = 0 can stutter forever");
+    };
+    assert_eq!(
+        (lasso.stem, lasso.cycle, lasso.back_action()),
+        (0, 1, Some("Stuttering"))
+    );
+    assert_eq!(lasso.json["cycle"][0]["vars"]["x"], 0);
+    let ring = model.replace("IF x < 2 THEN x + 1 ELSE x", "(x + 1) % 2");
+    let Verdict::LivenessViolated { lasso, .. } = run(&ring).unwrap().verdict else {
+        panic!("the concrete ring never reaches 2");
+    };
+    assert_eq!(
+        (lasso.stem, lasso.cycle, lasso.back_action()),
+        (0, 2, Some("Next"))
+    );
+    assert_eq!(lasso.json["cycle"][0]["vars"]["x"], 0);
+    assert_eq!(lasso.json["cycle"][1]["vars"]["x"], 1);
+    assert_eq!(lasso.json["back_to"]["state"], 1);
+}

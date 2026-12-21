@@ -2524,7 +2524,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     let (live, unreduced) = match plan {
         None => (None, None),
         Some(p) => {
-            match TemporalGraph::select(prog.plan.symmetry.is_some(), prog.plan.view.is_some())
+            match TemporalGraph::select(!perms.is_empty(), prog.plan.view.is_some())
                 .map_err(|why| Stop::Unsupported(why.into()))?
             {
                 TemporalGraph::Direct => (

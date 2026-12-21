@@ -2378,7 +2378,7 @@ fn slot_name<P: Spec>(k: u32) -> &'static str {
 ///
 /// Under VIEW the lasso is replayed strictly as TLC replays it, from each state shown to the
 /// first successor in the next node's view; it fails when that concrete state has no step to
-/// the next view, never substituting another state of the view
+/// the next view or the closing step misses the concrete cycle start
 pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Rendered> {
     crate::progress::pause();
     let mut text = format!("Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n");
@@ -2411,14 +2411,21 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
     let (first, last) = (lasso.stem.len() + 1, all.len());
     // a one-state cycle repeats that state, which TLC prints as stuttering even when an
     // action of Next leaves it unchanged
-    let back = lasso_step::<P>(&shown_states[last - 1], &lasso.cycle[0]).map(|(k, _)| k);
-    let back_to = match (lasso.cycle.len(), back) {
-        (1, _) => {
+    let start = shown_states[first - 1].as_ref();
+    let back_to = match lasso.cycle.len() {
+        1 => {
+            if start != lasso.cycle[0].as_ref() {
+                bail!("replay reaches a different state for stuttering");
+            }
             text.push_str(&format!("State {}: Stuttering\n", last + 1));
             json!({"state": last, "action": "Stuttering"})
         }
-        (_, None) => bail!("no slot builds lasso state {first} from state {last}"),
-        (_, Some(k)) => {
+        _ => {
+            let (k, target) = lasso_step::<P>(&shown_states[last - 1], &lasso.cycle[0])
+                .ok_or_else(|| eyre!("no slot builds lasso state {first} from state {last}"))?;
+            if target.as_ref() != start {
+                bail!("the closing step reaches a different concrete state");
+            }
             text.push_str(&format!("Back to state {first}: <{}>\n\n", op_name(slot_name::<P>(k))));
             let mut back = json!({"state": first, "slot": k});
             named(&mut back, slot_name::<P>(k));

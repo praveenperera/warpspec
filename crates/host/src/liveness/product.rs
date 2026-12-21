@@ -939,7 +939,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
     visit(&mut cycle, None, start);
     while let Some((need, closing)) = cycle.target(&back).map_err(|why| eyre!("checker error: {why}"))? {
         let from = *walk.last().expect("the walk starts at start");
-        let seg = seek(p, k, from, &need, closing, mem)?;
+        let seg = seek(p, k, rules, from, &need, closing, mem)?;
         for &(v, e) in &seg {
             visit(&mut cycle, Some(e), v);
         }
@@ -948,7 +948,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
 
     for (need, closing) in Cycle::close(start, walk.len() > 1, &back) {
         let from = *walk.last().expect("a nonempty walk");
-        let seg = seek(p, k, from, &need, closing, mem)?;
+        let seg = seek(p, k, rules, from, &need, closing, mem)?;
         walk.extend(seg.into_iter().map(|(v, _)| v));
     }
     // the walk ends where it began, which the cycle's last step returns to
@@ -1027,6 +1027,7 @@ fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
 fn seek(
     p: &Product,
     k: &Comp,
+    rules: &Rules,
     from: u32,
     need: &Need,
     back: Option<&[u32]>,
@@ -1097,6 +1098,16 @@ fn seek(
     hops.reverse();
     if let Some(last) = past {
         hops.push(last);
+    }
+    if p.g.view {
+        rules.check_view_hops(&p.st, from, &hops, |a, b, edge| {
+            let s = p.st[a];
+            if p.g.reaches_own(edge, s) {
+                return Some(edge);
+            }
+            p.g.edges(s).find(|&e| p.g.dst[e] == s && p.g.reaches_own(e, s)
+                && p.step_ok(p.q[a] as usize, e) && p.arrives(p.q[b] as usize, e, s))
+        }, |e, step| p.g.step_bit(e, step as u32)).map_err(crate::HostStop::unsupported)?;
     }
     Ok(hops)
 }

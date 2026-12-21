@@ -256,7 +256,7 @@ pub(crate) fn check<'p>(
             // pipeline only to make the same checks there after its compile
             (true, Some(rp)) => {
                 let (lasso, states) =
-                    m.untimed(|| render_views(m, rp, property, out.stem, out.cycle))?;
+                    m.untimed(|| render_views(m, g, rp, property, out.stem, out.cycle))?;
                 (lasso, states, None)
             }
             (true, None) => unreachable!("a graph of views is checked with TLC's replay"),
@@ -394,22 +394,16 @@ pub(crate) fn render_walk<'a>(
 /// and prints it: its first state Init's first in the first stem view, each later one the first
 /// successor of the state shown before it in the next view, and the cycle closing on the
 /// first successor in its first state's view. Stuttering steps are dropped as [`render`]
-/// drops them. Fails where a state shown has no successor in the next view
+/// drops them. The closing successor must equal the concrete cycle start
 fn render_views(
     m: &Machine<'_>,
+    g: &Recorder<'_>,
     rp: &dyn Replay,
     property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
 ) -> R<(Lasso, LassoStates)> {
-    cycle.dedup();
-    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
-        cycle.pop();
-    }
-    stem.dedup();
-    if stem.last() == cycle.first() {
-        stem.pop();
-    }
+    normalize_walk(&mut stem, &mut cycle);
     let all: Vec<u32> = stem.iter().chain(&cycle).copied().collect();
     let none = |i: usize, to: usize| {
         Fault::unsupported(format!(
@@ -458,14 +452,23 @@ fn render_views(
     );
     let (first, last) = (stem.len() + 1, all.len());
     let back_to = if cycle.len() == 1 {
-        // a one-state cycle repeats that state, which TLC prints as stuttering even when an
-        // action of Next leaves it unchanged
+        // the product checked stuttering at the representative, not at an alias
+        if shown[stem.len()].0 != g.states[cycle[0] as usize] {
+            return Err(product::view_refusal(
+                ": replay reaches a different state for stuttering",
+            ));
+        }
         text.push_str(&format!("State {}: Stuttering\n", last + 1));
         json!({"state": last, "action": "Stuttering"})
     } else {
-        let (l, _) = rp
+        let (l, target) = rp
             .first_of_view(numbers[last - 1], cycle[0])?
             .ok_or_else(|| none(last, first))?;
+        if rp.state(target) != shown[stem.len()].0 {
+            return Err(product::view_refusal(
+                ": the closing step reaches a different concrete state",
+            ));
+        }
         text.push_str(&format!(
             "Back to state {first}: <{}>\n\n",
             op_name(&l.name)

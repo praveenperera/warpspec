@@ -1751,7 +1751,8 @@ fn explore<P: Spec>(
                     // `product::check` checks for order-dependent ambiguity or late tableau
                     // expansion. An edge repeating an earlier one's atoms, and concrete
                     // target where the tableau reads it, adds nothing
-                    let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw], if dw > 0 { &p.chash[e * cw..(e + 1) * cw] } else { &[][..] });
+                    // keep the concrete stutter available to validate collapsed cycle steps
+                    let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw], if dw > 0 || hashes && p.fps[e] == p.fps[first] { &p.chash[e * cw..(e + 1) * cw] } else { &[][..] });
                     run.sort_by_key(|&(id, e)| (id, e == first));
                     let (mut kept, mut group) = (0, 0);
                     for i in 0..run.len() {

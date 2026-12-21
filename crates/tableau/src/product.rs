@@ -286,6 +286,30 @@ impl Rules {
             fair: fair.into_iter().collect(),
         }
     }
+    /// A repeated view disappears from the printed cycle. A concrete stutter must
+    /// preserve the selected tableau transition and every fairness credit it earned
+    pub fn check_view_hops(
+        &self,
+        states: &[u32],
+        mut from: u32,
+        hops: &[(u32, usize)],
+        stutter: impl Fn(usize, usize, usize) -> Option<usize>,
+        taken: impl Fn(usize, usize) -> bool,
+    ) -> Result<(), &'static str> {
+        for &(to, edge) in hops {
+            if states[from as usize] == states[to as usize]
+                && !stutter(from as usize, to as usize, edge).is_some_and(|same| {
+                    self.fair
+                        .iter()
+                        .all(|f| !taken(edge, f.step) || taken(same, f.step))
+                })
+            {
+                return Err("a VIEW cycle needs a non-stuttering step within one view");
+            }
+            from = to;
+        }
+        Ok(())
+    }
     /// Only cyclic components can witness a behavior
     pub fn component(&self, size: usize, looped: bool) -> Option<States<'_>> {
         (size > 1 || size == 1 && looped).then(|| States {

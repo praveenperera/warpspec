@@ -1001,7 +1001,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
     visit(&mut cycle, None, start);
     while let Some((need, closing)) = cycle.target(&back).map_err(Fault::unsupported)? {
         let from = *walk.last().expect("the walk starts at start");
-        let seg = seek(p, k, from, &need, closing, clock)?;
+        let seg = seek(p, k, rules, from, &need, closing, clock)?;
         for &(v, e) in &seg {
             visit(&mut cycle, Some(e), v);
             walk.push(v, Some(gate), why)?;
@@ -1009,7 +1009,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
     }
     for (need, closing) in Cycle::close(start, walk.len() > 1, &back) {
         let from = *walk.last().expect("a nonempty walk");
-        let seg = seek(p, k, from, &need, closing, clock)?;
+        let seg = seek(p, k, rules, from, &need, closing, clock)?;
         for &(v, _) in &seg {
             walk.push(v, Some(gate), why)?;
         }
@@ -1093,6 +1093,7 @@ fn steps_to(p: &Product, k: &Comp, to: u32, clock: &mut Clock) -> R<BudgetedVec<
 fn seek(
     p: &Product,
     k: &Comp,
+    rules: &Rules,
     from: u32,
     need: &Need,
     back: Option<&[u32]>,
@@ -1169,6 +1170,28 @@ fn seek(
     hops.reverse();
     if let Some(last) = past {
         hops.push(last, Some(gate), why)?;
+    }
+    if p.g.view {
+        rules
+            .check_view_hops(
+                &p.st,
+                from,
+                &hops,
+                |a, b, edge| {
+                    let s = p.st[a];
+                    if p.g.reaches_own(edge) {
+                        return Some(edge);
+                    }
+                    p.g.edges(s).find(|&e| {
+                        p.g.dst[e] == s
+                            && p.g.reaches_own(e)
+                            && p.step_ok(p.q[a] as usize, e)
+                            && p.arrives(p.q[b] as usize, e, s)
+                    })
+                },
+                |e, step| p.g.step_bit(e, step),
+            )
+            .map_err(Fault::unsupported)?;
     }
     Ok(hops.into_inner())
 }
