@@ -37,7 +37,7 @@ use warpspec_value::error::ResourceStop;
 use warpspec_value::integer::Division;
 
 use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Lazy, Val};
-use super::facts::{Listing, SetFacts};
+use super::facts::{Listing, SetFacts, is_set};
 use super::proof::{Operation, Unproven};
 use crate::pipeline::types::EffectSummary;
 
@@ -662,6 +662,18 @@ impl<'p> Flow<'p, Val> {
             .collect()
     }
 
+    /// Join every returning prefix, not just the final result, into the loop's storage
+    pub fn join_accumulator(&self, at: &Expr, cover: &mut Cover) -> R<()> {
+        for outcome in &self.0 {
+            if let Outcome::Return(v, ..) = outcome {
+                match Cover::of_val(v).and_then(|next| cover.join(&next)) {
+                    Ok(joined) => *cover = joined,
+                    Err(lost) => return gap(at, lost.0),
+                }
+            }
+        }
+        Ok(())
+    }
     /// The largest bounded result a sequence expression can produce
     pub fn sequence_room(&self) -> u32 {
         self.0
@@ -1278,6 +1290,139 @@ impl<'a> Kit<'a> {
             )),
             Val::Int(_) | Val::Set { .. } | Val::Lazy(_) => Ok(Flow::fault(at, &cx)),
         }
+    }
+
+    /// A fold may consume a canonical listing only with evidence of Java's order
+    pub fn fold_keys<'p>(
+        &self,
+        at: &Expr,
+        method: super::FoldMethod,
+        input: &(Val, SetFacts),
+        keys: Option<&(Val, SetFacts)>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Rc<NormalizedMembers>>> {
+        use super::FoldMethod as F;
+        let (v, facts) = input;
+        let listed = |set: &Val, facts: SetFacts, cx| {
+            if facts.listing != Listing::Canonical {
+                return identity(at, "a fold over a set with unproven Java enumeration order");
+            }
+            self.members(at, set, cx)
+        };
+        // FoldSeq deliberately accepts every function, not just sequences. The
+        // restricted walk never enumerates the function's own domain
+        if method != F::Set
+            && !matches!(v, Val::Seq { .. })
+            && !matches!(v, Val::Canon(c) if matches!(c.node(), Node::Seq(_) | Node::Fun(_) | Node::Rec(_)))
+        {
+            return Ok(Flow::fault(at, &cx));
+        }
+        let domain = |cx| self.set_unary(at, SetUnary::Domain, v, cx);
+        match method {
+            F::Left | F::LeftDomain | F::Right | F::RightDomain => self
+                .as_seq(at, v, cx)?
+                .bind(|_, c| domain(c))?
+                .bind(|d, c| self.members(at, &d, c)),
+            F::Function | F::Bag => domain(cx)?.bind(|d, c| listed(&d, facts.domain(&d), c)),
+            F::OnSet => {
+                let (set, facts) = keys.expect("checked fold signature");
+                if !is_set(set) {
+                    return Ok(Flow::fault(at, &cx));
+                }
+                listed(set, *facts, cx)
+            }
+            F::Set if is_set(v) => listed(v, *facts, cx),
+            F::Set => identity(at, "FoldSet with a non-enumerable Java argument"),
+        }
+    }
+
+    /// Look up the value or count only at the key that needs it
+    pub fn fold_item<'p>(
+        &self,
+        at: &Expr,
+        method: super::FoldMethod,
+        input: &(Val, SetFacts),
+        key: Val,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, (Binding<'p>, usize)>> {
+        use super::FoldMethod as F;
+        let (v, facts) = input;
+        match method {
+            F::Set => Ok(Flow::ret((Binding::Val(key, facts.taken()), 1), cx)),
+            F::LeftDomain | F::RightDomain => {
+                Ok(Flow::ret((Binding::Val(key, SetFacts::SCALAR), 1), cx))
+            }
+            F::Left | F::Right | F::Function | F::OnSet => Ok(self
+                .apply(at, v, &key, cx)?
+                .map(|x| (Binding::Val(x, facts.taken()), 1))),
+            F::Bag => self.apply(at, v, &key, cx)?.bind(|count, c| {
+                let count = Self::exact(at, &count)?;
+                let Node::Int(n @ 1..) = count.node() else {
+                    return Ok(Flow::fault(at, &c));
+                };
+                if n as usize > MEMBER_LIMIT {
+                    return too_large(at, "a bag multiplicity", n as usize);
+                }
+                Ok(Flow::ret(
+                    (Binding::Val(key.clone(), SetFacts::UNKNOWN), n as usize),
+                    c,
+                ))
+            }),
+        }
+    }
+
+    /// Multi-key bags can have a different construction order from their canonical graph
+    pub fn independent_bag(&self, body: &Expr, base: &Val, bag: &Val, keys: &[CanonValue]) -> bool {
+        use warpspec_sema::hir::{BuiltinId, ExprKind};
+        let (Val::Canon(base), Val::Canon(bag)) = (base, bag) else {
+            return false;
+        };
+        let pair = |args: &[Expr]| {
+            matches!(args, [a, b] if matches!(
+                (&a.kind, &b.kind),
+                (ExprKind::Local(LocalSlot { depth: 0, idx: 0 }), ExprKind::Local(LocalSlot { depth: 0, idx: 1 }))
+                | (ExprKind::Local(LocalSlot { depth: 0, idx: 1 }), ExprKind::Local(LocalSlot { depth: 0, idx: 0 }))
+            ))
+        };
+        // any prefix fits the canonical integer width, even if zeros come last
+        let mut lo = 0i64;
+        let mut hi = 0i64;
+        let mut magnitude = 1i64;
+        for k in keys {
+            let Ok(count) = ops::apply::<_, OpError>(self.tree, bag, k) else {
+                return false;
+            };
+            let Node::Int(n @ 1..) = count.node() else {
+                return false;
+            };
+            match (&body.kind, base.node(), k.node()) {
+                (ExprKind::Builtin(BuiltinId::Plus, args), Node::Int(b), Node::Int(x))
+                    if pair(args) =>
+                {
+                    let term = i64::from(x) * i64::from(n);
+                    lo = lo.saturating_add(term.min(0));
+                    hi = hi.saturating_add(term.max(0));
+                    if lo < INT_MIN - i64::from(b) || hi > INT_MAX - i64::from(b) {
+                        return false;
+                    }
+                }
+                (ExprKind::Builtin(BuiltinId::Times, args), Node::Int(b), Node::Int(x))
+                    if pair(args) =>
+                {
+                    if b != 0 && x != 0 {
+                        magnitude = magnitude
+                            .saturating_mul(i64::from(x).abs().saturating_pow(n.unsigned_abs()));
+                        if magnitude.saturating_mul(i64::from(b).abs()) > INT_MAX {
+                            return false;
+                        }
+                    }
+                }
+                (ExprKind::And(args) | ExprKind::Or(args), Node::Bool(_), Node::Bool(_))
+                    if pair(args) => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// The operator a method is about to apply, and TLC's error where it was handed a literal

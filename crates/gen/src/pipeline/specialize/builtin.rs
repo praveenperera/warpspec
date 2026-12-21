@@ -10,6 +10,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
+use warpspec_sema::evaluation::JavaOperator;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
@@ -17,16 +18,27 @@ use warpspec_value::canon::{CanonValue, OpError, ops, to_tlc_string};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
-use super::env::Env;
+use super::env::{Bound, Callable, Env, push};
 use super::value::all_static;
-use crate::pipeline::analysis::{Listing, member_shape};
+use crate::pipeline::analysis::{FoldMethod, FoldProof, FoldWalk, Listing, member_shape};
 
 use super::{
     Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
 };
+use crate::pipeline::core_ir::{
+    Bound as PlanBound, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
+};
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
-use crate::pipeline::core_ir::{SetOp, SetSource};
+use crate::pipeline::schema::repr::project;
 use crate::pipeline::types::{DeclineReason, EffectGrant};
+
+/// A resolved binary operator with its lexical frame, not the caller's
+struct FoldBody<'a> {
+    method: FoldMethod,
+    body: &'a Expr,
+    outer: Env<'a>,
+    id: ExprId,
+}
 
 impl<'a> Spec<'a> {
     pub(super) fn builtin(
@@ -44,6 +56,9 @@ impl<'a> Spec<'a> {
             return unsupported("an infinite set as a value");
         }
         // higher-order Java calls require an operand proof, not eager value arguments
+        if let Some(proof) = self.applications.folds.get(&e.id()) {
+            return self.fold(proof, args, env, st, e.id());
+        }
         let Some(arity) = arity(b) else {
             return unsupported(format!("the operator {b:?}"));
         };
@@ -261,6 +276,248 @@ impl<'a> Spec<'a> {
             | B::BagMethod(_)
             | B::Java(_) => unsupported(format!("the module operator {b:?}")),
         }
+    }
+
+    /// Bind the Java operands exactly once, including arguments the body never reads
+    fn fold(
+        &mut self,
+        proof: &FoldProof,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        site: ExprId,
+    ) -> R<CoreVal> {
+        let id = Some(site);
+        let [op, rest @ ..] = args else {
+            return unsupported("a fold without an operator");
+        };
+        let values = rest
+            .iter()
+            .map(|a| self.value(a, env, st))
+            .collect::<R<Vec<_>>>()?;
+        let method = proof.method;
+        let Some((seed, input, keys)) = method.operands(&values) else {
+            return unsupported("invalid fold arity");
+        };
+        if proof.operator == JavaOperator::Literal {
+            return self.fail(
+                FaultCause::EvalError,
+                "Expected an operator as the first fold argument".into(),
+                id,
+            );
+        }
+        let shape = sorts::of(input);
+        if matches!(
+            method,
+            FoldMethod::Left | FoldMethod::Right | FoldMethod::LeftDomain | FoldMethod::RightDomain
+        ) && !is_sequence(&shape)
+        {
+            if matches!(shape, Sort::Dynamic) {
+                return unsupported("a fold without a proven sequence shape");
+            }
+            return self.fail(
+                FaultCause::ModuleError,
+                "Expected a sequence as the fold argument".into(),
+                id,
+            );
+        }
+        if method != FoldMethod::Set && !shape.is_function() {
+            if matches!(shape, Sort::Dynamic) {
+                return unsupported("a fold without a proven function shape");
+            }
+            let name = if method == FoldMethod::Bag {
+                "FoldBag"
+            } else if method == FoldMethod::OnSet {
+                "FoldFunctionOnSet"
+            } else {
+                "FoldFunction"
+            };
+            return self.fail(
+                FaultCause::ModuleError,
+                format!("Invalid third argument of {name}"),
+                id,
+            );
+        }
+        let domain = match (method, keys) {
+            (FoldMethod::Set, _) => self.enumerable(input.clone(), id)?,
+            (_, Some(keys)) => {
+                let sort = sorts::of(keys);
+                if matches!(sort, Sort::Dynamic | Sort::Bottom) {
+                    return unsupported("a fold with varying key set shape");
+                }
+                if !matches!(sort, Sort::Set(_)) {
+                    return self.fail(
+                        FaultCause::ModuleError,
+                        "Expected a set as the fourth argument of FoldFunctionOnSet".into(),
+                        id,
+                    );
+                }
+                keys.clone()
+            }
+            (_, None) => self.domain(input.clone(), id)?,
+        };
+        let cover = match &proof.walk {
+            FoldWalk::NotEntered => return unsupported("a fold without a returning input"),
+            FoldWalk::Empty => return Ok(seed.clone()),
+            FoldWalk::Iterates(cover) => cover,
+        };
+        let (body, outer) = match self.callable(op, env)? {
+            Callable::Global(id) => (&self.input.program.ops[id].body, None),
+            Callable::Lambda(l, outer) => (&l.body, outer),
+            Callable::Let(def, outer) => (&def.body, outer),
+        };
+        let step = FoldBody {
+            method,
+            body,
+            outer,
+            id: site,
+        };
+        // Init has no run-time locals. Static keys also let numbered effects and
+        // heterogeneous record fields use their ordinary straight-line paths
+        if let CoreVal::Static(d) = &domain
+            && (matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck)
+                || matches!(&shape, Sort::Record(_) if sorts::has_dynamic(&sorts::apply(&shape)))
+                || matches!(&shape, Sort::Tuple(parts) if parts.windows(2).any(|p| p[0] != p[1]))
+                || !self.analysis.expr_classes.contains_key(&body.id())
+                || self.has_effects(body)?)
+        {
+            let mut keys = self.set_members(d, id)?.to_vec();
+            if method.reverse() {
+                keys.reverse();
+            }
+            let mut acc = seed.clone();
+            for k in keys {
+                let k = CoreVal::Static(k);
+                if method == FoldMethod::Bag {
+                    let count = self.fold_count(input, &k, id)?;
+                    let Some(n) = static_int(&count) else {
+                        return unsupported("a bag without a static multiplicity");
+                    };
+                    if n < 1 {
+                        return self.fail(
+                            FaultCause::ModuleError,
+                            "Invalid FoldBag multiplicity".into(),
+                            id,
+                        );
+                    }
+                    for _ in 0..n {
+                        acc = self.fold_call(&step, st, acc, k.clone())?;
+                    }
+                } else {
+                    let item = self.fold_item(&step, input, k)?;
+                    acc = self.fold_call(&step, st, acc, item)?;
+                }
+            }
+            return Ok(acc);
+        }
+        let sort = sorts::join(&sorts::of(seed), &project(cover, self.tree).0);
+        let elem_sort = sorts::elem(&sorts::of(&domain));
+        let elem = self.b.fresh_temp(elem_sort.clone());
+        let plan = FoldSource::Members(IterPlan {
+            bounds: vec![PlanBound {
+                elem,
+                sort: elem_sort.clone(),
+                domain,
+            }],
+        });
+        self.fold_loop(seed.clone(), &sort, plan, |s, acc| {
+            let mut k = CoreVal::Dynamic(elem, elem_sort);
+            if method.reverse() {
+                let len =
+                    s.b.bind(CoreExpr::Unary(CoreUnOp::Len, input.clone()), Sort::Int);
+                let offset = s.arith(CoreBinOp::Sub, len, k, id)?;
+                k = s.arith(CoreBinOp::Add, offset, CoreVal::Static(s.tree.int(1)), id)?;
+            }
+            if method == FoldMethod::Bag {
+                let count = s.fold_count(input, &k, id)?;
+                let invalid = s.site(
+                    FaultCause::ModuleError,
+                    "Invalid FoldBag multiplicity".into(),
+                    id,
+                );
+                s.fold_loop(
+                    acc,
+                    &sort,
+                    FoldSource::Copies { count, invalid },
+                    |s, acc| s.fold_call(&step, st, acc, k),
+                )
+            } else {
+                let item = s.fold_item(&step, input, k)?;
+                s.fold_call(&step, st, acc, item)
+            }
+        })
+    }
+
+    fn fold_count(&mut self, bag: &CoreVal, key: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let count = self.apply(bag.clone(), key.clone(), id)?;
+        let sort = sorts::of(&count);
+        if matches!(sort, Sort::Dynamic | Sort::Bottom) {
+            return unsupported("a bag with varying multiplicity shape");
+        }
+        if sort != Sort::Int {
+            return self.fail(
+                FaultCause::ModuleError,
+                "Invalid FoldBag multiplicity".into(),
+                id,
+            );
+        }
+        Ok(count)
+    }
+
+    fn fold_item(&mut self, step: &FoldBody<'a>, input: &CoreVal, key: CoreVal) -> R<CoreVal> {
+        match step.method {
+            FoldMethod::Set
+            | FoldMethod::LeftDomain
+            | FoldMethod::RightDomain
+            | FoldMethod::Bag => Ok(key),
+            FoldMethod::Function | FoldMethod::OnSet | FoldMethod::Left | FoldMethod::Right => {
+                self.apply(input.clone(), key, Some(step.id))
+            }
+        }
+    }
+
+    fn fold_call(
+        &mut self,
+        step: &FoldBody<'a>,
+        st: &St,
+        acc: CoreVal,
+        item: CoreVal,
+    ) -> R<CoreVal> {
+        let inner = push(
+            &step.outer,
+            step.method.arguments(Bound::Val(acc), Bound::Val(item)),
+        );
+        self.unfold(|s| s.value(step.body, &inner, st))
+    }
+
+    fn fold_loop(
+        &mut self,
+        seed: CoreVal,
+        sort: &Sort,
+        source: FoldSource,
+        f: impl FnOnce(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let acc = self.b.fresh_temp(sort.clone());
+        let value = CoreVal::Dynamic(acc, sort.clone());
+        self.loops += 1;
+        let body = self.block(|s| f(s, value.clone()));
+        self.loops -= 1;
+        let body = body?;
+        if let crate::pipeline::core_ir::End::Yield(v) = &body.end
+            && sorts::join(&sorts::of(v), sort) != *sort
+        {
+            return unsupported("a fold body wider than its solved accumulator");
+        }
+        self.b.push(Stmt::Fold {
+            acc,
+            plan: FoldPlan::Value {
+                sort: sort.clone(),
+                seed,
+                source,
+            },
+            body,
+        });
+        Ok(value)
     }
 
     /// Declines printing a value holding a set: TLC prints a set in the form its Java value

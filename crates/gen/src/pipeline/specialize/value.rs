@@ -504,7 +504,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The operator an argument of an operator parameter stands for
-    fn callable(&mut self, a: &'a Expr, env: &Env<'a>) -> R<Callable<'a>> {
+    pub(super) fn callable(&mut self, a: &'a Expr, env: &Env<'a>) -> R<Callable<'a>> {
         let slot = match self.applications.operators.get(&a.id()) {
             Some(OperatorSource::Global(id)) => return Ok(Callable::Global(*id)),
             Some(OperatorSource::Lambda(l)) => return Ok(Callable::Lambda(l, env.clone())),
@@ -1413,12 +1413,7 @@ impl<'a> Spec<'a> {
         let r = self.block(|s| s.truth(body, &benv, st, "a quantifier's body"));
         self.loops -= 1;
         let body = r.map_err(Halt::Decline)?;
-        self.b.push(Stmt::Fold {
-            acc,
-            forall,
-            plan,
-            body,
-        });
+        self.b.push(Stmt::quantifier(acc, forall, plan, body));
         Ok(CoreVal::Dynamic(acc, Sort::Bool))
     }
 

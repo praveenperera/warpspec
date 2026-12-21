@@ -287,7 +287,7 @@ pub enum Application<'p> {
     EagerFunction(&'p Expr, &'p [Expr]),
     /// Enter one function body, with the eager key bound
     Selected(Selection<'p>),
-    /// A built-in with eager value operands only
+    /// A built-in with eager value operands and a separate operator proof for folds
     EagerOperands(BuiltinId, &'p [Expr]),
     /// Read an unbuilt constructor's domain without materializing its entries
     LazyDomain(&'p Expr),
@@ -326,9 +326,80 @@ pub enum Selection<'p> {
     },
 }
 
+/// Java's fold signatures, including the two that take the base last
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FoldMethod {
+    Set,
+    Function,
+    OnSet,
+    Left,
+    Right,
+    LeftDomain,
+    RightDomain,
+    Bag,
+}
+
+impl FoldMethod {
+    fn of(b: BuiltinId) -> Option<Self> {
+        use BuiltinId as B;
+        Some(match b {
+            B::FoldSet => Self::Set,
+            B::FoldFunction | B::FoldSeq => Self::Function,
+            B::FoldFunctionOnSet => Self::OnSet,
+            B::FoldLeft => Self::Left,
+            B::FoldRight => Self::Right,
+            B::FoldLeftDomain => Self::LeftDomain,
+            B::FoldRightDomain => Self::RightDomain,
+            B::FoldBag => Self::Bag,
+            _ => return None,
+        })
+    }
+
+    /// The arguments in evaluation order are not necessarily in parameter order
+    pub(super) fn operands<T>(self, values: &[T]) -> Option<(&T, &T, Option<&T>)> {
+        match (self, values) {
+            (Self::OnSet, [base, f, keys]) => Some((base, f, Some(keys))),
+            (Self::Right | Self::RightDomain, [seq, base]) => Some((base, seq, None)),
+            (
+                Self::Set | Self::Function | Self::Left | Self::LeftDomain | Self::Bag,
+                [base, input],
+            ) => Some((base, input, None)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn arguments<T>(self, acc: T, item: T) -> Vec<T> {
+        match self {
+            Self::Left | Self::LeftDomain | Self::Bag => vec![acc, item],
+            Self::Right | Self::RightDomain | Self::Set | Self::Function | Self::OnSet => {
+                vec![item, acc]
+            }
+        }
+    }
+
+    pub(super) fn reverse(self) -> bool {
+        matches!(self, Self::Right | Self::RightDomain)
+    }
+}
+
+/// One loop shape across all reachable states and every prefix, including the seed
+pub(super) struct FoldProof {
+    pub method: FoldMethod,
+    pub operator: JavaOperator,
+    pub walk: FoldWalk,
+}
+
+/// Empty input has positive evidence, unlike a call whose conversion always failed
+pub(super) enum FoldWalk {
+    NotEntered,
+    Empty,
+    Iterates(Cover),
+}
+
 /// Entry and application facts are separate from the joined effect summary
 #[derive(Default)]
 pub(super) struct Applications<'p> {
+    pub(super) folds: HashMap<ExprId, FoldProof>,
     /// Maximum number of elements reached by each eager sequence walk
     pub(super) sequence_walks: HashMap<ExprId, u32>,
     /// Longest intermediate sequence reached by an append or concatenation
@@ -488,6 +559,21 @@ fn application<'p>(
             if op.rec_fn || op.rec_dom_owner.is_some() {
                 return gap(e, "a recursive function without a saved application");
             }
+            // the resolver's Java wrapper forwards its own slots unchanged. Key a fold
+            // by the actual call, not the shared wrapper: two calls can have unrelated
+            // operators, accumulator sorts and effects
+            if entry == Entry::Value
+                && let ExprKind::Builtin(b, slots) = &op.body.kind
+                && FoldMethod::of(*b).is_some()
+                && slots.len() == args.len()
+                && slots.iter().enumerate().all(|(i, slot)| {
+                    matches!(
+                        slot.kind, ExprKind::Local(LocalSlot { depth: 0, idx }) if idx as usize == i
+                    )
+                })
+            {
+                return Ok(Application::EagerOperands(*b, args));
+            }
             Ok(Application::LazyOperator(OperatorCall::Global(*id, args)))
         }
         ExprKind::CallLocal(slot, args) => {
@@ -505,21 +591,12 @@ fn application<'p>(
             | BuiltinId::SortSeq
             | BuiltinId::Java(_)
             | BuiltinId::BagMethod(_)
-            | BuiltinId::FoldSet
-            | BuiltinId::FoldFunction
-            | BuiltinId::FoldSeq
-            | BuiltinId::FoldFunctionOnSet
-            | BuiltinId::FoldLeft
-            | BuiltinId::FoldRight
-            | BuiltinId::FoldLeftDomain
-            | BuiltinId::FoldRightDomain
             | BuiltinId::Quantify
             | BuiltinId::SelectInSeq
             | BuiltinId::SelectInSubSeq
             | BuiltinId::SelectLastInSeq
             | BuiltinId::SelectLastInSubSeq
             | BuiltinId::RemoveFirstMatch
-            | BuiltinId::FoldBag
             | BuiltinId::DotDiGraph,
             _,
         ) => gap(e, "a Java method without a proven operand plan"),

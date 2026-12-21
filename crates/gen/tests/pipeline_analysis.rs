@@ -2820,3 +2820,38 @@ fn comparisons_of_values_holding_record_products_decline() {
         });
     }
 }
+
+/// A missing key stops before the second call, not before the first print
+#[test]
+fn ordered_folds_check_keys_after_prior_effects() {
+    use warpspec_gen::pipeline::core_ir::{Action, CoreVal, Effect, Stmt, verify_core};
+    use warpspec_gen::pipeline::specialize::specialize;
+
+    let spec = r"---- MODULE Prefix ----
+EXTENDS Naturals, Sequences, TLC, Functions
+VARIABLE x
+Init == x = 0
+Step(e,a) == Print(e, a + e)
+Next == x' = FoldFunctionOnSet(Step, 0, <<1, 2>>, {1, 3})
+====";
+    with_input(spec, "INIT Init\nNEXT Next\n", |input| {
+        let solved = analyze(input, CompileOptions::default()).unwrap();
+        let core = verify_core(specialize(infer_schema(solved).unwrap()).unwrap()).unwrap();
+        let Action::Do(stmts, end) = &core.program().next[0].body else {
+            panic!("expected the first print before the failure")
+        };
+        let [
+            Stmt::Effect {
+                effect: Effect::Print { label, value },
+                site,
+            },
+        ] = stmts.as_slice()
+        else {
+            panic!("unexpected prefix: {stmts:?}")
+        };
+        assert_eq!(site.number, Some(1));
+        assert_eq!(*label, CoreVal::Static(input.startup.tree.int(1)));
+        assert_eq!(label, value);
+        assert!(matches!(**end, Action::Raise(_)));
+    });
+}

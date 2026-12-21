@@ -42,8 +42,8 @@ use super::transfer::{
     identity, proven, too_large,
 };
 use super::{
-    Application, Applications, MemberShape, OperatorCall, OperatorSource, Selection, ShapeFrames,
-    UnionOrder, application, member_shape, saved,
+    Application, Applications, Cover, FoldMethod, FoldProof, FoldWalk, MemberShape, OperatorCall,
+    OperatorSource, Selection, ShapeFrames, UnionOrder, application, member_shape, saved,
 };
 use crate::pipeline::types::EffectSummary;
 
@@ -126,6 +126,12 @@ enum SetUse {
 
 /// A value with how TLC holds it
 type Facted = (Val, SetFacts);
+
+struct FoldCall<'p> {
+    at: &'p Expr,
+    method: FoldMethod,
+    op: Closure<'p>,
+}
 
 /// The evaluator, and the proof of every expression it has evaluated
 pub(crate) struct Rules<'p> {
@@ -1994,13 +2000,20 @@ impl<'p> Rules<'p> {
             | BuiltinId::FoldRight
             | BuiltinId::FoldLeftDomain
             | BuiltinId::FoldRightDomain
-            | BuiltinId::Quantify
+            | BuiltinId::FoldBag => {
+                let method = FoldMethod::of(b).expect("fold method");
+                let f = self.fold(at, method, args, cx)?;
+                if let ExprKind::Call(op, _) = at.kind {
+                    self.record(&self.program.ops[op].body, f.summary());
+                }
+                return Ok(f);
+            }
+            BuiltinId::Quantify
             | BuiltinId::SelectInSeq
             | BuiltinId::SelectInSubSeq
             | BuiltinId::SelectLastInSeq
             | BuiltinId::SelectLastInSubSeq
             | BuiltinId::RemoveFirstMatch
-            | BuiltinId::FoldBag
             | BuiltinId::DotDiGraph => {
                 return gap(
                     at,
@@ -2325,6 +2338,147 @@ impl<'p> Rules<'p> {
         }
     }
 
+    /// Evaluate the eager arguments first, then thread each returning path through the
+    /// next application. Faults retain their prefix and never reach the next key
+    fn fold(
+        &mut self,
+        at: &'p Expr,
+        method: FoldMethod,
+        args: &'p [Expr],
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let [op, rest @ ..] = args else {
+            return gap(at, "a fold without an operator");
+        };
+        let Some((_, source, _)) = method.operands(rest) else {
+            return gap(at, "invalid fold arity");
+        };
+        let (source, _) = self.alias(at, source, cx.env.clone())?;
+        let op = self.operator(op, &cx)?;
+        let operand = self.kit.operand::<2>(at, op)?;
+        let operator = match operand {
+            Operand::Applicable(_) => JavaOperator::Callable,
+            Operand::Literal => JavaOperator::Literal,
+        };
+        let proof = self.applications.folds.entry(at.id()).or_insert(FoldProof {
+            method,
+            operator,
+            walk: FoldWalk::NotEntered,
+        });
+        if proof.operator != operator {
+            return gap(at, "one fold receiving both literal and callable operators");
+        }
+        self.each_with(rest, cx)?.bind(|values, c| {
+            let (base, input, keys) = method.operands(&values).expect("checked fold signature");
+            self.kit.apply_operand(at, &operand, c).bind(|op, c| {
+                let members = self.kit.fold_keys(at, method, input, keys, c)?;
+                members.bind(|members, c| {
+                    let keys = members.members();
+                    let call = FoldCall {
+                        at,
+                        method,
+                        op: op.clone(),
+                    };
+                    if method == FoldMethod::Bag && keys.len() > 1 {
+                        self.bag_order(&call, source, &base.0, &input.0, keys)?;
+                    }
+                    self.fold_members(&call, base, input, keys, c)
+                })
+            })
+        })
+    }
+
+    /// Only the source establishes interval order: a graph built with @@ can have the
+    /// same canonical sequence value but visit its keys in the opposite order
+    fn bag_order(
+        &self,
+        call: &FoldCall<'p>,
+        source: &Expr,
+        base: &Val,
+        bag: &Val,
+        keys: &[CanonValue],
+    ) -> R<()> {
+        let interval = matches!(source.kind, ExprKind::Tuple(_))
+            || matches!(&source.kind, ExprKind::FuncCons(binds, _)
+                if matches!(binds.as_slice(), [bind] if !bind.tuple && bind.n == 1
+                    && matches!(bind.set.kind, ExprKind::Builtin(BuiltinId::Range, _))));
+        let (body, _) = self.body_of(call.at, call.op.clone(), Vec::new())?;
+        if interval || self.kit.independent_bag(body, base, bag, keys) {
+            Ok(())
+        } else {
+            identity(
+                call.at,
+                "FoldBag with unproven construction order, counts or intermediate arithmetic",
+            )
+        }
+    }
+
+    fn fold_members(
+        &mut self,
+        call: &FoldCall<'p>,
+        base: &Facted,
+        input: &Facted,
+        keys: &[CanonValue],
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let at = call.at;
+        let method = call.method;
+        let mut acc = self.kit.bound(&base.0, base.1, cx);
+        let walk = &mut self
+            .applications
+            .folds
+            .get_mut(&at.id())
+            .expect("fold proof")
+            .walk;
+        if keys.is_empty() {
+            if matches!(walk, FoldWalk::NotEntered) {
+                *walk = FoldWalk::Empty;
+            }
+            return Ok(acc);
+        }
+        let mut cover = Cover::of_val(&base.0).map_err(|lost| Halt::Gap {
+            expr: at.id(),
+            why: lost.0,
+        })?;
+        for i in 0..keys.len() {
+            let j = if method.reverse() {
+                keys.len() - 1 - i
+            } else {
+                i
+            };
+            let key = Val::Canon(keys[j].clone());
+            acc = acc.bind_with(|a, fa, c| {
+                let next = self.kit.fold_item(at, method, input, key.clone(), c)?;
+                next.bind(|(item, copies), c| {
+                    let mut flow = self.kit.bound(&a, fa, c);
+                    for _ in 0..copies {
+                        flow = flow.bind_with(|a, fa, c| {
+                            let args = method.arguments(Binding::Val(a, fa), item.clone());
+                            self.apply_value(at, call.op.clone(), args, c)
+                        })?;
+                        Self::bounded(at, &flow)?;
+                        flow.join_accumulator(at, &mut cover)?;
+                    }
+                    Ok(flow)
+                })
+            })?;
+            Self::bounded(at, &acc)?;
+        }
+        let walk = &mut self
+            .applications
+            .folds
+            .get_mut(&at.id())
+            .expect("fold proof")
+            .walk;
+        if let FoldWalk::Iterates(old) = walk {
+            cover = old.join(&cover).map_err(|lost| Halt::Gap {
+                expr: at.id(),
+                why: lost.0,
+            })?;
+        }
+        *walk = FoldWalk::Iterates(cover);
+        Ok(acc)
+    }
     /// `SelectSeq(s, Test)`, as TLC's Java method runs it: `Test` on each element in order,
     /// TLC's error where it gives no Boolean
     fn select_seq(&mut self, at: &'p Expr, args: &'p [Expr], cx: Cx<'p>) -> R<Flow<'p, Val>> {
