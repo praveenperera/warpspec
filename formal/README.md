@@ -89,3 +89,66 @@ its allocation and its SIMD instructions.
 Kani checks Rust packing, offsets and host decoding. The ordered emission loop
 is a Rust reference for the shared trace walk. The proofs do not execute the
 generated walk, Cranelift machine code, CUDA, Metal or PTX.
+
+## Checked integers and state layouts
+
+The optional [Kani workflow](../.github/workflows/kani.yml) also checks integer
+arithmetic and the state reader. Run these proofs with Kani 0.68.0.
+
+```sh
+set -euo pipefail
+unset CARGO_TARGET_DIR
+export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=1
+cargo kani -p warpspec-value
+cargo kani -p warpspec-sema
+cargo kani -p warpspec-trace
+```
+
+The policy proofs compare addition, subtraction, multiplication and negation
+on arbitrary signed 64-bit inputs with signed 128-bit results. They check both
+policy ranges, including a missing machine result. An out-of-range result
+must give `Fault::Unsupported` in math mode or `Fault::Overflow` in TLC mode.
+The proofs evaluate diagnostic arguments and check the fault variants. They
+omit message formatting.
+
+The division proofs check all pairs of signed 8-bit inputs against a wider
+floor quotient and positive-divisor remainder. For arbitrary 64-bit dividends,
+the policy checks cover divisors −2, −1, 0, 1 and 2 for division, and 2 and
+every nonpositive divisor for modulo. They also check −1 modulo every positive
+64-bit divisor. This includes division of both signed minima by −1, division
+by zero and invalid modulo arguments.
+
+The layout proofs use fields of 1 through 64 bits. They write two disjoint
+fields in a two-word state with the layout mask and check that each field
+retains its value. Signed values use the offset from a symbolic lower bound.
+A separate proof writes a field across either word boundary in a three-word
+state and checks the adjacent bits. The writes model the encoding. The reads
+use the Rust trace reader, including its signed integer decoder. The proofs
+exclude generated code and recursive collection destruction.
+
+## Memory checks
+
+The optional [Miri workflow](../.github/workflows/miri.yml) uses a separate
+nightly toolchain. Run these checks with Miri isolation and leak checks on.
+
+```sh
+set -euo pipefail
+unset CARGO_TARGET_DIR
+export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=1
+export RUSTUP_TOOLCHAIN=nightly-2026-08-21
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
+cargo miri setup
+cargo miri test --locked -p warpspec-intern --test ffi
+cargo miri test --locked -p warpspec-intern --lib -- gm::tests::c_helpers compiled::tests::literals_slices
+cargo miri test --locked -p warpspec-abi --no-default-features --lib -- --skip effect_gate:: --skip trace_recovery::
+cargo miri test --locked -p warpspec-store --test word_bytes
+cargo miri test --locked -p warpspec-store --lib -- dense::tests::insert_sets_each_key spill::tests::par_sort
+```
+
+These tests call the C entry points from Rust. They cover callbacks, buffers,
+handle slices held across arena growth, atomic bitmap storage, word and byte
+views, and parallel sorting. Miri tests use 64 items and a matching cutoff
+to exercise the parallel writes. Ordinary tests sort 300,000 items with
+the normal cutoff of 65,536. Miri checks the executions it observes. The ABI
+selection leaves file system effects and the large trace recovery matrix to
+the ordinary Rust tests.

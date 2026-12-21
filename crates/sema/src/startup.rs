@@ -76,6 +76,8 @@ pub struct StartupOutput {
     pub notes: Vec<String>,
 }
 
+#[cfg(kani)]
+use warpspec_value::integer_diagnostic as format;
 use warpspec_value::{
     Fault,
     integer::{self, Division},
@@ -694,3 +696,7 @@ pub trait PackedModel {
     /// Read one state in the projection's canonical tree
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String>;
 }
+
+#[cfg(kani)]
+#[path = "../proofs/integer.rs"]
+mod kani_integer;

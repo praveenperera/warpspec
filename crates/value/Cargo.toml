@@ -11,3 +11,6 @@ repository = "https://github.com/praveenperera/warpspec"
 # embeds the canonical core that warpspec-intern, and so every runner, builds against
 links = "warpspec_value"
 build = "build.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

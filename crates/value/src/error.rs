@@ -451,6 +451,8 @@ impl Fault {
     /// TLC's error for the integer operation written `op` whose result is past TLC's 32-bit
     /// integers, with TLC's message.
     pub fn integer_overflow(op: &str) -> Self {
+        #[cfg(kani)]
+        use crate::integer_diagnostic as format;
         Fault::Overflow(format!("{OVERFLOW_PREFIX}{op}"))
     }
 
