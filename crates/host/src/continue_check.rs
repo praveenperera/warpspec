@@ -560,40 +560,41 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let mut observations = BTreeMap::new();
     if !found.failures.is_empty() {
         let targets: Vec<_> = found.failures.iter().map(|(&f, s)| failure_target(f, s.origin)).collect();
-        crate::generated::exploring_again::<P, _>(threads, |n| -> Result<_> {
-            let budget = trace::recovery_limit::<P>(t.trace_limit);
-            let limit = if t.no_trace { budget } else { t.trace_limit };
-            let paths = trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, n, limit);
-            let limited = |e: &color_eyre::Report| {
-                limit < budget && matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_)))
+        // each attempt consumes its own copy of Init's effects
+        let reconstruct = |targets: &[Target], limit| crate::generated::exploring_again::<P, _>(threads, |n| {
+            trace::reconstruct_all::<P>(targets, PrunedChecks::Checked, n, limit)
+        });
+        let budget = trace::recovery_limit::<P>(t.trace_limit);
+        let limit = if t.no_trace { budget } else { t.trace_limit };
+        let paths = reconstruct(&targets, limit);
+        let limited = |e: &color_eyre::Report| {
+            limit < budget && matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_)))
+        };
+        let missing: Vec<_> = targets.iter().zip(&paths)
+            .filter_map(|(&target, path)| path.as_ref().is_err_and(limited).then_some(target))
+            .collect();
+        // one bounded second search for every target beyond the display limit
+        let mut retries = if missing.is_empty() {
+            Vec::new()
+        } else {
+            reconstruct(&missing, budget)
+        }.into_iter();
+        for (&f, path) in found.failures.keys().zip(paths) {
+            let inv = match f {
+                Failure::Invariant(c) => Some(parse_inv_failure::<P>(c)?),
+                _ => None,
             };
-            let missing: Vec<_> = targets.iter().zip(&paths)
-                .filter_map(|(&target, path)| path.as_ref().is_err_and(limited).then_some(target))
-                .collect();
-            // one bounded second search for every target beyond the display limit
-            let mut retries = if missing.is_empty() {
-                Vec::new()
-            } else {
-                trace::reconstruct_all::<P>(&missing, PrunedChecks::Checked, n, budget)
-            }.into_iter();
-            for (&f, path) in found.failures.keys().zip(paths) {
-                let inv = match f {
-                    Failure::Invariant(c) => Some(parse_inv_failure::<P>(c)?),
-                    _ => None,
-                };
-                let limited = path.as_ref().is_err_and(limited);
-                let path = if limited { retries.next().expect("one result per missing target") } else { path };
-                let p = match path {
-                    Ok(p) => p,
-                    Err(e) => {
-                        observations.insert(f, (Err(trace::unsupported(e)), found.failures[&f]));
-                        continue;
-                    }
-                };
-                observations.insert(f, (Ok((p, inv, limited)), found.failures[&f]));
-            }
-            Ok(())
-        })?;
+            let limited = path.as_ref().is_err_and(limited);
+            let path = if limited { retries.next().expect("one result per missing target") } else { path };
+            let p = match path {
+                Ok(p) => p,
+                Err(e) => {
+                    observations.insert(f, (Err(trace::unsupported(e)), found.failures[&f]));
+                    continue;
+                }
+            };
+            observations.insert(f, (Ok((p, inv, limited)), found.failures[&f]));
+        }
     }
     let shown = observations.iter().filter_map(|(&f, (path, _))| {
         let (p, _, limited) = path.as_ref().ok()?;
@@ -682,7 +683,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
             return Err(crate::HostStop::trace_recovery("cannot verify every trace TLC recovers for repeated failures during --continue").into());
         }
         // only the ordered stop knows whether Worker.run also reported a deadlock
-        let decisions = crate::generated::exploring_again::<P, _>(threads, |_| -> Result<Vec<_>> {
+        let decisions = crate::generated::after_init::<P, _>(|| -> Result<Vec<_>> {
             observations.into_iter().map(|(f, (path, _))| {
                 let (p, inv, _) = path?;
                 let after = if cutoff.is_some_and(|s| s.failure == f && s.deadlock_after_raise) {
@@ -1642,7 +1643,7 @@ fn report<'a, P: Spec>(kinds: &[Kind<P::St>], threads: usize, mut paths: BTreeMa
         if matches!(k.inv, Some(InvFailure::EvalError(_))) && k.seen.origin == RaisedOn::Pruned {
             v.raised_on = Some(warpspec_abi::RaisedOn::Pruned);
             if let Some((parent, code)) = k.seen.pruned
-                && let Some(ps) = crate::generated::exploring_again::<P, _>(threads, |_| trace::pruned_state_tla::<P>(&parent, code, k.seen.depth))
+                && let Some(ps) = crate::generated::after_init::<P, _>(|| trace::pruned_state_tla::<P>(&parent, code, k.seen.depth))
             {
                 v.pruned_state = Some(serde_json::from_value(ps)?);
             }
@@ -1838,3 +1839,6 @@ mod tests {
         assert_eq!(fs, vec![Failure::Invariant(1), Failure::Invariant(2), Failure::Invariant(2 | warpspec_abi::INV_EVAL_ERROR), Failure::Invariant(1 | warpspec_abi::INV_OVERFLOW), Failure::Overflow, Failure::Deadlock]);
     }
 }
+
+#[cfg(test)]
+mod test_support;

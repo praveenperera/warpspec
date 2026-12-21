@@ -34,6 +34,23 @@ pub(super) fn pin(output: &Output, e: &crate::install::PinError) -> ExitCode {
     )
 }
 
+/// A failed check operation never inherits the backend's refusal or any search evidence
+pub(super) fn fault(
+    output: &Output,
+    error: impl std::fmt::Display,
+    startup: &[Vec<String>],
+) -> ExitCode {
+    publish(
+        output,
+        StopKind::Runner,
+        Some(StopDisposition::Fault),
+        &error.to_string(),
+        None,
+        startup,
+        Evidence::None,
+    )
+}
+
 pub(super) fn show(
     output: &Output,
     stop: Stop,

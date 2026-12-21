@@ -373,9 +373,34 @@ impl<'a> Spec<'a> {
                 why: "a register read on a target that allows no effects".into(),
             }));
         }
-        self.effect_gate()?;
+        self.read_gate(&reg)?;
         let site = self.b.effect_site(self.phase, self.loops > 0);
         Ok(self.b.read_register(reg, site))
+    }
+
+    /// Declines a register read where the runtime cannot read as TLC does: inside a loop of
+    /// Init or Next over a set known only at run time, whose reads the runtime does not
+    /// number. A check of a state reads the registers afresh each time, as TLC does, so its
+    /// read needs no number; the lowering declines one in the VIEW
+    fn read_gate(&self, reg: &StartupRegister) -> R<()> {
+        match self.phase {
+            EffectPhase::State => {
+                // startup can leave a value which the integer runtime cannot represent, even
+                // when Init overwrites it before Next. A missing register is guarded in LIR
+                if self.input.startup.registers.iter().any(|(key, value)| {
+                    key == reg && !matches!(value, Ok(v) if matches!(v.node(), warpspec_value::canon::Node::Int(_)))
+                }) {
+                    return Err(Halt::Decline(DeclineReason::UnsupportedEffect {
+                        op: None,
+                        why: format!("an invariant reads register {reg:?}, which holds a non-integer at startup"),
+                    }));
+                }
+                Ok(())
+            }
+            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => {
+                self.effect_gate()
+            }
+        }
     }
 
     fn tlc_set(

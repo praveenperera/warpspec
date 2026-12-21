@@ -105,9 +105,9 @@ use warpspec_value::canon::CanonValue;
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SeenInput, StateWords, Stop,
-    TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude, run_started, settle,
-    stop,
+    BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
+    StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
+    run_started, settle, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -569,18 +569,39 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// TLC's search from where startup ended, on the run's own machine
     pub fn search(self) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.complete(None)
+        self.complete(SearchInput::Full)
+    }
+
+    /// Check initial states whose invariants depend on Init's register writes in order
+    /// before refusing a compiled search. No successor runs on this path
+    pub fn initial_before_refusal(
+        self,
+        why: String,
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        use crate::uses::Uses;
+        let started = &self.phase.started;
+        let uses = &self.prog.uses;
+        if !uses.expr(started.init).any_of(Uses::WRITES_REGISTERS)
+            || !started
+                .props
+                .invariants
+                .iter()
+                .any(|p| uses.scoped(p.expr, &p.env).any_of(Uses::READS_REGISTERS))
+        {
+            return Err(Stop::Unsupported(why));
+        }
+        self.complete(SearchInput::InitialOnly(why))
     }
 
     fn complete(
         self,
-        evidence: Option<BoundEvidence>,
+        evidence: SearchInput<BoundEvidence>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         let prog = self.prog;
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
         let finalizing = Finalizers::of(prog).map(Finalizing::new);
-        let run = |started, finalizing, replay| {
+        let run = |started, finalizing, input| {
             run_started(
                 &self.m,
                 prog,
@@ -588,11 +609,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 self.limits.clone(),
                 self.start,
                 |_, _| |_| {},
-                TraceRequest { finalizing, replay },
+                TraceRequest { finalizing, input },
             )
         };
         let r = match evidence {
-            Some(BoundEvidence::Passed {
+            SearchInput::Compiled(BoundEvidence::Passed {
                 mut stats,
                 initial,
                 lookups,
@@ -622,8 +643,15 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     finalizing.map(|_| Ending::NoTrace { initial }),
                 ))
             }
-            Some(BoundEvidence::Witness(w)) => run(*self.phase.started, finalizing, Some(w)),
-            None => run(*self.phase.started, finalizing, None),
+            SearchInput::Compiled(BoundEvidence::Witness(w)) => {
+                run(*self.phase.started, finalizing, SearchInput::Compiled(w))
+            }
+            SearchInput::Full => run(*self.phase.started, finalizing, SearchInput::Full),
+            SearchInput::InitialOnly(why) => run(
+                *self.phase.started,
+                finalizing,
+                SearchInput::InitialOnly(why),
+            ),
         };
         let (found, ending) =
             r.map_err(|e| settle(&self.m, &self.limits, after_startup(&self.m, e)))?;
@@ -837,7 +865,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         exit: BoundClaim<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.complete(Some(exit.evidence))
+        self.complete(SearchInput::Compiled(exit.evidence))
     }
 
     fn decoder(
@@ -1050,15 +1078,26 @@ mod tests {
         let cfg = spec.with_extension("cfg");
         std::fs::write(&spec,"---- MODULE CanReach ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nZero == x = 0\n====").unwrap();
         std::fs::write(&cfg, "INIT Init NEXT Next _POSSIBLE Zero").unwrap();
-        assert!(matches!(
-            startup(
-                &spec,
-                &cfg,
-                RunConfig::recorded(Options::default(), Limits::default()),
-                |_| Ok(())
-            ),
-            Err(Stop::Unsupported(_))
-        ));
+        // the machine's own search counts the witness in the register the check reads
+        let searched = startup(
+            &spec,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |out| {
+                let StartupOutcome::Ready(ready) = out else {
+                    panic!("expected search")
+                };
+                let (run, exit) = ready.search()?;
+                run.finish(exit)
+            },
+        )
+        .unwrap();
+        assert_eq!(searched.report.verdict, Verdict::Passed);
+        let Postconditions::Ran { outcomes } = searched.finalized.postconditions else {
+            panic!("expected possible check")
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].held, PostconditionHeld::True);
         for supply in [false, true] {
             let result = startup_in(
                 LoadMode::Bfs,

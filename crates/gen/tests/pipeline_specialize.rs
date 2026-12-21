@@ -54,6 +54,9 @@ struct Extra {
     /// A text whose presence in the startup name table the case reads before and after
     /// lowering
     probe_name: Option<&'static str>,
+    /// Skip semantic analysis and pass an empty `Analysis` into `Layout::from_parts` so a
+    /// test can exercise specializer and lowering paths that analysis still declines
+    bypass_analysis: bool,
 }
 
 /// Which kind of decline a stage answered, as the test tells them apart
@@ -269,8 +272,26 @@ fn run_with(
                 if let Some(adjust) = extra.adjust {
                     adjust(&mut plan);
                 }
-                let core: Result<VerifiedCore, Declined> = analysis(&input)
-                    .and_then(|a| Layout::from_parts(&input, CompileOptions::default(), a, plan))
+                let layout_out = if extra.bypass_analysis {
+                    Layout::from_parts_unsolved(
+                        &input,
+                        CompileOptions::default(),
+                        Analysis {
+                            op_facts: Vec::new(),
+                            op_recursion: Vec::new(),
+                            sccs: Vec::new(),
+                            expr_classes: BTreeMap::new(),
+                            uses_runtime_effects: false,
+                            gpu_eligible: false,
+                        },
+                        plan,
+                    )
+                } else {
+                    analysis(&input).and_then(|a| {
+                        Layout::from_parts(&input, CompileOptions::default(), a, plan)
+                    })
+                };
+                let core: Result<VerifiedCore, Declined> = layout_out
                     .and_then(specialize)
                     .map_err(|d| Declined::from(&d))
                     .and_then(|p| {
@@ -569,11 +590,16 @@ fn state(ws: &[u64]) -> Value {
 fn interp_search(m: &Module) -> Found {
     let it = Interp::new(m).expect("an interpretable module");
     let w = m.meta.words as usize;
+    // an invariant may read a register, through the runtime the sink reaches
     let inv = |s: &[u64]| -> u32 {
-        it.call("invariants_hold", &mut [state(s)], None)
-            .expect("invariants_hold")
-            .bits()
-            .expect("a code") as u32
+        it.call(
+            "invariants_hold",
+            &mut [state(s)],
+            Some(&mut Collect::default()),
+        )
+        .expect("invariants_hold")
+        .bits()
+        .expect("a code") as u32
     };
     let key = |s: &[u64]| -> (u64, u64) {
         let fp = |name| {
@@ -736,8 +762,9 @@ fn verdict(ran: &Ran) -> &warpspec_lir::VerifiedModule {
     match ran.compiled.as_ref() {
         Some(Ok(CompiledArtifact::Verdict(m))) => m,
         other => panic!(
-            "a verdict module, not {:?}",
-            other.map(|r| r.as_ref().err())
+            "a verdict module, not {:?} (core: {:?})",
+            other.map(|r| r.as_ref().err()),
+            ran.core
         ),
     }
 }
@@ -1890,6 +1917,68 @@ fn effects_the_runtime_cannot_do_as_tlc_decline() {
             _ => None,
         };
         assert_eq!(declined, Some(&Declined::Effect), "{name}");
+    }
+}
+
+/// Invariants reading registers startup set and Next advances. TLC 2026.11.28 (1 worker,
+/// `-fp 0`) stops `Seeded` on Inv at `x = 2` (3 distinct, 3 generated) and `Advanced` on Inv
+/// at `x = 3` (4 distinct, 4 generated)
+const INVARIANT_READS: [(&str, &str); 2] = [
+    (
+        "Seeded",
+        "---- MODULE Seeded ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME TLCSet(2, 2)\n\
+         Init == x = 0\nNext == x < 4 /\\ x' = x + 1\nInv == x < TLCGet(2)\n====\n",
+    ),
+    (
+        "Advanced",
+        "---- MODULE Advanced ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         Init == x = 0 /\\ TLCSet(1, 0)\nNext == x < 3 /\\ TLCSet(1, TLCGet(1) + 1) /\\ x' = x + 1\n\
+         Inv == x <= TLCGet(1) /\\ x < 3\n====\n",
+    ),
+];
+
+#[test]
+fn an_invariant_reads_the_registers_afresh_on_each_check() {
+    let direct = Extra {
+        bypass_analysis: true,
+        ..Extra::default()
+    };
+    for (name, spec) in INVARIANT_READS {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let full = run(
+            &format!("invariant_reads_full_{name}"),
+            spec,
+            cfg,
+            |_| vec![(Sort::Int, int(0, 3))],
+            ModelPurpose::VerdictReady,
+        );
+        assert_eq!(full.core, Err(Declined::Effect), "{name}");
+        let ran = run_with(
+            &format!("invariant_reads_{name}"),
+            spec,
+            cfg,
+            |_| vec![(Sort::Int, int(0, 3))],
+            direct,
+            ModelPurpose::VerdictReady,
+        );
+        let r = reference(&ran);
+        assert_eq!(
+            r.report.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{name}"
+        );
+        let m = verdict(&ran);
+        // a read leaves the workers free; only the search's own writes serialize them
+        assert!(m.meta.runtime, "{name}");
+        assert_eq!(m.meta.one_worker, name == "Advanced", "{name}");
+        let (lir, jit, _) = searched(&ran);
+        let want = if name == "Seeded" { 3 } else { 4 };
+        for found in [lir, jit] {
+            assert_eq!(found.stop.as_deref(), Some("invariant 1"), "{name}");
+            assert_eq!((found.distinct, found.generated), (want, want), "{name}");
+        }
     }
 }
 
@@ -3776,4 +3865,67 @@ fn dynamic_integer_guards_distinguish_encoding_from_tlc_errors() {
         assert_eq!(stop_site(m, init, 0), Some((site, Some(expected))));
         assert_eq!(both(&ran).stop.as_deref(), Some("fault"));
     }
+}
+
+#[test]
+fn invariant_register_reads_follow_each_initial_occurrence() {
+    let spec = r#"---- MODULE RegOrder ----
+EXTENDS TLC
+VARIABLE x
+Init == (x = 0) \/ (x = 1 /\ TLCSet(1, 5))
+Next == x' = x
+Inv == (x = 0 /\ TLCGet(1) = 0) \/ (x = 1 /\ TLCGet(1) = 5)
+Keep == x = 1
+====
+"#;
+    let cfg = "INIT Init NEXT Next INVARIANT Inv";
+    let vars: Vars = |_| vec![(Sort::Int, int(0, 1))];
+    let direct = Extra {
+        bypass_analysis: true,
+        ..Extra::default()
+    };
+    let full = run(
+        "unset_before_write_full",
+        spec,
+        cfg,
+        vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(full.core, Err(Declined::Effect));
+    let check = |name, text: &str, config: &str| {
+        run_with(name, text, config, vars, direct, ModelPurpose::VerdictReady)
+    };
+    let unset = check("unset_before_write", spec, cfg);
+    let m = verdict(&unset);
+    let it = Interp::new(m).unwrap();
+    let jit = CompiledModel::compile_with(m, Some(jit_runtime())).unwrap();
+    RT.with_borrow_mut(|rt| *rt = TestRt::default());
+    let mut states = m.meta.init.chunks_exact(m.meta.words as usize);
+    for code in [warpspec_abi::INV_EVAL_ERROR | 1, 0] {
+        let s = states.next().unwrap();
+        if code == 0 {
+            it.call("rt_start", &mut [], Some(&mut Collect::default()))
+                .unwrap();
+        }
+        assert_eq!(
+            it.call(
+                "invariants_hold",
+                &mut [state(s)],
+                Some(&mut Collect::default())
+            )
+            .unwrap()
+            .bits(),
+            Some(code.into())
+        );
+        assert_eq!(jit.invariants_hold(s), code);
+        assert_eq!(jit.invariant_failed(s, 1), Some(code));
+    }
+    let seeded = spec.replace("VARIABLE x", "VARIABLE x\nASSUME TLCSet(1, \"hello\")");
+    let text = check("string_before_write", &seeded, cfg);
+    assert_eq!(text.core.unwrap_err(), Declined::Effect);
+    let intermediate = spec.replace("(x = 0)", "(x = 0 /\\ TLCSet(1, \"hello\"))");
+    let text = check("string_during_init", &intermediate, cfg);
+    assert!(matches!(text.compiled, Some(Err(Declined::Effect))));
+    let pruned = check("pruned_register", spec, &format!("{cfg} CONSTRAINT Keep"));
+    assert!(matches!(pruned.compiled, Some(Err(Declined::Effect))));
 }

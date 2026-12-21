@@ -813,7 +813,9 @@ fn load_inner(
     })?;
     // only plain breadth-first search evaluates `_POSSIBLE` witnesses and reports their counts;
     // conformance, simulation, and `--continue` must refuse `_POSSIBLE` rather than skip witness checks
-    let allow_possible = mode == LoadMode::Bfs && !opts.continue_search && !opts.simulate_mode;
+    let allow_possible = matches!(mode, LoadMode::Bfs | LoadMode::Finalized)
+        && !opts.continue_search
+        && !opts.simulate_mode;
     if !allow_possible && !cfg.possible.is_empty() {
         return Err(unsupported("the cfg's _POSSIBLE"));
     }

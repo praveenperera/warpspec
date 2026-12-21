@@ -361,7 +361,7 @@ fn a_postcondition_that_raises_reports_tlcs_error() {
         [(
             "Post",
             &PostconditionHeld::Failed {
-                message: CheckError::Raised(TlcError::Eval("TLCGet(10) was undefined.".into())),
+                message: CheckError::Raised(TlcError::Method("TLCGet(10) was undefined.".into())),
             }
         )]
     );

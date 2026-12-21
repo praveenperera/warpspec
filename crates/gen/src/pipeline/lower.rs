@@ -51,7 +51,7 @@ use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
     Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
-    needs_runtime, prunes,
+    invariant_needs_runtime, needs_runtime, prunes,
 };
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
@@ -557,6 +557,14 @@ fn initial_pruned(
 ) -> Result<Vec<FailingInit>, LowerError> {
     if init.pruned.is_empty() {
         return Ok(Vec::new());
+    }
+    // this evaluator has no runtime at the pruned occurrence's position in Init
+    if program.invariants.iter().any(invariant_needs_runtime) {
+        return Err(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: "a runtime invariant on a pruned initial state".into(),
+        }
+        .into());
     }
     let mut out = ModuleBuilder::with_budget(*budget);
     invariants_fn(&mut out, l, program, words)?;

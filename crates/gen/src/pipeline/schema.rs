@@ -77,6 +77,20 @@ impl<'i, 's> Layout<'i, 's> {
         })
     }
 
+    /// A fixture layout whose solved applications skip the analysis state walk so later-pass
+    /// tests can directly exercise constructs that analysis still declines
+    pub fn from_parts_unsolved(
+        input: &'i CompilerInput<'s>,
+        opts: CompileOptions,
+        analysis: crate::pipeline::types::Analysis,
+        plan: LayoutPlan,
+    ) -> Result<Self, DeclineReason> {
+        Ok(Layout {
+            solved: Solved::from_parts_unsolved(input, opts, analysis)?,
+            plan,
+        })
+    }
+
     /// The layout with its plan changed by `f`, as a layout pass that broke its contract
     /// would hand it on
     pub fn reshaped(mut self, f: impl FnOnce(&mut LayoutPlan)) -> Self {

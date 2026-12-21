@@ -223,7 +223,7 @@ impl<'m> Ctx<'m> {
                 let rep = Rep::of(sort, self.u())?;
                 let v = match def {
                     Def::Expr(e) => self.expr(b, e, &rep)?,
-                    Def::ReadRegister { key, site } => self.read_register(key, site, &rep)?,
+                    Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
                 };
                 let local = b.let_val(&format!("v{}", dst.0), v)?;
                 self.bind(*dst, local, rep)

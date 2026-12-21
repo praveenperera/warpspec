@@ -361,14 +361,17 @@ impl<'p> Applications<'p> {
             })
     }
 
-    /// A fixture supplies state sorts even for reads in unreachable branches
-    /// All other function applications need evidence from the state walk, so a solve that
-    /// declines declines the fixture too rather than leaving it no proof to read
+    /// A fixture supplies state sorts even for reads in unreachable branches.
+    /// In `FixtureMode::Solved`, all other function applications need evidence from the state
+    /// walk, so a solve that declines declines the fixture too rather than leaving it no proof
+    /// to read. `FixtureMode::Unsolved` skips the state walk so direct specializer/lowering
+    /// tests can exercise constructs that analysis still declines.
     #[cfg(feature = "fixtures")]
     fn fixture(
         input: &'p CompilerInput<'p>,
         search: &SearchPlan<'p>,
         layout: &super::types::StateSchema,
+        mode: FixtureMode,
     ) -> Result<Self, DeclineReason> {
         fn visit<'p>(
             apps: &mut Applications<'p>,
@@ -389,9 +392,12 @@ impl<'p> Applications<'p> {
             }
             e.each_child(&mut |child| visit(apps, input, layout, child));
         }
-        let mut apps = solve::solve(input, search)
-            .map(|reach| reach.applications)
-            .map_err(|h| halted(input, h))?;
+        let mut apps = match mode {
+            FixtureMode::Solved => solve::solve(input, search)
+                .map(|reach| reach.applications)
+                .map_err(|h| halted(input, h))?,
+            FixtureMode::Unsolved => Self::default(),
+        };
         for e in input
             .program
             .ops
@@ -794,6 +800,13 @@ fn admit_frames<'a>(
     Ok(frames)
 }
 
+#[cfg(feature = "fixtures")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixtureMode {
+    Solved,
+    Unsolved,
+}
+
 /// A check the analysis accepted: its classes and the reachable states, solved once
 ///
 /// Only [`analyze`] builds one, and [`crate::pipeline::schema::infer_schema`] encodes its
@@ -806,7 +819,7 @@ pub struct Solved<'i, 's> {
     proofs: HashMap<ExprId, Summary>,
     pub(super) applications: Applications<'i>,
     #[cfg(feature = "fixtures")]
-    fixture: bool,
+    fixture: Option<FixtureMode>,
     generated: Vec<Option<Cover>>,
     view: Option<Cover>,
 }
@@ -862,7 +875,7 @@ impl<'i, 's> Solved<'i, 's> {
         layout: &super::types::StateSchema,
     ) -> Option<Result<Applications<'i>, DeclineReason>> {
         self.fixture
-            .then(|| Applications::fixture(self.input, &self.search, layout))
+            .map(|mode| Applications::fixture(self.input, &self.search, layout, mode))
     }
 
     /// A solved check of `input` a test states: the classes `analysis` gives, with no solve
@@ -872,11 +885,30 @@ impl<'i, 's> Solved<'i, 's> {
         opts: CompileOptions,
         analysis: Analysis,
     ) -> Result<Self, DeclineReason> {
+        Self::fixture_with(input, opts, analysis, FixtureMode::Solved)
+    }
+
+    /// A fixture check that skips the analysis state walk so later-pass tests can exercise
+    /// constructs analysis still declines
+    pub(crate) fn from_parts_unsolved(
+        input: &'i CompilerInput<'s>,
+        opts: CompileOptions,
+        analysis: Analysis,
+    ) -> Result<Self, DeclineReason> {
+        Self::fixture_with(input, opts, analysis, FixtureMode::Unsolved)
+    }
+
+    fn fixture_with(
+        input: &'i CompilerInput<'s>,
+        opts: CompileOptions,
+        analysis: Analysis,
+        mode: FixtureMode,
+    ) -> Result<Self, DeclineReason> {
         let search = SearchPlan::new(input)?;
         Ok(Solved {
             input,
             applications: Applications::default(),
-            fixture: true,
+            fixture: Some(mode),
             search,
             opts,
             analysis,
@@ -997,7 +1029,7 @@ pub fn analyze<'i, 's>(
         proofs: reach.proofs,
         applications: reach.applications,
         #[cfg(feature = "fixtures")]
-        fixture: false,
+        fixture: None,
         generated: reach.generated,
         view: reach.view,
     })

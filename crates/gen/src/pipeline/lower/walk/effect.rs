@@ -135,11 +135,11 @@ impl Ctx<'_> {
         }
     }
 
-    /// `TLCGet(key)` of an integer register, bound like any other value: the specializer
-    /// reads only a register Init leaves holding an integer, which stays set, and Next writes
-    /// only integers
+    /// An invariant can run before Init's first write. Test presence at the read itself
+    /// so a short-circuited branch never faults
     pub(super) fn read_register(
         &self,
+        b: &mut BlockBuilder<'_, '_>,
         key: &StartupRegister,
         site: &EffectSite,
         rep: &Rep,
@@ -151,6 +151,12 @@ impl Ctx<'_> {
         }
         let fx = self.read_number(site)?;
         let i = self.l.register(key)?;
+        if let Role::Invariant(code) = self.role {
+            let set = StagedVal::host(HostFn::RegHas, vec![fx.clone(), StagedVal::i64(i)])?;
+            b.guard(set, |b| {
+                b.ret(StagedVal::u32(code | warpspec_abi::INV_EVAL_ERROR))
+            })?;
+        }
         Ok(StagedVal::host(
             HostFn::RegGet,
             vec![fx, StagedVal::i64(i)],

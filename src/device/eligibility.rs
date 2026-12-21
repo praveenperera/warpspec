@@ -16,7 +16,7 @@ use warpspec_gen::pipeline::{
     self, CheckKind, CompileOptions, CompileRequest, CompileTarget, DeclineReason,
 };
 use warpspec_interp::{
-    BoundClaim, CompiledRegisters, CompiledSeenStates, ReadyRun, Recorded, Stop,
+    BoundClaim, CompiledRegisters, CompiledSeenStates, LiveEffects, ReadyRun, Stop,
 };
 use warpspec_lir::{
     Blocker,
@@ -157,7 +157,7 @@ fn settle_attempt<S, T>(
 }
 
 pub(super) fn dispatch(
-    ready: ReadyRun<'_, Recorded>,
+    ready: ReadyRun<'_, LiveEffects>,
     selection: Selection,
     bounded: bool,
     opts: CompileOptions,
@@ -312,7 +312,7 @@ fn constraint_names(
 // models have no effects); driver faults, metadata corruption, and contradictory evidence
 // stop in both forced and automatic modes
 fn attempt<'a>(
-    ready: &ReadyRun<'a, Recorded>,
+    ready: &ReadyRun<'a, LiveEffects>,
     target: Backend,
     bounded: bool,
     opts: CompileOptions,
@@ -631,10 +631,15 @@ mod tests {
         for backend in [Platform::Cuda, Platform::Metal] {
             for forced in [false, true] {
                 let mut output = report::Output::default();
+                let effects = crate::dispatch::CheckEffects::new().unwrap();
                 let result = startup(
                     spec,
                     &spec.with_extension("cfg"),
-                    RunConfig::recorded(Default::default(), Default::default()),
+                    RunConfig {
+                        grant: effects.grant(),
+                        limits: Default::default(),
+                        options: Default::default(),
+                    },
                     |run| {
                         let StartupOutcome::Ready(ready) = run else {
                             panic!("expected a search")

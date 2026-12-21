@@ -2190,10 +2190,18 @@ struct Search<'m, 'p> {
     replay: Option<Box<WireReplay>>,
 }
 
-/// Trace finalization and optional raw rows to verify before ALIAS
+/// How far the original machine may search
+pub(crate) enum SearchInput<T> {
+    Full,
+    /// Check Init in order, then stop at the boundary the selected backend cannot cross
+    InitialOnly(String),
+    Compiled(T),
+}
+
+/// Trace finalization and raw rows to verify before ALIAS
 pub(crate) struct TraceRequest {
     pub finalizing: Option<Finalizing>,
-    pub replay: Option<Box<WireReplay>>,
+    pub input: SearchInput<Box<WireReplay>>,
 }
 
 pub(crate) struct Finalizing {
@@ -2511,7 +2519,7 @@ fn run_with<'a, F: FnMut(Progress)>(
         progress,
         TraceRequest {
             finalizing,
-            replay: None,
+            input: SearchInput::Full,
         },
     )
     .map_err(|e| after_startup(m, e))?;
@@ -2534,7 +2542,12 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
 ) -> Result<(Found, Option<Ending>), Stop> {
     // the interpreter cannot merge a continued violation list and a temporal verdict
     // a bound temporal witness has already excluded earlier violations
-    if request.replay.is_none() && prog.continue_search && started.plan.is_some() {
+    let (replay, decline) = match request.input {
+        SearchInput::Full => (None, None),
+        SearchInput::InitialOnly(why) => (None, Some(why)),
+        SearchInput::Compiled(w) => (Some(w), None),
+    };
+    if replay.is_none() && prog.continue_search && started.plan.is_some() {
         return Err(Stop::Unsupported(
             "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
                 .into(),
@@ -2608,7 +2621,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         dump,
         cont,
         finalizing: request.finalizing,
-        replay: request.replay,
+        replay,
     };
     if s.replay.is_some() {
         // verification cannot publish a search effect
@@ -2616,7 +2629,10 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     }
     let mut publish = progress(&m.prints.borrow(), under_symmetry.as_ref());
     let r = match s.replay.as_deref() {
-        None => s.search(&mut publish),
+        None => match decline {
+            Some(why) => s.initial_failure(&mut publish, Fault::unsupported(why)),
+            None => s.search(&mut publish),
+        },
         Some(w) => {
             let stem = match w.terminal().map_err(stop)? {
                 Terminal::Cycle(exit) => {
@@ -2642,7 +2658,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
                     s.live = None;
                     s.witness_expansion(stem)
                 }
-                None => s.initial_failure(&mut publish),
+                None => s.initial_failure(&mut publish, mismatch()),
             }
         }
     };
@@ -3915,8 +3931,9 @@ impl<'m, 'p> Search<'m, 'p> {
     fn initial_failure(
         &mut self,
         progress: &mut dyn FnMut(Progress),
+        past_init: Fault,
     ) -> R<(Verdict, Option<Trace>)> {
-        let result = self.initial_then(progress, |_, _, _, _| Err(mismatch()))?;
+        let result = self.initial_then(progress, |_, _, _, _| Err(past_init))?;
         self.stats.depth = if matches!(result.0, Verdict::Violated { .. }) {
             0
         } else {

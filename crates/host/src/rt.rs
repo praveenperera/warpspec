@@ -289,12 +289,25 @@ pub fn again<T>(f: impl FnOnce() -> T) -> T {
     if halted() {
         return f();
     }
-    let was = mute_all(Mute::Prints);
+    let Ok(previous) = MUTED.try_update(Ordering::Relaxed, Ordering::Relaxed, |m| {
+        (m != Mute::All as u8).then_some(Mute::Prints as u8)
+    }) else { return f(); };
+    let unmute = Unmute(as_mute(previous));
     let (out, stop) = rehearse(|| (f(), halted()));
-    // a worker `f` spread its checks over halts every worker
-    let stop = stop || mute_all(was) == Mute::All;
     if stop { halt(); }
+    drop(unmute);
     out
+}
+
+/// Every worker's mute from before [`again`], put back once `f` returns or unwinds, so a
+/// panicking check leaves no worker muted that was not. A halt a worker met meanwhile stays
+struct Unmute(Mute);
+
+impl Drop for Unmute {
+    fn drop(&mut self) {
+        // never open a window for a worker to print or write after a halt
+        let _ = MUTED.compare_exchange(Mute::Prints as u8, self.0 as u8, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// Whether the search has stopped at a failure, which [`begin`] clears
@@ -344,6 +357,8 @@ pub fn set_init_in_order(in_order: bool) {
 
 /// Records the registers as the search starts, after the model's start ran
 pub fn started() {
+    // a rehearsal can complete Init after the live search has changed the registers
+    if worker(|w| w.shadow.is_some()) { return; }
     *START.lock().unwrap_or_else(|e| e.into_inner()) = regs().clone();
 }
 
@@ -351,6 +366,7 @@ pub fn started() {
 /// order with register writes on ([`Mute::Prints`])
 pub fn replay_from_start() {
     restore(&START.lock().unwrap_or_else(|e| e.into_inner()));
+    pending(VecDeque::clear);
 }
 
 /// Puts the registers back to the beginning of a trace replay: before Init's effects when the
@@ -363,7 +379,6 @@ pub fn replay_from_init() {
         pending(|p| *p = saved.into());
     } else {
         replay_from_start();
-        pending(VecDeque::clear);
     }
 }
 
@@ -716,6 +731,12 @@ fn start_effect(e: Effect) {
 /// none of them, so a driver may ask before the search begins
 pub fn start_prints(start: fn()) -> bool {
     collect_start(start).iter().any(|(_, e)| matches!(e, Effect::Print(_)))
+}
+
+/// Whether Init's effects, as [`record_start`] kept them, write a register past the first
+/// `seeds`, which startup set before Init
+pub fn init_writes(seeds: usize) -> bool {
+    INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).iter().skip(seeds).any(|(_, e)| matches!(e, Effect::Set(..)))
 }
 
 /// Whether Init's effects, as [`record_start`] kept them, print a line
@@ -1570,6 +1591,72 @@ mod tests {
         assert!(halted());
         assert_eq!(pending(), init);
         assert_eq!(snapshot(), BTreeMap::new());
+        begin();
+    }
+
+    #[test]
+    fn a_check_that_panics_again_puts_every_worker_s_mute_back() {
+        let _runtime = runtime_alone();
+        set_thread_level(None);
+        let quiet = std::panic::catch_unwind(|| again(|| -> () { panic!("a failing check") }));
+        assert!(quiet.is_err());
+        assert_eq!(muted(), Mute::Off);
+        // the search prints again once the check unwound
+        let ((), log) = PrintLog::collect(true, || {
+            let token = pr_begin(true, 0);
+            let token = pr_int(token, true, 4);
+            pr_end(token, true);
+        });
+        assert_eq!(log.into_lines(), ["4"]);
+        // a worker the check spread over halted every worker before the panic, which stays
+        let halting = std::panic::catch_unwind(|| again(|| -> () {
+            mute_all(Mute::All);
+            panic!("a failing check")
+        }));
+        assert!(halting.is_err());
+        assert!(halted());
+        begin();
+    }
+
+    #[test]
+    fn a_replay_from_init_writes_init_s_registers_again_on_its_own_thread() {
+        let _runtime = runtime_alone();
+        // startup sets register 2, then Init sets register 1 as it generates each state
+        fn start() {
+            reg_set(true, 1, 2, 7);
+            reg_set(true, 2, 1, 1);
+            reg_set(true, 3, 1, 2);
+        }
+        set_init_in_order(true);
+        record_start(start);
+        assert!(init_writes(1));
+        assert!(!init_writes(3));
+        start_rest();
+        started();
+        let after_init = BTreeMap::from([(1, 2), (2, 7)]);
+        assert_eq!(snapshot(), after_init);
+        let seen = rehearse(|| {
+            replay_from_init();
+            let before = snapshot();
+            start_through(EffectCut::through(2));
+            let first = (snapshot(), reg_get(0, 1));
+            start_rest();
+            (before, first, reg_get(0, 1))
+        });
+        // the first initial state's checks read Init's first write, the levels after its last
+        assert_eq!(seen, (BTreeMap::new(), (BTreeMap::from([(1, 1), (2, 7)]), 1), 2));
+        // the search's registers and Init's effects yet to do are as the search left them
+        assert_eq!(snapshot(), after_init);
+        assert!(pending(|p| p.is_empty()));
+        reg_set(true, 0, 1, 99);
+        rehearse(|| {
+            replay_from_init();
+            start_rest();
+            started();
+        });
+        assert_eq!(reg_get(0, 1), 99);
+        replay_from_start();
+        assert_eq!(snapshot(), after_init);
         begin();
     }
 

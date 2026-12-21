@@ -1,7 +1,7 @@
 //! Publish a check only after all finalizers have run
 mod answer;
 mod stop;
-use crate::dispatch::{Engine, Path};
+use crate::dispatch::{CheckEffects, Engine, Path};
 
 use crate::request::{Backend, Cpu, Mode, Request};
 pub(crate) use answer::{Answer, Resolved};
@@ -101,10 +101,21 @@ impl Output {
         }
     }
 
-    pub(crate) fn show(self, run: Result<Completion, Stop>, startup: Vec<Vec<String>>) -> ExitCode {
+    /// Stops before startup has an effect owner
+    pub(crate) fn stop(self, why: Stop) -> ExitCode {
+        stop::show(&self, why, Vec::new(), None)
+    }
+
+    /// Only a resolved answer with a complete transcript can commit the check's writes
+    pub(crate) fn show(
+        self,
+        run: Result<Completion, Stop>,
+        startup: Vec<Vec<String>>,
+        effects: &CheckEffects,
+    ) -> ExitCode {
         match run {
             Ok(Completion::RunnerFault(message)) => stop::runner_fault(&self, &startup, &message),
-            Ok(Completion::Answer(answer)) => answer.publish(&self, startup),
+            Ok(Completion::Answer(answer)) => answer.settle(&self, startup, effects),
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, startup),
             Ok(Completion::Encoding { name, limit }) => {
                 stop::encoding(&self, &startup, name, limit)
@@ -199,6 +210,9 @@ impl Completion {
     pub(crate) fn finished(result: warpspec_interp::FinalReport) -> Self {
         Self::Answer(Answer::finished(result))
     }
+    pub(crate) fn settled(report: warpspec_interp::StartupReport) -> Self {
+        Self::Answer(Answer::Settled(Box::new(report)))
+    }
 }
 
 #[cfg(test)]
@@ -220,7 +234,11 @@ mod tests {
                 json: true,
                 ..Default::default()
             };
-            assert_eq!(output.show(Err(fault), startup), ExitCode::FAILURE);
+            let effects = CheckEffects::new().unwrap();
+            assert_eq!(
+                output.show(Err(fault), startup, &effects),
+                ExitCode::FAILURE
+            );
             return;
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
