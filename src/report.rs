@@ -36,7 +36,6 @@ struct Invocation {
 pub(crate) struct Output {
     pub(crate) tlc: Option<crate::tlc::tool::Printer>,
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
-    pub(crate) storage: warpspec_host::Storage,
     pub(crate) checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
     pub(crate) handles: bool,
     path: Option<(Path, Instant)>,
@@ -97,14 +96,6 @@ impl Output {
             tlc: None,
             path: None,
             handles: false,
-            storage: warpspec_host::Storage {
-                checkpoint: warpspec_host::CheckpointArgs {
-                    checkpoint: r.features.checkpoint.clone(),
-                    recover: r.features.recover.clone(),
-                    checkpoint_interval: r.features.checkpoint_interval,
-                },
-                ..Default::default()
-            },
             checkpoint: None,
             cache: None,
             request: Some(Invocation {

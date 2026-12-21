@@ -3021,7 +3021,7 @@ fn search_indexed<P: Spec>(
                     generated_in =
                         generated_in.checked_add(1).ok_or_else(|| eyre!("checkpoint count overflow"))?;
                     let restored = seen
-                        .admit(&mut table, state)
+                        .admit(table, state)
                         .map_err(|_| eyre!("cannot restore checkpoint discovery"))?;
                     ensure!(restored == *candidate, "inconsistent checkpoint discovery");
                 }

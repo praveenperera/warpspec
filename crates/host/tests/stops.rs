@@ -253,8 +253,10 @@ fn both(model: &str, search: Search) -> ExitClaim {
     assert_eq!(child.stdout, bytes);
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
-    assert_eq!(envelope.as_object().unwrap().len(), 5);
+    assert_eq!(envelope.as_object().unwrap().len(), 7);
     assert!(envelope.get("index").is_some());
+    assert!(envelope.get("arena").is_some());
+    assert!(envelope.get("checkpoint").is_some());
     let claim =
         ExitClaim::decode(envelope["claim"].as_str().unwrap().as_bytes(), &request).unwrap();
     if matches!(claim.outcome(), SearchExit::Stopped(_)) {
