@@ -20,7 +20,7 @@ use device::{
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, Candidate as Checked, Check, Emission, EngineStop, Expansion,
+    Admission, BfsExit, Candidate as Checked, Check, ClaimError, Emission, EngineStop, Expansion,
     ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck,
     Occurrence, Predicate, Progress, Request, Search, SearchExit, Stop as ClaimStop,
     SuccessorCheck, Visit,
@@ -988,13 +988,21 @@ fn incomplete_or_corrupted_metadata_is_refused() {
     )
     .unwrap_err();
     assert!(matches!(driver, DeviceStop::Device(ref m) if m == "no GPU"));
-    assert!(matches!(
-        driver.claim(&admitted).unwrap().outcome(),
-        SearchExit::Stopped(EngineStop {
-            reason: ClaimStop::Internal { .. },
-            ..
-        })
-    ));
+    for stop in [
+        driver,
+        DeviceStop::Load("kernel unavailable".into()),
+        DeviceStop::Memory("allocation failed".into()),
+        DeviceStop::Driver("execution failed".into()),
+        DeviceStop::Claim(ClaimError::Evidence),
+    ] {
+        assert!(matches!(
+            stop.claim(&admitted).unwrap().outcome(),
+            SearchExit::Stopped(EngineStop {
+                reason: ClaimStop::Internal { .. },
+                progress: Progress::Unavailable,
+            })
+        ));
+    }
 }
 
 /// A model of another name, one with a liveness pass the request did not ask about, and one

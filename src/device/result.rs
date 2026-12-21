@@ -167,15 +167,20 @@ impl TraceExpandError for String {}
 impl TraceExpandError for &str {}
 
 impl DeviceStop {
-    /// A damaged search cannot produce a retryable claim
+    /// Only semantic limits are refusals, even when automatic mode can retry on the CPU
     pub fn claim(&self, request: &DeviceRequest<'_>) -> Result<ExitClaim, ClaimError> {
         let text = self
             .to_string()
             .try_into()
             .map_err(|_| ClaimError::Evidence)?;
-        let reason = match self.decline_blocker() {
-            Some(_) => ClaimStop::Refusal { reason: text },
-            None => ClaimStop::Internal { message: text },
+        let reason = match self {
+            Self::Device(_) | Self::Load(_) | Self::Memory(_) | Self::Driver(_) => {
+                ClaimStop::Internal { message: text }
+            }
+            _ => match self.decline_blocker() {
+                Some(_) => ClaimStop::Refusal { reason: text },
+                None => ClaimStop::Internal { message: text },
+            },
         };
         ExitClaim::new(
             request.claim().clone(),
