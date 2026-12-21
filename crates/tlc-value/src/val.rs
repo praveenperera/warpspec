@@ -4240,8 +4240,13 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     }
     let listed = match materialize(l, budget) {
         Ok(v) => v,
-        // Keep huge finite `UNION` sets lazy inside containers until forced or fingerprinted
-        Err(Fault::Unsupported(_)) if matches!(&**l, Lazy::Union(_)) => return Ok(()),
+        // Keep huge finite `UNION` sets and lazy products or record sets whose repeat walk
+        // passes `-maxSetSize` lazy inside containers until forced or fingerprinted
+        Err(Fault::Unsupported(_))
+            if matches!(&**l, Lazy::Union(_) | Lazy::Product(_) | Lazy::RecSet(_)) =>
+        {
+            return Ok(());
+        }
         // TLC keeps the set unlisted here, so the error belongs to whatever lists it later (a
         // comparison, a count, a fingerprint), or to nothing: keep it as it was built
         Err(
@@ -5941,22 +5946,26 @@ fn walk_parts(sets: &Value, l: &Lazy, budget: Budget<'_>) -> R<Items<Value>> {
     let walked = |s: &Value| walk(s, Parts::Walked, budget);
     match l {
         Lazy::RecSet(fs) => {
-            if fs.iter().any(|(_, s)| is_empty(s)) {
-                let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
-                ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
-                if first_empty(ordered.into_iter().map(|(_, s)| s), budget)? {
-                    return Ok(no_values());
-                }
+            // TLC's SetOfRcdsValue sorts field names by UniqueString token rank before walking
+            let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+            ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+            if ordered.iter().any(|(_, s)| is_empty(s))
+                && first_empty(ordered.iter().map(|(_, s)| s), budget)?
+            {
+                return Ok(no_values());
             }
-            let parts = fs.iter().map(|(_, s)| walked(s)).collect::<R<Vec<_>>>()?;
+            let parts = ordered
+                .iter()
+                .map(|(_, s)| walked(s))
+                .collect::<R<Vec<_>>>()?;
             odometer(&parts, budget, |idx| {
-                let mut rec = budget.collect(
-                    fs.iter()
+                let rec = budget.collect(
+                    ordered
+                        .iter()
                         .zip(idx)
                         .zip(&parts)
                         .map(|(((a, _), &i), s)| (a.clone(), s[i].clone())),
                 )?;
-                rec.sort_by(|a, b| a.0.cmp(&b.0));
                 Ok(Value::Rec(budget.items(rec)?, RecordForm::Record))
             })
         }
@@ -6090,8 +6099,11 @@ fn first_empty<'a>(factors: impl Iterator<Item = &'a Value>, budget: Budget<'_>)
 fn normalized(v: &Value, budget: Budget<'_>) -> R<Items<Value>> {
     match v {
         Value::Set(xs) => Ok(xs.clone()),
-        Value::Lazy(_) => {
+        Value::Lazy(l) => {
             let walked = walk(v, Parts::Walked, budget)?;
+            if lists_into_vector(l) {
+                budget.check_set_size(walked.len() as u64)?;
+            }
             match Value::set_unsized(budget.vec_of(&walked)?, budget, true)? {
                 Value::Set(xs) => Ok(xs),
                 _ => unreachable!("a set lists to a set"),

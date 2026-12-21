@@ -119,7 +119,9 @@ fn max_set_size_is_checked_when_forced() {
     assert_eq!(s.members_for_enum(b).unwrap().len(), 11);
     assert!(matches!(s.force(b), Err(Fault::Eval(_))));
     assert!(matches!(s.force(b.speculative()), Err(Fault::MaybeEval(_))));
-    assert!(matches!(s.clone().normalized(b), Err(Fault::MaybeEval(_))));
+    let kept = s.clone().normalized(b).unwrap();
+    assert!(kept.listed().is_none());
+    assert!(matches!(kept.force(b), Err(Fault::Eval(_))));
     let held = s.normalized(B).unwrap();
     assert_eq!(held.runtime_class(), Class::SetDiff);
     assert_eq!(held.normalization(), Normalization::Normalized);

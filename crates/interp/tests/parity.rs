@@ -5347,3 +5347,182 @@ fn set_builds_charge_the_raw_entries_tlc_adds_before_normalizing() {
         }
     }
 }
+
+/// Nested `TLCEval` conversions (`SUBSET U` and `[U -> {0}]`) charge `-maxSetSize` when
+/// walking a lazy base or domain into a growing vector, while a preallocated literal stays
+/// exempt
+#[test]
+fn tlceval_nested_conversions_enforce_max_set_size() {
+    let raised = "Attempted to construct a set with too many elements (>10).";
+    let copies = |n: usize| {
+        std::iter::repeat_n("({x} \\X {0})", n)
+            .collect::<Vec<_>>()
+            .join(" \\cup ")
+    };
+    let lit11 = std::iter::repeat_n("<<x, 0>>", 11)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        (
+            "NestedSubset11",
+            format!("Cardinality(TLCEval(SUBSET ({}))) = 2", copies(11)),
+            true,
+        ),
+        (
+            "NestedFunction11",
+            format!("Cardinality(TLCEval([({}) -> {{0}}])) = 1", copies(11)),
+            true,
+        ),
+        (
+            "NestedSubset10",
+            format!("Cardinality(TLCEval(SUBSET ({}))) = 2", copies(10)),
+            false,
+        ),
+        (
+            "NestedFunction10",
+            format!("Cardinality(TLCEval([({}) -> {{0}}])) = 1", copies(10)),
+            false,
+        ),
+        (
+            "LiteralSubset11",
+            format!("Cardinality(TLCEval(SUBSET {{{lit11}}})) = 2"),
+            false,
+        ),
+    ];
+    let opts = Options {
+        max_set_size: 10,
+        ..Options::default()
+    };
+    for (name, inv, raises) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, FiniteSets, TLC\nVARIABLE x\n\
+             Init == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        let r = check_temp(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|s| panic!("{name}: {s:?}"));
+        if raises {
+            assert!(
+                matches!(&r.verdict, Verdict::InvariantError { message, .. } if &**message == raised),
+                "{name}: {:?}",
+                r.verdict
+            );
+            assert_eq!(
+                (r.stats.distinct, r.stats.generated, r.stats.queue),
+                (1, 1, 1),
+                "{name}"
+            );
+        } else {
+            assert_eq!(r.verdict, Verdict::Passed, "{name}");
+            assert_eq!(
+                (r.stats.distinct, r.stats.generated, r.stats.depth),
+                (1, 2, 1),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// `TLCEval` of a record set walks fields in UniqueString name-rank order rather than written
+/// order so the highest-ranked field varies fastest as in TLC
+#[test]
+fn tlceval_record_set_walks_fields_in_name_rank_order() {
+    let cases = [
+        (
+            "RecordConvert",
+            r"[aLater : {x, x+1}, zzfirst : {0} \cup (SUBSET {0})]",
+        ),
+        (
+            "RecordConvertRanked",
+            r"[zzfirst : {0} \cup (SUBSET {0}), aLater : {x, x+1}]",
+        ),
+    ];
+    for (name, rec_set) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Anchor == \"zzfirst\"\n\
+             Init == x = 0 /\\ [aLater |-> 1, zzfirst |-> 0] \\in TLCEval({rec_set})\n\
+             Next == UNCHANGED x\n====\n"
+        );
+        let r = check_temp(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\n",
+            &Options::default(),
+            Limits::default(),
+        )
+        .unwrap_or_else(|s| panic!("{name}: {s:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "{name}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (1, 2, 1),
+            "{name}"
+        );
+    }
+}
+
+/// Speculative normalization of tuple elements leaves a lazy product whose repeat walk passes
+/// `-maxSetSize` lazy until an operation actually lists or fingerprints it
+#[test]
+fn unused_lazy_product_in_tuple_is_not_refused_until_listed() {
+    let opts = Options {
+        max_set_size: 10,
+        ..Options::default()
+    };
+    let passing = [
+        (
+            "UnusedProduct",
+            r"Len(<< ((SUBSET {x}) \cup (SUBSET {x}) \cup (SUBSET {x})) \X (SUBSET {x}) >>) = 1",
+        ),
+        (
+            "UnusedProduct8",
+            r"Len(<< ((SUBSET {x}) \cup (SUBSET {x})) \X (SUBSET {x}) >>) = 1",
+        ),
+    ];
+    for (name, cond) in passing {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\n\
+             Init == x = 0 /\\ {cond}\nNext == UNCHANGED x\n====\n"
+        );
+        let r = check_temp(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\n",
+            &opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|s| panic!("{name}: {s:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "{name}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (1, 2, 1),
+            "{name}"
+        );
+    }
+
+    // Storing the same tuple into a state variable fingerprints it and still refuses cleanly
+    let stored_tla = r#"---- MODULE StoredProduct ----
+EXTENDS Integers, TLC, Sequences
+VARIABLE x
+Init == x = << ((SUBSET {0}) \cup (SUBSET {0}) \cup (SUBSET {0})) \X (SUBSET {0}) >>
+Next == UNCHANGED x
+====
+"#;
+    let stop = check_temp(
+        "StoredProduct",
+        stored_tla,
+        "INIT Init\nNEXT Next\n",
+        &opts,
+        Limits::default(),
+    )
+    .expect_err("storing the repeating lazy product must still refuse");
+    assert!(
+        matches!(stop, warpspec_interp::Stop::Unsupported(_)),
+        "expected Unsupported stop, got {stop:?}"
+    );
+}
