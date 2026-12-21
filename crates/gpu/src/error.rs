@@ -195,3 +195,9 @@ impl fmt::Display for Limit {
 }
 
 impl std::error::Error for Limit {}
+
+impl From<OrderedRecordError> for SearchError {
+    fn from(error: OrderedRecordError) -> Self {
+        Self::OrderedRecord(error)
+    }
+}

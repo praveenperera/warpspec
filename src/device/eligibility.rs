@@ -130,7 +130,7 @@ enum Attempt<T> {
     Claim(T),
     Declined(Blocker),
     // broken evidence or an internal device/claim defect stops in both forced and automatic modes
-    Damaged(Stop),
+    Damaged(String),
 }
 
 fn settle_attempt<S, T>(
@@ -144,7 +144,7 @@ fn settle_attempt<S, T>(
 ) -> Result<report::Completion, Stop> {
     match attempt {
         Attempt::Claim(claim) => on_claim(state, claim),
-        Attempt::Damaged(stop) => Err(stop),
+        Attempt::Damaged(message) => Ok(report::Completion::RunnerFault(message)),
         Attempt::Declined(why) if forced => Err(refuse(backend, why, output)),
         Attempt::Declined(why) => {
             output.decline = Some(Decline {
@@ -363,19 +363,17 @@ fn attempt<'a>(
         Ok(package) => package,
         Err(LowerError::Declined(reason)) => return Attempt::Declined(compile_error(reason)),
         Err(LowerError::Internal(error)) => {
-            return Attempt::Damaged(Stop::Unsupported(format!("compiler defect: {error}")));
+            return Attempt::Damaged(format!("compiler defect: {error}"));
         }
     };
     let Some(model) = package.lir() else {
-        return Attempt::Damaged(Stop::Unsupported(Mismatch::Package.to_string()));
+        return Attempt::Damaged(Mismatch::Package.to_string());
     };
     if model.meta.view {
         return Attempt::Declined(unsupported("GPU search does not support VIEW"));
     }
     let Some(bound) = ready.bind_input(&input) else {
-        return Attempt::Damaged(Stop::Unsupported(
-            "compiler input belongs to another run".into(),
-        ));
+        return Attempt::Damaged("compiler input belongs to another run".into());
     };
 
     let request = match ready.packed_request(&bound, &package) {
@@ -395,9 +393,7 @@ fn attempt<'a>(
         return classify_claim_stop(&stop.reason);
     }
     let Some(name) = exit.device.clone() else {
-        return Attempt::Damaged(Stop::Unsupported(
-            "GPU search returned a claim without a device name".into(),
-        ));
+        return Attempt::Damaged("GPU search returned a claim without a device name".into());
     };
     output.start_at(Path::Device(target, name), started);
     match ready.bind_packed_claim(
@@ -408,7 +404,7 @@ fn attempt<'a>(
         CompiledSeenStates::Unused(seen),
     ) {
         Ok(claim) => Attempt::Claim(claim),
-        Err(stop) => Attempt::Damaged(stop),
+        Err(stop) => Attempt::Damaged(stop.message().into_owned()),
     }
 }
 
@@ -425,17 +421,16 @@ fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
         ClaimStop::Refusal { reason } => {
             Attempt::Declined(cpu_blocker(Kind::UnsupportedConstruct, reason.as_str()))
         }
-        ClaimStop::Internal { message } => Attempt::Damaged(Stop::Unsupported(format!(
-            "GPU search failed: {}",
-            message.as_str()
-        ))),
+        ClaimStop::Internal { message } => {
+            Attempt::Damaged(format!("GPU search failed: {}", message.as_str()))
+        }
     }
 }
 
 fn classify_device_stop<T>(error: DeviceStop) -> Attempt<T> {
     match error.into_decline_blocker() {
         Ok(b) => Attempt::Declined(b),
-        Err(damaged) => Attempt::Damaged(Stop::Unsupported(damaged.to_string())),
+        Err(damaged) => Attempt::Damaged(damaged.to_string()),
     }
 }
 
@@ -513,11 +508,9 @@ mod tests {
                 "expected Damaged stop"
             );
         }
-        let Attempt::Damaged(Stop::Unsupported(msg)) =
-            classify_claim_stop::<()>(&ClaimStop::Internal {
-                message: "kernel fault".to_owned().try_into().unwrap(),
-            })
-        else {
+        let Attempt::Damaged(msg) = classify_claim_stop::<()>(&ClaimStop::Internal {
+            message: "kernel fault".to_owned().try_into().unwrap(),
+        }) else {
             panic!("expected Damaged stop");
         };
         assert_eq!(msg, "GPU search failed: kernel fault");
@@ -526,6 +519,7 @@ mod tests {
     #[test]
     fn unsupported_gpu_evidence_formats_are_declines_not_damage() {
         for evidence in [
+            Evidence::OrderedRecord(OrderedRecordError::PrunedInit),
             Evidence::InitView,
             Evidence::UnraisedInvariant(0),
             Evidence::PrunedProperty(0),
@@ -607,26 +601,89 @@ mod tests {
     }
 
     #[test]
-    fn automatic_mode_stops_on_damaged_evidence_without_cpu_fallback() {
-        let mut output = report::Output::default();
-        let mut fell_back = false;
-        let result = settle_attempt(
-            Attempt::<()>::Damaged(Stop::Unsupported("corrupt GPU trace".into())),
-            (),
-            Platform::Cuda,
-            false,
-            &mut output,
-            |_, _| unreachable!(),
-            |_, _| {
-                fell_back = true;
-                unreachable!()
-            },
-        );
-        assert!(!fell_back, "automatic mode must never fall back on damage");
-        assert!(output.decline.is_none());
-        let Err(Stop::Unsupported(msg)) = result else {
-            panic!("expected Stop::Unsupported");
-        };
-        assert_eq!(msg, "corrupt GPU trace");
+    fn damage_stops_both_modes_without_a_decline_or_answer() {
+        for forced in [false, true] {
+            let mut output = report::Output::default();
+            let result = settle_attempt(
+                classify_device_stop::<()>(DeviceStop::Evidence(Evidence::OrderedRecord(
+                    OrderedRecordError::Length,
+                ))),
+                (),
+                Platform::Cuda,
+                forced,
+                &mut output,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+            );
+            assert!(output.decline.is_none());
+            assert!(matches!(result, Ok(report::Completion::RunnerFault(_))));
+        }
+    }
+
+    #[test]
+    fn pruned_init_retries_on_cpu_only_in_automatic_mode() {
+        use std::path::Path;
+        use warpspec_interp::{RunConfig, StartupOutcome, Verdict, startup};
+
+        let spec = Path::new("specs/regress/SpillAllPruned.tla");
+        for backend in [Platform::Cuda, Platform::Metal] {
+            for forced in [false, true] {
+                let mut output = report::Output::default();
+                let result = startup(
+                    spec,
+                    &spec.with_extension("cfg"),
+                    RunConfig::recorded(Default::default(), Default::default()),
+                    |run| {
+                        let StartupOutcome::Ready(ready) = run else {
+                            panic!("expected a search")
+                        };
+                        settle_attempt(
+                            classify_device_stop::<()>(DeviceStop::Evidence(
+                                Evidence::OrderedRecord(OrderedRecordError::PrunedInit),
+                            )),
+                            ready,
+                            backend,
+                            forced,
+                            &mut output,
+                            |_, _| unreachable!(),
+                            |ready, output| {
+                                execute(
+                                    ready,
+                                    Cpu::Auto,
+                                    false,
+                                    CompileOptions::default(),
+                                    None,
+                                    output,
+                                )
+                            },
+                        )
+                    },
+                );
+                let decline = output.decline.as_ref().unwrap();
+                assert_eq!(decline.backend, backend);
+                assert_eq!(decline.stop_kind(), StopKind::Runner);
+                if forced {
+                    assert!(decline.is_refused());
+                    assert!(matches!(result, Err(Stop::Unsupported(_))));
+                    assert_eq!(decline.stop_kind().exit_code(), 1);
+                } else {
+                    assert!(decline.is_fallback());
+                    let Ok(report::Completion::Answer(report::Answer::Finished(done))) = result
+                    else {
+                        panic!("expected CPU answer")
+                    };
+                    let r = done.report;
+                    assert!(
+                        matches!(r.verdict, Verdict::Violated {invariant} if invariant == "Inv")
+                    );
+                    assert_eq!((r.stats.generated, r.stats.distinct), (1, 0));
+                    assert!(r.stats.init.is_none());
+                    assert_eq!(
+                        r.trace.unwrap().json["trace"],
+                        serde_json::json!([{"state":1,"action":"Initial predicate","pruned":true,"tla":{"x":"1"},"vars":{"x":1}}])
+                    );
+                }
+            }
+        }
     }
 }

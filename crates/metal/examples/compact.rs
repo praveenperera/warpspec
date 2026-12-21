@@ -30,7 +30,7 @@ fn main() {
         ) as u32,
         chunk: (cands / 8).max(1),
         cands,
-        group: 256,
+        group: warpspec_metal::DEFAULT_GROUP,
         levels: num(6, 0) != 0,
         spill: args
             .get(4)

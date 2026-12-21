@@ -28,7 +28,7 @@ fn opts(buckets: u64, cands: u64, spill: Option<(PathBuf, u64)>) -> Options {
         level_slots_log2: 18,
         chunk: (cands / 8).max(1),
         cands,
-        group: 256,
+        group: warpspec_metal::DEFAULT_GROUP,
         levels: false,
         spill: spill.map(|(dir, ram)| SpillOptions {
             dir,

@@ -12,6 +12,7 @@
 //! writes a buffer's contents directly, and only ever while no queued command can touch it
 
 use std::cell::Cell;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -331,14 +332,15 @@ fn past_archive<T, E>(
 
 /// A compute pipeline for one kernel function
 pub struct Kernel {
+    max_threads: NonZeroUsize,
     pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub name: String,
 }
 
 impl Kernel {
     /// The most threads a threadgroup of this kernel may have, given its register use
-    pub fn max_threads(&self) -> usize {
-        self.pso.maxTotalThreadsPerThreadgroup()
+    pub fn max_threads(&self) -> NonZeroUsize {
+        self.max_threads
     }
 
     /// The SIMD-group width
@@ -503,6 +505,19 @@ impl Gpu {
                 e.localizedDescription()
             )))
         };
+        let kernel = |pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>| {
+            let max_threads =
+                NonZeroUsize::new(pso.maxTotalThreadsPerThreadgroup()).ok_or_else(|| {
+                    eyre::Report::new(CompileError(format!(
+                        "pipeline for {name} allows no threads"
+                    )))
+                })?;
+            Ok(Kernel {
+                pso,
+                max_threads,
+                name: name.to_owned(),
+            })
+        };
         let plain = || {
             self.device
                 .newComputePipelineStateWithFunction_error(&f)
@@ -513,10 +528,7 @@ impl Gpu {
             .as_ref()
             .filter(|a| a.status.get() != Status::Off)
         else {
-            return Ok(Kernel {
-                pso: plain()?,
-                name: name.to_string(),
-            });
+            return kernel(plain()?);
         };
         let desc = MTLComputePipelineDescriptor::new();
         desc.setComputeFunction(Some(&f));
@@ -530,10 +542,7 @@ impl Gpu {
         // a lookup that only succeeds when the archive holds the pipeline
         if let Ok(pso) = build(MTLPipelineOption::FailOnBinaryArchiveMiss) {
             archive.hits.set(archive.hits.get() + 1);
-            return Ok(Kernel {
-                pso,
-                name: name.to_string(),
-            });
+            return kernel(pso);
         }
         archive.misses.set(archive.misses.get() + 1);
         if archive.status.get() != Status::ReadOnly {
@@ -556,10 +565,7 @@ impl Gpu {
             || build(MTLPipelineOption::None).map_err(refused),
             plain,
         )?;
-        Ok(Kernel {
-            pso,
-            name: name.to_string(),
-        })
+        kernel(pso)
     }
 
     /// A shared buffer of `bytes` bytes (at least one), zeroed
@@ -731,9 +737,9 @@ pub struct Done {
 impl Batch {
     /// Encodes `k` over `threads` threads in threadgroups of `group`, with `args` bound at
     /// indices 0, 1, ...
-    pub fn dispatch(&mut self, k: &Kernel, args: &[Arg], threads: u64, group: usize) {
+    pub fn dispatch(&mut self, k: &Kernel, args: &[Arg], threads: u64, group: NonZeroUsize) {
         let enc = self.bind(k, args);
-        let groups = threads.div_ceil(group as u64).max(1) as usize;
+        let groups = crate::threadgroups(threads, group);
         enc.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
                 width: groups,
@@ -741,7 +747,7 @@ impl Batch {
                 depth: 1,
             },
             MTLSize {
-                width: group,
+                width: group.get(),
                 height: 1,
                 depth: 1,
             },
@@ -756,7 +762,7 @@ impl Batch {
         args: &[Arg],
         grid: &Buffer,
         offset: usize,
-        group: usize,
+        group: NonZeroUsize,
     ) {
         assert_eq!(
             grid.owner, self.owner,
@@ -770,7 +776,7 @@ impl Batch {
                 &grid.raw,
                 offset,
                 MTLSize {
-                    width: group,
+                    width: group.get(),
                     height: 1,
                     depth: 1,
                 },
@@ -874,7 +880,7 @@ mod tests {
         assert_eq!(archive.status.get(), Status::Off);
         // later pipelines are built without the archive, which counts them neither way
         let k = gpu.kernel(&lib, "two").expect("the plain pipeline");
-        assert!(k.max_threads() > 0);
+        assert!(k.max_threads().get() > 0);
         assert_eq!(
             lib.finish(),
             ArchiveUse::On {

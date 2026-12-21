@@ -3,6 +3,7 @@
 //! lasso validation to `warpspec-gpu::live`.
 
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
@@ -46,7 +47,7 @@ pub struct Options {
     /// Steps Next generated that passed the constraints, Init's states excluded
     pub edges: u64,
     /// Threads per threadgroup
-    pub group: usize,
+    pub group: NonZeroUsize,
 }
 
 /// The recording and the products do not fit the GPU; the caller can check on the CPU
@@ -171,7 +172,7 @@ fn live_err(e: eyre::Report) -> LiveError {
 
 struct MetalLive {
     gpu: Gpu,
-    group: usize,
+    group: NonZeroUsize,
     zero: Kernel,
     seed: Kernel,
     expand: Kernel,
@@ -204,7 +205,9 @@ impl MetalLive {
             &self.zero,
             &[Arg::Buf(buf), Arg::Bytes(bytes_of(&blocks))],
             blocks,
-            self.zero.max_threads().min(1024),
+            self.zero
+                .max_threads()
+                .min(NonZeroUsize::new(1024).unwrap()),
         );
     }
 
@@ -659,7 +662,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         .iter()
         .chain([&seed, &expand])
         .map(Kernel::max_threads)
-        .fold(opts.group, usize::min);
+        .fold(opts.group, NonZeroUsize::min);
 
     let t_setup = Instant::now();
     let buf = |n: u64, words: u64, size: u64, what: &str| -> Result<Buffer> {

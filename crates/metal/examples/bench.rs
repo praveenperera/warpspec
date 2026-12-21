@@ -18,7 +18,9 @@ fn main() {
         slots_log2: arg(1, 27) as u32,
         frontier: arg(2, 1 << 24),
         max_frontier: arg(2, 1 << 24),
-        group: arg(3, 256) as usize,
+        group: args.get(3).map_or(warpspec_metal::DEFAULT_GROUP, |s| {
+            s.parse().expect("a positive threadgroup size")
+        }),
         levels: arg(5, 0) != 0,
         batch: arg(6, u64::from(bfs::BATCH)) as u32,
         max_slots_log2: arg(7, arg(1, 27)) as u32,

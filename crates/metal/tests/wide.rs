@@ -293,7 +293,7 @@ fn wide_integers_match_rustc_and_the_interpreter_on_the_gpu() {
             Arg::Bytes(&count.to_ne_bytes()),
         ],
         n as u64,
-        k.max_threads().min(256),
+        k.max_threads().min(warpspec_metal::DEFAULT_GROUP),
     );
     batch.finish().expect("the kernel runs");
     // SAFETY: the batch finished, and the buffer holds two words a result

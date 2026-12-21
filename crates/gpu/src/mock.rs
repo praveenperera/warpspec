@@ -3251,7 +3251,7 @@ impl TraceDevice for MockTrace {
             }
         }
         r.builds(words, cursor_words)
-            .map_err(|e| SearchError::Stopped(e.to_string()))
+            .map_err(SearchError::OrderedRecord)
     }
 
     fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
@@ -3750,5 +3750,50 @@ fn empty_init_and_impossible_stops_are_typed() {
     assert!(matches!(
         outcome(counted, None).end(&meta),
         Err(SearchError::Init(_))
+    ));
+}
+
+#[test]
+fn ordered_init_distinguishes_pruning_from_a_bad_generated_count() {
+    use crate::trace::OrderedRecordError;
+
+    let device = || MockTrace {
+        succ: |_| vec![],
+        inv: |_| 0,
+    };
+    for init in [vec![], vec![7, 7]] {
+        let mut meta = base_meta(init, vec!["Safe"]);
+        let mut tracer = Tracer::new(device(), &meta, 1).unwrap();
+        let stream = tracer.ordered_init().unwrap().unwrap();
+        assert_eq!(stream.len(), meta.init.len());
+        for candidate in stream {
+            assert_eq!(
+                candidate,
+                warpspec_trace::Candidate::Kept {
+                    state: vec![7],
+                    key: 8,
+                    code: 0
+                }
+            );
+        }
+        meta.init_generated += 1;
+        let mut tracer = Tracer::new(device(), &meta, 1).unwrap();
+        assert!(matches!(
+            tracer.ordered_init(),
+            Err(SearchError::OrderedRecord(OrderedRecordError::PrunedInit))
+        ));
+    }
+    let mut bad = base_meta(vec![7, 7], vec![]);
+    bad.init_generated = 1;
+    assert!(matches!(
+        bad.init_emission(),
+        Err(warpspec_lir::meta::InitError::Generated {
+            generated: 1,
+            listed: 2
+        })
+    ));
+    assert!(matches!(
+        Tracer::new(device(), &bad, 1),
+        Err(SearchError::Stopped(_))
     ));
 }

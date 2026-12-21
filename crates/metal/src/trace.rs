@@ -28,7 +28,7 @@ fn bytes_of<T: Copy>(v: &T) -> &[u8] {
 
 fn run(gpu: &Gpu, k: &Kernel, args: &[Arg], n: usize) -> Result<f64> {
     let mut b = gpu.batch()?;
-    b.dispatch(k, args, n as u64, k.max_threads().min(256));
+    b.dispatch(k, args, n as u64, k.max_threads().min(crate::DEFAULT_GROUP));
     Ok(b.finish()?.gpu_s)
 }
 

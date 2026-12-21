@@ -73,6 +73,8 @@ With TLC integers, the bag operators `\sqsubseteq` and `\ominus` subtract counts
 
 Without `--cpu` or `--gpu`, a cold check first runs on the CPU on the built-in interpreter ([below](#the-interpreter-and-the-cpu-backends)), which answers a small model itself. A check the interpreter promotes, or a model already in the cache, runs on the GPU when there is one and the model can run there, and on the CPU's Cranelift JIT otherwise, with a note listing what kept it off the GPU. `--gpu` goes straight to the GPU, skipping the interpreter.
 
+If a `CONSTRAINT` removes an initial state, the GPU can lack the state values needed to check the initial states in order. Automatic mode then runs the check on the CPU. With `--gpu`, the check stops with exit code 1 and reason `unsupported`. Contradictory device counts or corrupt trace records stop both modes with reason `fault`. Neither stop gives an answer. Metal accepts positive threadgroup sizes (default 256) and positive frontier capacities. It reserves depth 4,294,967,295 for a capacity stop.
+
 ### What a check needs
 
 | Check | Needs |

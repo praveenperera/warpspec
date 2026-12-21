@@ -19,7 +19,7 @@ fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
         seed,
         deadlock: model.meta().check_deadlock,
         chunk: CHUNK,
-        group: 256,
+        group: warpspec_metal::DEFAULT_GROUP,
     }
 }
 

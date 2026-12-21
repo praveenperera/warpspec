@@ -3,6 +3,7 @@ use super::Output;
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::stop::StopKind;
+use warpspec_abi::wire::StopDisposition;
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::Stop;
 
@@ -59,11 +60,17 @@ fn shown(
             prints,
             warned,
         } => return shown(output, *stop, prints, &warned, post),
-        Stop::UnsupportedAfterStartup { startup, .. } => {
-            (StopKind::Runner, Some("unsupported"), startup)
-        }
-        Stop::Unsupported(_) => (StopKind::Runner, Some("unsupported"), startup),
-        Stop::MaybeEval(_) => (StopKind::Runner, Some("unsettled"), startup),
+        Stop::UnsupportedAfterStartup { startup, .. } => (
+            StopKind::Runner,
+            Some(StopDisposition::Unsupported),
+            startup,
+        ),
+        Stop::Unsupported(_) => (
+            StopKind::Runner,
+            Some(StopDisposition::Unsupported),
+            startup,
+        ),
+        Stop::MaybeEval(_) => (StopKind::Runner, Some(StopDisposition::Unsettled), startup),
         Stop::Spec(_) => (StopKind::Spec, None, startup),
         Stop::NumberTooBig { site, numeral } => {
             return super::answer::number_too_big(output, site, &numeral, &message, &startup);
@@ -116,10 +123,22 @@ fn shown(
     )
 }
 
+pub(super) fn runner_fault(output: &Output, startup: &[Vec<String>], message: &str) -> ExitCode {
+    publish(
+        output,
+        StopKind::Runner,
+        Some(StopDisposition::Fault),
+        message,
+        None,
+        startup,
+        Evidence::None,
+    )
+}
+
 fn publish(
     output: &Output,
     kind: StopKind,
-    reason: Option<&str>,
+    reason: Option<StopDisposition>,
     message: &str,
     hint: Option<&str>,
     prints: &[Vec<String>],
@@ -154,7 +173,14 @@ fn publish(
         for p in prints {
             println!("{}", warpspec_interp::print_text(p));
         }
-        eprintln!("{}: {message}", reason.unwrap_or(kind.as_wire()));
+        let label = match reason {
+            Some(StopDisposition::Unsupported) => "unsupported",
+            Some(StopDisposition::Unsettled) => "unsettled",
+            Some(StopDisposition::Fault) => "fault",
+            Some(StopDisposition::InitEncoding) => "init_encoding",
+            None => kind.as_wire(),
+        };
+        eprintln!("{label}: {message}");
         if let Some(hint) = hint {
             eprintln!("hint: {hint}");
         }

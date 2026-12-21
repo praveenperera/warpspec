@@ -54,7 +54,7 @@ fn build(gpu: &Gpu, source: &str, dir: &Path) -> ArchiveUse {
         .expect("the program compiles");
     for k in KERNELS {
         let kernel = gpu.kernel(&lib, k).expect("the pipeline builds");
-        assert!(kernel.max_threads() > 0, "{k}");
+        assert!(kernel.max_threads().get() > 0, "{k}");
     }
     lib.finish()
 }

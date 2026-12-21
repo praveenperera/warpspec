@@ -100,28 +100,28 @@ fn failing(b: &Build) -> Option<u64> {
 
 impl TraceDevice for Device {
     type Uploaded = Vec<u64>;
-    type Error = String;
+    type Error = SearchError;
 
-    fn stopped_error(msg: String) -> String {
-        msg
+    fn stopped_error(msg: String) -> SearchError {
+        SearchError::Stopped(msg)
     }
 
     fn wide_keys(&self) -> bool {
         false
     }
 
-    fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, String> {
+    fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, SearchError> {
         Ok(self.stream.clone())
     }
 
-    fn eval(&mut self, states: &[u64], _: usize) -> Result<(Vec<u64>, Vec<u32>), String> {
+    fn eval(&mut self, states: &[u64], _: usize) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
         Ok((
             states.iter().map(|&s| s + 1).collect(),
             states.iter().map(|&s| (self.inv)(s)).collect(),
         ))
     }
 
-    fn count(&mut self, states: &[u64], _: usize) -> Result<(Vec<u64>, TraceCounts), String> {
+    fn count(&mut self, states: &[u64], _: usize) -> Result<(Vec<u64>, TraceCounts), SearchError> {
         let rows: Vec<Vec<Build>> = states.iter().map(|&s| (self.next)(s)).collect();
         let first = |r: &Vec<Build>| r.iter().find_map(|b| failing(b).map(|site| (b.slot, site)));
         Ok((
@@ -158,8 +158,14 @@ impl TraceDevice for Device {
         ))
     }
 
-    fn emit(&mut self, _: &Vec<u64>, _: &Offsets, _: usize, _: usize) -> Result<Emitted, String> {
-        Err("the shortest-trace buffers are not under test".into())
+    fn emit(
+        &mut self,
+        _: &Vec<u64>,
+        _: &Offsets,
+        _: usize,
+        _: usize,
+    ) -> Result<Emitted, SearchError> {
+        unreachable!()
     }
 
     fn emit_ordered(
@@ -168,7 +174,7 @@ impl TraceDevice for Device {
         o: &OrderedOffsets,
         _: usize,
         _: usize,
-    ) -> Result<Vec<Build>, String> {
+    ) -> Result<Vec<Build>, SearchError> {
         Ok(states
             .iter()
             .take(o.ends().len())
@@ -265,6 +271,10 @@ fn claim_request(deadlock: bool) -> Request {
 }
 
 fn request(meta: &ModelMeta) -> DeviceRequest<'_> {
+    try_request(meta).unwrap()
+}
+
+fn try_request(meta: &ModelMeta) -> Result<DeviceRequest<'_>, DeviceStop> {
     DeviceRequest::new(
         Backend::Cuda(CudaCompiler::DirectPtx),
         claim_request(meta.check_deadlock),
@@ -272,7 +282,6 @@ fn request(meta: &ModelMeta) -> DeviceRequest<'_> {
         ConstraintNames::default(),
         NonZeroU64::new(1000).unwrap(),
     )
-    .unwrap()
 }
 
 fn outcome(totals: Totals, stop: Option<Stop>) -> PlainOutcome {
@@ -1506,4 +1515,307 @@ fn a_wrong_initial_distinct_cutoff_is_refused() {
             }
         )))
     ));
+}
+
+#[test]
+fn kept_only_tracers_decline_pruned_init_for_passes_and_failures() {
+    use warpspec_gpu::trace::OrderedRecordError;
+    use warpspec_lir::gpu::Kind;
+
+    let device = || Device {
+        stream: None,
+        next: counter,
+        inv: no_inv,
+    };
+    for m in [
+        with_pruned_init(meta(vec![], true), vec![], vec![], 1),
+        with_pruned_init(meta(vec![], true), vec![1], vec![0], 1),
+        with_pruned_init(meta(vec![0, 0], true), vec![], vec![0, 2], 3),
+        with_pruned_init(meta(vec![0, 0], true), vec![1], vec![0, 2, 1], 3),
+    ] {
+        let stop = run(&m, device(), None).unwrap_err();
+        assert!(
+            matches!(
+                stop,
+                DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::PrunedInit))
+            ),
+            "{stop:?}"
+        );
+        assert_eq!(
+            stop.into_decline_blocker().unwrap().kind,
+            Kind::UnsupportedConstruct
+        );
+    }
+    let duplicate = meta(vec![0, 0], true);
+    assert_eq!(
+        answer(&duplicate, device()),
+        SearchExit::Bfs(BfsExit::Finished {
+            totals: WorkerStop {
+                initial: 2,
+                generated: 6,
+                distinct: 4,
+                queue: 0,
+                diameter: 4
+            },
+            roots: 1,
+        })
+    );
+}
+
+#[test]
+fn contradictions_take_precedence_over_missing_initial_words() {
+    let m = with_pruned_init(meta(vec![0], true), vec![], vec![0], 2);
+    let device = || Device {
+        stream: None,
+        next: counter,
+        inv: no_inv,
+    };
+    let mut bad = m.clone();
+    bad.init_generated = 0;
+    let stop = try_request(&bad).unwrap_err();
+    assert!(matches!(
+        stop,
+        DeviceStop::Metadata(Metadata::Init(InitError::Generated {
+            generated: 0,
+            listed: 1
+        }))
+    ));
+    assert!(stop.into_decline_blocker().is_err());
+
+    let failure = with_pruned_init(meta(vec![], true), vec![1], vec![0], 1);
+    let mut search = level_search(&failure, &device(), None);
+    search.totals.gen_all = 0;
+    let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
+    let stop = settle(&request(&failure), Ok(search), &mut tracer).unwrap_err();
+    assert!(matches!(stop, DeviceStop::Claim(_)));
+    assert!(stop.into_decline_blocker().is_err());
+
+    // an Init cutoff cannot admit more distinct states than kept Init states or partial totals
+    let corrupt_cut = outcome(
+        Totals {
+            init: 0,
+            gen_all: 1,
+            distinct: 0,
+            ..Totals::default()
+        },
+        Some(Stop::in_init(
+            ERR_INVARIANT,
+            1,
+            InitCutoff {
+                generated: 1,
+                distinct: 1,
+            },
+        )),
+    );
+    let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
+    let stop = settle(&request(&failure), Ok(corrupt_cut), &mut tracer).unwrap_err();
+    assert!(matches!(stop, DeviceStop::Claim(_)));
+    assert!(stop.into_decline_blocker().is_err());
+
+    let corrupt_distinct = outcome(
+        Totals {
+            init: 0,
+            gen_all: 1,
+            distinct: 1,
+            ..Totals::default()
+        },
+        Some(Stop::in_init(
+            ERR_INVARIANT,
+            1,
+            InitCutoff {
+                generated: 1,
+                distinct: 0,
+            },
+        )),
+    );
+    let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
+    let stop = settle(&request(&failure), Ok(corrupt_distinct), &mut tracer).unwrap_err();
+    assert!(matches!(stop, DeviceStop::Claim(_)));
+    assert!(stop.into_decline_blocker().is_err());
+
+    let valid_cut = outcome(
+        Totals {
+            init: 0,
+            gen_all: 1,
+            distinct: 0,
+            ..Totals::default()
+        },
+        Some(Stop::in_init(
+            ERR_INVARIANT,
+            1,
+            InitCutoff {
+                generated: 1,
+                distinct: 0,
+            },
+        )),
+    );
+    let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
+    let stop = settle(&request(&failure), Ok(valid_cut), &mut tracer).unwrap_err();
+    assert!(matches!(
+        stop,
+        DeviceStop::Evidence(Evidence::OrderedRecord(
+            warpspec_gpu::trace::OrderedRecordError::PrunedInit
+        ))
+    ));
+    assert!(stop.into_decline_blocker().is_ok());
+
+    // partially pruned Init: distinct states cannot exceed kept Init states + generated successors
+    let partial_failure = with_pruned_init(meta(vec![0], true), vec![1], vec![0, 1], 2);
+    let corrupt_partial_distinct = outcome(
+        Totals {
+            init: 1,
+            gen_all: 2,
+            distinct: 2,
+            ..Totals::default()
+        },
+        Some(Stop::in_init(
+            ERR_INVARIANT,
+            1,
+            InitCutoff {
+                generated: 2,
+                distinct: 1,
+            },
+        )),
+    );
+    let mut tracer = Tracer::new(device(), &partial_failure, 2).unwrap();
+    let stop = settle(
+        &request(&partial_failure),
+        Ok(corrupt_partial_distinct),
+        &mut tracer,
+    )
+    .unwrap_err();
+    assert!(matches!(stop, DeviceStop::Claim(_)));
+    assert!(stop.into_decline_blocker().is_err());
+
+    // non-symmetric failures must still report the kept Init count
+    let corrupt_nonsym_init = outcome(
+        Totals {
+            init: 0,
+            gen_all: 2,
+            distinct: 1,
+            depth: 0,
+            ..Totals::default()
+        },
+        Some(Stop::in_init(
+            ERR_INVARIANT,
+            1,
+            InitCutoff {
+                generated: 2,
+                distinct: 1,
+            },
+        )),
+    );
+    let mut tracer = Tracer::new(device(), &partial_failure, 2).unwrap();
+    let stop = settle(
+        &request(&partial_failure),
+        Ok(corrupt_nonsym_init),
+        &mut tracer,
+    )
+    .unwrap_err();
+    assert!(matches!(stop, DeviceStop::Claim(_)));
+    assert!(stop.into_decline_blocker().is_err());
+
+    let valid_partial = outcome(
+        Totals {
+            init: 1,
+            gen_all: 2,
+            distinct: 1,
+            ..Totals::default()
+        },
+        Some(Stop::in_init(
+            ERR_INVARIANT,
+            1,
+            InitCutoff {
+                generated: 2,
+                distinct: 1,
+            },
+        )),
+    );
+    let mut tracer = Tracer::new(device(), &partial_failure, 2).unwrap();
+    let stop = settle(&request(&partial_failure), Ok(valid_partial), &mut tracer).unwrap_err();
+    assert!(matches!(
+        stop,
+        DeviceStop::Evidence(Evidence::OrderedRecord(
+            warpspec_gpu::trace::OrderedRecordError::PrunedInit
+        ))
+    ));
+    assert!(stop.into_decline_blocker().is_ok());
+
+    let corrupt_finished_distinct = outcome(
+        Totals {
+            init: 1,
+            gen_all: 2,
+            distinct: 2,
+            depth: 1,
+            ..Totals::default()
+        },
+        None,
+    );
+    let mut tracer = Tracer::new(device(), &m, 2).unwrap();
+    let stop = settle(&request(&m), Ok(corrupt_finished_distinct), &mut tracer).unwrap_err();
+    assert!(matches!(stop, DeviceStop::Claim(_)));
+    assert!(stop.into_decline_blocker().is_err());
+
+    for (init, gen_all) in [(2, 6), (1, 1)] {
+        let mut search = level_search(&m, &device(), None);
+        search.totals.init = init;
+        search.totals.gen_all = gen_all;
+        let mut tracer = Tracer::new(device(), &m, 2).unwrap();
+        let stop = settle(&request(&m), Ok(search), &mut tracer).unwrap_err();
+        assert!(matches!(
+            stop,
+            DeviceStop::Evidence(Evidence::Disagree(Disagreement::Seeded { .. }))
+                | DeviceStop::Claim(_)
+        ));
+        assert!(stop.into_decline_blocker().is_err());
+    }
+    let dev = Device {
+        stream: Some(vec![kept(0, 0, 0).result]),
+        ..device()
+    };
+    let stop = run(&m, dev, None).unwrap_err();
+    assert!(matches!(stop, DeviceStop::Evidence(Evidence::Trace(_))));
+    assert!(stop.into_decline_blocker().is_err());
+}
+
+#[test]
+fn symmetric_init_failure_with_unupdated_frontier_count_settles() {
+    let mut m = meta(vec![0], true);
+    m.symmetry = true;
+    let dev = Device {
+        stream: None,
+        next: counter,
+        inv: |_| 1,
+    };
+    let sym_init_fail = outcome(
+        Totals {
+            init: 0,
+            gen_all: 1,
+            distinct: 1,
+            depth: 0,
+            ..Totals::default()
+        },
+        Some(Stop::in_init(
+            ERR_INVARIANT,
+            1,
+            InitCutoff {
+                generated: 1,
+                distinct: 1,
+            },
+        )),
+    );
+    let mut tracer = Tracer::new(dev, &m, 2).unwrap();
+    let exit = settle(&request(&m), Ok(sym_init_fail), &mut tracer).unwrap();
+    assert_eq!(
+        exit.into_claim().outcome(),
+        &SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+            failure: InitFault::Check(InitialCheck::Invariant {
+                which: safe(),
+                fate: Fate::Kept,
+                predicate: Predicate::Violated {},
+            }),
+            checked: vec![new(0)],
+            tail: InitTail::Immediate,
+        }))
+    );
 }
