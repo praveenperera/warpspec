@@ -170,6 +170,7 @@ impl Model {
             inv_overflow: 1 << 29,
             liveness: None,
             runtime: None,
+            uses_intern: false,
             invariant_failed: false,
             pruned: Default::default(),
             init_at: Vec::new(),

@@ -29,7 +29,8 @@ use super::env::{Bound, Callable, Env, let_frame, lookup};
 use super::sets::{Stream, push_frames};
 use super::{Cover, Halt, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool};
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreExpr, CoreVal, EffectPhase, Generated, IterPlan, Judge,
+    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, EffectPhase, Generated, IterPlan,
+    Judge, Sort,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -67,11 +68,20 @@ impl<'a> Spec<'a> {
     /// Init or one predicate in the scope frozen when startup split Next
     pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St) -> A {
         let mut cases = Vec::new();
-        if st.mode == Mode::Next
-            && let Some(reads) = self.applications.domain_reads.get(&e.id())
-        {
+        if st.mode == Mode::Next {
             let mut count = 1usize;
-            for &v in reads {
+            let reads = self.applications.domain_reads.get(&e.id());
+            for i in 0..self.vars() {
+                let v = VarId::from_index(i);
+                let dynamic_read = self.var_sort(v) == Sort::Dynamic
+                    && self
+                        .applications
+                        .value_reads
+                        .get(&e.id())
+                        .is_some_and(|vs| vs.contains(&v));
+                if !reads.is_some_and(|vs| vs.contains(&v)) && !dynamic_read {
+                    continue;
+                }
                 if let Some(Some(Cover::Exact(values))) = self.generated.get(v.index())
                     && !values.is_empty()
                 {
@@ -112,10 +122,22 @@ impl<'a> Spec<'a> {
         if !others.is_empty() {
             let read = self.b.bind(CoreExpr::ReadVar(v), self.var_sort(v));
             for value in others.iter().rev() {
-                let cond = match self.eq(read.clone(), CoreVal::Static(value.clone()), Some(e.id()))
-                {
-                    Ok(c) => c,
-                    Err(h) => return halted(h),
+                // discriminate the proven alternatives by canonical identity, never by TLC's
+                // partial equality on values that may have different shapes
+                let cond = if self.var_sort(v) == Sort::Dynamic {
+                    self.b.bind(
+                        CoreExpr::Binary(
+                            CoreBinOp::Eq,
+                            read.clone(),
+                            CoreVal::Static(value.clone()),
+                        ),
+                        Sort::Bool,
+                    )
+                } else {
+                    match self.eq(read.clone(), CoreVal::Static(value.clone()), Some(e.id())) {
+                        Ok(c) => c,
+                        Err(h) => return halted(h),
+                    }
                 };
                 action = Action::If {
                     cond,

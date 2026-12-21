@@ -1555,6 +1555,7 @@ dependencies = [
  "warpspec-abi",
  "warpspec-cranelift",
  "warpspec-gen",
+ "warpspec-intern",
  "warpspec-interp",
  "warpspec-lir",
  "warpspec-sema",

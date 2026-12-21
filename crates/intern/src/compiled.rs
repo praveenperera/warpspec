@@ -107,10 +107,9 @@ impl CompiledArena {
         self.try_install(bytes).map_err(|e| e.to_string())
     }
 
-    /// The first operation the model asked of the arena that got neither a value nor TLC's
-    /// error, which leaves the run with no verdict ([`gm::Model::unanswered`])
+    /// Seed on the first check after recovery and report any unanswered operation
     pub fn unanswered(&self) -> Option<&Unanswered> {
-        self.model.unanswered()
+        self.get().unanswered()
     }
 
     fn perms(&self) -> Option<&[Perm]> {
@@ -464,6 +463,35 @@ impl Bufs {
     }
 }
 
+/// Define the checked handle reader for a trace value type. Standalone models
+/// borrow names from their static arena, while embedded runners own the text
+#[macro_export]
+macro_rules! arena_reader {
+    ($name:ident, $val:ident, $life:lifetime, $text:expr) => {
+        fn $name(a: &$life $crate::InternArena, id: u32) -> $crate::Rt<$val> {
+            use $crate::{ArenaVal, Handle, Rt, gm};
+            let each = |xs: &[Handle]| xs.iter().map(|x| $name(a, x.raw())).collect::<Rt<_>>();
+            Ok(match gm::get(a, id)? {
+                ArenaVal::Bool(b) => $val::Bool(*b),
+                ArenaVal::Int(i) => $val::Int(i64::from(*i)),
+                ArenaVal::Str(s) => $val::Str(($text)(gm::str_of(a, *s))),
+                ArenaVal::Model(m) => $val::Model(($text)(gm::model_name(a, *m))),
+                ArenaVal::Set(xs) => $val::Set(each(xs)?),
+                ArenaVal::Seq(xs) => $val::Seq(each(xs)?),
+                ArenaVal::Record(fs) if !a.prints_as_record(fs) => $val::Fun(
+                    fs.iter().map(|(n,x)| Ok(($val::Str(($text)(gm::str_of(a,*n))), $name(a,x.raw())?))).collect::<Rt<_>>()?
+                ),
+                ArenaVal::Record(fs) => $val::Rec(
+                    fs.iter().map(|(n,x)| Ok((($text)(gm::str_of(a,*n)), $name(a,x.raw())?))).collect::<Rt<_>>()?
+                ),
+                ArenaVal::Func(kv) => $val::Fun(
+                    kv.iter().map(|(k,x)| Ok(($name(a,k.raw())?, $name(a,x.raw())?))).collect::<Rt<_>>()?
+                ),
+            })
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +651,12 @@ mod tests {
             table: "intern arena's value",
         };
         for b in [false, true] {
+            assert_eq!(arena.intern_bool(b), Err(RtError::Stop(full.clone())));
+            let mut out = 37;
+            // the arena lives through the call and out is writable
+            let status = unsafe { crate::ffi::warpspec_intern_bool(arena, b, &mut out) };
+            assert_eq!(status, crate::RtStatus::Capacity as i32);
+            assert_eq!(out, 37);
             assert_eq!(arena.make_bool(b), Err(full.clone()));
             assert_eq!(
                 gm::seed_op(arena, &gm::SeedOp::Bool(b)),
@@ -634,6 +668,26 @@ mod tests {
             );
         }
         assert_eq!(model.unanswered(), Some(&Unanswered::Stopped(full)));
+    }
+
+    #[test]
+    fn unregistered_permutation_image_stops_before_comparison() {
+        use crate::{Decline, ModelId, Perm};
+
+        let model = CompiledArena::new(Seed::default());
+        let a = model.get();
+        let x = a.intern_model_named("x").unwrap();
+        let id = a.model_id("x").unwrap();
+        let missing = ModelId::from_raw(1);
+        let swap = Perm::new(&[(id, missing), (missing, id)]).unwrap();
+        assert_eq!(
+            gm::orbit_ok(a, x.raw(), &[Perm::identity(), swap]),
+            (false, false)
+        );
+        assert!(matches!(
+            model.unanswered(),
+            Some(Unanswered::Declined(Decline::Layout(_)))
+        ));
     }
 
     #[test]
@@ -710,7 +764,7 @@ mod tests {
                 Err(bad.clone())
             );
             assert_eq!(
-                arena.intern_set(vec![empty, arena.intern_bool(true), h]),
+                arena.intern_set(vec![empty, arena.intern_bool(true).unwrap(), h]),
                 Err(bad)
             );
             assert!(!a.sym_less(raw, raw));

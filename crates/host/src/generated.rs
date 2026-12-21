@@ -2028,9 +2028,9 @@ impl DecodeStatus for () {
     fn check(self) -> Result<()> { Ok(()) }
 }
 
-impl<E: std::fmt::Debug> DecodeStatus for Result<(), E> {
+impl<E: std::error::Error + Send + Sync + 'static> DecodeStatus for Result<(), E> {
     fn check(self) -> Result<()> {
-        self.map_err(|e| eyre!("cannot decode trace value: {e:?}"))
+        self.map_err(Report::new)
     }
 }
 
@@ -2586,7 +2586,7 @@ macro_rules! __runtime_meta {
 }
 
 // the repository's own models, which build.rs finds beside this package only in a checkout
-#[cfg(warpspec_repo_models)]
+#[cfg(any(warpspec_repo_models, all(test, feature = "sweep")))]
 models! {
     ewd998_n3 => "../../../model/gen/ewd998_n3.rs",
     ewd998_n4 => "../../../model/gen/ewd998_n4.rs",
@@ -6807,11 +6807,10 @@ impl WithModel for ClaimSearch<'_> {
         // `prints` declares the search's prints alone, so Init's come from the model's start
         let outcome = if request.liveness
             || meta.runtime.is_some_and(|rt| rt.prints || crate::rt::start_prints(rt.start))
-            || meta.intern.is_some()
             || matches!(meta.init_replay, InitReplay::AllBeforeFirstCheck)
         {
             claim_refusal(
-                "missing temporal, print, arena or Init order evidence",
+                "missing temporal, print or Init order evidence",
                 Progress::BeforeInit,
             )
         } else {
@@ -6820,6 +6819,11 @@ impl WithModel for ClaimSearch<'_> {
         let claim = ExitClaim::new(request.clone(), outcome)?;
         if matches!(claim.outcome(), SearchExit::Stopped(_)) {
             return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {});
+        }
+        let checkpoint = seen.checkpoint.as_ref().map(Session::summary);
+        if matches!(claim.outcome(), SearchExit::Bfs(warpspec_abi::wire::claim::BfsExit::Paused(_))) {
+            return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
+                .with_state(None, checkpoint));
         }
         let registers = if meta.runtime.is_some() {
             Registers::Recorded {
@@ -6835,7 +6839,11 @@ impl WithModel for ClaimSearch<'_> {
                 states: seen.into_words(),
             }
         };
-        HostExit::admit(claim, registers, states)
+        let arena = meta.intern.map(|h| (h.export)());
+        if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
+            bail!("unanswered arena operation: {why}");
+        }
+        Ok(HostExit::admit(claim, registers, states)?.with_state(arena, checkpoint))
     }
 }
 
@@ -6853,7 +6861,7 @@ mod tests {
             visitor.0.int(7);
             Err(DecodeError::InvalidHandle(u32::MAX))
         });
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().downcast_ref::<DecodeError>(), Some(&DecodeError::InvalidHandle(u32::MAX)));
         assert_eq!(Visitor::decode(|visitor| visitor.0.int(7)).unwrap(), trace::Val::Int(7));
     }
 

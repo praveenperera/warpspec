@@ -27,6 +27,7 @@ use crate::pipeline::types::{DeclineReason, VarLayout, VarRepr, Width};
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]
 pub enum Field {
+    Handle(Leaf),
     Bool(Leaf),
     /// `value - min`, none for a range of one value
     Int {
@@ -252,7 +253,10 @@ impl Fields<'_> {
                 }
             }
             VarRepr::Interned => {
-                return Err(limit(self.var, "an interned value").into());
+                let Some(l) = self.leaf(Width::new(32))? else {
+                    return bug("a handle without bits");
+                };
+                Field::Handle(l)
             }
         })
     }
@@ -357,7 +361,12 @@ impl Field {
     pub fn fits_rep(&self, rep: &Rep, u: &Universes) -> LR<bool> {
         let held = |v: &CanonValue| u.index(v).is_some();
         match (self, rep) {
-            (Field::Bool(_), Rep::Bool) | (Field::Int { .. }, Rep::Int) => Ok(true),
+            (Field::Handle(_), r) if *r != Rep::Handle => {
+                Err(super::unsupported("interned storage for a packed register").into())
+            }
+            (Field::Handle(_), Rep::Handle)
+            | (Field::Bool(_), Rep::Bool)
+            | (Field::Int { .. }, Rep::Int) => Ok(true),
             (Field::Enum { values, .. }, r) => {
                 for v in values.all() {
                     if r.konst(v, u)?.is_none() {
@@ -422,6 +431,7 @@ impl Field {
             }
             (
                 Field::Bool(_)
+                | Field::Handle(_)
                 | Field::Int { .. }
                 | Field::BitSet { .. }
                 | Field::Tuple(_)
@@ -441,7 +451,7 @@ impl Field {
             None => Ok(()),
         };
         match self {
-            Field::Bool(l) => zero(b, &Some(*l)),
+            Field::Handle(l) | Field::Bool(l) => zero(b, &Some(*l)),
             Field::Int { leaf, .. } | Field::Enum { leaf, .. } | Field::BitSet { leaf, .. } => {
                 zero(b, leaf)
             }
@@ -470,6 +480,7 @@ impl Field {
             }
         };
         Ok(match (self, rep) {
+            (Field::Handle(l), Rep::Handle) => read(state.clone(), *l)?.cast(Int::U32)?,
             (Field::Bool(l), Rep::Bool) => read(state.clone(), *l)?.ne(StagedVal::u64(0))?,
             (Field::Int { leaf, min, .. }, Rep::Int) => raw(leaf)?
                 .cast(Int::I64)?
@@ -562,6 +573,9 @@ impl Field {
     ) -> LR<StagedVal> {
         let v = &b.share("checked", v.clone())?;
         Ok(match (self, rep) {
+            (Field::Handle(_), Rep::Handle) => {
+                v.clone().ne(StagedVal::u32(warpspec_intern::gm::FAILED))?
+            }
             (Field::Bool(_), Rep::Bool) => StagedVal::bool(true),
             (Field::Int { min, max, .. }, Rep::Int) => {
                 let lo = v.clone().ge(StagedVal::i64(*min))?;
@@ -652,6 +666,7 @@ impl Field {
     ) -> LR<()> {
         let v = b.share("stored", v)?;
         match (self, rep) {
+            (Field::Handle(l), Rep::Handle) => Ok(write(b, place.clone(), *l, v.cast(Int::U64)?)?),
             (Field::Bool(l), Rep::Bool) => Ok(write(b, place.clone(), *l, v.clone())?),
             (Field::Int { leaf, min, .. }, Rep::Int) => match leaf {
                 Some(l) => Ok(write(
@@ -751,6 +766,14 @@ impl Field {
             }
         };
         match self {
+            Field::Handle(l) => {
+                put(
+                    out,
+                    &Some(*l),
+                    u64::from(u.handle(v).map_err(|e| e.to_string())?),
+                );
+                Ok(())
+            }
             Field::Bool(l) => match v.node() {
                 Node::Bool(x) => {
                     put(out, &Some(*l), u64::from(x));
@@ -938,7 +961,7 @@ pub fn eq(
     let x = b.share("left", x.clone())?;
     let y = b.share("right", y.clone())?;
     match rep {
-        Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => x.clone().eq(y.clone()),
+        Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => x.clone().eq(y.clone()),
         Rep::Variants(rows) => {
             let mut all = x.clone().field(0)?.eq(y.clone().field(0)?)?;
             for (i, r) in rows.iter().enumerate() {

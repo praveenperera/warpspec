@@ -209,7 +209,7 @@ fn damaged_snapshots_that_stay_well_formed_are_refused() {
     // a function on 1..n is a sequence, and one on strings a record
     let one = a.intern_int(1).unwrap();
     let str_a = a.intern_str("a").unwrap();
-    let t = a.intern_bool(true);
+    let t = a.intern_bool(true).unwrap();
     let snap = a.export_arena();
     for kv in [vec![(one, t)], vec![(str_a, t)], vec![]] {
         let mut bad = snap.clone();

@@ -136,6 +136,8 @@ A set can have more than 64 members. A sparse set such as `{1, 1000000}` stores 
 
 Every variable needs a finite type, either from a `TypeOK`-style invariant or inferred from `Init` and `Next`. Anything outside the supported subset stops with an error instead of returning a wrong result. Checkpointing, coverage, and TLC runtime operators run on the CPU.
 
+The CPU can store nested values in an arena. Keep the complete checkpoint directory when you move a saved search between the JIT and the standalone Rust runner. The state words need the saved arena to identify their values.
+
 ## Docs
 
 [CLI reference](docs/cli.md) · [Benchmarks and TLC parity](docs/benchmarks.md) · [TLC compatibility](docs/tlc-compatibility.md) · [Architecture](docs/architecture.md) · [Formal models and proofs](formal/README.md) · [TLA+ syntax](docs/syntax.md) · [PlusCal](docs/pcal.md) · [Trace conformance](docs/conform.md) · [GitHub Action](docs/github-action.md) · [Releasing](docs/releasing.md)

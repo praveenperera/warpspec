@@ -31,7 +31,7 @@ use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
 };
-use warpspec_lir::ir::Int;
+use warpspec_lir::ir::{ArenaFn, Int};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 mod effect;
@@ -729,6 +729,18 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// Consume the success bit before using the result of an arena operation
+    fn arena(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        op: ArenaFn,
+        args: Vec<StagedVal>,
+    ) -> LR<StagedVal> {
+        let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
+        self.guard_fail(b, result.get().field(1)?, None)?;
+        Ok(result.get().field(0)?)
+    }
+
     // operands and expressions
 
     /// The register form of an operand
@@ -935,9 +947,16 @@ impl<'m> Ctx<'m> {
                             Ok(mask)
                         }
                     }
-                    r @ Rep::Seq(_, cap) => {
-                        // the positions up to the length, as a set of integers
-                        let n = b.share("len", self.operand(v, &r)?.field(0)?)?;
+                    r @ (Rep::Seq(..) | Rep::Handle) => {
+                        let val = self.operand(v, &r)?;
+                        let (cap, n) = if let Rep::Seq(_, cap) = r {
+                            (cap, b.share("len", val.field(0)?)?)
+                        } else {
+                            (
+                                u.seq_cap,
+                                self.arena(b, ArenaFn::Len, vec![val])?.cast(Int::U64)?,
+                            )
+                        };
                         if let Rep::Members(e, size) = rep {
                             let out = b.let_val("domain", rep.zero(u)?)?;
                             if *size < cap || **e != Rep::Int {
@@ -977,6 +996,9 @@ impl<'m> Ctx<'m> {
                 CoreUnOp::Len => match self.rep_of(v)? {
                     Rep::Tuple(xs) => Ok(StagedVal::i64(xs.len() as i64)),
                     r @ Rep::Seq(..) => Ok(self.operand(v, &r)?.field(0)?.cast(Int::I64)?),
+                    Rep::Handle => {
+                        self.arena(b, ArenaFn::Len, vec![self.operand(v, &Rep::Handle)?])
+                    }
                     Rep::Bool
                     | Rep::Int
                     | Rep::Atom(_)
@@ -996,6 +1018,9 @@ impl<'m> Ctx<'m> {
                     }
                     // the check before it rules out the empty sequence
                     Ok(self.operand(v, &r)?.field(1)?.index(u64v(0))?)
+                }
+                CoreUnOp::Tail if rep == &Rep::Handle => {
+                    self.arena(b, ArenaFn::Tail, vec![self.operand(v, rep)?])
                 }
                 CoreUnOp::Tail => {
                     let r = self.seq_rep(v)?;
@@ -1025,6 +1050,16 @@ impl<'m> Ctx<'m> {
                     ]))
                 }
             },
+            CoreExpr::Binary(op @ (CoreBinOp::Append | CoreBinOp::Concat), x, y)
+                if rep == &Rep::Handle =>
+            {
+                let op = if matches!(op, CoreBinOp::Append) {
+                    ArenaFn::Append
+                } else {
+                    ArenaFn::Concat
+                };
+                self.arena(b, op, vec![self.operand(x, rep)?, self.operand(y, rep)?])
+            }
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Concat, x, y) => self.concat(b, x, y, rep),
             CoreExpr::Binary(CoreBinOp::Apply, x, y) => self.apply(b, x, y, rep),
@@ -1061,7 +1096,8 @@ impl<'m> Ctx<'m> {
                     let parts = vs.iter().map(|v| self.operand(v, e)).collect::<LR<_>>()?;
                     Ok(Rep::seq(e, *cap, parts, u)?)
                 }
-                Rep::Bool
+                Rep::Handle
+                | Rep::Bool
                 | Rep::Int
                 | Rep::Atom(_)
                 | Rep::Set(_)
@@ -1083,7 +1119,8 @@ impl<'m> Ctx<'m> {
                     }
                     Ok(StagedVal::tuple(parts))
                 }
-                Rep::Bool
+                Rep::Handle
+                | Rep::Bool
                 | Rep::Int
                 | Rep::Atom(_)
                 | Rep::Set(_)
@@ -1110,6 +1147,10 @@ impl<'m> Ctx<'m> {
     ) -> LR<StagedVal> {
         let u = self.u();
         match rep {
+            Rep::Handle => Ok(StagedVal::arena(
+                warpspec_lir::ir::ArenaFn::SymLess,
+                vec![x, y],
+            )?),
             Rep::Int | Rep::Atom(_) => Ok(x.lt(y)?),
             Rep::Bool => Ok(x.logical_not()?.and(y)?),
             Rep::Set(_) => {
@@ -1487,6 +1528,25 @@ impl<'m> Ctx<'m> {
         let fv = b.share("base", self.operand(f, &fr)?)?;
         let u = self.u();
         match &fr {
+            Rep::Handle => {
+                let key = self.arena(b, ArenaFn::Int, vec![self.int(k)?])?;
+                let x = self.arena(b, ArenaFn::Apply, vec![fv, key])?;
+                if *rep == Rep::Handle {
+                    return Ok(x);
+                }
+                if *rep != Rep::Atom(Kind::Model) {
+                    return self.l.no("unpacking an interned function result");
+                }
+                let mut found = StagedVal::bool(false);
+                let mut result = StagedVal::u32(0);
+                for (i, v) in u.values(Kind::Model).iter().enumerate() {
+                    let hit = x.clone().eq(StagedVal::u32(u.handle(v)?))?;
+                    found = found.or(hit.clone())?;
+                    result = StagedVal::select(hit, StagedVal::u32(super::rep::index(i)?), result)?;
+                }
+                self.guard_fail(b, found, None)?;
+                Ok(result)
+            }
             Rep::Fun(kind, r) => {
                 if **r != *rep {
                     return self.l.no("a function's value in another form");
@@ -1720,9 +1780,10 @@ impl<'m> Ctx<'m> {
                 },
                 CoreVal::Dynamic(..) => self.l.no("a record field chosen at run time"),
             },
-            Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => self
-                .l
-                .no("EXCEPT on a value that is no represented function"),
+            Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Members(..) => {
+                self.l
+                    .no("EXCEPT on a value that is no represented function")
+            }
         }
     }
 }
@@ -1739,7 +1800,8 @@ impl Ctx<'_> {
                 }
                 Ok(Rep::Seq(Box::new(rs[0].clone()), cap))
             }
-            Rep::Bool
+            Rep::Handle
+            | Rep::Bool
             | Rep::Int
             | Rep::Atom(_)
             | Rep::Set(_)

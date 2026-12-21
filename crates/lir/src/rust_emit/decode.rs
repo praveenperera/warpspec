@@ -23,14 +23,13 @@ pub(super) fn decoders(layout: &Layout, handles: bool) -> R<String> {
         .map(|(i, mask)| format!("({i}, {mask})"))
         .collect::<Vec<_>>()
         .join(",");
-    let (variant, visit, resolver) = if handles {
+    let (reader, resolver) = if handles {
         (
-            "Interned(Vec<super::Op>),",
-            "Val::Interned(ops) => super::replay(ops, v),",
-            "Some(&|id| super::resolve(id).ok().map(Val::Interned))",
+            "::warpspec_intern::arena_reader!(resolve, Val, 'static, std::convert::identity);",
+            "Some(&|id| resolve(super::super::gm::arena().get(), id).ok())",
         )
     } else {
-        ("", "", "None")
+        ("", "None")
     };
     let words = layout.words();
     Ok(format!(
@@ -54,10 +53,11 @@ mod packed {{
     // every handle must resolve before even the first field reaches the visitor
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Val {{
-        Int(i64), Bool(bool), Str(&'static str), Model(&'static str), {variant}
+        Int(i64), Bool(bool), Str(&'static str), Model(&'static str),
         Seq(Vec<Val>), Set(Vec<Val>), Rec(Vec<(&'static str, Val)>), Fun(Vec<(Val, Val)>),
     }}
 
+    {reader}
     impl Val {{
         fn visit(self, v: &mut impl Visit) {{
             match self {{
@@ -65,7 +65,6 @@ mod packed {{
                 Val::Bool(x) => v.boolean(x),
                 Val::Str(x) => v.string(x),
                 Val::Model(x) => v.model_value(x),
-                {visit}
                 Val::Seq(xs) => {{
                     v.open(Kind::Seq);
                     for x in xs {{ x.visit(v); }}

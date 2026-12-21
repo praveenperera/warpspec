@@ -305,7 +305,7 @@ impl Runner {
         cmd.current_dir(cwd)
             .stdin(Stdio::null())
             .env(EXIT_MODEL_ENV, &self.model);
-        super::child(&self.request, &mut cmd)
+        super::child_pausable(&self.request, &mut cmd, storage.checkpoint.active())
     }
 }
 

@@ -356,6 +356,7 @@ impl Ctx<'_> {
             }
             // a function on 1..n prints as a sequence and one on names as a record, which
             // the key mask alone does not tell apart
+            Rep::Handle => self.l.no_effect("a print of an arena value"),
             Rep::Fun(..) => self.l.no_effect("a print of a function"),
         }
     }

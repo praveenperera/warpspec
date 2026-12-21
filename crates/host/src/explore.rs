@@ -1607,6 +1607,7 @@ mod tests {
         for table in [Table::Automatic, Table::Exact, Table::Wide, Table::Compact(16.try_into().unwrap())] {
             for spill in [None, Some((PathBuf::from("spill files"), 0))] {
                 let storage = Storage {
+                    checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
                     table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()),
                 };
                 let mut cmd = Command::new("runner");
@@ -1986,6 +1987,8 @@ pub enum Table {
 /// Resource limits for a single ordered search, independent of its verdict request
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Storage {
+    /// Save or recover a level boundary of the ordered CPU search
+    pub checkpoint: crate::CheckpointArgs,
     /// Key representation
     pub table: Table,
     /// Fixed capacity, per level for compact searches
@@ -2001,6 +2004,15 @@ pub struct Storage {
 impl Storage {
     /// Pass this search's policy to an isolated generated runner
     pub fn configure(&self, cmd: &mut std::process::Command) {
+        if let Some(d) = &self.checkpoint.checkpoint {
+            cmd.arg("--checkpoint").arg(d);
+        }
+        if let Some(d) = &self.checkpoint.recover {
+            cmd.arg("--recover").arg(d);
+        }
+        if let Some(s) = self.checkpoint.checkpoint_interval {
+            cmd.arg("--checkpoint-interval").arg(s.to_string());
+        }
         match self.table {
             Table::Automatic => {}
             Table::Exact => { cmd.arg("--no-dense-bitmap"); }
@@ -2020,6 +2032,8 @@ impl Storage {
         use std::num::{NonZeroU64, NonZeroUsize};
         #[derive(Parser)]
         struct Args {
+            #[command(flatten)]
+            checkpoint: crate::CheckpointArgs,
             #[arg(long, conflicts_with_all = ["compact", "no_dense_bitmap"])]
             fp128: bool,
             #[arg(long, conflicts_with = "compact")]
@@ -2042,7 +2056,7 @@ impl Storage {
             else if args.fp128 { Table::Wide }
             else if args.no_dense_bitmap { Table::Exact }
             else { Table::Automatic };
-        Ok(Self { table, slots: args.slots, frontier: args.frontier, workers: args.workers,
+        Ok(Self { checkpoint: args.checkpoint, table, slots: args.slots, frontier: args.frontier, workers: args.workers,
             spill: args.spill.zip(args.spill_ram) })
     }
 }

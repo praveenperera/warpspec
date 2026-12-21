@@ -228,6 +228,13 @@ fn compile_error(error: DeclineReason) -> Blocker {
         DeclineReason::Encoding { name, .. } => {
             return cpu_blocker(Kind::Capacity, &error).about(SubjectKind::Variable, name);
         }
+        DeclineReason::InternedHandle { variable } => {
+            let blocker = cpu_blocker(Kind::InternedHandle, &error);
+            return match variable {
+                Some((_, name)) => blocker.about(SubjectKind::Variable, name),
+                None => blocker,
+            };
+        }
         DeclineReason::IntegerWidth
         | DeclineReason::Budget { .. }
         | DeclineReason::Expansion(_)
@@ -356,9 +363,6 @@ fn attempt<'a>(
         Ok(c) => c,
         Err(b) => return Attempt::Declined(b),
     };
-    if let Err(b) = probe_device(target) {
-        return Attempt::Declined(b);
-    }
     let package = match pipeline::compile(&input, opts) {
         Ok(package) => package,
         Err(error) => {
@@ -368,6 +372,9 @@ fn attempt<'a>(
             };
         }
     };
+    if let Err(b) = probe_device(target) {
+        return Attempt::Declined(b);
+    }
     let Some(model) = package.lir() else {
         return Attempt::Damaged(Mismatch::Package.to_string());
     };

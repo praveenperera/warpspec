@@ -16,6 +16,8 @@ pub mod dfid;
 pub mod jit;
 #[path = "runner/native.rs"]
 pub mod native;
+#[path = "runner/pause.rs"]
+mod pause;
 #[path = "runner/storage.rs"]
 pub mod storage;
 
@@ -100,6 +102,8 @@ struct Envelope {
     registers: Registers,
     #[serde(deserialize_with = "object")]
     seen_states: SeenStates,
+    arena: Option<Vec<u8>>,
+    checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
 }
 
 /// Decode one complete envelope and bind its claim to the independent request
@@ -111,7 +115,10 @@ pub fn receive(expected: &Request, bytes: &[u8]) -> Result<HostExit> {
     let envelope: Envelope = serde_json::from_slice(bytes)?;
     ensure!(envelope.version == HOST_VERSION, "unsupported host version");
     let claim = ExitClaim::decode(envelope.claim.as_bytes(), expected)?;
-    HostExit::admit(claim, envelope.registers, envelope.seen_states)
+    Ok(
+        HostExit::admit(claim, envelope.registers, envelope.seen_states)?
+            .with_state(envelope.arena, envelope.checkpoint),
+    )
 }
 
 /// Apply the child decoder even to native producers
@@ -124,9 +131,28 @@ pub fn in_process(
 
 /// Reject a failed child even if it wrote a complete claim, naming what it wrote to stderr
 pub fn child(expected: &Request, command: &mut Command) -> Result<HostExit> {
-    let output = command
-        .env(EXIT_REQUEST_ENV, serde_json::to_string(expected)?)
-        .output()?;
+    child_pausable(expected, command, false)
+}
+
+/// Run a compiled child and forward pause signals when checkpointing is active
+pub fn child_pausable(
+    expected: &Request,
+    command: &mut Command,
+    checkpointing: bool,
+) -> Result<HostExit> {
+    command.env(EXIT_REQUEST_ENV, serde_json::to_string(expected)?);
+    let output = if checkpointing {
+        let guard = pause::hold();
+        pause::own_group(command);
+        let spawned = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        guard.forward_to(spawned.id());
+        spawned.wait_with_output()?
+    } else {
+        command.output()?
+    };
     ensure!(
         output.status.success(),
         "runner failed ({}):\n{}",

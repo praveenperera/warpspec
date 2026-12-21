@@ -173,7 +173,7 @@ pub unsafe extern "C" fn warpspec_intern_bool(
     out: *mut u32,
 ) -> i32 {
     let a = arena!(a);
-    put(out, Ok(a.intern_bool(b).0))
+    put(out, a.intern_bool(b).map(Handle::raw))
 }
 
 /// An integer; [`RtStatus::IntOverflow`] outside 32 bits

@@ -11,6 +11,7 @@
 //! compiled once here. Without the `sweep` feature the library lists the repository's
 //! models (model/gen) itself, as [`generated::Models`], when it is built in a checkout
 
+pub use checkpoint::CheckpointArgs;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -1405,7 +1406,7 @@ pub enum SeenStates {
 }
 
 /// Host evidence, never a user report
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct HostExit {
     /// Search facts admitted by the shared ABI
     claim: warpspec_abi::wire::claim::ExitClaim,
@@ -1413,6 +1414,8 @@ pub struct HostExit {
     registers: Registers,
     /// Original discoveries or the obligation to establish them
     seen_states: SeenStates,
+    arena: Option<Vec<u8>>,
+    checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
 }
 
 /// The checked candidates in discovery order, including incomplete Init prefixes
@@ -1516,7 +1519,29 @@ impl HostExit {
             claim,
             registers,
             seen_states,
+            arena: None, checkpoint: None,
         })
+    }
+
+    /// Attach the runner's state to its original evidence
+    pub fn with_state(
+        mut self,
+        arena: Option<Vec<u8>>,
+        checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
+    ) -> Self {
+        self.arena = arena;
+        self.checkpoint = checkpoint;
+        self
+    }
+
+    /// Take the producing arena before decoding any state words
+    pub fn take_arena(&mut self) -> Option<Vec<u8>> {
+        self.arena.take()
+    }
+
+    /// Checkpoint information returned with this search
+    pub fn checkpoint(&self) -> Option<&warpspec_abi::wire::CheckpointReport> {
+        self.checkpoint.as_ref()
     }
 
     /// Keep the inner JSON intact so duplicate keys cannot disappear in a JSON value
@@ -1533,7 +1558,7 @@ impl HostExit {
             SeenStates::Unavailable {} => json!({"kind":"unavailable"}),
         };
         Ok(serde_json::to_vec(
-            &json!({"version":HOST_VERSION,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states}),
+            &json!({"version":HOST_VERSION,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states,"arena":self.arena,"checkpoint":self.checkpoint}),
         )?)
     }
 }

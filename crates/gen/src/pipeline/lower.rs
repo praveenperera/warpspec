@@ -16,11 +16,12 @@
 //! PrintT and integer registers call the checker's runtime: Next's effects where the walk
 //! meets them, each by the number Core gave it, so the runtime does it once per state
 //! expanded, and Init's again through `rt_start`, each at its place in Init's order. What
-//! these forms cannot hold (symmetry, liveness, interned values) is declined, for the
+//! these forms cannot hold is declined, for the
 //! interpreter to check; a broken invariant of the lowering, a plan that breaks the layout
 //! contract or a module the builder refuses is a defect ([`LowerError::Internal`]), never a
 //! decline
 
+mod arena;
 mod decode;
 pub mod init;
 mod rep;
@@ -126,15 +127,20 @@ fn gpu_admitted(artifact: &CompiledArtifact) -> Result<(), DeclineReason> {
     let refused = |why: String| DeclineReason::UnsupportedFeature {
         why: format!("a GPU target: {why}"),
     };
+    let blocker = |b: warpspec_lir::Blocker| {
+        if b.kind == warpspec_lir::gpu::Kind::InternedHandle {
+            DeclineReason::InternedHandle { variable: None }
+        } else {
+            refused(b.to_string())
+        }
+    };
     match artifact {
         CompiledArtifact::Verdict(m) => {
-            let m =
-                warpspec_lir::GpuModule::try_from(m.clone()).map_err(|b| refused(b.to_string()))?;
+            let m = warpspec_lir::GpuModule::try_from(m.clone()).map_err(blocker)?;
             gpu_checks::<warpspec_lir::VerdictReady>(&m).map_err(refused)
         }
         CompiledArtifact::Probe(m) => {
-            let m =
-                warpspec_lir::GpuModule::try_from(m.clone()).map_err(|b| refused(b.to_string()))?;
+            let m = warpspec_lir::GpuModule::try_from(m.clone()).map_err(blocker)?;
             gpu_checks::<warpspec_lir::Probe>(&m).map_err(refused)
         }
     }
@@ -166,15 +172,19 @@ fn prepare(core: &VerifiedCore<'_, '_>) -> Result<Prepared, LowerError> {
     let input = core.layout().input();
     let layout = core.layout().plan();
     let program = core.program();
-    if layout.has_symmetry || input.plan.symmetry.is_some() {
+    if (layout.has_symmetry || input.plan.symmetry.is_some())
+        && !(layout.has_symmetry
+            && layout.view.is_none()
+            && layout.schema.vars.len() == 1
+            && layout.schema.vars[0].sort.permuted_sequence()
+            && layout.schema.uses_intern)
+    {
         return Err(unsupported("SYMMETRY").into());
     }
     if layout.has_liveness {
         return Err(unsupported("a liveness PROPERTY").into());
     }
-    if layout.schema.uses_intern {
-        return Err(unsupported("interned values").into());
-    }
+
     let words = layout.schema.state_words;
     if words == 0 {
         return Err(LowerError::Internal(
@@ -198,7 +208,13 @@ fn prepare(core: &VerifiedCore<'_, '_>) -> Result<Prepared, LowerError> {
     let solved = core.layout().solved();
     // the storage limit applies to states, not to an intermediate consumed by Len or Tail
     let sequence_room = solved.applications.sequence_room;
-    let u = Universes::collect(program, layout, &input.startup.tree, sequence_room)?;
+    let u = Universes::collect(
+        program,
+        layout,
+        &input.startup.tree,
+        sequence_room,
+        input.names,
+    )?;
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
@@ -302,7 +318,10 @@ fn build_raw(
         PrunedChecks::Dropped
     };
     let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned)?;
-    m.meta.layout = Some(warpspec_lir::ir::LayoutId::of(&decoder));
+    m.meta.layout = Some(warpspec_lir::ir::LayoutId::for_model(
+        &decoder,
+        m.intern.as_ref(),
+    ));
     // a probe may leave out an active check, which its module records so that no verdict
     // reader takes it; the analysis declined a verdict's compile of such a check already
     m.meta.dropped_checks = match uncompiled_checks(input) {
@@ -681,6 +700,7 @@ fn module(
                 .collect();
         }
         meta.view = l.view.is_some();
+        meta.symmetry = layout.has_symmetry;
         if let Some(rt) = rt {
             meta.runtime = true;
             meta.one_worker = rt.one_worker;
@@ -761,7 +781,25 @@ fn module(
         })?;
     }
     successors_fn(&mut out, l, &actions, words, checking, rt.is_some())?;
-    fingerprints(&mut out, l, words, layout)?;
+    fingerprints(&mut out, l, words, layout, input.permutations.len())?;
+    if let Some(seed) = &l.u.seed {
+        let mut spec = seed.borrow().descriptor();
+        use warpspec_value::canon::{Node, Read, Reader};
+        let atom = |v: &warpspec_value::canon::CanonValue| match v.node() {
+            Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
+            _ => Err(unsupported("SYMMETRY over typed or non-model values")),
+        };
+        for permutation in &input.permutations {
+            spec.perms.push(
+                permutation
+                    .moves
+                    .iter()
+                    .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
+                    .collect::<Result<_, DeclineReason>>()?,
+            );
+        }
+        out.set_intern(spec);
+    }
     *budget = out.budget();
     Ok((out.finish()?, decoder))
 }
@@ -920,18 +958,43 @@ fn fingerprints(
     l: &Lowering<'_>,
     words: u64,
     layout: &LayoutPlan,
+    permutations: usize,
 ) -> LR<()> {
     let (n, bits) = match (&l.view, &layout.view) {
         (Some(v), Some(schema)) => (v.words, schema.total_bits.bits()),
         _ => (words, layout.schema.total_bits.bits()),
     };
+    if layout.has_symmetry {
+        out.func("canon", words_ty(words), false, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let mut b = f.body();
+            use warpspec_lir::ir::ArenaFn;
+            let x = s.get().index(StagedVal::u64(0))?.cast(Int::U32)?;
+            let least = b.let_val("least", x.clone())?;
+            for i in 0..permutations {
+                let image = b.let_val(
+                    "image",
+                    StagedVal::arena(
+                        ArenaFn::Permute,
+                        vec![x.clone(), StagedVal::u32(rep::index(i)?)],
+                    )?,
+                )?;
+                let smaller = StagedVal::arena(ArenaFn::SymLess, vec![image.get(), least.get()])?;
+                b.if_then(smaller, |b| b.assign_local(&least, image.get()))?;
+            }
+
+            b.ret(StagedVal::fill(least.get().cast(Int::U64)?, 1))
+        })?;
+    }
     let one = n == 1 && bits < 64;
     for (name, high) in [("fingerprint", false), ("fingerprint_hi", true)] {
         carry(|held| {
             out.func(name, Ty::Int(Int::U64), false, |f| {
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let mut b = f.body();
-                let key = if l.view.is_some() {
+                let key = if layout.has_symmetry {
+                    b.let_val("key", b.call("canon", vec![StagedArg::local_ref(&s)])?)?
+                } else if l.view.is_some() {
                     let key = b.let_val("key", StagedVal::fill(StagedVal::u64(0), n))?;
                     let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
                     held.hold(cx.view_key(&mut b, &key))?;

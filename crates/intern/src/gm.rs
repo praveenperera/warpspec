@@ -314,7 +314,7 @@ fn handles(xs: impl IntoIterator<Item = u32>) -> Option<Vec<Handle>> {
 /// The handle of a Boolean
 #[inline]
 pub fn boolean(a: &InternArena, b: bool) -> u32 {
-    a.intern_bool(b).raw()
+    hon(a, [], |_| a.intern_bool(b)).0
 }
 
 /// The handle of an integer, which must be one of TLC's 32-bit integers
@@ -894,24 +894,37 @@ pub fn perm_named(a: &InternArena, pairs: &[(&str, &str)]) -> Rt<Perm> {
 
 /// A sufficient proof that comparison always pairs like positions. A set or a
 /// function with moving keys can reorder its entries, so use the full check there
-fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> bool {
+fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> Rt<bool> {
     let node = a.node(x);
     if !node.has_model {
-        return true;
+        return Ok(true);
     }
-    match &node.val {
+    Ok(match &node.val {
         ArenaVal::Model(m) => {
             let ty = a.model_type(*m);
-            perms.iter().all(|p| a.model_type(p.apply(*m)) == ty)
+            for p in perms {
+                let image = p.apply(*m);
+                let name = a
+                    .try_model(image)
+                    .ok_or_else(|| Decline::Layout(format!("unknown model id {}", image.raw())))?;
+                if warpspec_value::canon::model_type(name) != ty {
+                    return Ok(false);
+                }
+            }
+            true
         }
-        ArenaVal::Seq(xs) => xs.iter().all(|&v| aligned(a, v, perms)),
-        ArenaVal::Record(fs) => fs.iter().all(|&(_, v)| aligned(a, v, perms)),
-        ArenaVal::Func(kv) => kv
+        ArenaVal::Seq(xs) => xs
             .iter()
-            .all(|&(k, v)| !a.node(k).has_model && aligned(a, v, perms)),
+            .try_fold(true, |ok, &v| Ok::<_, RtError>(ok && aligned(a, v, perms)?))?,
+        ArenaVal::Record(fs) => fs.iter().try_fold(true, |ok, &(_, v)| {
+            Ok::<_, RtError>(ok && aligned(a, v, perms)?)
+        })?,
+        ArenaVal::Func(kv) => kv.iter().try_fold(true, |ok, &(k, v)| {
+            Ok::<_, RtError>(ok && !a.node(k).has_model && aligned(a, v, perms)?)
+        })?,
         ArenaVal::Set(_) => false,
         ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) => true,
-    }
+    })
 }
 
 /// Whether every pair of distinct images of this value is proven comparable, independent of
@@ -927,7 +940,14 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
     if !a.node(x).has_model {
         return (true, true);
     }
-    let check_pairs = perms.len() <= 1 || !aligned(a, x, perms);
+    let aligned = match aligned(a, x, perms) {
+        Ok(aligned) => aligned,
+        Err(e) => {
+            a.note(&e);
+            return (false, false);
+        }
+    };
+    let check_pairs = perms.len() <= 1 || !aligned;
     let mut images = vec![x];
     for p in perms {
         let img = match a.rt_permute_handle(x, p) {

@@ -51,7 +51,7 @@ const DEFAULT_INTERVAL: u64 = 300;
 const PAUSE_AT_DEPTH: &str = "TLAGPU_PAUSE_AT_DEPTH";
 
 /// `--checkpoint`, `--checkpoint-interval` and `--recover`, as the command line gives them
-#[derive(clap::Args, Clone, Debug, Default)]
+#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckpointArgs {
     /// Save the search into DIR at level boundaries, every --checkpoint-interval seconds and
     /// when SIGINT or SIGTERM asks the run to pause (a second SIGINT stops it at once). A
@@ -328,11 +328,24 @@ pub(crate) struct Stage {
     dir: PathBuf,
     visited: Vec<Segment>,
     frontier: Option<(Entry, u64)>,
+    history: Option<Entry>,
     /// The model's own words per state, which the frontier saves of each state
     words: usize,
 }
 
 impl Stage {
+    /// Keep discovery order and every occurrence needed for a later counterexample
+    pub(crate) fn history(&mut self, history: &warpspec_abi::wire::claim::History) -> Result<()> {
+        let mut file = Out::create(&self.dir, "history.bin".into())?;
+        let mut data = serde_json::to_vec(history)?;
+        data.resize(data.len().next_multiple_of(8), b' ');
+        for word in data.as_chunks::<8>().0 {
+            file.put(&[u64::from_le_bytes(*word)])?;
+        }
+        self.history = Some(file.finish()?);
+        Ok(())
+    }
+
     /// Writes one segment of the visited set through `f`
     pub(crate) fn visited(&mut self, kind: Kind, f: impl FnOnce(&mut Out) -> Result<()>) -> Result<()> {
         let mut out = Out::create(&self.dir, format!("visited-{}.bin", self.visited.len()))?;
@@ -373,6 +386,7 @@ pub(crate) struct Loaded {
     pub(crate) tot: Totals,
     visited: Vec<Segment>,
     frontier: Entry,
+    history: Option<Entry>,
     pub(crate) states: u64,
     /// The model's own words per state, which the frontier holds of each
     words: usize,
@@ -382,6 +396,17 @@ pub(crate) struct Loaded {
 }
 
 impl Loaded {
+    /// Read the committed search prefix only after installing the arena
+    pub(crate) fn history(&self) -> Result<warpspec_abi::wire::claim::History> {
+        let mut bytes = Vec::new();
+        let entry = self.history.as_ref().ok_or_else(|| eyre!("missing checkpoint history"))?;
+        self.read_entry(entry, |words| {
+            bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+            Ok(())
+        })?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     pub(crate) fn segments(&self) -> &[Segment] {
         &self.visited
     }
@@ -522,9 +547,25 @@ extern "C" fn on_signal(sig: libc::c_int) {
 
 #[cfg(unix)]
 fn install_handlers() {
+    PAUSE.store(false, Ordering::SeqCst);
     for sig in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: the handler only touches an atomic and calls _exit, both async-signal-safe
-        unsafe { libc::signal(sig, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        // SAFETY: the handler only touches an atomic and calls write/_exit, all async-signal-safe
+        unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+            act.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut act.sa_mask);
+            libc::sigaction(sig, &act, std::ptr::null_mut());
+        }
+    }
+    // unblock signals the parent held across exec so a startup pause delivers to on_signal now
+    // SAFETY: sigemptyset, sigaddset and sigprocmask only touch the stack-local sigset_t
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
     }
 }
 
@@ -545,6 +586,7 @@ unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
 
 #[cfg(windows)]
 fn install_handlers() {
+    PAUSE.store(false, Ordering::SeqCst);
     // SAFETY: the handler only touches an atomic or exits the process
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1) };
 }
@@ -753,6 +795,7 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
                 tot,
                 visited,
                 frontier: Entry::parse(f)?,
+                history: if id.get("claim").is_some() { Some(Entry::parse(f.get("history")?)?) } else { None },
                 states: f.get("states")?.as_u64()?,
                 words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
                 seconds: body.milliseconds as f64 / 1000.0,
@@ -765,17 +808,17 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
         ))
     };
     let (l, init_missing) = parse().ok_or_else(|| bad(&format!("{MANIFEST} is corrupt: a field is missing or malformed")))?;
-    if l.frontier.words != l.states * id["state_words"].as_u64().unwrap_or(0) {
+    if Some(l.frontier.words) != l.states.checked_mul(l.words as u64) {
         return Err(bad(&format!("{MANIFEST} is corrupt: its frontier's length does not match its states")));
     }
 
     // a truncated or missing file fails here, before the run starts; contents are checked as
     // they are read
-    for e in l.visited.iter().map(|s| &s.entry).chain([&l.frontier]) {
+    for e in l.visited.iter().map(|s| &s.entry).chain([&l.frontier]).chain(&l.history) {
         let path = l.data.join(&e.name);
         let len = fs::metadata(&path).map_err(|err| bad(&format!("{}: {err}", path.display())))?.len();
-        if len != e.words * 8 {
-            return Err(bad(&format!("{} is truncated or corrupt: {len} bytes where the checkpoint saved {}", path.display(), e.words * 8)));
+        if Some(len) != e.words.checked_mul(8) {
+            return Err(bad(&format!("{} is truncated or corrupt: {len} bytes where the checkpoint saved {}", path.display(), e.words.saturating_mul(8))));
         }
     }
 
@@ -787,6 +830,30 @@ impl Session {
     /// checkpoint `--recover` names and catches SIGINT and SIGTERM. `deadlock` is whether the
     /// run checks deadlock, which must match the run that saved the checkpoint
     pub(crate) fn open<P: Spec>(args: &CheckpointArgs, mode: Mode, deadlock: bool) -> Result<Option<Self>> {
+        Self::identified::<P>(args, mode, identity::<P>(deadlock))
+    }
+
+    /// The packed artifact identifies both the code and its seed across CPU engines
+    pub(crate) fn claim<P: Spec>(
+        args: &CheckpointArgs,
+        request: &warpspec_abi::wire::claim::Request,
+    ) -> Result<Option<Self>> {
+        args.validate()?;
+        if !args.active() {
+            return Ok(None);
+        }
+        use warpspec_abi::wire::claim::{Encoding, Search};
+        if request.search != Search::Bfs
+            || !matches!(request.encoding, Encoding::Packed { .. })
+            || P::meta().runtime.is_some()
+        {
+            bail!("checkpoint recovery requires a CPU safety search without runtime effects");
+        }
+        let id = json!({"state_words":P::words(),"claim":request.encoding,"model":request.model,"check_deadlock":request.deadlock});
+        Self::identified::<P>(args, Mode::Plain, id)
+    }
+
+    fn identified<P: Spec>(args: &CheckpointArgs, mode: Mode, id: Value) -> Result<Option<Self>> {
         args.validate()?;
         let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
@@ -798,7 +865,6 @@ impl Session {
 
         // a signal from here on pauses at the first level boundary rather than ending the run
         install_handlers();
-        let id = identity::<P>(deadlock);
         let flag = if args.checkpoint.is_some() { "--checkpoint" } else { "--recover" };
         // the locks come first, so no other run saves into a checkpoint while this one reads it
         let mut locks = vec![lock(&dir, flag)?];
@@ -836,7 +902,7 @@ impl Session {
         };
         let now = Instant::now();
         let (seq, saved_depth, committed) = match (&resume, same) {
-            (Some(l), true) => (l.seq + 1, Some(l.tot.depth), Some(l.name.clone())),
+            (Some(l), true) => (l.seq.checked_add(1).ok_or_else(|| eyre!("checkpoint sequence overflow"))?, Some(l.tot.depth), Some(l.name.clone())),
             _ => (0, None, None),
         };
         Ok(Some(Self {
@@ -921,7 +987,7 @@ impl Session {
         }
 
         fs::create_dir(&tmp).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
-        let mut st = Stage { dir: tmp.clone(), visited: Vec::new(), frontier: None, words: self.words };
+        let mut st = Stage { dir: tmp.clone(), visited: Vec::new(), frontier: None, history: None, words: self.words };
         write(&mut st)?;
         let (frontier, states) = st.frontier.take().ok_or_else(|| eyre!("checker error: a checkpoint without its frontier"))?;
         // the saved states name values by handle, so the arena goes with them; at a level
@@ -929,6 +995,9 @@ impl Session {
         let arena = match self.intern {
             Some(h) => {
                 let bytes = (h.export)();
+                if let Some(why) = (h.unanswered)() {
+                    bail!("cannot save the model arena: {why}");
+                }
                 let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
                 f.write_all(&bytes)?;
                 f.sync_all()?;
@@ -940,6 +1009,7 @@ impl Session {
         rename(&tmp, &data, &self.dir)?;
         let mut fr = frontier.to_json();
         fr["states"] = json!(states);
+        if let Some(h) = st.history { fr["history"] = h.to_json(); }
         let mut manifest = serde_json::to_value(CheckpointManifest {
             format: FORMAT.into(), version: version_of(&st.visited), seq: self.seq,
             data: name.clone().try_into().expect("checkpoint directory"), mode: Some(self.mode.name().into()),
@@ -964,7 +1034,7 @@ impl Session {
             let _ = fs::remove_dir_all(self.dir.join(old));
         }
 
-        self.seq += 1;
+        self.seq = self.seq.checked_add(1).ok_or_else(|| eyre!("checkpoint sequence overflow"))?;
         self.saves += 1;
         self.saved_depth = Some(tot.depth);
         self.last = Instant::now();
@@ -972,18 +1042,26 @@ impl Session {
         Ok(())
     }
 
+    /// Sequence of the last committed save
+    pub(crate) fn sequence(&self) -> Result<u64> {
+        self.seq.checked_sub(1).ok_or_else(|| eyre!("pause without a checkpoint"))
+    }
+
     /// Adds the checkpointing report to a run's summary, marking it paused when it stopped at
     /// a boundary
     pub(crate) fn report(&self, mut out: Value, paused: bool) -> Value {
+        self.summary().attach(&mut out, paused);
+        out
+    }
+
+    pub(crate) fn summary(&self) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
             depth: self.saved_depth, mode: Some(self.mode.name().into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
             seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
-        }.attach(&mut out, paused);
-
-        out
+        }
     }
 }
 

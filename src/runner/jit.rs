@@ -37,7 +37,6 @@ use warpspec_host::model_abi::{
     StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor, WriteBytes,
 };
 use warpspec_host::rt::{HOOKS, Hooks};
-use warpspec_intern::{ArenaVal, InternArena, Rt, gm};
 use warpspec_lir::cpu::{CpuLowered, RuntimeHooks, lower_cpu_module};
 use warpspec_lir::interp;
 use warpspec_lir::ir::{ArenaFn, InitStop, VisitOp};
@@ -178,7 +177,7 @@ impl JitRun {
                     deadlock: self.deadlock,
                     liveness: self.liveness,
                 },
-                // a claim search takes no checkpoint, which is what the code identifies
+                // the checkpoint uses the verified artifact identity in the request
                 ModelCode::Library(0),
                 extras,
                 &self.request,
@@ -245,6 +244,16 @@ impl JitModel {
         layout: Layout,
         image: Option<warpspec_cranelift::wscode::Artifact>,
     ) -> Result<Self, JitError> {
+        if (layout.uses_intern() && m.intern.is_none())
+            || (m.intern.is_some()
+                && m.meta.layout
+                    != Some(warpspec_lir::ir::LayoutId::for_model(
+                        &layout,
+                        m.intern.as_ref(),
+                    )))
+        {
+            return Err(JitError::Refused(Refusal::Request("arena layout")));
+        }
         let compile = JitError::Compile;
         // one runtime and one arena for the search, its trace walks and its liveness atoms, so
         // a handle means the same value to each
@@ -652,40 +661,7 @@ unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usi
     }
 }
 
-/// The value handle `x` names in arena `a`, as the generated model's `dyn_visit` decodes it
-fn arena_val(a: &InternArena, x: u32) -> Rt<Val> {
-    let each = |xs: &[warpspec_intern::Handle]| {
-        xs.iter().map(|x| arena_val(a, x.raw())).collect::<Rt<_>>()
-    };
-    Ok(match gm::get(a, x)? {
-        ArenaVal::Bool(b) => Val::Bool(*b),
-        ArenaVal::Int(i) => Val::Int(i64::from(*i)),
-        ArenaVal::Str(s) => Val::Str(gm::str_of(a, *s).to_string()),
-        ArenaVal::Model(m) => Val::Model(gm::model_name(a, *m).to_string()),
-        ArenaVal::Set(xs) => Val::Set(each(xs)?),
-        ArenaVal::Seq(xs) => Val::Seq(each(xs)?),
-        ArenaVal::Record(fs) if !a.prints_as_record(fs) => Val::Fun(
-            fs.iter()
-                .map(|(n, x)| {
-                    Ok((
-                        Val::Str(gm::str_of(a, *n).to_string()),
-                        arena_val(a, x.raw())?,
-                    ))
-                })
-                .collect::<Rt<_>>()?,
-        ),
-        ArenaVal::Record(fs) => Val::Rec(
-            fs.iter()
-                .map(|(n, x)| Ok((gm::str_of(a, *n).to_string(), arena_val(a, x.raw())?)))
-                .collect::<Rt<_>>()?,
-        ),
-        ArenaVal::Func(kv) => Val::Fun(
-            kv.iter()
-                .map(|(k, x)| Ok((arena_val(a, k.raw())?, arena_val(a, x.raw())?)))
-                .collect::<Rt<_>>()?,
-        ),
-    })
-}
+warpspec_intern::arena_reader!(arena_val, Val, '_, str::to_owned);
 
 /// The search's arena, as a pruned state's decoders reach it
 struct JitArena<'a>(&'a warpspec_cranelift::Arena);
@@ -1181,16 +1157,16 @@ unsafe extern "C" fn decode_var(
     let decoded = match m.arena() {
         Some(a) => m
             .layout
-            .decode_var_with(st, var, &|x| arena_val(a.get(), x).ok()),
-        None => m.layout.decode_var(st, var),
+            .try_decode_var_with(st, var, &|x| arena_val(a.get(), x).ok()),
+        None => m.layout.try_decode_var(st, var),
     };
     match decoded {
-        Some(val) => {
+        Ok(val) => {
             // SAFETY: the visitor's callbacks take what the ABI says
             unsafe { visit(&val, v, user) };
             0
         }
-        None => 1,
+        Err(_) => 1,
     }
 }
 

@@ -85,6 +85,7 @@ enum SetVal<'a> {
     Nat,
     Int,
     Interval(CoreVal, CoreVal),
+    Sequences(Box<SetVal<'a>>),
     Subset(Box<SetVal<'a>>),
     FuncSet(Box<SetVal<'a>>, Box<SetVal<'a>>),
     /// `[a : S, b : T, ...]`, its field sets in their names' rank order
@@ -1142,6 +1143,9 @@ impl<'a> Spec<'a> {
             }))
         };
         match &e.kind {
+            ExprKind::Builtin(BuiltinId::Seq, args) if args.len() == 1 => Ok(SetVal::Sequences(
+                Box::new(self.set_val(&args[0], env, st)?),
+            )),
             ExprKind::Builtin(BuiltinId::Nat, args) if args.is_empty() => Ok(SetVal::Nat),
             ExprKind::Builtin(BuiltinId::IntSet, args) if args.is_empty() => Ok(SetVal::Int),
             ExprKind::Builtin(BuiltinId::Range, args) if args.len() == 2 => {
@@ -1344,6 +1348,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Interval(..)
                     | SetVal::Value(_)
                     | SetVal::Listed(_)
+                    | SetVal::Sequences(_)
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
                     | SetVal::Union(_)
@@ -1363,6 +1368,39 @@ impl<'a> Spec<'a> {
                     let le = s.compare(CoreBinOp::Le, i, hi.clone(), id)?;
                     Ok(s.connect(true, ge, le))
                 })
+            }
+            SetVal::Sequences(base) => {
+                if let CoreVal::Static(v) = &x
+                    && let Node::Seq(xs) = v.node()
+                {
+                    return self.each_member(Stream::Static(xs.to_vec()), base, st, id);
+                }
+                if !matches!(sorts::of(&x), Sort::Seq(_)) {
+                    return unsupported("a Seq membership test on a value without a sequence sort");
+                }
+                let domain = self.domain(x.clone(), id)?;
+                let elem = self.b.fresh_temp(Sort::Int);
+                let plan = IterPlan {
+                    bounds: vec![PlanBound {
+                        elem,
+                        sort: Sort::Int,
+                        domain,
+                    }],
+                };
+                let acc = self.b.fresh_temp(Sort::Bool);
+                self.loops += 1;
+                let body = self.block(|s| {
+                    let v = s.apply(x, CoreVal::Dynamic(elem, Sort::Int), id)?;
+                    s.member(v, base, st, id)
+                });
+                self.loops -= 1;
+                self.b.push(Stmt::Fold {
+                    acc,
+                    forall: true,
+                    plan,
+                    body: body?,
+                });
+                Ok(CoreVal::Dynamic(acc, Sort::Bool))
             }
             SetVal::Subset(base) => match (&x, sorts::of(&x)) {
                 (CoreVal::Static(c), _) if members(c).is_none() => self.fail(

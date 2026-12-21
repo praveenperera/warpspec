@@ -348,8 +348,8 @@ fn a_reachable_startup_value_without_a_canonical_form_declines() {
     // TLC keeps `Permutations`' set unnormalized, so its order is the heap's
     let tla = module(
         "Sym",
-        "EXTENDS TLC\nCONSTANT P\nVARIABLE y\nInit == y \\in P\n\
-         Next == \\E p \\in P : y' = p\nPerms == Permutations(P)",
+        "EXTENDS TLC\nCONSTANT P\nVARIABLE y\nPerms == Permutations(P)\n\
+         Init == Perms # {} /\\ y \\in P\nNext == \\E p \\in P : y' = p",
     );
     let cfg = "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nSYMMETRY Perms\n";
     with_input(&tla, cfg, |input| match analyze(input, probe()) {
@@ -634,10 +634,12 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
     with_input_for(GPU, &hetero, PLAIN, |input| {
         let solved = analyze(input, probe()).expect("the analysis admits a GPU target");
         match infer_schema(solved) {
-            Err(DeclineReason::LayoutLimit { var, .. }) => {
-                assert_eq!(var.map(|v| v.index()), Some(0));
+            Err(DeclineReason::InternedHandle {
+                variable: Some((var, name)),
+            }) => {
+                assert_eq!((var.index(), name.as_str()), (0, "m"));
             }
-            other => panic!("expected a layout limit on the GPU, got {other:?}"),
+            other => panic!("expected an arena decline on the GPU, got {other:?}"),
         }
     });
 }

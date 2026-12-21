@@ -227,6 +227,7 @@ fn meta(init: Vec<u64>, deadlock: bool) -> ModelMeta {
         inv_overflow: warpspec_abi::INV_OVERFLOW,
         liveness: None,
         runtime: None,
+        uses_intern: false,
         invariant_failed: false,
         pruned: Pruned::None,
         init_at: Vec::new(),

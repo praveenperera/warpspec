@@ -82,7 +82,9 @@ impl From<&DeclineReason> for Declined {
     fn from(d: &DeclineReason) -> Self {
         match d {
             DeclineReason::IdentitySensitive { .. } => Declined::Identity,
-            DeclineReason::LayoutLimit { .. } => Declined::Layout,
+            DeclineReason::LayoutLimit { .. } | DeclineReason::InternedHandle { .. } => {
+                Declined::Layout
+            }
             DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
             DeclineReason::UnsupportedFeature { .. } => Declined::Feature,
             DeclineReason::ResourceLimit { stop, .. } => Declined::Resource(stop.clone()),
