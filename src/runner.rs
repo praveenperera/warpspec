@@ -16,6 +16,8 @@ pub mod dfid;
 pub mod jit;
 #[path = "runner/native.rs"]
 pub mod native;
+#[path = "runner/pause.rs"]
+mod pause;
 #[path = "runner/storage.rs"]
 pub mod storage;
 
@@ -129,9 +131,28 @@ pub fn in_process(
 
 /// Reject a failed child even if it wrote a complete claim, naming what it wrote to stderr
 pub fn child(expected: &Request, command: &mut Command) -> Result<HostExit> {
-    let output = command
-        .env(EXIT_REQUEST_ENV, serde_json::to_string(expected)?)
-        .output()?;
+    child_pausable(expected, command, false)
+}
+
+/// Run a compiled child and forward pause signals when checkpointing is active
+pub fn child_pausable(
+    expected: &Request,
+    command: &mut Command,
+    checkpointing: bool,
+) -> Result<HostExit> {
+    command.env(EXIT_REQUEST_ENV, serde_json::to_string(expected)?);
+    let output = if checkpointing {
+        let guard = pause::hold();
+        pause::own_group(command);
+        let spawned = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        guard.forward_to(spawned.id());
+        spawned.wait_with_output()?
+    } else {
+        command.output()?
+    };
     ensure!(
         output.status.success(),
         "runner failed ({}):\n{}",

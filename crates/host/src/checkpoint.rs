@@ -547,9 +547,16 @@ extern "C" fn on_signal(sig: libc::c_int) {
 
 #[cfg(unix)]
 fn install_handlers() {
+    PAUSE.store(false, Ordering::SeqCst);
     for sig in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: the handler only touches an atomic and calls _exit, both async-signal-safe
-        unsafe { libc::signal(sig, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        // SAFETY: the handler only touches an atomic and calls write/_exit, all async-signal-safe
+        unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+            act.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut act.sa_mask);
+            libc::sigaction(sig, &act, std::ptr::null_mut());
+        }
     }
 }
 
@@ -570,6 +577,7 @@ unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
 
 #[cfg(windows)]
 fn install_handlers() {
+    PAUSE.store(false, Ordering::SeqCst);
     // SAFETY: the handler only touches an atomic or exits the process
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1) };
 }
