@@ -1,13 +1,13 @@
 //! Decide which search can run before it can produce any effects
 use crate::{
     report,
-    request::{Backend, Cache, Cpu, Effects, Features, Mode, Output, Request, Storage, Table},
+    request::{Backend, Cpu, Features, Mode, Request, Table},
     runner::{
         jit::{JitError, JitRun},
         rustc,
     },
 };
-use std::{path::PathBuf, process::ExitCode};
+use std::process::ExitCode;
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim::{
@@ -20,8 +20,8 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, Options, PackedModel,
-    ReadyRun, Recorded, RunConfig, StartupOutcome, Stats, Stop,
+    self as interp, CompiledRegisters, CompiledSeenStates, InitCount, PackedModel, ReadyRun,
+    Recorded, RunConfig, StartupOutcome, Stats, Stop,
 };
 
 enum Refusal {
@@ -31,11 +31,22 @@ enum Refusal {
 }
 
 impl Refusal {
-    fn stop(self) -> Stop {
+    fn stop(self, tlc: bool) -> Stop {
         let (kind, flag) = match self {
             Self::Search(f) => ("search mode", f),
             Self::Storage(f) => ("storage mode", f),
             Self::Feature(f) => ("option", f),
+        };
+        let flag = if tlc {
+            match flag {
+                "--checkpoint-interval" => "-checkpoint",
+                "--dump-dot" | "--dump-states" => "-dump",
+                "--dump-trace-json" | "--dump-trace-tla" => "-dumpTrace",
+                "--diff-trace" => "-difftrace",
+                _ => flag.strip_prefix('-').unwrap_or(flag),
+            }
+        } else {
+            flag
         };
         Stop::Unsupported(format!("{kind} {flag} is not supported"))
     }
@@ -120,8 +131,12 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
 
 pub(super) const BOUNDED_REASON: &str = "fixed table capacity or parallel search";
 
-pub(crate) fn check(mut r: Request) -> ExitCode {
-    let mut output = report::Output::new(&r);
+pub(crate) fn check(r: Request) -> ExitCode {
+    let output = report::Output::new(&r);
+    check_with_output(r, output)
+}
+
+pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> ExitCode {
     // held for the whole check, so an upgrade waits for it and one that finished first stops it
     // before it reads or writes the cache or runs compiled code
     let pinned = match crate::install::Pinned::acquire() {
@@ -132,13 +147,18 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
-            let mut stop = reason.stop();
+            let mut stop = reason.stop(output.tlc.is_some());
             if let Backend::Gpu { cuda } = r.backend {
                 stop = eligibility::mode_without_cpu(cuda, stop.message(), &mut output);
             }
             return output.show(Err(stop), startup_prints);
         }
     };
+    if let Some(tlc) = output.tlc.as_mut()
+        && let Err(code) = tlc.create_user_files()
+    {
+        return code;
+    }
     r.options.slots = plan.slots;
     let bounded = r.options.slots.is_some() || r.options.workers > 1;
     let cache = match crate::cache::Store::for_check(&r, &pinned) {
@@ -159,13 +179,17 @@ pub(crate) fn check(mut r: Request) -> ExitCode {
                         &mut output,
                     ))
                 } else {
-                    Ok(report::Completion::Answer(Box::new(
-                        report::Answer::settled(done),
+                    Ok(report::Completion::Answer(report::Answer::Settled(
+                        Box::new(done),
                     )))
                 }
             }
             StartupOutcome::Ready(ready) => {
                 startup_prints = ready.startup_prints();
+                // the TLC protocol needs the run's own events, not just a compiled verdict
+                if output.tlc.is_some() && ready.needs_tlc_runtime() {
+                    return interpret(ready, None, &mut output);
+                }
                 eligibility::dispatch(
                     ready,
                     r.backend,
@@ -556,48 +580,6 @@ fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
         queue: t.queue,
         widest_level: widest,
         seconds: 0.0,
-    })
-}
-
-// the TLC entry point already resolved module paths and JVM properties
-pub(crate) fn tlc_check(
-    spec: PathBuf,
-    cfg: Option<PathBuf>,
-    options: Options,
-    cpu: Cpu,
-    gpu: bool,
-    (json, no_trace): (bool, bool),
-    compile: CompileOptions,
-) -> ExitCode {
-    debug_assert!(options.slots.is_none());
-    let cache = match Cache::parse(None, None, false, &|key| std::env::var_os(key)) {
-        Ok(cache) => cache,
-        Err(message) => {
-            return crate::request::show_usage_error(&crate::request::UsageError { message, json });
-        }
-    };
-    check(Request {
-        cfg: cfg.unwrap_or_else(|| spec.with_extension("cfg")),
-        spec,
-        mode: Mode::Bfs,
-        storage: Storage {
-            table: Table::Growing,
-            spill: None,
-            live_spill_ram: None,
-        },
-        backend: if gpu {
-            Backend::Gpu { cuda: None }
-        } else {
-            Backend::Cpu(cpu)
-        },
-        effects: Effects {
-            output: Output::new(json, false),
-            no_trace,
-            cache,
-        },
-        options,
-        compile,
-        features: Features::default(),
     })
 }
 

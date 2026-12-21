@@ -39,7 +39,7 @@ impl Drop for Dir {
 /// What a run reports: settled at startup, or searched and finalized, with whether its
 /// snapshot froze and what it froze
 enum Ran {
-    Settled(StartupReport),
+    Settled(Box<StartupReport>),
     Finished {
         snapshot: Result<(Vec<String>, Vec<Vec<String>>), CompileDecline>,
         compiler: Result<usize, CompileDecline>,
@@ -76,7 +76,7 @@ fn run<C: RunGrant + Send>(
             options: Options::default(),
         },
         |outcome| match outcome {
-            StartupOutcome::Settled(report) => Ok(Ran::Settled(report)),
+            StartupOutcome::Settled(report) => Ok(Ran::Settled(Box::new(report))),
             StartupOutcome::Ready(ready) => {
                 let snapshot = ready
                     .snapshot()
@@ -152,12 +152,14 @@ fn a_settled_startup_keeps_what_it_printed() {
     let text = "---- MODULE Early ----\nEXTENDS TLC\nVARIABLE x\n\
                 ASSUME PrintT(\"before\") /\\ FALSE\nInit == x = 0\nNext == x' = x\n====\n";
     match run("settled", "Early", text, PLAIN_CFG, Recorded::default()) {
-        Ok(Ran::Settled(StartupReport {
-            verdict: Verdict::Assumption { .. },
-            prints,
-            ..
-        })) => assert_eq!(prints, [vec!["\"before\"".to_string()]]),
-        Ok(Ran::Settled(s)) => panic!("settled otherwise: {:?}", s.verdict),
+        Ok(Ran::Settled(s)) => match *s {
+            StartupReport {
+                verdict: Verdict::Assumption { .. },
+                prints,
+                ..
+            } => assert_eq!(prints, [vec!["\"before\"".to_string()]]),
+            s => panic!("settled otherwise: {:?}", s.verdict),
+        },
         Ok(Ran::Finished { .. }) => panic!("a false ASSUME let the search start"),
         Err(e) => panic!("startup stopped: {e:?}"),
     }

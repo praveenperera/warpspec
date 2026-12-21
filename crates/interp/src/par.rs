@@ -25,7 +25,7 @@ use warpspec_tlc_value::RecordForm;
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
 };
-use crate::check::{Limits, NextCause, Pruner, Raised, permutations_of};
+use crate::check::{Breach, CheckError, Limits, NextCause, Pruner, permutations_of};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
@@ -1351,15 +1351,9 @@ pub(crate) struct WireLabel {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum SendBreach {
-    False,
-    Error { message: String, raised: Raised },
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct SendBroken {
     pub action: Option<String>,
-    pub message: String,
+    pub message: CheckError,
     pub cause: NextCause,
     pub partial_vars: Option<Vec<Option<Range<usize>>>>,
     pub partial_label: Option<WireLabel>,
@@ -1380,10 +1374,10 @@ pub(crate) enum SuccEntry {
         derived_key: Option<Range<usize>>,
         hash: u64,
         action: WireLabel,
-        inv_breach: Option<(usize, SendBreach)>,
+        inv_breach: Option<(usize, Breach)>,
         /// Result of action-property evaluation; stored as `Result` so an action-property
         /// error never preempts an invariant breach on the same newly discovered successor.
-        act_prop: Result<Option<(usize, SendBreach)>, SendFault>,
+        act_prop: Result<Option<(usize, Breach)>, SendFault>,
         /// Precomputed liveness step-atom bits for `(parent, succ)` when `has_live && !has_view`,
         /// evaluated after parent enumeration completes so step-atom errors never preempt safety.
         ebits: Option<Result<Vec<u64>, SendFault>>,
@@ -1391,12 +1385,12 @@ pub(crate) enum SuccEntry {
     Pruned {
         state: Range<usize>,
         action: WireLabel,
-        inv_breach: Option<(usize, SendBreach)>,
-        act_prop: Result<Option<(usize, SendBreach)>, SendFault>,
+        inv_breach: Option<(usize, Breach)>,
+        act_prop: Result<Option<(usize, Breach)>, SendFault>,
     },
     ConstraintBroken {
         action: String,
-        message: String,
+        message: CheckError,
         cause: NextCause,
         vars: Vec<Option<Range<usize>>>,
         label: WireLabel,
@@ -1418,7 +1412,7 @@ pub(crate) struct ParentResult {
 
 #[derive(Clone, Debug)]
 pub(crate) enum InvResult {
-    Ok(Option<(usize, SendBreach)>),
+    Ok(Option<(usize, Breach)>),
     Fault(SendFault),
     InternedFresh,
 }
@@ -2134,32 +2128,9 @@ fn eval_invariants<'a>(
     props: &crate::live::ResolvedProps<'a>,
     t: St<'_>,
     level: u64,
-) -> R<Option<(usize, SendBreach)>> {
+) -> R<Option<(usize, Breach)>> {
     m.level.set(level);
-    let cx = Ctx::succ(None, t);
-    for (k, inv) in props.invariants.iter().enumerate() {
-        let breach = match m.eval(inv.expr, &inv.env, &cx) {
-            Ok(Value::Bool(true)) => continue,
-            Ok(Value::Bool(false)) => SendBreach::False,
-            Ok(v) => SendBreach::Error {
-                message: format!(
-                    "The invariant {} is not a Boolean: it is a {}",
-                    inv.name,
-                    v.describe()
-                ),
-                raised: Raised::NotBoolean,
-            },
-            Err(f) => match Raised::of(&f) {
-                Some(raised) => SendBreach::Error {
-                    message: f.to_string(),
-                    raised,
-                },
-                None => return Err(f),
-            },
-        };
-        return Ok(Some((k, breach)));
-    }
-    Ok(None)
+    crate::check::first_invariant(m, props, t)
 }
 
 fn eval_action_props<'a>(
@@ -2168,7 +2139,7 @@ fn eval_action_props<'a>(
     s: &[Value],
     t: St<'_>,
     level: u64,
-) -> R<Option<(usize, SendBreach)>> {
+) -> R<Option<(usize, Breach)>> {
     if props.action_props.is_empty() {
         return Ok(None);
     }
@@ -2177,20 +2148,14 @@ fn eval_action_props<'a>(
     for (k, prop) in props.action_props.iter().enumerate() {
         let breach = match m.eval(prop.expr, &prop.env, &cx) {
             Ok(Value::Bool(true)) => continue,
-            Ok(Value::Bool(false)) => SendBreach::False,
+            Ok(Value::Bool(false)) => Breach::False,
             Ok(_) => {
                 return Err(Fault::unsupported(format!(
                     "an action property {} that is not a Boolean, which TLC words its own way",
                     prop.name
                 )));
             }
-            Err(f) => match Raised::of(&f) {
-                Some(raised) => SendBreach::Error {
-                    message: f.to_string(),
-                    raised,
-                },
-                None => return Err(f),
-            },
+            Err(f) => Breach::raised(f)?,
         };
         return Ok(Some((k, breach)));
     }
@@ -2429,7 +2394,7 @@ fn expand_one_parent<'p>(
                     let label = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
                     entries.push(SuccEntry::ConstraintBroken {
                         action: act.name.to_string(),
-                        message: why,
+                        message: CheckError::NonBoolean(why),
                         cause: NextCause::ConstraintNotBoolean(by),
                         vars,
                         label,
@@ -2438,39 +2403,25 @@ fn expand_one_parent<'p>(
                     return Ok(false);
                 }
                 Err((by, f)) => {
-                    let cause = match &f {
-                        Fault::Assert(_) => Some(NextCause::ConstraintAssert(by)),
-                        Fault::Eval(_)
-                        | Fault::Method(_)
-                        | Fault::Sourced(_)
-                        | Fault::Undefined(_) => Some(NextCause::ConstraintEval(by)),
-                        Fault::Module(_) | Fault::Arithmetic(_, _) => {
-                            Some(NextCause::ConstraintModule(by))
-                        }
-                        Fault::Overflow(_) => Some(NextCause::ConstraintOverflow(by)),
-                        Fault::EffectRequired | Fault::Unsupported(_) | Fault::MaybeEval(_) => None,
-                    };
-                    if let Some(cause) = cause {
-                        let vars = t
-                            .iter()
-                            .map(|v| {
-                                let st = wbuf.len();
-                                encode_value(&mut wbuf, v, base_ranked, &mut fresh);
-                                Some(st..wbuf.len())
-                            })
-                            .collect();
-                        let label = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
-                        entries.push(SuccEntry::ConstraintBroken {
-                            action: act.name.to_string(),
-                            message: f.message().to_string(),
-                            cause,
-                            vars,
-                            label,
-                        });
-                        stopped_early = true;
-                        return Ok(false);
-                    }
-                    return Err(f);
+                    let (message, cause) = CheckError::constraint(f, by)?;
+                    let vars = t
+                        .iter()
+                        .map(|v| {
+                            let st = wbuf.len();
+                            encode_value(&mut wbuf, v, base_ranked, &mut fresh);
+                            Some(st..wbuf.len())
+                        })
+                        .collect();
+                    let label = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
+                    entries.push(SuccEntry::ConstraintBroken {
+                        action: act.name.to_string(),
+                        message,
+                        cause,
+                        vars,
+                        label,
+                    });
+                    stopped_early = true;
+                    return Ok(false);
                 }
             };
 
@@ -2631,29 +2582,9 @@ fn expand_one_parent<'p>(
                     interned_fresh: fresh,
                 };
             }
-            let (message, cause) = match (f.fault, &f.partial) {
-                (
-                    Fault::Eval(why)
-                    | Fault::Method(why)
-                    | Fault::Sourced(why)
-                    | Fault::Undefined(why),
-                    Some(_),
-                ) => (why, NextCause::Incomplete),
-                (
-                    Fault::Eval(why)
-                    | Fault::Method(why)
-                    | Fault::Sourced(why)
-                    | Fault::Undefined(why),
-                    None,
-                ) => (why, NextCause::Eval),
-                (Fault::Module(why) | Fault::Arithmetic(_, why), _) if f.in_compose => {
-                    (why, NextCause::Composed)
-                }
-                (Fault::Module(why) | Fault::Arithmetic(_, why), _) => (why, NextCause::Module),
-                (Fault::Overflow(why), _) => (why, NextCause::Overflow),
-                (Fault::Assert(why), _) => (why, NextCause::Assert),
-                _ => unreachable!("filtered above"),
-            };
+            let (message, cause) =
+                CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)
+                    .expect("refusals returned above");
             let (partial_vars, partial_label) = match f.partial {
                 Some(p) => (
                     Some(

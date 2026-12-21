@@ -13,7 +13,6 @@
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
 
-use warpspec_abi::RaisedKind;
 use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
     DisplayEnd, DisplayNext, Disposition, FinalizerField, Held, InitialFailure, Lasso, LassoClose,
@@ -30,7 +29,7 @@ use warpspec_value::TlcException;
 use warpspec_abi::check_order::CheckMode;
 
 use crate::action::Label;
-use crate::check::{Ending, Raised, Stats, Stop, Verdict, after_startup, stop};
+use crate::check::{CheckError, Ending, Stats, Stop, Verdict, after_startup, stop};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
@@ -108,8 +107,7 @@ pub enum PostconditionHeld {
     /// Evaluating it raised an error TLC raises too: TLC's `Evaluating postcondition P at ...
     /// failed.`, then the message
     Failed {
-        message: String,
-        raised: RaisedKind,
+        message: CheckError,
     },
     /// The interpreter cannot evaluate it as TLC does, for this reason, so the check has no
     /// answer and evaluates none after it
@@ -181,6 +179,19 @@ pub struct Finalized {
 }
 
 impl Finalized {
+    /// A failure before a display walk, with the partial behavior for an incomplete successor
+    pub(crate) fn failure(postconditions: Postconditions, partial_rows: Option<usize>) -> Self {
+        let mut events = vec![OutputEvent::Header];
+        if let Some(rows) = partial_rows {
+            events.push(OutputEvent::Behavior);
+            events.extend(std::iter::repeat_n(OutputEvent::Row, rows));
+        }
+        Self {
+            transcript: Transcript(events),
+            ..Self::nothing(postconditions)
+        }
+    }
+
     /// Nothing finalized: no trace shown and no POSTCONDITION run
     pub(crate) fn nothing(postconditions: Postconditions) -> Self {
         Finalized {
@@ -463,20 +474,24 @@ impl Finalizers {
         states: &[List<Value>],
         counts: SearchCounts,
     ) -> R<DisplayRow> {
-        let shown = match self.alias_row(m, request, states, counts)? {
+        let value = self.alias_row(m, request, states, counts)?;
+        Self::shown_alias(m, &states[request.state()], &value)
+    }
+
+    fn shown_alias(m: &Machine<'_>, state: &List<Value>, value: &WitnessValue) -> R<DisplayRow> {
+        let shown = match value {
             WitnessValue::Row(AliasRow::Shown(Value::Rec(fields, _))) => show_record(
                 m.prog,
-                &fields_in_tlc_order(&fields).cloned().collect::<Vec<_>>(),
+                &fields_in_tlc_order(fields).cloned().collect::<Vec<_>>(),
             )?,
             // TLC shows any other value as the state itself (`IValue.toState` gives none),
             // which is refused rather than guessed
             WitnessValue::Row(AliasRow::Shown(_)) => {
                 return Err(Fault::unsupported("an ALIAS whose value is not a record"));
             }
-            WitnessValue::Row(AliasRow::EvalError(message)) => show_record(
-                m.prog,
-                &eval_error_fields(m, &states[request.state()], &message),
-            )?,
+            WitnessValue::Row(AliasRow::EvalError(message)) => {
+                show_record(m.prog, &eval_error_fields(m, state, message))?
+            }
             WitnessValue::LookupRaised => {
                 return Err(Fault::unsupported(
                     "an ALIAS whose Trace TLC's own lookup fails on a shown state, with a \
@@ -573,10 +588,7 @@ impl Finalizers {
                 Ok(_) => match check.kind() {
                     CheckKind::Postcondition => {
                         out.push(outcome(PostconditionHeld::Failed {
-                            message: format!(
-                                "TLC expected a boolean value, but did not find one. {at}"
-                            ),
-                            raised: RaisedKind::Core,
+                            message: CheckError::non_boolean(&at),
                         }));
                         Held::Raised
                     }
@@ -593,12 +605,8 @@ impl Finalizers {
                     break;
                 }
                 Err(f) => {
-                    let Some(raised) = Raised::of(&f).and_then(Raised::kind) else {
-                        return Err(f);
-                    };
                     out.push(outcome(PostconditionHeld::Failed {
-                        message: f.message().to_string(),
-                        raised,
+                        message: CheckError::raised(f)?,
                     }));
                     Held::Raised
                 }
@@ -848,6 +856,71 @@ impl Finalizers {
         self.emit(m, OutputEvent::Row);
         let trace = (states, TraceSteps::INITIAL);
         self.after_witness(m, Some(Rows(vec![row])), witness, trace, counts)
+    }
+
+    /// TableauLiveChecker pairs the last row with itself and gives the finite sequence
+    /// of displayed states to the POSTCONDITIONs without another worker walk
+    pub(crate) fn safety_temporal(
+        &self,
+        m: &Machine<'_>,
+        states: &[List<Value>],
+        steps: TraceSteps<'_>,
+        counts: SearchCounts,
+        follow: bool,
+    ) -> R<Finalized> {
+        let schedule = Lasso::new(states.len(), states.len(), LassoClose::Stutter, follow)
+            .ok_or_else(|| Fault::unsupported("an empty tableau counterexample"))?;
+        let mut display = schedule.display(Rows::default());
+        let mut aliases = Values::default();
+        self.begin(m);
+        let (rows, witness) = loop {
+            match display.next() {
+                LassoNext::Show(pending) => {
+                    let request = pending.request();
+                    let state = &states[request.state()];
+                    let row = if self.has_alias() {
+                        let value = self.alias_row(m, request, states, counts)?;
+                        let row = Self::shown_alias(m, state, &value)?;
+                        aliases.push(value);
+                        row
+                    } else {
+                        raw_row(m, state)?
+                    };
+                    display = pending.shown(row);
+                }
+                LassoNext::Done(rows, witness) => break (rows, witness),
+            }
+        };
+        self.emit(m, OutputEvent::Header);
+        self.emit(m, OutputEvent::Behavior);
+        for _ in &rows.0 {
+            self.emit(m, OutputEvent::Row);
+        }
+        let WitnessEnd::Ready(ce) = witness else {
+            unreachable!("the complete tableau path is the witness")
+        };
+        let postconditions = match ce.postconditions(tlc_workers(m), StopCounts::AtStop(counts)) {
+            Some(post) => {
+                let values = if self.has_alias() {
+                    aliases
+                        .values(m, states)?
+                        .ok_or_else(|| Fault::unsupported("an unreadable tableau ALIAS"))?
+                } else {
+                    records(m, states)?
+                };
+                self.postconditions(m, post, Counterexample::States(steps.behavior(values)?))?
+            }
+            None => self.not_run(),
+        };
+        Ok(Finalized {
+            alias: self.alias.as_ref().map(|op| AliasedTrace {
+                name: op.name.clone(),
+                rows: rows.0,
+            }),
+            witness: WitnessOutcome::Ready,
+            postconditions,
+            transcript: self.transcript(m),
+        })
     }
 
     /// TLC's liveness printer over `lasso`, then the POSTCONDITIONs on its raw states
@@ -1123,13 +1196,18 @@ fn finalize_ending(
             finalizers.lasso(m, lasso, &states, counts).map_err(stop)
         }
         Ending::NoTrace { .. } if !follow(verdict_end(verdict)) => {
-            Ok(Finalized::nothing(finalizers.not_run()))
+            let post = finalizers.not_run();
+            Ok(if matches!(verdict, Verdict::Passed) {
+                Finalized::nothing(post)
+            } else {
+                Finalized::failure(post, None)
+            })
         }
         Ending::NoTrace { initial } => match verdict {
             Verdict::InitError {
                 at: crate::check::InitStep::Incomplete,
                 ..
-            } => Ok(Finalized::nothing(Postconditions::OverIncompleteInit)),
+            } => Ok(Finalized::failure(Postconditions::OverIncompleteInit, None)),
             Verdict::Passed => {
                 let post = fin::Postconditions::after_success(
                     tlc_workers(m),
@@ -1144,6 +1222,7 @@ fn finalize_ending(
                 })
             }
             Verdict::Violated { .. }
+            | Verdict::NoNextAction
             | Verdict::InvariantError { .. }
             | Verdict::Deadlock
             | Verdict::PropertyViolated { .. }
@@ -1202,6 +1281,7 @@ fn verdict_end(verdict: &Verdict) -> CheckEnd {
             then_deadlocked: *then_deadlocked,
         },
         Verdict::InvariantError { .. }
+        | Verdict::NoNextAction
         | Verdict::LivenessError { .. }
         | Verdict::InitError { .. }
         | Verdict::Assumption { .. }

@@ -6,7 +6,10 @@
 use std::path::PathBuf;
 
 use warpspec_abi::check_order::KeepCallStack;
-use warpspec_interp::{Limits, NextCause, Options, Pruner, Report, Stop, Verdict, check};
+use warpspec_interp::{
+    CheckError, Limits, NextCause, Options, Pruner, Report, Stop, Verdict, check,
+};
+use warpspec_value::TlcError;
 
 fn path(name: &str, ext: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.{ext}"))
@@ -128,8 +131,8 @@ fn constraint_asked_before_the_successor_is_built_answers_as_tlc() {
         v,
         Verdict::NextError {
             action: Some("Open".into()),
-            message: "The first argument of Assert evaluated to FALSE; the second argument was:\n\"x is too big\""
-                .into(),
+            message: CheckError::Raised(TlcError::Assert("The first argument of Assert evaluated to FALSE; the second argument was:\n\"x is too big\""
+                .into())),
             cause: NextCause::ConstraintAssert(Pruner::Constraint),
             keep_call_stack: KeepCallStack::Kept,
             then_deadlocked: false,

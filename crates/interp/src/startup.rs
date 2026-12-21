@@ -22,7 +22,7 @@ use warpspec_tableau::tlc_schedule;
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use crate::action::LabelArgs;
-use crate::check::{Stop, UnderSymmetry, Verdict, permutations, stop};
+use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
 use crate::error::Fault;
 use crate::eval::{Binding, Ctx, Env, Machine};
 use crate::live::{Plan, PlanError, ResolvedProps, resolve_props};
@@ -112,7 +112,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     });
     m.startup_at.set(None);
     startup?;
-    constant_checks(m, prog, CheckKind::Invariant)?;
+    let constant_invariants = constant_checks(m, prog, CheckKind::Invariant)?;
     for c in &prog.spec_checks {
         let name = match c {
             SpecConstant::False(n) => n,
@@ -133,6 +133,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                     | Fault::Undefined(_)
                     | Fault::Module(_)
                     | Fault::Arithmetic(_, _)
+                    | Fault::EmptySequence(_)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
@@ -163,11 +164,39 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         ))
         .into());
     }
-    constant_checks(m, prog, CheckKind::Property)?;
-    let props = resolve_props(m)?;
+    let constant_properties = constant_checks(m, prog, CheckKind::Property)?;
+    m.messages.borrow_mut().state_properties = prog
+        .state_properties
+        .iter()
+        .filter(|name| !constant_properties.contains(name))
+        .cloned()
+        .collect();
+    let mut props = resolve_props(m)?;
+    props
+        .init_props
+        .retain(|p| !constant_properties.contains(&p.property));
+    if !constant_invariants.is_empty() {
+        // TLC replaces a constant-level TRUE invariant with its value and drops it before
+        // deciding whether missing Next rejects the spec
+        let cfg_invariants = prog.plan.invariants.len();
+        let mut idx = 0usize;
+        props.invariants.retain(|inv| {
+            let at = idx;
+            idx += 1;
+            !(at < cfg_invariants && constant_invariants.contains(&inv.name))
+        });
+    }
     let init = prog.plan.init.as_ref().ok_or_else(|| {
         Stop::Config("The configuration file did not specify the initial state predicate.".into())
     })?;
+    // SpecProcessor permits an initial property alone without Next
+    if !prog.has_next
+        && !(props.action_props.is_empty()
+            && props.invariants.is_empty()
+            && props.temporal.is_empty())
+    {
+        return Err(Stop::MissingNext.into());
+    }
     constant_checks(m, prog, CheckKind::Constraint)?;
     constant_checks(m, prog, CheckKind::ActionConstraint)?;
     use crate::action::split::SplitFailure;
@@ -178,49 +207,46 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     Ok(Prepared { init, props })
 }
 
+type AssumptionFailure = (String, Option<(String, CheckError)>);
+
 /// Evaluates ASSUMEs once the checker has finished temporal setup
-pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop> {
+pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<AssumptionFailure>, Stop> {
     for (at, e) in &m.prog.plan.assumes {
-        let message = match m.eval(e, &None, &Ctx::CONSTANT) {
+        let (expression, error) = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
-            Ok(Value::Bool(false)) => format!("Assumption {at} is false"),
+            Ok(Value::Bool(false)) => return Ok(Some((format!("Assumption {at} is false"), None))),
             Ok(v) => {
-                let mut s = String::new();
-                v.write_tla(&mut s);
-                format!("ASSUME at {at}: its value {s} is not a Boolean")
+                // SANY prints a bare literal directly and other expressions by location
+                let expression = if e.is_bare_literal() {
+                    v.to_string()
+                } else {
+                    at.clone()
+                };
+                let error = CheckError::non_boolean(&expression);
+                (expression, error)
             }
-            Err(
-                Fault::Eval(why)
-                | Fault::Method(why)
-                | Fault::Sourced(why)
-                | Fault::Undefined(why)
-                | Fault::Module(why)
-                | Fault::Arithmetic(_, why)
-                | Fault::Overflow(why)
-                | Fault::Assert(why),
-            ) => {
-                format!("ASSUME at {at}: {why}")
-            }
-            Err(u) => return Err(stop(u)),
+            Err(f) => (at.clone(), CheckError::raised(f).map_err(stop)?),
         };
-        return Ok(Some(message));
+        return Ok(Some((
+            format!("ASSUME at {at}: {error}"),
+            Some((expression, error)),
+        )));
     }
     Ok(None)
 }
 
 /// Stops as TLC does on a constant INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT of
 /// `kind` whose cfg value is not TRUE or whose constant definition computed to anything but
-/// TRUE; a definition that failed to compute is checked on each state instead
-fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(), Stop> {
+/// TRUE. Returns names of constant definitions that computed to TRUE, each once, as TLC's
+/// `MP.printWarning` prints a warning it has printed before no more, while a definition that
+/// failed to compute is checked on each state instead. TLC warns of each such INVARIANT as
+/// it finds it, so the warnings recorded are the ones before any stop
+fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<Vec<String>, Stop> {
+    let mut true_defs: Vec<String> = Vec::new();
     for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
-        match &c.target {
-            ConstantTarget::Valued(shown) => {
-                return Err(Stop::Config(format!(
-                    "The {} of {} is equal to {shown}",
-                    kind.word(),
-                    c.name
-                )));
-            }
+        let shown = match &c.target {
+            ConstantTarget::True => None,
+            ConstantTarget::Valued(shown) => Some(shown.clone()),
             ConstantTarget::Undefined => {
                 return Err(Stop::Config(format!(
                     "the {} {} named in the cfg is not defined in the spec",
@@ -229,17 +255,14 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                 )));
             }
             ConstantTarget::Op(op) => match m.constant_value(*op) {
-                Ok(None | Some(Value::Bool(true))) => {}
+                Ok(None) => continue,
+                Ok(Some(Value::Bool(true))) => None,
                 // TLC holds the value it computed in place of the definition and refuses any
                 // that is not TRUE, one that is no Boolean too
                 Ok(Some(v)) => {
                     let mut shown = String::new();
                     v.write_tla(&mut shown);
-                    return Err(Stop::Config(format!(
-                        "The {} of {} is equal to {shown}",
-                        kind.word(),
-                        c.name
-                    )));
+                    Some(shown)
                 }
                 Err(
                     Fault::Eval(_)
@@ -248,16 +271,30 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                     | Fault::Undefined(_)
                     | Fault::Module(_)
                     | Fault::Arithmetic(_, _)
+                    | Fault::EmptySequence(_)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
-                ) => {
-                    continue;
-                }
+                ) => continue,
                 Err(u) => return Err(stop(u)),
             },
-        }
+        };
+        let Some(shown) = shown else {
+            if !true_defs.contains(&c.name) {
+                true_defs.push(c.name.clone());
+                if kind == CheckKind::Invariant {
+                    m.messages
+                        .borrow_mut()
+                        .constant_invariants
+                        .push(c.name.clone());
+                }
+            }
+            continue;
+        };
+        return Err(Stop::ConstantCheck {
+            message: format!("The {} of {} is equal to {shown}", kind.word(), c.name),
+        });
     }
-    Ok(())
+    Ok(true_defs)
 }
 
 /// What TLC's startup leaves the search: Init, the PROPERTIES resolved, the liveness plan,
@@ -284,6 +321,7 @@ pub(crate) enum Begun<'p> {
 /// caller that runs startup runs it here, so a snapshot of it is the check's own
 pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Result<Begun<'a>, Stop> {
     let prog = m.prog;
+    m.messages.borrow_mut().modules.clone_from(&prog.modules);
     let Prepared { init, props } = match prepare(m) {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -316,6 +354,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
             });
         }
     };
+    m.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
     let under_symmetry = prog
         .plan
         .symmetry
@@ -329,9 +368,10 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
     m.diameter.set(Some(1));
     m.queue.set(crate::eval::Queue::Running);
     m.distinct.set(Some(0));
-    if let Some(message) = check_assumptions(m)? {
+    m.messages.borrow_mut().before_assumptions = Some(m.prints.borrow().len());
+    if let Some((message, error)) = check_assumptions(m)? {
         return Ok(Begun::Settled {
-            verdict: Verdict::Assumption { message },
+            verdict: Verdict::Assumption { message, error },
             under_symmetry,
         });
     }
@@ -430,6 +470,10 @@ impl FrozenChecks {
             .collect();
         // only read the split that prepare completed, never ask for another split
         let planned = m.actions.get().ok_or(CompileDecline::ActionSplit)?;
+        // a compiled deadlock cannot stand in for TLC's missing-action error
+        if planned.is_empty() && !m.prog.hir.vars.is_empty() {
+            return Err(CompileDecline::ActionSplit);
+        }
         let mut actions = Vec::with_capacity(planned.len());
         for p in planned {
             let (pred, env) = p.predicate();

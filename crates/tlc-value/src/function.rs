@@ -19,7 +19,9 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use crate::order::{Order, OrderLog, Slots};
-use crate::{Budget, Dom, Items, LazySet, RecordForm, Value, cmp, eq, model_type, try_sort_by};
+use crate::{
+    Budget, Dom, Items, LazySet, RecordForm, RuntimeClass, Value, cmp, eq, model_type, try_sort_by,
+};
 use warpspec_value::{Fault, R};
 
 /// What is known about the order of a function graph's domain, independent of its layout
@@ -529,6 +531,9 @@ impl Value {
     /// through this: `TupleValue` and `RecordValue` test the argument's kind, and a function
     /// TLC holds with an explicit key array visits its keys as [`LookupStrategy`] says
     pub fn select_slot(&self, arg: &Value, b: Budget<'_>) -> R<Option<usize>> {
+        if let Some(message) = self.receiver_kind_error(arg) {
+            return Err(Fault::eval(message));
+        }
         let listed = match self.fcn_spec() {
             Some(FcnSpec {
                 kind: FcnKind::DomainFcn,
@@ -581,6 +586,24 @@ impl Value {
         }
     }
 
+    /// The error `TupleValue` or `RecordValue` raises itself in `apply` and `select`, testing
+    /// the argument's kind before any lookup: an integer for a tuple, a string for a record,
+    /// whatever the tuple holds and whatever else the argument is
+    fn receiver_kind_error(&self, arg: &Value) -> Option<String> {
+        let what = match (self.runtime_class(), arg) {
+            (RuntimeClass::Tuple, Value::Int(_)) | (RuntimeClass::Record, Value::Str(_)) => {
+                return None;
+            }
+            (RuntimeClass::Tuple, _) => "tuple at a non integral index",
+            (RuntimeClass::Record, _) => "record by a non-string argument",
+            _ => return None,
+        };
+        Some(format!(
+            "Attempted to access {what}: {}",
+            crate::formats::ppr(&arg.to_string())
+        ))
+    }
+
     /// The storage positions of a function-like value's entries in the order TLC's linear
     /// `select` visits them, None for any other value
     pub fn snapshot_slots(&self) -> Option<Vec<usize>> {
@@ -594,14 +617,39 @@ impl Value {
 
     /// `f[k]` as TLC evaluates it, its error outside the domain included
     pub fn select(&self, k: &Value, b: Budget<'_>) -> R<Value> {
+        self.select_placing_miss(k, b, Fault::eval)
+    }
+
+    /// `f[k]` as [`Value::select`] gives it, with `miss` turning the message for a key of the
+    /// wrong kind for, or outside the domain of, a tuple or a record into its fault, so a
+    /// diagnostic evaluator can attach the receiver's source: `TupleValue` and `RecordValue`
+    /// raise these themselves
+    pub fn select_placing_miss(
+        &self,
+        k: &Value,
+        b: Budget<'_>,
+        miss: impl FnOnce(String) -> Fault,
+    ) -> R<Value> {
+        if let Some(message) = self.receiver_kind_error(k) {
+            return Err(miss(message));
+        }
         match self.apply(k, b).map_err(|e| self.select_fault(k, e))? {
             Some(v) => Ok(v),
-            None => Err(self.select_fault(
-                k,
-                Fault::eval(format!(
-                    "Attempted to apply function:\n{self}\nto argument {k}, which is not in the domain of the function."
+            None => match (self.runtime_class(), k) {
+                (RuntimeClass::Tuple, Value::Int(_)) => Err(miss(format!(
+                    "Attempted to access index {k} of tuple\n{self}\nwhich is out of bounds."
+                ))),
+                (RuntimeClass::Record, Value::Str(field)) => Err(miss(format!(
+                    "Attempted to access nonexistent field '{}' of record\n{self}",
+                    field.as_str()
+                ))),
+                _ => Err(self.select_fault(
+                    k,
+                    Fault::eval(format!(
+                        "Attempted to apply function:\n{self}\nto argument {k}, which is not in the domain of the function."
+                    )),
                 )),
-            )),
+            },
         }
     }
 
@@ -617,6 +665,7 @@ impl Value {
             | Fault::Undefined(_)
             | Fault::Module(_)
             | Fault::Arithmetic(_, _)
+            | Fault::EmptySequence(_)
             | Fault::Assert(_)
                 if self.unbuilt() =>
             {

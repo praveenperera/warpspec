@@ -11,6 +11,7 @@ pub(crate) mod split;
 
 use std::rc::Rc;
 
+use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
@@ -580,7 +581,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 if member < ms.len() {
                     self.skipping = false;
                     let x = ms.get(member, budget)?;
-                    self.assign(i, x, k, act)?;
+                    self.assign(i, x, ValueSource::Unknown, k, act)?;
                 }
                 // the coordinator emits what follows the choice
                 self.skipping = true;
@@ -603,7 +604,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let budget = self.m.budget();
         for j in from..ms.len() {
             let x = ms.get(j, budget)?;
-            if !self.assign(i, x, k, act)? {
+            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
                 return Ok(false);
             }
         }
@@ -627,7 +628,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let mut j = 0;
         while j < n && !fan.wants(n, j) {
             let x = ms.get(j, budget)?;
-            if !self.assign(i, x, k, act)? {
+            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
                 return Ok(false);
             }
             j += 1;
@@ -893,6 +894,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     | Fault::Undefined(why)
                     | Fault::Module(why)
                     | Fault::Arithmetic(_, why)
+                    | Fault::EmptySequence(why)
                     | Fault::Overflow(why)
                     | Fault::Assert(why)
                         if *refuse_partial
@@ -986,12 +988,21 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             .with_levels(self.outer_level, None, || emit(t, act, known))
     }
 
-    /// Assigns `x'` to `v` for the rest of the conjuncts
-    fn assign(&mut self, i: u32, v: Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+    /// Assigns `x'` to `v` for the rest of the conjuncts, a value from `source`
+    fn assign(
+        &mut self,
+        i: u32,
+        v: Value,
+        source: ValueSource,
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
+        let held = self.m.hold_source(i as usize, source);
         self.next[i as usize] = Some(v);
         let asked = self.ask();
         let r = self.proceed(k, act);
         self.next[i as usize] = None;
+        self.m.hold_source(i as usize, held);
         self.unask(asked);
         r
     }
@@ -1023,26 +1034,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         {
             return Ok(false);
         }
-        // only initial predicates entered before allAssigned are on CallStackTool’s stack
-        let building = !self.next.is_empty()
-            && !self.m.prog.init_sources.is_empty()
-            && self.walk.entry(self.next, Option::is_some) == Entry::Init;
-        let r = self.step(e, env, k, act);
-        if self.walk == Walk::Init
-            && r.is_err()
-            && let Some(source) = self.init_source(e)
-        {
-            use crate::check::InitDiagnostic;
-            match self.m.init_diagnostic.borrow_mut().as_mut() {
-                Some(InitDiagnostic::Evaluation { stack, .. }) if building || stack.is_empty() => {
-                    stack.insert(0, source.position.clone())
-                }
-                Some(InitDiagnostic::Predicate { stack, .. }) if building => {
-                    stack.insert(0, source.position.clone())
-                }
-                _ => {}
-            }
-        }
+        // TLC enters no new action frame once Init has assigned all variables
+        let r = if self.walk.entry(self.next, Option::is_some) == Entry::BoundInit {
+            self.step(e, env, k, act)
+        } else {
+            self.m.frame(e, || self.step(e, env, k, act))
+        };
         if r.is_err() && self.failed_in.is_none() {
             self.failed_in = Some(act.name.clone());
             self.failed_split = Some(act.split);
@@ -1187,8 +1184,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
                 match other {
                     Some(o) => self.go(o, env, k, act),
-                    None => Err(Fault::eval(
-                        "Attempted to evaluate a CASE with no conditions true",
+                    None => Err(self.m.evaluator_fault(
+                        "Attempted to evaluate a CASE with no conditions true".into(),
                     )),
                 }
             }
@@ -1205,11 +1202,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             ExprKind::Eq(lhs, rhs) => {
                 if let Some(i) = self.target(lhs, env)? {
-                    let v = {
+                    let (v, source) = {
                         let cx = self.cx();
-                        self.m.eval(rhs, env, &cx)?
+                        let v = self.m.eval(rhs, env, &cx)?;
+                        (v, self.m.built_by(rhs, env, &cx))
                     };
-                    return self.assign(i, v, k, act);
+                    return self.assign(i, v, source, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1430,13 +1428,16 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             &Same::Var(i) => {
                 // TLC evaluates the variable before it looks at the successor, so one Init
                 // has not assigned is an error whether or not the action primed it
-                let now = self.m.var(self.s, i, false)?;
+                let now = self.m.var(self.s, i)?;
                 match &self.next[i.index()] {
                     None => {
+                        // the state the step leaves holds the value, with no source
+                        let held = self.m.hold_source(i.index(), ValueSource::Unsourced);
                         self.next[i.index()] = Some(now);
                         let asked = self.ask();
                         let r = self.unchanged(more, k, act);
                         self.next[i.index()] = None;
+                        self.m.hold_source(i.index(), held);
                         self.unask(asked);
                         r
                     }

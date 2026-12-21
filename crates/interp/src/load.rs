@@ -51,11 +51,12 @@ use warpspec_sema::plan::{
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod locals;
+mod locations;
 
 /// Source location reported by `TLCGet("spec")` entries (`[beginLine, beginColumn, endLine,
 /// endColumn, module]`).
-#[derive(Clone, Debug)]
-pub(crate) struct SpecLoc {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecLoc {
     pub(crate) module: String,
     pub(crate) begin_line: u32,
     pub(crate) begin_col: u32,
@@ -67,7 +68,6 @@ pub(crate) struct SpecLoc {
 #[derive(Clone, Debug)]
 pub(crate) struct InitSource {
     pub text: String,
-    pub position: String,
     pub parts: Vec<Option<InitSource>>,
     pub literal: bool,
 }
@@ -231,6 +231,7 @@ impl ViewProjection {
 /// machine of the run shares, and what this machine alone holds of it, its interner, the atoms
 /// of the program's strings in that interner, the cfg constants' values and its caches
 pub struct Program {
+    pub(crate) modules: Vec<PathBuf>,
     frozen: Arc<FrozenProgram>,
     pub(crate) interner: Interner,
     /// The atom of each string the program states, by [`Name`], in this program's interner
@@ -265,6 +266,7 @@ impl Program {
         let atoms = frozen.hir.names.texts().map(|t| interner.atom(t)).collect();
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
+            modules: Vec::new(),
             frozen,
             interner,
             atoms,
@@ -297,11 +299,16 @@ pub struct FrozenProgram {
     /// Which values a machine keeps of each operator, by its id's index
     pub(crate) cache_plan: Vec<CachePlan>,
     pub(crate) init_sources: Vec<InitSource>,
+    pub(crate) locations: locations::Locations,
+    pub(crate) state_properties: Vec<String>,
+    pub(crate) has_specification: bool,
     pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
     pub(crate) action_source: crate::action::split::Source,
+    /// Whether the configuration supplied a next predicate, even if it splits into no actions
+    pub(crate) has_next: bool,
     /// The cfg's INVARIANTs, then its PROPERTYs, that are constant definitions TLC computes
     /// at startup, which fail the cfg when the value computed is FALSE
     pub(crate) constant_checks: Vec<ConstantCheck>,
@@ -311,6 +318,8 @@ pub struct FrozenProgram {
     /// Source locations of heap-allocated `And` conjuncts and `\A` bodies reachable from
     /// `PropPart::Opaque`, keyed by the node's [`ExprId`]
     pub(crate) prop_locs: HashMap<ExprId, String>,
+    /// Bodies of named predicates, as SANY identifies a non-Boolean result
+    pub(crate) check_locations: HashMap<OpId, String>,
     /// Where each POSTCONDITION's definition is written, in the cfg's order, as TLC names it in
     /// its errors; none where the cfg names no definition
     pub(crate) postcondition_locations: Vec<Option<String>>,
@@ -548,6 +557,7 @@ pub(crate) struct ConstantCheck {
 /// or a name the spec does not define
 pub(crate) enum ConstantTarget {
     Op(OpId),
+    True,
     Valued(String),
     Undefined,
 }
@@ -712,8 +722,8 @@ enum SpecItem<'b> {
     BoxSub(&'b Ast),
 }
 
-/// A SPECIFICATION's ordered items (including `[][Next]_v`), next-state action (or `None` when a
-/// `[]P` refusal stops `processConfigSpec` early), fairness conjuncts, and optional `[]P` refusal
+/// A SPECIFICATION's ordered items (including `[][Next]_v`), optional next-state action,
+/// fairness conjuncts, and optional `[]P` refusal
 /// location
 type SpecParts<'b> = (
     Vec<SpecItem<'b>>,
@@ -781,8 +791,12 @@ pub(crate) enum LoadMode {
 /// Loads the spec `spec` under the cfg `cfg` for `mode`
 pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
     let cfg_name = cfg_path.display().to_string();
-    let cfg_text = std::fs::read_to_string(cfg_path)
-        .map_err(|e| config(format!("cannot read {cfg_name}: {e}")))?;
+    let cfg_text = std::fs::read_to_string(cfg_path).map_err(|e| {
+        Stop::ConfigFile(
+            cfg::ErrorKind::Unreadable,
+            format!("cannot read {cfg_name}: {e}"),
+        )
+    })?;
     load_inner(spec, &cfg_name, &cfg_text, opts, mode)
 }
 
@@ -819,7 +833,7 @@ fn load_inner(
     let cfg = cfg::parse(cfg_name, cfg_text).map_err(|d| {
         match cfg::out_of_range_numeral(&d.diagnostic) {
             Some(n) => too_big(n),
-            None => config(d.to_string()),
+            None => Stop::ConfigFile(d.kind, d.to_string()),
         }
     })?;
     // only plain breadth-first search evaluates `_POSSIBLE` witnesses and reports their counts;
@@ -1138,7 +1152,13 @@ fn load_inner(
     loader.substitutions = substitutions;
     loader.substituted_copies = scope.substituted_copies;
     loader.parsed = parsed_modules(&checked);
-    loader.finish(&cfg, opts, mode, &fresh)
+    let mut program = loader.finish(&cfg, opts, mode, &fresh)?;
+    program.modules = checked
+        .sources()
+        .iter()
+        .filter_map(|f| f.path.clone())
+        .collect();
+    Ok(program)
 }
 
 /// A numeral outside TLC's 32-bit integers, which TLC rejects as it reads the spec or cfg and
@@ -3251,6 +3271,7 @@ impl<'a> Loader<'a> {
         let compiled = (0..self.defs.len())
             .map(|id| (id, None))
             .chain(specials.iter().map(|(id, f)| (id.index(), Some(f.clone()))));
+        let mut locations = locations::Locations::default();
         let mut ops: Vec<OpDef> = compiled
             .map(|(id, apart): (usize, Option<Scope>)| {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
@@ -3294,6 +3315,9 @@ impl<'a> Loader<'a> {
                         }
                     },
                 };
+                if let Some(parsed) = self.parsed.get(om) {
+                    locations::record(parsed, on, &d.body, &body, &mut Vec::new(), &mut locations);
+                }
                 let read_once = warpspec_sema::resolve::read_once(&body, params);
                 let recursive = d.in_recursive;
                 let library = self.library_def(OpId::from_index(id));
@@ -3409,9 +3433,26 @@ impl<'a> Loader<'a> {
         for op in &mut ops {
             refuse_effectful_let_inst_subs(&mut op.body, &effectful);
         }
+        let locations = std::cell::RefCell::new(locations);
         let top = |a: &Ast| {
             let mut e = Resolver::new(&g).top(a);
             refuse_effectful_let_inst_subs(&mut e, &effectful);
+            if let Some(((module, original), mut path)) = self
+                .defs
+                .iter()
+                .zip(&self.origins)
+                .find_map(|(d, origin)| Some((origin, lower::ast_path(&d.body, a)?)))
+                && let Some(parsed) = self.parsed.get(module)
+            {
+                locations::record(
+                    parsed,
+                    original,
+                    a,
+                    &e,
+                    &mut path,
+                    &mut locations.borrow_mut(),
+                );
+            }
             e
         };
         let level = |e: &Expr| crate::level::bound(&ops, e, &None);
@@ -3514,13 +3555,14 @@ impl<'a> Loader<'a> {
                 };
                 (init, next_expr)
             }
-            (None, Some(i), Some(n)) => {
-                let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
+            (None, Some(i), next) => {
+                let init = named("INIT", i)?;
+                let action = next.as_ref().map(|n| named("NEXT", n)).transpose()?;
                 if let Some((_, d)) = self.def_named(i.as_str()) {
                     init_sources.extend(self.init_source(&d.body));
                 }
                 spec_init_names = Some(vec![i.name.clone()]);
-                spec_next_name = Some(n.name.clone());
+                spec_next_name = next.as_ref().map(|n| n.name.clone());
                 // TLC refuses a constant INIT or NEXT, by SANY's level, which the compiled tree
                 // cannot give where it holds a refusal; without variables both always are
                 let constant = |n: &cfg::Name| !self.above_constant(&Ast::Ident(n.name.clone()));
@@ -3529,14 +3571,19 @@ impl<'a> Loader<'a> {
                         "The initial predicate {i} cannot be a constant."
                     )));
                 }
-                if constant(n) {
+                if let Some(n) = next
+                    && constant(n)
+                {
                     return Err(config(format!(
                         "The next state action {n} cannot be a constant."
                     )));
                 }
                 (
                     Some(Expr::new(ExprKind::Call(init, Vec::new()))),
-                    Expr::new(ExprKind::Call(next, Vec::new())),
+                    action.map_or_else(
+                        || Expr::bool(false),
+                        |id| Expr::new(ExprKind::Call(id, Vec::new())),
+                    ),
                 )
             }
             (None, None, None) if self.var_names.is_empty() => {
@@ -3611,21 +3658,24 @@ impl<'a> Loader<'a> {
             }
             Ok(Expr::new(ExprKind::Call(id, Vec::new())))
         };
-        // a declared constant or a definition the cfg gives a value may name an INVARIANT or
-        // PROPERTY: the value outranks the definition, and TLC checks nothing for TRUE and
-        // stops on any other value as it reads the cfg
-        let valued = |what: &str, n: &cfg::Name| -> L<bool> {
+        // a cfg value outranks a definition, but even TRUE participates in startup
+        // ordering because TLC warns about constant invariants
+        let valued_check = |kind: CheckKind, n: &cfg::Name| {
+            let value = self.consts.get(&n.name)?;
             let named = self.modules.iter().any(|m| m.constants.contains(&n.name))
                 || (self.index.contains_key(&n.name) && !self.hidden.contains(&n.name));
-            match self.consts.get(&n.name) {
-                Some(Value::Bool(true)) if named => Ok(true),
-                Some(v) if named => {
-                    let mut shown = String::new();
-                    v.write_tla(&mut shown);
-                    Err(config(format!("The {what} of {n} is equal to {shown}")))
-                }
-                _ => Ok(false),
-            }
+            named.then(|| ConstantCheck {
+                kind,
+                name: n.name.clone(),
+                target: match value {
+                    Value::Bool(true) => ConstantTarget::True,
+                    v => {
+                        let mut shown = String::new();
+                        v.write_tla(&mut shown);
+                        ConstantTarget::Valued(shown)
+                    }
+                },
+            })
         };
         // TLC computes a constant definition at startup and checks the value it got as it
         // reads the cfg; one whose computation fails or whose body is a bare numeral/string
@@ -3641,7 +3691,8 @@ impl<'a> Loader<'a> {
         };
         let mut constant_checks = Vec::new();
         for n in &cfg.invariants {
-            if valued("invariant", n)? {
+            if let Some(check) = valued_check(CheckKind::Invariant, n) {
+                constant_checks.push(check);
                 continue;
             }
             let e = state_level("INVARIANT", n, &sany_levels)?;
@@ -3650,34 +3701,14 @@ impl<'a> Loader<'a> {
             }
             invariants.push((n.name.clone(), e));
         }
-        // a declared constant or a definition the cfg gives a value may name a PROPERTY,
-        // CONSTRAINT or ACTION_CONSTRAINT too; its refusal is deferred to `processConfig`
-        // order: a PROPERTY's after the SPECIFICATION's constant conjuncts, a CONSTRAINT's
-        // after the initial-predicate check, all before the ASSUMEs
-        let valued_check = |kind: CheckKind, n: &cfg::Name| -> Option<Option<ConstantCheck>> {
-            let is_named = self.modules.iter().any(|m| m.constants.contains(&n.name))
-                || (self.index.contains_key(&n.name) && !self.hidden.contains(&n.name));
-            match self.consts.get(&n.name) {
-                Some(Value::Bool(true)) if is_named => Some(None),
-                Some(v) if is_named => {
-                    let mut shown = String::new();
-                    v.write_tla(&mut shown);
-                    Some(Some(ConstantCheck {
-                        kind,
-                        name: n.name.clone(),
-                        target: ConstantTarget::Valued(shown),
-                    }))
-                }
-                _ => None,
-            }
-        };
         let mut notes = Vec::new();
         let mut unchecked = Vec::new();
         let mut prop_parts = Vec::new();
+        let mut state_properties = Vec::new();
         let mut opaque_asts: Vec<(&Ast, usize)> = Vec::new();
         for n in &cfg.properties {
             if let Some(check) = valued_check(CheckKind::Property, n) {
-                constant_checks.extend(check);
+                constant_checks.push(check);
                 continue;
             }
             // TLC finds a PROPERTY undefined only once it has read the SPECIFICATION
@@ -3698,6 +3729,9 @@ impl<'a> Loader<'a> {
                 continue;
             };
             constant_checks.extend(startup_check(CheckKind::Property, n, id));
+            if sany_levels[id.index()] == Level::State && !state_properties.contains(&n.name) {
+                state_properties.push(n.name.clone());
+            }
             let liveness = || {
                 unsupported(format!(
                     "the PROPERTY {n}, which conjoins more than []P, [][A]_v and state predicates"
@@ -3794,7 +3828,7 @@ impl<'a> Loader<'a> {
         let mut constraints = Vec::new();
         for n in &cfg.constraints {
             if let Some(check) = valued_check(CheckKind::Constraint, n) {
-                constant_checks.extend(check);
+                constant_checks.push(check);
                 continue;
             }
             let e = state_level("CONSTRAINT", n, &levels)?;
@@ -3806,7 +3840,7 @@ impl<'a> Loader<'a> {
         let mut action_constraints = Vec::new();
         for n in &cfg.action_constraints {
             if let Some(check) = valued_check(CheckKind::ActionConstraint, n) {
-                constant_checks.extend(check);
+                constant_checks.push(check);
                 continue;
             }
             let id = named("ACTION_CONSTRAINT", n)?;
@@ -3868,12 +3902,23 @@ impl<'a> Loader<'a> {
         };
         let alias = cfg.alias.as_ref().map(cfg_op);
         let postconditions: Vec<CfgOp> = cfg.postconditions.iter().map(cfg_op).collect();
+        let body_location = |id: OpId| {
+            let (m, n) = self.origins.get(id.index())?;
+            lower::body_location(self.parsed.get(m)?, n)
+        };
+        let check_locations = invariants
+            .iter()
+            .map(|(_, e)| e)
+            .chain(&constraints)
+            .chain(&action_constraints)
+            .filter_map(|e| match e.kind {
+                ExprKind::Call(id, _) => Some((id, body_location(id)?)),
+                _ => None,
+            })
+            .collect();
         let postcondition_locations = postconditions
             .iter()
-            .map(|c| {
-                let (m, n) = self.origins.get(c.op()?.index())?;
-                lower::body_location(self.parsed.get(m)?, n)
-            })
+            .map(|c| body_location(c.op()?))
             .collect();
         // the definitions TLC's finalizers evaluate, which reach whatever they call
         let finalizer_roots: Vec<OpId> = alias
@@ -4061,6 +4106,15 @@ impl<'a> Loader<'a> {
             }
         }
 
+        let has_next = cfg.next.is_some() || spec_action.is_some();
+        if !has_next
+            && (opts.skip_liveness || matches!(mode, LoadMode::Simulate { .. } | LoadMode::Conform))
+            && !self.var_names.is_empty()
+        {
+            return Err(unsupported(
+                "a missing Next outside full breadth-first checking",
+            ));
+        }
         let action_source = crate::action::split::Source {
             defs: self.defs,
             spec: spec_action,
@@ -4213,6 +4267,7 @@ impl<'a> Loader<'a> {
         let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         let frozen = FrozenProgram {
+            has_next,
             module_name: self
                 .modules
                 .last()
@@ -4258,11 +4313,15 @@ impl<'a> Loader<'a> {
                 postconditions,
             },
             init_sources,
+            locations: locations.into_inner(),
+            state_properties,
+            has_specification: cfg.specification.is_some(),
             fingerprint_source,
             spec_checks,
             constant_checks,
             prop_parts,
             prop_locs,
+            check_locations,
             postcondition_locations,
             possible_checks,
             prop_call_names,
@@ -4292,6 +4351,7 @@ impl<'a> Loader<'a> {
         };
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
+            modules: Vec::new(),
             frozen: Arc::new(frozen),
             interner,
             atoms,
@@ -4313,21 +4373,6 @@ impl<'a> Loader<'a> {
             Ast::Ident(n) if resolve => &self.def_named(n)?.1.body,
             _ => a,
         };
-        let position = |target: &Ast| {
-            let (module, r) = self
-                .defs
-                .iter()
-                .zip(&self.origins)
-                .find_map(|(d, (m, n))| {
-                    let path = lower::ast_path(&d.body, target)?;
-                    Some((m, lower::expr_range(self.parsed.get(m)?, n, &path)?))
-                })?;
-            let stack = format!(
-                "Line {}, column {} to line {}, column {} in {module}",
-                r.begin_line, r.begin_col, r.end_line, r.end_col
-            );
-            Some(stack)
-        };
         let parts = match target {
             Ast::And(xs) | Ast::Or(xs) => xs.iter().map(|x| self.init_node(x, false)).collect(),
             Ast::Quant(_, _, body) => vec![self.init_node(body, false)],
@@ -4335,7 +4380,6 @@ impl<'a> Loader<'a> {
         };
         Some(InitSource {
             text,
-            position: position(target)?,
             parts,
             literal: matches!(a, Ast::Num(_) | Ast::Str(_)),
         })
@@ -4495,9 +4539,6 @@ impl<'a> Loader<'a> {
         let mut spec_err = None;
         self.walk_spec(body, &mut parts, &mut spec_err, 0)?;
         let (items, next, fair) = parts;
-        if spec_err.is_none() && next.is_none() {
-            return Err(unsupported("a SPECIFICATION with no [][Next]_vars"));
-        }
         Ok((items, next, fair, spec_err))
     }
 

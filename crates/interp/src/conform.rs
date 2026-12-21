@@ -65,9 +65,10 @@ impl ConformStop {
     /// Explain a verdict reached before there was a model to match
     pub fn settled(verdict: Verdict) -> Self {
         let message = match verdict {
-            Verdict::Assumption { message } | Verdict::SpecError { message } => message,
+            Verdict::Assumption { message, .. } | Verdict::SpecError { message } => message,
             Verdict::TemporalError { property, failure } => format!("{property}: {failure}"),
             Verdict::Passed
+            | Verdict::NoNextAction
             | Verdict::Violated { .. }
             | Verdict::InvariantError { .. }
             | Verdict::Deadlock
@@ -262,7 +263,7 @@ fn walk<'a>(
                 .judge(parent, t.st(), level, known, Checks::All)
                 .map_err(|(_, f)| f)?
             {
-                InModel::NotBoolean(_, why) => Err(Fault::eval(why)),
+                InModel::NotBoolean(_, why) => Err(Fault::eval(why.to_string())),
                 InModel::Pruned => {
                     // a pruned state cannot witness a violation, but TLC still runs its checks
                     if opts.invariants {
@@ -1141,7 +1142,7 @@ fn check_predicates<'p>(
     m.with_levels(level, None, || {
         let failed = |kind, name: &str, breach| match breach {
             Breach::False => Ok(Some((kind, name.to_owned()))),
-            Breach::Error { message, .. } => Err(Fault::eval(message)),
+            Breach::Error { message, .. } => Err(Fault::eval(message.to_string())),
         };
         if let Some((i, breach)) = first_invariant(m, props, state)? {
             return failed(FalsePredicate::Invariant, &props.invariants[i].name, breach);

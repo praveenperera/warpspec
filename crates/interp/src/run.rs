@@ -208,6 +208,8 @@ pub enum StartupOutcome<'run, C: RunGrant> {
 /// What a startup that settled the check left
 #[derive(Debug)]
 pub struct StartupReport {
+    /// Messages recorded before startup settled the check
+    pub messages: crate::CheckMessages,
     pub verdict: Verdict,
     /// What startup printed before it settled, a line of strings for each Print or PrintT
     pub prints: Vec<Vec<String>>,
@@ -415,16 +417,30 @@ fn begin<'run, C: RunGrant, T>(
     };
     let m = Machine::with_limits(prog, host.authority(), cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
-    let begun = run_startup(&m, &mut notes).map_err(|e| settle(&m, &limits, e));
-    if let Some(why) = m.memory.stopped() {
-        return Err(Stop::Memory(why));
-    }
-    let started = match begun? {
+    let begun = run_startup(&m, &mut notes);
+    let begun = match m.memory.stopped() {
+        Some(why) => Err(Stop::Memory(why)),
+        None => begun.map_err(|e| settle(&m, &limits, e)),
+    };
+    let started = match begun.map_err(|stop| {
+        let prints = m.prints.take();
+        let warned = std::mem::take(&mut m.messages.borrow_mut().constant_invariants);
+        if prints.is_empty() && warned.is_empty() {
+            stop
+        } else {
+            Stop::Startup {
+                stop: Box::new(stop),
+                prints,
+                warned,
+            }
+        }
+    })? {
         Begun::Settled {
             verdict,
             under_symmetry,
         } => {
             return run(StartupOutcome::Settled(StartupReport {
+                messages: m.messages.take(),
                 verdict,
                 prints: m.prints.take(),
                 notes,
@@ -482,6 +498,29 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// Lines printed on this machine before search, even when a snapshot cannot be exported
     pub fn startup_prints(&self) -> Vec<Vec<String>> {
         self.startup_output().prints.clone()
+    }
+
+    /// Whether TLC's message stream needs the original runtime during search
+    ///
+    /// A compiled claim has no temporal transcript or ordered effects. The JVM property
+    /// store that governs action composition and runtime lookups also stays on this machine
+    pub fn needs_tlc_runtime(&self) -> bool {
+        if self.phase.started.plan.is_some()
+            || matches!(self.snapshot(), Err(CompileDecline::ActionSplit))
+        {
+            return true;
+        }
+        let runtime = |e: &Expr| match &e.kind {
+            ExprKind::Compose(..) => true,
+            ExprKind::Builtin(b, _) => b.impure(),
+            _ => false,
+        };
+        let hit = ops_reaching_pred(self.prog.hir.ops.defs(), &runtime);
+        self.prog
+            .plan
+            .checked_exprs()
+            .chain(self.prog.prop_parts.iter().map(|p| p.expr()))
+            .any(|e| expr_reaches_pred(e, &hit, &runtime))
     }
 
     /// Bind a detached projection only if this machine ran its startup
@@ -558,6 +597,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 initial,
                 lookups,
             }) => {
+                self.m.init_end.set(Some(self.m.prints.borrow().len()));
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;

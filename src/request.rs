@@ -2,6 +2,7 @@
 mod limits;
 use crate::{pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+pub(crate) use limits::tlc_options;
 use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
@@ -174,7 +175,10 @@ pub(crate) fn env_cache_limit(
         .map_err(|e| format!("{key}: {e}"))
 }
 
-fn env_bytes(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Result<Option<u64>, String> {
+pub(crate) fn live_spill_ram(
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<u64>, String> {
+    let key = "WARPSPEC_LIVE_SPILL_RAM";
     let Some(value) = read_utf8_trimmed(env, key)? else {
         return Ok(None);
     };
@@ -641,7 +645,7 @@ impl Check {
             (Some(n), None) => Table::Fixed(n),
             (None, None) => Table::Growing,
         };
-        let live_spill_ram = env_bytes(&env, "WARPSPEC_LIVE_SPILL_RAM").map_err(&err)?;
+        let live_spill_ram = live_spill_ram(&env).map_err(&err)?;
         let cache =
             Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(&err)?;
         let g = self.generator;

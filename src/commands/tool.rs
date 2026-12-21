@@ -1,0 +1,1283 @@
+//! TLC's message stream, emitted only after report finalization
+use crate::report::{Answer, Resolved};
+use std::{
+    cell::Cell,
+    fmt::Display,
+    fs::File,
+    io::Write,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Instant, SystemTime},
+};
+use warpspec_abi::{
+    check_order::KeepCallStack,
+    finalization::OutputEvent,
+    stop::StopKind,
+    trace_recovery::{InvariantSite, TraceFailure},
+};
+use warpspec_interp::{
+    AfterAssigned, CheckError, DiagnosticStack, EvaluationDiagnostic, InitDiagnostic,
+    InitialContext, Lasso, PostconditionHeld, PostconditionOutcome, PropertyKind, Stats, Trace,
+    Verdict, print_text,
+};
+use warpspec_interp::{CheckMessages, InitCount, InitStep, InvariantErrorAt, Replay, TableauError};
+use warpspec_syntax::cfg::ErrorKind;
+use warpspec_value::{ArithmeticFault, TlcError, TlcException};
+
+#[derive(Clone, Copy)]
+struct Stream(bool);
+impl Stream {
+    fn emit(self, id: u16, class: u8, text: impl Display) {
+        if self.0 {
+            println!("@!@!@STARTMSG {id}:{class} @!@!@\n{text}\n@!@!@ENDMSG {id} @!@!@");
+        } else {
+            let prefix = match class {
+                1 => "Error: ",
+                3 => "Warning: ",
+                4 => "State ",
+                _ => "",
+            };
+            println!("{prefix}{text}");
+        }
+    }
+    fn version(self) {
+        self.emit(
+            2262,
+            0,
+            concat!("TLC2 Version warpspec ", env!("CARGO_PKG_VERSION")),
+        );
+    }
+}
+
+pub(super) fn bad_command(tool: bool, error: &super::ArgError) -> ExitCode {
+    let stream = Stream(tool);
+    stream.version();
+    let prefix = if tool { "Error: " } else { "" };
+    stream.emit(
+        1102,
+        1,
+        format_args!("{prefix}{error}\nUsage: warpspec tlc [-help] [-option] inputfile"),
+    );
+    ExitCode::FAILURE
+}
+
+/// The `-userFile`s a command names, in order: TLC creates each and prints to the last
+pub(crate) struct UserFiles {
+    pub(crate) earlier: Vec<PathBuf>,
+    pub(crate) last: PathBuf,
+}
+
+/// Where the spec's prints go
+enum UserLog {
+    /// No `-userFile`: standard output
+    Console,
+    /// `-userFile`s not created yet, as a command that stops before it runs leaves them
+    /// untouched
+    Named(UserFiles),
+    /// The last `-userFile`, created
+    Open(File),
+}
+
+pub(crate) struct Printer {
+    stream: Stream,
+    user: UserLog,
+    workers: u32,
+    warn: bool,
+    warnings: Vec<(String, &'static str)>,
+    started: Instant,
+    /// Whether a warning of TLC's own has been printed, after the first of which TLC's plain
+    /// output no longer says how to turn warnings off
+    warned: Cell<bool>,
+}
+
+impl Printer {
+    pub(super) fn new(
+        tool: bool,
+        user: Option<UserFiles>,
+        request: &crate::request::Request,
+        warnings: Vec<(String, &'static str)>,
+    ) -> Self {
+        let opts = &request.options;
+        let stream = Stream(tool);
+        let warn = opts.after_assigned != AfterAssigned::Walk;
+        Self {
+            stream,
+            user: user.map_or(UserLog::Console, UserLog::Named),
+            workers: opts.workers,
+            warn,
+            warnings,
+            started: Instant::now(),
+            warned: Cell::new(false),
+        }
+    }
+    /// Creates the `-userFile`s, once the command has passed the checks that can stop it
+    /// before it runs, so a stopped command leaves them untouched
+    pub(crate) fn create_user_files(&mut self) -> Result<(), ExitCode> {
+        let UserLog::Named(files) = &self.user else {
+            return Ok(());
+        };
+        let mut created = None;
+        for path in files.earlier.iter().chain([&files.last]) {
+            match File::create(path) {
+                Ok(file) => created = Some(file),
+                Err(_) => {
+                    return Err(bad_command(
+                        self.stream.0,
+                        &super::ArgError::Tlc("Failed to create user output log file.".into()),
+                    ));
+                }
+            }
+        }
+        if let Some(file) = created {
+            self.user = UserLog::Open(file);
+        }
+        Ok(())
+    }
+    fn preamble(&self) {
+        self.stream.version();
+        if self.warn {
+            for (flag, why) in &self.warnings {
+                self.stream
+                    .emit(1000, 3, format_args!("{flag} is ignored: {why}"));
+            }
+        }
+    }
+    fn opening(&self) {
+        let s = self.stream;
+        let n = self.workers;
+        let plural = if n == 1 { "" } else { "s" };
+        s.emit(
+            2187,
+            0,
+            format_args!(
+                "Running breadth-first search Model-Checking with {n} worker{plural} on the CPU."
+            ),
+        );
+    }
+    fn start(&self, notes: &[String]) {
+        self.opening();
+        let s = self.stream;
+        s.emit(2220, 0, "Starting SANY...");
+        for note in notes {
+            s.emit(1000, 3, note);
+        }
+        s.emit(2219, 0, "SANY finished.");
+        s.emit(2185, 0, format_args!("Starting... ({})", now()));
+    }
+    fn finish(&self, code: u8) -> ExitCode {
+        self.stream.emit(
+            2186,
+            0,
+            format_args!(
+                "Finished in {}ms at ({})",
+                self.started.elapsed().as_millis(),
+                now()
+            ),
+        );
+        ExitCode::from(code)
+    }
+    fn write_user<'a>(
+        &self,
+        prints: impl IntoIterator<Item = &'a Vec<String>>,
+    ) -> std::io::Result<()> {
+        if let UserLog::Open(file) = &self.user {
+            let mut file: &File = file;
+            for p in prints {
+                writeln!(file, "{}", print_text(p))?;
+            }
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    fn prints(&self, prints: &[Vec<String>]) {
+        if matches!(self.user, UserLog::Console) {
+            for p in prints {
+                println!("{}", print_text(p));
+            }
+        }
+    }
+
+    /// TLC's stop on the configuration, `id`, after what startup printed computing the
+    /// constants and the warnings TLC printed then for the constant invariants it met first,
+    /// `warned`
+    pub(crate) fn configuration(
+        &self,
+        id: u16,
+        message: &str,
+        prints: &[Vec<String>],
+        warned: &[String],
+    ) -> ExitCode {
+        self.preamble();
+        if let Err(e) = self.write_user(prints) {
+            self.stream.emit(1000, 1, e);
+            return self.finish(1);
+        }
+        self.start(&[]);
+        self.prints(prints);
+        if self.warn {
+            for inv in warned {
+                self.constant_invariant(inv);
+            }
+        }
+        self.stream.emit(id, 1, message);
+        self.finish(StopKind::Config.exit_code())
+    }
+
+    pub(crate) fn config_error(&self, kind: ErrorKind, message: &str) -> ExitCode {
+        self.preamble();
+        self.opening();
+        self.stream.emit(kind.tlc_code(), 1, message);
+        let code = StopKind::Config.exit_code();
+        if kind == ErrorKind::Unreadable {
+            ExitCode::from(code)
+        } else {
+            self.finish(code)
+        }
+    }
+
+    pub(crate) fn stop(&self, kind: StopKind, message: &str, prints: &[Vec<String>]) -> ExitCode {
+        if kind == StopKind::Config {
+            return self.configuration(5002, message, prints, &[]);
+        }
+        self.preamble();
+        if let Err(e) = self.write_user(prints) {
+            self.stream.emit(1000, 1, e);
+            return self.finish(1);
+        }
+        self.prints(prints);
+        match kind {
+            StopKind::Spec => {
+                self.start(&[]);
+                self.stream.emit(
+                    3002,
+                    1,
+                    format_args!("Parsing or semantic analysis failed.\n{message}"),
+                );
+            }
+
+            _ => self.stream.emit(1000, 1, message),
+        }
+        self.finish(kind.exit_code())
+    }
+
+    pub(crate) fn answer(&self, resolved: &Resolved<'_>) -> ExitCode {
+        let a = resolved.answer;
+        let s = self.stream;
+        let prepared = match PreparedTranscript::try_from(resolved) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let startup = match a {
+                    Answer::Settled(r) => r.prints.as_slice(),
+                    Answer::Finished(r) => r
+                        .report
+                        .prints
+                        .get(..r.report.startup_prints)
+                        .unwrap_or_default(),
+                };
+                return self.stop(StopKind::Runner, &error.to_string(), startup);
+            }
+        };
+        let messages = match a {
+            Answer::Settled(r) => &r.messages,
+            Answer::Finished(r) => &r.report.messages,
+        };
+        self.preamble();
+        if let Err(e) = self.write_user(a.prints()) {
+            s.emit(1000, 1, e);
+            return self.finish(1);
+        }
+        self.start(&resolved.warnings);
+        // TLC computes the constants, warns of the cfg's checks, then checks the ASSUMEs
+        self.prints(prepared.startup.constants);
+        self.warnings(messages);
+        self.prints(prepared.startup.assumptions);
+        for event in prepared.events {
+            match event {
+                Event::Frame(id, class, text) => s.emit(id, class, text),
+                Event::Nested {
+                    id,
+                    prefix,
+                    code,
+                    reason,
+                    suffix,
+                } => {
+                    if s.0 && code != 1000 {
+                        s.emit(id, 1, format_args!("{prefix}@!@!@STARTMSG {code}:0 @!@!@\n{reason}\n@!@!@ENDMSG {code} @!@!@{suffix}"));
+                    } else {
+                        s.emit(id, 1, format_args!("{prefix}{reason}{suffix}"));
+                    }
+                }
+                Event::Print(values) => self.prints(std::slice::from_ref(values)),
+                Event::Init(count) => s.init(count),
+                Event::Live(stats) => s.live(stats),
+                Event::LiveDone => s.live_done(),
+                Event::Row(row) => s.state(&row, messages.diagnostic_action.as_deref()),
+                Event::Stutter(n, warn) => {
+                    s.emit(2218, 4, format_args!("{n}: Stuttering"));
+                    if self.warn && warn {
+                        self.warning(2257, "The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
+                    }
+                }
+                Event::CloseLoop { target, action } if s.0 => s.emit(
+                    2122,
+                    4,
+                    format_args!("{target}: Back to state: <{action}>\n"),
+                ),
+                Event::CloseLoop { target, action } => {
+                    println!("Back to state {target}: <{action}>\n")
+                }
+                Event::Summary(stats) => {
+                    if s.0 {
+                        s.progress(stats);
+                    }
+                    s.emit(2199, 0, totals(stats));
+                    s.emit(
+                        2194,
+                        0,
+                        format_args!(
+                            "The depth of the complete state graph search is {}.",
+                            stats.depth
+                        ),
+                    );
+                }
+            }
+        }
+        self.finish(resolved.code)
+    }
+
+    /// A warning TLC prints through `MP.printWarning`, the first of which in a run TLC's plain
+    /// output follows with how to turn warnings off
+    fn warning(&self, id: u16, text: impl Display) {
+        if self.stream.0 || self.warned.replace(true) {
+            self.stream.emit(id, 3, text);
+        } else {
+            self.stream.emit(
+                id,
+                3,
+                format_args!("{text}\n(Use the -nowarning option to disable this warning.)"),
+            );
+        }
+    }
+
+    /// TLC's warning that the INVARIANT `inv` is a constant equal to TRUE, which it drops
+    fn constant_invariant(&self, inv: &str) {
+        self.warning(2149, format_args!("The invariant {inv} is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to TRUE. To assert constant-level formulas in your spec, use ASSUME ConstInv. If you optionally want to give the assumption a name, write ASSUME YourAssumption == ConstInv instead. See https://explain.tlapl.us/assumptions-and-invariants for additional details."));
+    }
+
+    fn warnings(&self, messages: &CheckMessages) {
+        let s = self.stream;
+        if self.warn {
+            for inv in &messages.constant_invariants {
+                self.constant_invariant(inv);
+            }
+            for property in &messages.state_properties {
+                self.warning(2255, format_args!("The formula {property} is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula {property} holds in all states of every behavior, use INVARIANT {property} instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula {property} changes it into a temporal formula, asserting that {property} holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details."));
+            }
+        }
+        if let Some(n) = messages.temporal {
+            s.emit(
+                2212,
+                0,
+                format_args!("Implied-temporal checking--satisfiability problem has {n} branches."),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TranscriptError {
+    InvalidPrintRange,
+    InvalidRow,
+    MissingRow,
+    InvalidHeader,
+    MissingCheck,
+    RefusedCheck,
+    MissingLoopTarget,
+}
+
+impl Display for TranscriptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cannot render the TLC transcript: {self:?}")
+    }
+}
+
+enum Event<'a> {
+    Frame(u16, u8, String),
+    Nested {
+        id: u16,
+        prefix: String,
+        code: u16,
+        reason: String,
+        suffix: String,
+    },
+    Print(&'a Vec<String>),
+    Row(State<'a>),
+    CloseLoop {
+        target: u64,
+        action: &'a str,
+    },
+    Stutter(u64, bool),
+    Init(InitCount),
+    Live(&'a Stats),
+    LiveDone,
+    Summary(&'a Stats),
+}
+
+/// What startup printed, either side of TLC's warnings on the cfg's checks
+#[derive(Default)]
+struct StartupPrints<'a> {
+    /// Computing the constants and reading the cfg
+    constants: &'a [Vec<String>],
+    /// Checking the ASSUMEs
+    assumptions: &'a [Vec<String>],
+}
+
+impl<'a> StartupPrints<'a> {
+    fn split(prints: &'a [Vec<String>], messages: &CheckMessages) -> Self {
+        let at = messages
+            .before_assumptions
+            .map_or(prints.len(), |n| n.min(prints.len()));
+        let (constants, assumptions) = prints.split_at(at);
+        Self {
+            constants,
+            assumptions,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PreparedTranscript<'a> {
+    startup: StartupPrints<'a>,
+    events: Vec<Event<'a>>,
+}
+
+struct Recorded<'a> {
+    verdict: &'a Verdict,
+    message: &'a str,
+    trace: Option<&'a Trace>,
+    init: Option<&'a InitDiagnostic>,
+    warn_stuttering: bool,
+    checks: &'a [PostconditionOutcome],
+    events: &'a [OutputEvent<Vec<String>>],
+}
+
+impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
+    type Error = TranscriptError;
+
+    fn try_from(resolved: &'a Resolved<'_>) -> Result<Self, Self::Error> {
+        let a = resolved.answer;
+        let verdict = a.verdict();
+        let states = States::parse(a).ok_or(TranscriptError::InvalidRow)?;
+        let mut out = Self::default();
+        let report = match a {
+            Answer::Settled(r) => {
+                out.startup = StartupPrints::split(&r.prints, &r.messages);
+                out.header(verdict, &resolved.message, states.0.first(), None, None)?;
+                return Ok(out);
+            }
+            Answer::Finished(r) => &r.report,
+        };
+        let groups = report
+            .print_groups()
+            .ok_or(TranscriptError::InvalidPrintRange)?;
+        let messages = &report.messages;
+        out.startup = StartupPrints::split(groups.startup, messages);
+        out.emit(2189, 0, "Computing initial states...");
+        out.prints(groups.initial);
+        if let Some(init) = report.stats.init {
+            out.events.push(Event::Init(init));
+        }
+        out.prints(groups.search);
+        if messages.temporal.is_some()
+            && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })
+        {
+            out.events.push(Event::Live(&report.stats));
+            if matches!(verdict, Verdict::Passed) {
+                out.events.push(Event::LiveDone);
+            }
+        }
+        out.recorded(
+            Recorded {
+                verdict,
+                message: &resolved.message,
+                trace: report.trace.as_ref(),
+                init: report.init_diagnostic.as_ref(),
+                warn_stuttering: messages.warn_stuttering,
+                checks: a.checks(),
+                events: a.events(),
+            },
+            states,
+        )?;
+        if let Some(why) = resolved.resolution_error() {
+            out.emit(1000, 1, why);
+        }
+        if matches!(verdict, Verdict::LivenessViolated { .. }) {
+            out.events.push(Event::LiveDone);
+        }
+        if resolved.code == 0 {
+            out.emit(
+                2193,
+                0,
+                "Model checking completed. No error has been found.",
+            );
+        }
+        out.stack(
+            verdict,
+            report.init_diagnostic.as_ref(),
+            messages.evaluation.as_deref(),
+        );
+        if let Some(stats) = &resolved.stats {
+            out.events.push(Event::Summary(stats));
+            if (resolved.code == 0
+                || matches!(
+                    verdict,
+                    Verdict::LivenessError { .. }
+                        | Verdict::InvariantError {
+                            at: InvariantErrorAt::Successor(Replay::Quiet),
+                            ..
+                        }
+                ))
+                && let Some((avg, min, max, p95)) = messages
+                    .outdegree
+                    .as_ref()
+                    .and_then(|samples| samples.summary())
+            {
+                out.emit(2268, 0, format_args!("The average outdegree of the complete state graph is {avg} (minimum is {min}, the maximum {max} and the 95th percentile is {p95})."));
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl<'a> PreparedTranscript<'a> {
+    fn emit(&mut self, id: u16, class: u8, text: impl Display) {
+        self.events.push(Event::Frame(id, class, text.to_string()));
+    }
+
+    fn prints(&mut self, lines: &'a [Vec<String>]) {
+        self.events.extend(lines.iter().map(Event::Print));
+    }
+
+    fn recorded(&mut self, input: Recorded<'a>, states: States<'a>) -> Result<(), TranscriptError> {
+        let Recorded {
+            verdict,
+            message,
+            trace,
+            init,
+            warn_stuttering,
+            checks,
+            events,
+        } = input;
+        let mut rows = states.0.into_iter().peekable();
+        let mut pending = None;
+        let mut header = false;
+        let mut interrupted = false;
+        for event in events {
+            match event {
+                OutputEvent::Header => {
+                    if header {
+                        return Err(TranscriptError::InvalidHeader);
+                    }
+                    header = true;
+                    self.header(verdict, message, rows.peek(), trace, init)?;
+                }
+                OutputEvent::Behavior => match trace.and_then(Trace::failure) {
+                    Some(TraceFailure::Liveness) => self.counterexample(),
+                    _ => self.emit(2121, 1, "The behavior up to this point is:"),
+                },
+                OutputEvent::Print(values) => self.events.push(Event::Print(values)),
+                OutputEvent::Row => {
+                    let row = rows.next().ok_or(TranscriptError::MissingRow)?;
+                    if !matches!(
+                        trace.and_then(Trace::failure),
+                        Some(
+                            TraceFailure::Invariant(InvariantSite::InitialState)
+                                | TraceFailure::InitialProperty
+                        )
+                    ) {
+                        self.events.push(Event::Row(row));
+                    }
+                    if rows.peek().is_none()
+                        && let Verdict::LivenessViolated { lasso, .. } = verdict
+                    {
+                        self.close_loop(lasso, warn_stuttering)?;
+                    }
+                }
+                OutputEvent::Interrupted => {
+                    interrupted = true;
+                    if let Some(error) = trace
+                        .and_then(|t| t.recovery.as_ref())
+                        .and_then(|r| r.rebuild_error.as_ref())
+                    {
+                        self.unexpected(fault_code(error), error);
+                    } else {
+                        self.emit(1000, 1, "TLC could not recover the next state.");
+                    }
+                }
+                OutputEvent::Checking => {
+                    if pending.replace(checks.iter()).is_some() {
+                        return Err(TranscriptError::MissingCheck);
+                    }
+                }
+                OutputEvent::Checked => self.checked(
+                    pending
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .ok_or(TranscriptError::MissingCheck)?,
+                )?,
+            }
+        }
+        if checks
+            .iter()
+            .any(|p| matches!(p.held, PostconditionHeld::Refused(_)))
+        {
+            return Err(TranscriptError::RefusedCheck);
+        }
+        if pending.map_or(checks.len(), |left| left.len()) != 0 {
+            return Err(TranscriptError::MissingCheck);
+        }
+        if !header && !matches!(verdict, Verdict::Passed) {
+            return Err(TranscriptError::InvalidHeader);
+        }
+        if rows.peek().is_some()
+            && !interrupted
+            && !matches!(
+                verdict,
+                Verdict::InitError {
+                    at: InitStep::Incomplete,
+                    ..
+                } | Verdict::InvariantError {
+                    at: InvariantErrorAt::Initial(_),
+                    ..
+                }
+            )
+        {
+            return Err(TranscriptError::MissingRow);
+        }
+        Ok(())
+    }
+
+    fn close_loop(&mut self, lasso: &'a Lasso, warn: bool) -> Result<(), TranscriptError> {
+        let invalid = TranscriptError::MissingLoopTarget;
+        let target = lasso.stem.checked_add(1).ok_or(invalid)?;
+        let back = &lasso.json["back_to"];
+        if lasso.cycle == 0 || back["state"].as_u64() != Some(target) {
+            return Err(invalid);
+        }
+        let action = lasso.back_action().ok_or(invalid)?;
+        self.events.push(if lasso.cycle == 1 {
+            Event::Stutter(target.checked_add(1).ok_or(invalid)?, warn)
+        } else {
+            Event::CloseLoop { target, action }
+        });
+        Ok(())
+    }
+
+    fn header(
+        &mut self,
+        verdict: &Verdict,
+        message: &str,
+        row: Option<&State<'_>>,
+        trace: Option<&Trace>,
+        init: Option<&InitDiagnostic>,
+    ) -> Result<(), TranscriptError> {
+        match verdict {
+            Verdict::Assumption {
+                error: Some((expression, error)),
+                ..
+            } => self.nested(
+                2105,
+                &format!("Evaluating assumption {expression} failed.\n"),
+                check_code(error),
+                error,
+            ),
+            Verdict::Assumption { error: None, .. } => self.emit(2104, 1, message),
+            Verdict::SpecError { .. } => self.emit(1000, 1, message),
+            Verdict::TemporalError { failure, .. } => self.tableau(failure),
+            Verdict::NoNextAction => self.emit(2115, 1, message),
+            Verdict::Violated { invariant }
+                if trace.and_then(Trace::failure)
+                    == Some(TraceFailure::Invariant(InvariantSite::InitialState)) =>
+            {
+                self.initial(2107, "Invariant", invariant, row)?
+            }
+            Verdict::Violated { .. } => self.emit(2110, 1, message),
+            Verdict::Deadlock => self.emit(2114, 1, message),
+            Verdict::PropertyViolated { kind, property } => match kind {
+                PropertyKind::Initial => self.initial(2108, "Property", property, row)?,
+                PropertyKind::Action => self.emit(
+                    2112,
+                    1,
+                    format_args!("Action property {property} is violated."),
+                ),
+                PropertyKind::SafetyTemporal => self.temporal_property(property),
+            },
+            Verdict::LivenessViolated { property, .. } => {
+                self.temporal_property(property);
+                self.counterexample();
+            }
+            Verdict::InvariantError {
+                invariant,
+                at: InvariantErrorAt::Successor(_),
+                message,
+            } => self.nested(
+                2111,
+                &format!("Evaluating invariant {invariant} failed.\n"),
+                check_code(message),
+                message,
+            ),
+            Verdict::ActionPropertyError {
+                property, message, ..
+            } => self.nested(
+                2113,
+                &format!("Evaluating action property {property} failed.\n"),
+                check_code(message),
+                message,
+            ),
+            // `ModelChecker` reports an exception computing a successor as unexpected, inside
+            // a `RuntimeException` frame, unless it is a standard module's `EvalException`
+            Verdict::NextError { message, .. } => match message {
+                CheckError::NonBoolean(_) | CheckError::NoChoice(_) => self.unexpected_exception(
+                    "java.lang.RuntimeException",
+                    check_code(message),
+                    message,
+                ),
+                CheckError::Raised(error) => match error.class().tlc_exception() {
+                    Some(TlcException::Runtime | TlcException::Fingerprint) => self
+                        .unexpected_exception(
+                            "java.lang.RuntimeException",
+                            check_code(message),
+                            message,
+                        ),
+                    Some(TlcException::Eval) | None => self.emit(check_code(message), 1, message),
+                },
+                CheckError::Incomplete(_) | CheckError::Unprintable(_) => {
+                    self.emit(check_code(message), 1, message)
+                }
+            },
+            Verdict::InitError {
+                at: InitStep::Incomplete,
+                ..
+            } => {
+                let state = &row.ok_or(TranscriptError::MissingRow)?.variables;
+                self.emit(
+                    2102,
+                    1,
+                    format_args!("{message}\nWhile working on the initial state:\n{state}\n"),
+                );
+            }
+            Verdict::InitError { message, .. }
+            | Verdict::InvariantError {
+                at: InvariantErrorAt::Initial(_),
+                message,
+                ..
+            }
+            | Verdict::InitPropertyError { message, .. } => {
+                if let Some(InitDiagnostic::Evaluation {
+                    context,
+                    diagnostic,
+                    ..
+                }) = init
+                    && let InitialContext::AtState(state) = context.as_ref()
+                {
+                    self.events.push(Event::Nested {
+                        id: 2102,
+                        prefix: String::new(),
+                        code: check_code(&diagnostic.fault),
+                        reason: diagnostic.fault.to_string(),
+                        suffix: format!("\nWhile working on the initial state:\n{}\n", state.text),
+                    });
+                } else {
+                    self.nested(1000, "", check_code(message), message)
+                }
+            }
+            Verdict::InitTemporalError { error, .. } => match error {
+                TlcError::Undefined(_) => self.emit(fault_code(error), 1, error),
+                _ => self.nested(1000, "", fault_code(error), error),
+            },
+            Verdict::LivenessError { error, stacked, .. } => {
+                if *stacked {
+                    self.emit(
+                        2103,
+                        1,
+                        "The error occurred when TLC was evaluating the nested expressions.",
+                    );
+                }
+                self.emit(
+                    fault_code(error),
+                    1,
+                    match error {
+                        TlcError::Assert(_) => "The first argument of Assert evaluated to FALSE.",
+                        other => other.message(),
+                    },
+                );
+            }
+            Verdict::Passed | Verdict::Continued(_) => return Err(TranscriptError::InvalidHeader),
+        }
+        Ok(())
+    }
+
+    fn temporal_property(&mut self, property: &str) {
+        self.emit(
+            2116,
+            1,
+            format_args!("Temporal property {property} was violated.\n"),
+        );
+    }
+
+    fn counterexample(&mut self) {
+        self.emit(
+            2264,
+            1,
+            "The following behavior constitutes a counter-example:\n",
+        );
+    }
+
+    fn stack(
+        &mut self,
+        verdict: &Verdict,
+        init: Option<&InitDiagnostic>,
+        replay: Option<&EvaluationDiagnostic>,
+    ) {
+        let diagnostic = match verdict {
+            Verdict::NextError {
+                message,
+                keep_call_stack: KeepCallStack::Kept,
+                ..
+            }
+            | Verdict::ActionPropertyError {
+                message,
+                keep_call_stack: KeepCallStack::Kept,
+                ..
+            } if message.exception().is_some() => replay,
+            Verdict::InitError {
+                at: InitStep::Predicate | InitStep::State(_),
+                ..
+            }
+            | Verdict::InvariantError {
+                at: InvariantErrorAt::Initial(_),
+                ..
+            }
+            | Verdict::InitPropertyError { .. } => match init {
+                Some(InitDiagnostic::Evaluation { diagnostic, .. }) => Some(diagnostic),
+                Some(InitDiagnostic::Predicate { stack, .. }) => return self.nested_stack(stack),
+                _ => None,
+            },
+            Verdict::Passed
+            | Verdict::NoNextAction
+            | Verdict::Deadlock
+            | Verdict::Violated { .. }
+            | Verdict::PropertyViolated { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::Continued(_)
+            | Verdict::InvariantError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::NextError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::InitTemporalError { .. } => return,
+        };
+        match diagnostic {
+            Some(EvaluationDiagnostic {
+                stack:
+                    DiagnosticStack::Fingerprint {
+                        frames,
+                        source,
+                        pushed,
+                    },
+                fault,
+            }) => {
+                let positions = positions(frames.iter().chain(source).chain(pushed));
+                self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n{positions}\n\nReason:\n{fault}"));
+            }
+            // `FingerprintException.getTrace` with no call stack numbers its one entry itself
+            Some(EvaluationDiagnostic {
+                stack: DiagnosticStack::State { source },
+                fault,
+            }) => {
+                let at = source.location();
+                self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) {at}\n\nReason:\n{fault}"));
+            }
+            Some(EvaluationDiagnostic {
+                stack: DiagnosticStack::Nested(frames),
+                ..
+            }) => self.nested_stack(frames),
+            None => self.emit(
+                2103,
+                1,
+                "The error occurred when TLC was evaluating the nested expressions.",
+            ),
+        }
+    }
+
+    fn nested_stack(&mut self, frames: &[warpspec_interp::SpecLoc]) {
+        let stack = if frames.is_empty() {
+            "    The error call stack is empty.".to_string()
+        } else {
+            positions(frames.iter())
+        };
+        self.emit(2103, 1, format_args!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{stack}\n"));
+    }
+
+    fn checked(&mut self, p: &PostconditionOutcome) -> Result<(), TranscriptError> {
+        match &p.held {
+            PostconditionHeld::True => {}
+            PostconditionHeld::False => self.emit(
+                2404,
+                1,
+                format_args!("Postcondition {} at {} is false.", p.name, p.at),
+            ),
+            PostconditionHeld::Failed { message, .. } => self.nested(
+                2405,
+                &format!("Evaluating postcondition {} at {} failed.\n", p.name, p.at),
+                check_code(message),
+                message,
+            ),
+            PostconditionHeld::Refused(_) => return Err(TranscriptError::RefusedCheck),
+        }
+        Ok(())
+    }
+}
+
+fn positions<'a>(frames: impl Iterator<Item = &'a warpspec_interp::SpecLoc>) -> String {
+    frames
+        .enumerate()
+        .map(|(i, at)| format!("{i}. {at}\n"))
+        .collect()
+}
+
+fn check_code(message: &CheckError) -> u16 {
+    match message {
+        CheckError::Raised(error) => fault_code(error),
+        CheckError::Incomplete(_) => 2109,
+        CheckError::NonBoolean(_) => 2215,
+        CheckError::NoChoice(_) | CheckError::Unprintable(_) => 1000,
+    }
+}
+fn fault_code(f: &TlcError) -> u16 {
+    match f {
+        TlcError::Assert(_) => 2132,
+        TlcError::Arithmetic(ArithmeticFault::DivisionByZero, _) => 2179,
+        TlcError::Arithmetic(ArithmeticFault::InvalidModulo, _) => 2169,
+        TlcError::Arithmetic(ArithmeticFault::InvalidPower, _) => 2180,
+        TlcError::EmptySequence(_) => 2184,
+        TlcError::Overflow(_) => 2178,
+        TlcError::Undefined(_) => 2280,
+        TlcError::Eval(_) | TlcError::Method(_) | TlcError::Sourced(_) | TlcError::Module(_) => {
+            1000
+        }
+    }
+}
+
+impl PreparedTranscript<'_> {
+    fn nested(&mut self, id: u16, prefix: &str, code: u16, message: impl Display) {
+        self.events.push(Event::Nested {
+            id,
+            prefix: prefix.into(),
+            code,
+            reason: message.to_string(),
+            suffix: String::new(),
+        });
+    }
+    fn unexpected(&mut self, code: u16, error: impl Display) {
+        self.unexpected_exception("tlc2.tool.EvalException", code, error);
+    }
+    fn unexpected_exception(&mut self, class: &str, code: u16, error: impl Display) {
+        self.nested(1000,&format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {class}\n: "),code,error);
+    }
+    fn tableau(&mut self, failure: &TableauError) {
+        let code = match failure {
+            TableauError::NotBoolean(_) => 2215,
+            TableauError::ActionForm => 2214,
+            TableauError::StackOverflow => 1005,
+            TableauError::CannotHandleFormula(_) => 2213,
+            TableauError::Eval(_) => 1000,
+            TableauError::DivisionByZero => return self.unexpected(2179, failure),
+        };
+        self.emit(code, 1, failure);
+    }
+    fn initial(
+        &mut self,
+        id: u16,
+        kind: &str,
+        name: &str,
+        row: Option<&State<'_>>,
+    ) -> Result<(), TranscriptError> {
+        let state = &row.ok_or(TranscriptError::MissingRow)?.variables;
+        self.emit(
+            id,
+            1,
+            format_args!("{kind} {name} is violated by the initial state:\n{state}\n"),
+        );
+        Ok(())
+    }
+}
+
+impl Stream {
+    fn live(self, stats: &Stats) {
+        self.progress(stats);
+        self.emit(2192,0,format_args!("Checking temporal properties for the complete state space with {} total distinct states at ({})",stats.distinct,now()));
+    }
+    fn live_done(self) {
+        self.emit(
+            2267,
+            0,
+            format_args!("Finished checking temporal properties at {}", now()),
+        );
+    }
+    fn init(self, init: InitCount) {
+        let n = init.distinct;
+        if n == init.generated {
+            let plural = if n == 1 { "" } else { "s" };
+            self.emit(2190,0,format_args!("Finished computing initial states: {n} distinct state{plural} generated at {}.",now()));
+        } else {
+            self.emit(2191,0,format_args!("Finished computing initial states: {} states generated, with {n} of them distinct at {}.",init.generated,now()));
+        }
+    }
+}
+fn totals(s: &Stats) -> String {
+    format!(
+        "{} states generated, {} distinct states found, {} states left on queue.",
+        s.generated, s.distinct, s.queue
+    )
+}
+impl Stream {
+    fn progress(self, s: &Stats) {
+        self.emit(
+            2200,
+            0,
+            format_args!("Progress({}) at {}: {}", s.depth, now(), totals(s)),
+        );
+    }
+    fn state(
+        self,
+        State {
+            number,
+            action,
+            variables,
+        }: &State,
+        source: Option<&(String, String)>,
+    ) {
+        if let Some((name, at)) = source
+            && action == name
+        {
+            self.emit(
+                2217,
+                4,
+                format_args!("{number}: <{action} {at}>\n{variables}\n"),
+            );
+        } else {
+            self.emit(2217, 4, format_args!("{number}: <{action}>\n{variables}\n"));
+        }
+    }
+}
+
+struct State<'a> {
+    number: u64,
+    action: &'a str,
+    variables: String,
+}
+/// The action a trace row shows: the call with its arguments where the row has one, as TLC
+/// names a parameterized action
+fn shown_action(row: &serde_json::Value) -> Option<&str> {
+    row.get("call").unwrap_or(&row["action"]).as_str()
+}
+
+struct States<'a>(Vec<State<'a>>);
+impl<'a> States<'a> {
+    // read structured rows, never state boundaries inferred from user text
+    fn parse(answer: &'a Answer) -> Option<Self> {
+        let mut rows = Vec::new();
+        let mut extend = |value: &'a serde_json::Value| {
+            for row in value.as_array()? {
+                let number = row["state"].as_u64()?;
+                let action = shown_action(row)?;
+                let vars = row["tla"].as_object()?;
+                let prefix = if vars.len() > 1 { "/\\ " } else { "" };
+                let variables = vars
+                    .iter()
+                    .map(|(k, v)| Some(format!("{prefix}{k} = {}", v.as_str()?)))
+                    .collect::<Option<Vec<_>>>()?
+                    .join("\n");
+                rows.push(State {
+                    number,
+                    action,
+                    variables,
+                });
+            }
+            Some(())
+        };
+        if let Verdict::LivenessViolated { lasso, .. } = answer.verdict() {
+            if lasso.json["stem"].as_array()?.len() as u64 != lasso.stem
+                || lasso.json["cycle"].as_array()?.len() as u64 != lasso.cycle
+            {
+                return None;
+            }
+            extend(&lasso.json["stem"])?;
+            extend(&lasso.json["cycle"])?;
+        } else if let Answer::Finished(r) = answer
+            && let Some(t) = &r.report.trace
+        {
+            extend(&t.json["trace"])?;
+        }
+        if rows.is_empty()
+            && matches!(
+                answer.verdict(),
+                Verdict::Violated { .. }
+                    | Verdict::PropertyViolated { .. }
+                    | Verdict::InitError {
+                        at: InitStep::Incomplete,
+                        ..
+                    }
+                    | Verdict::Deadlock
+                    | Verdict::LivenessViolated { .. }
+            )
+        {
+            return None;
+        }
+        Some(Self(rows))
+    }
+}
+
+fn now() -> String {
+    let (y, mo, d, h, mi, s) = civil(SystemTime::now());
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+}
+/// The local date and time of `t`
+#[cfg(unix)]
+fn civil(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as libc::time_t;
+    // SAFETY: localtime_r writes only into `tm`, which outlives the call
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return utc(t);
+    }
+    (
+        i64::from(tm.tm_year) + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_sec as u32,
+    )
+}
+
+/// The date and time of `t` in UTC, where no local time zone is at hand
+#[cfg(not(unix))]
+fn civil(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
+    utc(t)
+}
+
+/// The UTC date and time of `t` (Howard Hinnant's `civil_from_days`)
+fn utc(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (h, mi, s) = (rem / 3600, rem / 60 % 60, rem % 60);
+    (y, m, d, h as u32, mi as u32, s as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_abi::finalization::CheckKind;
+
+    fn prepare(
+        verdict: &Verdict,
+        events: &[OutputEvent<Vec<String>>],
+        checks: &[PostconditionOutcome],
+    ) -> Result<(), TranscriptError> {
+        PreparedTranscript::default().recorded(
+            Recorded {
+                verdict,
+                message: "",
+                trace: None,
+                init: None,
+                warn_stuttering: false,
+                checks,
+                events,
+            },
+            States(vec![]),
+        )
+    }
+
+    #[test]
+    fn missing_display_row() {
+        assert_eq!(
+            prepare(
+                &Verdict::Deadlock,
+                &[OutputEvent::Header, OutputEvent::Behavior, OutputEvent::Row],
+                &[]
+            ),
+            Err(TranscriptError::MissingRow)
+        );
+    }
+
+    #[test]
+    fn excess_checked_event() {
+        assert_eq!(
+            prepare(
+                &Verdict::Passed,
+                &[OutputEvent::Checking, OutputEvent::Checked],
+                &[]
+            ),
+            Err(TranscriptError::MissingCheck)
+        );
+    }
+
+    #[test]
+    fn header_on_pass() {
+        assert_eq!(
+            prepare(&Verdict::Passed, &[OutputEvent::Header], &[]),
+            Err(TranscriptError::InvalidHeader)
+        );
+    }
+
+    #[test]
+    fn refused_outcome() {
+        let refused = PostconditionOutcome {
+            kind: CheckKind::Postcondition,
+            name: "Done".into(),
+            at: "Order".into(),
+            held: PostconditionHeld::Refused("unsupported".into()),
+        };
+        assert_eq!(
+            prepare(
+                &Verdict::Passed,
+                &[OutputEvent::Checking, OutputEvent::Checked],
+                &[refused]
+            ),
+            Err(TranscriptError::RefusedCheck)
+        );
+    }
+
+    #[test]
+    fn missing_loop_target() {
+        let lasso = Lasso {
+            stem: 0,
+            cycle: 2,
+            text: String::new(),
+            json: serde_json::json!({"back_to":{"state":1}}),
+        };
+        assert_eq!(
+            PreparedTranscript::default().close_loop(&lasso, false),
+            Err(TranscriptError::MissingLoopTarget)
+        );
+    }
+}

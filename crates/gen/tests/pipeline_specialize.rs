@@ -2097,7 +2097,11 @@ fn integer_errors_on_known_operands_carry_tlcs_text() {
         };
         let labels = &ran.core.as_ref().expect("a specialized model").fault_labels;
         // the failing branch is walked first, so its check is the first site
-        assert_eq!(labels.first(), Some(message), "{name}");
+        assert_eq!(
+            labels.first().map(String::as_str),
+            Some(&**message),
+            "{name}"
+        );
         assert_eq!(both(&ran).stop.as_deref(), Some("fault"), "{name}");
     }
 }

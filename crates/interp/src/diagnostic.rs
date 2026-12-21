@@ -1,0 +1,491 @@
+//! Expression frames belong to one diagnostic evaluation on one machine
+
+use std::cell::{Cell, RefCell};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind};
+
+use crate::{
+    CheckError,
+    error::{Fault, R, TlcError},
+    eval::{Ctx, Machine, St},
+    load::SpecLoc,
+    value::{Lazy, Value},
+};
+
+/// A failure together with the frames active when it was raised
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvaluationDiagnostic {
+    /// The error caught by the diagnostic evaluator
+    pub fault: CheckError,
+    /// The active expression stack and any value source
+    pub stack: DiagnosticStack,
+}
+
+/// TLC distinguishes evaluation frames from an operation on a value built during replay
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiagnosticStack {
+    /// The active expressions, starting with the outermost one
+    Nested(Vec<SpecLoc>),
+    /// The value operation adds its receiver's construction site
+    Fingerprint {
+        /// Expressions active at the operation
+        frames: Vec<SpecLoc>,
+        /// The expression that constructed the receiver, none where the interpreter knows the
+        /// operation applied to a value the expression built but not where it built it
+        source: Option<SpecLoc>,
+        /// Expressions TLC's frozen stack kept after the source, as its pass went past the
+        /// failure
+        pushed: Vec<SpecLoc>,
+    },
+    /// The operation failed fingerprinting the state (`TLCState.fingerPrint`, as a VIEW
+    /// is), which runs outside TLC's call-stack tool, so the trace holds only the receiver's
+    /// construction site
+    State {
+        /// The expression that constructed the receiver
+        source: SpecLoc,
+    },
+}
+
+impl DiagnosticStack {
+    /// Adds the expressions TLC's frozen stack kept after the failure, in push order
+    fn keep(&mut self, later: Vec<SpecLoc>) {
+        match self {
+            DiagnosticStack::Nested(frames) => frames.extend(later),
+            DiagnosticStack::Fingerprint { pushed, .. } => pushed.extend(later),
+            // the exception holds no call stack to freeze
+            DiagnosticStack::State { .. } => {}
+        }
+    }
+}
+
+/// How TLC's call-stack tool raises the failure a diagnostic evaluation holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Thrown {
+    /// A `FingerprintException`: an operation on a value the replay built, with its source
+    Fingerprint,
+    /// An exception raised where it is, outside any value's source: the evaluator's own error,
+    /// or an operation on a value TLC holds with no source
+    Nested,
+    /// An operation on a value whose source the interpreter cannot tell: TLC raises it as a
+    /// `FingerprintException` only when its replay built that value
+    UnknownSource,
+}
+
+/// A failure held with whether the site that raised it could tell its receiver's source
+struct Frozen {
+    diagnostic: EvaluationDiagnostic,
+    unknown_source: bool,
+    /// The last expression of the stack held, which TLC prints once when pushed again next
+    top: Option<ExprId>,
+}
+
+/// TLC's call stack once frozen on a failure its pass goes past (`CallStack.freeze`): every
+/// pop is a no-op and every push stays
+struct GoneOn {
+    /// The last expression the stack held when frozen
+    top: Option<ExprId>,
+    /// The expressions pushed since, each printed once where it follows itself
+    pushed: Vec<ExprId>,
+}
+
+/// What a diagnostic evaluation replays: TLC's call-stack tool gives every tuple and record
+/// it builds there its source, which a variable of the state the pass builds keeps
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagnosticPass {
+    /// TLC's second pass over Init, which builds each initial state
+    Init,
+    /// A step from a state the search kept, which builds each successor, while the state it
+    /// leaves holds values the search built before the replay, with no source
+    Step,
+}
+
+/// Where a value an operation applies to came from, as TLC's call-stack tool records it,
+/// which decides how a diagnostic pass raises the operation's error
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueSource {
+    /// The pass built it at this tuple or record (`Tool.evalAppl` sets its source): the
+    /// operation's error is a `FingerprintException` naming the expression
+    Built(ExprId),
+    /// TLC holds it with no source, as a constant computed at startup or a value of the state
+    /// a step leaves: the operation's error is raised where the operation is
+    Unsourced,
+    /// The interpreter cannot tell which ([`Thrown::UnknownSource`])
+    Unknown,
+}
+
+#[derive(Default)]
+pub(crate) struct CallStack {
+    pass: Cell<Option<DiagnosticPass>>,
+    /// Whether the pass is fingerprinting a state ([`Machine::fingerprinting`]), outside the
+    /// call-stack tool
+    untraced: Cell<bool>,
+    frames: RefCell<Vec<ExprId>>,
+    failure: RefCell<Option<Frozen>>,
+    /// The source of each variable's value in the state the pass builds: Init's state, or
+    /// the successor of the step it replays
+    built: RefCell<Vec<ValueSource>>,
+    /// The frozen stack of a pass going past its failure
+    gone_on: RefCell<Option<GoneOn>>,
+}
+
+/// Whether TLC can print the value without normalizing a set or materializing a lazy value
+fn formats_without_source(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(formats_without_source),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| formats_without_source(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .all(|(k, x)| formats_without_source(k) && formats_without_source(x)),
+        Value::Lazy(l) => matches!(
+            &**l,
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings
+        ),
+        Value::LazyFun(_) => false,
+    }
+}
+
+impl Machine<'_> {
+    pub(crate) fn start_diagnostic(&self, pass: DiagnosticPass) {
+        self.calls.pass.set(Some(pass));
+        self.calls.failure.take();
+        self.calls.gone_on.take();
+        self.calls.built.borrow_mut().clear();
+    }
+
+    pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
+        self.calls.pass.set(None);
+        self.calls.gone_on.take();
+        self.calls.built.borrow_mut().clear();
+        self.calls.failure.take().map(|f| f.diagnostic)
+    }
+
+    /// Records that the walk building the pass's state assigned variable `var` a value from
+    /// `source`, giving the source it held before, which the walk restores as it backtracks
+    pub(crate) fn hold_source(&self, var: usize, source: ValueSource) -> ValueSource {
+        if self.calls.pass.get().is_none() {
+            return ValueSource::Unknown;
+        }
+        let mut built = self.calls.built.borrow_mut();
+        if built.len() <= var {
+            built.resize(var + 1, ValueSource::Unknown);
+        }
+        std::mem::replace(&mut built[var], source)
+    }
+
+    /// The source of each variable of the state the walk has built so far, which its checks
+    /// read once the walk has moved on ([`Self::checking_built`])
+    pub(crate) fn built_sources(&self) -> Vec<ValueSource> {
+        self.calls.built.borrow().clone()
+    }
+
+    /// Runs `check` over a state the pass built, whose variables hold values from `sources`
+    pub(crate) fn checking_built<T>(
+        &self,
+        sources: Vec<ValueSource>,
+        check: impl FnOnce() -> T,
+    ) -> T {
+        let walk = self.calls.built.replace(sources);
+        let result = check();
+        self.calls.built.replace(walk);
+        result
+    }
+
+    /// The source of the value of variable `var` read in `cx`, `primed` for a read of `x'`:
+    /// a read of the state the pass builds has the source its walk recorded, and one of the
+    /// state a step leaves, which the search built before the pass, has none
+    pub(crate) fn var_source(&self, var: usize, primed: bool, cx: &Ctx<'_>) -> ValueSource {
+        if self.calls.pass.get().is_none() {
+            return ValueSource::Unknown;
+        }
+        // with no next state the evaluation reads only the state the pass builds: Init's
+        // predicate, a check of that state, or the inside of a prime
+        if primed || matches!(cx.next, St::None) {
+            let built = self.calls.built.borrow();
+            built.get(var).copied().unwrap_or(ValueSource::Unknown)
+        } else {
+            ValueSource::Unsourced
+        }
+    }
+
+    /// Whether a diagnostic pass is running, where values hold their sources
+    pub(crate) fn in_diagnostic(&self) -> bool {
+        self.calls.pass.get().is_some()
+    }
+
+    /// Whether the pass is fingerprinting a state, where TLC evaluates with no call-stack
+    /// tool: it pushes no frame and gives the values it builds no source
+    pub(crate) fn untraced(&self) -> bool {
+        self.calls.untraced.get()
+    }
+
+    /// Runs `run`, an evaluation TLC makes fingerprinting a state (`TLCState.fingerPrint`,
+    /// which evaluates a VIEW), outside the call-stack tool
+    pub(crate) fn fingerprinting<T>(&self, run: impl FnOnce() -> T) -> T {
+        let outer = self.calls.untraced.replace(true);
+        let result = run();
+        self.calls.untraced.set(outer);
+        result
+    }
+
+    /// How TLC raises the failure the diagnostic evaluation holds, none when it holds none
+    pub(crate) fn thrown(&self) -> Option<Thrown> {
+        self.calls.failure.borrow().as_ref().map(|f| {
+            match (&f.diagnostic.stack, f.unknown_source) {
+                (DiagnosticStack::Fingerprint { .. } | DiagnosticStack::State { .. }, _) => {
+                    Thrown::Fingerprint
+                }
+                (DiagnosticStack::Nested(_), true) => Thrown::UnknownSource,
+                (DiagnosticStack::Nested(_), false) => Thrown::Nested,
+            }
+        })
+    }
+
+    pub(crate) fn frame<T>(&self, e: &Expr, run: impl FnOnce() -> R<T>) -> R<T> {
+        if self.calls.pass.get().is_none() || self.untraced() {
+            return run();
+        }
+        if let Some(g) = self.calls.gone_on.borrow_mut().as_mut()
+            && g.pushed.last().or(g.top.as_ref()) != Some(&e.id())
+        {
+            g.pushed.push(e.id());
+        }
+        let mut frames = self.calls.frames.borrow_mut();
+        let push = frames.last() != Some(&e.id());
+        if push {
+            frames.push(e.id());
+        }
+        drop(frames);
+        let result = run();
+        match &result {
+            Err(f) if self.calls.failure.borrow().is_none() => {
+                if let Ok(fault) = CheckError::raised(f.clone()) {
+                    let unknown = raises_through_values(&e.kind);
+                    self.calls
+                        .failure
+                        .replace(Some(self.capture(fault, None, unknown)));
+                }
+            }
+            // a speculative evaluation may catch a fault and return a value
+            Ok(_) => {
+                self.calls.failure.take();
+            }
+            Err(_) => {}
+        }
+        if push {
+            self.calls.frames.borrow_mut().pop();
+        }
+        result
+    }
+
+    pub(crate) fn diagnostic_at(&self, fault: &CheckError) -> EvaluationDiagnostic {
+        self.frozen_failure(fault).diagnostic
+    }
+
+    /// [`Self::diagnostic_at`] where TLC's pass goes past the failure, its stack frozen,
+    /// keeping every expression the pass pushes from here for [`Self::keep_frozen_pushes`]
+    pub(crate) fn diagnostic_going_on(&self, fault: &CheckError) -> EvaluationDiagnostic {
+        let held = self.frozen_failure(fault);
+        self.calls.gone_on.replace(Some(GoneOn {
+            top: held.top,
+            pushed: Vec::new(),
+        }));
+        held.diagnostic
+    }
+
+    /// Adds to `diagnostic` the expressions its frozen stack kept as the pass went on
+    pub(crate) fn keep_frozen_pushes(&self, diagnostic: &mut EvaluationDiagnostic) {
+        if let Some(g) = self.calls.gone_on.take() {
+            diagnostic.stack.keep(
+                g.pushed
+                    .iter()
+                    .filter_map(|id| self.prog.locations.get(id).cloned())
+                    .collect(),
+            );
+        }
+    }
+
+    fn frozen_failure(&self, fault: &CheckError) -> Frozen {
+        self.calls
+            .failure
+            .take()
+            .unwrap_or_else(|| self.capture(fault.clone(), None, true))
+    }
+
+    /// Holds `fault` as raised here, by an operation on a value built at `source`, or outside
+    /// any value's source when `source` is none
+    pub(crate) fn freeze(&self, fault: CheckError, source: Option<ExprId>) {
+        self.freeze_formatting(fault, source, &[]);
+    }
+
+    /// Printing an operand can itself raise through a value's source
+    pub(crate) fn freeze_formatting(
+        &self,
+        fault: CheckError,
+        source: Option<ExprId>,
+        formatted: &[&Value],
+    ) {
+        if self.calls.pass.get().is_some() {
+            let unknown = source.is_none() && !formatted.iter().all(|v| formats_without_source(v));
+            self.calls
+                .failure
+                .replace(Some(self.capture(fault, source, unknown)));
+        }
+    }
+
+    /// The evaluator's own error `reason`, which TLC's `Tool` raises where it is, outside any
+    /// value's source
+    pub(crate) fn evaluator_fault(&self, reason: String) -> Fault {
+        self.evaluator_fault_formatting(&[], reason)
+    }
+
+    pub(crate) fn evaluator_fault_formatting(&self, formatted: &[&Value], reason: String) -> Fault {
+        self.freeze_formatting(
+            CheckError::Raised(TlcError::Eval(reason.clone())),
+            None,
+            formatted,
+        );
+        Fault::eval(reason)
+    }
+
+    /// Holds `fault`, which TLC's `Tool` raises itself where it is, outside any value's source
+    pub(crate) fn raised_here(&self, fault: &Fault) {
+        self.raised_here_formatting(&[], fault);
+    }
+
+    pub(crate) fn raised_here_formatting(&self, formatted: &[&Value], fault: &Fault) {
+        if let Ok(fault) = CheckError::raised(fault.clone()) {
+            self.freeze_formatting(fault, None, formatted);
+        }
+    }
+
+    /// Holds `fault`, raised by an operation on `receiver`, unless a frame inside the
+    /// operation already holds it: as raised where it is when `receiver` is a scalar, which
+    /// TLC's call-stack tool never gives a source, and as of unknown source otherwise, since
+    /// the value TLC holds may carry the source of the expression that built it
+    pub(crate) fn raised_on(&self, receiver: &Value, fault: &Fault) {
+        self.raised_on_with(receiver, &[], fault);
+    }
+
+    pub(crate) fn raised_on_with(&self, receiver: &Value, formatted: &[&Value], fault: &Fault) {
+        if self.calls.pass.get().is_none() || self.calls.failure.borrow().is_some() {
+            return;
+        }
+        if let Ok(fault) = CheckError::raised(fault.clone()) {
+            let unknown = !matches!(
+                receiver,
+                Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+            ) || !formatted.iter().all(|v| formats_without_source(v));
+            self.calls
+                .failure
+                .replace(Some(self.capture(fault, None, unknown)));
+        }
+    }
+
+    fn capture(&self, fault: CheckError, source: Option<ExprId>, unknown_source: bool) -> Frozen {
+        let ids = self.calls.frames.borrow();
+        let top = source.or_else(|| ids.last().copied());
+        let mut frames: Vec<SpecLoc> = ids
+            .iter()
+            .filter_map(|id| self.prog.locations.get(id).cloned())
+            .collect();
+        // a failure inside `x'` is TLC's reading `x` inside the prime, a frame of its own
+        if let Some(read) = ids.last().and_then(|id| self.prog.locations.primed(id)) {
+            frames.push(read.clone());
+        }
+        drop(ids);
+        let stack = match source.and_then(|id| self.prog.locations.get(&id)) {
+            Some(source) if self.untraced() => DiagnosticStack::State {
+                source: source.clone(),
+            },
+            Some(source) => DiagnosticStack::Fingerprint {
+                frames,
+                source: Some(source.clone()),
+                pushed: Vec::new(),
+            },
+            // the interpreter raised it inside a value it knows the expression built, which
+            // TLC's call-stack tool gives a source, but not where it was built
+            None if !self.untraced()
+                && matches!(fault, CheckError::Raised(TlcError::Sourced(_))) =>
+            {
+                DiagnosticStack::Fingerprint {
+                    frames,
+                    source: None,
+                    pushed: Vec::new(),
+                }
+            }
+            None => DiagnosticStack::Nested(frames),
+        };
+        Frozen {
+            diagnostic: EvaluationDiagnostic { fault, stack },
+            unknown_source,
+            top,
+        }
+    }
+
+    pub(crate) fn failed_choose(&self, expr: &Expr) -> Fault {
+        let mut reason = "Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.".to_owned();
+        if let Some(at) = self.prog.locations.get(&expr.id()) {
+            reason.push('\n');
+            reason.push_str(&at.location());
+        }
+        self.freeze(CheckError::NoChoice(reason.clone()), None);
+        Fault::eval(reason)
+    }
+}
+
+/// Whether a failure an expression of `kind` raises itself, past the frames of its operands,
+/// can come from an operation on one of their values, which TLC raises through the value's
+/// source when its replay built it. The rest are `Tool`'s own checks, such as a condition
+/// that is not a Boolean or a CASE with no arm true, which TLC raises where they are. A site
+/// that knows the receiver places its failure first ([`Machine::raised_on`])
+fn raises_through_values(kind: &ExprKind) -> bool {
+    match kind {
+        ExprKind::Lit(_)
+        | ExprKind::Const(_)
+        | ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Label(_)
+        | ExprKind::Var(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::Lambda(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::Not(_)
+        | ExprKind::Implies(_, _)
+        | ExprKind::Equiv(_, _)
+        | ExprKind::If(_, _, _)
+        | ExprKind::Case(_, _)
+        | ExprKind::Let(_, _)
+        | ExprKind::Record(_)
+        | ExprKind::Tuple(_)
+        | ExprKind::Temporal(_, _) => false,
+        ExprKind::Local(_)
+        | ExprKind::Call(_, _)
+        | ExprKind::CallLocal(_, _)
+        | ExprKind::Builtin(_, _)
+        | ExprKind::Eq(_, _)
+        | ExprKind::Neq(_, _)
+        | ExprKind::In(_, _)
+        | ExprKind::NotIn(_, _)
+        | ExprKind::Quant(_, _, _)
+        | ExprKind::Choose(_, _)
+        | ExprKind::SetEnum(_)
+        | ExprKind::SetFilter(_, _)
+        | ExprKind::SetMap(_, _)
+        | ExprKind::FuncCons(_, _)
+        | ExprKind::FuncSet(_, _)
+        | ExprKind::RecordSet(_)
+        | ExprKind::Except(_, _)
+        | ExprKind::App(_, _)
+        | ExprKind::Field(_, _)
+        | ExprKind::Product(_)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(_, _)
+        | ExprKind::AngleAct(_, _)
+        | ExprKind::Compose(_, _)
+        | ExprKind::Enabled(_) => true,
+    }
+}

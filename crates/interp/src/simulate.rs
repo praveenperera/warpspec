@@ -17,8 +17,8 @@ use warpspec_abi::check_order::{
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::check::{
-    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind, Pruner, Replay, Stop,
-    Trace, Verdict,
+    CheckError, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind, Pruner,
+    Replay, Stop, Trace, Verdict,
 };
 use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
@@ -183,8 +183,8 @@ fn run_inner<'a>(
     };
     // the simulator exists now, but its workers have not started
     m.diameter.set(Some(0));
-    if let Some(message) = check_assumptions(m)? {
-        return failed(Verdict::Assumption { message });
+    if let Some((message, error)) = check_assumptions(m)? {
+        return failed(Verdict::Assumption { message, error });
     }
     let temporal_checks = temporal.as_ref().map_or(0, |plan| plan.checks.len());
     if temporal.as_ref().is_some_and(|plan| {
@@ -238,7 +238,11 @@ fn run_inner<'a>(
                 };
                 Ok(SimReport {
                     verdict: Verdict::InitError {
-                        message: f.message().to_string(),
+                        message: if at == InitStep::Incomplete {
+                            CheckError::Incomplete(f.to_string())
+                        } else {
+                            CheckError::raised(f).map_err(crate::check::stop)?
+                        },
                         at,
                     },
                     stats: SimStats {
@@ -287,9 +291,9 @@ fn run_inner<'a>(
             Ok(Fate::Seen) => unreachable!("TLC's simulator puts no state in a fingerprint set"),
             Err(fail) => {
                 let (verdict, trace) = match fail {
-                    SimFail::Constraint(by, f) => (
+                    SimFail::Constraint(_, f) => (
                         Verdict::InitError {
-                            message: format!("{by:?}: {}", f.message()),
+                            message: CheckError::raised(f.clone()).map_err(crate::check::stop)?,
                             at: InitStep::State(InitTotals::SoFar),
                         },
                         render_sim_trace(
@@ -518,8 +522,8 @@ fn run_inner<'a>(
                         } else {
                             match f {
                                 Fault::Assert(_) => NextCause::Assert,
-                                Fault::Module(_) | Fault::Arithmetic(_, _) if e.in_compose => NextCause::Composed,
-                                Fault::Module(_) | Fault::Arithmetic(_, _) => NextCause::Module,
+                                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) if e.in_compose => NextCause::Composed,
+                                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) => NextCause::Module,
                                 Fault::Overflow(_) => NextCause::Overflow,
                                 _ => NextCause::Eval,
                             }
@@ -536,7 +540,7 @@ fn run_inner<'a>(
                         Ok(SimReport {
                             verdict: Verdict::NextError {
                                 action: e.action.map(|a| a.to_string()),
-                                message: f.message().to_string(),
+                                message: CheckError::raised(f.clone()).map_err(crate::check::stop)?,
                                 cause,
                                 // the simulator runs no liveness step
                                 keep_call_stack: KeepCallStack::Kept,
@@ -774,7 +778,7 @@ fn check_behavior<'p>(
 
 enum SimBreach {
     False,
-    Error(String),
+    Error(CheckError),
 }
 
 /// How a `[][A]_v` conjunct failed on a simulated step
@@ -904,14 +908,16 @@ fn step_failure(
         SimFail::Constraint(by, f) => {
             let cause = match f {
                 Fault::Assert(_) => NextCause::ConstraintAssert(by),
-                Fault::Module(_) | Fault::Arithmetic(_, _) => NextCause::ConstraintModule(by),
+                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) => {
+                    NextCause::ConstraintModule(by)
+                }
                 Fault::Overflow(_) => NextCause::ConstraintOverflow(by),
                 _ => NextCause::ConstraintEval(by),
             };
             (
                 Verdict::NextError {
                     action: Some(act.name.to_string()),
-                    message: f.message().to_string(),
+                    message: CheckError::raised(f.clone())?,
                     cause,
                     keep_call_stack: KeepCallStack::Kept,
                     then_deadlocked: false,
@@ -973,11 +979,11 @@ fn step_failure(
                     )?,
                 ),
                 PropBreach::NotBoolean(message) => {
-                    action_property_error(prog, path, name, message, false)?
+                    action_property_error(prog, path, name, CheckError::NonBoolean(message), false)?
                 }
                 PropBreach::Raised(f) => {
                     let assert = matches!(f, Fault::Assert(_));
-                    action_property_error(prog, path, name, f.message().to_string(), assert)?
+                    action_property_error(prog, path, name, CheckError::raised(f)?, assert)?
                 }
             }
         }
@@ -991,7 +997,7 @@ fn action_property_error(
     prog: &Program,
     path: &[(Vec<Value>, Option<Label>)],
     name: String,
-    message: String,
+    message: CheckError,
     assert: bool,
 ) -> R<(Verdict, Trace)> {
     let trace = render_sim_trace(
@@ -1081,11 +1087,13 @@ fn check_invariants<'a>(
             Ok(v) => {
                 return Ok(Some((
                     idx,
-                    SimBreach::Error(format!("Invariant evaluated to non-Boolean {v}")),
+                    SimBreach::Error(CheckError::NonBoolean(format!(
+                        "Invariant evaluated to non-Boolean {v}"
+                    ))),
                 )));
             }
             Err(f) if f.is_refusal() => return Err(f),
-            Err(f) => return Ok(Some((idx, SimBreach::Error(f.message().to_string())))),
+            Err(f) => return Ok(Some((idx, SimBreach::Error(CheckError::raised(f)?)))),
         }
     }
     Ok(None)

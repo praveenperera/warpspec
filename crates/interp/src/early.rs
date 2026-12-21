@@ -99,6 +99,7 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
                 | Fault::Undefined(_)
                 | Fault::Module(_)
                 | Fault::Arithmetic(_, _)
+                | Fault::EmptySequence(_)
                 | Fault::Overflow(_)
                 | Fault::Assert(_)),
             ) => known.decided = Some(Decided::Failed(f)),

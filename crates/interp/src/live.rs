@@ -34,6 +34,7 @@ use crate::memory::{BudgetedVec, Gate};
 use crate::render::show_state;
 use crate::value::Value;
 use warpspec_abi::finalization::LassoClose;
+use warpspec_tableau::Tf;
 
 use formula::Check;
 pub(crate) use formula::{Plan, PlanError, ResolvedProps, resolve_props};
@@ -97,9 +98,26 @@ pub(crate) fn check<'p>(
             (true, Some(rp)) => m.untimed(|| replay_views(m, g, rp, c, out))?,
             (true, None) => unreachable!("a graph of views is checked with TLC's replay"),
         };
+        m.messages.borrow_mut().warn_stuttering = lasso.cycle == 1
+            && !m.prog.has_specification
+            && (!plan.fair.is_empty() || warns_on_stutter(&c.formula));
         return Ok(Some((property.clone(), lasso, behavior)));
     }
     Ok(None)
+}
+
+/// LiveWorker warns for a nonempty possible error model or a box inside a promise
+fn warns_on_stutter(formula: &Tf) -> bool {
+    fn visit(f: &Tf, top: bool, promise: bool) -> bool {
+        match f {
+            f if top && f.is_promise_free_pem() => true,
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().any(|x| visit(x, top, promise)),
+            Tf::Eventually(x) => visit(x, false, true),
+            Tf::Always(x) => promise || visit(x, false, false),
+            Tf::Bool(_) | Tf::State(..) | Tf::Step(..) => false,
+        }
+    }
+    visit(formula, true, false)
 }
 
 /// The lasso TLC's replay gives for the violation `out` of check `c` over the graph of views

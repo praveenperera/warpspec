@@ -272,7 +272,7 @@ fn each_family_raises_the_error_tlc_raises() {
         );
         match r {
             Ok(Report {
-                verdict: Verdict::Assumption { message },
+                verdict: Verdict::Assumption { message, .. },
                 ..
             }) => assert!(message.contains(want), "case {case}: {message}"),
             other => panic!("case {case}: expected TLC's error, got {other:?}"),

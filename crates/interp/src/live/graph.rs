@@ -10,7 +10,7 @@
 //! all of the parent's successors pass their safety and deadlock checks, matching TLC
 //! (`ModelChecker.addElement` / `ModelChecker.doNext`). An error in one there is declined, as
 //! the search then asks [`Recorder::step_faults`] which atoms TLC's step raises in for
-//! certain: those give TLC's error, and one only a tableau atom on a new successor raises
+//! certain: those give TLC's error, and a fault behind a false tableau predicate
 //! stays declined. TLC runs the same step on a state whose expansion an error stopped, which
 //! decides whether it replays the state
 //!
@@ -260,35 +260,44 @@ impl<'p> Recorder<'p> {
         tv: &[Value],
         lits: &[u32],
     ) -> Result<bool, ScheduleError> {
+        self.visit_node(lits, &mut |graph, atom| {
+            let b = eval_state_live(&graph.plan.state[atom], m, tv).map_err(ScheduleError::Atom)?;
+            graph.set_state_bit(id, atom, b)?;
+            Ok(b)
+        })
+    }
+
+    /// TLC stops at the first false predicate, including inside a compound literal
+    fn visit_node<E>(
+        &mut self,
+        lits: &[u32],
+        eval: &mut impl FnMut(&mut Self, usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         for &lit in lits {
-            if !self.eval_schedule_lit(m, id, tv, lit)? {
+            if !self.eval_schedule_lit(lit, eval)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn eval_schedule_lit(
+    fn eval_schedule_lit<E>(
         &mut self,
-        m: &Machine<'p>,
-        id: u32,
-        tv: &[Value],
         lit: u32,
-    ) -> Result<bool, ScheduleError> {
+        eval: &mut impl FnMut(&mut Self, usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         let atom = (lit >> 1) as usize;
         let pos = lit & 1 != 0;
         let first_compound = self.plan.schedule.first_compound;
         let val = if atom < first_compound {
-            let b = eval_state_live(&self.plan.state[atom], m, tv).map_err(ScheduleError::Atom)?;
-            self.set_state_bit(id, atom, b)?;
-            b
+            eval(self, atom)?
         } else {
             let c = self.plan.schedule.compounds[atom - first_compound];
-            let lhs = self.eval_schedule_lit(m, id, tv, c.parts[0])?;
+            let lhs = self.eval_schedule_lit(c.parts[0], eval)?;
             if c.and {
-                lhs && self.eval_schedule_lit(m, id, tv, c.parts[1])?
+                lhs && self.eval_schedule_lit(c.parts[1], eval)?
             } else {
-                lhs || self.eval_schedule_lit(m, id, tv, c.parts[1])?
+                lhs || self.eval_schedule_lit(c.parts[1], eval)?
             }
         };
         Ok(val == pos)
@@ -1355,25 +1364,25 @@ impl<'p> Recorder<'p> {
     /// under a VIEW, where TLC reads it on each successor Next generated, which may differ
     /// from the state its view stands for
     pub fn step_faults(
-        &self,
+        &mut self,
         m: &Machine<'p>,
         s: &List<Value>,
         steps: &[List<Value>],
         fresh: &[List<Value>],
+        after_stop: bool,
     ) -> StepFaults {
         let mut out = StepFaults::default();
-        let saved = self
-            .use_tlc_schedule()
-            .then(|| (m.prints.borrow().len(), m.regs.borrow().clone()));
+        let scheduled = self.use_tlc_schedule();
+        let saved = scheduled.then(|| (m.prints.borrow().len(), m.regs.borrow().clone()));
         let eval_st = |a: &Atom<'p>, st: &[Value]| {
-            if self.use_tlc_schedule() {
+            if scheduled {
                 state_atom(m, a, st)
             } else {
                 state_atom_raw(m, a, st)
             }
         };
         let eval_sp = |a: &Atom<'p>, from: &[Value], to: &[Value]| {
-            if self.use_tlc_schedule() {
+            if scheduled {
                 step_atom(m, a, from, to)
             } else {
                 step_atom_raw(m, a, from, to)
@@ -1410,11 +1419,30 @@ impl<'p> Recorder<'p> {
             }
         }
         let tableau_on = if self.view { steps } else { fresh };
-        for t in tableau_on {
-            for &k in &self.plan.tableau_atoms {
-                let a = &self.plan.state[k];
-                if let Err(f) = eval_st(a, t) {
-                    out.conditional.push((a.label.clone(), f));
+        if !after_stop {
+            // on a completed expansion TLC checks every node on every target, but
+            // it can skip a later literal even when the eager graph builder read it
+            for si in 0..self.plan.schedule.solutions.len() {
+                for ni in 0..self.plan.schedule.solutions[si].nodes.len() {
+                    let lits = self.plan.schedule.solutions[si].nodes[ni].clone();
+                    for t in tableau_on {
+                        if let Err(fault) = self.visit_node(&lits, &mut |g, k| {
+                            let a = &g.plan.state[k];
+                            eval_st(a, t).map_err(|f| (a.label.clone(), f))
+                        }) {
+                            out.certain.push(fault);
+                        }
+                    }
+                }
+            }
+        } else {
+            // a stopped expansion has only the partial successor set for replay
+            for t in tableau_on {
+                for &k in &self.plan.tableau_atoms {
+                    let a = &self.plan.state[k];
+                    if let Err(f) = eval_st(a, t) {
+                        out.conditional.push((a.label.clone(), f));
+                    }
                 }
             }
         }

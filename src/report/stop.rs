@@ -40,15 +40,55 @@ pub(super) fn show(
     startup: Vec<Vec<String>>,
     post: Option<Value>,
 ) -> ExitCode {
+    shown(output, stop, startup, &[], post)
+}
+
+/// [`show`], once startup printed `startup` and warned of the constant-level INVARIANTs
+/// `warned`, which TLC's message stream shows before a stop on the cfg
+fn shown(
+    output: &Output,
+    stop: Stop,
+    startup: Vec<Vec<String>>,
+    warned: &[String],
+    post: Option<Value>,
+) -> ExitCode {
     let message = stop.message().to_owned();
     let (mut kind, mut reason, prints) = match stop {
+        Stop::Startup {
+            stop,
+            prints,
+            warned,
+        } => return shown(output, *stop, prints, &warned, post),
         Stop::UnsupportedAfterStartup { startup, .. } => {
             (StopKind::Runner, Some("unsupported"), startup)
         }
         Stop::Unsupported(_) => (StopKind::Runner, Some("unsupported"), startup),
         Stop::MaybeEval(_) => (StopKind::Runner, Some("unsettled"), startup),
         Stop::Spec(_) => (StopKind::Spec, None, startup),
-        Stop::Config(_) => (StopKind::Config, None, startup),
+        Stop::ConstantCheck { .. } => {
+            if let Some(tlc) = &output.tlc {
+                return tlc.configuration(2230, &message, &startup, warned);
+            }
+            (StopKind::Config, None, startup)
+        }
+        Stop::MissingNext => {
+            if let Some(tlc) = &output.tlc {
+                return tlc.configuration(2232, &message, &startup, warned);
+            }
+            (StopKind::Config, None, startup)
+        }
+        Stop::ConfigFile(kind, _) => {
+            if let Some(tlc) = &output.tlc {
+                return tlc.config_error(kind, &message);
+            }
+            (StopKind::Config, None, startup)
+        }
+        Stop::Config(_) => {
+            if let Some(tlc) = &output.tlc {
+                return tlc.configuration(5002, &message, &startup, warned);
+            }
+            (StopKind::Config, None, startup)
+        }
         Stop::TableFull(p) => (StopKind::Capacity, None, p.prints),
         Stop::Memory(_) | Stop::Limit(_) => (StopKind::Capacity, None, startup),
     };
@@ -82,6 +122,9 @@ fn publish(
     prints: &[Vec<String>],
     evidence: Evidence,
 ) -> ExitCode {
+    if let Some(tlc) = &output.tlc {
+        return tlc.stop(kind, message, prints);
+    }
     if output.json {
         let mut out = output.envelope("stopped", kind.exit_code(), prints);
         out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":hint});
@@ -208,7 +251,7 @@ pub(crate) fn overflow(
 impl Overflow {
     pub(super) fn publish(self, output: &Output, startup: Vec<Vec<String>>) -> ExitCode {
         let message = format!("Encoding overflow evaluating invariant {}", self.name);
-        if !output.json && !output.no_trace {
+        if output.tlc.is_none() && !output.json && !output.no_trace {
             for p in startup {
                 println!("{}", warpspec_interp::print_text(&p));
             }

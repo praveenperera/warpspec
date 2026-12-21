@@ -39,6 +39,7 @@ mod check;
 mod config;
 mod conform;
 mod diag;
+mod diagnostic;
 mod early;
 mod error;
 mod eval;
@@ -73,10 +74,10 @@ pub use capability::{
     Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant,
 };
 pub use check::{
-    Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
-    Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress,
-    PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry,
-    Verdict,
+    Cancel, CheckError, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep,
+    InitTotals, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause, Outdegree,
+    POSSIBLE_REGISTER, PossibleRegisters, PrintGroups, Printed, Progress, PropertyKind, Pruner,
+    RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -84,12 +85,14 @@ pub use diag::{
     ActionCoverage, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport, DumpFormat,
     DumpOption, DumpReport,
 };
+pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
 pub use eval::Draws;
 pub use finalize::{
     AliasedTrace, DisplayRow, Finalized, FinalizerDef, FoldEvidence, PostconditionHeld,
     PostconditionOutcome, Postconditions, Transcript, WitnessOutcome,
 };
 pub use java::{EffectObserver, PendingWrites, StartupWrite};
+pub use load::SpecLoc;
 pub use load::{
     AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, FingerprintSource, Options,
     SymmetryLiveness,
@@ -166,7 +169,7 @@ pub enum ProbeFailure {
 #[derive(Debug)]
 pub enum ProbeAnswer {
     /// Startup settled the spec without searching
-    Settled(StartupReport),
+    Settled(Box<StartupReport>),
     /// The run completed search and finalization
     Finished(Box<FinalReport>),
 }
@@ -186,7 +189,7 @@ pub fn probe(
         limits: config.limits,
     };
     let result = startup(spec, cfg, config, |outcome| match outcome {
-        StartupOutcome::Settled(report) => Ok(ProbeAnswer::Settled(report)),
+        StartupOutcome::Settled(report) => Ok(ProbeAnswer::Settled(Box::new(report))),
         StartupOutcome::Ready(ready) => {
             let (run, exit) = ready.search()?;
             Ok(ProbeAnswer::Finished(Box::new(run.finish(exit)?)))
