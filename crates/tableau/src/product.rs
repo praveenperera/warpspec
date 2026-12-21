@@ -4,41 +4,15 @@
 use crate::tlc_schedule::Fair;
 use std::ops::Range;
 
-/// Selects the first completed component for VIEW and simulation, or searches
-/// all components. A second VIEW pass collects components relative to the first
-pub enum Search<T> {
-    /// Stop at the first accepting component in completion order
-    First,
-    /// Find all accepting nodes
-    All,
-    /// Collect all components and record reachability to the selected one
-    Compare(T),
-}
-impl<T> Search<T> {
-    /// Initial search for a check
-    pub fn check(view: bool, simulation: bool) -> Self {
-        if view || simulation {
-            Self::First
-        } else {
-            Self::All
-        }
-    }
-    /// Search order and optional reachability target
-    pub fn split(self) -> (Order, Option<T>) {
-        match self {
-            Self::First => (Order::First, None),
-            Self::All => (Order::All, None),
-            Self::Compare(target) => (Order::All, Some(target)),
-        }
-    }
-}
-
-/// Order in which to process strong fairness subcomponents
+/// Selects the first accepting component the search completes, from the initial pairs in
+/// order along each state's edges in the engine's order, or every one. TLC follows a
+/// state's successors in its fingerprint table's order instead, so where several fair
+/// accepting components exist the one selected is any of them, each a valid counterexample
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Order {
-    /// Search a pruned component before its predecessors
+    /// Stop at the first, searching a pruned component before its predecessors
     First,
-    /// Queue pruned components for later
+    /// Collect every one, queueing pruned components for later
     All,
 }
 impl Order {
@@ -68,19 +42,6 @@ pub fn competing(
         }
         None
     })
-}
-
-/// Reachability evidence used to test whether TLC can choose a different component
-pub enum Relation {
-    /// Result of the search towards the selected component
-    ReachesFirst(bool),
-    /// A node reached by the search from the selected component
-    FromFirst,
-}
-/// A different accepting component can finish first if it cannot reach the
-/// selected component or the selected component can reach it
-pub fn competes(accepting: bool, selected: bool, relation: Relation) -> bool {
-    accepting && !selected && !matches!(relation, Relation::ReachesFirst(true))
 }
 
 /// Exclusive bound that leaves the top index bit for component search
@@ -628,9 +589,6 @@ mod tests {
         assert!(row.expandable(0, || false));
         assert!(!row.expandable(1, || false));
         assert!(row.expandable(1, || true));
-        assert!(competes(true, false, Relation::FromFirst));
-        assert!(!competes(true, false, Relation::ReachesFirst(true)));
-        assert!(competes(true, false, Relation::ReachesFirst(false)));
     }
 
     #[test]

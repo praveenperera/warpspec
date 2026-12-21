@@ -1492,12 +1492,14 @@ Small == x < 3
     }
 }
 
-/// TLC stops both recovery walks at the Assert, before the fourth print
+/// TLC stops both recovery walks at the Assert, before the fourth print. Each case lists what
+/// TLC prints, then what the check prints: TLC prints again as it expands the stopped state to
+/// rebuild the call stack, which is diagnostic, so the check prints each of those once
 #[test]
 fn recovery_never_prints_past_a_raised_slot() {
     // TLC builds the whole action before a diagnostic check, but rebuilds
     // even an incomplete last state without a diagnostic check
-    for (body, cfg, exit, expected, generated) in [
+    for (body, cfg, exit, tlc, published, generated) in [
         (
             r#"VARIABLE x
 Next == x = 0 /\ x' \in {1, 2, 3} /\ PrintT(<<"n", x'>>)
@@ -1506,6 +1508,7 @@ Init == x = 0"#,
             "CONSTRAINT Con",
             14,
             "con0 n1 con1 n2 con2 n1 n2 n3 n1 n2 n3 con1 con2",
+            "con0 n1 con1 n2 con2 n1 n2 n3",
             3,
         ),
         (
@@ -1515,6 +1518,7 @@ Next == x = 0 /\ \E i \in {x + 1, x + 2} : x' = 10 \div (2 - i)
 Con == PrintT(<<"con", x>>)"#,
             "CONSTRAINT Con",
             255,
+            "con0 con10",
             "con0 con10",
             2,
         ),
@@ -1527,6 +1531,7 @@ Next == A \/ B"#,
             "",
             75,
             "a b a b",
+            "a b a b",
             3,
         ),
     ] {
@@ -1535,19 +1540,21 @@ Next == A \/ B"#,
             format!("---- MODULE DiagnosticOrder ----\nEXTENDS Naturals, TLC\n{body}\n====\n");
         let cfg = format!("INIT Init\nNEXT Next\n{cfg}\n");
         let (p, c) = write_spec(dir.path(), "DiagnosticOrder", &module, &cfg);
-        let prints = expected
-            .split_whitespace()
-            .map(|s| match s.find(|c: char| c.is_ascii_digit()) {
-                Some(i) => format!(r#"<<"{}", {}>>"#, &s[..i], &s[i..]),
-                None => format!(r#""{s}""#),
-            })
-            .collect::<Vec<_>>();
+        let lines = |text: &str| {
+            text.split_whitespace()
+                .map(|s| match s.find(|c: char| c.is_ascii_digit()) {
+                    Some(i) => format!(r#"<<"{}", {}>>"#, &s[..i], &s[i..]),
+                    None => format!(r#""{s}""#),
+                })
+                .collect::<Vec<_>>()
+        };
+        let (tlc, prints) = (lines(tlc), lines(published));
         if let Some(text) = java_tlc(dir.path(), "DiagnosticOrder", false, exit) {
             assert_eq!(
                 text.lines()
                     .filter(|l| l.starts_with("<<") || matches!(*l, "\"a\"" | "\"b\""))
                     .collect::<Vec<_>>(),
-                prints,
+                tlc,
                 "{text}"
             );
         }

@@ -4,23 +4,26 @@
 //! state, the stuttering step to itself included, in the order of their targets. Successors a
 //! CONSTRAINT or ACTION_CONSTRAINT prunes are not in it
 //!
-//! An initial state's tableau atoms are evaluated when it is kept (`LiveCheck.addInitState`),
-//! and a parent's outgoing step atoms, source-state atoms (`OrderOfSolution.checkState` and
-//! fairness `ENABLED`), and newly kept successors' tableau atoms (`TableauLiveChecker`) once
-//! all of the parent's successors pass their safety and deadlock checks, matching TLC
-//! (`ModelChecker.addElement` / `ModelChecker.doNext`). An error in one there is declined, as
-//! the search then asks [`Recorder::step_faults`] which atoms TLC's step raises in for
-//! certain: those give TLC's error, and a fault behind a false tableau predicate
-//! stays declined. TLC runs the same step on a state whose expansion an error stopped, which
-//! decides whether it replays the state
+//! The search runs TLC's liveness step (`LiveCheck`) beside it, solution by solution in
+//! `TableauLiveChecker`'s order: the initial particles on each initial state
+//! (`addInitState`), and once all of a state's successors pass their safety and deadlock
+//! checks (`ModelChecker.doNext`), the solution's action checks on each step, its state
+//! checks on the state, every particle on every successor, then the steps of TLC's tableau
+//! graph ([`TlcGraph`]), which expands again each new pair of an already expanded state:
+//! its checks, its particle's successors, and Next with the CONSTRAINT, ACTION_CONSTRAINT and
+//! VIEW, adding nothing to the search's counts. TLC also runs this step after an error
+//! stopped expansion to decide whether to replay the state. Each evaluation runs once, with
+//! the run's effects, and a row whose order TLC's fingerprints decide commits only where
+//! [`order`](super::order) proves every order gives the same result
 //!
 //! Under a VIEW a node stands for every state of its view, the first the search kept, and a
 //! step to a state of a view already kept is an edge to that view's node. TLC keeps an edge
 //! per successor there, so the graph does too: each step's atoms are read on the successor
 //! Next generated, as are the state atoms a tableau reads, which TLC tests on each successor
-//! rather than on the state its view stands for, and only an edge repeating an earlier one's
-//! atoms to the same node (and, where a tableau reads them, its successor) is dropped
+//! rather than on the state its view stands for, and only a step repeating an earlier one's
+//! concrete successor is dropped
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::action::{Label, witnesses_changed};
@@ -31,36 +34,164 @@ use crate::memory::BudgetedVec;
 use crate::value::{self, Value};
 use warpspec_sema::hir::Expr;
 
-use warpspec_tableau::SafetyTracker;
+use warpspec_tableau::gba::Untested;
+use warpspec_tableau::tlc_graph::{Expand, TlcGraph};
+use warpspec_tableau::tlc_schedule::Solution;
 
-use super::formula::{ActionCheck, Atom, AtomKind, Plan};
+use super::formula::{Atom, AtomKind, Plan};
+use super::order::{OrderRefusal, Row, commit};
 
-/// Outcome failure of [`Recorder::expanded_schedule`]: an atom evaluation fault that
-/// `liveness_failed` should classify via `step_faults`, or an interpreter refusal that stops
-/// directly (such as a time-varying atom or fingerprint-order-dependent effects)
-pub(crate) enum ScheduleError {
-    Atom(Fault),
+/// How TLC's liveness step on one state ended: every check complete, the safety-temporal
+/// violation a solution met, or the first atom that raised
+#[derive(Debug)]
+pub(crate) enum Expansion {
+    Complete,
+    SafetyHit { property: String, trace: Vec<u32> },
+    AtomFault { atom: String, fault: AtomFault },
+}
+
+/// What TLC's revisit of an expanded state asks of the search: Next on it again, and the kept
+/// state each successor is
+pub(crate) trait Regenerate<'p> {
+    /// How many actions Next splits into (`Tool.getActions`)
+    fn actions(&mut self) -> R<usize>;
+    /// Every successor action `action` gives from `s`, the state at depth `level`, each with
+    /// the action that gives it, generated before any is checked (`Tool.getNextStates`)
+    fn next_states(
+        &mut self,
+        action: usize,
+        s: &[Value],
+        level: u64,
+    ) -> R<Vec<(List<Value>, Label)>>;
+    /// The kept state successor `t` of `s`, at depth `level`, is, where the CONSTRAINT and the
+    /// ACTION_CONSTRAINT keep it (`isInModel`, `isInActions`, then its fingerprint)
+    fn kept(&mut self, s: &[Value], t: &List<Value>, level: u64) -> R<Option<u32>>;
+}
+
+/// A search that never revisits a state, for a graph with no tableau to step through
+pub(crate) struct NoRevisits;
+
+impl<'p> Regenerate<'p> for NoRevisits {
+    fn actions(&mut self) -> R<usize> {
+        Err(no_revisit())
+    }
+    fn next_states(&mut self, _: usize, _: &[Value], _: u64) -> R<Vec<(List<Value>, Label)>> {
+        Err(no_revisit())
+    }
+    fn kept(&mut self, _: &[Value], _: &List<Value>, _: u64) -> R<Option<u32>> {
+        Err(no_revisit())
+    }
+}
+
+fn no_revisit() -> Fault {
+    Fault::unsupported("TLC's liveness revisit of an expanded state outside the search")
+}
+
+/// Why an evaluation of TLC's liveness step stopped
+enum Stop {
+    /// An atom raised an error TLC reports
+    Atom(String, AtomFault),
     Refuse(Fault),
 }
 
-impl From<Fault> for ScheduleError {
+impl From<Fault> for Stop {
     fn from(f: Fault) -> Self {
         Self::Refuse(f)
+    }
+}
+
+impl Stop {
+    fn at(atom: &Atom<'_>, fault: AtomFault) -> Self {
+        if fault.fault().is_tlc_error() {
+            Self::Atom(atom.label.clone(), fault)
+        } else {
+            Self::Refuse(fault.fault().clone())
+        }
+    }
+
+    /// Whether two units raised the same error, so either order reports it
+    fn agrees(&self, other: &Self) -> bool {
+        match (self, other) {
+            // the diagnostic can name a different operand on each successor
+            (Self::Atom(a, left), Self::Atom(b, right)) => {
+                a == b
+                    && left.fault().class() == right.fault().class()
+                    && matches!(
+                        (left, right),
+                        (AtomFault::Raised(_), AtomFault::Raised(_))
+                            | (AtomFault::AfterEval(_), AtomFault::AfterEval(_))
+                    )
+            }
+            (Self::Atom(..), Self::Refuse(_))
+            | (Self::Refuse(_), Self::Atom(..))
+            | (Self::Refuse(_), Self::Refuse(_)) => false,
+        }
+    }
+}
+
+/// A state as TLC's liveness step evaluates it: its values and its level
+#[derive(Clone)]
+struct Visit {
+    values: List<Value>,
+    level: u64,
+}
+
+struct EdgeRows {
+    width: usize,
+    values: BudgetedVec<u64>,
+    seen: BudgetedVec<u64>,
+}
+
+impl EdgeRows {
+    fn new(m: &Machine<'_>, edges: usize, width: usize) -> R<Self> {
+        let allocate = || {
+            let mut bits = BudgetedVec::new();
+            bits.resize(edges.saturating_mul(width), 0, Some(&m.memory), || {
+                "liveness edge rows".into()
+            })?;
+            Ok::<_, Fault>(bits)
+        };
+        Ok(Self {
+            width,
+            values: allocate()?,
+            seen: allocate()?,
+        })
+    }
+
+    fn row(&self, edge: usize) -> &[u64] {
+        &self.values[edge * self.width..(edge + 1) * self.width]
+    }
+
+    /// Which of edge `edge`'s atoms were evaluated, word for word with [`Self::row`]
+    fn tested(&self, edge: usize) -> &[u64] {
+        &self.seen[edge * self.width..(edge + 1) * self.width]
+    }
+
+    fn record(&mut self, edge: usize, offset: usize, k: usize, label: &str, value: bool) -> R<()> {
+        let start = edge * self.width + offset;
+        StateRow {
+            values: &mut self.values[start..],
+            seen: &mut self.seen[start..],
+        }
+        .record(k, label, value)
     }
 }
 
 /// The graph as far as the search has gone, and the checks it is for
 pub(crate) struct Recorder<'p> {
     pub plan: Plan<'p>,
+    /// The numbered registers the search reaches only as counters, whose bumps commute in a
+    /// row ([`crate::uses::Registers::counters`])
+    counters: Vec<i64>,
     pub states: BudgetedVec<List<Value>>,
     /// The initial states, in the order the search kept them
     pub init: BudgetedVec<u32>,
     /// Each state's atom bits, `sw` words a state
     pub sbits: BudgetedVec<u64>,
-    /// Which `(state, atom)` bits have already been evaluated under `use_tlc_schedule()`, so a
-    /// later evaluation returning a different truth value is refused rather than overwriting
-    /// an earlier result (empty when `!use_tlc_schedule()`)
-    sbits_set: BudgetedVec<u64>,
+    /// A false predicate and an untested predicate must remain distinct on every graph
+    pub(super) sbits_set: BudgetedVec<u64>,
+    /// The first untested atom [`Self::state_bit`] read, which refuses the whole read
+    untested: Cell<Option<Untested>>,
     pub sw: usize,
     /// State `s`'s edges are `dst[off[s]..off[s + 1]]`, each with `ew` words of step atom bits
     /// and the action of the first step Next generated along it
@@ -74,21 +205,213 @@ pub(crate) struct Recorder<'p> {
     /// Under a VIEW with a tableau reading a state atom, `dw` words per edge of the atoms of
     /// [`Plan::tableau_atoms`] on the successor the step reached; else 0 and empty
     pub dbits: BudgetedVec<u64>,
+    /// Which of `dbits` the step evaluated, so an untested atom never reads as false
+    pub(super) dbits_set: BudgetedVec<u64>,
     pub dw: usize,
     /// Under a VIEW, whether each edge's step reached the state its target stands for rather
     /// than another of its view; else empty
     pub own: BudgetedVec<bool>,
-    /// The successors of the state being expanded so far, with their actions and, under a
-    /// VIEW, the state each reached
+    /// Outgoing steps, with the concrete target under VIEW or when its representation
+    /// differs from the stored state's
     pending: BudgetedVec<(u32, Option<Label>, Option<List<Value>>)>,
-    /// Mid-BFS safety-temporal trackers parallel to `plan.checks` (`Some` when `fair` is empty
-    /// and `check.tableau.safety_sink.is_some()`), matching TLC's `LiveCheck.TableauLiveChecker`
-    safety: Vec<Option<SafetyTracker>>,
-    has_safety: bool,
+    /// TLC's tableau graph of each solution of the plan's schedule, in its order
+    tlc: Vec<TlcGraph>,
 }
 
+/// Truth values already read for one state, with repeated reads checked during replay
+struct StateRow<'a> {
+    values: &'a mut [u64],
+    seen: &'a mut [u64],
+}
+
+impl<'a> StateRow<'a> {
+    fn new(id: u32, width: usize, values: &'a mut [u64], seen: &'a mut [u64]) -> Self {
+        let start = id as usize * width;
+        let row = start..start + width;
+        Self {
+            values: &mut values[row.clone()],
+            seen: &mut seen[row],
+        }
+    }
+
+    fn record(&mut self, atom: usize, label: &str, value: bool) -> R<()> {
+        let word = atom / 64;
+        let mask = 1u64 << (atom % 64);
+        if self.seen[word] & mask != 0 && (self.values[word] & mask != 0) != value {
+            return Err(Fault::unsupported(format!(
+                "liveness atom {label} changed value on the same state across evaluations"
+            )));
+        }
+        self.seen[word] |= mask;
+        if value {
+            self.values[word] |= mask;
+        }
+        Ok(())
+    }
+}
+
+/// Edges of completed expansions and the row still being evaluated, both sorted by target
+struct RevisitEdges<'a> {
+    off: &'a [usize],
+    dst: &'a [u32],
+    bits: &'a [u64],
+    width: usize,
+    succs: &'a [(u32, Visit)],
+    rows: &'a EdgeRows,
+}
+
+impl RevisitEdges<'_> {
+    fn check(&self, from: u32, to: u32, k: usize, label: &str, value: bool) -> R<()> {
+        let start = self.off[from as usize];
+        let agrees = |bits: &[u64]| (bits[k / 64] >> (k % 64) & 1 != 0) == value;
+        let matches = if let Some(&end) = self.off.get(from as usize + 1) {
+            let targets = &self.dst[start..end];
+            let first = targets.partition_point(|&v| v < to);
+            let last = targets.partition_point(|&v| v <= to);
+            first < last && (first..last).all(|i| agrees(&self.bits[(start + i) * self.width..]))
+        } else {
+            let first = self.succs.partition_point(|(v, _)| *v < to);
+            let last = self.succs.partition_point(|(v, _)| *v <= to);
+            first < last && (first..last).all(|i| agrees(self.rows.row(i)))
+        };
+        if !matches {
+            return Err(Fault::unsupported(format!(
+                "no consistent recorded edge for liveness atom {label} on a revisit"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// What TLC's tableau graph evaluates on a revisit, with the run's effects: atoms on the
+/// states it meets, checked against what the search recorded of their own states, and Next
+/// again through the search
+struct Revisits<'a, 'p> {
+    m: &'a Machine<'p>,
+    plan: &'a Plan<'p>,
+    solution: &'a Solution,
+    edges: Option<RevisitEdges<'a>>,
+    sbits: &'a mut BudgetedVec<u64>,
+    sbits_set: &'a mut BudgetedVec<u64>,
+    sw: usize,
+    regen: &'a mut dyn Regenerate<'p>,
+    row: &'a mut Row,
+    pairs: usize,
+}
+
+impl<'p> Revisits<'_, 'p> {
+    /// State atom `k` on `s`, checked against the shared graph state even under VIEW
+    fn state(&mut self, k: usize, at: u32, s: &Visit) -> Result<bool, Stop> {
+        let atom = &self.plan.state[k];
+        self.m.level.set(s.level);
+        let value = state_atom(self.m, atom, &s.values).map_err(|f| Stop::at(atom, f))?;
+        StateRow::new(at, self.sw, self.sbits, self.sbits_set).record(k, &atom.label, value)?;
+        Ok(value)
+    }
+}
+
+impl<'p> Expand for Revisits<'_, 'p> {
+    type State = Visit;
+    type Err = Stop;
+
+    fn grow(&mut self) -> Result<(), Stop> {
+        self.pairs += 1;
+        let pairs = self.pairs;
+        self.m.memory.admit(PAIR_BYTES, || {
+            format!("TLC's tableau graph of {pairs} pairs")
+        })?;
+        Ok(())
+    }
+
+    fn consistent(&mut self, p: u32, at: u32, s: &Visit) -> Result<bool, Stop> {
+        let (schedule, particle) = (&self.plan.schedule, &self.solution.particles[p as usize]);
+        schedule.consistent(particle, |k| self.state(k, at, s))
+    }
+
+    fn check_state(&mut self, at: u32, s: &Visit) -> Result<(), Stop> {
+        for &k in &self.solution.state {
+            self.state(k as usize, at, s)?;
+        }
+        Ok(())
+    }
+
+    fn check_action(&mut self, from: u32, to: u32, s: &Visit, t: &Visit) -> Result<(), Stop> {
+        let (m, plan) = (self.m, self.plan);
+        let next = (t.level != s.level + 1).then_some(t.level);
+        for check in &self.solution.action_checks {
+            let bit = check.evaluate(
+                |k| self.state(k, from, s),
+                |k| {
+                    let atom = &plan.step[k];
+                    m.with_levels(s.level, next, || step_atom(m, atom, &s.values, &t.values))
+                        .map_err(|f| Stop::at(atom, f))
+                },
+            )?;
+            if let Some((k, value)) = bit {
+                self.edges
+                    .as_ref()
+                    .expect("only expansions revisit edges")
+                    .check(from, to, k, &plan.step[k].label, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn actions(&mut self) -> Result<usize, Stop> {
+        Ok(self.regen.actions()?)
+    }
+
+    fn next_states(&mut self, action: usize, s: &Visit) -> Result<Vec<Visit>, Stop> {
+        let level = s.level + 1;
+        Ok(self
+            .regen
+            .next_states(action, &s.values, s.level)?
+            .into_iter()
+            .map(|(values, _)| Visit { values, level })
+            .collect())
+    }
+
+    fn kept(&mut self, s: &Visit, t: &Visit) -> Result<Option<u32>, Stop> {
+        Ok(self.regen.kept(&s.values, &t.values, t.level)?)
+    }
+
+    fn candidate(&mut self, i: usize) -> Result<(), Stop> {
+        let succs = self
+            .edges
+            .as_ref()
+            .expect("only expansions revisit edges")
+            .succs;
+        let id = succs[i].0;
+        if (i > 0 && succs[i - 1].0 == id) || succs.get(i + 1).is_some_and(|s| s.0 == id) {
+            return Err(OrderRefusal::View.fault().into());
+        }
+        Ok(())
+    }
+
+    fn begin_pair(&mut self, pair: u32, s: &Visit) {
+        self.row.begin_pair(self.m, pair, s.level);
+    }
+
+    fn end_pair(&mut self, pair: u32) {
+        self.row.end_pair(self.m, pair);
+    }
+
+    fn reached(&mut self, pair: u32, s: &Visit, root: bool) -> Result<(), Stop> {
+        Ok(self.row.reached(pair, s.level, root)?)
+    }
+
+    fn enter(&mut self) {
+        self.row.enter(self.m);
+    }
+}
+
+/// What TLC's tableau graph holds for a pair, which the search's memory admits
+const PAIR_BYTES: u64 = 64;
+
 impl<'p> Recorder<'p> {
-    pub fn new(plan: Plan<'p>, view: bool) -> Self {
+    /// The recorder of `plan`'s graph, of views where `view`, whose row proofs take the
+    /// registers `counters` names as counters that commute
+    pub fn new(plan: Plan<'p>, view: bool, counters: Vec<i64>) -> Self {
         let sw = plan.state.len().div_ceil(64).max(1);
         let ew = plan.step.len().div_ceil(64).max(1);
         let dw = if view && !plan.tableau_atoms.is_empty() {
@@ -96,21 +419,14 @@ impl<'p> Recorder<'p> {
         } else {
             0
         };
-        let safety: Vec<Option<SafetyTracker>> = if plan.fair.is_empty() && !view {
-            plan.checks
-                .iter()
-                .map(|c| SafetyTracker::from_tableau(&c.tableau))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let has_safety = safety.iter().any(Option::is_some);
+        let tlc = plan.schedule.solutions.iter().map(TlcGraph::of).collect();
         Recorder {
             plan,
             states: BudgetedVec::new(),
             init: BudgetedVec::new(),
             sbits: BudgetedVec::new(),
             sbits_set: BudgetedVec::new(),
+            untested: Cell::new(None),
             sw,
             off: BudgetedVec::from_vec(vec![0]),
             dst: BudgetedVec::new(),
@@ -119,22 +435,22 @@ impl<'p> Recorder<'p> {
             labels: BudgetedVec::new(),
             view,
             dbits: BudgetedVec::new(),
+            dbits_set: BudgetedVec::new(),
             dw,
             own: BudgetedVec::new(),
             pending: BudgetedVec::new(),
-            safety,
-            has_safety,
+            tlc,
+            counters,
         }
     }
 
+    /// Whether a solution can meet a safety-temporal violation as the search runs
     pub fn has_safety_temporal(&self) -> bool {
-        self.has_safety
-    }
-
-    /// Whether this recorder evaluates liveness atoms using TLC's `OrderOfSolution` schedule
-    /// with effects enabled
-    pub fn use_tlc_schedule(&self) -> bool {
-        self.plan.replay.is_some()
+        self.plan
+            .schedule
+            .solutions
+            .iter()
+            .any(|s| !s.safety_checks.is_empty())
     }
 
     /// TLC evaluates each implied temporal again to name the violated properties
@@ -174,10 +490,20 @@ impl<'p> Recorder<'p> {
         let eval = |x, at| self.on_lasso(m, path, cycle, at, x, atoms);
         Ok(match f {
             Tf::Bool(b) => *b,
-            Tf::State(k, positive) => eval_state_body(m, &atoms.state[*k], state(i))? == *positive,
+            // TLC reads each lasso state at its depth, the first at level 1, and a step's
+            // next state at the depth of the state it steps to, the cycle's first on closing
+            Tf::State(k, positive) => {
+                let level = (i + 1) as u64;
+                m.with_levels(level, None, || {
+                    eval_state_body(m, &atoms.state[*k], state(i))
+                })? == *positive
+            }
             Tf::Step(k, positive) => {
                 let next = if i + 1 == path.len() { cycle } else { i + 1 };
-                eval_step_body(m, &atoms.step[*k], state(i), state(next))? == *positive
+                let levels = ((i + 1) as u64, Some((next + 1) as u64));
+                m.with_levels(levels.0, levels.1, || {
+                    eval_step_body(m, &atoms.step[*k], state(i), state(next))
+                })? == *positive
             }
             Tf::And(xs) | Tf::Or(xs) => {
                 let all = matches!(f, Tf::And(_));
@@ -201,150 +527,11 @@ impl<'p> Recorder<'p> {
         })
     }
 
-    fn set_state_bit(&mut self, id: u32, atom: usize, val: bool) -> Result<(), ScheduleError> {
-        let idx = id as usize * self.sw + atom / 64;
-        let mask = 1u64 << (atom % 64);
-        if self.sbits_set[idx] & mask != 0 {
-            let prev = (self.sbits[idx] & mask) != 0;
-            if prev != val {
-                return Err(ScheduleError::Refuse(Fault::unsupported(format!(
-                    "liveness atom {} changed value on the same state across evaluations, which \
-                     warpspec's state-indexed liveness graph does not represent",
-                    self.plan.state[atom].label
-                ))));
-            }
-        } else {
-            self.sbits_set[idx] |= mask;
-            if val {
-                self.sbits[idx] |= mask;
-            }
-        }
-        Ok(())
-    }
-
-    fn set_step_bit(
-        &mut self,
-        edge_start: usize,
-        ei: usize,
-        atom: usize,
-        val: bool,
-        ebits_set: &mut [u64],
-    ) -> Result<(), ScheduleError> {
-        let local_idx = ei * self.ew + atom / 64;
-        let edge_idx = (edge_start + ei) * self.ew + atom / 64;
-        let mask = 1u64 << (atom % 64);
-        if ebits_set[local_idx] & mask != 0 {
-            let prev = (self.ebits[edge_idx] & mask) != 0;
-            if prev != val {
-                return Err(ScheduleError::Refuse(Fault::unsupported(format!(
-                    "liveness step atom {} changed value on the same edge across evaluations",
-                    self.plan.step[atom].label
-                ))));
-            }
-        } else {
-            ebits_set[local_idx] |= mask;
-            if val {
-                self.ebits[edge_idx] |= mask;
-            }
-        }
-        Ok(())
-    }
-
-    /// Evaluates one tableau particle's state predicates `lits` on state `id` (`tv`) in
-    /// particle order, stopping at the first FALSE literal (`TBGraphNode.isConsistent`),
-    /// recording each evaluated real state atom's truth value in `self.sbits`
-    fn eval_node_lits(
-        &mut self,
-        m: &Machine<'p>,
-        id: u32,
-        tv: &[Value],
-        lits: &[u32],
-    ) -> Result<bool, ScheduleError> {
-        self.visit_node(lits, &mut |graph, atom| {
-            let b = eval_state_live(&graph.plan.state[atom], m, tv).map_err(ScheduleError::Atom)?;
-            graph.set_state_bit(id, atom, b)?;
-            Ok(b)
-        })
-    }
-
-    /// TLC stops at the first false predicate, including inside a compound literal
-    fn visit_node<E>(
-        &mut self,
-        lits: &[u32],
-        eval: &mut impl FnMut(&mut Self, usize) -> Result<bool, E>,
-    ) -> Result<bool, E> {
-        for &lit in lits {
-            if !self.eval_schedule_lit(lit, eval)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn eval_schedule_lit<E>(
-        &mut self,
-        lit: u32,
-        eval: &mut impl FnMut(&mut Self, usize) -> Result<bool, E>,
-    ) -> Result<bool, E> {
-        let atom = (lit >> 1) as usize;
-        let pos = lit & 1 != 0;
-        let first_compound = self.plan.schedule.first_compound;
-        let val = if atom < first_compound {
-            eval(self, atom)?
-        } else {
-            let c = self.plan.schedule.compounds[atom - first_compound];
-            let lhs = self.eval_schedule_lit(c.parts[0], eval)?;
-            if c.and {
-                lhs && self.eval_schedule_lit(c.parts[1], eval)?
-            } else {
-                lhs || self.eval_schedule_lit(c.parts[1], eval)?
-            }
-        };
-        Ok(val == pos)
-    }
-
-    /// Runs `sol_idx`'s `action_checks` on edge `edge_start + ei`
-    fn run_action_checks_on_edge(
-        &mut self,
-        m: &Machine<'p>,
-        sol_idx: usize,
-        from: u32,
-        s0: &[Value],
-        (edge_start, ei): (usize, usize),
-        ebits_set: &mut [u64],
-    ) -> Result<(), ScheduleError> {
-        let e = edge_start + ei;
-        let t = self.dst[e];
-        let tv = self.states[t as usize].clone();
-        let n_act = self.plan.schedule.solutions[sol_idx].action_checks.len();
-        for ai in 0..n_act {
-            let ac = self.plan.schedule.solutions[sol_idx].action_checks[ai];
-            match ac {
-                ActionCheck::State(k) => {
-                    let b =
-                        eval_state_live(&self.plan.state[k], m, s0).map_err(ScheduleError::Atom)?;
-                    self.set_state_bit(from, k, b)?;
-                }
-                ActionCheck::Step(k) => {
-                    let b = eval_step_live(&self.plan.step[k], m, s0, &tv)
-                        .map_err(ScheduleError::Atom)?;
-                    self.set_step_bit(edge_start, ei, k, b, ebits_set)?;
-                }
-                ActionCheck::Wf { enabled, step } => {
-                    let en = eval_state_live(&self.plan.state[enabled], m, s0)
-                        .map_err(ScheduleError::Atom)?;
-                    self.set_state_bit(from, enabled, en)?;
-                    if en {
-                        let st = eval_step_live(&self.plan.step[step], m, s0, &tv)
-                            .map_err(ScheduleError::Atom)?;
-                        self.set_step_bit(edge_start, ei, step, st, ebits_set)?;
-                    } else {
-                        self.set_step_bit(edge_start, ei, step, false, ebits_set)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+    fn target(&self, ei: usize) -> &List<Value> {
+        let (id, _, reached) = &self.pending[ei];
+        reached
+            .as_ref()
+            .unwrap_or_else(|| &self.states[*id as usize])
     }
 
     /// Admits and fallibly reserves room across the recorder's budgeted vectors for `states`
@@ -355,16 +542,13 @@ impl<'p> Recorder<'p> {
             .projected_growth(states)
             .saturating_add(self.init.projected_growth(states))
             .saturating_add(self.sbits.projected_growth(states * self.sw))
-            .saturating_add(if self.use_tlc_schedule() {
-                self.sbits_set.projected_growth(states * self.sw)
-            } else {
-                0
-            })
+            .saturating_add(self.sbits_set.projected_growth(states * self.sw))
             .saturating_add(self.off.projected_growth(states))
             .saturating_add(self.dst.projected_growth(edges))
             .saturating_add(self.ebits.projected_growth(edges * self.ew))
             .saturating_add(self.labels.projected_growth(edges))
             .saturating_add(self.dbits.projected_growth(edges * self.dw))
+            .saturating_add(self.dbits_set.projected_growth(edges * self.dw))
             .saturating_add(if self.view {
                 self.own.projected_growth(edges)
             } else {
@@ -382,11 +566,10 @@ impl<'p> Recorder<'p> {
                 .sbits
                 .try_reserve_admitted(states * self.sw, gate)
                 .is_err()
-            || (self.use_tlc_schedule()
-                && self
-                    .sbits_set
-                    .try_reserve_admitted(states * self.sw, gate)
-                    .is_err())
+            || self
+                .sbits_set
+                .try_reserve_admitted(states * self.sw, gate)
+                .is_err()
             || self.off.try_reserve_admitted(states, gate).is_err()
             || self.dst.try_reserve_admitted(edges, gate).is_err()
             || self
@@ -396,6 +579,10 @@ impl<'p> Recorder<'p> {
             || self.labels.try_reserve_admitted(edges, gate).is_err()
             || self
                 .dbits
+                .try_reserve_admitted(edges * self.dw, gate)
+                .is_err()
+            || self
+                .dbits_set
                 .try_reserve_admitted(edges * self.dw, gate)
                 .is_err()
             || (self.view && self.own.try_reserve_admitted(edges, gate).is_err())
@@ -460,28 +647,15 @@ impl<'p> Recorder<'p> {
         self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
             format!("the liveness graph of {} states", self.states.len())
         })?;
-        if self.use_tlc_schedule() {
-            self.sbits_set
-                .resize(at + self.sw, 0, Some(&m.memory), || {
-                    format!("the liveness graph of {} states", self.states.len())
-                })?;
-        }
+        self.sbits_set
+            .resize(at + self.sw, 0, Some(&m.memory), || {
+                format!("the liveness graph of {} states", self.states.len())
+            })?;
         Ok(())
     }
 
-    /// ORs precomputed atom bits into state `id`'s `sbits` slot.
-    pub fn or_state_bits(&mut self, id: u32, bits: &[u64]) {
-        debug_assert_eq!(bits.len(), self.sw);
-        let at = id as usize * self.sw;
-        for (i, &w) in bits.iter().enumerate() {
-            self.sbits[at + i] |= w;
-        }
-    }
-
-    /// Records initial state `id`, evaluates its tableau atoms (`LiveCheck.addInitState`),
-    /// and initializes any safety-temporal trackers. Returns `Some((atom, fault))` when a
-    /// tableau initial-node state predicate raises a TLC error that `addInitState` is certain
-    /// to reach regardless of literal order; refuses conditional errors behind false literals.
+    /// `LiveCheck.addInitState` on initial state `id`: each solution's initial particles in
+    /// order, stopping at the first predicate that raises
     pub fn init_state(
         &mut self,
         m: &Machine<'p>,
@@ -489,437 +663,354 @@ impl<'p> Recorder<'p> {
         t: &List<Value>,
     ) -> R<Option<(String, AtomFault)>> {
         self.admit_state(m, id, t, true)?;
-        if self.use_tlc_schedule() {
-            let prev_level = m.level.replace(1);
-            let n_sols = self.plan.schedule.solutions.len();
-            let mut res = Ok(());
-            'sols: for si in 0..n_sols {
-                let n_init = self.plan.schedule.solutions[si].raw_init_nodes;
-                for ni in 0..n_init {
-                    let lits = self.plan.schedule.solutions[si].raw_nodes[ni].clone();
-                    if let Err(e) = self.eval_node_lits(m, id, t, &lits) {
-                        res = Err(match e {
-                            ScheduleError::Atom(f) | ScheduleError::Refuse(f) => f,
-                        });
-                        break 'sols;
-                    }
-                }
-            }
-            m.level.set(prev_level);
-            res?;
-            let sw = self.sw;
-            let sbits = &self.sbits;
-            for tr in self.safety.iter_mut().flatten() {
-                tr.add_init(id, |a| {
-                    (sbits[id as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
-                });
-            }
-            return Ok(None);
-        }
-        let at = id as usize * self.sw;
-        if self.plan.tableau_atoms.is_empty() {
-            let sw = self.sw;
-            let sbits = &self.sbits;
-            for tr in self.safety.iter_mut().flatten() {
-                tr.add_init(id, |a| {
-                    (sbits[id as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
-                });
-            }
-            return Ok(None);
-        }
-        let mut results: Vec<Option<Result<bool, AtomFault>>> = vec![None; self.plan.state.len()];
-        let mut any_err: Option<(String, AtomFault)> = None;
-        for &k in &self.plan.tableau_atoms {
-            let r = state_atom_raw(m, &self.plan.state[k], t);
-            match &r {
-                Ok(true) => self.sbits[at + k / 64] |= 1 << (k % 64),
-                Ok(false) => {}
-                Err(f) => {
-                    if any_err.is_none() {
-                        any_err = Some((self.plan.state[k].label.clone(), f.clone()));
-                    }
-                }
-            }
-            results[k] = Some(r);
-        }
-        if let Some((first_label, first_err)) = any_err {
-            // Check which erroring atoms TLC's `TableauLiveChecker.addInitState` is certain
-            // to reach: an init node with no false state literal must evaluate every state
-            // literal in it, so any erroring literal on that node is certain.
-            let mut certain: Vec<(usize, &AtomFault)> = Vec::new();
-            for check in &self.plan.checks {
-                for node in &check.tableau.nodes {
-                    if !node.init {
-                        continue;
-                    }
-                    let mut has_false = false;
-                    let mut node_errs = Vec::new();
-                    for &lit in &node.lits {
-                        if (lit & 2) != 0 {
-                            continue;
-                        }
-                        let atom = (lit >> 2) as usize;
-                        let pos = (lit & 1) != 0;
-                        match results.get(atom).and_then(Option::as_ref) {
-                            Some(Ok(val)) if *val != pos => {
-                                has_false = true;
-                                break;
-                            }
-                            Some(Err(f)) => node_errs.push((atom, f)),
-                            _ => {}
-                        }
-                    }
-                    if !has_false {
-                        certain.extend(node_errs);
-                    }
-                }
-            }
-            if certain.is_empty() {
-                return Err(Fault::unsupported(format!(
-                    "an error evaluating the liveness atom {first_label} on an initial state, \
-                     which TLC raises only where its tableau node's literals before it hold: {}",
-                    first_err.fault().message()
-                )));
-            }
-            let (atom0, err0) = certain[0];
-            for &(_, err) in &certain {
-                if err.fault().is_refusal() {
-                    return Err(err.fault().clone());
-                }
-            }
-            let class_of = |f: &Fault| {
-                (
-                    matches!(f, Fault::Sourced(_)),
-                    matches!(f, Fault::Undefined(_)),
-                )
-            };
-            let class0 = class_of(err0.fault());
-            if let Some(&(other, _)) = certain.iter().find(|(_, e)| class_of(e.fault()) != class0) {
-                return Err(Fault::unsupported(format!(
-                    "errors evaluating the liveness atoms {} and {} on an initial state, whose \
-                     TLC replay behavior differs and which may be reached in either order",
-                    self.plan.state[atom0].label, self.plan.state[other].label
-                )));
-            }
-            return Ok(Some((self.plan.state[atom0].label.clone(), err0.clone())));
-        }
-        let sw = self.sw;
-        let sbits = &self.sbits;
-        for tr in self.safety.iter_mut().flatten() {
-            tr.add_init(id, |a| {
-                (sbits[id as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
+        let visit = Visit {
+            values: t.clone(),
+            level: m.level.get(),
+        };
+        let mut row = Row::start(m, &self.counters);
+        let mut result = Ok(());
+        for si in 0..self.tlc.len() {
+            result = self.with_graph(m, si, &mut row, &mut NoRevisits, |x, graph| {
+                graph.add_init(x, id, &visit)
             });
+            if result.is_err() {
+                break;
+            }
         }
-        Ok(None)
+        row.abandon(m);
+        match result {
+            Ok(()) => Ok(None),
+            Err(Stop::Atom(atom, fault)) => Ok(Some((atom, fault))),
+            Err(Stop::Refuse(f)) => Err(f),
+        }
     }
 
-    /// Ends the expansion of `from` following TLC's `LiveCheck.addNextState` schedule
-    /// (`OrderOfSolution[]`) with effects enabled: for each solution, evaluates `checkAction`
-    /// on every deduplicated outgoing edge (stuttering included), then `checkState` on `from`,
-    /// then every tableau node's `isConsistent` on every outgoing target (at `from_level + 1`
-    /// for `Next`-generated edges and `from_level` for pure stuttering, matching TLC's
-    /// `SetOfStates`); refuses when any atom changes truth value on the same state or when
-    /// prints/registers depend on TLC's `SetOfStates` iteration order across multiple targets;
-    /// finally advances any safety-temporal trackers
+    /// Runs `f` on solution `si`'s tableau graph, with what a revisit evaluates
+    fn with_graph<T>(
+        &mut self,
+        m: &Machine<'p>,
+        si: usize,
+        row: &mut Row,
+        regen: &mut dyn Regenerate<'p>,
+        f: impl FnOnce(&mut Revisits<'_, 'p>, &mut TlcGraph) -> Result<T, Stop>,
+    ) -> Result<T, Stop> {
+        let mut x = Revisits {
+            m,
+            plan: &self.plan,
+            solution: &self.plan.schedule.solutions[si],
+            edges: None,
+            sbits: &mut self.sbits,
+            sbits_set: &mut self.sbits_set,
+            sw: self.sw,
+            regen,
+            row,
+            pairs: 0,
+        };
+        f(&mut x, &mut self.tlc[si])
+    }
+
+    /// TLC's liveness step on expanded state `from` at depth `level`, on every successor kept
+    /// so far, even when Next stopped early, with `regen` to run Next again on a revisit
     pub fn expanded_schedule(
         &mut self,
         m: &Machine<'p>,
         from: u32,
-        from_level: u64,
-    ) -> Result<Option<(String, Vec<u32>)>, ScheduleError> {
-        debug_assert!(!self.view);
+        level: u64,
+        regen: &mut dyn Regenerate<'p>,
+    ) -> R<Expansion> {
         debug_assert_eq!(from as usize + 1, self.off.len());
-        let kept_states = self.states.len();
-        let gen_succs = if self.has_safety {
-            let n_pending = self.pending.len();
-            let mut out = Vec::with_capacity(n_pending);
-            for i in 0..n_pending {
-                let to = self.pending[i].0;
-                if !out.contains(&to) {
-                    out.push(to);
-                }
-            }
-            out
-        } else {
-            Vec::new()
-        };
-        self.pending.push((from, None, None), Some(&m.memory), || {
-            format!("the liveness graph of {kept_states} states")
-        })?;
+        self.pending.push(
+            (
+                from,
+                None,
+                self.view.then(|| self.states[from as usize].clone()),
+            ),
+            Some(&m.memory),
+            || "liveness stutter".into(),
+        )?;
         self.pending.sort_by_key_budgeted(
             Some(&m.memory),
-            || format!("the liveness graph of {kept_states} states"),
-            |&(t, ..)| t,
+            || "liveness successors".into(),
+            |e| e.0,
         )?;
-        self.pending.dedup_by_key(|&mut (t, ..)| t);
-        let edge_count = self.pending.len();
-        self.room(m, 1, edge_count)?;
-        let edge_start = self.dst.len();
-        for i in 0..edge_count {
-            let (t, label) = (self.pending[i].0, self.pending[i].1.take());
-            let at = self.ebits.len();
-            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
-                format!("the liveness graph of {} states", self.states.len())
-            })?;
-            self.dst.push_within_capacity(t);
-            self.labels.push_within_capacity(label);
+        if self.view {
+            self.dedup_concrete();
+        } else {
+            self.pending.dedup_by_key(|e| e.0);
         }
+        let mut rows = EdgeRows::new(m, self.pending.len(), self.ew + self.dw)?;
+        let restore = m.level.get();
+        let mut result = Ok(Expansion::Complete);
+        for si in 0..self.tlc.len() {
+            let r = self.run_solution(m, si, from, level, &mut rows, regen);
+            match (&result, r) {
+                (_, Ok(Expansion::Complete)) => {}
+                // TLC reports a safety-temporal violation once the step's other solutions
+                // ran, so their prints and writes come first
+                (Ok(Expansion::Complete), Ok(hit @ Expansion::SafetyHit { .. })) => {
+                    result = Ok(hit);
+                }
+                // TLC reports a later solution's error beside the violation, two errors
+                (Ok(Expansion::SafetyHit { .. }), Ok(_) | Err(_)) => {
+                    result = Err(Fault::unsupported(
+                        "a liveness step that meets a safety-temporal violation and another \
+                         error, both of which TLC reports",
+                    ));
+                    break;
+                }
+                // an atom's error ends the step (`TableauLiveChecker` throws it)
+                (_, r) => {
+                    result = r;
+                    break;
+                }
+            }
+        }
+        m.level.set(restore);
+        self.store_edges(m, &rows)?;
+        result
+    }
 
-        let s0 = self.states[from as usize].clone();
-        let prev_level = m.level.get();
-        let n_sols = self.plan.schedule.solutions.len();
-        let mut ebits_set = vec![0u64; edge_count * self.ew];
-        let mut res: Result<(), ScheduleError> = Ok(());
-        'sols: for si in 0..n_sols {
-            // 1. oos.checkAction on every outgoing step (s0, s1) in nextStates
-            let n_act = self.plan.schedule.solutions[si].action_checks.len();
-            if n_act > 0 {
-                m.level.set(from_level);
-                let prints_before = m.prints.borrow().len();
-                let reg_writes_before = m.reg_writes.get();
-                let cache_before = m.cache.borrow().len();
-                let saved_for_rev = (edge_count == 2).then(|| {
-                    let fr = from as usize * self.sw..(from as usize + 1) * self.sw;
-                    let er = edge_start * self.ew..(edge_start + edge_count) * self.ew;
-                    (
-                        m.regs.borrow().clone(),
-                        self.sbits[fr.clone()].to_vec(),
-                        self.sbits_set[fr].to_vec(),
-                        self.ebits[er].to_vec(),
-                        ebits_set.clone(),
-                    )
-                });
-                let mut printing_edges = 0usize;
-                for ei in 0..edge_count {
-                    let p0 = m.prints.borrow().len();
-                    if let Err(err) = self.run_action_checks_on_edge(
-                        m,
-                        si,
-                        from,
-                        &s0,
-                        (edge_start, ei),
-                        &mut ebits_set,
-                    ) {
-                        res = Err(err);
-                        break 'sols;
-                    }
-                    if m.prints.borrow().len() > p0 {
-                        printing_edges += 1;
-                    }
-                }
-                if edge_count >= 2 {
-                    if m.cache.borrow().len() != cache_before {
-                        res = Err(ScheduleError::Refuse(Fault::unsupported(
-                            "TLCCache in a liveness atom over multiple successors depends on \
-                             TLC's fingerprint-table order",
-                        )));
-                        break 'sols;
-                    }
-                    if m.reg_writes.get() != reg_writes_before {
-                        let Some((regs_before, sb0, sbs0, eb0, ebs0)) = saved_for_rev else {
-                            res = Err(ScheduleError::Refuse(Fault::unsupported(
-                                "liveness register writes across 3 or more successors depend on \
-                                 TLC's fingerprint-table order",
-                            )));
-                            break 'sols;
-                        };
-                        let fr = from as usize * self.sw..(from as usize + 1) * self.sw;
-                        let er = edge_start * self.ew..(edge_start + edge_count) * self.ew;
-                        let fwd_prints = m.prints.borrow()[prints_before..].to_vec();
-                        let fwd_regs = m.regs.borrow().clone();
-                        let fwd_sb = self.sbits[fr.clone()].to_vec();
-                        let fwd_eb = self.ebits[er.clone()].to_vec();
-                        m.prints.borrow_mut().truncate(prints_before);
-                        *m.regs.borrow_mut() = regs_before;
-                        self.sbits[fr.clone()].copy_from_slice(&sb0);
-                        self.sbits_set[fr.clone()].copy_from_slice(&sbs0);
-                        self.ebits[er.clone()].copy_from_slice(&eb0);
-                        ebits_set.copy_from_slice(&ebs0);
-                        for ei in [1usize, 0] {
-                            if let Err(err) = self.run_action_checks_on_edge(
-                                m,
-                                si,
-                                from,
-                                &s0,
-                                (edge_start, ei),
-                                &mut ebits_set,
-                            ) {
-                                res = Err(err);
-                                break 'sols;
-                            }
-                        }
-                        if m.prints.borrow()[prints_before..] != fwd_prints[..]
-                            || *m.regs.borrow() != fwd_regs
-                            || self.sbits[fr] != fwd_sb[..]
-                            || self.ebits[er] != fwd_eb[..]
-                        {
-                            res = Err(ScheduleError::Refuse(Fault::unsupported(
-                                "liveness register writes depend on TLC's fingerprint-table order \
-                                 over multiple successors",
-                            )));
-                            break 'sols;
-                        }
-                    } else if printing_edges > 1
-                        && !m.prints.borrow()[prints_before..]
-                            .windows(2)
-                            .all(|w| w[0] == w[1])
-                    {
-                        res = Err(ScheduleError::Refuse(Fault::unsupported(
-                            "liveness prints depend on TLC's fingerprint-table order over \
-                             multiple successors",
-                        )));
-                        break 'sols;
+    /// One solution of TLC's liveness step on `from`: its action checks on each step, its
+    /// state checks on `from`, every particle on every successor, then the steps of its
+    /// tableau graph with the revisits they reach
+    fn run_solution(
+        &mut self,
+        m: &Machine<'p>,
+        si: usize,
+        from: u32,
+        level: u64,
+        rows: &mut EdgeRows,
+        regen: &mut dyn Regenerate<'p>,
+    ) -> R<Expansion> {
+        let Recorder {
+            plan,
+            states,
+            sbits,
+            sbits_set,
+            sw,
+            ew,
+            dw,
+            view,
+            pending,
+            tlc,
+            ..
+        } = self;
+        let (sw, ew, dw, view) = (*sw, *ew, *dw, *view);
+        let n = pending.len();
+        let solution = &plan.schedule.solutions[si];
+        let source = states[from as usize].clone();
+        let target = |ei: usize| -> List<Value> {
+            let (id, _, reached) = &pending[ei];
+            reached
+                .clone()
+                .unwrap_or_else(|| states[*id as usize].clone())
+        };
+        // the implicit stutter steps to its source itself, so its next state is at the
+        // source's level, where a generated successor, a self-loop too, is one deeper
+        let deeper = |ei: usize| u64::from(pending[ei].1.is_some());
+        let mut source_bit = |k: usize| -> Result<bool, Stop> {
+            let atom = &plan.state[k];
+            m.level.set(level);
+            let value = state_atom(m, atom, &source).map_err(|f| Stop::at(atom, f))?;
+            StateRow::new(from, sw, sbits, sbits_set).record(k, &atom.label, value)?;
+            Ok(value)
+        };
+        // `OrderOfSolution.checkAction` on each successor, edge by edge
+        let mut row = Row::start(m, &self.counters);
+        let mut faults = Vec::new();
+        for ei in 0..n {
+            row.switch(m, ei);
+            let to = target(ei);
+            let next = (deeper(ei) == 0).then_some(level);
+            let mut read = || -> Result<(), Stop> {
+                for check in &solution.action_checks {
+                    let bit = check.evaluate(&mut source_bit, |k| {
+                        let a = &plan.step[k];
+                        m.with_levels(level, next, || step_atom(m, a, &source, &to))
+                            .map_err(|f| Stop::at(a, f))
+                    })?;
+                    if let Some((k, value)) = bit {
+                        rows.record(ei, 0, k, &plan.step[k].label, value)?;
                     }
                 }
-            }
-            // 2. oos.checkState on s0
-            let n_state = self.plan.schedule.solutions[si].state.len();
-            if n_state > 0 {
-                m.level.set(from_level);
-                for ki in 0..n_state {
-                    let k = self.plan.schedule.solutions[si].state[ki] as usize;
-                    match eval_state_live(&self.plan.state[k], m, &s0) {
-                        Ok(b) => {
-                            if let Err(err) = self.set_state_bit(from, k, b) {
-                                res = Err(err);
-                                break 'sols;
-                            }
-                        }
-                        Err(err) => {
-                            res = Err(ScheduleError::Atom(err));
-                            break 'sols;
-                        }
-                    }
+                Ok(())
+            };
+            match read() {
+                Ok(()) => {}
+                Err(Stop::Refuse(f)) => {
+                    row.abandon(m);
+                    return Err(f);
                 }
-            }
-            // 3. TableauLiveChecker: every tableau node's isConsistent on every s1 in nextStates
-            let n_nodes = self.plan.schedule.solutions[si].raw_nodes.len();
-            for ni in 0..n_nodes {
-                let lits = self.plan.schedule.solutions[si].raw_nodes[ni].clone();
-                let prints_before = m.prints.borrow().len();
-                let reg_writes_before = m.reg_writes.get();
-                let cache_before = m.cache.borrow().len();
-                let saved_for_rev = (edge_count == 2).then(|| {
-                    let t0 = self.dst[edge_start] as usize;
-                    let t1 = self.dst[edge_start + 1] as usize;
-                    let r0 = t0 * self.sw..(t0 + 1) * self.sw;
-                    let r1 = t1 * self.sw..(t1 + 1) * self.sw;
-                    (
-                        m.regs.borrow().clone(),
-                        self.sbits[r0.clone()].to_vec(),
-                        self.sbits_set[r0].to_vec(),
-                        self.sbits[r1.clone()].to_vec(),
-                        self.sbits_set[r1].to_vec(),
-                    )
-                });
-                let mut printing_edges = 0usize;
-                for ei in 0..edge_count {
-                    let p0 = m.prints.borrow().len();
-                    let e = edge_start + ei;
-                    let t = self.dst[e];
-                    let tv = self.states[t as usize].clone();
-                    // Next-generated edges (including self-loops) carry level `from_level + 1`
-                    // in TLC's `liveNextStates`; pure stuttering carries `from_level`
-                    m.level.set(if self.labels[e].is_some() {
-                        from_level + 1
-                    } else {
-                        from_level
-                    });
-                    if let Err(err) = self.eval_node_lits(m, t, &tv, &lits) {
-                        res = Err(err);
-                        break 'sols;
-                    }
-                    if m.prints.borrow().len() > p0 {
-                        printing_edges += 1;
-                    }
-                }
-                if edge_count >= 2 {
-                    if m.cache.borrow().len() != cache_before {
-                        res = Err(ScheduleError::Refuse(Fault::unsupported(
-                            "TLCCache in a liveness atom over multiple successors depends on \
-                             TLC's fingerprint-table order",
-                        )));
-                        break 'sols;
-                    }
-                    if m.reg_writes.get() != reg_writes_before {
-                        let Some((regs_before, sb0, sbs0, sb1, sbs1)) = saved_for_rev else {
-                            res = Err(ScheduleError::Refuse(Fault::unsupported(
-                                "liveness register writes across 3 or more successors depend on \
-                                 TLC's fingerprint-table order",
-                            )));
-                            break 'sols;
-                        };
-                        let t0 = self.dst[edge_start] as usize;
-                        let t1 = self.dst[edge_start + 1] as usize;
-                        let r0 = t0 * self.sw..(t0 + 1) * self.sw;
-                        let r1 = t1 * self.sw..(t1 + 1) * self.sw;
-                        let fwd_prints = m.prints.borrow()[prints_before..].to_vec();
-                        let fwd_regs = m.regs.borrow().clone();
-                        let fwd_sb0 = self.sbits[r0.clone()].to_vec();
-                        let fwd_sb1 = self.sbits[r1.clone()].to_vec();
-                        m.prints.borrow_mut().truncate(prints_before);
-                        *m.regs.borrow_mut() = regs_before;
-                        self.sbits[r0.clone()].copy_from_slice(&sb0);
-                        self.sbits_set[r0.clone()].copy_from_slice(&sbs0);
-                        self.sbits[r1.clone()].copy_from_slice(&sb1);
-                        self.sbits_set[r1.clone()].copy_from_slice(&sbs1);
-                        for ei in [1usize, 0] {
-                            let e = edge_start + ei;
-                            let t = self.dst[e];
-                            let tv = self.states[t as usize].clone();
-                            m.level.set(if self.labels[e].is_some() {
-                                from_level + 1
-                            } else {
-                                from_level
-                            });
-                            if let Err(err) = self.eval_node_lits(m, t, &tv, &lits) {
-                                res = Err(err);
-                                break 'sols;
-                            }
-                        }
-                        if m.prints.borrow()[prints_before..] != fwd_prints[..]
-                            || *m.regs.borrow() != fwd_regs
-                            || self.sbits[r0] != fwd_sb0[..]
-                            || self.sbits[r1] != fwd_sb1[..]
-                        {
-                            res = Err(ScheduleError::Refuse(Fault::unsupported(
-                                "liveness register writes depend on TLC's fingerprint-table order \
-                                 over multiple successors",
-                            )));
-                            break 'sols;
-                        }
-                    } else if printing_edges > 1
-                        && !m.prints.borrow()[prints_before..]
-                            .windows(2)
-                            .all(|w| w[0] == w[1])
-                    {
-                        res = Err(ScheduleError::Refuse(Fault::unsupported(
-                            "liveness prints depend on TLC's fingerprint-table order over \
-                             multiple successors",
-                        )));
-                        break 'sols;
-                    }
-                }
+                Err(stop) => faults.push(stop),
             }
         }
-        m.level.set(prev_level);
-        res?;
+        if let Some(stop) = settle(m, row, n, faults)? {
+            return Ok(stop);
+        }
+        // `OrderOfSolution.checkState` on the expanded state
+        for &k in &solution.state {
+            if let Err(stop) = source_bit(k as usize) {
+                return reported(stop);
+            }
+        }
+        // `TableauLiveChecker.addNextState`: every particle on every successor, particle by
+        // particle, before any step of the tableau graph
+        let particles = solution.particles.len();
+        let mut holds = vec![false; n * particles];
+        let mut row = Row::start(m, &self.counters);
+        let mut faults = Vec::new();
+        for (p, particle) in solution.particles.iter().enumerate() {
+            for ei in 0..n {
+                row.switch(m, ei);
+                m.level.set(level + deeper(ei));
+                let id = pending[ei].0;
+                let to = target(ei);
+                let own = !view || same_state(&to, &states[id as usize]);
+                let held = plan.schedule.consistent(particle, |k| {
+                    let atom = &plan.state[k];
+                    let value = state_atom(m, atom, &to).map_err(|f| Stop::at(atom, f))?;
+                    if dw > 0 {
+                        rows.record(ei, ew, k, &atom.label, value)?;
+                    }
+                    if own {
+                        StateRow::new(id, sw, sbits, sbits_set).record(k, &atom.label, value)?;
+                    }
+                    Ok(value)
+                });
+                match held {
+                    Ok(value) => holds[ei * particles + p] = value,
+                    Err(Stop::Refuse(f)) => {
+                        row.abandon(m);
+                        return Err(f);
+                    }
+                    Err(stop) => faults.push(stop),
+                }
+            }
+            // another order meets an error at this particle first, perhaps on another of its
+            // successors, but never at a later particle
+            if !faults.is_empty() {
+                break;
+            }
+        }
+        if let Some(stop) = settle(m, row, n, faults)? {
+            return Ok(stop);
+        }
+        // the steps of TLC's tableau graph, with the revisits they reach
+        let succs: Vec<(u32, Visit)> = (0..n)
+            .map(|ei| {
+                let visit = Visit {
+                    values: target(ei),
+                    level: level + deeper(ei),
+                };
+                (pending[ei].0, visit)
+            })
+            .collect();
+        let graph = &mut tlc[si];
+        // the order of revisits follows the order of the successors and of the state's pairs
+        let ordered = n == 1 && graph.pairs_of(from) <= 1;
+        let mut row = Row::start(m, &self.counters);
+        let stepped = {
+            let mut x = Revisits {
+                m,
+                plan,
+                solution,
+                edges: Some(RevisitEdges {
+                    off: &self.off,
+                    dst: &self.dst,
+                    bits: &self.ebits,
+                    width: ew,
+                    succs: &succs,
+                    rows,
+                }),
+                sbits,
+                sbits_set,
+                sw,
+                regen,
+                row: &mut row,
+                pairs: 0,
+            };
+            graph.add_next(&mut x, from, &succs, |ei, t1| {
+                holds[ei * particles + t1 as usize]
+            })
+        };
+        let trace = match stepped {
+            Ok(trace) => trace,
+            Err(Stop::Refuse(f)) => {
+                row.abandon(m);
+                return Err(f);
+            }
+            Err(stop) => {
+                row.abandon(m);
+                if !ordered {
+                    return Err(OrderRefusal::Fault.fault());
+                }
+                return reported(stop);
+            }
+        };
+        if trace.is_some() && !ordered && !row.pure(m) {
+            row.abandon(m);
+            return Err(OrderRefusal::Violation.fault());
+        }
+        commit(m, row, ordered)?;
+        let Some(trace) = trace else {
+            return Ok(Expansion::Complete);
+        };
+        let property = solution
+            .safety_checks
+            .first()
+            .map(|&ci| plan.checks[ci].property.clone())
+            .ok_or_else(|| Fault::unsupported("a safety-temporal violation of no check"))?;
+        Ok(Expansion::SafetyHit { property, trace })
+    }
+
+    /// Under a VIEW, drops each pending step whose concrete successor an earlier one in its
+    /// view already reached, as TLC's liveness step keeps its successors in a set keyed by the
+    /// state's own fingerprint rather than its view's (`LiveCheck.addNextState`): the first
+    /// generated copy keeps its representation and level, and a generated self-loop hides the
+    /// implicit stuttering step, which sorts after it. Equal states share a view, so only steps
+    /// to the same node are compared
+    fn dedup_concrete(&mut self) {
+        let p = self.pending.as_mut_slice();
+        let (mut kept, mut group) = (0, 0);
+        for i in 0..p.len() {
+            if kept > 0 && p[kept - 1].0 != p[i].0 {
+                group = kept;
+            }
+            // every pending step under a VIEW carries its concrete successor
+            if !p[group..kept].iter().any(|e| e.2 == p[i].2) {
+                p.swap(kept, i);
+                kept += 1;
+            }
+        }
+        self.pending.drain(kept..);
+    }
+
+    /// Stores the expansion's edges, which [`Self::dedup_concrete`] left with distinct concrete
+    /// successors under a VIEW, where several can still step to one graph node
+    fn store_edges(&mut self, m: &Machine<'p>, rows: &EdgeRows) -> R<()> {
+        self.room(m, 1, self.pending.len())?;
+        for i in 0..self.pending.len() {
+            let t = self.pending[i].0;
+            if self.view {
+                self.own
+                    .push_within_capacity(*self.target(i) == self.states[t as usize]);
+            }
+            let (actions, reached) = rows.row(i).split_at(self.ew);
+            self.ebits
+                .extend_from_slice(actions, Some(&m.memory), || "liveness steps".into())?;
+            self.dbits
+                .extend_from_slice(reached, Some(&m.memory), || "VIEW tableau".into())?;
+            self.dbits_set.extend_from_slice(
+                &rows.tested(i)[self.ew..],
+                Some(&m.memory),
+                || "VIEW tableau".into(),
+            )?;
+            self.dst.push_within_capacity(t);
+            self.labels.push_within_capacity(self.pending[i].1.take());
+        }
         self.pending.clear();
         self.off.push_within_capacity(self.dst.len());
-        if self.has_safety {
-            let sw = self.sw;
-            let sbits = &self.sbits;
-            for (ci, tr) in self.safety.iter_mut().enumerate() {
-                if let Some(tr) = tr
-                    && let Some(trace) = tr.add_next(from, &gen_succs, |st, a| {
-                        (sbits[st as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
-                    })
-                {
-                    return Ok(Some((self.plan.checks[ci].property.clone(), trace)));
-                }
-            }
-        }
-        Ok(None)
+        Ok(())
     }
 
     /// Evaluates `plan.source_atoms` (`OrderOfSolution.checkState` and fairness `ENABLED`) on
@@ -934,210 +1025,56 @@ impl<'p> Recorder<'p> {
             if eval_state(m, &self.plan.state[k], &s)? {
                 self.sbits[at + k / 64] |= 1 << (k % 64);
             }
+            self.sbits_set[at + k / 64] |= 1 << (k % 64);
         }
         Ok(())
     }
 
-    /// Evaluates `plan.tableau_atoms` on newly kept successor `id` (`TableauLiveChecker`).
+    /// Evaluate each particle on the concrete successor, including a simulated state
     pub fn eval_tableau_state(&mut self, m: &Machine<'p>, id: u32) -> R<()> {
-        if self.plan.tableau_atoms.is_empty() {
-            return Ok(());
-        }
-        let s = self.states[id as usize].clone();
         let at = id as usize * self.sw;
-        for &k in &self.plan.tableau_atoms {
-            if eval_state(m, &self.plan.state[k], &s)? {
-                self.sbits[at + k / 64] |= 1 << (k % 64);
-            }
-        }
-        Ok(())
+        Self::tableau_row(
+            m,
+            &self.plan,
+            &self.states[id as usize],
+            &mut self.sbits[at..at + self.sw],
+            &mut self.sbits_set[at..at + self.sw],
+        )
     }
 
-    /// Ends the expansion of `from` when safety-temporal checks are active, matching TLC's
-    /// per-solution `LiveCheck.addNextState` loop (`for i in 0..checker.length`):
-    /// for each check in order, evaluates that check's step atoms (on `from`'s edges), its
-    /// source-state atoms (on `from`), its tableau atoms (on `new_succs`), and advances its
-    /// safety-temporal tracker using successors in generation order. An earlier check's
-    /// safety-temporal violation therefore returns immediately before any later check's atom
-    /// can raise an error.
-    pub fn expanded_with_safety(
-        &mut self,
+    fn tableau_row(
         m: &Machine<'p>,
-        from: u32,
-        new_succs: &[u32],
-    ) -> R<Option<(String, Vec<u32>)>> {
-        debug_assert!(!self.view);
-        debug_assert_eq!(from as usize + 1, self.off.len());
-        let kept_states = self.states.len();
-        // Capture distinct kept successors in exact generation order BEFORE sorting `pending`.
-        let n_pending = self.pending.len();
-        let mut gen_succs: Vec<u32> = Vec::with_capacity(n_pending);
-        if n_pending <= 8 {
-            for i in 0..n_pending {
-                let to = self.pending[i].0;
-                if !gen_succs.contains(&to) {
-                    gen_succs.push(to);
-                }
-            }
-        } else {
-            let mut seen: crate::memory::BudgetedTable<u32> = crate::memory::BudgetedTable::new();
-            let hash_u32 = |&x: &u32| (u64::from(x)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            seen.reserve(n_pending, hash_u32, Some(&m.memory), || {
-                format!("the liveness graph of {kept_states} states")
-            })?;
-            for i in 0..n_pending {
-                let to = self.pending[i].0;
-                let h = hash_u32(&to);
-                if seen.find(h, |&x| x == to).is_none() {
-                    seen.insert_unique(h, to, hash_u32);
-                    gen_succs.push(to);
-                }
-            }
-        }
-        self.pending.push((from, None, None), Some(&m.memory), || {
-            format!("the liveness graph of {kept_states} states")
-        })?;
-        self.pending.sort_by_key_budgeted(
-            Some(&m.memory),
-            || format!("the liveness graph of {kept_states} states"),
-            |&(t, ..)| t,
-        )?;
-        self.pending.dedup_by_key(|&mut (t, ..)| t);
-        let edge_count = self.pending.len();
-        self.room(m, 1, edge_count)?;
-        let edge_start = self.dst.len();
-        for i in 0..edge_count {
-            let (t, label) = (self.pending[i].0, self.pending[i].1.take());
-            let at = self.ebits.len();
-            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
-                format!("the liveness graph of {} states", self.states.len())
-            })?;
-            self.dst.push_within_capacity(t);
-            self.labels.push_within_capacity(label);
-        }
-        self.pending.clear();
-        self.off.push_within_capacity(self.dst.len());
-
-        let s = self.states[from as usize].clone();
-        let mut done_step = vec![false; self.plan.step.len()];
-        let mut done_src = vec![false; self.plan.state.len()];
-        let n_checks = self.plan.checks.len();
-        for ci in 0..n_checks {
-            // 1. Check `ci`'s step atoms on `from`'s outgoing edges
-            let step_len = self.plan.checks[ci].step_atoms.len();
-            if step_len > 0 {
-                for ei in 0..edge_count {
-                    let e = edge_start + ei;
-                    let t = self.dst[e];
-                    let tv = self.states[t as usize].clone();
-                    for si in 0..step_len {
-                        let k = self.plan.checks[ci].step_atoms[si];
-                        done_step[k] = true;
-                        if eval_step(m, &self.plan, k, &s, &tv)? {
-                            self.ebits[e * self.ew + k / 64] |= 1 << (k % 64);
-                        }
-                    }
-                }
-            }
-            // 2. Check `ci`'s source-state atoms on `from`
-            let src_len = self.plan.checks[ci].source_atoms.len();
-            let from_at = from as usize * self.sw;
-            for si in 0..src_len {
-                let k = self.plan.checks[ci].source_atoms[si];
-                done_src[k] = true;
-                if eval_state(m, &self.plan.state[k], &s)? {
-                    self.sbits[from_at + k / 64] |= 1 << (k % 64);
-                }
-            }
-            // 3. Check `ci`'s tableau atoms on newly discovered successors
-            let tab_len = self.plan.checks[ci].tableau_atoms.len();
-            if tab_len > 0 {
-                for &id in new_succs {
-                    let st = self.states[id as usize].clone();
-                    let at = id as usize * self.sw;
-                    for ti in 0..tab_len {
-                        let k = self.plan.checks[ci].tableau_atoms[ti];
-                        if eval_state(m, &self.plan.state[k], &st)? {
-                            self.sbits[at + k / 64] |= 1 << (k % 64);
-                        }
-                    }
-                }
-            }
-            // 4. Advance check `ci`'s safety-temporal tracker (if any) in generation order
-            if let Some(tr) = &mut self.safety[ci] {
-                let sw = self.sw;
-                let sbits = &self.sbits;
-                if let Some(trace) = tr.add_next(from, &gen_succs, |st, a| {
-                    (sbits[st as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
-                }) {
-                    return Ok(Some((self.plan.checks[ci].property.clone(), trace)));
-                }
-            }
-        }
-        // Evaluate any remaining plan-level folded/assumption atoms not attached to a check
-        // (for instance from a property that folded to TRUE with no surviving check).
-        for ei in 0..edge_count {
-            let e = edge_start + ei;
-            let t = self.dst[e];
-            let tv = self.states[t as usize].clone();
-            for si in 0..self.plan.used_step.len() {
-                let k = self.plan.used_step[si];
-                if !done_step[k] && eval_step(m, &self.plan, k, &s, &tv)? {
-                    self.ebits[e * self.ew + k / 64] |= 1 << (k % 64);
-                }
-            }
-        }
-        let from_at = from as usize * self.sw;
-        for si in 0..self.plan.source_atoms.len() {
-            let k = self.plan.source_atoms[si];
-            if !done_src[k] && eval_state(m, &self.plan.state[k], &s)? {
-                self.sbits[from_at + k / 64] |= 1 << (k % 64);
-            }
-        }
-        Ok(None)
-    }
-
-    /// Records state `from`'s deduplicated outgoing edges using precomputed step-atom bits
-    /// (parallel BFS commit; non-VIEW graphs only).
-    pub fn push_expanded_bits(
-        &mut self,
-        m: &Machine<'p>,
-        from: u32,
-        edges: Vec<(u32, Option<Label>, Vec<u64>)>,
+        plan: &Plan<'p>,
+        state: &[Value],
+        row: &mut [u64],
+        set: &mut [u64],
     ) -> R<()> {
-        debug_assert!(!self.view);
-        debug_assert_eq!(from as usize + 1, self.off.len());
-        let edge_count = edges.len();
-        self.room(m, 1, edge_count)?;
-        for (t, label, bits) in edges {
-            debug_assert_eq!(bits.len(), self.ew);
-            let at = self.ebits.len();
-            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
-                format!("the liveness graph of {} states", self.states.len())
-            })?;
-            for (i, &w) in bits.iter().enumerate() {
-                self.ebits[at + i] = w;
+        for solution in &plan.schedule.solutions {
+            for particle in &solution.particles {
+                plan.schedule.test_node(&particle.lits, |k| {
+                    let value = eval_state(m, &plan.state[k], state)?;
+                    if value {
+                        row[k / 64] |= 1 << (k % 64);
+                    }
+                    set[k / 64] |= 1 << (k % 64);
+                    Ok::<_, Fault>(value)
+                })?;
             }
-            self.dst.push_within_capacity(t);
-            self.labels.push_within_capacity(label);
         }
-        self.off.push_within_capacity(self.dst.len());
         Ok(())
     }
 
-    /// Records the step Next generated from state `from` to kept state `to`, through the
-    /// action `label`; under a VIEW `reached` builds the state the step reached, which may be
-    /// another of `to`'s view
+    /// Record a generated step with its optional concrete target
     pub fn edge(
         &mut self,
         m: &Machine<'p>,
         from: u32,
         to: u32,
         label: Label,
-        reached: impl FnOnce() -> List<Value>,
+        reached: Option<List<Value>>,
     ) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
-        let reached = self.view.then(reached);
+        debug_assert!(!self.view || reached.is_some());
         let kept = self.states.len();
         self.pending
             .push((to, Some(label), reached), Some(&m.memory), || {
@@ -1149,9 +1086,7 @@ impl<'p> Recorder<'p> {
     /// stuttering step among them, with their step atoms evaluated
     pub fn expanded(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
-        if self.view {
-            return self.expanded_views(m, from);
-        }
+        debug_assert!(!self.view);
         let kept_states = self.states.len();
         // Reuse `self.pending`'s allocation across states so bounded runs do not re-grow and
         // re-read `/proc/self/status` on every expanded state.
@@ -1187,98 +1122,33 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// [`Self::expanded`] under a VIEW: an edge per successor, in the order Next generated
-    /// them and the stutter after them, each with its step atoms read on the successor it
-    /// reached, as is each tableau atom. Edges to one node keep that order, and one with an
-    /// earlier one's atoms, and successor where a tableau reads it, adds nothing
-    fn expanded_views(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
-        let kept_states = self.states.len();
-        let s = self.states[from as usize].clone();
-        self.pending
-            .push((from, None, Some(s.clone())), Some(&m.memory), || {
-                format!("the liveness graph of {kept_states} states")
-            })?;
-        self.pending.sort_by_key_budgeted(
-            Some(&m.memory),
-            || format!("the liveness graph of {kept_states} states"),
-            |&(t, ..)| t,
-        )?;
-        let out_len = self.pending.len();
-        let (ew, dw) = (self.ew, self.dw);
-        // each successor's step and tableau atoms, every one evaluated as TLC evaluates them
-        let mut bits = BudgetedVec::new();
-        bits.resize(
-            out_len.saturating_mul(ew + dw),
-            0u64,
-            Some(&m.memory),
-            || format!("the liveness graph of {kept_states} states"),
-        )?;
-        for (i, (_, _, reached)) in self.pending.iter().enumerate() {
-            let t = reached
-                .as_ref()
-                .expect("under a VIEW each edge keeps its successor");
-            let row = &mut bits[i * (ew + dw)..(i + 1) * (ew + dw)];
-            for &k in &self.plan.used_step {
-                if eval_step(m, &self.plan, k, &s, t)? {
-                    row[k / 64] |= 1 << (k % 64);
-                }
-            }
-            if dw > 0 {
-                for &k in &self.plan.tableau_atoms {
-                    if eval_state(m, &self.plan.state[k], t)? {
-                        row[ew + k / 64] |= 1 << (k % 64);
-                    }
-                }
-            }
-        }
-        let row = |i: usize| &bits[i * (ew + dw)..(i + 1) * (ew + dw)];
-        let mut kept: BudgetedVec<usize> =
-            BudgetedVec::with_capacity(out_len, Some(&m.memory), || {
-                format!("the liveness graph of {kept_states} states")
-            })?;
-        let mut group = 0;
-        for i in 0..out_len {
-            if kept
-                .last()
-                .is_some_and(|&j| self.pending[j].0 != self.pending[i].0)
-            {
-                group = kept.len();
-            }
-            let repeats = kept[group..]
-                .iter()
-                .any(|&j| row(j) == row(i) && (dw == 0 || self.pending[j].2 == self.pending[i].2));
-            if !repeats {
-                kept.push_within_capacity(i);
-            }
-        }
-        self.room(m, 1, kept.len())?;
-        let states_len = self.states.len();
-        for i in kept {
-            let (t, label, reached) = &self.pending[i];
-            let reached = reached
-                .as_ref()
-                .expect("under a VIEW each edge keeps its successor");
-            let r = row(i);
-            self.ebits
-                .extend_from_slice(&r[..ew], Some(&m.memory), || {
-                    format!("the liveness graph of {states_len} states")
-                })?;
-            self.dbits
-                .extend_from_slice(&r[ew..], Some(&m.memory), || {
-                    format!("the liveness graph of {states_len} states")
-                })?;
-            self.own
-                .push_within_capacity(*reached == self.states[*t as usize]);
-            self.dst.push_within_capacity(*t);
-            self.labels.push_within_capacity(label.clone());
-        }
-        self.pending.clear();
-        self.off.push_within_capacity(self.dst.len());
-        Ok(())
+    /// Atom `atom` on state `s`, or `None` where the run never evaluated it there
+    pub fn tested_bit(&self, s: u32, atom: usize) -> Option<bool> {
+        tested(&self.sbits, &self.sbits_set, self.sw, s, atom)
     }
 
+    /// [`Self::tested_bit`] for a reader that cannot fail: an untested atom reads false only
+    /// until [`Self::take_untested`] refuses the whole read it was part of
     pub fn state_bit(&self, s: u32, atom: usize) -> bool {
-        self.sbits[s as usize * self.sw + atom / 64] >> (atom % 64) & 1 != 0
+        self.tested_bit(s, atom).unwrap_or_else(|| {
+            self.note_untested(s, atom);
+            false
+        })
+    }
+
+    /// Keeps the first untested read, which [`Self::take_untested`] refuses
+    fn note_untested(&self, state: u32, atom: usize) {
+        let atom = u32::try_from(atom).unwrap_or(u32::MAX);
+        let first = self.untested.get().or(Some(Untested { state, atom }));
+        self.untested.set(first);
+    }
+
+    /// Refuses a read in which [`Self::state_bit`] or [`Self::reached_bit`] met an atom the
+    /// run never evaluated
+    pub fn take_untested(&self) -> R<()> {
+        self.untested
+            .take()
+            .map_or(Ok(()), |u| Err(untested_fault(u)))
     }
 
     pub fn step_bit(&self, e: usize, atom: usize) -> bool {
@@ -1286,9 +1156,20 @@ impl<'p> Recorder<'p> {
     }
 
     /// Under a VIEW whose tableau reads state atoms, tableau atom `atom` on the successor
-    /// edge `e`'s step reached
+    /// edge `e`'s step reached, or `None` where the step never evaluated it
+    pub fn tested_reached_bit(&self, e: usize, atom: usize) -> Option<bool> {
+        let word = e * self.dw + atom / 64;
+        let mask = 1u64 << (atom % 64);
+        (self.dbits_set[word] & mask != 0).then_some(self.dbits[word] & mask != 0)
+    }
+
+    /// [`Self::tested_reached_bit`] for a reader that cannot fail: an untested atom reads
+    /// false only until [`Self::take_untested`] refuses the whole read it was part of
     pub fn reached_bit(&self, e: usize, atom: usize) -> bool {
-        self.dbits[e * self.dw + atom / 64] >> (atom % 64) & 1 != 0
+        self.tested_reached_bit(e, atom).unwrap_or_else(|| {
+            self.note_untested(self.dst[e], atom);
+            false
+        })
     }
 
     /// Whether edge `e`'s step reached the state its target stands for, rather than another
@@ -1313,17 +1194,49 @@ impl<'p> Recorder<'p> {
     }
 }
 
-/// The errors TLC's liveness step (`LiveCheck.addNextState`) may raise as it checks a state it
-/// expanded, each with the label of the atom that raised it
-#[derive(Default)]
-pub(crate) struct StepFaults {
-    /// Raised by an atom TLC evaluates there whatever the others give: a step atom on a step
-    /// (`OrderOfSolution.checkAction`) or a source atom on the state (`checkState`, with the
-    /// fairness `ENABLED`)
-    pub certain: Vec<(String, AtomFault)>,
-    /// Raised by a tableau atom on a new successor, which TLC evaluates only where the node's
-    /// literals before it hold
-    pub conditional: Vec<(String, AtomFault)>,
+/// Ends a row of units, one per successor: commits it where nothing raised, and otherwise
+/// reports the error every order of the successors meets first, which needs the row to have
+/// evaluated nothing whose order shows and every successor that raised to raise the same
+fn settle(m: &Machine<'_>, mut row: Row, n: usize, faults: Vec<Stop>) -> R<Option<Expansion>> {
+    let mut faults = faults.into_iter();
+    let Some(first) = faults.next() else {
+        commit(m, row, n == 1)?;
+        return Ok(None);
+    };
+    let ordered = n == 1 || (row.pure(m) && faults.all(|f| first.agrees(&f)));
+    row.abandon(m);
+    if !ordered {
+        return Err(OrderRefusal::Fault.fault());
+    }
+    reported(first).map(Some)
+}
+
+/// The step's end on `stop`: the error TLC reports, or the refusal
+fn reported(stop: Stop) -> R<Expansion> {
+    match stop {
+        Stop::Atom(atom, fault) => Ok(Expansion::AtomFault { atom, fault }),
+        Stop::Refuse(f) => Err(f),
+    }
+}
+
+/// Whether `a` and `b` hold the same values in the same representations
+fn same_state(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.identical(y))
+}
+
+/// Atom `atom` on state `s` of rows `sw` words wide, `None` unless `set` marks it evaluated
+fn tested(sbits: &[u64], set: &[u64], sw: usize, s: u32, atom: usize) -> Option<bool> {
+    let word = s as usize * sw + atom / 64;
+    let mask = 1u64 << (atom % 64);
+    (set[word] & mask != 0).then_some(sbits[word] & mask != 0)
+}
+
+/// A temporal check read an atom TLC never evaluated on that state, whose value it cannot know
+fn untested_fault(u: Untested) -> Fault {
+    Fault::unsupported(format!(
+        "a temporal check read liveness atom {} on a state where it was never evaluated",
+        u.atom
+    ))
 }
 
 /// How a liveness atom failed to give a Boolean, which decides whether TLC's retry of its
@@ -1348,140 +1261,18 @@ impl AtomFault {
     }
 }
 
-impl<'p> Recorder<'p> {
-    /// The successors of the state being expanded, as far as it went: each kept state with,
-    /// under a VIEW, the state the step reached
-    pub fn pending_steps(&self) -> Vec<(u32, Option<List<Value>>)> {
-        (0..self.pending.len())
-            .map(|i| (self.pending[i].0, self.pending[i].2.clone()))
-            .collect()
-    }
-
-    /// [`StepFaults`] of TLC's liveness step on `s`, expanded into the kept successors
-    /// `steps`, seen or new, with the stuttering step among them, of which `fresh` are new.
-    /// Every atom is evaluated, as tier 0 cannot tell which TLC reaches first. A tableau atom
-    /// is read on the new successors, as a seen one's were read when it was kept, except
-    /// under a VIEW, where TLC reads it on each successor Next generated, which may differ
-    /// from the state its view stands for
-    pub fn step_faults(
-        &mut self,
-        m: &Machine<'p>,
-        s: &List<Value>,
-        steps: &[List<Value>],
-        fresh: &[List<Value>],
-        after_stop: bool,
-    ) -> StepFaults {
-        let mut out = StepFaults::default();
-        let scheduled = self.use_tlc_schedule();
-        let saved = scheduled.then(|| (m.prints.borrow().len(), m.regs.borrow().clone()));
-        let eval_st = |a: &Atom<'p>, st: &[Value]| {
-            if scheduled {
-                state_atom(m, a, st)
-            } else {
-                state_atom_raw(m, a, st)
-            }
-        };
-        let eval_sp = |a: &Atom<'p>, from: &[Value], to: &[Value]| {
-            if scheduled {
-                step_atom(m, a, from, to)
-            } else {
-                step_atom_raw(m, a, from, to)
-            }
-        };
-        // a failing guard owns the error, not the step it prevented
-        let mut guards = vec![None; self.plan.state.len()];
-        for t in steps {
-            for &k in &self.plan.used_step {
-                let a = &self.plan.step[k];
-                if let Some(en) = a.kind.guard() {
-                    let guard = &self.plan.state[en];
-                    if !*guards[en].get_or_insert_with(|| match eval_st(guard, s) {
-                        Ok(value) => value,
-                        Err(f) => {
-                            out.certain.push((guard.label.clone(), f));
-                            false
-                        }
-                    }) {
-                        continue;
-                    }
-                }
-                if let Err(f) = eval_sp(a, s, t) {
-                    out.certain.push((a.label.clone(), f));
-                }
-            }
-        }
-        for &k in &self.plan.source_atoms {
-            let a = &self.plan.state[k];
-            if guards[k].is_none()
-                && let Err(f) = eval_st(a, s)
-            {
-                out.certain.push((a.label.clone(), f));
-            }
-        }
-        let tableau_on = if self.view { steps } else { fresh };
-        if !after_stop {
-            // on a completed expansion TLC checks every node on every target, but
-            // it can skip a later literal even when the eager graph builder read it
-            for si in 0..self.plan.schedule.solutions.len() {
-                for ni in 0..self.plan.schedule.solutions[si].nodes.len() {
-                    let lits = self.plan.schedule.solutions[si].nodes[ni].clone();
-                    for t in tableau_on {
-                        if let Err(fault) = self.visit_node(&lits, &mut |g, k| {
-                            let a = &g.plan.state[k];
-                            eval_st(a, t).map_err(|f| (a.label.clone(), f))
-                        }) {
-                            out.certain.push(fault);
-                        }
-                    }
-                }
-            }
-        } else {
-            // a stopped expansion has only the partial successor set for replay
-            for t in tableau_on {
-                for &k in &self.plan.tableau_atoms {
-                    let a = &self.plan.state[k];
-                    if let Err(f) = eval_st(a, t) {
-                        out.conditional.push((a.label.clone(), f));
-                    }
-                }
-            }
-        }
-        if let Some((prints, regs)) = saved {
-            m.prints.borrow_mut().truncate(prints);
-            *m.regs.borrow_mut() = regs;
-        }
-        out
-    }
-}
-
 /// An atom's evaluation, with no effect allowed and any error the interpreter's refusal
 fn guarded<T>(m: &Machine<'_>, a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
     let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
     let r = f();
     m.effects.set(was);
-    guarded_live(a, || r)
-}
-
-/// Maps a liveness atom's evaluation error to an interpreter refusal so the caller's
-/// `liveness_failed` can classify it through `step_faults`
-fn guarded_live<T>(a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
-    f().map_err(|e| {
+    r.map_err(|e| {
         Fault::unsupported(format!(
             "an error evaluating the liveness atom {}, which TLC words its own way: {}",
             a.label,
             e.message()
         ))
     })
-}
-
-/// The value of state atom `a` on `s`, leaving `m.effects` unchanged
-fn eval_state_live<'p>(a: &Atom<'p>, m: &Machine<'p>, s: &[Value]) -> R<bool> {
-    guarded_live(a, || eval_state_body(m, a, s))
-}
-
-/// The value of step atom `a` on `(s, t)`, leaving `m.effects` unchanged
-fn eval_step_live<'p>(a: &Atom<'p>, m: &Machine<'p>, s: &[Value], t: &[Value]) -> R<bool> {
-    guarded_live(a, || eval_step_body(m, a, s, t))
 }
 
 /// The value of state atom `a` on `s`
@@ -1501,14 +1292,6 @@ pub(crate) fn eval_state_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> 
 
 fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
     state_atom(m, a, s).map_err(|f| f.fault().clone())
-}
-
-/// [`state_atom`] with no effect allowed
-fn state_atom_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
-    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-    let r = state_atom(m, a, s);
-    m.effects.set(was);
-    r
 }
 
 /// The value of state atom `a` on `s`, or how it failed
@@ -1546,19 +1329,6 @@ fn eval_step<'p>(m: &Machine<'p>, plan: &Plan<'p>, k: usize, s: &[Value], t: &[V
         return Ok(false);
     }
     guarded(m, a, || eval_step_body(m, a, s, t))
-}
-
-/// [`step_atom`] with no effect allowed
-fn step_atom_raw<'p>(
-    m: &Machine<'p>,
-    a: &Atom<'p>,
-    s: &[Value],
-    t: &[Value],
-) -> Result<bool, AtomFault> {
-    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-    let r = step_atom(m, a, s, t);
-    m.effects.set(was);
-    r
 }
 
 fn eval_step_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {

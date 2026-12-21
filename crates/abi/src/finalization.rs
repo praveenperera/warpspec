@@ -488,13 +488,24 @@ pub struct InitialFailure<'r> {
     brand: Brand<'r>,
 }
 
-/// A temporal property's lasso (`LiveWorker.printTrace`)
+/// A temporal property's lasso (`LiveWorker.printTrace`), or the finite trace to a state
+/// that violates a safety part of one, which TLC's liveness checker prints the same way
 pub struct Lasso<'r> {
     stem: usize,
     states: usize,
     close: LassoClose,
+    shape: LivenessTrace,
     postconditions: bool,
     brand: Brand<'r>,
+}
+
+/// What TLC's liveness checker prints
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LivenessTrace {
+    /// A behavior that ends in a cycle
+    Lasso,
+    /// A finite behavior whose last state violates a safety part of a temporal property
+    SafetyPrefix,
 }
 
 /// How a lasso's last state steps on
@@ -652,18 +663,40 @@ impl<'r> Lasso<'r> {
             stem,
             states,
             close,
+            shape: LivenessTrace::Lasso,
             postconditions,
             brand: PhantomData,
         })
     }
 
-    /// TLC's liveness printer over the lasso, keeping the rows it shows in `rows`. Its
-    /// recovery evaluates nothing an engine can observe ([`crate::trace_recovery`] leaves a
-    /// lasso whose recovery has effects unresolved), so only its ALIAS rows are scheduled
+    /// The finite trace of `states` states to a state that violates a safety part of a
+    /// temporal property, after which the POSTCONDITIONs follow where `postconditions`. None
+    /// for an empty trace
+    pub const fn safety_prefix(states: usize, postconditions: bool) -> Option<Self> {
+        if states == 0 {
+            return None;
+        }
+        Some(Lasso {
+            stem: 0,
+            states,
+            close: LassoClose::Stutter,
+            shape: LivenessTrace::SafetyPrefix,
+            postconditions,
+            brand: PhantomData,
+        })
+    }
+
+    /// TLC's liveness printer over the trace, keeping the rows it shows in `rows`. It
+    /// recovers the states by running Init and Next again in the order it schedules
+    /// ([`LassoNext::Recover`]) between the ALIAS rows, names the violated property, and only
+    /// then recovers a cycle's closing step
     pub fn display<B: RowSink>(self, rows: B) -> LassoDisplay<'r, B> {
         LassoDisplay {
             lasso: self,
             next: 0,
+            recovered: None,
+            named: false,
+            closed: false,
             rows,
         }
     }
@@ -739,6 +772,9 @@ pub enum TraceSource<'r> {
     Supplied(RawPrefix<'r>),
     /// Nothing is bound and TLC looks the state up (`TLCExt.getTrace`)
     WorkerLookup(RecoveredState<'r>),
+    /// Nothing is bound on a safety-temporal violation's trace, where TLC's own lookup
+    /// (`TLCExt.getTrace`) reads past the states its liveness checker holds
+    Unbound,
 }
 
 /// Which of TLC's passes over a counterexample evaluates an ALIAS. Each pass performs
@@ -1098,18 +1134,36 @@ impl<'r, B> DisplayEnd<'r, B> {
 // ------------------------------------------------------------------------------------------
 // the liveness printer
 
-/// TLC's liveness printer over a lasso
+/// TLC's liveness printer over a lasso or a safety-temporal violation's trace
 pub struct LassoDisplay<'r, B> {
     lasso: Lasso<'r>,
     next: usize,
+    /// The last state recovered so far, if any
+    recovered: Option<usize>,
+    named: bool,
+    closed: bool,
     rows: B,
 }
 
 /// What the liveness printer does next
 pub enum LassoNext<'r, B> {
+    /// Recover the states it names by running Init and Next again, before the next row
+    Recover(PendingLassoRecovery<'r, B>),
     Show(PendingLassoShow<'r, B>),
+    /// Every row shown: evaluate the temporal properties again on the trace to name the
+    /// violated one
+    Name(PendingLassoName<'r, B>),
+    /// Recover the action from the last state back into the cycle
+    Close(PendingLassoClose<'r, B>),
     /// Every state shown; the counterexample is the raw lasso
     Done(B, WitnessEnd<'r, NoValues>),
+}
+
+/// A recovery the printer waits on
+pub struct PendingLassoRecovery<'r, B> {
+    display: LassoDisplay<'r, B>,
+    from: usize,
+    through: usize,
 }
 
 /// A lasso row the printer waits on
@@ -1118,26 +1172,63 @@ pub struct PendingLassoShow<'r, B> {
     request: ShowRequest<'r>,
 }
 
+/// The naming of the violated property the printer waits on
+pub struct PendingLassoName<'r, B> {
+    display: LassoDisplay<'r, B>,
+}
+
+/// The closing step's recovery the printer waits on
+pub struct PendingLassoClose<'r, B> {
+    display: LassoDisplay<'r, B>,
+    to: usize,
+}
+
 impl<'r, B: RowSink> LassoDisplay<'r, B> {
-    /// The next row in TLC's order
+    /// The next step in TLC's order. TLC recovers the stem and the cycle's first state
+    /// before it shows any row, then each later state just before the row of the state ahead
+    /// of it, so row `k` follows the recovery of state `max(stem, k + 1)`, the last state at
+    /// most. A safety-temporal violation's trace is one with no stem
     pub fn next(self) -> LassoNext<'r, B> {
         let l = &self.lasso;
         let k = self.next;
-        if k == l.states {
-            let witness = WitnessEnd::Ready(Counterexample {
-                kind: CounterexampleKind::Lasso {
-                    states: l.states,
-                    close: l.close,
-                },
-                values: NoValues,
-                postconditions: l.postconditions,
-                executor: Executor::Liveness,
-                brand: PhantomData,
-            });
-            return LassoNext::Done(self.rows, witness);
+        if k < l.states {
+            let through = k.saturating_add(1).max(l.stem).min(l.states - 1);
+            let from = self.recovered.map_or(0, |r| r + 1);
+            if from <= through {
+                return LassoNext::Recover(PendingLassoRecovery {
+                    display: self,
+                    from,
+                    through,
+                });
+            }
+            return self.show(k);
         }
-        // a stem state reads the states before it, a cycle state those up to itself
-        let len = if k < l.stem { k } else { k + 1 };
+        if !self.named {
+            return LassoNext::Name(PendingLassoName { display: self });
+        }
+        if let (LassoClose::BackTo(to), false) = (l.close, self.closed) {
+            return LassoNext::Close(PendingLassoClose { display: self, to });
+        }
+        let kind = match l.shape {
+            LivenessTrace::Lasso => CounterexampleKind::Lasso {
+                states: l.states,
+                close: l.close,
+            },
+            LivenessTrace::SafetyPrefix => CounterexampleKind::SafetyPrefix(l.states),
+        };
+        let witness = WitnessEnd::Ready(Counterexample {
+            kind,
+            values: NoValues,
+            postconditions: l.postconditions,
+            executor: Executor::Liveness,
+            brand: PhantomData,
+        });
+        LassoNext::Done(self.rows, witness)
+    }
+
+    /// The request for row `k`
+    fn show(self, k: usize) -> LassoNext<'r, B> {
+        let l = &self.lasso;
         let pair = if k + 1 < l.states {
             Pair::State(k + 1)
         } else {
@@ -1146,13 +1237,18 @@ impl<'r, B: RowSink> LassoDisplay<'r, B> {
                 LassoClose::Stutter => Pair::Itself,
             }
         };
+        let trace = match l.shape {
+            // a stem state reads the states before it, a cycle state those up to itself
+            LivenessTrace::Lasso => TraceSource::Supplied(RawPrefix {
+                len: if k < l.stem { k } else { k + 1 },
+                brand: PhantomData,
+            }),
+            LivenessTrace::SafetyPrefix => TraceSource::Unbound,
+        };
         let request = ShowRequest {
             state: k,
             pair,
-            trace: TraceSource::Supplied(RawPrefix {
-                len,
-                brand: PhantomData,
-            }),
+            trace,
             pass: AliasPass::Display,
             executor: Executor::Liveness,
             brand: PhantomData,
@@ -1161,6 +1257,25 @@ impl<'r, B: RowSink> LassoDisplay<'r, B> {
             display: self,
             request,
         })
+    }
+}
+
+impl<'r, B: RowSink> PendingLassoRecovery<'r, B> {
+    /// The first state to recover, by Init where it is the first of the trace and otherwise
+    /// by Next from the state before it
+    pub const fn from(&self) -> usize {
+        self.from
+    }
+
+    /// The last state to recover
+    pub const fn through(&self) -> usize {
+        self.through
+    }
+
+    /// The engine recovered the states
+    pub fn recovered(mut self) -> LassoDisplay<'r, B> {
+        self.display.recovered = Some(self.through);
+        self.display
     }
 }
 
@@ -1174,6 +1289,33 @@ impl<'r, B: RowSink> PendingLassoShow<'r, B> {
     pub fn shown(mut self, row: B::Row) -> LassoDisplay<'r, B> {
         self.display.rows.push(row);
         self.display.next += 1;
+        self.display
+    }
+}
+
+impl<'r, B: RowSink> PendingLassoName<'r, B> {
+    /// Whether the trace is a safety-temporal violation's, whose naming TLC's liveness
+    /// checker runs over a finite trace rather than a lasso
+    pub const fn safety_prefix(&self) -> bool {
+        matches!(self.display.lasso.shape, LivenessTrace::SafetyPrefix)
+    }
+
+    /// The engine named the property
+    pub fn named(mut self) -> LassoDisplay<'r, B> {
+        self.display.named = true;
+        self.display
+    }
+}
+
+impl<'r, B: RowSink> PendingLassoClose<'r, B> {
+    /// The state the cycle steps back to from the last one
+    pub const fn to(&self) -> usize {
+        self.to
+    }
+
+    /// The engine recovered the closing step
+    pub fn closed(mut self) -> LassoDisplay<'r, B> {
+        self.display.closed = true;
         self.display
     }
 }
@@ -1384,6 +1526,9 @@ pub enum CounterexampleKind {
     Aliased(usize),
     /// A lasso's raw states, closed as given
     Lasso { states: usize, close: LassoClose },
+    /// The states of a safety-temporal violation's trace, which TLC's liveness checker
+    /// records under the ALIAS
+    SafetyPrefix(usize),
     /// None: the search found no failure
     Empty,
 }
@@ -1831,6 +1976,8 @@ impl<'r, C> Evaluating<'r, C> {
 
 #[cfg(test)]
 mod tests {
+    use std::format;
+    use std::string::String;
     use std::vec::Vec;
 
     use super::*;
@@ -1871,7 +2018,7 @@ mod tests {
                     let q = s.request();
                     let len = match q.trace() {
                         TraceSource::Supplied(p) => Some(p.len()),
-                        TraceSource::WorkerLookup(_) => None,
+                        TraceSource::WorkerLookup(_) | TraceSource::Unbound => None,
                     };
                     assert_eq!(q.pass(), AliasPass::Display);
                     ops.push(std::format!("S{}", q.state()));
@@ -1992,6 +2139,81 @@ mod tests {
         assert_eq!(cx.kind(), CounterexampleKind::Aliased(3));
     }
 
+    /// TLC 2026.11.28's order, one worker: its liveness printer recovers the stem and the
+    /// cycle's first state before any row, each later state before the row of the one ahead
+    /// of it, then names the property and recovers the closing step last
+    #[test]
+    fn the_liveness_printer_recovers_between_its_rows() {
+        let order = |lasso: Lasso<'_>| {
+            let mut d = lasso.display(Rows::default());
+            let mut out = Vec::new();
+            let cx = loop {
+                match d.next() {
+                    LassoNext::Recover(r) => {
+                        out.push(format!("R{}-{}", r.from(), r.through()));
+                        d = r.recovered();
+                    }
+                    LassoNext::Show(s) => {
+                        let q = s.request();
+                        out.push(format!("S{}>{}", q.state(), q.paired()));
+                        d = s.shown((q.state(), q.paired(), None));
+                    }
+                    LassoNext::Name(n) => {
+                        out.push(format!("N{}", u8::from(n.safety_prefix())));
+                        d = n.named();
+                    }
+                    LassoNext::Close(c) => {
+                        out.push(format!("C{}", c.to()));
+                        d = c.closed();
+                    }
+                    LassoNext::Done(_, WitnessEnd::Ready(cx)) => break cx,
+                    LassoNext::Done(..) => panic!("a counterexample"),
+                }
+            };
+            (out.join(" "), cx.kind())
+        };
+        let lasso = |stem, states, close| Lasso::new(stem, states, close, true).unwrap();
+        assert_eq!(
+            order(lasso(2, 5, LassoClose::BackTo(2))),
+            (
+                String::from("R0-2 S0>1 S1>2 R3-3 S2>3 R4-4 S3>4 S4>2 N0 C2"),
+                CounterexampleKind::Lasso {
+                    states: 5,
+                    close: LassoClose::BackTo(2)
+                }
+            )
+        );
+        assert_eq!(
+            order(lasso(0, 3, LassoClose::BackTo(0))).0,
+            "R0-1 S0>1 R2-2 S1>2 S2>0 N0 C0"
+        );
+        assert_eq!(
+            order(lasso(2, 3, LassoClose::Stutter)).0,
+            "R0-2 S0>1 S1>2 S2>2 N0"
+        );
+        assert_eq!(order(lasso(0, 1, LassoClose::Stutter)).0, "R0-0 S0>0 N0");
+        let safety = Lasso::safety_prefix(3, true).unwrap();
+        assert_eq!(
+            order(safety),
+            (
+                String::from("R0-1 S0>1 R2-2 S1>2 S2>2 N1"),
+                CounterexampleKind::SafetyPrefix(3)
+            )
+        );
+        assert!(Lasso::safety_prefix(0, true).is_none());
+        let LassoNext::Recover(r) = Lasso::safety_prefix(1, false)
+            .unwrap()
+            .display(Rows::default())
+            .next()
+        else {
+            panic!("the initial state's recovery");
+        };
+        let LassoNext::Show(s) = r.recovered().next() else {
+            panic!("a row");
+        };
+        assert_eq!(s.request().trace(), TraceSource::Unbound);
+    }
+
     #[test]
     fn a_lasso_stem_state_reads_the_states_before_it() {
         let lasso = Lasso::new(1, 3, LassoClose::BackTo(1), true).unwrap();
@@ -2006,6 +2228,9 @@ mod tests {
                     assert_eq!(q.pass(), AliasPass::Display);
                     d = s.shown((q.state(), q.paired(), Some(p.len())));
                 }
+                LassoNext::Recover(r) => d = r.recovered(),
+                LassoNext::Name(n) => d = n.named(),
+                LassoNext::Close(c) => d = c.closed(),
                 LassoNext::Done(rows, _) => break rows,
             }
         };
@@ -2022,6 +2247,9 @@ mod tests {
                     assert_eq!(q.pass(), AliasPass::Display);
                     d = s.shown((q.state(), q.paired(), Some(p.len())));
                 }
+                LassoNext::Recover(r) => d = r.recovered(),
+                LassoNext::Name(n) => d = n.named(),
+                LassoNext::Close(c) => d = c.closed(),
                 LassoNext::Done(rows, _) => break rows,
             }
         };
@@ -2076,6 +2304,9 @@ mod tests {
         let cx = loop {
             match d.next() {
                 LassoNext::Show(s) => d = s.shown((0, 0, None)),
+                LassoNext::Recover(r) => d = r.recovered(),
+                LassoNext::Name(n) => d = n.named(),
+                LassoNext::Close(c) => d = c.closed(),
                 LassoNext::Done(_, WitnessEnd::Ready(cx)) => break cx,
                 LassoNext::Done(..) => panic!("a counterexample"),
             }
@@ -2119,11 +2350,14 @@ mod tests {
             .request()
             .expect("initial failure alias request");
         assert_eq!(init_req.executor(), Executor::Main(MainEnd::InitialFailure));
-        let LassoNext::Show(lasso_pending) = Lasso::new(0, 1, LassoClose::Stutter, true)
+        let LassoNext::Recover(first) = Lasso::new(0, 1, LassoClose::Stutter, true)
             .expect("1-state lasso")
             .display(Rows::default())
             .next()
         else {
+            panic!("expected the initial state's recovery");
+        };
+        let LassoNext::Show(lasso_pending) = first.recovered().next() else {
             panic!("expected lasso show request");
         };
         assert_eq!(lasso_pending.request().executor(), Executor::Liveness);

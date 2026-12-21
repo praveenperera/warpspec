@@ -10,6 +10,7 @@ use crate::value::{Budget, Items, Lazy, LazyFilterId, LazyFunId, Origin, Value};
 use std::ops::Index;
 use std::rc::Rc;
 
+#[derive(Clone)]
 pub(crate) struct Closures<T> {
     slots: BudgetedVec<Option<T>>,
     next: usize,
@@ -518,7 +519,7 @@ mod tests {
             .map(|i| Value::tuple(m.budget().items(vec![Value::Int(i)]).unwrap()))
             .collect();
         let wide = Value::tuple(m.budget().items(distinct).unwrap());
-        m.memory = Gate::with_byte_cap(MemoryLimit::default(), 16 << 10);
+        m.memory = Gate::with_byte_cap(MemoryLimit::default(), 16 << 10).into();
         let err = m.reclaim_closures(&[vec![wide]], &props).unwrap_err();
         assert!(
             err.message()

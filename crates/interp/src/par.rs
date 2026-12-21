@@ -3,7 +3,7 @@
 //! Because `warpspec-value` (`List`, `Value`, `Lazy`, `Gate`) and `warpspec-sema` (`Interner`,
 //! `Atom`) use single-threaded `Rc`/`Cell`/`RefCell`, each worker thread owns an isolated
 //! `Program`, `Machine`, `Interner` (seeded with the coordinator's exact post-startup atom
-//! rank order), symmetry permutations, and liveness `Plan`.
+//! rank order) and symmetry permutations
 //!
 //! States and derived keys cross thread boundaries in flat contiguous byte buffers (`WireBuf`)
 //! with a 1-byte `TAG_SAME_AS_PARENT` shortcut for unchanged variables and zero-allocation
@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
 use crate::fingerprint::{self, State};
 use crate::list::List;
-use crate::live::{Plan, Recorder};
+use crate::live::Recorder;
 use crate::load::{FrozenProgram, Program};
 use crate::snapshot::FrozenSemanticStore;
 use crate::value::{
@@ -51,11 +51,16 @@ pub(crate) const WINDOW: usize = 1024;
 const WORKER_STACK: usize = 32 << 20;
 
 /// Whether `prog` and `limits` are eligible for multi-threaded parallel BFS.
-pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -> bool {
+pub(crate) fn can_parallelize(
+    prog: &Program,
+    limits: &Limits,
+    live: Option<&Recorder<'_>>,
+) -> bool {
     if prog.workers <= 1 || prog.possible || prog.uses_trace || prog.uses_pick_successor {
         return false;
     }
-    if has_live && (prog.plan.view.is_some() || prog.live_runtime) {
+    // every liveness graph needs ordered expansion, including safety tableaux
+    if live.is_some() {
         return false;
     }
     if limits
@@ -901,15 +906,8 @@ impl<'a> WireReader<'a> {
         &mut self,
         v: &Value,
         succ_wire: Option<(&[u8], &[Value])>,
-        exact_dom: bool,
     ) -> Option<bool> {
         let tag = self.u8();
-        if exact_dom
-            && (v.order().is_some_and(|o| !o.is_sorted())
-                || v.normalization() == warpspec_tlc_value::Normalization::Insertion)
-        {
-            return None;
-        }
         match (tag, v) {
             (TAG_FALSE, Value::Bool(b)) => Some(!*b),
             (TAG_TRUE, Value::Bool(b)) => Some(*b),
@@ -927,13 +925,9 @@ impl<'a> WireReader<'a> {
                     skip_value(&mut sr);
                 }
                 if sr.data[sr.pos] == TAG_SAME_AS_PARENT {
-                    Some(if exact_dom {
-                        parent[idx].identical(v)
-                    } else {
-                        parent[idx] == *v
-                    })
+                    Some(parent[idx] == *v)
                 } else {
-                    sr.eq_value_with_refs(v, None, exact_dom)
+                    sr.eq_value_with_refs(v, None)
                 }
             }
             (TAG_SET, Value::Set(xs)) => {
@@ -942,7 +936,7 @@ impl<'a> WireReader<'a> {
                     return Some(false);
                 }
                 for x in xs.iter() {
-                    if !self.eq_value_with_refs(x, succ_wire, exact_dom)? {
+                    if !self.eq_value_with_refs(x, succ_wire)? {
                         return Some(false);
                     }
                 }
@@ -950,12 +944,11 @@ impl<'a> WireReader<'a> {
             }
             // empty records and sequences share a state key, but have distinct runtime classes
             (TAG_SEQ, Value::Rec(..)) | (TAG_REC, Value::Seq(..))
-                if !exact_dom
-                    && match v {
-                        Value::Rec(fs, _) => fs.is_empty(),
-                        Value::Seq(xs, _) => xs.is_empty(),
-                        _ => false,
-                    } =>
+                if match v {
+                    Value::Rec(fs, _) => fs.is_empty(),
+                    Value::Seq(xs, _) => xs.is_empty(),
+                    _ => false,
+                } =>
             {
                 self.u8();
                 let len = self.u32() as usize;
@@ -963,29 +956,29 @@ impl<'a> WireReader<'a> {
                 Some(len == 0)
             }
             // an order other than the sorted one takes the decoder to restore
-            (TAG_SEQ, Value::Seq(xs, dom)) => {
-                let wdom = u8_to_dom(self.u8());
+            (TAG_SEQ, Value::Seq(xs, _)) => {
+                self.u8();
                 let len = self.u32() as usize;
                 if !self.skip_order(len) {
                     return None;
                 }
-                if len != xs.len() || (exact_dom && wdom != *dom) {
+                if len != xs.len() {
                     return Some(false);
                 }
                 for x in xs.iter() {
-                    if !self.eq_value_with_refs(x, succ_wire, exact_dom)? {
+                    if !self.eq_value_with_refs(x, succ_wire)? {
                         return Some(false);
                     }
                 }
                 Some(true)
             }
-            (TAG_REC, Value::Rec(fs, form)) => {
-                let wform = u8_to_form(self.u8());
+            (TAG_REC, Value::Rec(fs, _)) => {
+                self.u8();
                 let len = self.u32() as usize;
                 if !self.skip_order(len) {
                     return None;
                 }
-                if len != fs.len() || (exact_dom && wform != *form) {
+                if len != fs.len() {
                     return Some(false);
                 }
                 for (k, x) in fs.iter() {
@@ -994,24 +987,24 @@ impl<'a> WireReader<'a> {
                     } else {
                         k.as_str() == self.str_bytes()
                     };
-                    if !eq_k || !self.eq_value_with_refs(x, succ_wire, exact_dom)? {
+                    if !eq_k || !self.eq_value_with_refs(x, succ_wire)? {
                         return Some(false);
                     }
                 }
                 Some(true)
             }
-            (TAG_FUN, Value::Fun(kv, dom)) => {
-                let wdom = u8_to_dom(self.u8());
+            (TAG_FUN, Value::Fun(kv, _)) => {
+                self.u8();
                 let len = self.u32() as usize;
                 if !self.skip_order(len) {
                     return None;
                 }
-                if len != kv.len() || (exact_dom && wdom != *dom) {
+                if len != kv.len() {
                     return Some(false);
                 }
                 for (k, x) in kv.iter() {
-                    if !self.eq_value_with_refs(k, succ_wire, exact_dom)?
-                        || !self.eq_value_with_refs(x, succ_wire, exact_dom)?
+                    if !self.eq_value_with_refs(k, succ_wire)?
+                        || !self.eq_value_with_refs(x, succ_wire)?
                     {
                         return Some(false);
                     }
@@ -1022,17 +1015,13 @@ impl<'a> WireReader<'a> {
                 Lazy::Interval(lo, hi) => {
                     let wlo = self.i64();
                     let whi = self.i64();
-                    if exact_dom {
-                        Some(wlo == *lo && whi == *hi)
-                    } else {
-                        // All empty intervals (lo > hi) are equal in TLC and share the same hash.
-                        Some((wlo > whi && *lo > *hi) || (wlo == *lo && whi == *hi))
-                    }
+                    // All empty intervals (lo > hi) are equal in TLC and share the same hash.
+                    Some((wlo > whi && *lo > *hi) || (wlo == *lo && whi == *hi))
                 }
                 _ => None,
             },
             // the same graph can be encoded as a record or a string-keyed function
-            (TAG_REC, Value::Fun(..)) | (TAG_FUN, Value::Rec(..)) if !exact_dom => None,
+            (TAG_REC, Value::Fun(..)) | (TAG_FUN, Value::Rec(..)) => None,
             // lazy literals need the decoder to restore both written and listed order
             (TAG_HELD, _)
             | (TAG_LAZY_OTHER, _)
@@ -1107,8 +1096,7 @@ pub(crate) fn wire_eq_key(
     interner: &Interner,
     budget: Budget<'_>,
 ) -> R<bool> {
-    if let Some(eq) =
-        WireReader::new(key_wire).eq_value_with_refs(cand, Some((succ_wire, parent)), false)
+    if let Some(eq) = WireReader::new(key_wire).eq_value_with_refs(cand, Some((succ_wire, parent)))
     {
         return Ok(eq);
     }
@@ -1135,58 +1123,22 @@ pub(crate) fn wire_eq_state(
     interner: &Interner,
     budget: Budget<'_>,
 ) -> R<bool> {
-    wire_eq_state_inner(wire, parent, cand, atoms, interner, budget, false)
-}
-
-/// Zero-allocation identity check (including domain form `Dom` and interval bounds) so
-/// parallel liveness only reuses precomputed step-atom bits on a `Seen` duplicate when the
-/// generated successor is observationally identical to the retained state.
-pub(crate) fn wire_identical_state(
-    wire: &[u8],
-    parent: &[Value],
-    cand: &[Value],
-    atoms: &[Atom],
-    interner: &Interner,
-    budget: Budget<'_>,
-) -> R<bool> {
-    wire_eq_state_inner(wire, parent, cand, atoms, interner, budget, true)
-}
-
-fn wire_eq_state_inner(
-    wire: &[u8],
-    parent: &[Value],
-    cand: &[Value],
-    atoms: &[Atom],
-    interner: &Interner,
-    budget: Budget<'_>,
-    exact_dom: bool,
-) -> R<bool> {
     let mut r = WireReader::new(wire);
     for k in 0..cand.len() {
         if r.data[r.pos] == TAG_SAME_AS_PARENT {
             r.pos += 1;
-            let same = if exact_dom {
-                parent[k].identical(&cand[k])
-            } else {
-                parent[k] == cand[k]
-            };
-            if !same {
+            if parent[k] != cand[k] {
                 return Ok(false);
             }
         } else {
             let start = r.pos;
-            match r.eq_value_with_refs(&cand[k], None, exact_dom) {
+            match r.eq_value_with_refs(&cand[k], None) {
                 Some(true) => {}
                 Some(false) => return Ok(false),
                 None => {
                     r.pos = start;
                     let v = r.value(atoms, interner, budget)?;
-                    let same = if exact_dom {
-                        v.identical(&cand[k])
-                    } else {
-                        v == cand[k]
-                    };
-                    if !same {
+                    if v != cand[k] {
                         return Ok(false);
                     }
                 }
@@ -1198,7 +1150,6 @@ fn wire_eq_state_inner(
 
 /// Expands a wire-encoded successor state (resolving `TAG_SAME_AS_PARENT` against `parent_wire`)
 /// into a standalone wire-encoded state (no `TAG_SAME_AS_PARENT`) for forwarding to `CheckInvs`
-/// or `EvalLiveStates`.
 pub(crate) fn materialize_wire_state(
     wire: &[u8],
     parent: &[Value],
@@ -1378,9 +1329,6 @@ pub(crate) enum SuccEntry {
         /// Result of action-property evaluation; stored as `Result` so an action-property
         /// error never preempts an invariant breach on the same newly discovered successor.
         act_prop: Result<Option<(usize, Breach)>, SendFault>,
-        /// Precomputed liveness step-atom bits for `(parent, succ)` when `has_live && !has_view`,
-        /// evaluated after parent enumeration completes so step-atom errors never preempt safety.
-        ebits: Option<Result<Vec<u64>, SendFault>>,
     },
     Pruned {
         state: Range<usize>,
@@ -1403,8 +1351,6 @@ pub(crate) struct ParentResult {
     pub buf: Vec<u8>,
     pub count: u64,
     pub entries: Vec<SuccEntry>,
-    /// Precomputed liveness step-atom bits for the stuttering edge `(parent, parent)`.
-    pub stutter_ebits: Option<Result<Vec<u64>, SendFault>>,
     pub next_error: Option<SendBroken>,
     pub fault: Option<SendFault>,
     pub interned_fresh: bool,
@@ -1415,11 +1361,6 @@ pub(crate) enum InvResult {
     Ok(Option<(usize, Breach)>),
     Fault(SendFault),
     InternedFresh,
-}
-
-pub(crate) struct LiveStateResult {
-    pub state_bits: Vec<Result<Vec<u64>, SendFault>>,
-    pub interned_fresh: bool,
 }
 
 fn encode_label(buf: &mut Vec<u8>, l: &Label, base_ranked: usize, fresh: &mut bool) -> WireLabel {
@@ -1473,13 +1414,11 @@ struct WorkerInit {
     store: FrozenSemanticStore,
     limits: Limits,
     deadline: Option<Instant>,
-    has_live: bool,
 }
 
 enum Job {
     Expand(ExpandJob),
     CheckInvs(InvJob),
-    EvalLiveStates(LiveStatesJob),
     Init(InitJob),
 }
 
@@ -1533,7 +1472,6 @@ struct ExpandJob {
     parent_ranges: Vec<Range<usize>>,
     depth: u64,
     check_invs_on_kept: bool,
-    eval_ebits: bool,
     cursor: AtomicUsize,
     earliest_stop: AtomicUsize,
     results: Vec<Mutex<Option<ParentResult>>>,
@@ -1546,24 +1484,6 @@ struct InvJob {
     cursor: AtomicUsize,
     earliest_fail: AtomicUsize,
     results: Vec<Mutex<Option<InvResult>>>,
-}
-
-type LiveStateSlot = Mutex<Option<Result<Vec<u64>, SendFault>>>;
-
-/// Which subset of state atoms a parallel `eval_live_states` batch evaluates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LiveAtomSet {
-    /// `Plan::tableau_atoms` (`TableauLiveChecker`), evaluated on newly discovered successors.
-    Tableau,
-}
-
-struct LiveStatesJob {
-    states_buf: Vec<u8>,
-    state_ranges: Vec<Range<usize>>,
-    atoms: LiveAtomSet,
-    cursor: AtomicUsize,
-    results: Vec<LiveStateSlot>,
-    interned_fresh: AtomicBool,
 }
 
 struct PoolState {
@@ -1617,7 +1537,6 @@ impl ParPool {
         prog: &Program,
         limits: &Limits,
         deadline: Option<Instant>,
-        has_live: bool,
     ) -> Option<Self> {
         let workers = (prog.workers as usize).max(1);
         if workers <= 1 || !prog.interner.can_snapshot_order() {
@@ -1644,7 +1563,6 @@ impl ParPool {
             store,
             limits: limits.clone(),
             deadline,
-            has_live,
         });
         let shared = Arc::new(Shared {
             mu: Mutex::new(PoolState {
@@ -1722,7 +1640,6 @@ impl ParPool {
         parent_ranges: Vec<Range<usize>>,
         depth: u64,
         check_invs_on_kept: bool,
-        eval_ebits: bool,
     ) -> R<Vec<Option<ParentResult>>> {
         let n = parent_ranges.len();
         let results: Vec<Mutex<Option<ParentResult>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -1731,7 +1648,6 @@ impl ParPool {
             parent_ranges,
             depth,
             check_invs_on_kept,
-            eval_ebits,
             cursor: AtomicUsize::new(0),
             earliest_stop: AtomicUsize::new(usize::MAX),
             results,
@@ -1772,41 +1688,6 @@ impl ParPool {
             .iter()
             .map(|m| m.lock().expect("result mutex").take())
             .collect())
-    }
-
-    pub(crate) fn eval_live_states(
-        &self,
-        states_buf: Vec<u8>,
-        state_ranges: Vec<Range<usize>>,
-        atoms: LiveAtomSet,
-    ) -> R<LiveStateResult> {
-        let n = state_ranges.len();
-        let results = (0..n).map(|_| Mutex::new(None)).collect();
-        let job = Arc::new(Job::EvalLiveStates(LiveStatesJob {
-            states_buf,
-            state_ranges,
-            atoms,
-            cursor: AtomicUsize::new(0),
-            results,
-            interned_fresh: AtomicBool::new(false),
-        }));
-        self.dispatch(Arc::clone(&job))?;
-        let Job::EvalLiveStates(lj) = job.as_ref() else {
-            unreachable!();
-        };
-        Ok(LiveStateResult {
-            state_bits: lj
-                .results
-                .iter()
-                .map(|m| {
-                    m.lock()
-                        .expect("result mutex")
-                        .take()
-                        .expect("every live state evaluated")
-                })
-                .collect(),
-            interned_fresh: lj.interned_fresh.load(Ordering::Relaxed),
-        })
     }
 }
 
@@ -1950,18 +1831,6 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
             return;
         }
     };
-    let plan = if init.has_live {
-        match Plan::new(&m, &props.temporal) {
-            Ok(p) => p,
-            Err(_) => {
-                mark_init(&shared, true);
-                guard.armed = false;
-                return;
-            }
-        }
-    } else {
-        None
-    };
     m.enter_stage(Stage::Search);
     mark_init(&shared, false);
 
@@ -1984,23 +1853,10 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
 
         if let Some(job) = job {
             match job.as_ref() {
-                Job::Expand(ej) => run_expand_job(
-                    &m,
-                    &prog,
-                    &props,
-                    &perms,
-                    plan.as_ref(),
-                    &atoms,
-                    base_ranked,
-                    &mut buf,
-                    ej,
-                ),
-                Job::CheckInvs(ij) => run_inv_job(&m, &prog, &props, &atoms, base_ranked, ij),
-                Job::EvalLiveStates(lj) => {
-                    if let Some(plan) = &plan {
-                        run_live_states_job(&m, &prog, plan, &atoms, base_ranked, lj);
-                    }
+                Job::Expand(ej) => {
+                    run_expand_job(&m, &prog, &props, &perms, &atoms, base_ranked, &mut buf, ej)
                 }
+                Job::CheckInvs(ij) => run_inv_job(&m, &prog, &props, &atoms, base_ranked, ij),
                 Job::Init(ij) => run_init_job(&m, &prog, &props, base_ranked, ij),
             }
             drop(job);
@@ -2224,7 +2080,6 @@ fn run_expand_job<'p>(
     prog: &'p Program,
     props: &crate::live::ResolvedProps<'p>,
     perms: &[HashMap<Atom, Value>],
-    plan: Option<&Plan<'p>>,
     atoms: &[Atom],
     base_ranked: usize,
     buf: &mut Vec<Option<Value>>,
@@ -2253,7 +2108,6 @@ fn run_expand_job<'p>(
                     buf: Vec::new(),
                     count: 0,
                     entries: Vec::new(),
-                    stutter_ebits: None,
                     next_error: None,
                     fault: Some(fault),
                     interned_fresh: false,
@@ -2265,7 +2119,6 @@ fn run_expand_job<'p>(
                 prog,
                 props,
                 perms,
-                plan.filter(|_| job.eval_ebits),
                 atoms,
                 base_ranked,
                 buf,
@@ -2303,7 +2156,6 @@ fn expand_one_parent<'p>(
     prog: &'p Program,
     props: &crate::live::ResolvedProps<'p>,
     perms: &[HashMap<Atom, Value>],
-    plan: Option<&Plan<'p>>,
     atoms: &[Atom],
     base_ranked: usize,
     buf: &mut Vec<Option<Value>>,
@@ -2325,7 +2177,6 @@ fn expand_one_parent<'p>(
                 buf: Vec::new(),
                 count: 0,
                 entries: Vec::new(),
-                stutter_ebits: None,
                 next_error: None,
                 fault: Some(fault_to_send(m, f)),
                 interned_fresh: false,
@@ -2340,7 +2191,6 @@ fn expand_one_parent<'p>(
             buf: Vec::new(),
             count: 0,
             entries: Vec::new(),
-            stutter_ebits: None,
             next_error: None,
             fault: None,
             interned_fresh: true,
@@ -2354,7 +2204,6 @@ fn expand_one_parent<'p>(
     let mut count = 0u64;
     let mut entries = Vec::new();
     let mut fresh = false;
-    let mut stopped_early = false;
     let mut next_admit_bytes = 1usize << 20;
     let mut next_admit_entries = 4096usize;
     m.level.set(depth);
@@ -2399,7 +2248,6 @@ fn expand_one_parent<'p>(
                         vars,
                         label,
                     });
-                    stopped_early = true;
                     return Ok(false);
                 }
                 Err((by, f)) => {
@@ -2420,7 +2268,6 @@ fn expand_one_parent<'p>(
                         vars,
                         label,
                     });
-                    stopped_early = true;
                     return Ok(false);
                 }
             };
@@ -2446,7 +2293,6 @@ fn expand_one_parent<'p>(
                     eval_action_props(m, props, &s, eff_st, depth).map_err(|f| fault_to_send(m, f));
                 if !matches!(act_prop, Ok(None)) {
                     stop_now = true;
-                    stopped_early = true;
                 }
                 let state = match &derived.state {
                     Some(v) => encode_state(&mut wbuf, v, base_ranked, &mut fresh),
@@ -2467,7 +2313,6 @@ fn expand_one_parent<'p>(
                     action: action_lbl,
                     inv_breach,
                     act_prop,
-                    ebits: None,
                 });
             } else {
                 let inv_breach = eval_invariants(m, props, t.st(), depth + 1)?;
@@ -2478,7 +2323,6 @@ fn expand_one_parent<'p>(
                 };
                 if inv_breach.is_some() || !matches!(act_prop, Ok(None)) {
                     stop_now = true;
-                    stopped_early = true;
                 }
                 let state = if stop_now {
                     encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh)
@@ -2511,56 +2355,10 @@ fn expand_one_parent<'p>(
     match res {
         Ok(extra) => {
             count += extra;
-            // Evaluate liveness step atoms AFTER enumeration finishes, decoding each successor
-            // on demand from `wbuf` (zero retained `List<Value>` buffering), and skipping
-            // decoding altogether when `plan.used_step` is empty.
-            let stutter_ebits = if let Some(p) = plan
-                && !stopped_early
-                && !fresh
-                && !(count == 0 && prog.check_deadlock)
-            {
-                let ew = p.step.len().div_ceil(64).max(1);
-                if p.used_step.is_empty() {
-                    for entry in &mut entries {
-                        if let SuccEntry::Kept { ebits, .. } = entry {
-                            *ebits = Some(Ok(vec![0u64; ew]));
-                        }
-                    }
-                    Some(Ok(vec![0u64; ew]))
-                } else {
-                    for entry in &mut entries {
-                        if let SuccEntry::Kept { state, ebits, .. } = entry {
-                            let bits = decode_state(
-                                &wbuf[state.clone()],
-                                Some(&s),
-                                prog.hir.vars.len(),
-                                atoms,
-                                &prog.interner,
-                                m.budget(),
-                            )
-                            .and_then(|tv| {
-                                tv.iter().for_each(value::fingerprinted);
-                                Recorder::eval_step_bits(m, p, &s, &tv)
-                            })
-                            .map_err(|f| fault_to_send(m, f));
-                            *ebits = Some(bits);
-                        }
-                    }
-                    let stutter =
-                        Recorder::eval_step_bits(m, p, &s, &s).map_err(|f| fault_to_send(m, f));
-                    if prog.interner.ranked() > base_ranked {
-                        fresh = true;
-                    }
-                    Some(stutter)
-                }
-            } else {
-                None
-            };
             ParentResult {
                 buf: wbuf,
                 count,
                 entries,
-                stutter_ebits,
                 next_error: None,
                 fault: None,
                 interned_fresh: fresh,
@@ -2576,7 +2374,6 @@ fn expand_one_parent<'p>(
                     buf: wbuf,
                     count,
                     entries,
-                    stutter_ebits: None,
                     next_error: None,
                     fault: Some(fault_to_send(m, f.fault)),
                     interned_fresh: fresh,
@@ -2607,7 +2404,6 @@ fn expand_one_parent<'p>(
                 buf: wbuf,
                 count,
                 entries,
-                stutter_ebits: None,
                 next_error: Some(SendBroken {
                     action: f.action.map(|a| a.to_string()),
                     message,
@@ -2803,49 +2599,6 @@ fn run_inv_job<'a>(
     }
 }
 
-fn run_live_states_job<'p>(
-    m: &Machine<'p>,
-    prog: &'p Program,
-    plan: &Plan<'p>,
-    atoms: &[Atom],
-    base_ranked: usize,
-    job: &LiveStatesJob,
-) {
-    let n = job.state_ranges.len();
-    let chunk = if n < 64 { 8 } else { 16 };
-    loop {
-        let start = job.cursor.fetch_add(chunk, Ordering::Relaxed);
-        if start >= n {
-            break;
-        }
-        let end = (start + chunk).min(n);
-        for idx in start..end {
-            let wire = &job.states_buf[job.state_ranges[idx].clone()];
-            let r = decode_state(
-                wire,
-                None,
-                prog.hir.vars.len(),
-                atoms,
-                &prog.interner,
-                m.budget(),
-            )
-            .and_then(|s| {
-                if prog.plan.view.is_none() {
-                    s.iter().for_each(value::fingerprinted);
-                }
-                let subset = match job.atoms {
-                    LiveAtomSet::Tableau => &plan.tableau_atoms,
-                };
-                Recorder::eval_state_atoms(m, plan, subset, &s)
-            })
-            .map_err(|f| fault_to_send(m, f));
-            if prog.interner.ranked() > base_ranked {
-                job.interned_fresh.store(true, Ordering::Relaxed);
-            }
-            *job.results[idx].lock().expect("live state slot") = Some(r);
-        }
-    }
-}
 fn finish_init(shared: &Shared, handles: Vec<JoinHandle<()>>) -> Option<Vec<JoinHandle<()>>> {
     let mut st = shared.mu.lock().expect("pool mutex");
     while st.init_remaining > 0 {
@@ -2871,6 +2624,7 @@ mod tests {
     use super::*;
     use crate::error::TlcError;
     use crate::value::visit_lazy_values;
+    use std::sync::atomic::AtomicBool;
     use warpspec_value::ArithmeticFault;
 
     fn interval(lo: i64, hi: i64) -> Value {
@@ -2904,7 +2658,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_eq_state_equates_interval_with_listed_set_and_respects_exact_dom() {
+    fn wire_eq_state_equates_interval_with_listed_set_and_preserves_domain_on_decode() {
         let interner = Interner::default();
         let a = interner.atom("a");
         let b = interner.atom("b");
@@ -2924,10 +2678,9 @@ mod tests {
                 wire_eq_state(&wire, &parent, &cand, &atoms, &interner, budget).unwrap(),
                 expect_eq
             );
-            assert_eq!(
-                wire_identical_state(&wire, &parent, &cand, &atoms, &interner, budget).unwrap(),
-                expect_ident
-            );
+            let decoded =
+                decode_state(&wire, Some(&parent), cand.len(), &atoms, &interner, budget).unwrap();
+            assert_eq!(decoded[0].identical(&cand[0]), expect_ident);
         };
 
         let record = Value::rec(vec![(a.clone(), Value::Int(1))], budget).unwrap();
@@ -3266,7 +3019,7 @@ mod tests {
                 let cand = [c.clone(), Value::Bool(true)];
                 assert_eq!(a.hash64(), c.hash64());
                 assert!(wire_eq_state(&buf, &[], &cand, &[], &i, b).unwrap());
-                assert!(!wire_identical_state(&buf, &[], &cand, &[], &i, b).unwrap());
+                assert!(!decode_value(&buf, &[], &i, b).unwrap().identical(c));
             }
         }
     }
@@ -3287,7 +3040,11 @@ mod tests {
             encode_value(&mut buf, stored, atoms.len(), &mut false);
             let state = std::slice::from_ref(candidate);
             assert!(wire_eq_state(&buf, &[], state, &atoms, &i, b).unwrap());
-            assert!(!wire_identical_state(&buf, &[], state, &atoms, &i, b).unwrap());
+            assert!(
+                !decode_value(&buf, &atoms, &i, b)
+                    .unwrap()
+                    .identical(candidate)
+            );
         }
     }
 
@@ -3334,10 +3091,6 @@ mod tests {
             assert_eq!(
                 wire_eq_state(&buf, &[], cand, &atoms, &i, b).unwrap(),
                 f == listed
-            );
-            assert_eq!(
-                wire_identical_state(&buf, &[], cand, &atoms, &i, b).unwrap(),
-                f.identical(&listed)
             );
             buf.push(TAG_TRUE);
             let mut r = WireReader::new(&buf);

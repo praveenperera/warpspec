@@ -16,9 +16,10 @@
 
 mod formula;
 mod graph;
+mod order;
 mod product;
 
-pub(crate) use graph::{AtomFault, ScheduleError, eval_state_raw};
+pub(crate) use graph::{AtomFault, Expansion, Regenerate, eval_state_raw};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -28,12 +29,15 @@ use crate::action::Label;
 use crate::check::Lasso;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
-use crate::finalize::LassoStates;
+use crate::finalize::{
+    self, Finalized, Finalizers, LassoStates, LivenessRecovery, RecoveredWalk, Unreplayed,
+    liveness_postconditions,
+};
 use crate::list::List;
 use crate::memory::{BudgetedVec, Gate};
 use crate::render::show_state;
 use crate::value::Value;
-use warpspec_abi::finalization::LassoClose;
+use warpspec_abi::finalization::{self as fin, CheckEnd, LassoClose, SearchCounts};
 use warpspec_tableau::Tf;
 
 use formula::Check;
@@ -44,10 +48,13 @@ use product::{Stems, view_refusal};
 /// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
 /// numbered once met
 pub(crate) trait Replay {
-    /// Run the initial predicate and actions TLC uses to recover a lasso
-    fn recover_lasso(&self, path: &[u32]) -> R<List<Value>>;
-    /// Recover the action on the final non-stuttering step after naming the properties
-    fn close_cycle(&self, from: &List<Value>, to: u32) -> R<()>;
+    /// Recover the trace's state in node `to` as TLC does, running Init again where `from`
+    /// is None, and otherwise Next from state `from` at depth `level`, the depth of the state
+    /// it steps to less one
+    fn recover_step(&self, from: Option<&List<Value>>, to: u32, level: u64) -> R<List<Value>>;
+    /// Recover the action on the final non-stuttering step after naming the properties, from
+    /// the lasso's last state `from` at depth `level`
+    fn close_cycle(&self, from: &List<Value>, to: u32, level: u64) -> R<()>;
     /// The number of state `s`, which it is given if it has none yet
     fn number(&self, s: &List<Value>) -> R<u32>;
     /// The state numbered `n`
@@ -67,41 +74,212 @@ pub(crate) trait Replay {
     fn first_of_view(&self, from: u32, to: u32) -> R<Option<(Label, u32)>>;
 }
 
+/// A temporal property's violation the liveness check found over its graph
+pub(crate) struct Violation {
+    pub(crate) property: String,
+    pub(crate) lasso: Lasso,
+    pub(crate) states: LassoStates,
+    /// The graph's states the lasso walks, stem first, where the graph keeps TLC's schedule
+    /// and TLC's recovery of the lasso runs Init and Next again
+    walk: Option<Vec<u32>>,
+}
+
+impl Violation {
+    /// TLC's liveness printer over the lasso: its recovery through `replay` where the graph
+    /// `g` keeps TLC's schedule, the ALIAS rows and the POSTCONDITIONs of `finalizers` with
+    /// the search's `counts`, all in TLC's order. Nothing is finalized with no `finalizers`
+    pub(crate) fn print<'p>(
+        &self,
+        m: &Machine<'p>,
+        g: &Recorder<'p>,
+        replay: &dyn Replay,
+        finalizers: Option<&Finalizers>,
+        counts: SearchCounts,
+    ) -> R<Option<Finalized>> {
+        let LassoStates {
+            states,
+            stem,
+            close,
+        } = &self.states;
+        let postconditions = liveness_postconditions(finalizers, CheckEnd::LivenessViolated);
+        let lasso = fin::Lasso::new(*stem, states.len(), *close, postconditions)
+            .ok_or_else(|| Fault::unsupported("a lasso TLC's liveness printer cannot show"))?;
+        let mut walked;
+        let recovery: &mut dyn LivenessRecovery = match &self.walk {
+            Some(walk) => {
+                walked = WalkReplay::lasso(m, g, replay, walk, *stem);
+                &mut walked
+            }
+            None => &mut Unreplayed,
+        };
+        match finalizers {
+            Some(f) => f
+                .print_liveness(m, lasso, states, counts, recovery)
+                .map(Some),
+            None => finalize::recover_liveness(lasso, states, recovery).map(|()| None),
+        }
+    }
+}
+
+/// The recovery TLC's liveness printer runs over the graph's states `walk`: each state again
+/// by Init or by Next from the one before it, then, over a lasso, the naming of the property
+/// and the closing step
+pub(crate) struct WalkReplay<'a, 'p> {
+    m: &'a Machine<'p>,
+    g: &'a Recorder<'p>,
+    replay: &'a dyn Replay,
+    walk: &'a [u32],
+    /// How many states come before the cycle, none for a safety-temporal violation's trace
+    stem: Option<usize>,
+    last: Option<List<Value>>,
+}
+
+impl<'a, 'p> WalkReplay<'a, 'p> {
+    /// Over the lasso `walk`, whose first `stem` states come before the cycle
+    fn lasso(
+        m: &'a Machine<'p>,
+        g: &'a Recorder<'p>,
+        replay: &'a dyn Replay,
+        walk: &'a [u32],
+        stem: usize,
+    ) -> Self {
+        WalkReplay {
+            m,
+            g,
+            replay,
+            walk,
+            stem: Some(stem),
+            last: None,
+        }
+    }
+
+    /// Over the finite trace `walk` to a state that violates a safety part of a temporal
+    /// property. Naming the property evaluates nothing the check can observe, as the check
+    /// refuses a property that reaches a runtime operator there
+    pub(crate) fn safety(
+        m: &'a Machine<'p>,
+        g: &'a Recorder<'p>,
+        replay: &'a dyn Replay,
+        walk: &'a [u32],
+    ) -> Self {
+        WalkReplay {
+            m,
+            g,
+            replay,
+            walk,
+            stem: None,
+            last: None,
+        }
+    }
+}
+
+impl LivenessRecovery for WalkReplay<'_, '_> {
+    fn recover(&mut self, from: usize, through: usize, walk: &mut RecoveredWalk) -> R<()> {
+        for i in from..=through {
+            let prev = match (i, &self.last) {
+                (0, _) => None,
+                (_, Some(prev)) => Some(prev),
+                (_, None) => {
+                    return Err(Fault::unsupported(
+                        "a lasso step recovered before the state it leaves",
+                    ));
+                }
+            };
+            let to = *self
+                .walk
+                .get(i)
+                .ok_or_else(|| Fault::unsupported("a lasso recovered past its states"))?;
+            // the step into the state at index i runs at the depth of the one it leaves
+            let state = self.replay.recover_step(prev, to, i as u64)?;
+            walk.recovered(i, state.clone())?;
+            self.last = Some(state);
+        }
+        Ok(())
+    }
+
+    fn name(&mut self, safety_prefix: bool) -> R<()> {
+        match (self.stem, safety_prefix) {
+            (Some(stem), false) => self.g.replay_properties(self.m, self.walk, stem),
+            (None, true) => Ok(()),
+            (Some(_), true) | (None, false) => Err(Fault::unsupported(
+                "naming a property over a trace of another shape",
+            )),
+        }
+    }
+
+    fn close(&mut self, to: usize) -> R<()> {
+        let last = self
+            .last
+            .as_ref()
+            .ok_or_else(|| Fault::unsupported("a lasso closed before it was recovered"))?;
+        let back = *self
+            .walk
+            .get(to)
+            .ok_or_else(|| Fault::unsupported("a lasso closing past its states"))?;
+        self.replay.close_cycle(last, back, self.walk.len() as u64)
+    }
+}
+
+/// How TLC comes by the states of a counterexample the check reports
+#[derive(Clone, Copy)]
+pub(crate) enum Recovery<'a> {
+    /// They are the run's own, as a simulation's are
+    Own,
+    /// TLC runs Init, Next and the tableau again, which the check does under this plan
+    Rerun(&'a crate::uses::ExecutionPlan),
+}
+
 /// The first check that fails over the graph `g` records, with its PROPERTY, its lasso and
 /// the lasso's states, or None when every check holds; a graph of views replays its lasso
-/// through `replay`
+/// through `replay`. A graph that keeps TLC's schedule leaves the lasso's recovery to
+/// [`Violation::print`]
 pub(crate) fn check<'p>(
     m: &Machine<'p>,
     g: &Recorder<'p>,
     replay: Option<&dyn Replay>,
-) -> R<Option<(String, Lasso, LassoStates)>> {
+    recovery: Recovery<'_>,
+) -> R<Option<Violation>> {
     let plan = &g.plan;
     for c in &plan.checks {
         let property = &c.property;
         let Some(out) = product::check(m, g, property, &c.tableau, &plan.fair)? else {
             continue;
         };
-        if !m.prog.simulate_mode
-            && m.prog.live_runtime
-            && (!g.use_tlc_schedule() || replay.is_none())
-            && m.prints.borrow().len() > m.startup_prints()
+        // TLC recovers the lasso by running Init and Next again, repeating what they print and
+        // write to its registers, and evaluates the tableau on it. Only a graph that keeps
+        // TLC's schedule with a replay runs them again here; a graph of views never does, so
+        // the plan must show TLC's walk changes nothing and sees what the search saw
+        let walked = !g.view && g.plan.replay.is_some() && replay.is_some();
+        if let Recovery::Rerun(exec) = recovery
+            && !walked
         {
-            return Err(Fault::unsupported(
-                "lasso recovery cannot repeat the search prints in TLC order",
-            ));
+            exec.unwalked_recovery()
+                .map_err(|r| Fault::unsupported(r.to_string()))?;
         }
-        let (lasso, behavior) = match (g.view, replay) {
-            (false, _) => render(m, g, property, out.stem, out.cycle, replay)?,
+        let (lasso, states, walk) = match (g.view, replay) {
+            (false, _) => {
+                let (stem, cycle) = (out.stem, out.cycle);
+                let (lasso, states, all) = render(m, g, property, stem, cycle)?;
+                (lasso, states, walked.then_some(all))
+            }
             // the replay checks are bounded by the states they may meet rather than by the
             // time limit, which would hand a check whose search is done to the compiled
             // pipeline only to make the same checks there after its compile
-            (true, Some(rp)) => m.untimed(|| replay_views(m, g, rp, c, out))?,
+            (true, Some(rp)) => {
+                let (lasso, states) = m.untimed(|| replay_views(m, g, rp, c, out))?;
+                (lasso, states, None)
+            }
             (true, None) => unreachable!("a graph of views is checked with TLC's replay"),
         };
         m.messages.borrow_mut().warn_stuttering = lasso.cycle == 1
             && !m.prog.has_specification
             && (!plan.fair.is_empty() || warns_on_stutter(&c.formula));
-        return Ok(Some((property.clone(), lasso, behavior)));
+        return Ok(Some(Violation {
+            property: property.clone(),
+            lasso,
+            states,
+            walk,
+        }));
     }
     Ok(None)
 }
@@ -144,11 +322,6 @@ fn replay_views(
         if *comp != out.comp_states {
             walk.component(&r, comp, None, bounds)?;
         }
-    }
-    if out.ambiguous {
-        return Err(view_refusal(format!(
-            ": {property} is violated in multiple fair accepting components, where TLC's counterexample depends on its fingerprint order"
-        )));
     }
     render_views(m, rp, property, out.stem, out.cycle).map_err(|e| {
         view_refusal(format!(
@@ -447,29 +620,21 @@ fn op_name(action: &str) -> &str {
 /// The lasso through `stem` into `cycle` as TLC prints it and as the runner's JSON:
 /// `{"stem": [state], "cycle": [state], "back_to": {"state", "action"}}`. Stuttering steps
 /// (a state repeated) are dropped, as a temporal property cannot tell a behavior from one
-/// with stuttering steps added or removed, so a cycle of one state stutters there forever
+/// with stuttering steps added or removed, so a cycle of one state stutters there forever.
+/// Also the graph's states the lasso walks, stem first
 fn render<'p>(
     m: &Machine<'p>,
     g: &Recorder<'p>,
     property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
-    replay: Option<&dyn Replay>,
-) -> R<(Lasso, LassoStates)> {
+) -> R<(Lasso, LassoStates, Vec<u32>)> {
     normalize_walk(&mut stem, &mut cycle);
     let all: Vec<u32> = stem.iter().chain(&cycle).copied().collect();
-    if g.use_tlc_schedule()
-        && let Some(replay) = replay
-    {
-        let last = replay.recover_lasso(&all)?;
-        g.replay_properties(m, &all, stem.len())?;
-        if cycle.len() > 1 {
-            replay.close_cycle(&last, cycle[0])?;
-        }
-    }
-    render_walk(m, property, &g.states, &all, stem.len(), |s, t| {
+    let (lasso, states) = render_walk(m, property, &g.states, &all, stem.len(), |s, t| {
         g.edge_between(s, t).and_then(|e| g.labels[e].as_ref())
-    })
+    })?;
+    Ok((lasso, states, all))
 }
 
 pub(crate) fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>) {

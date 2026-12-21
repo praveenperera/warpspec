@@ -332,6 +332,19 @@ pub(crate) fn diagnostic_action(
     )
 }
 
+/// Every successor action `index` gives from `s`, as TLC's liveness revisit generates them
+/// all before checking any (`Tool.getNextStates(action, s)`), so no CONSTRAINT is asked as
+/// they are built
+pub(crate) fn action_states(
+    m: &Machine<'_>,
+    s: &[Value],
+    next: &mut Vec<Option<Value>>,
+    index: usize,
+    sink: &mut Sink<'_>,
+) -> Result<u64, NextFault> {
+    enumerate_actions(m, s, next, sink, Some(index))
+}
+
 fn enumerate_actions(
     m: &Machine<'_>,
     s: &[Value],
@@ -339,7 +352,8 @@ fn enumerate_actions(
     sink: &mut Sink<'_>,
     index: Option<usize>,
 ) -> Result<u64, NextFault> {
-    let recovering = matches!(sink, Sink::Recovery(..));
+    // only the search's own enumeration asks the CONSTRAINT as it builds a successor
+    let batched = matches!(sink, Sink::Recovery(..)) || index.is_some();
     let mut e = Enum {
         m,
         s: St::Full(s),
@@ -349,7 +363,7 @@ fn enumerate_actions(
         failed_in: None,
         failed_split: None,
         partial: None,
-        early: (!recovering && m.prog.conjuncts.first().is_some_and(|c| c.early.is_some()))
+        early: (!batched && m.prog.conjuncts.first().is_some_and(|c| c.early.is_some()))
             .then_some(Known::NONE),
         fork: None,
         skipping: false,

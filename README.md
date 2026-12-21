@@ -16,6 +16,8 @@ Arithmetic overflow and division by zero in a successor have TLC’s module exit
 
 For a temporal property, warpspec checks specification assumptions before it checks the property. A postcondition can read a numbered register set by an assumption if the search leaves it unchanged. See [Liveness](docs/architecture.md#liveness) for when each type of property runs.
 
+The interpreter checks temporal safety properties during the search, including when `VIEW` keeps each state distinct. It stops without a verdict if different states share a view during a safety check, or if successor order or an error retry could change the result or printed output.
+
 With [depth-first search](docs/architecture.md#depth-first-iterative-deepening), TLC can select a different initial state on each run. If two paths fail for different reasons, the exit code depends on which path fails first. warpspec visits initial states in the order that `Init` generates them.
 
 Beta. The CLI and supported TLA+ subset are still changing.

@@ -652,8 +652,9 @@ fn run_inner<'a>(
         }
 
         if let Some(plan) = temporal.take() {
-            let mut graph = Recorder::new(plan, false);
-            if graph.use_tlc_schedule() || graph.has_safety_temporal() {
+            let counters = crate::uses::ExecutionPlan::new(prog, &props).counters;
+            let mut graph = Recorder::new(plan, false, counters);
+            if graph.has_safety_temporal() {
                 return Err(Stop::Unsupported(
                     "simulated liveness with effects or safety-temporal checks".into(),
                 ));
@@ -767,13 +768,13 @@ fn check_behavior<'p>(
     }
     for (from, outgoing) in (0u32..).zip(edges) {
         for (to, label) in outgoing {
-            graph.edge(m, from, to, label, || unreachable!("no VIEW"))?;
+            graph.edge(m, from, to, label, None)?;
         }
         // expanded adds TLC's stuttering edge even at the last state
         graph.expanded(m, from)?;
         graph.eval_source_state(m, from)?;
     }
-    Ok(live::check(m, graph, None)?.map(|(property, lasso, _)| (property, lasso)))
+    Ok(live::check(m, graph, None, live::Recovery::Own)?.map(|f| (f.property, f.lasso)))
 }
 
 enum SimBreach {

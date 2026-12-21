@@ -1,7 +1,5 @@
 use warpspec_sema::level::{Global, LevelSemantics, ModuleNames, module_level};
-use warpspec_sema::liveness::{
-    Property, Setup, SpecBox, always_name, dnf_overflow, property, setup, spec_box,
-};
+use warpspec_sema::liveness::{Property, Setup, SpecBox, always_name, property, setup, spec_box};
 use warpspec_syntax::lower::{Ast, Module, expand, parse_module};
 
 #[derive(Clone, Copy)]
@@ -140,8 +138,6 @@ fn fairness_precedes_properties_only_when_there_is_a_tableau() {
         ]
     );
     assert_eq!(setup(&[] as &[u8], &[1]).next(), Some(Setup::Property(&1)));
-    assert!(!dnf_overflow(30));
-    assert!(dnf_overflow(31));
 }
 
 #[test]

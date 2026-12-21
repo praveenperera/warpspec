@@ -1341,7 +1341,7 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
     let graph_ram = (sb.len() + eb.len() + off.len() * 8 + dst.len() * 4) as u64;
     let mem = Mem::new(spill);
     for (check, c) in live.checks.iter().enumerate() {
-        if let Some((stem, cycle)) = product::check_product(&g, c, live.fair, graph_ram, &mem, true)?.lasso {
+        if let Some((stem, cycle)) = product::check(&g, c, live.fair, graph_ram, &mem)?.lasso {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| states[i as usize]).collect();
             return Ok(Some(BehaviorViolation { check, lasso: Lasso::new(at(stem), at(cycle))? }));
         }
@@ -2129,14 +2129,6 @@ fn explore<P: Spec>(
                         check_view_component_replay::<P>(&g, &view, comp, None, max_returns, c.0)?;
                     }
                 }
-                if r.ambiguous_component {
-                    return Err(color_eyre::Report::new(crate::HostStop::need_skip_liveness(
-                        format!(
-                            "liveness under the cfg's VIEW: {} is violated in multiple fair accepting components, where TLC's counterexample depends on its fingerprint order (--skip-liveness checks safety only)",
-                            c.0
-                        ),
-                    )));
-                }
             }
             // the counterexample as TLC prints it, rendered before the report counts its steps.
             // Under VIEW, always validate TLC's concrete first-of-view replay (even without
@@ -2780,20 +2772,13 @@ mod tests {
     }
 
     #[test]
-    fn stuttering_cycle_takes_the_shortest_stem() {
+    fn stuttering_cycle_uses_the_first_completed_component() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        // without fairness the counter may stutter at x = 0 forever, which never reaches
-        // x = 3: a lasso of one state. TLC's search prints one that climbs to x = 2 first
-        let mut text = None;
-        let out = search::<live_unfair::Params>(false, 2, Some(&mut text), true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())).unwrap();
-        assert_eq!(out["status"], "liveness_violated");
-        assert_eq!(out["lasso"], json!({"stem": 0, "cycle": 1}));
-        let ce = &out["counterexample"];
-        assert_eq!(ce["cycle"][0]["vars"], json!({"x": 0}));
-        assert_eq!(ce["back_to"], json!({"state": 1, "action": "Stuttering"}));
-        assert!(text.unwrap().ends_with("State 2: Stuttering\n"));
-        let (tlc, back) = tlc_lasso("regress/live_unfair-w1.log");
-        assert_eq!((tlc.len(), back), (3, TlcLoop::Stuttering));
+        let out = check_lasso::<live_unfair::Params>("ReachesN", "regress/live_unfair-w1.log", true);
+        assert_eq!(out["lasso"], json!({"stem": 2, "cycle": 1}));
+        assert_eq!(out["counterexample"]["cycle"][0]["vars"], json!({"x": 2}));
+        assert_eq!(out["generated_all"], 5);
+        assert_eq!(out["distinct"], 4);
     }
 
     #[test]

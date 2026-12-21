@@ -94,9 +94,12 @@ impl CheckPlan {
     /// finalizers read it: Init and Next for the states, the constraints that keep them, and
     /// the VIEW and SYMMETRY their fingerprints come from
     pub fn recovery_reads(&self) -> impl Iterator<Item = &Expr> {
-        self.init
-            .iter()
-            .chain([&self.next])
+        self.init.iter().chain(self.successor_reads())
+    }
+
+    /// Next and the expressions that filter and identify each successor
+    pub fn successor_reads(&self) -> impl Iterator<Item = &Expr> {
+        std::iter::once(&self.next)
             .chain(&self.constraints)
             .chain(&self.action_constraints)
             .chain(&self.view)

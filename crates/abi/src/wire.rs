@@ -882,18 +882,6 @@ impl RunnerSummary {
         .into_iter()
         .filter_map(Value::as_array)
     }
-    /// Separates private recovery data from diagnostics that can enter a report
-    pub fn report_parts(&self) -> (Option<Value>, Option<Value>) {
-        let mut obj = self.raw.as_object().expect("validated object").clone();
-        let verification = obj.remove("verification_trace");
-        for k in ["runner_stop", "recovery_regs", "stack_prints"] {
-            obj.remove(k);
-        }
-        (
-            (!obj.is_empty()).then_some(Value::Object(obj)),
-            verification,
-        )
-    }
     /// State and backend extensions for the public report
     pub fn record(&self) -> &Value {
         &self.raw

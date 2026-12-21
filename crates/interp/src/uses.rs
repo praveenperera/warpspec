@@ -1,0 +1,625 @@
+//! One dependency analysis for every decision that depends on what an evaluation may do beyond
+//! computing its value: [`Analysis`] gives each operator, expression and bound environment the
+//! [`Uses`] of the runtime operators it reaches, from each one's catalog effect
+//! ([`OverrideEffect`]), and [`ExecutionPlan`] groups them by the phase of the check that
+//! evaluates them, once startup has resolved the PROPERTIES
+//!
+//! The analysis follows calls, operators passed as arguments, LET definitions, LAMBDAs and,
+//! in an environment, unevaluated arguments and operator closures. A captured value that still
+//! holds a lazy set or function, whose expression the environment no longer names, counts as
+//! reaching everything
+
+use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
+
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, Names, OpDef, OpId};
+use warpspec_sema::overrides::OverrideEffect;
+
+use crate::eval::{Binding, Closure, Env, Frame, NAMED_PREFIX};
+use crate::live::ResolvedProps;
+use crate::load::Program;
+
+/// What evaluating something may do beyond computing a value, as a set of kinds of effect and
+/// dependency
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Uses(u16);
+
+impl Uses {
+    pub(crate) const NONE: Self = Self(0);
+    /// Prints a line
+    pub(crate) const PRINTS: Self = Self(1);
+    /// Reads a TLC register or a search counter (`TLCGet`)
+    pub(crate) const READS_REGISTERS: Self = Self(1 << 1);
+    /// Writes a TLC register (`TLCSet`)
+    pub(crate) const WRITES_REGISTERS: Self = Self(1 << 2);
+    /// Consumes random draws
+    pub(crate) const DRAWS: Self = Self(1 << 3);
+    /// Reads a file, the environment or the clock
+    pub(crate) const READS_HOST: Self = Self(1 << 4);
+    /// Writes a file or runs a process
+    pub(crate) const WRITES_HOST: Self = Self(1 << 5);
+    /// Creates model values that later decoders see
+    pub(crate) const NAMES: Self = Self(1 << 6);
+    /// Depends on the run, the worker or the evaluation's context
+    pub(crate) const CONTEXT: Self = Self(1 << 7);
+    /// Reads the behavior leading to the state (`Trace`)
+    pub(crate) const TRACE: Self = Self(1 << 8);
+    /// Every kind, for what the analysis cannot see into
+    pub(crate) const ALL: Self = Self((1 << 9) - 1);
+
+    /// Both sets' kinds
+    pub(crate) const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether any kind of `other` is here
+    pub(crate) const fn any_of(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// Whether evaluating does nothing but compute a value from its inputs and the state
+    pub(crate) const fn is_pure(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether evaluating changes what TLC prints or writes, or what a later evaluation sees
+    pub(crate) const fn observable(self) -> bool {
+        self.any_of(Self(
+            Self::PRINTS.0
+                | Self::WRITES_REGISTERS.0
+                | Self::DRAWS.0
+                | Self::WRITES_HOST.0
+                | Self::NAMES.0,
+        ))
+    }
+
+    /// Whether a later evaluation can see another value whatever the registers hold: it draws,
+    /// or reads the host, the run's context or the behavior
+    pub(crate) const fn varies(self) -> bool {
+        self.any_of(Self(
+            Self::DRAWS.0 | Self::READS_HOST.0 | Self::CONTEXT.0 | Self::TRACE.0,
+        ))
+    }
+
+    /// What one built-in does when it is evaluated
+    fn of_builtin(bi: BuiltinId) -> Self {
+        match bi {
+            BuiltinId::TlcGet => Self::READS_REGISTERS.with(Self::CONTEXT),
+            BuiltinId::TlcSet => Self::WRITES_REGISTERS,
+            BuiltinId::Print | BuiltinId::PrintT => Self::PRINTS,
+            BuiltinId::RandomElement => Self::DRAWS,
+            BuiltinId::JavaTime => Self::READS_HOST,
+            // its value is kept across calls only where nothing it reads changed
+            BuiltinId::DotDiGraph => Self::CONTEXT,
+            BuiltinId::Java(JavaNative::Trace) => Self::TRACE,
+            BuiltinId::Java(j) => match j.reach() {
+                OverrideEffect::Pure => Self::NONE,
+                OverrideEffect::Read => Self::READS_HOST,
+                // the catalog does not tell a print from a file write
+                OverrideEffect::Write => Self::WRITES_HOST.with(Self::PRINTS),
+                OverrideEffect::Process => Self::WRITES_HOST.with(Self::READS_HOST),
+                OverrideEffect::Names => Self::NAMES,
+                OverrideEffect::Registers => Self::READS_REGISTERS.with(Self::WRITES_REGISTERS),
+                OverrideEffect::State => Self::CONTEXT,
+                OverrideEffect::Random => Self::DRAWS,
+            },
+            _ => Self::NONE,
+        }
+    }
+}
+
+/// How the evaluations of a phase reach TLC's registers
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Registers {
+    /// Each numbered register reached: those reached only as a counter,
+    /// `TLCSet(k, TLCGet(k) + n)` for a literal `k` and a literal natural `n`, and those reached
+    /// any other way
+    Known {
+        counted: BTreeSet<i64>,
+        other: BTreeSet<i64>,
+    },
+    /// A register the analysis cannot name: a computed key, a named register, every register at
+    /// once, or a Java override that reaches the registers
+    Any,
+}
+
+impl Default for Registers {
+    fn default() -> Self {
+        Self::Known {
+            counted: BTreeSet::new(),
+            other: BTreeSet::new(),
+        }
+    }
+}
+
+impl Registers {
+    fn counted(k: i64) -> Self {
+        Self::Known {
+            counted: BTreeSet::from([k]),
+            other: BTreeSet::new(),
+        }
+    }
+
+    fn other(k: i64) -> Self {
+        Self::Known {
+            counted: BTreeSet::new(),
+            other: BTreeSet::from([k]),
+        }
+    }
+
+    /// The registers counted and never reached another way: whatever order evaluations bump
+    /// them in, each ends with the same value, and no evaluation sees one in between
+    pub(crate) fn counters(&self) -> Vec<i64> {
+        match self {
+            Self::Known { counted, other } => counted.difference(other).copied().collect(),
+            Self::Any => Vec::new(),
+        }
+    }
+
+    /// The registers `e` reaches itself, apart from its children and the operators it calls
+    fn own(e: &Expr, names: &Names) -> Self {
+        match &e.kind {
+            ExprKind::Builtin(BuiltinId::TlcGet | BuiltinId::TlcSet, args) => {
+                match args.first().map(|a| &a.kind) {
+                    Some(ExprKind::Lit(Literal::Int(k))) => Self::other(*k),
+                    // TLC's search counters and settings and `"exit"`, which name no register
+                    Some(ExprKind::Lit(Literal::Str(s)))
+                        if !names.text(*s).starts_with(NAMED_PREFIX)
+                            && !names.text(*s).starts_with("all") =>
+                    {
+                        Self::default()
+                    }
+                    _ => Self::Any,
+                }
+            }
+            ExprKind::Builtin(BuiltinId::Java(j), _) if j.reach() == OverrideEffect::Registers => {
+                Self::Any
+            }
+            _ => Self::default(),
+        }
+    }
+}
+
+/// The register `e` bumps where it is `TLCSet(k, TLCGet(k) + n)` or `TLCSet(k, n + TLCGet(k))`
+/// for a literal `k` and a literal natural `n`: its read only feeds its own write, and bumps
+/// of naturals give one total in every order
+fn increment(e: &Expr) -> Option<i64> {
+    let ExprKind::Builtin(BuiltinId::TlcSet, args) = &e.kind else {
+        return None;
+    };
+    let [key, value] = args.as_slice() else {
+        return None;
+    };
+    let ExprKind::Lit(Literal::Int(k)) = key.kind else {
+        return None;
+    };
+    let ExprKind::Builtin(BuiltinId::Plus, sum) = &value.kind else {
+        return None;
+    };
+    let [a, b] = sum.as_slice() else {
+        return None;
+    };
+    let read = |x: &Expr| match &x.kind {
+        ExprKind::Builtin(BuiltinId::TlcGet, get) => {
+            matches!(get.as_slice(), [j] if matches!(j.kind, ExprKind::Lit(Literal::Int(j)) if j == k))
+        }
+        _ => false,
+    };
+    let natural = |x: &Expr| matches!(x.kind, ExprKind::Lit(Literal::Int(n)) if n >= 0);
+    ((read(a) && natural(b)) || (natural(a) && read(b))).then_some(k)
+}
+
+/// A summary the analysis joins over everything an evaluation reaches
+trait Summary: Clone + Default + PartialEq {
+    /// What the analysis cannot see into reaches
+    const TOP: Self;
+
+    fn join(self, other: Self) -> Self;
+}
+
+impl Summary for Uses {
+    const TOP: Self = Self::ALL;
+
+    fn join(self, other: Self) -> Self {
+        self.with(other)
+    }
+}
+
+impl Summary for Registers {
+    const TOP: Self = Self::Any;
+
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (
+                Self::Known { counted, other },
+                Self::Known {
+                    counted: c,
+                    other: o,
+                },
+            ) => Self::Known {
+                counted: counted.union(&c).copied().collect(),
+                other: other.union(&o).copied().collect(),
+            },
+            _ => Self::Any,
+        }
+    }
+}
+
+/// Each operator's [`Uses`] and [`Registers`], through every operator it calls or passes on
+pub(crate) struct Analysis {
+    ops: Vec<Uses>,
+    regs: Vec<Registers>,
+    names: Names,
+}
+
+impl Analysis {
+    /// The analysis of the operators `ops`, whose string literals `names` holds
+    pub(crate) fn new(ops: &[OpDef], names: &Names) -> Self {
+        let mut analysis = Self {
+            ops: vec![Uses::NONE; ops.len()],
+            regs: vec![Registers::default(); ops.len()],
+            names: names.clone(),
+        };
+        // the summaries only grow, so the walk ends once a pass changes none
+        loop {
+            let mut changed = false;
+            for (i, op) in ops.iter().enumerate() {
+                let uses = analysis.ops[i].with(analysis.expr(&op.body));
+                let regs = analysis.regs[i].clone().join(analysis.registers(&op.body));
+                if uses != analysis.ops[i] || regs != analysis.regs[i] {
+                    analysis.ops[i] = uses;
+                    analysis.regs[i] = regs;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return analysis;
+            }
+        }
+    }
+
+    /// What calling operator `id` may do
+    pub(crate) fn op(&self, id: OpId) -> Uses {
+        self.ops[id.index()]
+    }
+
+    /// Whether some operator reaches anything but a value
+    pub(crate) fn any_op_impure(&self) -> bool {
+        self.ops.iter().any(|u| !u.is_pure())
+    }
+
+    /// What evaluating `e` may do
+    pub(crate) fn expr(&self, e: &Expr) -> Uses {
+        self.in_scope(e, &None)
+    }
+
+    fn in_scope(&self, e: &Expr, env: &Env<'_>) -> Uses {
+        let numbered = |key: &Expr| match key.kind {
+            ExprKind::Lit(Literal::Int(_)) => true,
+            // startup has already bound quantified property parameters to concrete values
+            ExprKind::Local(slot) if env.is_some() => matches!(
+                crate::eval::lookup(env, slot).0,
+                Binding::Val(crate::value::Value::Int(_))
+            ),
+            _ => false,
+        };
+        let own = match &e.kind {
+            ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [key] if numbered(key)) => {
+                Uses::READS_REGISTERS
+            }
+            ExprKind::Builtin(bi, _) => Uses::of_builtin(*bi),
+            ExprKind::Call(id, _) | ExprKind::OpRef(id) => self.ops[id.index()],
+            _ => Uses::NONE,
+        };
+        let mut uses = own;
+        // a nested binder changes the local slots, so its keys remain computed
+        let child_env = match e.kind {
+            ExprKind::Lambda(_)
+            | ExprKind::Let(..)
+            | ExprKind::Quant(..)
+            | ExprKind::Choose(..)
+            | ExprKind::SetFilter(..)
+            | ExprKind::SetMap(..)
+            | ExprKind::FuncCons(..)
+            | ExprKind::Except(..) => &None,
+            _ => env,
+        };
+        e.each_child(&mut |c| uses = uses.with(self.in_scope(c, child_env)));
+        uses
+    }
+
+    /// The registers evaluating `e` may reach
+    pub(crate) fn registers(&self, e: &Expr) -> Registers {
+        // a counter's children are literals and its own read, which reach nothing more
+        if let Some(k) = increment(e) {
+            return Registers::counted(k);
+        }
+        let own = Registers::own(e, &self.names);
+        let mut regs = match &e.kind {
+            ExprKind::Call(id, _) | ExprKind::OpRef(id) => own.join(self.regs[id.index()].clone()),
+            _ => own,
+        };
+        e.each_child(&mut |c| regs = std::mem::take(&mut regs).join(self.registers(c)));
+        regs
+    }
+
+    /// What evaluating `e` in the environment `env` may do: `e` and whatever the environment
+    /// still holds unevaluated
+    pub(crate) fn scoped(&self, e: &Expr, env: &Env<'_>) -> Uses {
+        self.in_scope(e, env).with(self.env(env))
+    }
+
+    /// The registers evaluating `e` in the environment `env` may reach
+    pub(crate) fn scoped_registers(&self, e: &Expr, env: &Env<'_>) -> Registers {
+        let mut seen = HashSet::new();
+        let walk = Walk {
+            expr: &|e| self.registers(e),
+            op: &|id| self.regs[id.index()].clone(),
+        };
+        self.registers(e).join(walk.frames(env, &mut seen))
+    }
+
+    /// What the unevaluated arguments, operator closures and captured values of `env` may do
+    pub(crate) fn env(&self, env: &Env<'_>) -> Uses {
+        let mut seen = HashSet::new();
+        let walk = Walk {
+            expr: &|e| self.expr(e),
+            op: &|id| self.op(id),
+        };
+        walk.frames(env, &mut seen)
+    }
+}
+
+/// A walk of an environment's frames for one summary of what an expression or operator reaches
+struct Walk<'a, T> {
+    expr: &'a dyn Fn(&Expr) -> T,
+    op: &'a dyn Fn(OpId) -> T,
+}
+
+impl<T: Summary> Walk<'_, T> {
+    fn frames(&self, env: &Env<'_>, seen: &mut HashSet<*const Frame<'static>>) -> T {
+        let mut summary = T::default();
+        let mut at = env.clone();
+        while let Some(frame) = at {
+            if !seen.insert(Rc::as_ptr(&frame).cast()) {
+                break;
+            }
+            for slot in &frame.slots {
+                summary = summary.join(self.binding(slot, seen));
+            }
+            at = frame.next.clone();
+        }
+        summary
+    }
+
+    fn binding(&self, b: &Binding<'_>, seen: &mut HashSet<*const Frame<'static>>) -> T {
+        match b {
+            Binding::Val(v) if warpspec_tlc_value::order::stamp(v).holds_lazy() => T::TOP,
+            Binding::Val(_) => T::default(),
+            Binding::Thunk(e, env) | Binding::Arg(e, env, _) => {
+                (self.expr)(e).join(self.frames(env, seen))
+            }
+            Binding::Op(Closure::Global(id)) => (self.op)(*id),
+            Binding::Op(Closure::Lambda(l, env)) => {
+                (self.expr)(&l.body).join(self.frames(env, seen))
+            }
+            Binding::Op(Closure::Let(d, frame)) => {
+                (self.expr)(&d.body).join(self.frames(&Some(frame.clone()), seen))
+            }
+            Binding::Let(d, _, _) => (self.expr)(&d.body),
+        }
+    }
+}
+
+/// What each phase of a check from the search on may do, from the expressions startup
+/// resolved it to evaluate. The ASSUMEs are not among them: they run once before the search,
+/// so nothing they do makes a later evaluation see another value than the search's saw
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExecutionPlan {
+    /// Initial predicates, which a diagnostic expansion of Next does not repeat
+    initial: Uses,
+    /// Next, the constraints, fingerprints, invariants and action properties
+    pub successors: Uses,
+    /// What the liveness graph evaluates: the temporal PROPERTIES and the fairness
+    pub temporal: Uses,
+    /// What trace recovery evaluates again: Init and Next, the constraints that keep their
+    /// states, and the VIEW and SYMMETRY their fingerprints come from
+    pub recovery: Uses,
+    /// What runs once the search ends: the ALIAS, the POSTCONDITIONs and the `_POSSIBLE` checks
+    pub finalizers: Uses,
+    /// Numbered registers used only as counters in unordered rows ([`Registers::counters`])
+    pub counters: Vec<i64>,
+}
+
+/// Why the interpreter cannot run a phase as TLC does
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanRefusal {
+    /// TLC expands the state a liveness error was raised on again, only to rebuild a call
+    /// stack, and that expansion may fail where the search's did not
+    DiagnosticExpansion,
+    /// TLC evaluates the temporal PROPERTIES again on a safety-temporal trace to name the
+    /// violated one, and that evaluation may print, write or see other values
+    PropertyNaming,
+    /// TLC runs Init, Next and the tableau again to recover a trace the check does not walk
+    /// live, and that walk may print, write or see other values
+    Recovery,
+}
+
+impl std::fmt::Display for PlanRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DiagnosticExpansion => {
+                "TLC's second expansion of the state a liveness error was raised on, where Next \
+                 or a successor check reads what can change after the search and may fail where \
+                 the search did not"
+            }
+            Self::PropertyNaming => {
+                "a safety-temporal violation of a property whose evaluation TLC repeats to name \
+                 the violated property, where that evaluation prints, writes or can see other \
+                 values"
+            }
+            Self::Recovery => {
+                "trace recovery the check does not walk live, where TLC's walk of Init, Next and \
+                 the tableau prints, writes or can see other values"
+            }
+        })
+    }
+}
+
+impl ExecutionPlan {
+    /// The plan of `prog` once startup resolved its PROPERTIES to `props`
+    pub(crate) fn new(prog: &Program, props: &ResolvedProps<'_>) -> Self {
+        let a = &prog.uses;
+        let plan = &prog.plan;
+        let successor_checks = || props.invariants.iter().chain(&props.action_props);
+        let all =
+            |es: &mut dyn Iterator<Item = &Expr>| es.fold(Uses::NONE, |u, e| u.with(a.expr(e)));
+        // the search evaluates everything trace recovery does: Init, Next, both kinds of
+        // constraint, and the VIEW and SYMMETRY its fingerprints come from
+        let initial = all(&mut plan.init.iter()).with(
+            props
+                .init_props
+                .iter()
+                .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
+        );
+        let successors = all(&mut plan.successor_reads())
+            .with(successor_checks().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))));
+        let temporal = props
+            .temporal
+            .iter()
+            .fold(all(&mut plan.fairness.iter()), |u, t| {
+                u.with(a.scoped(t.expr, &t.env))
+            });
+        let recovery = all(&mut plan.recovery_reads());
+        // Init can seed a counter but never runs inside a successor or revisit row
+        let unscoped = plan
+            .successor_reads()
+            .chain(&plan.fairness)
+            .fold(Registers::default(), |r, e| r.join(a.registers(e)));
+        let registers = successor_checks()
+            .map(|p| (p.expr, &p.env))
+            .chain(props.temporal.iter().map(|t| (t.expr, &t.env)))
+            .fold(unscoped, |r, (e, env)| r.join(a.scoped_registers(e, env)));
+        // a finalizer name that defines nothing is seen into no further
+        let finalizers = crate::finalize::Finalizers::resolved_roots(prog)
+            .map_or(Uses::ALL, |roots| all(&mut roots.into_iter()));
+        Self {
+            initial,
+            successors,
+            temporal,
+            recovery,
+            finalizers,
+            counters: registers.counters(),
+        }
+    }
+
+    /// What every phase may do
+    fn all_phases(&self) -> Uses {
+        self.initial
+            .with(self.successors)
+            .with(self.temporal)
+            .with(self.recovery)
+            .with(self.finalizers)
+    }
+
+    /// Whether `uses`, evaluated again after the search, can see values other than the
+    /// search's evaluation saw: it draws or reads the host or context, or reads registers that
+    /// `writes` can change
+    fn may_differ(&self, uses: Uses, writes: Uses) -> bool {
+        uses.varies()
+            || (uses.any_of(Uses::READS_REGISTERS) && writes.any_of(Uses::WRITES_REGISTERS))
+    }
+
+    /// TLC expands the state a liveness error was raised on again after it printed the trace
+    /// and ran the finalizers, only to rebuild a call stack. What that expansion prints is not
+    /// part of the answer, but it can fail where the search's did not, and change TLC's exit,
+    /// where Next or a successor check reads what an evaluation since can change
+    pub(crate) fn diagnostic_expansion(&self) -> Result<(), PlanRefusal> {
+        // the expansion itself, the trace walk, the tableau and the finalizers have run since
+        // the search's expansion of the state
+        match self.may_differ(self.successors, self.all_phases()) {
+            true => Err(PlanRefusal::DiagnosticExpansion),
+            false => Ok(()),
+        }
+    }
+
+    /// TLC evaluates the temporal PROPERTIES again on a safety-temporal trace to name the
+    /// violated one, which the check does not repeat
+    pub(crate) fn property_naming(&self) -> Result<(), PlanRefusal> {
+        match self.temporal.observable() || self.may_differ(self.temporal, self.all_phases()) {
+            true => Err(PlanRefusal::PropertyNaming),
+            false => Ok(()),
+        }
+    }
+
+    /// TLC recovers a counterexample by running Init, Next and the tableau again; where the
+    /// check does not walk that recovery live, it can only stand for TLC's when the walk does
+    /// nothing observable and sees the values the search saw
+    pub(crate) fn unwalked_recovery(&self) -> Result<(), PlanRefusal> {
+        let walk = self.recovery.with(self.temporal);
+        match walk.observable() || self.may_differ(walk, self.all_phases()) {
+            true => Err(PlanRefusal::Recovery),
+            false => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtins_map_to_their_catalog_effects() {
+        assert!(Uses::of_builtin(BuiltinId::TlcGet).varies());
+        assert_eq!(Uses::of_builtin(BuiltinId::TlcSet), Uses::WRITES_REGISTERS);
+        assert_eq!(Uses::of_builtin(BuiltinId::PrintT), Uses::PRINTS);
+        assert_eq!(Uses::of_builtin(BuiltinId::RandomElement), Uses::DRAWS);
+        assert_eq!(Uses::of_builtin(BuiltinId::Len), Uses::NONE);
+        assert!(Uses::of_builtin(BuiltinId::Java(JavaNative::Trace)).varies());
+        assert!(!Uses::READS_REGISTERS.varies());
+        assert!(Uses::DRAWS.observable() && Uses::DRAWS.varies());
+    }
+
+    #[test]
+    fn a_register_read_differs_only_where_some_phase_writes_one() {
+        let reads = ExecutionPlan {
+            successors: Uses::READS_REGISTERS,
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(reads.diagnostic_expansion(), Ok(()));
+        let aliased = ExecutionPlan {
+            finalizers: Uses::WRITES_REGISTERS,
+            ..reads
+        };
+        assert_eq!(
+            aliased.diagnostic_expansion(),
+            Err(PlanRefusal::DiagnosticExpansion)
+        );
+        // a successor that writes the register it reads sees its own write on the second
+        // expansion
+        let searched = ExecutionPlan {
+            successors: Uses::READS_REGISTERS.with(Uses::WRITES_REGISTERS),
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(
+            searched.diagnostic_expansion(),
+            Err(PlanRefusal::DiagnosticExpansion)
+        );
+        let naming = ExecutionPlan {
+            temporal: Uses::READS_REGISTERS,
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(naming.property_naming(), Ok(()));
+        let written = ExecutionPlan {
+            successors: Uses::WRITES_REGISTERS,
+            ..naming
+        };
+        assert_eq!(written.property_naming(), Err(PlanRefusal::PropertyNaming));
+        let printing = ExecutionPlan {
+            recovery: Uses::PRINTS,
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(printing.unwalked_recovery(), Err(PlanRefusal::Recovery));
+        assert_eq!(ExecutionPlan::default().unwalked_recovery(), Ok(()));
+    }
+}

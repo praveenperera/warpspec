@@ -303,6 +303,8 @@ pub(crate) struct Started<'p> {
     pub init: &'p Expr,
     pub props: ResolvedProps<'p>,
     pub plan: Option<Plan<'p>>,
+    /// What each phase of the check may do, over the PROPERTIES as startup resolved them
+    pub exec: crate::uses::ExecutionPlan,
     pub under_symmetry: Option<UnderSymmetry>,
     pub perms: Vec<HashMap<Atom, Value>>,
 }
@@ -380,10 +382,12 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
         None => Vec::new(),
     };
     // under a SYMMETRY without VIEW a cycle of orbits need not be one of any behavior, so
+    let exec = crate::uses::ExecutionPlan::new(prog, &props);
     Ok(Begun::Searching(Box::new(Started {
         init,
         props,
         plan,
+        exec,
         under_symmetry,
         perms,
     })))
@@ -830,9 +834,6 @@ fn solution(s: &tlc_schedule::Solution) -> TemporalSolution {
         state: s.state.clone(),
         init_nodes: s.init_nodes,
         nodes: s.nodes.clone(),
-        tableau_size: s.tableau_size,
-        raw_init_nodes: s.raw_init_nodes,
-        raw_nodes: s.raw_nodes.clone(),
     }
 }
 

@@ -423,7 +423,10 @@ impl<'p> Machine<'p> {
             )),
             // a key that names no register, a negative index included, gives the default
             (JavaNative::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
-                .and_then(|r| self.regs.borrow().get(&r).cloned())
+                .and_then(|r| {
+                    self.log_shared(|| crate::eval::Shared::Read(Some(r.clone())));
+                    self.regs.borrow().get(&r).cloned()
+                })
                 .unwrap_or_else(|| d.clone())),
             (JavaNative::SetToSeq, [s]) => stdlib::set_to_seq(s, budget),
             (
@@ -471,6 +474,13 @@ impl<'p> Machine<'p> {
                                 return Err(Fault::unsupported(format!(
                                     "TLCExt!Trace in the worker's ALIAS on {why}"
                                 )));
+                            }
+                            TraceBinding::Unbound => {
+                                return Err(Fault::unsupported(
+                                    "TLCExt!Trace in the ALIAS on a safety-temporal violation's \
+                                     trace, where TLC's own lookup reads past the states its \
+                                     liveness checker holds",
+                                ));
                             }
                         };
                         return Ok(Value::tuple(budget.items(records)?));
@@ -549,6 +559,13 @@ impl<'p> Machine<'p> {
                 }) => Err(Fault::unsupported(
                     "TLCExt!CounterExample of a temporal property's lasso, whose closing step \
                      the interpreter does not keep",
+                )),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::SafetyPrefix,
+                    ..
+                }) => Err(Fault::unsupported(
+                    "TLCExt!CounterExample of a safety-temporal violation's trace, which TLC's \
+                     liveness checker records under the ALIAS",
                 )),
                 Context::Postcondition(Final {
                     counterexample: Counterexample::Unreadable,
@@ -1374,6 +1391,7 @@ impl<'p> Machine<'p> {
     /// one that may read it more or fewer times than TLC, would take input TLC or the
     /// pipeline after it reads, so tier 0 refuses one before it opens it
     fn read_was(&self, p: &Path, op: &str) -> R<FileWas> {
+        self.log_shared(|| crate::eval::Shared::FileRead);
         let host = self.reads(op, &format!("reading {}", p.display()))?;
         if host.is_special(p) {
             return Err(Fault::unsupported(format!(
@@ -1405,6 +1423,7 @@ impl<'p> Machine<'p> {
     /// Whether `p` is a directory once the writes the check holds have landed, as TLC, which
     /// made them already, finds it
     fn directory_at(&self, host: &HostReads, p: &Path) -> R<bool> {
+        self.log_shared(|| crate::eval::Shared::FileRead);
         Ok(host.is_dir(p) || self.pending_directory(host, p)?)
     }
 
@@ -2270,9 +2289,11 @@ impl<'p> Machine<'p> {
             let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
             let cache_key = (key_expr, closure);
             if let Some(hit) = self.cache.borrow().get(&cache_key) {
+                self.log_shared(|| crate::eval::Shared::CacheHit(cache_key.clone()));
                 return Ok(hit.clone());
             }
             let val = self.eval(&args[0], env, cx)?;
+            self.log_shared(|| crate::eval::Shared::CacheFill(cache_key.clone()));
             let mut cache = self.cache.borrow_mut();
             let next_len = cache.len() + 1;
             admit_hashmap_insert(&mut cache, cache_key, val.clone(), &self.memory, || {
@@ -2472,6 +2493,12 @@ impl<'p> Machine<'p> {
                     ..
                 }) => Err(Fault::unsupported(
                     "TLCExt!ToTrace of a temporal property's lasso",
+                )),
+                Context::Postcondition(Final {
+                    counterexample: Counterexample::SafetyPrefix,
+                    ..
+                }) => Err(Fault::unsupported(
+                    "TLCExt!ToTrace of a safety-temporal violation's trace",
                 )),
                 Context::Postcondition(Final {
                     counterexample: Counterexample::Unreadable,
@@ -2847,6 +2874,10 @@ impl<'p> Machine<'p> {
         if op.reach() != Reach::Pure {
             match self.effects.get() {
                 Effects::Run => {}
+                // TLC reads the host once building its tableau, and a read changes nothing a
+                // later evaluation sees, so another count of reads gives the same values
+                Effects::Deferred(crate::eval::Deferral::Liveness) if op.reach() == Reach::Read => {
+                }
                 Effects::Deferred(at) => {
                     return Err(Fault::unsupported(format!(
                         "{} in {}",

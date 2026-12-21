@@ -4,13 +4,12 @@
 //! reached it. The check once evaluated every atom on each successor, raising an error TLC
 //! never raises, and expanded such a node from the view's state, reporting a violation TLC
 //! does not; it now evaluates the tableau's atoms alone there and refuses the late node. Under
-//! a VIEW it selects the first fair accepting component Tarjan's search completes, matching
-//! TLC's component order when one minimal component dominates the rest, and stops with an error
+//! a VIEW it selects the first fair accepting component Tarjan's search completes, one of the
+//! valid counterexamples TLC's fingerprint order chooses between, and stops with an error
 //! whenever concrete first-of-view replay fails, any fair accepting component has a
-//! view-colliding step whose concrete target cannot continue replay, or multiple incomparable
-//! fair accepting components make TLC's counterexample depend on its fingerprint order, or
-//! some shortest stem into the selected component, which TLC may replay in place of the
-//! check's own, cannot be replayed concretely; it never substitutes an alternate stem. The JIT
+//! view-colliding step whose concrete target cannot continue replay, or some shortest stem
+//! into the selected component, which TLC may replay in place of the check's own, cannot be
+//! replayed concretely; it never substitutes an alternate stem. The JIT
 //! and the rustc runner share the check, and tier 0 checks the same graph of views on its own,
 //! so each case holds on the interpreter, both compiled backends and a cold default check
 
@@ -278,16 +277,48 @@ fn a_sibling_component_with_a_replay_trap_is_refused() {
                 message.contains("VIEW") && message.contains("replay"),
                 "{at}: {v}"
             );
+        }
+    }
+}
 
-            for spec in ["ViewBranch", "ViewSiblingsReverse"] {
+/// ViewBranch and ViewSiblingsReverse each have two incomparable sibling sinks (`x = 1` and
+/// `x = 2`) with no replay trap, where TLC flips its counterexample between `0 -> 2` and
+/// `0 -> 1` across `-fp` seeds (results/tlc/regress/view_branch-w1.log, view_branch_fp3-w1.log,
+/// view_siblings_reverse-w1.log, view_siblings_reverse_fp34-w1.log): which one TLC prints is an
+/// arbitrary choice between valid counterexamples, so either sink answers, with TLC's counts
+/// (3 distinct, 5 generated, depth 2). A backend or storage mode that does not
+/// check the property refuses with no answer
+#[test]
+fn incomparable_sibling_sinks_report_either_counterexample() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for spec in ["ViewBranch", "ViewSiblingsReverse"] {
+        for backend in BACKENDS {
+            for mode in modes(dir.path(), backend) {
+                let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let at = format!("{spec} {backend} {mode:?}");
                 let (code, v) = check(spec, spec, backend, &mode);
-                assert_eq!(code, Some(1), "{at}: {v}");
-                assert_ne!(v["result"], "violation", "{at}: {v}");
-                let message = v["error"]["message"].as_str().unwrap_or_default();
+                // tier 0 answers on interp and a cold default check in the exact mode
+                let answers = backend == "interp" || (backend == AUTO_COLD && mode.is_empty());
+                if !answers && code == Some(1) {
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                    assert!(v["stats"].is_null(), "{at}: {v}");
+                    continue;
+                }
+                assert_eq!(code, Some(13), "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+                assert_eq!(counts(&v), (3, 5, 2), "{at}: {v}");
+                let xs = |part: &str| -> Vec<Value> {
+                    v["lasso_trace"][part]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("a {part}: {at}: {v}"))
+                        .iter()
+                        .map(|s| s["vars"]["x"].clone())
+                        .collect()
+                };
+                assert_eq!(xs("stem"), [Value::from(0)], "{at}: {v}");
+                let cycle = xs("cycle");
                 assert!(
-                    message.contains("VIEW")
-                        && message.contains("multiple fair accepting components"),
+                    cycle == [Value::from(1)] || cycle == [Value::from(2)],
                     "{at}: {v}"
                 );
             }

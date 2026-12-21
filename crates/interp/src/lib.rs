@@ -61,6 +61,7 @@ mod simulate;
 mod snapshot;
 mod startup;
 mod tlc_bin;
+mod uses;
 mod value;
 
 use std::path::Path;
