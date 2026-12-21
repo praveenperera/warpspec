@@ -320,12 +320,14 @@ impl Drop for ReapChild {
 }
 
 #[cfg(unix)]
-fn wait_until_or_reap(
+fn wait_until(
     child: &mut ReapChild,
     timeout: std::time::Duration,
     label: &str,
     mut ready: impl FnMut() -> bool,
 ) -> Result<(), String> {
+    use std::io::Read;
+
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if ready() {
@@ -333,7 +335,17 @@ fn wait_until_or_reap(
         }
         if let Some(status) = child.as_mut().try_wait().unwrap() {
             let pid = child.as_mut().id();
-            return Err(format!("child {pid} exited ({status}) before {label}"));
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            if let Some(mut out) = child.as_mut().stdout.take() {
+                let _ = out.read_to_string(&mut stdout);
+            }
+            if let Some(mut err) = child.as_mut().stderr.take() {
+                let _ = err.read_to_string(&mut stderr);
+            }
+            return Err(format!(
+                "child {pid} exited ({status}) before {label}: stdout={stdout} stderr={stderr}"
+            ));
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!("timed out waiting for {label}"));
@@ -357,7 +369,7 @@ fn stalled_child_timeout_stops_and_reaps_process() {
                 .unwrap(),
         );
         let pid = i32::try_from(child.as_mut().id()).unwrap();
-        let err = wait_until_or_reap(
+        let err = wait_until(
             &mut child,
             std::time::Duration::from_millis(20),
             "never-ready condition",
@@ -434,7 +446,7 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         let pid = i32::try_from(child.as_mut().id()).unwrap();
 
         // `lock` is created immediately after the runner installs its pause signal handlers
-        if let Err(err) = wait_until_or_reap(
+        if let Err(err) = wait_until(
             &mut child,
             Duration::from_secs(60),
             &format!("checkpoint lock before signal {sig}"),
@@ -484,7 +496,8 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         assert_eq!(resumed["trace"], expected["trace"]);
     }
 
-    // send SIGTERM as soon as the parent installs its handler, before the child finishes startup
+    // end-to-end early SIGTERM delivery once the parent installs its handler; the unit test in
+    // runner::pause::tests proves deterministic delivery before child handler installation
     #[cfg(target_os = "linux")]
     {
         let ck_dir = tempfile::tempdir().unwrap();
@@ -504,7 +517,7 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         let pid = i32::try_from(child.as_mut().id()).unwrap();
         let status_path = format!("/proc/{pid}/status");
         let term_bit = 1u64 << (libc::SIGTERM - 1);
-        if let Err(err) = wait_until_or_reap(
+        if let Err(err) = wait_until(
             &mut child,
             Duration::from_secs(60),
             "parent SIGTERM handler",
