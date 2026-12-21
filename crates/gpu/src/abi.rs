@@ -95,10 +95,14 @@ pub const NEED_TAKEN: u32 = 2;
 pub const NEED_ANY_EDGE: u32 = 3;
 pub const NEED_CELL: u32 = 4;
 
+fn flag_bits(n_acc: u32, n_fair: u32) -> u64 {
+    u64::from(F_ACCEPT) + u64::from(n_acc) + 4 * u64::from(n_fair)
+}
+
 /// Number of 32-bit flag words per product cell for `n_acc` acceptance sets and `n_fair`
 /// fairness constraints.
 pub fn flag_words(n_acc: u32, n_fair: u32) -> u32 {
-    (F_ACCEPT + n_acc + 4 * n_fair).div_ceil(32)
+    flag_bits(n_acc, n_fair).div_ceil(32) as u32
 }
 
 /// Bit index within a component's flags for fairness constraint `j` (`off`: 0 = enabled,
@@ -116,4 +120,63 @@ pub fn inv_code(key: u64) -> u32 {
 /// Encode an `invariants_hold` code as the kernel's max-atomic key.
 pub fn inv_key(code: u32) -> u32 {
     if code == 0 { 0 } else { u32::MAX - code }
+}
+
+// device code also computes the exclusive bit bound in a u32
+pub(crate) fn component_words(accept: usize, fair: usize) -> Option<u32> {
+    let a = u32::try_from(accept).ok()?;
+    let f = u32::try_from(fair).ok()?;
+    u32::try_from(flag_bits(a, f)).ok()?;
+    Some(flag_words(a, f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_sizes_at_the_device_limit() {
+        let fair = 1 << 30;
+        assert_eq!(component_words(1, fair - 1), Some(1 << 27));
+        assert_eq!(component_words(1, fair), None);
+        assert_eq!(flag_words(1, fair as u32), (1 << 27) + 1);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn capacity_masks() {
+        let err: u64 = kani::any();
+        let bits = ERR_TABLE_FULL | ERR_FRONTIER_FULL | ERR_SET_FULL;
+        assert!(capacity(err).is_some() == (err & bits != 0));
+        assert!(unknown_bits(err) == err & !(SPEC_ERRS | bits | warpspec_lir::meta::ERR_INIT_VIEW));
+        kani::cover!(err & bits == bits && err & SPEC_ERRS != 0);
+        kani::cover!(err == 0);
+    }
+
+    #[kani::proof]
+    fn flag_layout() {
+        let a: u32 = kani::any();
+        let f: u32 = kani::any();
+        let bits = 2 + u64::from(a) + 4 * u64::from(f);
+        let words = flag_words(a, f);
+        assert!(u64::from(words) * 32 >= bits && u64::from(words - 1) * 32 < bits);
+        let checked = component_words(a as usize, f as usize);
+        assert!(checked.is_some() == (bits <= u64::from(u32::MAX)));
+        kani::cover!(checked.is_none());
+        if let Some(n) = checked {
+            assert!(n == words);
+            let j: u32 = kani::any();
+            let off: u32 = kani::any();
+            kani::assume(j < f && off < 4);
+            let bit = fair_bit(a, j, off);
+            assert!(bit / 32 < n);
+            assert!(u64::from(bit) == 2 + u64::from(a) + 4 * u64::from(j) + u64::from(off));
+            kani::cover!(bit == u32::MAX - 1);
+        }
+    }
 }

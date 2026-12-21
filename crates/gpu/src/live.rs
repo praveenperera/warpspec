@@ -20,8 +20,8 @@ use crate::Totals;
 use crate::abi::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_INIT, ERR_INVARIANT, ERR_TABLE_FULL, F_CYCLIC, HERE, LIVE_FULL,
     NEED_ACCEPT, NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, NONE, P_ACTIVE, P_AGAIN,
-    P_CHANGED, P_CUR, P_FOUND, P_HIT, P_HIT_U, P_HIT_V, P_NODES, P_ROOT, P_START, fair_bit,
-    flag_words, inv_code,
+    P_CHANGED, P_CUR, P_FOUND, P_HIT, P_HIT_U, P_HIT_V, P_NODES, P_ROOT, P_START, component_words,
+    fair_bit, flag_words, inv_code,
 };
 use crate::error::LiveError;
 
@@ -213,12 +213,13 @@ pub fn graph_sizes(
         .map(|c| c.nodes.len() as u64)
         .max()
         .unwrap_or(0);
-    let fw_max = live
-        .checks
-        .iter()
-        .map(|c| u64::from(flag_words(c.accept.len() as u32, live.fair.len() as u32)))
-        .max()
-        .unwrap_or(1);
+    let mut fw_max = 1;
+    for check in &live.checks {
+        let words = component_words(check.accept.len(), live.fair.len()).ok_or_else(|| {
+            LiveError::TooLarge("component flags exceed the device bit index range".into())
+        })?;
+        fw_max = fw_max.max(u64::from(words));
+    }
     let total_edges = cap_states.checked_add(edges);
     let cells = cap_states.checked_mul(k_max);
     let (Some(total_edges), Some(cells)) = (total_edges, cells) else {

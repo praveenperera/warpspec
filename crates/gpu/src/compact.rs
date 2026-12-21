@@ -13,7 +13,7 @@ use eyre::{Result, bail};
 use serde_json::{Value, json};
 use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
 use warpspec_store::cset;
-use warpspec_store::spill::{Counts, Expanded, Faults, Misses, batch_len, par_sort};
+use warpspec_store::spill::{Counts, Expanded, Faults, Misses, batch_len, grow_span, par_sort};
 
 use crate::abi::{ERR_SET_FULL, inv_code, span_full};
 use crate::error::{Limit, SearchError};
@@ -29,6 +29,27 @@ pub struct DeviceCompactConfig {
     pub buckets: u64,
     pub levels: bool,
     pub progress: Option<Progress>,
+}
+
+impl DeviceCompactConfig {
+    fn level_errors(&self, full: u64, reported: u64, next: u64, sym_overflowed: bool) -> u64 {
+        let lost = full | span_full(reported, next, self.frontier);
+        if sym_overflowed {
+            lost | (reported & ERR_SET_FULL)
+        } else {
+            reported | lost
+        }
+    }
+
+    fn candidate_errors(&self, symmetry: bool, err: u64, needed: u64) -> u64 {
+        // winner indices must fit in a device word
+        let available = if symmetry {
+            self.cands.min(u64::from(u32::MAX))
+        } else {
+            self.cands
+        };
+        span_full(err, needed, available)
+    }
 }
 
 /// Outcome of [`run_device_compact`].
@@ -156,12 +177,7 @@ pub fn run_device_compact<D: CompactDevice>(
     loop {
         let t_level = Instant::now();
         let (n_cand, expand_err) = dev.read_expand_header()?;
-        let capacity = if meta.symmetry {
-            cfg.cands.min(u64::from(u32::MAX))
-        } else {
-            cfg.cands
-        };
-        let full = span_full(expand_err, n_cand, capacity);
+        let full = cfg.candidate_errors(meta.symmetry, expand_err, n_cand);
         // a missing candidate might have won its orbit, so checking another copy could
         // report a failure that the ordered search never sees
         dev.zero_next_len()?;
@@ -190,12 +206,7 @@ pub fn run_device_compact<D: CompactDevice>(
 
         let (st, f) = dev.read_stats_pair()?;
         let reported = expand_err | st[3] | f[3];
-        let lost = full | span_full(reported, n_next, cfg.frontier);
-        let err = if sym_overflowed {
-            lost
-        } else {
-            reported | lost
-        };
+        let err = cfg.level_errors(full, reported, n_next, sym_overflowed);
         if err != 0 {
             let inv = if sym_overflowed { 0 } else { inv_code(st[4]) };
             let stop = level_stop(meta, tot.depth, Stop::new(err, inv), |init| {
@@ -323,31 +334,38 @@ impl<E: Into<eyre::Report>> From<E> for Halt {
 /// In-memory frontier of packed state chunks.
 struct MemFrontier {
     w: usize,
-    chunk: usize,
+    chunk_words: usize,
     open: Vec<u64>,
     sealed: VecDeque<Vec<u64>>,
     states: u64,
 }
 
+fn chunk_capacity(need: usize, current: usize, limit: usize) -> usize {
+    need.max(current.saturating_mul(2)).min(limit)
+}
+
 impl MemFrontier {
-    fn new(w: usize, chunk: usize) -> Self {
-        Self {
+    fn new(w: usize, chunk: usize) -> Result<Self> {
+        Ok(Self {
             w,
-            chunk,
+            chunk_words: w
+                .checked_mul(chunk)
+                .filter(|&n| n != 0)
+                .ok_or_else(|| eyre::eyre!("invalid compact chunk size"))?,
             open: Vec::new(),
             sealed: VecDeque::new(),
             states: 0,
-        }
+        })
     }
 
     fn push(&mut self, mut words: &[u64]) -> Result<()> {
         self.states += (words.len() / self.w) as u64;
         while !words.is_empty() {
-            let room = self.chunk * self.w - self.open.len();
+            let room = self.chunk_words - self.open.len();
             let (a, b) = words.split_at(room.min(words.len()));
             let need = self.open.len() + a.len();
             if need > self.open.capacity() {
-                let cap = need.max(self.open.capacity() * 2).min(self.chunk * self.w);
+                let cap = chunk_capacity(need, self.open.capacity(), self.chunk_words);
                 self.open
                     .try_reserve_exact(cap - self.open.len())
                     .map_err(|e| {
@@ -356,7 +374,7 @@ impl MemFrontier {
             }
             self.open.extend_from_slice(a);
             words = b;
-            if self.open.len() == self.chunk * self.w {
+            if self.open.len() == self.chunk_words {
                 self.seal();
             }
         }
@@ -449,7 +467,7 @@ pub fn run_host_compact<D: SpillDevice>(
 
 impl<D: SpillDevice> HostCompact<'_, D> {
     fn run(&mut self, meta: &ModelMeta, tot: &mut Totals) -> Result<(), Halt> {
-        let mut cur = MemFrontier::new(self.w, self.chunk);
+        let mut cur = MemFrontier::new(self.w, self.chunk)?;
         cur.push(&meta.init)?;
         cur.seal();
         let (c, mut cur) = self.level(cur, true)?;
@@ -477,7 +495,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         self.adapter.begin_level(self.depth);
         let t = Instant::now();
         let width = cur.states;
-        let mut next = MemFrontier::new(self.w, self.chunk);
+        let mut next = MemFrontier::new(self.w, self.chunk)?;
         let mut acc = Counts::default();
         let mut misses = Misses::default();
         if seed {
@@ -540,7 +558,6 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         acc: &mut Counts,
         next: &mut MemFrontier,
     ) -> Result<(), Halt> {
-        const GROW_AFTER: u32 = 16;
         let w = self.w;
         let n = words.len() / w;
         let mut a = 0;
@@ -548,21 +565,16 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             if self.orbits && self.limit().is_some() {
                 break;
             }
-            let b = (a + self.span).min(n);
+            let b = a + self.span.min(n - a);
             let kept = out.fps.len();
             match self.adapter.expand(&words[a * w..b * w], seed, out)? {
                 Expanded::Done(c) => {
-                    acc.gen_all = acc.gen_all.saturating_add(c.gen_all);
-                    acc.gen_in = acc.gen_in.saturating_add(c.gen_in);
+                    acc.add_generated(c);
                     acc.expand.add(c.expand);
                     acc.reached.add(c.reached);
                     a = b;
                     self.spanned(out, next, acc)?;
-                    self.streak = self.streak.saturating_add(1);
-                    if self.streak >= GROW_AFTER && self.span < self.chunk {
-                        self.span = (self.span * 2).min(self.chunk);
-                        self.streak = 0;
-                    }
+                    (self.span, self.streak) = grow_span(self.span, self.chunk, self.streak);
                 }
                 Expanded::Overflow(o) if b - a == 1 => {
                     self.adapter.last_overflow().ok_or_else(|| {
@@ -729,4 +741,125 @@ pub fn validate_non_zero(val: u64, msg: &str) -> Result<()> {
         bail!("{msg}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{ERR_FRONTIER_FULL, ERR_INVARIANT};
+
+    #[test]
+    fn frontier_rejects_a_wrapped_word_count() {
+        assert!(MemFrontier::new(2, usize::MAX / 2 + 1).is_err());
+        assert_eq!(MemFrontier::new(2, 8).unwrap().chunk_words, 16);
+    }
+
+    #[test]
+    fn incomplete_orbits_keep_all_capacity_flags() {
+        let cfg = DeviceCompactConfig {
+            slots: 64,
+            frontier: 8,
+            cands: 8,
+            buckets: 16,
+            levels: false,
+            progress: None,
+        };
+        let full = cfg.candidate_errors(true, 0, 9);
+        assert_eq!(
+            cfg.level_errors(full, ERR_SET_FULL | ERR_INVARIANT, 0, true),
+            ERR_SET_FULL | ERR_FRONTIER_FULL
+        );
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::abi::{ERR_FRONTIER_FULL, ERR_TABLE_FULL};
+
+    #[kani::proof]
+    fn candidates() {
+        let cfg = DeviceCompactConfig {
+            slots: 0,
+            frontier: kani::any(),
+            cands: kani::any(),
+            buckets: cset::MIN_NB,
+            levels: false,
+            progress: None,
+        };
+        let symmetry: bool = kani::any();
+        let err: u64 = kani::any();
+        let needed: u64 = kani::any();
+        let full = cfg.candidate_errors(symmetry, err, needed);
+        let missing = needed > cfg.cands || (symmetry && needed > u64::from(u32::MAX));
+        assert!(full & ERR_TABLE_FULL == err & ERR_TABLE_FULL);
+        assert!((full & ERR_FRONTIER_FULL != 0) == (missing || err & ERR_FRONTIER_FULL != 0));
+        let next: u64 = kani::any();
+        let reported = err | kani::any::<u64>();
+        let level = cfg.level_errors(full, reported, next, symmetry && full != 0);
+        let capacity = ERR_TABLE_FULL | ERR_FRONTIER_FULL | ERR_SET_FULL;
+        let extra = if missing || next > cfg.frontier {
+            ERR_FRONTIER_FULL
+        } else {
+            0
+        };
+        assert!(level & capacity == (reported & capacity) | extra);
+        kani::cover!(symmetry && missing && reported == ERR_SET_FULL);
+        kani::cover!(symmetry && needed > u64::from(u32::MAX) && needed <= cfg.cands && err == 0);
+        kani::cover!(!symmetry && full == 0 && needed == u64::MAX);
+        kani::cover!(needed > cfg.cands && err == ERR_TABLE_FULL);
+    }
+
+    #[kani::proof]
+    fn generated() {
+        let mut a = Counts {
+            gen_all: kani::any(),
+            gen_in: kani::any(),
+            ..Counts::default()
+        };
+        let b = Counts {
+            gen_all: kani::any(),
+            gen_in: kani::any(),
+            ..Counts::default()
+        };
+        let all = u128::from(a.gen_all) + u128::from(b.gen_all);
+        let inside = u128::from(a.gen_in) + u128::from(b.gen_in);
+        a.add_generated(b);
+        let max = u128::from(u64::MAX);
+        assert!(u128::from(a.gen_all) == all.min(max));
+        assert!(u128::from(a.gen_in) == inside.min(max));
+        kani::cover!(all > max && inside < max);
+        kani::cover!(inside > max && all > max);
+    }
+
+    #[kani::proof]
+    fn expansion_growth() {
+        let span: usize = kani::any();
+        let chunk: usize = kani::any();
+        let streak: u32 = kani::any();
+        kani::assume(0 < span && span <= chunk);
+        let (width, n) = grow_span(span, chunk, streak);
+        assert!(span <= width && width <= chunk);
+        if streak >= 15 && span < chunk {
+            assert!(width as u128 == (2 * span as u128).min(chunk as u128) && n == 0);
+        } else {
+            assert!(
+                width == span && u64::from(n) == (u64::from(streak) + 1).min(u64::from(u32::MAX))
+            );
+        }
+        kani::cover!(streak == u32::MAX && n == u32::MAX);
+        kani::cover!(width > span && width == chunk);
+    }
+
+    #[kani::proof]
+    fn frontier_growth() {
+        let current: usize = kani::any();
+        let need: usize = kani::any();
+        let limit: usize = kani::any();
+        kani::assume(current < need && need <= limit);
+        let cap = chunk_capacity(need, current, limit);
+        assert!(need <= cap && cap <= limit);
+        kani::cover!(current > usize::MAX / 2);
+        kani::cover!(cap == limit && need < limit);
+    }
 }

@@ -18,3 +18,6 @@ pub mod fp;
 pub mod memory;
 pub mod packed;
 pub mod spill;
+
+#[cfg(kani)]
+mod kani_proofs;
