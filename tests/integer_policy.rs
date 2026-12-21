@@ -70,6 +70,35 @@ fn check_modes(
     forced: Option<(i32, i32)>,
     verify: impl Fn(&Value),
 ) {
+    each_mode(tla, cfg, tlc, |backend, compat, v| {
+        let required = matches!(backend, "jit" | "rustc");
+        let (math, tlc) = if required {
+            forced.unwrap_or((math, tlc))
+        } else {
+            (math, tlc)
+        };
+        let code = if compat { tlc } else { math };
+        assert_eq!(v["exit_code"], code, "{backend} {tla} {cfg} {v}");
+        if code == 1 {
+            unsupported(v);
+        } else if !compat {
+            if required && code == 0 {
+                assert_eq!(v["cpu_backend"], backend, "{v}");
+            }
+            verify(v);
+        }
+    });
+}
+
+fn unsupported(v: &Value) {
+    assert_eq!(v["result"], "stopped", "{v}");
+    for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
+        assert!(v[field].is_null(), "{v}");
+    }
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+}
+
+fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("Policy.tla"), tla).unwrap();
     fs::write(dir.path().join("Policy.cfg"), cfg).unwrap();
@@ -90,27 +119,8 @@ fn check_modes(
             let out = cmd.output().unwrap();
             let v: Value = serde_json::from_slice(&out.stdout)
                 .unwrap_or_else(|_| panic!("{cmd:?}: {}", String::from_utf8_lossy(&out.stderr)));
-            let required = matches!(backend, "jit" | "rustc");
-            let (math, tlc) = if required {
-                forced.unwrap_or((math, tlc))
-            } else {
-                (math, tlc)
-            };
-            let code = if compat { tlc } else { math };
-            assert_eq!(out.status.code(), Some(code), "{cmd:?}: {tla} {cfg} {v}");
-            assert_eq!(v["exit_code"], code);
-            if code == 1 {
-                assert_eq!(v["result"], "stopped", "{v}");
-                for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
-                    assert!(v[field].is_null(), "{v}");
-                }
-                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-            } else if !compat {
-                if required && code == 0 {
-                    assert_eq!(v["cpu_backend"], backend, "{v}");
-                }
-                verify(&v);
-            }
+            assert_eq!(v["exit_code"], out.status.code().unwrap(), "{cmd:?} {v}");
+            verify(backend, compat, &v);
         }
     }
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -222,6 +232,151 @@ fn dynamic_next_respects_the_requested_backend() {
         Some((1, 255)),
         |v| counts(v, 2),
     );
+}
+
+#[test]
+fn runtime_integer_limits_in_next_and_invariant() {
+    for (site, next, inv, tlc, distinct, generated, depth) in [
+        (
+            Site::Next,
+            "IF x > 2147483647 THEN x ELSE IF x = 0 THEN 0 ELSE x + 1",
+            "x >= 0",
+            255,
+            3,
+            5,
+            2,
+        ),
+        (Site::Invariant, "x", r"x = 0 \/ (x + 1) > 0", 75, 2, 4, 1),
+    ] {
+        let tla = format!(
+            "---- MODULE Policy ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {{0, 2147483647}}\nNext == x' = {next}\nInv == {inv}\n====\n"
+        );
+        each_mode(
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            tlc,
+            |backend, compat, v| {
+                let forced = matches!(backend, "jit" | "rustc");
+                let invariant = matches!(site, Site::Invariant);
+                if forced {
+                    // a compile-time decline would leave the backend unset
+                    assert_eq!(v["cpu_backend"], backend, "{v}");
+                }
+                if forced && (!compat || invariant) {
+                    assert_eq!(v["exit_code"], 1, "{v}");
+                    if invariant && !compat {
+                        assert_eq!(v["result"], "stopped", "{v}");
+                        assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+                        assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+                        assert_eq!(v["compiled_bfs"]["distinct"], 2, "{v}");
+                        assert_eq!(v["trace"][0]["vars"]["x"], i32::MAX, "{v}");
+                    } else {
+                        // forced runners cannot replay an initial invariant evaluation error
+                        unsupported(v);
+                    }
+                    return;
+                }
+                if compat {
+                    assert_eq!(v["exit_code"], tlc, "{v}");
+                    assert_eq!(v["result"], "error", "{v}");
+                    assert_eq!(
+                        v["error"]["kind"],
+                        if invariant {
+                            "evaluation"
+                        } else {
+                            "int_overflow"
+                        },
+                        "{v}"
+                    );
+                    assert_eq!(v["stats"]["distinct"], 2, "{v}");
+                    assert_eq!(
+                        v["stats"]["generated"],
+                        if invariant { 2 } else { 3 },
+                        "{v}"
+                    );
+                    return;
+                }
+                assert_eq!(v["exit_code"], 0, "{v}");
+                assert_eq!(v["result"], "ok", "{v}");
+                assert_eq!(v["stats"]["distinct"], distinct, "{v}");
+                assert_eq!(v["stats"]["generated"], generated, "{v}");
+                assert_eq!(v["stats"]["depth"], depth, "{v}");
+            },
+        );
+    }
+}
+
+fn java_check(module: &str, expr: &str, compat: bool, code: i32) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = format!(
+        "---- MODULE Policy ----\nEXTENDS Integers, {module}\nVARIABLE x\nInit == x = ({expr})\nNext == UNCHANGED x\n====\n"
+    );
+    fs::write(dir.path().join("Policy.tla"), &tla).unwrap();
+    fs::write(dir.path().join("Policy.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.current_dir(dir.path())
+        .args(["check", "Policy.tla", "--json"]);
+    if compat {
+        cmd.arg("--tlc-ints");
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(code), "{tla} {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["exit_code"], code, "{v}");
+    if code == 1 {
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        for key in ["stats", "trace", "violation", "simulation"] {
+            assert!(v[key].is_null(), "{v}");
+        }
+        assert!(!dir.path().join("out.bin").exists());
+    }
+    v
+}
+
+#[test]
+fn bitwise_operands_must_fit_java_integers() {
+    for expr in [
+        "(2147483647 + 1) & (2147483647 + 1)",
+        "4294967296 & 4294967296",
+        "0 | 4294967296",
+        "(2147483647 + 1) ^^ 1",
+        "Not(4294967296)",
+        "shiftR(4294967296, 1)",
+        "shiftR(1, 4294967296)",
+    ] {
+        java_check("Bitwise", expr, false, 1);
+    }
+    counts(&java_check("Bitwise", "2147483647 & 1", false, 0), 1);
+}
+
+#[test]
+fn java_formats_refuse_wide_integers() {
+    for (module, expr) in [
+        ("TLCExt", "TLCFP(2147483647 + 1)"),
+        (
+            "IOUtils",
+            r#"IOSerialize(2147483647 + 1, "out.bin", FALSE)"#,
+        ),
+        ("IOUtils", r#"IOSerialize(1..4294967296, "out.bin", FALSE)"#),
+        ("IOUtils", r#"atoi("4294967296")"#),
+        ("CBOR", "ToCBOR(2147483647 + 1)"),
+        (
+            "SVG",
+            "PointOnLine([x |-> 2147483647 + 1, y |-> 0], [x |-> 0, y |-> 0], 2)",
+        ),
+    ] {
+        java_check(module, expr, false, 1);
+    }
+}
+
+#[test]
+fn wide_fingerprint_interval_has_a_policy_specific_outcome() {
+    let expr = "TLCFP(0..2147483647)";
+    java_check("TLCExt", expr, false, 1);
+    let v = java_check("TLCExt", expr, true, 75);
+    assert_eq!(v["result"], "error", "{v}");
+    assert_eq!(v["stats"]["generated"], 0, "{v}");
 }
 
 #[test]

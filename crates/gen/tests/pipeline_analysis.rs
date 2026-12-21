@@ -880,23 +880,18 @@ fn integer_operators_fault_and_bound_as_tlc_computes_them() {
         let (a, _) = compile(input, &probe());
         assert_eq!(op_facts(input, &a, "Init").0, ExprClass::ValueFault);
     });
-    // a mathematical sum outside the canonical representation needs the interpreter
+    // the runtime guard stops this path before the wide sum enters the state
     let over = module(
         "Over",
         "EXTENDS Naturals\nVARIABLE x\nInit == x = 2147483600\nNext == x' = x + 100",
     );
-    with_input(&over, PLAIN, |input| {
-        assert!(matches!(
-            analyze(input, probe()),
-            Err(DeclineReason::IntegerWidth)
-        ));
-    });
-    with_policy(RUNTIME, IntegerPolicy::Tlc32, &over, PLAIN, |input| {
-        let (a, plan) = compile(input, &probe());
-        assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
-        // no successor succeeds, so only the initial value is ever held
-        assert_eq!(var(&plan, "x").bounds, closed(2_147_483_600, 2_147_483_600));
-    });
+    for policy in [IntegerPolicy::Math, IntegerPolicy::Tlc32] {
+        with_policy(RUNTIME, policy, &over, PLAIN, |input| {
+            let (a, plan) = compile(input, &probe());
+            assert_eq!(op_facts(input, &a, "Next").0, ExprClass::ValueFault);
+            assert_eq!(var(&plan, "x").bounds, closed(2_147_483_600, 2_147_483_600));
+        });
+    }
     // comparing a string with `<` is TLC's error
     let typed = module(
         "Typed",

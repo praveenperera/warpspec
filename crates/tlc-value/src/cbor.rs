@@ -90,6 +90,8 @@ pub trait Data: Clone + Display {
 
 /// Engine evaluation needed only when writing a deferred value
 pub trait Expand<V: Data> {
+    /// Check the integer width required by the Java encoder
+    fn integer(&self, value: i64, error: impl FnOnce() -> Fault) -> R<i32>;
     /// Materialize the next layer under the engine's evaluation limits
     fn expand(&self, v: &V, op: &str) -> R<V>;
 }
@@ -167,7 +169,7 @@ impl<A> Encoder<'_, A> {
     {
         match v.view() {
             View::Int(i) => {
-                let n = i32::try_from(i).map_err(|_| {
+                let n = self.adapter.integer(i, || {
                     V::error(format!(
                         "{} cannot encode the integer {i}, outside TLC's range \
                          -2147483648..2147483647",

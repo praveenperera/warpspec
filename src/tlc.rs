@@ -826,7 +826,7 @@ mod tests {
         assert_eq!(r.options.max_set_size, 17);
         assert_eq!(r.options.after_assigned, AfterAssigned::Walk);
         assert!(!r.options.generate_spec_te);
-        assert!(r.compile.tlc_ints);
+        assert_eq!(r.options.integers, warpspec_interp::IntegerPolicy::Tlc32);
     }
 
     #[test]

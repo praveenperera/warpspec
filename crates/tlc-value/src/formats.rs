@@ -670,20 +670,24 @@ fn from_json(j: &serde_json::Value, interner: &Interner, budget: Budget<'_>) -> 
         )?,
         J::Bool(b) => Value::Bool(*b),
         J::String(s) => Value::Str(interner.atom(s)),
-        J::Number(n) => Value::Int(gson_int(n)?),
+        J::Number(n) => Value::Int(gson_int(n, budget)?),
         J::Null => return Err(Fault::eval("JSON null has no TLA+ value")),
     })
 }
 
-/// A JSON integer as Gson's `getAsInt` reads it, narrowed to its low 32 bits. Gson reads
-/// any other number exactly as a decimal, whose integer part this cannot recover from the
-/// double it was parsed into, so those are refused
-pub fn gson_int(n: &serde_json::Number) -> R<i64> {
-    if let Some(i) = n.as_i64() {
-        return Ok(i64::from(i as i32));
-    }
-    if let Some(u) = n.as_u64() {
-        return Ok(i64::from(u as u32 as i32));
+/// Gson uses the low word in TLC mode. Math mode requires an exact Java integer
+pub fn gson_int(n: &serde_json::Number, budget: Budget<'_>) -> R<i64> {
+    if let Some(i) = n
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+    {
+        return match budget.integers {
+            warpspec_sema::IntegerPolicy::Tlc32 => Ok(i64::from(i as i32)),
+            warpspec_sema::IntegerPolicy::Math => i32::try_from(i)
+                .map(i64::from)
+                .map_err(|_| Fault::unsupported(format!("JSON integer {n} outside 32-bit range"))),
+        };
     }
     Err(Fault::unsupported(format!(
         "the JSON number {n}, which Gson narrows from its exact decimal value"
@@ -944,7 +948,7 @@ pub fn svg_elem_made(e: &Value, b: Budget<'_>, made: &impl Fn(&str)) -> R<String
 /// of radius `r` around (cx, cy), in Java's double arithmetic truncated toward zero as its
 /// (int) cast does
 pub fn ring_node(args: [&Value; 5], interner: &Interner, budget: Budget<'_>) -> R<Value> {
-    let [cx, cy, r, n, m] = ints("NodeOfRingNetwork", args)?;
+    let [cx, cy, r, n, m] = ints("NodeOfRingNetwork", args, budget)?;
     let angle = (2.0 * std::f64::consts::PI / m as f64) * n as f64;
     let x = (cx as f64 + r as f64 * angle.cos()) as i32;
     let y = (cy as f64 + r as f64 * angle.sin()) as i32;
@@ -970,10 +974,10 @@ pub fn point_on_line(
     let Value::Rec(from, RecordForm::Record) = from else {
         return Err(method.parameter_cast(from, "RecordValue"));
     };
-    let k = int32("PointOnLine", k)?;
+    let k = int32("PointOnLine", k, budget)?;
     let at = |p: &[(Atom, Value)], f: &str| {
         match field(p, f) {
-        Some(Value::Int(i)) => int32("PointOnLine", i),
+        Some(Value::Int(i)) => int32("PointOnLine", i, budget),
         Some(v) => Err(method.cast(v)),
         None => Err(method.null(r#"Cannot read field "val" because the return value of "tlc2.value.impl.RecordValue.select(tlc2.value.impl.Value)" is null"#)),
     }
@@ -997,16 +1001,18 @@ fn point(x: i32, y: i32, interner: &Interner, budget: Budget<'_>) -> R<Value> {
 }
 
 /// `i` as TLC's 32-bit integer
-fn int32(op: &str, i: &i64) -> R<i32> {
-    i32::try_from(*i).map_err(|_| Fault::eval(format!("{op} of {i}, past TLC's integers")))
+fn int32(op: &str, i: &i64, budget: Budget<'_>) -> R<i32> {
+    budget.java_int(*i, || {
+        Fault::eval(format!("{op} of {i}, past TLC's integers"))
+    })
 }
 
 /// The integers `xs`, as TLC's 32-bit integers
-fn ints<const N: usize>(op: &str, xs: [&Value; N]) -> R<[i32; N]> {
+fn ints<const N: usize>(op: &str, xs: [&Value; N], budget: Budget<'_>) -> R<[i32; N]> {
     let mut out = [0; N];
     for (o, x) in out.iter_mut().zip(xs) {
         *o = match x {
-            Value::Int(i) => int32(op, i)?,
+            Value::Int(i) => int32(op, i, budget)?,
             _ => return Err(Fault::eval(format!("{op} of {x}, which is no integer"))),
         };
     }

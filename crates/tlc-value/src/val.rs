@@ -157,6 +157,19 @@ enum SizeCheck {
 }
 
 impl<'a> Budget<'a> {
+    /// Narrow a Java operand or wire field without reporting a TLC error for a valid math integer
+    pub fn java_int(self, value: impl TryInto<i32>, error: impl FnOnce() -> Fault) -> R<i32> {
+        value.try_into().map_err(|_| self.java_range_error(error()))
+    }
+
+    /// Classify an integer range failure at a Java boundary
+    pub fn java_range_error(self, error: Fault) -> Fault {
+        match self.integers {
+            warpspec_sema::IntegerPolicy::Math => Fault::unsupported(error.message()),
+            warpspec_sema::IntegerPolicy::Tlc32 => error,
+        }
+    }
+
     /// Track insertion order changes in the current evaluation
     pub(crate) fn with_order_log(mut self, log: &'a OrderLog) -> Self {
         self.order_log = Some(log);

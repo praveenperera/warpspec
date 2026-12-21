@@ -254,7 +254,10 @@ impl From<Stop> for Failure {
             // what startup printed is no part of a conformance failure
             Stop::Startup { stop, .. } => return Self::from(*stop),
             Stop::Spec(_) => StopKind::Spec,
-            Stop::Numeral(_) => StopKind::Numeral,
+            Stop::NumberTooBig { site, .. } => match site {
+                warpspec_interp::NumeralSite::Cfg => StopKind::Config,
+                warpspec_interp::NumeralSite::Spec => StopKind::Spec,
+            },
             Stop::Config(_)
             | Stop::ConfigFile(..)
             | Stop::MissingNext

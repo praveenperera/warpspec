@@ -36,29 +36,29 @@ impl ValueFp64 {
         v.normalize_order_in(budget)?;
         match v {
             Value::Bool(b) => Ok(f.bool_value(fp, *b)),
-            Value::Int(i) => Ok(f.int_value(fp, int(*i)?)),
+            Value::Int(i) => Ok(f.int_value(fp, int(*i, budget)?)),
             Value::Str(a) => Ok(f.string_value(fp, a.as_str())),
             Value::Model(a) => Err(Fault::unsupported(format!(
                 "fingerprinting model value {}, whose TLC FP64 depends on SANY's internal UniqueString token numbering",
                 a.as_str()
             ))),
             Value::Set(xs) => {
-                let mut fp = f.set_value(fp, size(xs.len())?);
+                let mut fp = f.set_value(fp, size(xs.len(), budget)?);
                 for x in xs.iter() {
                     fp = self.extend(fp, x, budget)?;
                 }
                 Ok(fp)
             }
             Value::Seq(xs, _) => {
-                let mut fp = f.fcn_value(fp, size(xs.len())?);
+                let mut fp = f.fcn_value(fp, size(xs.len(), budget)?);
                 for (i, x) in xs.iter().enumerate() {
-                    fp = f.int_value(fp, size(i + 1)?);
+                    fp = f.int_value(fp, size(i + 1, budget)?);
                     fp = self.extend(fp, x, budget)?;
                 }
                 Ok(fp)
             }
             Value::Rec(fs, _) => {
-                let mut fp = f.fcn_value(fp, size(fs.len())?);
+                let mut fp = f.fcn_value(fp, size(fs.len(), budget)?);
                 for (k, val) in fs.iter() {
                     fp = f.string_value(fp, k.as_str());
                     fp = self.extend(fp, val, budget)?;
@@ -66,7 +66,7 @@ impl ValueFp64 {
                 Ok(fp)
             }
             Value::Fun(kv, _) => {
-                let mut fp = f.fcn_value(fp, size(kv.len())?);
+                let mut fp = f.fcn_value(fp, size(kv.len(), budget)?);
                 for (k, val) in kv.iter() {
                     fp = self.extend(fp, k, budget)?;
                     fp = self.extend(fp, val, budget)?;
@@ -80,12 +80,11 @@ impl ValueFp64 {
             Value::Lazy(l) => match &**l {
                 Lazy::Interval(lo, hi) => {
                     // IntervalValue.size raises a core error before any member is visited
-                    let len = i32::try_from(crate::tlc_size(v, budget)?)
-                        .expect("interval size is checked by TLC");
+                    let len = size(crate::tlc_size(v, budget)?, budget)?;
                     let mut fp = f.set_value(fp, len);
                     for i in *lo..=*hi {
                         budget.tick()?;
-                        fp = f.int_value(fp, int(i)?);
+                        fp = f.int_value(fp, int(i, budget)?);
                     }
                     Ok(fp)
                 }
@@ -93,7 +92,7 @@ impl ValueFp64 {
                     let xs = v.members(budget)?;
                     // Fingerprinting a SetPredValue in TLC caches its listing.
                     crate::fingerprinted(v);
-                    let mut fp = f.set_value(fp, size(xs.len())?);
+                    let mut fp = f.set_value(fp, size(xs.len(), budget)?);
                     for x in xs.iter() {
                         fp = self.extend(fp, x, budget)?;
                     }
@@ -105,14 +104,17 @@ impl ValueFp64 {
 }
 
 /// Integer `i` as the 32-bit `IntValue` TLC holds it in
-fn int(i: i64) -> R<i32> {
-    i32::try_from(i)
-        .map_err(|_| Fault::overflow(format!("TLCFP: integer {i} is outside TLC's 32-bit range")))
+fn int(i: i64, budget: Budget<'_>) -> R<i32> {
+    budget.java_int(i, || {
+        Fault::overflow(format!("TLCFP: integer {i} is outside TLC's 32-bit range"))
+    })
 }
 
 /// A count of members as the Java int TLC sizes a set or a domain by
-fn size(n: usize) -> R<i32> {
-    i32::try_from(n).map_err(|_| Fault::overflow("TLCFP: more members than a Java int counts"))
+fn size(n: impl TryInto<i32>, budget: Budget<'_>) -> R<i32> {
+    budget.java_int(n, || {
+        Fault::overflow("TLCFP: more members than a Java int counts")
+    })
 }
 
 /// TLCModelValue constructs the value without mutating the engine's model registry

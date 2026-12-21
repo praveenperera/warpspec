@@ -825,7 +825,7 @@ fn load_inner(
 ) -> L<Program> {
     let cfg = cfg::parse_with_range(cfg_name, cfg_text, opts.integers.range()).map_err(|d| {
         match cfg::out_of_range_numeral(&d.diagnostic) {
-            Some(n) => numeral_error(opts.integers, n, true),
+            Some(n) => numeral_error(opts.integers, n, crate::NumeralSite::Cfg),
             None => Stop::ConfigFile(d.kind, d.to_string()),
         }
     })?;
@@ -954,7 +954,7 @@ fn load_inner(
             Ok(m) => numeral_past_i32(m).map(|n| n.to_string()),
         };
         if let Some(n) = numeral {
-            return Err(numeral_error(opts.integers, &n, false));
+            return Err(numeral_error(opts.integers, &n, crate::NumeralSite::Spec));
         }
         let mut lowered = lowered.map_err(|e| e.to_string());
         if let Ok(m) = &mut lowered {
@@ -1012,7 +1012,9 @@ fn load_inner(
     // TLC checks the cfg against the spec once, in its own order, before anything reads it
     let lowered = warpspec_sema::cfg::from_config(cfg.clone()).map_err(|e| match e {
         warpspec_sema::CfgError::Config(m) => config(m),
-        warpspec_sema::CfgError::TooBig(n) => numeral_error(opts.integers, &n, true),
+        warpspec_sema::CfgError::TooBig(n) => {
+            numeral_error(opts.integers, &n, crate::NumeralSite::Cfg)
+        }
         warpspec_sema::CfgError::Unsupported(m) => unsupported(m),
     })?;
     let plan = {
@@ -1155,17 +1157,23 @@ fn load_inner(
     Ok(program)
 }
 
-fn numeral_error(policy: crate::IntegerPolicy, numeral: &str, cfg: bool) -> Stop {
+fn numeral_error(policy: crate::IntegerPolicy, numeral: &str, site: crate::NumeralSite) -> Stop {
     match policy {
         crate::IntegerPolicy::Math => unsupported(format!(
             "the numeral {numeral} exceeds the signed 64-bit range"
         )),
-        crate::IntegerPolicy::Tlc32 if cfg => Stop::Numeral(format!(
-            "TLC threw an unexpected exception.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{numeral}\""
-        )),
-        crate::IntegerPolicy::Tlc32 => {
-            Stop::Numeral(format!("TLC can't handle a number this big.\n{numeral}"))
-        }
+        crate::IntegerPolicy::Tlc32 => Stop::NumberTooBig {
+            site,
+            numeral: numeral.to_owned(),
+            message: match site {
+                crate::NumeralSite::Cfg => format!(
+                    "TLC threw an unexpected exception.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{numeral}\""
+                ),
+                crate::NumeralSite::Spec => {
+                    format!("TLC can't handle a number this big.\n{numeral}")
+                }
+            },
+        },
     }
 }
 

@@ -939,6 +939,15 @@ impl Report {
     }
 }
 
+/// Source of an integer literal rejected during TLC startup
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumeralSite {
+    /// A loaded TLA+ module
+    Spec,
+    /// The model configuration
+    Cfg,
+}
+
 /// Why a check did not finish here
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -969,7 +978,11 @@ pub enum Stop {
     /// SANY rejects the spec, with its messages
     Spec(String),
     /// TLC rejects an oversized numeral before startup
-    Numeral(String),
+    NumberTooBig {
+        site: NumeralSite,
+        numeral: String,
+        message: String,
+    },
     /// The cfg does not parse, or names what the spec does not define
     Config(String),
     /// Reading or parsing the configuration failed before SANY
@@ -1008,7 +1021,7 @@ impl Stop {
             | Stop::MaybeEval(m)
             | Stop::Unsupported(m)
             | Stop::Spec(m)
-            | Stop::Numeral(m)
+            | Stop::NumberTooBig { message: m, .. }
             | Stop::Config(m)
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)

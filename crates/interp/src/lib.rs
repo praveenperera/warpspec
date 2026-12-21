@@ -76,9 +76,10 @@ pub use capability::{
 };
 pub use check::{
     Cancel, CheckError, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep,
-    InitTotals, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause, Outdegree,
-    POSSIBLE_REGISTER, PossibleRegisters, PrintGroups, Printed, Progress, PropertyKind, Pruner,
-    RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    InitTotals, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause,
+    NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters, PrintGroups, Printed, Progress,
+    PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace, UnderSymmetry,
+    Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};

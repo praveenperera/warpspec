@@ -8,8 +8,6 @@ pub enum StopKind {
     Usage,
     /// The spec is missing or SANY rejects it (TLC exit 150).
     Spec,
-    /// TLC rejected an integer literal before evaluation
-    Numeral,
     /// The cfg is missing, does not parse, or names undefined identifiers (TLC exit 151).
     Config,
     /// The generator refused the spec.
@@ -32,7 +30,6 @@ impl StopKind {
     pub const fn exit_code(self) -> u8 {
         match self {
             Self::Spec => 150,
-            Self::Numeral => 255,
             Self::Config => 151,
             Self::Usage
             | Self::Generation
@@ -49,7 +46,6 @@ impl StopKind {
         match self {
             Self::Usage => "usage",
             Self::Spec => "spec",
-            Self::Numeral => "number_too_big",
             Self::Config => "config",
             Self::Generation => "generation",
             Self::Build => "build",
@@ -64,7 +60,6 @@ impl StopKind {
         match s {
             "usage" => Some(Self::Usage),
             "spec" => Some(Self::Spec),
-            "number_too_big" => Some(Self::Numeral),
             "config" => Some(Self::Config),
             "generation" => Some(Self::Generation),
             "build" => Some(Self::Build),

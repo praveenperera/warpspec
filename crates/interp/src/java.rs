@@ -18,7 +18,10 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use warpspec_tlc_value::{RecordForm, draw::DrawCall};
-use warpspec_tlc_value::{bags, stdlib};
+use warpspec_tlc_value::{
+    bags,
+    stdlib::{self, Bitwise},
+};
 
 use crate::action::Label;
 use crate::capability::{HeldBy, ProcessGrant, WriteGrant};
@@ -291,6 +294,10 @@ impl<'p> Machine<'p> {
         if let Some(result) = stdlib::community_method(op.id(), &vals, budget) {
             return result;
         }
+        let bit = |n: &i64| {
+            i32::try_from(*n)
+                .map_err(|_| Fault::unsupported("Bitwise: integer outside 32-bit range"))
+        };
         match (op, vals.as_slice()) {
             (JavaNative::IoEnv, []) => Err(Fault::unsupported(
                 "IOUtils!IOEnv as a whole record, whose names and values TLC interns in a Java hash map's order (IOEnv.name reads one variable)",
@@ -323,7 +330,14 @@ impl<'p> Machine<'p> {
                 .as_str()
                 .parse::<i32>()
                 .map(|n| Value::Int(n.into()))
-                .map_err(|_| Fault::eval(format!("atoi of \"{}\"", s.as_str()))),
+                .map_err(|e| {
+                    let fault = Fault::eval(format!("atoi of \"{}\"", s.as_str()));
+                    match e.kind() {
+                        std::num::IntErrorKind::PosOverflow
+                        | std::num::IntErrorKind::NegOverflow => budget.java_range_error(fault),
+                        _ => fault,
+                    }
+                }),
             (JavaNative::Atoi, [v]) => Err(Fault::eval(format!("atoi of a non-string {v}"))),
             (JavaNative::DyadicReduce, [p]) => self.dyadic_reduce(p),
             (JavaNative::ConnectedComponents, [g]) => self.connected_components(g),
@@ -599,24 +613,24 @@ impl<'p> Machine<'p> {
                 DrawCall::RandomSubsetSet(k, p, s),
                 self.random_subset_set(k, p, s)?,
             ),
-            (JavaNative::And, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
-                Ok(Value::Int(i64::from((*a as i32) & (*b as i32))))
+            (
+                JavaNative::And | JavaNative::Or | JavaNative::Xor,
+                [Value::Int(a), Value::Int(b), Value::Int(n), Value::Int(m)],
+            ) => {
+                let (a, b) = (bit(a)?, bit(b)?);
+                bit(n)?;
+                bit(m)?;
+                Ok(match op {
+                    JavaNative::And => Bitwise::And(a, b),
+                    JavaNative::Or => Bitwise::Or(a, b),
+                    JavaNative::Xor => Bitwise::Xor(a, b),
+                    _ => unreachable!(),
+                }
+                .eval())
             }
-            (JavaNative::Or, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
-                Ok(Value::Int(i64::from((*a as i32) | (*b as i32))))
-            }
-            (JavaNative::Xor, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
-                Ok(Value::Int(i64::from((*a as i32) ^ (*b as i32))))
-            }
-            (JavaNative::BitNot, [Value::Int(a)]) => {
-                let x = *a as i32;
-                let shift = (x.leading_zeros() as i32).wrapping_sub(1) & 31;
-                let mask = i32::MAX >> shift;
-                Ok(Value::Int(i64::from((!x) & mask)))
-            }
+            (JavaNative::BitNot, [Value::Int(a)]) => Ok(Bitwise::Not(bit(a)?).eval()),
             (JavaNative::BitShiftR, [Value::Int(n), Value::Int(pos)]) => {
-                let res = ((*n as i32 as u32) >> ((*pos as i32) & 31)) as i32;
-                Ok(Value::Int(i64::from(res)))
+                Ok(Bitwise::ShiftRight(bit(n)?, bit(pos)?).eval())
             }
             (JavaNative::AreConnectedIn, [m, n, g]) => self.are_connected_in(m, n, g),
             (
@@ -987,14 +1001,7 @@ impl<'p> Machine<'p> {
         for x in xs.iter() {
             budget.tick()?;
             let id = apply(&node, x.clone())?;
-            // TLC's ints are 32-bit, so a wider one is no value TLC holds
-            if !matches!(id, Value::Str(_))
-                && !matches!(id, Value::Int(n) if i32::try_from(n).is_ok())
-            {
-                return Err(decline(format!(
-                    "with a host {id} that is neither a string nor an integer"
-                )));
-            }
+            stdlib::clock_key(&id, budget)?;
             let vc = apply(&clock, x.clone())?;
             let time = time_of(&vc, &id)?;
             let dom = apply(&domain, vc.clone())?;
@@ -1032,13 +1039,7 @@ impl<'p> Machine<'p> {
         }
         let keys: Vec<Key<'_>> = hosts
             .iter()
-            .map(|h| match h {
-                Value::Str(s) => Ok(Key::Str(s.as_str())),
-                Value::Int(n) => Ok(Key::Int(*n as i32)),
-                h => Err(decline(format!(
-                    "with a host {h} that is neither a string nor an integer"
-                ))),
-            })
+            .map(|h| stdlib::clock_key(h, budget))
             .collect::<R<_>>()?;
         let order = causal_order(&lines, &keys, self.prog.fp.map(usize::from)).map_err(decline)?;
         Ok(Value::tuple(budget.items_from(

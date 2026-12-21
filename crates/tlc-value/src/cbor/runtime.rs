@@ -71,6 +71,10 @@ impl Build<Value> for Reader<'_> {
 }
 
 impl Expand<Value> for Budget<'_> {
+    fn integer(&self, value: i64, error: impl FnOnce() -> Fault) -> R<i32> {
+        self.java_int(value, error)
+    }
+
     fn expand(&self, v: &Value, op: &str) -> R<Value> {
         let finite = |s: &Value| -> R<bool> {
             match s {

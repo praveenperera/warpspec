@@ -680,13 +680,16 @@ pub enum ClockOp {
     Domain,
 }
 
-fn clock_key(host: &Value) -> R<warpspec_modules::fp64::Key<'_>> {
+/// A clock host in the Java map's key representation
+pub fn clock_key<'a>(host: &'a Value, budget: Budget<'_>) -> R<warpspec_modules::fp64::Key<'a>> {
     use warpspec_modules::fp64::Key;
     match host {
         Value::Str(s) => Ok(Key::Str(s.as_str())),
-        Value::Int(n) => i32::try_from(*n)
-            .map(Key::Int)
-            .map_err(|_| Fault::module(format!("TLC can't handle a number this big.\n{n}"))),
+        Value::Int(n) => budget
+            .java_int(*n, || {
+                Fault::module(format!("TLC can't handle a number this big.\n{n}"))
+            })
+            .map(Key::Int),
         _ => Err(Fault::unsupported(format!(
             "VectorClocks!CausalOrder with a host {host} that is neither a string nor an integer"
         ))),
@@ -722,7 +725,7 @@ pub fn causal_order(
     for x in xs.iter() {
         budget.tick()?;
         let id = apply(ClockOp::Node, x)?;
-        clock_key(&id)?;
+        clock_key(&id, budget)?;
         let vc = apply(ClockOp::Clock, x)?;
         let time = time_of(&vc, &id)?;
         let dom = apply(ClockOp::Domain, &vc)?;
@@ -758,7 +761,7 @@ pub fn causal_order(
             budget.push(&mut line.clock, (h, t))?;
         }
     }
-    let keys = budget.try_collect(hosts.iter().map(clock_key))?;
+    let keys = budget.try_collect(hosts.iter().map(|h| clock_key(h, budget)))?;
     let order = causal_order(&lines, &keys, fp).map_err(decline)?;
     Ok(Value::tuple(budget.items_from(
         order.len(),

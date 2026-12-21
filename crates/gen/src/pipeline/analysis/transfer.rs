@@ -1188,10 +1188,13 @@ impl<'a> Kit<'a> {
                 IntOp::Pow => self.integers.power(i, j),
             };
             return Ok(match r {
-                Ok(n) => Flow::ret(
-                    Val::Canon(self.tree.int(i32_of(n).ok_or(Halt::IntegerWidth)?)),
-                    cx,
-                ),
+                // a singleton on one path can still depend on the runtime state
+                Ok(n) => match i32_of(n) {
+                    Some(n) => Flow::ret(Val::Canon(self.tree.int(n)), cx),
+                    // Init has no runtime guard and must distinguish width from a TLC error
+                    None if cx.target() == Target::Init => return Err(Halt::IntegerWidth),
+                    None => Flow::fault(at, &cx),
+                },
                 Err(f) if f.is_refusal() => return Err(Halt::IntegerWidth),
                 Err(_) => Flow::fault(at, &cx),
             });
