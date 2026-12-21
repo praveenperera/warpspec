@@ -217,9 +217,9 @@ struct DevSink {
 
     void emit(thread const State& s) {
         gen_in += 1;
-        // a full table already stopped the level, and near full each probe walks the whole
-        // window. A full frontier does not stop the probes: a new state past it still has its
-        // invariants checked, and a failed one outranks the full frontier
+        // stop probing a full table because each probe scans the whole window
+        // keep checking new states past a full frontier, but the host gives
+        // capacity errors priority while the level is incomplete
         if ((err & ERR_TABLE_FULL) != 0) {
             return;
         }

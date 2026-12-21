@@ -1,0 +1,124 @@
+//! Check bounded search protocols and the first failure of each injected fault
+use std::process::Command;
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(tag = "result", rename_all = "lowercase")]
+enum Report {
+    Ok {
+        stats: Stats,
+    },
+    Violation {
+        stats: Stats,
+        violation: Violation,
+        trace: Vec<serde_json::Value>,
+    },
+}
+
+#[derive(Deserialize)]
+struct Violation {
+    property: String,
+}
+
+#[derive(Deserialize)]
+struct Stats {
+    generated: u64,
+    distinct: u64,
+    depth: usize,
+}
+
+struct Model(&'static str, &'static str);
+
+impl Model {
+    fn check(&self, config: &str, expected: Option<&str>, counts: (u64, u64, usize)) {
+        let Self(dir, model) = self;
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir)
+            .args([
+                "check",
+                &format!("{model}.tla"),
+                &format!("{config}.cfg"),
+                "--cpu",
+                "--cpu-backend",
+                "interp",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if expected.is_some() { 12 } else { 0 }),
+            "{config}: {output:?}"
+        );
+        let report = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{config}: {e}: {output:?}"));
+        let (stats, actual) = match report {
+            Report::Ok { stats } => (stats, None),
+            Report::Violation {
+                stats,
+                violation,
+                trace,
+            } => {
+                assert_eq!(trace.len(), stats.depth, "{config}");
+                (stats, Some(violation.property))
+            }
+        };
+        assert_eq!(actual.as_deref(), expected, "{config}");
+        assert_eq!(
+            (stats.generated, stats.distinct, stats.depth),
+            counts,
+            "{config}"
+        );
+    }
+
+    fn baseline(&self, counts: (u64, u64, usize)) {
+        self.check(self.1, None, counts);
+    }
+
+    fn fault(&self, config: &str, invariant: &str, depth: usize) {
+        // each fault fixes a single path, so every generated state extends the trace
+        self.check(config, Some(invariant), (depth as u64, depth as u64, depth));
+    }
+}
+
+const PARALLEL: &str = "formal/tla/parallel-search";
+const GPU: Model = Model(PARALLEL, "GpuBfsPauseRefill");
+
+#[test]
+fn search_protocols() {
+    let ordered = Model(PARALLEL, "CpuParallelOrderedSearch");
+    ordered.baseline((1101, 965, 19));
+    ordered.fault("UnorderedFirstFailBefore", "FirstFailureExactness", 5);
+    ordered.fault("UnorderedDuplicate", "ThreadCountIndependence", 5);
+
+    let publish = Model(PARALLEL, "CpuFingerprintPublish");
+    publish.baseline((526, 308, 16));
+    publish.fault("SkipPublicationWait", "UniqueDiscovery", 9);
+
+    GPU.fault(
+        "ClearFailureOnRefill",
+        "FailureNotMaskedByPauseOrOverflow",
+        30,
+    );
+    GPU.fault("AcceptLostFrontier", "NoSilentDropOnOverflow", 30);
+
+    let ranked = Model("formal/ranked-bfs/tla", "RankedLayerBfs");
+    ranked.baseline((241, 210, 13));
+    ranked.fault("SkipRankCheckBeforeDiscard", "ExactCountsMatchGlobal", 4);
+    ranked.fault("SkipSymCanonRankCheck", "ExactCountsMatchGlobal", 3);
+    ranked.fault("LeakVerdictOnRankFault", "FailClosedOnRankFault", 4);
+    ranked.fault("PruneBeforeInvariantCheck", "PrunedInvariantChecked", 7);
+    ranked.fault(
+        "DropParentStreamWithoutFailClosed",
+        "ValidTraceOrFailClosed",
+        11,
+    );
+}
+
+/// Run the larger GPU protocol with all capacity settings during manual or release checks
+#[test]
+#[ignore = "full GPU protocol for manual and release checks"]
+fn gpu_pause_refill() {
+    GPU.baseline((8340, 6268, 86));
+}

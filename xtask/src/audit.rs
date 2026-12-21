@@ -854,6 +854,14 @@ impl Inventory {
                     matched = true;
                 }
             }
+            // standalone models and proofs do not change the runtime
+            if path.starts_with("formal/")
+                && [".cfg", ".tla", ".lean"]
+                    .iter()
+                    .any(|suffix| path.ends_with(suffix))
+            {
+                continue;
+            }
             if matched || matches!(change, Change::Deleted(_)) {
                 continue;
             }
@@ -1203,7 +1211,14 @@ mod tests {
     fn docs_and_retired_modules_add_no_tests() {
         let inventory = inventory();
         let diff = "D\0old/lib.rs\0D\0tests/soundness_audit/old.rs\0M\0docs/releasing.md\0M\0crates/gen/README.md\0";
-        assert!(inventory.select(changes(diff).unwrap()).unwrap().is_empty());
+        let diff =
+            format!("{diff}A\0formal/example.tla\0A\0formal/example.cfg\0A\0formal/example.lean\0");
+        assert!(
+            inventory
+                .select(changes(&diff).unwrap())
+                .unwrap()
+                .is_empty()
+        );
         let diff = format!("{diff}A\0tests/soundness_audit/membership.rs\0");
         assert_eq!(
             inventory.select(changes(&diff).unwrap()).unwrap(),
@@ -1217,6 +1232,7 @@ mod tests {
         let inventory = inventory();
         for path in [
             "new/lib.rs",
+            "formal/lib.rs",
             "crates/new/src/lib.rs",
             "tests/soundness_audit/bogus.rs",
             "tests/soundness_audit/fixtures/missing.vos",
