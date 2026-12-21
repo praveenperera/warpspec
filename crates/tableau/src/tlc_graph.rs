@@ -38,7 +38,13 @@ pub trait Expand {
     /// `OrderOfSolution.checkState` on `s`, of graph state `at`
     fn check_state(&mut self, at: u32, s: &Self::State) -> Result<(), Self::Err>;
     /// `OrderOfSolution.checkAction` on the step from `s` to `t`
-    fn check_action(&mut self, s: &Self::State, t: &Self::State) -> Result<(), Self::Err>;
+    fn check_action(
+        &mut self,
+        from: u32,
+        to: u32,
+        s: &Self::State,
+        t: &Self::State,
+    ) -> Result<(), Self::Err>;
     /// How many actions Next splits into (`Tool.getActions`)
     fn actions(&mut self) -> Result<usize, Self::Err>;
     /// The successors action `action` gives from `s` (`Tool.getNextStates`), every one
@@ -51,15 +57,26 @@ pub trait Expand {
     /// The graph state successor `t` of `s` is, where the CONSTRAINT and the
     /// ACTION_CONSTRAINT keep it (`isInModel`, `isInActions`, then its fingerprint)
     fn kept(&mut self, s: &Self::State, t: &Self::State) -> Result<Option<u32>, Self::Err>;
-    /// An expansion of a pair starts; what it evaluates until the next call of either hook,
-    /// or [`Self::leave`], is its own
-    fn enter(&mut self) -> Result<(), Self::Err> {
+    /// A successor can start a revisit, even if another expansion reached its pair first
+    fn candidate(&mut self, _index: usize) -> Result<(), Self::Err> {
         Ok(())
     }
-    /// The innermost expansion ends, and the one it was nested in goes on
-    fn leave(&mut self) -> Result<(), Self::Err> {
+    /// A top-level revisit starts, including all its depth-first expansions
+    fn enter(&mut self) {}
+    /// Records the depth at which a pair starts its recursive expansion
+    fn begin_pair(&mut self, _pair: u32, _s: &Self::State) {}
+    /// Ends the recursive expansion of one pair
+    fn end_pair(&mut self, _pair: u32) {}
+    /// An earlier expansion already reached this pair
+    fn reached(&mut self, _pair: u32, _s: &Self::State, _root: bool) -> Result<(), Self::Err> {
         Ok(())
     }
+}
+
+/// Whether this transition discovered its target pair
+enum Target {
+    New(u32),
+    Known(u32),
 }
 
 /// One pair of the graph: its state, its particle and the pairs it steps to, in the order
@@ -178,14 +195,14 @@ impl TlcGraph {
 
     /// Adds the step from pair `from` to the pair of `state` and `particle`
     /// (`GraphNode.addTransition`) unless it is there, recording that pair if it is new;
-    /// returns the new pair
+    /// returns its target and whether this step discovered it
     fn step<X: Expand>(
         &mut self,
         x: &mut X,
         from: u32,
         state: u32,
         particle: u32,
-    ) -> Result<Option<u32>, X::Err> {
+    ) -> Result<Target, X::Err> {
         let (to, new) = match self.pair(state, particle) {
             Some(to) => (to, false),
             None => (self.record(x, state, particle)?, true),
@@ -193,7 +210,11 @@ impl TlcGraph {
         if self.steps.insert((from, to)) {
             self.pairs[from as usize].steps.push(to);
         }
-        Ok(new.then_some(to))
+        Ok(if new {
+            Target::New(to)
+        } else {
+            Target::Known(to)
+        })
     }
 
     /// `TableauLiveChecker.addInitState`: records initial state `state` with each initial
@@ -234,6 +255,7 @@ impl TlcGraph {
         let Some(own) = self.by_state.get(s0).cloned() else {
             return Ok(None);
         };
+        let first = self.len();
         for t0 in own {
             let from = self
                 .pair(state, t0)
@@ -242,11 +264,25 @@ impl TlcGraph {
                 let done = self.done(*s1);
                 for k in 0..self.particles[t0 as usize].next.len() {
                     let t1 = self.particles[t0 as usize].next[k];
-                    if consistent(i, t1)
-                        && let Some(new) = self.step(x, from, *s1, t1)?
-                        && done
-                    {
-                        self.expand(x, succ.clone(), *s1, t1, new)?;
+                    if !consistent(i, t1) {
+                        continue;
+                    }
+                    let target = self.step(x, from, *s1, t1)?;
+                    if !done {
+                        continue;
+                    }
+                    match target {
+                        Target::New(new) => {
+                            x.candidate(i)?;
+                            x.enter();
+                            self.expand(x, succ.clone(), *s1, t1, new)?;
+                        }
+                        // a recursive expansion can reach another candidate before its turn
+                        Target::Known(id) if id as usize >= first => {
+                            x.candidate(i)?;
+                            x.reached(id, succ, true)?;
+                        }
+                        Target::Known(_) => {}
                     }
                 }
             }
@@ -271,7 +307,6 @@ impl TlcGraph {
             Pop,
             Push(S, u32, u32, u32),
         }
-        x.enter()?;
         let mut stack = vec![self.begin(x, s, state, particle, pair)?];
         while let Some(f) = stack.last_mut() {
             let particle = self.pairs[f.pair as usize].particle as usize;
@@ -295,8 +330,11 @@ impl TlcGraph {
                             Turn::Pop
                         } else {
                             match self.step(x, pair, state, t1)? {
-                                Some(new) => Turn::Push(s.clone(), state, t1, new),
-                                None => Turn::Stay,
+                                Target::New(new) => Turn::Push(s.clone(), state, t1, new),
+                                Target::Known(id) => {
+                                    x.reached(id, s, false)?;
+                                    Turn::Stay
+                                }
                             }
                         }
                     }
@@ -336,7 +374,7 @@ impl TlcGraph {
                             None => match x.kept(s, s2)? {
                                 None => None,
                                 Some(state2) => {
-                                    x.check_action(s, s2)?;
+                                    x.check_action(state, state2, s, s2)?;
                                     *at = Some((state2, self.done(state2)));
                                     *at
                                 }
@@ -349,13 +387,19 @@ impl TlcGraph {
                             }
                             (Some((state2, done2)), Some(t1)) => {
                                 *k += 1;
-                                if x.consistent(t1, state2, s2)?
-                                    && let Some(new) = self.step(x, pair, state2, t1)?
-                                    && done2
-                                {
-                                    Turn::Push(s2.clone(), state2, t1, new)
-                                } else {
+                                if !x.consistent(t1, state2, s2)? {
                                     Turn::Stay
+                                } else {
+                                    match self.step(x, pair, state2, t1)? {
+                                        Target::New(new) if done2 => {
+                                            Turn::Push(s2.clone(), state2, t1, new)
+                                        }
+                                        Target::Known(id) if done2 => {
+                                            x.reached(id, s2, false)?;
+                                            Turn::Stay
+                                        }
+                                        _ => Turn::Stay,
+                                    }
                                 }
                             }
                         }
@@ -365,11 +409,10 @@ impl TlcGraph {
             match turn {
                 Turn::Stay => {}
                 Turn::Pop => {
+                    x.end_pair(pair);
                     stack.pop();
-                    x.leave()?;
                 }
                 Turn::Push(s, state, particle, pair) => {
-                    x.enter()?;
                     let frame = self.begin(x, s, state, particle, pair)?;
                     stack.push(frame);
                 }
@@ -388,9 +431,10 @@ impl TlcGraph {
         particle: u32,
         pair: u32,
     ) -> Result<Frame<X::State>, X::Err> {
+        x.begin_pair(pair, &s);
         x.check_state(state, &s)?;
         if !self.particles[particle as usize].next.is_empty() {
-            x.check_action(&s, &s)?;
+            x.check_action(state, state, &s, &s)?;
         }
         Ok(Frame {
             s,
@@ -482,7 +526,7 @@ mod tests {
             Ok(())
         }
 
-        fn check_action(&mut self, s: &u32, t: &u32) -> Result<(), String> {
+        fn check_action(&mut self, _: u32, _: u32, s: &u32, t: &u32) -> Result<(), String> {
             self.log.push(format!("action@{s}>{t}"));
             Ok(())
         }

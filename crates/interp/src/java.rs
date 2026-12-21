@@ -1391,6 +1391,7 @@ impl<'p> Machine<'p> {
     /// one that may read it more or fewer times than TLC, would take input TLC or the
     /// pipeline after it reads, so tier 0 refuses one before it opens it
     fn read_was(&self, p: &Path, op: &str) -> R<FileWas> {
+        self.log_shared(|| crate::eval::Shared::FileRead);
         let host = self.reads(op, &format!("reading {}", p.display()))?;
         if host.is_special(p) {
             return Err(Fault::unsupported(format!(
@@ -1422,6 +1423,7 @@ impl<'p> Machine<'p> {
     /// Whether `p` is a directory once the writes the check holds have landed, as TLC, which
     /// made them already, finds it
     fn directory_at(&self, host: &HostReads, p: &Path) -> R<bool> {
+        self.log_shared(|| crate::eval::Shared::FileRead);
         Ok(host.is_dir(p) || self.pending_directory(host, p)?)
     }
 

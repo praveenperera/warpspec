@@ -236,7 +236,16 @@ fn stopped_without_snapshot_preserves_startup_output() {
 #[test]
 fn liveness_counterexample_shows_alias() {
     let r = run("", "PROPERTY Live\nALIAS Show", "auto", 13);
-    assert_eq!(r["lasso_trace"]["cycle"][0]["vars"], json!({"count":0}));
+    let lasso = &r["lasso_trace"];
+    let stem = lasso["stem"].as_array().unwrap();
+    let cycle = lasso["cycle"].as_array().unwrap();
+    assert_eq!(cycle.len(), 1);
+    assert_eq!(lasso["back_to"]["action"], "Stuttering");
+    assert_eq!(lasso["back_to"]["state"], stem.len() + 1);
+    assert!(stem.len() <= 1);
+    for (x, state) in stem.iter().chain(cycle).enumerate() {
+        assert_eq!(state["vars"], json!({"count": x}));
+    }
 }
 
 #[test]

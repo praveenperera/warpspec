@@ -1109,6 +1109,7 @@ impl<'p> Machine<'p> {
                     })
                 }
                 Value::Str(s) if s.as_str() == "level" => {
+                    self.log_shared(|| crate::eval::Shared::Level);
                     let level = self.frame_level(cx);
                     int(i64::try_from(level).unwrap_or(i64::MAX), || {
                         "the value of TLCGet(\"level\")".to_string()

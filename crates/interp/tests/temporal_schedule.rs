@@ -1046,3 +1046,168 @@ fn a_liveness_error_prints_next_once() {
     let model = Model::configured(prop, r"x = 0 /\ TLCSet(1, 0)", writing, BFS);
     assert!(matches!(model.run(255), Ok(r) if matches!(r.verdict, Verdict::LivenessError { .. })));
 }
+
+#[path = "support/effects.rs"]
+mod effects;
+
+impl Model {
+    fn replace(&self, old: &str, new: &str) {
+        let source = fs::read_to_string(&self.0).unwrap();
+        assert!(source.contains(old));
+        fs::write(&self.0, source.replace(old, new)).unwrap();
+    }
+
+    fn stopped(&self) {
+        let result = self.run(1);
+        assert!(matches!(result, Err(Stop::Unsupported(_))), "{result:?}");
+        if let Some(bin) = std::env::var_os("WARPSPEC_TEST_BIN") {
+            for backend in ["interp", "auto"] {
+                let output = Command::new(&bin)
+                    .arg("check")
+                    .arg(&self.0)
+                    .args([
+                        "--cpu",
+                        "--cpu-backend",
+                        backend,
+                        "--threads",
+                        "1",
+                        "--json",
+                    ])
+                    .output()
+                    .unwrap();
+                let r: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{backend}: {r}");
+                assert_eq!(r["result"], "stopped");
+                assert_eq!(r["exit_code"], 1);
+                assert_eq!(r["error"]["reason"], "unsupported");
+                for field in ["stats", "trace", "lasso_trace", "violation", "simulation"] {
+                    assert!(r[field].is_null(), "{r}");
+                }
+                assert_eq!(r["prints"], json!([]));
+            }
+        }
+    }
+}
+
+#[test]
+fn revisited_action_bits_must_agree_with_the_original_edge() {
+    let prop = r#"[](x=1 => <>(x=2)) \/ []<><<x'=1 /\ TLCGet("level")=1>>_x"#;
+    let next = r"(x=0 /\ x'=1) \/ (x=1 /\ x'=0)";
+    let spec = "SPECIFICATION Spec";
+    Model::configured(prop, "x=0", next, spec).stopped();
+    let reg = Model::configured(
+        &prop.replace(r#"TLCGet("level")=1"#, "TLCGet(1)=0"),
+        r"x=0 /\ TLCSet(1,0)",
+        r"(x=0 /\ x'=1) \/ (x=1 /\ TLCSet(1,1) /\ x'=0)",
+        spec,
+    );
+    reg.stopped();
+    // isolate the changed step bit from the register effects of evaluating WF on Next
+    reg.replace("WF_x(Next)", "WF_x(A)");
+    reg.stopped();
+}
+
+#[test]
+fn only_colliding_revisit_candidates_stop_a_view() {
+    for effect in [r"1 \div 0=0", "PrintT(y)"] {
+        let next = format!(
+            r"(x=0 /\ y=0 /\ x'=1 /\ y'=0) \/ (x=1 /\ y=0 /\ x'=2 /\ y'=0) \/ (x=2 /\ y=0 /\ x'=1 /\ y' \in {{0,1}}) \/ (x=1 /\ y=1 /\ {effect} /\ x'=2 /\ y'=0)"
+        );
+        let model = Model::configured("[](x=2 => [](x#9))", r"x=0 /\ y=0", &next, VIEW);
+        model.replace("VARIABLE x", "VARIABLES x,y");
+        model.stopped();
+        model.replace("{0,1}", "{0}");
+        let r = model.run(0).unwrap();
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!((r.stats.generated, r.stats.distinct), (4, 3));
+        assert!(r.prints.is_empty());
+    }
+}
+
+#[test]
+fn replay_and_property_naming_can_observe_new_counts() {
+    let prop = r"<>(1 \div (1-x)=0)";
+    Model::configured(
+        prop,
+        "x=0",
+        r#"Assert(TLCGet("distinct")<2,"distinct_changed") /\ x'=1"#,
+        BFS,
+    )
+    .stopped();
+    let model = Model::configured(
+        r#"<>[]((x=0 => Assert(TLCGet("distinct")<=2,"p2_changed")) /\ x>=0)"#,
+        "x=0",
+        "x'=(x+1)%3",
+        "INIT Init\nNEXT Next\nPROPERTY First",
+    );
+    model.replace("Prop ==", "First == ~<>(x=1)\nProp ==");
+    model.stopped();
+    let stable = Model::configured(prop, "x=0", "IF x>=0 THEN x'=1 ELSE x'=TLCGet(1)", BFS);
+    let r = stable.run(255).unwrap();
+    assert!(matches!(
+        r.verdict,
+        Verdict::LivenessError {
+            raised: RaisedKind::Module,
+            ..
+        }
+    ));
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 2));
+}
+
+#[test]
+fn nested_revisits_keep_their_depth_first_print_order() {
+    let prop = "[](x=2 => [](x#9))";
+    let model = Model::configured(
+        prop,
+        "x=0",
+        r#"x'=(x+1)%3 /\ (x=2 \/ PrintT(<<"n",x,TLCGet("level")>>))"#,
+        BFS,
+    );
+    let r = model.run(0).unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (4, 3));
+    assert_eq!(
+        r.prints,
+        [(0, 1), (1, 2), (0, 4), (1, 5)].map(|(x, l)| vec![format!(r#"<<"n", {x}, {l}>>"#)])
+    );
+    model.replace("x=2 \\/ PrintT", "x#2 \\/ PrintT");
+    model.stopped();
+}
+
+#[test]
+fn unordered_revisits_cannot_publish_csv_writes() {
+    let model = Model::configured(
+        "[](x=3 => [](x#9))",
+        "x=0",
+        r#"(x=0 /\ x' \in {1,2,3}) \/ (x \in {1,2} /\ x'=x /\ CSVWrite("%s", <<x>>, "out.csv")) \/ (x=3 /\ x' \in {1,2})"#,
+        BFS,
+    );
+    model.replace("FiniteSets", "FiniteSets, CSV");
+    let file = model.0.with_file_name("out.csv");
+    model.replace("out.csv", file.to_str().unwrap());
+    let live = || {
+        warpspec_interp::check_with(
+            &model.0,
+            &model.0.with_extension("cfg"),
+            RunConfig {
+                grant: effects::startup(),
+                limits: Limits::default(),
+                options: Options::default(),
+            },
+        )
+    };
+    let stopped = live();
+    assert!(matches!(stopped, Err(Stop::Unsupported(_))), "{stopped:?}");
+    model.stopped();
+    assert!(!file.exists());
+    model.replace("[](x=3 => [](x#9))", "[]<>(x#9)");
+    let r = live().unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        r.pending_writes
+            .entries()
+            .map(|(_, data, _)| data)
+            .collect::<Vec<_>>(),
+        [b"1\n", b"2\n"]
+    );
+}

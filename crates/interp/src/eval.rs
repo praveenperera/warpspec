@@ -888,6 +888,8 @@ impl Register {
 /// One access to the run's shared registers or `TLCCache` a liveness row records
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Shared {
+    Level,
+    FileRead,
     /// A read of one register, or of every register where `None`
     Read(Option<Register>),
     Write(Register),

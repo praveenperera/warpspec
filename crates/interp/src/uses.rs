@@ -84,7 +84,7 @@ impl Uses {
     /// What one built-in does when it is evaluated
     fn of_builtin(bi: BuiltinId) -> Self {
         match bi {
-            BuiltinId::TlcGet => Self::READS_REGISTERS,
+            BuiltinId::TlcGet => Self::READS_REGISTERS.with(Self::CONTEXT),
             BuiltinId::TlcSet => Self::WRITES_REGISTERS,
             BuiltinId::Print | BuiltinId::PrintT => Self::PRINTS,
             BuiltinId::RandomElement => Self::DRAWS,
@@ -290,13 +290,41 @@ impl Analysis {
 
     /// What evaluating `e` may do
     pub(crate) fn expr(&self, e: &Expr) -> Uses {
+        self.in_scope(e, &None)
+    }
+
+    fn in_scope(&self, e: &Expr, env: &Env<'_>) -> Uses {
+        let numbered = |key: &Expr| match key.kind {
+            ExprKind::Lit(Literal::Int(_)) => true,
+            // startup has already bound quantified property parameters to concrete values
+            ExprKind::Local(slot) if env.is_some() => matches!(
+                crate::eval::lookup(env, slot).0,
+                Binding::Val(crate::value::Value::Int(_))
+            ),
+            _ => false,
+        };
         let own = match &e.kind {
+            ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [key] if numbered(key)) => {
+                Uses::READS_REGISTERS
+            }
             ExprKind::Builtin(bi, _) => Uses::of_builtin(*bi),
             ExprKind::Call(id, _) | ExprKind::OpRef(id) => self.ops[id.index()],
             _ => Uses::NONE,
         };
         let mut uses = own;
-        e.each_child(&mut |c| uses = uses.with(self.expr(c)));
+        // a nested binder changes the local slots, so its keys remain computed
+        let child_env = match e.kind {
+            ExprKind::Lambda(_)
+            | ExprKind::Let(..)
+            | ExprKind::Quant(..)
+            | ExprKind::Choose(..)
+            | ExprKind::SetFilter(..)
+            | ExprKind::SetMap(..)
+            | ExprKind::FuncCons(..)
+            | ExprKind::Except(..) => &None,
+            _ => env,
+        };
+        e.each_child(&mut |c| uses = uses.with(self.in_scope(c, child_env)));
         uses
     }
 
@@ -318,7 +346,7 @@ impl Analysis {
     /// What evaluating `e` in the environment `env` may do: `e` and whatever the environment
     /// still holds unevaluated
     pub(crate) fn scoped(&self, e: &Expr, env: &Env<'_>) -> Uses {
-        self.expr(e).with(self.env(env))
+        self.in_scope(e, env).with(self.env(env))
     }
 
     /// The registers evaluating `e` in the environment `env` may reach
@@ -388,9 +416,9 @@ impl<T: Summary> Walk<'_, T> {
 /// so nothing they do makes a later evaluation see another value than the search's saw
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExecutionPlan {
-    /// What the search evaluates on each state and its successors: Init, Next, the VIEW and
-    /// SYMMETRY, both kinds of constraint, the invariants and the initial, `[]P` and `[][A]_v`
-    /// PROPERTY conjuncts
+    /// Initial predicates, which a diagnostic expansion of Next does not repeat
+    initial: Uses,
+    /// Next, the constraints, fingerprints, invariants and action properties
     pub successors: Uses,
     /// What the liveness graph evaluates: the temporal PROPERTIES and the fairness
     pub temporal: Uses,
@@ -455,8 +483,19 @@ impl ExecutionPlan {
             |es: &mut dyn Iterator<Item = &Expr>| es.fold(Uses::NONE, |u, e| u.with(a.expr(e)));
         // the search evaluates everything trace recovery does: Init, Next, both kinds of
         // constraint, and the VIEW and SYMMETRY its fingerprints come from
-        let successors = all(&mut plan.recovery_reads())
-            .with(checked().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))));
+        let initial = all(&mut plan.init.iter()).with(
+            props
+                .init_props
+                .iter()
+                .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
+        );
+        let successors = all(&mut plan.successor_reads()).with(
+            props
+                .invariants
+                .iter()
+                .chain(&props.action_props)
+                .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
+        );
         let temporal = props
             .temporal
             .iter()
@@ -476,6 +515,7 @@ impl ExecutionPlan {
         let finalizers = crate::finalize::Finalizers::resolved_roots(prog)
             .map_or(Uses::ALL, |roots| all(&mut roots.into_iter()));
         Self {
+            initial,
             successors,
             temporal,
             recovery,
@@ -486,7 +526,8 @@ impl ExecutionPlan {
 
     /// What every phase may do
     fn all_phases(&self) -> Uses {
-        self.successors
+        self.initial
+            .with(self.successors)
             .with(self.temporal)
             .with(self.recovery)
             .with(self.finalizers)
@@ -540,7 +581,7 @@ mod tests {
 
     #[test]
     fn builtins_map_to_their_catalog_effects() {
-        assert_eq!(Uses::of_builtin(BuiltinId::TlcGet), Uses::READS_REGISTERS);
+        assert!(Uses::of_builtin(BuiltinId::TlcGet).varies());
         assert_eq!(Uses::of_builtin(BuiltinId::TlcSet), Uses::WRITES_REGISTERS);
         assert_eq!(Uses::of_builtin(BuiltinId::PrintT), Uses::PRINTS);
         assert_eq!(Uses::of_builtin(BuiltinId::RandomElement), Uses::DRAWS);

@@ -250,6 +250,39 @@ impl<'a> StateRow<'a> {
     }
 }
 
+/// Edges of completed expansions and the row still being evaluated, both sorted by target
+struct RevisitEdges<'a> {
+    off: &'a [usize],
+    dst: &'a [u32],
+    bits: &'a [u64],
+    width: usize,
+    succs: &'a [(u32, Visit)],
+    rows: &'a EdgeRows,
+}
+
+impl RevisitEdges<'_> {
+    fn check(&self, from: u32, to: u32, k: usize, label: &str, value: bool) -> R<()> {
+        let start = self.off[from as usize];
+        let agrees = |bits: &[u64]| (bits[k / 64] >> (k % 64) & 1 != 0) == value;
+        let matches = if let Some(&end) = self.off.get(from as usize + 1) {
+            let targets = &self.dst[start..end];
+            let first = targets.partition_point(|&v| v < to);
+            let last = targets.partition_point(|&v| v <= to);
+            first < last && (first..last).all(|i| agrees(&self.bits[(start + i) * self.width..]))
+        } else {
+            let first = self.succs.partition_point(|(v, _)| *v < to);
+            let last = self.succs.partition_point(|(v, _)| *v <= to);
+            first < last && (first..last).all(|i| agrees(self.rows.row(i)))
+        };
+        if !matches {
+            return Err(Fault::unsupported(format!(
+                "no consistent recorded edge for liveness atom {label} on a revisit"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// What TLC's tableau graph evaluates on a revisit, with the run's effects: atoms on the
 /// states it meets, checked against what the search recorded of their own states, and Next
 /// again through the search
@@ -257,7 +290,7 @@ struct Revisits<'a, 'p> {
     m: &'a Machine<'p>,
     plan: &'a Plan<'p>,
     solution: &'a Solution,
-    states: &'a BudgetedVec<List<Value>>,
+    edges: Option<RevisitEdges<'a>>,
     sbits: &'a mut BudgetedVec<u64>,
     sbits_set: &'a mut BudgetedVec<u64>,
     sw: usize,
@@ -267,14 +300,12 @@ struct Revisits<'a, 'p> {
 }
 
 impl<'p> Revisits<'_, 'p> {
-    /// State atom `k` on `s`, recorded where `s` is the state graph state `at` stands for
+    /// State atom `k` on `s`, checked against the shared graph state even under VIEW
     fn state(&mut self, k: usize, at: u32, s: &Visit) -> Result<bool, Stop> {
         let atom = &self.plan.state[k];
         self.m.level.set(s.level);
         let value = state_atom(self.m, atom, &s.values).map_err(|f| Stop::at(atom, f))?;
-        if self.states[at as usize] == s.values {
-            StateRow::new(at, self.sw, self.sbits, self.sbits_set).record(k, &atom.label, value)?;
-        }
+        StateRow::new(at, self.sw, self.sbits, self.sbits_set).record(k, &atom.label, value)?;
         Ok(value)
     }
 }
@@ -304,22 +335,24 @@ impl<'p> Expand for Revisits<'_, 'p> {
         Ok(())
     }
 
-    fn check_action(&mut self, s: &Visit, t: &Visit) -> Result<(), Stop> {
+    fn check_action(&mut self, from: u32, to: u32, s: &Visit, t: &Visit) -> Result<(), Stop> {
         let (m, plan) = (self.m, self.plan);
         let next = (t.level != s.level + 1).then_some(t.level);
         for check in &self.solution.action_checks {
-            check.evaluate(
-                |k| {
-                    let atom = &plan.state[k];
-                    m.level.set(s.level);
-                    state_atom(m, atom, &s.values).map_err(|f| Stop::at(atom, f))
-                },
+            let bit = check.evaluate(
+                |k| self.state(k, from, s),
                 |k| {
                     let atom = &plan.step[k];
                     m.with_levels(s.level, next, || step_atom(m, atom, &s.values, &t.values))
                         .map_err(|f| Stop::at(atom, f))
                 },
             )?;
+            if let Some((k, value)) = bit {
+                self.edges
+                    .as_ref()
+                    .expect("only expansions revisit edges")
+                    .check(from, to, k, &plan.step[k].label, value)?;
+            }
         }
         Ok(())
     }
@@ -342,14 +375,33 @@ impl<'p> Expand for Revisits<'_, 'p> {
         Ok(self.regen.kept(&s.values, &t.values, t.level)?)
     }
 
-    fn enter(&mut self) -> Result<(), Stop> {
-        self.row.enter(self.m);
+    fn candidate(&mut self, i: usize) -> Result<(), Stop> {
+        let succs = self
+            .edges
+            .as_ref()
+            .expect("only expansions revisit edges")
+            .succs;
+        let id = succs[i].0;
+        if (i > 0 && succs[i - 1].0 == id) || succs.get(i + 1).is_some_and(|s| s.0 == id) {
+            return Err(OrderRefusal::View.fault().into());
+        }
         Ok(())
     }
 
-    fn leave(&mut self) -> Result<(), Stop> {
-        self.row.leave(self.m);
-        Ok(())
+    fn begin_pair(&mut self, pair: u32, s: &Visit) {
+        self.row.begin_pair(self.m, pair, s.level);
+    }
+
+    fn end_pair(&mut self, pair: u32) {
+        self.row.end_pair(self.m, pair);
+    }
+
+    fn reached(&mut self, pair: u32, s: &Visit, root: bool) -> Result<(), Stop> {
+        Ok(self.row.reached(pair, s.level, root)?)
+    }
+
+    fn enter(&mut self) {
+        self.row.enter(self.m);
     }
 }
 
@@ -646,7 +698,7 @@ impl<'p> Recorder<'p> {
             m,
             plan: &self.plan,
             solution: &self.plan.schedule.solutions[si],
-            states: &self.states,
+            edges: None,
             sbits: &mut self.sbits,
             sbits_set: &mut self.sbits_set,
             sw: self.sw,
@@ -862,7 +914,14 @@ impl<'p> Recorder<'p> {
                 m,
                 plan,
                 solution,
-                states,
+                edges: Some(RevisitEdges {
+                    off: &self.off,
+                    dst: &self.dst,
+                    bits: &self.ebits,
+                    width: ew,
+                    succs: &succs,
+                    rows,
+                }),
                 sbits,
                 sbits_set,
                 sw,
@@ -888,15 +947,14 @@ impl<'p> Recorder<'p> {
                 return reported(stop);
             }
         };
-        let Some(trace) = trace else {
-            commit(m, row)?;
-            return Ok(Expansion::Complete);
-        };
-        if !ordered && !row.pure(m) {
+        if trace.is_some() && !ordered && !row.pure(m) {
             row.abandon(m);
             return Err(OrderRefusal::Violation.fault());
         }
-        commit(m, row)?;
+        commit(m, row, ordered)?;
+        let Some(trace) = trace else {
+            return Ok(Expansion::Complete);
+        };
         let property = solution
             .safety_checks
             .first()
@@ -1142,7 +1200,7 @@ impl<'p> Recorder<'p> {
 fn settle(m: &Machine<'_>, mut row: Row, n: usize, faults: Vec<Stop>) -> R<Option<Expansion>> {
     let mut faults = faults.into_iter();
     let Some(first) = faults.next() else {
-        commit(m, row)?;
+        commit(m, row, n == 1)?;
         return Ok(None);
     };
     let ordered = n == 1 || (row.pure(m) && faults.all(|f| first.agrees(&f)));

@@ -12,7 +12,7 @@
 //! is the same line unless only one unit printed. Anything else is refused, before the
 //! check gives any answer, rather than reported in an order TLC may not take
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::{Fault, R};
 use crate::eval::{Machine, Queue, Register, Shared, TlcCacheKey};
@@ -22,6 +22,7 @@ use crate::eval::{Machine, Queue, Register, Shared, TlcCacheKey};
 struct Mark {
     prints: usize,
     regs: usize,
+    files: usize,
     rng: u64,
     enumerable: warpspec_sema::jvm::EnumerableRandom,
     draws: crate::eval::Draws,
@@ -34,6 +35,7 @@ impl Mark {
     fn of(m: &Machine<'_>) -> Self {
         Mark {
             prints: m.prints.borrow().len(),
+            files: m.pending_writes.borrow().len(),
             regs: m.shared_log.borrow().as_ref().map_or(0, Vec::len),
             rng: m.rng_state(),
             enumerable: m.enumerable.get(),
@@ -60,6 +62,9 @@ struct Footprint {
     cache_hits: HashSet<TlcCacheKey>,
     cache_fills: HashSet<TlcCacheKey>,
     queued: bool,
+    file_write: bool,
+    file_read: bool,
+    level_reads: usize,
 }
 
 impl Footprint {
@@ -73,6 +78,8 @@ impl Footprint {
         if let Some(log) = m.shared_log.borrow().as_ref() {
             for access in &log[from.regs..now.regs] {
                 match access {
+                    Shared::FileRead => self.file_read = true,
+                    Shared::Level => self.level_reads += 1,
                     Shared::Read(Some(r)) | Shared::Write(r) if counter(r) => self.counted = true,
                     Shared::Read(r) => {
                         self.reads.insert(r.clone());
@@ -93,6 +100,7 @@ impl Footprint {
             now.rng != from.rng || now.enumerable != from.enumerable || now.draws != from.draws;
         self.named |= now.models != from.models;
         self.interned |= now.interned != from.interned;
+        self.file_write |= now.files != from.files;
         self.queued |= now.queue != from.queue;
     }
 
@@ -101,6 +109,8 @@ impl Footprint {
         self.prints.is_empty()
             && self.reads.is_empty()
             && self.writes.is_empty()
+            && !self.file_write
+            && !self.file_read
             && !self.counted
             && self.cache_hits.is_empty()
             && self.cache_fills.is_empty()
@@ -115,6 +125,9 @@ impl Footprint {
 /// Why no order-free result could be proven for a row
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OrderRefusal {
+    Files,
+    Depth,
+    View,
     /// One unit writes a register another reads or writes
     Registers,
     /// Units print different lines
@@ -139,6 +152,9 @@ impl OrderRefusal {
     /// The refusal, naming what in the row depends on TLC's order
     pub(super) fn fault(self) -> Fault {
         let what = match self {
+            Self::Files => "a file write during an unordered expansion",
+            Self::Depth => "a level read during competing revisits",
+            Self::View => "distinct successors with one VIEW can start a revisit",
             Self::Registers => {
                 "a register one successor's evaluation writes and another's reads or writes"
             }
@@ -160,11 +176,19 @@ impl OrderRefusal {
     }
 }
 
+/// A recursive expansion may depend on its entry level through any descendant
+struct Depth {
+    unit: usize,
+    level: u64,
+    before: usize,
+    read: bool,
+}
+
 /// The log of one row: each unit's footprint, and the unit evaluating now
 pub(super) struct Row {
     units: Vec<Footprint>,
-    /// The units an evaluation is nested in, innermost last, and where the innermost resumed
-    open: Vec<usize>,
+    current: Option<usize>,
+    depths: HashMap<u32, Depth>,
     at: Option<Mark>,
     /// Whether the run recorded register accesses before this row started
     outer: Option<Vec<Shared>>,
@@ -179,7 +203,8 @@ impl Row {
         let outer = m.shared_log.borrow_mut().replace(Vec::new());
         Row {
             units: Vec::new(),
-            open: Vec::new(),
+            current: None,
+            depths: HashMap::new(),
             at: None,
             outer,
             counters: counters.to_vec(),
@@ -188,7 +213,7 @@ impl Row {
 
     /// Charges what the run did since the last switch to the unit evaluating then
     fn settle(&mut self, m: &Machine<'_>) {
-        if let (Some(&u), Some(at)) = (self.open.last(), &self.at) {
+        if let (Some(u), Some(at)) = (self.current, &self.at) {
             self.units[u].add(m, at, &self.counters);
         }
         self.at = Some(Mark::of(m));
@@ -200,21 +225,43 @@ impl Row {
         if self.units.len() <= u {
             self.units.resize_with(u + 1, Footprint::default);
         }
-        self.open.clear();
-        self.open.push(u);
+        self.current = Some(u);
     }
 
-    /// A new unit, nested in the one evaluating, evaluates from here on
+    pub(super) fn begin_pair(&mut self, m: &Machine<'_>, pair: u32, level: u64) {
+        self.settle(m);
+        let unit = self.current.expect("a revisit has a unit");
+        self.depths.insert(
+            pair,
+            Depth {
+                unit,
+                level,
+                before: self.units[unit].level_reads,
+                read: false,
+            },
+        );
+    }
+
+    pub(super) fn end_pair(&mut self, m: &Machine<'_>, pair: u32) {
+        self.settle(m);
+        let depth = self.depths.get_mut(&pair).expect("a started pair");
+        depth.read = self.units[depth.unit].level_reads != depth.before;
+    }
+
+    pub(super) fn reached(&self, pair: u32, level: u64, root: bool) -> R<()> {
+        if let Some(d) = self.depths.get(&pair)
+            && (root || Some(d.unit) != self.current)
+            && level != d.level
+            && d.read
+        {
+            return Err(OrderRefusal::Depth.fault());
+        }
+        Ok(())
+    }
+
+    /// A top-level expansion includes its deterministic recursive calls
     pub(super) fn enter(&mut self, m: &Machine<'_>) {
-        self.settle(m);
-        self.units.push(Footprint::default());
-        self.open.push(self.units.len() - 1);
-    }
-
-    /// The innermost unit ends, and the one it was nested in resumes
-    pub(super) fn leave(&mut self, m: &Machine<'_>) {
-        self.settle(m);
-        self.open.pop();
+        self.switch(m, self.units.len());
     }
 
     /// Whether every unit so far read and changed nothing another could change
@@ -227,10 +274,13 @@ impl Row {
     pub(super) fn finish(mut self, m: &Machine<'_>) -> Result<(), OrderRefusal> {
         self.settle(m);
         self.restore(m);
+        if self.units.iter().any(|u| u.file_write) {
+            return Err(OrderRefusal::Files);
+        }
         prove(&self.units)
     }
 
-    /// Ends the row without a proof, for a step that stops the check anyway
+    /// Restores the outer log when no proof is needed
     pub(super) fn abandon(mut self, m: &Machine<'_>) {
         self.restore(m);
     }
@@ -292,8 +342,13 @@ fn prove(units: &[Footprint]) -> Result<(), OrderRefusal> {
 
 /// Ends `row` where the step evaluated one unit or a proof covers every order, refusing
 /// otherwise
-pub(super) fn commit(m: &Machine<'_>, row: Row) -> R<()> {
-    row.finish(m).map_err(OrderRefusal::fault)
+pub(super) fn commit(m: &Machine<'_>, row: Row, ordered: bool) -> R<()> {
+    if ordered {
+        row.abandon(m);
+        Ok(())
+    } else {
+        row.finish(m).map_err(OrderRefusal::fault)
+    }
 }
 
 #[cfg(test)]
