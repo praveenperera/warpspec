@@ -426,7 +426,7 @@ fn module_overrides_need_the_community_jar() {
 }
 
 #[test]
-fn hostile_text_counts_invalid_inputs_and_unsupported_backends_separately() {
+fn coverage_counts_matches_invalid_inputs_and_unsupported_backends_separately() {
     let scratch = tempfile::tempdir().unwrap();
     let oracles = oracles(&scratch.path().join("cache"));
     let dir = scratch.path();
@@ -437,8 +437,18 @@ fn hostile_text_counts_invalid_inputs_and_unsupported_backends_separately() {
     let reference = session.tlc(TlcMode::Bfs).unwrap();
     assert_eq!(reference.outcome, Outcome::Invariant("Inv1".into()));
     assert_eq!(reference.trace, Some(3));
+    assert_eq!(
+        reference.stats,
+        Some(Stats {
+            generated: 9,
+            distinct: 9,
+            depth: Some(3)
+        })
+    );
     for check in [Check::Interp, Check::Jit, Check::ColdAuto] {
-        tally.record(session.check(check).unwrap().terminal());
+        let result = session.check(check).unwrap();
+        assert_eq!(result, CheckResult::Agree, "{check:?}");
+        tally.record(result.terminal());
     }
     assert_eq!(
         session
@@ -446,7 +456,7 @@ fn hostile_text_counts_invalid_inputs_and_unsupported_backends_separately() {
             .unwrap()
             .backend
             .as_deref(),
-        Some("interp")
+        Some("jit")
     );
     drop(session);
 
@@ -459,21 +469,34 @@ fn hostile_text_counts_invalid_inputs_and_unsupported_backends_separately() {
         Outcome::Rejected(150)
     );
     tally.record(session.check(Check::Interp).unwrap().terminal());
-    assert_eq!(tally.attempted(), 4);
-    assert_eq!(tally.compared(), 1);
-    assert_eq!(tally.matched(), 1);
+    drop(session);
+
+    // the changing function domain still requires the interpreter
+    let (case, _) = Case::generate(Template::Override, 0);
+    case.write(dir).unwrap();
+    let mut session = Session::for_spec(&oracles, dir, 3);
+    assert_eq!(
+        session.tlc(TlcMode::Bfs).unwrap().outcome,
+        Outcome::Invariant("Inv1".into())
+    );
+    for check in [Check::Bfs, Check::Jit] {
+        tally.record(session.check(check).unwrap().terminal());
+    }
+    assert_eq!(tally.attempted(), 6);
+    assert_eq!(tally.compared(), 3);
+    assert_eq!(tally.matched(), 3);
     assert_eq!(tally.count(Terminal::Unsupported), 2);
     assert_eq!(tally.no_reference(), 1);
     assert_eq!(
         Threshold {
             min_compared: 1,
-            min_coverage_pct: 50
+            min_coverage_pct: 60
         }
         .shortfall(&tally),
         Some(Shortfall::LowCoverage {
-            compared: 1,
-            attempted: 4,
-            min_pct: 50
+            compared: 3,
+            attempted: 6,
+            min_pct: 60
         })
     );
 }
@@ -482,6 +505,7 @@ fn hostile_text_counts_invalid_inputs_and_unsupported_backends_separately() {
 fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
     let scratch = tempfile::tempdir().unwrap();
     let oracles = oracles(&scratch.path().join("cache"));
+    let mut failures = Vec::new();
     for t in Template::ADVERSARIAL {
         // temporal cases and seeded walks have their own oracle tests
         if matches!(t, Template::Temporal | Template::SimulationOrder) {
@@ -501,14 +525,21 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 ),
                 "{t:?} {seed}: {reference:?}"
             );
-            if matches!(t, Template::CommunityIo | Template::StatementCache) {
+            let counts = match (t, seed) {
+                (Template::CommunityIo | Template::StatementCache, _)
+                | (Template::SetQuantifier, 1) => Some((2, 1, 1)),
+                // the interpreter walks both occurrences of 1 in the mixed UNION
+                (Template::Multiplicity, 0) => Some((13, 3, 2)),
+                _ => None,
+            };
+            if let Some((generated, distinct, depth)) = counts {
                 assert_eq!(reference.outcome, Outcome::Pass);
                 assert_eq!(
                     reference.stats,
                     Some(Stats {
-                        generated: 2,
-                        distinct: 1,
-                        depth: Some(1)
+                        generated,
+                        distinct,
+                        depth: Some(depth)
                     })
                 );
             }
@@ -522,36 +553,36 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
             for check in checks {
                 let result = s.check(check).unwrap();
                 let expected = match (check, t, seed) {
-                    (_, Template::CommunityIo | Template::StatementCache, _) => {
-                        Terminal::Unsupported
-                    }
+                    (_, Template::CommunityIo | Template::StatementCache, _) => Terminal::Matched,
                     (Check::Interp, Template::TlcgetKey, 0) => Terminal::Unsupported,
                     (Check::Interp, _, _) | (Check::ColdAuto, Template::ContinuedDeadlock, _) => {
                         Terminal::Matched
                     }
-                    (Check::Bfs | Check::Jit, Template::ContinuedDeadlock, _)
-                    | (Check::Bfs | Check::Jit, Template::Multiplicity, 0) => Terminal::Matched,
+                    (
+                        Check::Bfs | Check::Jit,
+                        Template::ContinuedDeadlock | Template::HostileText,
+                        _,
+                    )
+                    | (Check::Bfs | Check::Jit, Template::SetQuantifier, 1) => Terminal::Matched,
                     (Check::Bfs | Check::Jit, Template::RuntimeSetTuple, _) => Terminal::Refused,
                     _ => Terminal::Unsupported,
                 };
-                assert_eq!(
-                    result.terminal(),
-                    expected,
-                    "{t:?} {seed} {check:?}: {result:?}"
-                );
+                if result.terminal() != expected {
+                    failures.push(format!(
+                        "{t:?} {seed} {check:?}: expected {expected:?}, got {result:?}"
+                    ));
+                }
                 if check == Check::Interp {
                     interpreted.record(result.terminal());
                 }
             }
         }
         match t {
-            Template::CommunityIo | Template::StatementCache => {
-                assert_no_comparisons(interpreted, 2)
-            }
             Template::TlcgetKey => assert_eq!(interpreted.matched(), 1),
             _ => assert_eq!(interpreted.matched(), 2, "{t:?}"),
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -622,8 +653,8 @@ fn temporal_template_specs_parse_and_run_in_tlc() {
     let mut saw_temporal = false;
     let mut saw_eval_75_or_76 = false;
     let mut saw_eval_255 = false;
-    // seed 39 has a finite violation, 60 passes and 161 has a lasso
-    for seed in (0..30).chain([39, 60, 161]) {
+    // seed 39 has a finite violation, 60 passes and 155 stutters at the initial state
+    for seed in (0..30).chain([39, 60, 155, 161]) {
         let (case, _features) = Case::generate(Template::Temporal, seed);
         let dir = scratch.path().join(format!("temporal-{seed}"));
         case.write(&dir).unwrap();
@@ -633,9 +664,20 @@ fn temporal_template_specs_parse_and_run_in_tlc() {
             tlc.outcome.answered(),
             "temporal seed {seed} was not answered by TLC: {tlc:?}"
         );
-        if seed == 161 {
+        if seed == 155 {
             assert_eq!(tlc.outcome, Outcome::Temporal("Prop".into()));
+            assert_eq!(
+                tlc.stats,
+                Some(Stats {
+                    generated: 4,
+                    distinct: 3,
+                    depth: Some(3)
+                })
+            );
             assert!(!tlc.finite_trace);
+        }
+        if matches!(seed, 60 | 161) {
+            assert_eq!(tlc.outcome, Outcome::Pass);
         }
         if seed == 39 {
             assert_eq!(s.check(Check::Interp).unwrap(), CheckResult::Agree);
