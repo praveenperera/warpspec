@@ -80,6 +80,7 @@ enum UserLog {
 }
 
 pub(crate) struct Printer {
+    pub(crate) simulation_seed: Option<i64>,
     stream: Stream,
     user: UserLog,
     workers: u32,
@@ -104,6 +105,7 @@ impl Printer {
         let warn = opts.after_assigned != AfterAssigned::Walk;
         Self {
             stream,
+            simulation_seed: None,
             user: user.map_or(UserLog::Console, UserLog::Named),
             workers: opts.workers,
             dfid: match request.mode {
@@ -160,6 +162,16 @@ impl Printer {
         }
         let n = self.workers;
         let plural = if n == 1 { "" } else { "s" };
+        if let Some(seed) = self.simulation_seed {
+            s.emit(
+                2188,
+                0,
+                format_args!(
+                    "Running Random Simulation with seed {seed} with {n} worker{plural} on the CPU."
+                ),
+            );
+            return;
+        }
         s.emit(
             2187,
             0,
@@ -277,6 +289,9 @@ impl Printer {
         self.preamble();
         if let Err(e) = self.write_user(prints) {
             return self.write_fault(e);
+        }
+        if self.simulation_seed.is_some() && kind != StopKind::Spec {
+            self.start(&[]);
         }
         self.prints(prints);
         match kind {
@@ -454,6 +469,9 @@ impl<'a> StartupPrints<'a> {
 
 #[derive(Default)]
 struct PreparedTranscript<'a> {
+    simulation: Option<&'a warpspec_interp::Simulation>,
+    native_trace: bool,
+    post_start: Option<usize>,
     startup: StartupPrints<'a>,
     events: Vec<Event<'a>>,
 }
@@ -489,13 +507,30 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
             .ok_or(TranscriptError::InvalidPrintRange)?;
         let messages = &report.messages;
         out.startup = StartupPrints::split(groups.startup, messages);
-        out.emit(2189, 0, "Computing initial states...");
+        out.simulation = a.simulation();
+        if out.simulation.is_none() {
+            out.emit(2189, 0, "Computing initial states...");
+        }
         out.prints(groups.initial);
+        if let Some(sim) = out.simulation
+            && !matches!(verdict, Verdict::InitError { .. })
+        {
+            let generated = sim
+                .stats
+                .initial
+                .map_or(sim.stats.states_generated, |i| i.0);
+            out.emit(
+                2269,
+                0,
+                format_args!("Computed {generated} initial states..."),
+            );
+        }
         if let Some(init) = report.stats.init {
             out.events.push(Event::Init(init));
         }
         out.prints(groups.search);
-        if messages.temporal.is_some()
+        if out.simulation.is_none()
+            && messages.temporal.is_some()
             && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })
         {
             out.events.push(Event::Live(&report.stats));
@@ -509,7 +544,7 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
                 message: &resolved.message,
                 trace: report.trace.as_ref(),
                 init: report.init_diagnostic.as_ref(),
-                warn_stuttering: messages.warn_stuttering,
+                warn_stuttering: messages.warn_stuttering && out.simulation.is_none(),
                 checks: a.checks(),
                 events: a.events(),
             },
@@ -518,6 +553,39 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
         out.prints(&report.liveness_prints);
         if let Some(why) = resolved.resolution_error() {
             out.emit(1000, 1, why);
+        }
+        if let Some(sim) = out.simulation {
+            if sim.stats.initial.is_none() && matches!(verdict, Verdict::Violated { .. }) {
+                return Ok(out);
+            }
+            // TLC closes a failed behavior before it calls the postconditions
+            let post = out
+                .post_start
+                .filter(|_| sim.stats.failing_trace.is_some())
+                .map(|at| out.events.split_off(at));
+            let generated = sim.stats.states_generated;
+            let count = sim.stats.traces_completed
+                + u64::from(sim.stats.initial.is_some() && sim.stats.failing_trace.is_some());
+            let progress = format!(
+                "Progress({count}) at {}: {generated} states generated, -1 distinct states found, -1 states left on queue.",
+                now()
+            );
+            out.emit(2209, 0, &progress);
+            if resolved.code == 0 {
+                out.emit(2209, 0, &progress);
+            }
+            if resolved.code != 10 {
+                let seed = sim.seed as i64;
+                let aril = sim.aril;
+                out.emit(2210, 0, format_args!("The number of states generated: {generated}\nSimulation using seed {seed} and aril {aril}"));
+            }
+            if matches!(verdict, Verdict::LivenessViolated { .. }) {
+                out.emit(2209, 0, &progress);
+            }
+            if let Some(events) = post {
+                out.events.extend(events);
+            }
+            return Ok(out);
         }
         if matches!(verdict, Verdict::LivenessViolated { .. }) {
             out.events.push(Event::LiveDone);
@@ -576,6 +644,9 @@ impl<'a> PreparedTranscript<'a> {
             checks,
             events,
         } = input;
+        let initial = self.simulation.is_some_and(|w| w.stats.initial.is_none());
+        let last_only = self.simulation.is_some_and(|w| w.depth == i32::MAX as u64)
+            && !matches!(verdict, Verdict::LivenessViolated { .. });
         let mut rows = states.0.into_iter().peekable();
         let mut pending = None;
         let mut header = false;
@@ -588,6 +659,7 @@ impl<'a> PreparedTranscript<'a> {
                     header = true;
                     self.header(verdict, message, rows.peek(), trace, init)?;
                 }
+                OutputEvent::Behavior if last_only => self.emit(2120, 0, "The error state is:\n"),
                 OutputEvent::Behavior => match verdict {
                     Verdict::PropertyViolated {
                         kind: PropertyKind::SafetyTemporal,
@@ -598,6 +670,17 @@ impl<'a> PreparedTranscript<'a> {
                 OutputEvent::Print(values) => self.events.push(Event::Print(values)),
                 OutputEvent::Row => {
                     let row = rows.next().ok_or(TranscriptError::MissingRow)?;
+                    if initial
+                        && !(self.native_trace && matches!(verdict, Verdict::InvariantError { .. }))
+                    {
+                        continue;
+                    }
+                    if last_only {
+                        if rows.peek().is_none() {
+                            self.emit(2216, 4, format_args!(":\n{}", row.variables));
+                        }
+                        continue;
+                    }
                     if !matches!(
                         trace.and_then(Trace::failure),
                         Some(
@@ -624,6 +707,7 @@ impl<'a> PreparedTranscript<'a> {
                     }
                 }
                 OutputEvent::Checking => {
+                    self.post_start = Some(self.events.len());
                     if pending.replace(checks.iter()).is_some() {
                         return Err(TranscriptError::MissingCheck);
                     }
@@ -636,9 +720,10 @@ impl<'a> PreparedTranscript<'a> {
                 )?,
             }
         }
-        if checks
-            .iter()
-            .any(|p| matches!(p.held, PostconditionHeld::Refused(_)))
+        if self.simulation.is_none()
+            && checks
+                .iter()
+                .any(|p| matches!(p.held, PostconditionHeld::Refused(_)))
         {
             return Err(TranscriptError::RefusedCheck);
         }
@@ -704,8 +789,11 @@ impl<'a> PreparedTranscript<'a> {
             Verdict::TemporalError { failure, .. } => self.tableau(failure),
             Verdict::NoNextAction => self.emit(2115, 1, message),
             Verdict::Violated { invariant }
-                if trace.and_then(Trace::failure)
-                    == Some(TraceFailure::Invariant(InvariantSite::InitialState)) =>
+                if self
+                    .simulation
+                    .is_some_and(|sim| sim.stats.initial.is_none())
+                    || trace.and_then(Trace::failure)
+                        == Some(TraceFailure::Invariant(InvariantSite::InitialState)) =>
             {
                 self.initial(2107, "Invariant", invariant, row)?
             }
@@ -744,6 +832,31 @@ impl<'a> PreparedTranscript<'a> {
             ),
             // `ModelChecker` reports an exception computing a successor as unexpected, inside
             // a `RuntimeException` frame, unless it is a standard module's `EvalException`
+            Verdict::NextError { message, .. } if self.simulation.is_some() => {
+                self.unexpected(check_code(message), message)
+            }
+            Verdict::InvariantError {
+                at: InvariantErrorAt::Initial(_),
+                message,
+                ..
+            } if self.simulation.is_some() && !self.native_trace => {
+                let state = &row.ok_or(TranscriptError::MissingRow)?.variables;
+                self.emit(
+                    2102,
+                    1,
+                    format_args!("{message}\nWhile working on the initial state:\n{state}"),
+                );
+            }
+            Verdict::InvariantError {
+                invariant,
+                at: InvariantErrorAt::Initial(_),
+                message,
+            } if self.simulation.is_some() => self.nested(
+                1000,
+                &format!("Evaluating invariant {invariant} failed.\n"),
+                check_code(message),
+                message,
+            ),
             Verdict::NextError { message, .. } => match message {
                 CheckError::NonBoolean(_) | CheckError::NoChoice(_) => self.unexpected_exception(
                     "java.lang.RuntimeException",
@@ -944,6 +1057,7 @@ impl<'a> PreparedTranscript<'a> {
                 check_code(message),
                 message,
             ),
+            PostconditionHeld::Refused(why) if self.simulation.is_some() => self.emit(1000, 1, why),
             PostconditionHeld::Refused(_) => return Err(TranscriptError::RefusedCheck),
         }
         Ok(())
@@ -1020,8 +1134,26 @@ pub(crate) fn check_trace<'a>(resolved: &'a Resolved<'_>) -> Result<impl FnOnce(
         return Err(TranscriptError::MissingRow.to_string());
     };
     let states = States::parse(a).ok_or_else(|| TranscriptError::InvalidRow.to_string())?;
-    let mut out = PreparedTranscript::default();
+    let mut out = PreparedTranscript {
+        simulation: a.simulation(),
+        native_trace: true,
+        ..Default::default()
+    };
     out.prints(&r.report.prints);
+    if a.simulation().is_some()
+        && let Verdict::NextError {
+            action: Some(action),
+            cause,
+            ..
+        } = a.verdict()
+        && let Some(p) = cause.pruner()
+    {
+        let constraint = match p {
+            warpspec_interp::Pruner::Constraint => "CONSTRAINT",
+            warpspec_interp::Pruner::ActionConstraint => "ACTION_CONSTRAINT",
+        };
+        out.emit(1000,1,format_args!("Evaluating the {constraint} failed on the successor of state {} that action {action} built.",states.0.len()));
+    }
     out.recorded(
         Recorded {
             verdict: a.verdict(),

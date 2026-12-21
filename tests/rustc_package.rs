@@ -510,10 +510,16 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
             assert!(rustc::prepare(&cpu, &dfid_ok).is_ok());
             for bad_walk in [
                 Search::Simulate(WalkRequest {
+                    seed: 1,
+                    depth: std::num::NonZeroU64::MIN,
+                    workers: std::num::NonZeroU32::MIN,
                     requested: NonZeroU64::new(2).unwrap(),
                     selected_walk: Some(2),
                 }),
                 Search::Generate(WalkRequest {
+                    seed: 1,
+                    depth: std::num::NonZeroU64::MIN,
+                    workers: std::num::NonZeroU32::MIN,
                     requested: NonZeroU64::new(2).unwrap(),
                     selected_walk: Some(3),
                 }),
@@ -527,6 +533,9 @@ fn probes_other_targets_and_mismatched_requests_are_refused_before_any_build() {
             }
             let mut walk_ok = request.clone();
             walk_ok.search = Search::Simulate(WalkRequest {
+                seed: 1,
+                depth: std::num::NonZeroU64::MIN,
+                workers: std::num::NonZeroU32::MIN,
                 requested: NonZeroU64::new(2).unwrap(),
                 selected_walk: Some(1),
             });

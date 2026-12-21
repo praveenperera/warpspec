@@ -288,7 +288,7 @@ fn generate_checks_only_chosen_successor_for_invariants_action_props_and_errors(
     );
     write_file(dir.path(), "PickErr.cfg", "INIT Init\nNEXT Next\n");
 
-    for backend in ["jit", "rustc"] {
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         // Under --simulate, PickInv ALWAYS fails (exit 12) because all successors are checked
         let sim_out = check_on(
             backend,
@@ -350,45 +350,71 @@ fn generate_checks_only_chosen_successor_for_invariants_action_props_and_errors(
         );
 
         // Action property [][x' = 0]_x: some seeds pick A (exit 0), some pick B (exit 13)
-        let (mut act_pass, mut act_fail) = (false, false);
-        for seed in 1..=20 {
-            let s = seed.to_string();
+        if matches!(backend, "jit" | "rustc") {
             let out = check_on(
                 backend,
                 dir.path(),
                 &[
                     "PickAct.tla",
-                    "PickAct.cfg",
                     "--generate",
                     "--num-traces",
                     "1",
                     "--depth",
                     "1",
                     "--seed",
-                    &s,
+                    "1",
                     "--json",
                 ],
             );
-            let v = json(&out);
-            match out.status.code() {
-                Some(0) => {
-                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
-                    act_pass = true;
-                }
-                Some(13) => {
-                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
-                    act_fail = true;
-                }
-                other => panic!("{backend} PickAct seed={seed}: unexpected exit {other:?}: {v}"),
+            let report = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend}: {report}");
+            assert_eq!(report["error"]["reason"], "unsupported");
+            for key in ["simulation", "trace", "violation", "stats"] {
+                assert_eq!(report.get(key), Some(&serde_json::Value::Null), "{report}");
             }
-            if act_pass && act_fail {
-                break;
+        } else {
+            let (mut act_pass, mut act_fail) = (false, false);
+            for seed in 1..=20 {
+                let s = seed.to_string();
+                let out = check_on(
+                    backend,
+                    dir.path(),
+                    &[
+                        "PickAct.tla",
+                        "PickAct.cfg",
+                        "--generate",
+                        "--num-traces",
+                        "1",
+                        "--depth",
+                        "1",
+                        "--seed",
+                        &s,
+                        "--json",
+                    ],
+                );
+                let v = json(&out);
+                match out.status.code() {
+                    Some(0) => {
+                        assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                        act_pass = true;
+                    }
+                    Some(13) => {
+                        assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                        act_fail = true;
+                    }
+                    other => {
+                        panic!("{backend} PickAct seed={seed}: unexpected exit {other:?}: {v}")
+                    }
+                }
+                if act_pass && act_fail {
+                    break;
+                }
             }
+            assert!(
+                act_pass && act_fail,
+                "{backend}: act_pass={act_pass}, act_fail={act_fail}"
+            );
         }
-        assert!(
-            act_pass && act_fail,
-            "{backend}: act_pass={act_pass}, act_fail={act_fail}"
-        );
 
         // Error branch 1 \div 0: some seeds pick A (exit 0, 2 states), some pick B (exit 255, 1 state)
         let (mut err_pass, mut err_fail) = (false, false);
@@ -809,7 +835,7 @@ fn generate_postcondition_liveness_and_soundness_guards() {
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     );
 
-    // Spec reading TLCGet("config").mode = "generate": must refuse with exit 1, NOT exit 10
+    // generation has its own mode even while evaluating assumptions
     write_file(
         dir.path(),
         "GenConfig.tla",
@@ -885,12 +911,12 @@ fn generate_postcondition_liveness_and_soundness_guards() {
         );
         assert_eq!(
             cfg_guard.status.code(),
-            Some(1),
+            Some(0),
             "{backend}: {}",
             stdout(&cfg_guard)
         );
         assert!(
-            stdout(&cfg_guard).contains("TLCGet(\"config\").mode"),
+            stdout(&cfg_guard).contains("The number of states generated: 3"),
             "{backend}: {}",
             stdout(&cfg_guard)
         );
@@ -1329,5 +1355,138 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
             sv["simulation"]["states_generated"], 22,
             "{backend}: inherited WARPSPEC_SIMULATE_GENERATE=1 hijacked --simulate: {sv}"
         );
+    }
+}
+
+#[test]
+fn seeded_walks_replay_the_same_failure_across_cpu_backends() {
+    let cache = tempfile::tempdir().unwrap();
+    let run = |backend: &str, mode: &str, threads: &str, replay: bool| {
+        let mut args = vec![
+            "check",
+            "tests/specs/Jugs.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            mode,
+            "--seed",
+            "7",
+            "--aril",
+            "3",
+            "--traces",
+            "300",
+            "--depth",
+            "30",
+            "--threads",
+            threads,
+            "--json",
+        ];
+        if replay {
+            args.extend(["--replay", "256"]);
+        }
+        let out = run_raw(
+            &repo(),
+            &args,
+            &[("WARPSPEC_CACHE_DIR", cache.path().to_str().unwrap())],
+        );
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+        assert_eq!(
+            v["cpu_backend"],
+            if backend == "auto" { "jit" } else { backend }
+        );
+        assert_eq!(v["simulation"]["failing_trace"], 256);
+        assert_eq!(
+            v["simulation"]["traces_completed"],
+            if replay { 0 } else { 256 }
+        );
+        assert_eq!(v["violation"]["property"], "NotSolved");
+        v
+    };
+    for (mode, generated, len) in [("--simulate", 46225, 25), ("--generate", 7708, 28)] {
+        let reference = run("interp", mode, "1", false);
+        let expected = &reference["trace"];
+        assert_eq!(expected.as_array().unwrap().len(), len);
+        assert_eq!(expected[len - 1]["vars"]["big"], 4);
+        for (backend, threads) in [
+            ("auto", "1"),
+            ("auto", "4"),
+            ("jit", "4"),
+            ("rustc", "1"),
+            ("interp", "4"),
+        ] {
+            let full = run(backend, mode, threads, false);
+            if backend == "auto" && mode == "--simulate" {
+                assert_eq!(full["cache"]["hit"], threads == "4", "{full}");
+            }
+            assert_eq!(full["simulation"]["states_generated"], generated);
+            assert_eq!(&full["trace"], expected);
+            let replay = run(backend, mode, if threads == "4" { "1" } else { "4" }, true);
+            assert_eq!(&replay["trace"], expected);
+        }
+    }
+}
+
+#[test]
+fn simulation_files_wait_for_postconditions_and_alias_precedes_post() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write_file(
+        d,
+        "Walk.tla",
+        r#"---- MODULE Walk ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Inv == x = 0
+Alias == [y |-> x]
+Post == PrintT(<<"POST", TLCGet("config").traces>>)
+Unknown == TLCGet("stats").generated = 5
+====
+"#,
+    );
+    let run = |suffix: &str, workers: &str| {
+        write_file(d, "Walk.cfg", &format!("INIT Init\nNEXT Next\n{suffix}"));
+        tlc_on(
+            "interp",
+            d,
+            &[
+                "-workers",
+                workers,
+                "-simulate",
+                "num=2,file=path,stats=off",
+                "-depth",
+                "2",
+                "-tool",
+                "Walk",
+            ],
+        )
+    };
+    let stop = run("POSTCONDITION Unknown\n", "1");
+    assert_eq!(stop.status.code(), Some(1), "{}", stdout(&stop));
+    assert!(!d.join("path_0_0").exists());
+    let failed = run("INVARIANT Inv\nALIAS Alias\nPOSTCONDITION Post\n", "1");
+    let log = stdout(&failed);
+    assert_eq!(failed.status.code(), Some(12), "{log}");
+    let positions = [
+        "y = 0",
+        "y = 1",
+        "The number of states generated: 2",
+        "<<\"POST\", 2>>",
+    ]
+    .map(|s| log.find(s).unwrap_or_else(|| panic!("{log}")));
+    assert!(positions.windows(2).all(|p| p[0] < p[1]), "{log}");
+    let pass = run("", "2");
+    assert_eq!(pass.status.code(), Some(0), "{}", stdout(&pass));
+    assert!(stdout(&pass).contains("The number of states generated: 9"));
+    for worker in 0..2 {
+        for id in 0..2 {
+            let body = std::fs::read_to_string(d.join(format!("path_{worker}_{id}"))).unwrap();
+            assert!(
+                body.contains("STATE_3 ==") && body.contains("x = 2"),
+                "{body}"
+            );
+        }
     }
 }

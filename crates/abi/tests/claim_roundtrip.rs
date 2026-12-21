@@ -489,6 +489,9 @@ fn lasso_uses_real_transitions_and_not_product_node_count() {
 
 fn walks(selected_walk: Option<u64>) -> Search {
     Search::Simulate(WalkRequest {
+        seed: 1,
+        depth: std::num::NonZeroU64::MIN,
+        workers: std::num::NonZeroU32::MIN,
         requested: nz(5),
         selected_walk,
     })

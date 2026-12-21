@@ -8,6 +8,8 @@
 //! exact, `--compact`, `--spill`, `--continue`, `--dfid`, `--simulate` and `--conform` runs
 //! and the liveness passes settle every stop the same way.
 
+mod walk;
+
 use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 
@@ -2741,7 +2743,12 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
             match which {
                 Some(which) => RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
                     which,
-                    fate: Fate::Pruned,
+                    // the simulator has not run the constraint when it checks the invariant
+                    fate: if matches!(mode, CheckMode::Simulate | CheckMode::Generate) {
+                        Fate::Kept
+                    } else {
+                        Fate::Pruned
+                    },
                     predicate,
                 })),
                 None => RowStop::Damaged("missing invariant"),
@@ -2964,6 +2971,12 @@ fn search_indexed<P: Spec>(
             },
             end: WalkEnd::EmptyInit,
         }));
+    }
+    if let Search::Simulate(w) | Search::Generate(w) = &request.search
+        && meta.runtime.is_none() && meta.live.action.is_empty()
+        && meta.init_error.is_none() && meta.init_generated == P::init().len() as u64
+    {
+        return walk::search::<P>(w, mode, request.deadlock);
     }
     if meta.init_error.is_some() || meta.init_generated != history.roots.len() as u64 || walk {
         return Ok(refusal(

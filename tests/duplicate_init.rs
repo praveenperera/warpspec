@@ -227,6 +227,9 @@ fn compiled_bfs_stops_before_the_duplicate_write_on_failure() {
 }
 
 const WALK: WalkRequest = WalkRequest {
+    seed: 1,
+    depth: std::num::NonZeroU64::MIN,
+    workers: std::num::NonZeroU32::MIN,
     requested: NonZeroU64::MIN,
     selected_walk: None,
 };

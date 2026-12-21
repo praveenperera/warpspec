@@ -81,14 +81,14 @@ If a `CONSTRAINT` removes an initial state, the GPU can lack the state values ne
 |---|---|
 | CPU (the default without a usable GPU) | Nothing else. A cold check of a small model runs in-process on the interpreter; a larger one is compiled in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain |
 | Apple silicon GPU | macOS 15 or later. The model is lowered to Metal and compiled in-process, with no Rust toolchain or Xcode |
-| NVIDIA GPU | Only the NVIDIA driver. warpspec writes the kernels as PTX itself for `sm_70` and newer, `--simulate`'s included. Older GPUs and the models the PTX emitter refuses compile with NVRTC instead, which `warpspec check --install-nvrtc` (or `WARPSPEC_INSTALL_NVRTC=1`, or a yes at the prompt) downloads from NVIDIA when no CUDA toolkit has it |
+| NVIDIA GPU | Only the NVIDIA driver. warpspec writes the kernels as PTX itself for `sm_70` and newer. Older GPUs and the models the PTX emitter refuses compile with NVRTC instead, which `warpspec check --install-nvrtc` (or `WARPSPEC_INSTALL_NVRTC=1`, or a yes at the prompt) downloads from NVIDIA when no CUDA toolkit has it |
 | `--cpu-backend rustc` | A stable Rust toolchain from [rustup.rs](https://rustup.rs); on Windows also the Visual Studio C++ build tools. The default backend never compiles with rustc ([below](#the-interpreter-and-the-cpu-backends)) |
 
 <a id="tier-0-and-the-cpu-backends"></a>
 
 ### The interpreter and the CPU backends
 
-The default simulation path uses the compiler. A forced interpreter run stops if it cannot check a temporal property on simulated traces.
+Simulation runs on the CPU. Automatic selection tries the JIT for supported safety checks and uses the interpreter when the compiler cannot check the model. Explicit compiled checks stop with exit 1 if a required check is unavailable. The TLC command uses the interpreter for checks that need its event stream.
 
 On Linux, the generator checks the process address-space limit before it expands a set into action branches. If there is not enough space, it stops generation rather than return a partial set of successors.
 
@@ -102,12 +102,26 @@ The spill budget applies to the visited index. The states and search history use
 
 With DFID, `TLCGet("distinct")`, `TLCGet("generated")`, `TLCGet("queue")` and `TLCGet("diameter")` return `-1` from the first assumption through the search. The report gives the actual counts. TLC and WarpSpec skip postconditions during DFID. If an invariant raises an error and another iteration remains, TLC replays the parent. The first failed check in that replay sets the exit code. The trace still ends at the original error.
 
+### Simulation and replay
+
+```sh
+warpspec check tests/specs/Jugs.tla --simulate --seed 7 --depth 30 --traces 2000
+warpspec check tests/specs/Jugs.tla --simulate --seed 7 --depth 30 --traces 2000 --replay 141
+warpspec tlc -generate num=2,file=walk,stats=off -depth 30 tests/specs/Jugs
+```
+
+`--simulate` checks each successor of the chosen action in order before it picks one to follow. `--generate` checks a drawn candidate and retries if a constraint removes it. Both check invariants and properties before state and action constraints. If no successor remains, a deadlock ends the run with exit 11 unless deadlock checking is off. A completed sample says nothing about behaviors that were not checked.
+
+Behavior numbers start at zero. Keep the mode, seed, depth, trace count and optional `--aril` unchanged for replay. Each behavior has its own SplitMix64 stream. A positive aril changes this stream, not the seed for startup. The first failure in behavior order wins, even with several workers. JSON reports the number in `simulation.failing_trace`. Replay cannot reproduce model draws or register writes shared between behaviors. Generation stops if candidate effects cannot be isolated. GPU walk requests stop with exit 1.
+
+For `warpspec tlc`, `num` is per worker. A nonpositive count still runs one behavior per worker. With a finite `num`, `file=PREFIX` writes each completed behavior to `PREFIX_worker_id`, with both numbers starting at zero. Use `stats=off` or omit it. Action-flow statistics (`basic` and `full`) are not available. A postcondition can read `TLCGet("stats").traces` after success. Statistics that depend on TLC's own random choices or the scheduling of a failure are not available.
+
 ### What runs where
 
 - Each variable needs a finite type, from a `TypeOK`-style `x \in S` invariant or inferred from its `Init` values and widened by `Next`. A function that starts as a tuple can lose a key and keep later keys. For example, removing key 1 from `<<7, 8>>` leaves `(2 :> 8)`. If updates preserve the sequence domain, sequence operations such as `Len` and `Append` still work. A value outside its type stops the run as an encoding overflow rather than being checked wrongly. When that value is an integer or an unbounded sequence, `warpspec check` widens its encoding and checks again from scratch, and `--json` lists each step under `auto_widen`; on the CPU, an overflow no widening settles has the default backend check the spec on the interpreter.
 - Unsupported constructs stop at generation with the construct named, and full tables stop the run. The CPU can move the visited index to disk with `--spill` or `--auto-ram`. The frontier stays in memory.
 - Liveness runs on the CPU, on Metal and on NVIDIA GPUs. The state graph must fit in memory. On NVIDIA it needs the default direct PTX kernels: a model NVRTC compiles, a cfg with a `SYMMETRY`, a model that checks the states a `CONSTRAINT` prunes and a graph the GPU cannot hold check liveness on the CPU.
-- The GPU runs the plain breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `--dump-dot`, `--dump-states`, liveness under a `VIEW` and TLC's runtime operators (`TLCGet`, `TLCSet`, `Print`) run on the CPU, as do the checks on states a `CONSTRAINT` prunes in a model whose liveness `PROPERTIES` a GPU checks. A model with `PROPERTIES` simulates on the CPU unless `--skip-liveness`.
+- The GPU runs the plain breadth-first search. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `--dump-dot`, `--dump-states`, liveness under a `VIEW` and TLC's runtime operators (`TLCGet`, `TLCSet`, `Print`) run on the CPU, as do the checks on states a `CONSTRAINT` prunes in a model whose liveness `PROPERTIES` a GPU checks.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused. A `POSTCONDITION` reads the finished run's counters.
 - A constant definition that reads `TLCGetOrDefault` before the checker starts keeps the default value. A direct call in an `ASSUME` sees earlier register writes. A `POSTCONDITION` reads its own writes before the final search values. If a required final register is unavailable, the check stops without a verdict.
 - A startup definition such as `Dropped == TLCSet("s:k", 3)` can return `TRUE` before a checker exists. It leaves the named register unset. A direct `ASSUME TLCSet("s:k", 3)` writes the register. A numbered register write that cannot run at startup runs when the definition is used. With `CONSTANT C <- Dropped`, each use of `C` runs the write again. It does not read the saved value of `Dropped`. The same rule applies to register reads: a substituted `TLCGetOrDefault` reads the current value at each use. A constant invariant keeps the result it got at startup, before the assumptions ran.
@@ -116,7 +130,7 @@ With DFID, `TLCGet("distinct")`, `TLCGet("generated")`, `TLCGet("queue")` and `T
 - At startup, `RandomElement` on integer intervals and normalized sets containing only integers or only booleans uses TLC's Java random sequence under `-seed N`. The simulation aril does not advance this sequence. The interpreter reuses startup draws for `ALIAS`, `-view`, and `POSTCONDITION`. Replay stops if the operation, evaluated arguments, or number of draws differs from startup. A seeded draw that cannot preserve TLC's order stops the check.
 - Simulation checks temporal properties on each completed behavior, including stuttering at every state. It reports the first failing cycle that TLC finishes checking, not the shortest prefix. The interpreter refuses combinations it cannot check, such as temporal simulation with `VIEW`, `SYMMETRY`, or multiple temporal properties.
 - In a `SPECIFICATION`, a named non-boolean constant is a configuration error (151). A numeric expression that TLC reaches as an initial predicate is an evaluation error (75). If an initial Cartesian product exceeds `-maxSetSize` when TLC fingerprints it, the generated count includes that state but the distinct count does not.
-- Under `-simulate -seed N`, TLC's simulator draws an action and then one of its successors from its Java random sequence for `N`, which warpspec's walks do not reproduce, so a seeded walk that reaches a draw (more than one initial state, a pick among successors, or a step where Next's actions give more than one successor or error) is refused with exit 1; without `-seed` the walk is warpspec's own, one TLC could make. A negative seed prints as TLC prints it.
+- Under `-simulate -seed N` or `-generate -seed N`, TLC's simulator draws an action and then one of its successors from its Java random sequence for `N`, which warpspec's walks do not reproduce, so a seeded walk that reaches a draw (more than one initial state, a pick among successors, or a step where Next's actions give more than one successor or error) is refused with exit 1; without `-seed` the walk is warpspec's own, one TLC could make. A negative seed prints as TLC prints it.
 - `-maxSetSize N` bounds how many successors one action may generate as TLC recovers a counterexample, including the last step (1,000,000 by default); past it the trace stops with TLC's `Too many possible next states` error, as TLC's does. A false invariant on the first copy of a wide fork still gives exit 12 and the counts at that copy. A counterexample whose earlier state TLC would recover by fingerprinting an initial state or a successor the CONSTRAINT pruned, under a VIEW or SYMMETRY, is refused (exit 1).
 - A `_POSSIBLE` predicate TLC may have failed on before the violation or error the search found, where warpspec cannot tell, stops the check (exit 1) rather than reporting what TLC may not.
 - With `_POSSIBLE`, the verdict, its trace and the totals are those of the failure one-worker TLC meets first, a deadlock or an invariant later in the cfg included, as the witnesses are.
@@ -186,7 +200,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise NVIDIA GPU 0); `--gpu` stops with the reasons when the model cannot run there |
 | `--cpu-backend auto\|jit\|interp\|rustc` | What checks a CPU check's model (`WARPSPEC_CPU_BACKEND`); `auto` runs a cold check on the interpreter and the rest on the GPU when one can run it, else on the Cranelift JIT ([the interpreter](#the-interpreter-and-the-cpu-backends)), `interp` runs the interpreter alone, and only `rustc` compiles with rustc. `cranelift` is another name for `jit` |
 | `--threads N\|auto` | CPU threads (default 1, `auto` selects one per core) |
-| `--simulate` | Walk random behaviors instead of every state, as TLC's `-simulate` does, with `--num-traces N` (or `--traces`, default 10000), `--depth N` (default 100) and `--seed N`; runs on the GPU when the model can, else on the CPU. `--replay N` with `--seed` walks behavior `N` alone |
+| `--simulate` | Walk random behaviors instead of every state, as TLC's `-simulate` does, with `--num-traces N` (or `--traces`, default 10000), `--depth N` (default 100) and `--seed N`; runs on the CPU. `--replay N` with `--seed` walks behavior `N` alone |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states, as TLC's `-dfid` does (CPU) |
 | `--continue` | Keep searching past violations, then report each failure with a shortest trace, as TLC's `-continue` does (CPU) |
 | `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search without runtime effects every `--checkpoint-interval` seconds (default 300) and on Ctrl-C or SIGTERM (exit 3). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. |
@@ -253,7 +267,7 @@ Trace recovery and `ALIAS` can print values between states. A failed postconditi
 
 The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` and `-seed` to select the fingerprint and seed, and `-maxSetSize` to limit enumerated sets. `-maxSetSize N` accepts integers from 1 through 2147483647. Other values exit with code 1 and TLC’s error message. `-nowarning` suppresses warnings and keeps enumerating alternatives after the last variable is assigned. `-noGenerateSpecTE` and `-noGenerateSpecTEBin` also accept `-noTE` and `-noTEBin`. Under `SYMMETRY`, `warpspec tlc` checks temporal properties over every state, as `warpspec check` does, not over symmetry orbits. It reports liveness violations that TLC's orbit check can miss, and prints no symmetry warning (2279).
 
-Unsupported requests exit with an error instead of running a different check. These include `-continue`, `-simulate`, `-generate`, periodic checkpoints, recovery, `-metadir`, coverage, dumps, `-difftrace`, `-view`, and command-line `-postCondition`. `-checkpoint 0` disables checkpoints. Liveness checks run at the end. Warpspec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
+Unsupported requests exit with an error instead of running a different check. These include `-continue`, periodic checkpoints, recovery, `-metadir`, coverage, dumps, `-difftrace`, `-view`, and command-line `-postCondition`. `-checkpoint 0` disables checkpoints. Liveness checks run at the end. Warpspec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
 
 ## `warpspec sany`
 

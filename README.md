@@ -22,6 +22,8 @@ Use `warpspec check --dfid N` or `warpspec tlc -dfid N` for a safety check up to
 
 With [depth-first search](docs/architecture.md#depth-first-iterative-deepening), TLC can select a different initial state on each run. If two paths fail for different reasons, the exit code depends on which path fails first. warpspec visits initial states in the order that `Init` generates them.
 
+Use `warpspec check tests/specs/Jugs.tla --simulate --seed 7` to sample behaviors on the CPU. To repeat a failure, add `--replay N` with the reported behavior number. The worker count does not change the choices. Use `--generate` instead to check one randomly selected successor per step, retrying if a constraint excludes it. A successful sample does not prove the whole model safe. See [simulation and replay](docs/cli.md#simulation-and-replay).
+
 Beta. The CLI and supported TLA+ subset are still changing.
 
 ## Install

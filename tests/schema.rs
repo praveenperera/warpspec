@@ -94,6 +94,50 @@ fn validated(
 }
 
 #[test]
+fn simulation_reports_and_refusals_match_the_schema() {
+    let v = validator();
+    for mode in ["--simulate", "--generate"] {
+        let args = [
+            "tests/specs/SimAllPruned.tla",
+            mode,
+            "--traces",
+            "2",
+            "--seed",
+            "7",
+            "--depth",
+            "4",
+        ];
+        let report = check(&v, &args, 12, "violation");
+        assert_eq!(report["simulation"]["states_generated"], 2);
+        assert_eq!(report["simulation"]["failing_trace"], 0);
+        assert_eq!(report["trace"][1]["vars"]["x"], 1);
+        assert_eq!(report["trace"][1]["pruned"], true);
+        assert!(report["stats"].is_null());
+        let stop = check(&v, &[args.as_slice(), &["--gpu"]].concat(), 1, "stopped");
+        assert_closed_stop(&stop, 0);
+        assert_eq!(stop["error"]["reason"], "unsupported");
+        let pass = check(
+            &v,
+            &[
+                "tests/specs/tlc/Counter.tla",
+                "tests/specs/tlc/Counter.cfg",
+                mode,
+                "--traces",
+                "2",
+                "--depth",
+                "1",
+                "--seed",
+                "7",
+            ],
+            0,
+            "ok",
+        );
+        assert_eq!(pass["simulation"]["traces_completed"], 2);
+        assert_eq!(pass["simulation"]["states_generated"], 3);
+    }
+}
+
+#[test]
 fn every_kind_of_report_matches_the_schema() {
     let v = validator();
     let live = "specs/regress/LiveCounter.tla";

@@ -415,11 +415,7 @@ pub fn write_module(dir: &Path, name: &str, text: &str) {
 /// tier 0 checks first
 pub fn tlc(dir: &Path, backend: &str, args: &[&str]) -> (Option<i32>, String) {
     let cpu = crate::harness::cpu_backend(backend);
-    assert_eq!(
-        cpu, "auto",
-        "warpspec tlc ignores WARPSPEC_CPU_BACKEND; cannot select {backend:?}"
-    );
-    let mut full = vec!["tlc", "-workers", "1", "-fp", "0"];
+    let mut full = vec!["tlc", "-workers", "1", "-fp", "0", "--cpu-backend", cpu];
     full.extend_from_slice(args);
     let out = crate::harness::tier0(&full)
         .current_dir(dir)

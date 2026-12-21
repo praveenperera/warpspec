@@ -1,0 +1,203 @@
+//! Bind each walk to one startup and publish only the verified result
+use super::{CheckEffects, Engine, Path, Retry, Run, report};
+use crate::request::{Backend, Cpu, Depth, Mode, Request, Seed};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::process::ExitCode;
+use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
+use warpspec_gen::pipeline::{
+    self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+    types::GenerationLimit,
+};
+use warpspec_host::{Registers, SeenStates};
+use warpspec_interp::{
+    self as interp, FinalReport, LiveEffects, ReadyRun, RunConfig, SimOptions, StartupOutcome,
+    Stop, WalkKind, WalkPlan,
+};
+
+pub(super) fn check(
+    r: Request,
+    mut output: report::Output,
+    effects: &std::sync::Arc<CheckEffects>,
+    cache: Option<&crate::cache::Store>,
+) -> ExitCode {
+    let Mode::Walk(w) = r.mode else {
+        unreachable!()
+    };
+    let (seed, replay) = match w.seed {
+        Seed::Random => (
+            RandomState::new().build_hasher().finish() & ((1 << 53) - 1),
+            None,
+        ),
+        Seed::Fixed { seed, replay } => (seed, replay),
+    };
+    if let Some(id) = replay
+        && id >= w.traces
+    {
+        return output.stop(Stop::Unsupported(format!(
+            "--replay {id}: the run walks behaviors 0 to {}",
+            w.traces - 1
+        )));
+    }
+    let workers = r.options.workers;
+    if let Some(tlc) = &mut output.tlc {
+        tlc.simulation_seed = Some(seed as i64);
+    }
+    let plan = WalkPlan {
+        kind: if w.generate {
+            WalkKind::Generate
+        } else {
+            WalkKind::Simulate
+        },
+        configured_traces: w.configured_traces.unwrap_or(w.traces as i64),
+        aril: w.aril,
+        options: SimOptions {
+            traces: w.traces,
+            depth: match w.depth {
+                Depth::Unlimited => i32::MAX as u64,
+                Depth::Steps(n) => u64::from(n),
+            },
+            seed: warpspec_abi::walk::behavior_seed(seed, w.aril),
+            startup_seed: seed,
+            replay,
+            refuse_draws: output.tlc.is_some() && r.options.seed.is_some(),
+            file: w.file,
+            workers,
+            per_worker: Some(w.traces / u64::from(workers)),
+        },
+    };
+    let mut prints = Vec::new();
+    let config = RunConfig {
+        grant: effects.grant(),
+        limits: Default::default(),
+        options: r.options,
+    };
+    let result = interp::startup_walk(&r.spec, &r.cfg, config, plan, |started| match started {
+        StartupOutcome::Settled(done) => Ok(report::Completion::settled(done)),
+        StartupOutcome::Ready(ready) => {
+            prints = ready.startup_prints();
+            let cpu = match r.backend {
+                Backend::Cpu(c) | Backend::Automatic { cpu: c, .. } => c,
+                Backend::Gpu { .. } => unreachable!(),
+            };
+            execute(ready, cpu, r.compile, cache, &mut output).map(report::Completion::finished)
+        }
+    });
+    output.show(result, prints, effects)
+}
+
+fn execute(
+    ready: ReadyRun<'_, LiveEffects>,
+    cpu: Cpu,
+    opts: CompileOptions,
+    cache: Option<&crate::cache::Store>,
+    output: &mut report::Output,
+) -> Result<FinalReport, Stop> {
+    let tlc = output.tlc.is_some();
+    if cpu == Cpu::Interp || (tlc && ready.needs_tlc_runtime()) {
+        output.start(Path::Interpreter);
+        return ready.walk();
+    }
+    let engine = if cpu == Cpu::Rustc {
+        Engine::Rustc
+    } else {
+        Engine::Jit
+    };
+    let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
+        if cpu == Cpu::Auto {
+            output.start(Path::Fallback(why));
+            ready.walk()
+        } else {
+            Err(Stop::Unsupported(why))
+        }
+    };
+    let snap = match ready.snapshot() {
+        Ok(s) => s.clone(),
+        Err(e) => {
+            let why = e.to_string();
+            return decline(ready, why, output);
+        }
+    };
+    let input = match snap.compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+        EffectGrant::Denied,
+    ))) {
+        Ok(i) => i,
+        Err(e) => return decline(ready, e.to_string(), output),
+    };
+    let package = match pipeline::compile(&input, opts) {
+        Ok(p) => p,
+        Err(e) => {
+            let reason = super::lower_decline(e)?;
+            if matches!(
+                reason,
+                DeclineReason::Budget {
+                    limit: GenerationLimit::Requested(_),
+                    ..
+                }
+            ) {
+                return Err(Stop::Limit(reason.to_string()));
+            }
+            return decline(ready, reason.to_string(), output);
+        }
+    };
+    let meta = &package
+        .lir()
+        .ok_or_else(|| Stop::Fault("probe in simulation".into()))?
+        .meta;
+    if package.checks_liveness()
+        || meta.view
+        || meta.init.is_empty()
+        || !meta.init_pruned.is_empty()
+        || meta.init_stop.is_some()
+    {
+        return decline(
+            ready,
+            "compiled walks require safety checks and a complete initial vector without VIEW"
+                .into(),
+            output,
+        );
+    }
+    let bound = ready
+        .bind_input(&input)
+        .ok_or_else(|| Stop::Fault("foreign simulation input".into()))?;
+    let request = ready.walk_request(&bound, &package)?;
+    let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
+    let exit = match super::run(engine, &package, &request, cache, keyed.as_ref(), output) {
+        Ok(exit) => exit,
+        Err(Run::Declined(why)) => return decline(ready, why, output),
+        Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+    };
+    let (claim, regs, seen) = exit.into_parts();
+    if let SearchExit::Stopped(stop) = claim.outcome() {
+        let why = match super::claim_decline(engine, &stop.reason)? {
+            Retry::Unsupported(why) | Retry::Limit(why) => why,
+        };
+        return decline(ready, why, output);
+    }
+    if !matches!(
+        (regs, seen),
+        (Registers::Unchanged {}, SeenStates::NotTracked {})
+    ) {
+        return Err(Stop::Fault(
+            "unexpected compiled walk lookup evidence".into(),
+        ));
+    }
+    if let SearchExit::Simulate(exit) = claim.outcome()
+        && matches!(
+            exit.end,
+            WalkEnd::Init(WalkInit::Check {
+                failure: InitialCheck::Invariant {
+                    predicate: Predicate::EncodingOverflow {},
+                    ..
+                },
+                ..
+            })
+        )
+    {
+        return decline(
+            ready,
+            "initial invariant outside the compiled encoding".into(),
+            output,
+        );
+    }
+    ready.accept_walk(&bound, &package, claim)
+}

@@ -78,9 +78,10 @@ fn backend_selection() {
 fn unsupported_requests_stop_without_search_results() {
     let dir = model();
     for flags in [
-        &["--simulate"][..],
+        &["--gpu", "--simulate"][..],
         &["--continue"],
         &[
+            "--gpu",
             "--generate",
             "--traces",
             "2^4",

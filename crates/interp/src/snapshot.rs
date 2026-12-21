@@ -503,7 +503,9 @@ impl StartupSnapshot {
         output: Arc<StartupOutput>,
     ) -> Result<Self, CompileDecline> {
         // a compiled runner would start a fresh queue and expand states TLC never visits
-        if m.queue.get() != Queue::Running {
+        if m.queue.get() != Queue::Running
+            && !(m.walk.get().is_some() && m.queue.get() == Queue::Absent)
+        {
             return Err(CompileDecline::QueueStopped);
         }
         let prog = m.prog;

@@ -2372,6 +2372,12 @@ pub mod claim {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct WalkRequest {
+        /// Behavior seed after applying the aril
+        pub seed: u64,
+        /// Maximum steps after Init
+        pub depth: NonZeroU64,
+        /// Workers that may execute independent behaviors
+        pub workers: core::num::NonZeroU32,
         /// Total requested
         pub requested: NonZeroU64,
         /// Zero-based replay selection
@@ -3905,6 +3911,9 @@ pub mod claim {
         fn simulation_registers_the_failed_successor_check() {
             let words = NonZeroU64::MIN;
             let walk = WalkRequest {
+                seed: 1,
+                depth: std::num::NonZeroU64::MIN,
+                workers: std::num::NonZeroU32::MIN,
                 requested: words,
                 selected_walk: None,
             };

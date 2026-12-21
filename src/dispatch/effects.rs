@@ -78,9 +78,13 @@ impl CheckEffects {
 
     /// Makes the writes the check held, in the order it made them, once its answer stands:
     /// every ticket is verified before the first file is touched
-    pub(crate) fn commit(&self, writes: PendingWrites) -> std::io::Result<()> {
+    pub(crate) fn commit(
+        &self,
+        writes: PendingWrites,
+        files: Vec<warpspec_interp::HeldWrite>,
+    ) -> std::io::Result<()> {
         use std::io::Error;
-        if writes.is_empty() {
+        if writes.is_empty() && files.is_empty() {
             return Ok(());
         }
         let mut owner = self.lock();
@@ -90,7 +94,7 @@ impl CheckEffects {
             return Err(Error::other("no search owns the held writes"));
         };
         let mut batch = Vec::new();
-        for w in writes.into_writes() {
+        for w in files.into_iter().chain(writes.into_writes()) {
             let ticket = search.reserve_write(gate).map_err(Error::other)?;
             let mode = if w.append {
                 effect_io::WriteMode::Append

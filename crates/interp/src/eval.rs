@@ -965,6 +965,7 @@ pub(crate) struct Machine<'p> {
     /// The maximum state level kept so far by TLC's breadth-first search (`ConcurrentTLCTrace.getLevel`),
     /// which `TLCGet("diameter")` reads (1 once the model checker exists); None outside BFS
     pub diameter: Cell<Option<u64>>,
+    pub(crate) walk: Cell<Option<crate::simulate::WalkContext>>,
     depth: Cell<u32>,
     /// When evaluation gives up for the caller's time limit, checked every few thousand
     /// steps, so no one enumeration or closure outlasts the limit by much
@@ -1247,6 +1248,7 @@ impl<'p> Machine<'p> {
             next_level: Cell::new(None),
             distinct: Cell::new(None),
             diameter: Cell::new(None),
+            walk: Cell::new(None),
             depth: Cell::new(0),
             cutoff,
             ticks: Cell::new(0),

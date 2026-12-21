@@ -514,17 +514,14 @@ pub(crate) fn next_action_names(m: &crate::eval::Machine<'_>) -> Vec<String> {
         .collect()
 }
 
-/// Writes a completed simulated behavior to `{prefix}_{worker}_{local_id}` as a valid TLA+
-/// module with one `STATE_n ==` definition per deduplicated state, matching `src/sim_file.rs`
-/// and TLC's `SimulationWorker` format.
-pub(crate) fn write_sim_behavior_file(
+/// Hold one completed behavior until the whole report is ready to publish
+pub(crate) fn sim_behavior_file(
     prefix: &Path,
     worker: u64,
     local_id: u64,
     prog: &Program,
-    authority: &Authority<'_>,
     states: &[(Vec<Value>, Option<String>)],
-) -> R<()> {
+) -> R<crate::HeldWrite> {
     let mut os = prefix.as_os_str().to_os_string();
     os.push(format!("_{worker}_{local_id}"));
     let path = PathBuf::from(os);
@@ -552,8 +549,10 @@ pub(crate) fn write_sim_behavior_file(
         out.push_str("\n\n\n");
     }
     out.push_str("=================================================\n");
-    let permit = authority.output_file(&path).map_err(Fault::unsupported)?;
-    permit
-        .write_creating_parents(out.as_bytes())
-        .map_err(|e| Fault::Internal(format!("write simulated trace {}: {e}", path.display())))
+    Ok(crate::HeldWrite {
+        path,
+        data: out.into_bytes(),
+        append: false,
+        create_parents: true,
+    })
 }

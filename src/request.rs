@@ -85,7 +85,7 @@ fn pcal_usage_message(err: &clap::Error) -> String {
 pub(crate) fn show_usage_error(err: &UsageError) -> ExitCode {
     eprintln!("error: {}", err.message);
     if err.json {
-        crate::report::usage(&err.message, err.dfid);
+        crate::report::usage(&err.message, err.dfid.then_some("dfid"));
     }
     ExitCode::from(StopKind::Usage.exit_code())
 }
@@ -110,7 +110,18 @@ pub(crate) fn parse() -> Result<Cmd, ExitCode> {
                     let dfid = args.iter().take_while(|a| *a != "--").any(|a| {
                         a == "--dfid" || a.to_str().is_some_and(|a| a.starts_with("--dfid="))
                     });
-                    crate::report::usage(&e.render().to_string(), dfid);
+                    let walk = args
+                        .iter()
+                        .take_while(|a| *a != "--")
+                        .any(|a| a == "--simulate" || a == "--generate");
+                    let mode = if dfid {
+                        Some("dfid")
+                    } else if walk {
+                        Some("simulate")
+                    } else {
+                        None
+                    };
+                    crate::report::usage(&e.render().to_string(), mode);
                 }
             }
             Err(ExitCode::from(StopKind::Usage.exit_code()))
@@ -270,7 +281,7 @@ pub(crate) struct Check {
     /// Explore random behaviors by probabilistically generating one successor per step (TLC -generate)
     #[arg(
         long,
-        conflicts_with_all = ["gpu", "slots", "compact", "frontier", "spill", "trace_limit", "continue_search", "dfid", "checkpoint", "recover", "dump_dot", "dump_states", "coverage"]
+        conflicts_with_all = ["slots", "compact", "frontier", "spill", "trace_limit", "continue_search", "dfid", "checkpoint", "recover", "dump_dot", "dump_states", "coverage"]
     )]
     generate: bool,
     /// Number of random behaviors to walk with --simulate or --generate [default: 10000]
@@ -291,7 +302,7 @@ pub(crate) struct Check {
     )]
     aril: Option<i64>,
     /// Replay a single behavior index N from a --simulate/--generate --seed run
-    #[arg(long, value_name = "N", requires_all = ["random_walk", "seed"], conflicts_with = "gpu")]
+    #[arg(long, value_name = "N", requires_all = ["random_walk", "seed"])]
     replay: Option<u64>,
     /// Disable deadlock checking even if CHECK_DEADLOCK is true in the cfg
     #[arg(long)]
@@ -464,6 +475,8 @@ pub(crate) struct Walk {
     pub depth: Depth,
     pub seed: Seed,
     pub aril: i64,
+    pub file: Option<PathBuf>,
+    pub configured_traces: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -651,6 +664,8 @@ impl Check {
                     None => Seed::Random,
                 },
                 aril: self.aril.unwrap_or(0),
+                file: None,
+                configured_traces: None,
             })
         } else if self.continue_search {
             Mode::Continue
@@ -693,6 +708,8 @@ impl Check {
                 skip_liveness: g.skip_liveness,
                 no_deadlock: self.no_deadlock,
                 workers: self.threads.get(),
+                seed: self.seed,
+                simulate_mode: self.simulate || self.generate,
                 max_set_size: self.max_set_size.unwrap_or(Options::default().max_set_size),
                 ..Options::default()
             },
@@ -840,6 +857,8 @@ mod tests {
                 depth: Depth::Steps(100),
                 seed: Seed::Random,
                 aril: 0,
+                file: None,
+                configured_traces: None,
             })
         );
         let r = request(&[
@@ -866,6 +885,8 @@ mod tests {
                     replay: Some(0)
                 },
                 aril: -2,
+                file: None,
+                configured_traces: None,
             })
         );
     }

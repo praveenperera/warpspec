@@ -800,6 +800,25 @@ pub struct ShowRequest<'r> {
 }
 
 impl<'r> ShowRequest<'r> {
+    /// A simulator row is already known, with the next state or itself at the end
+    pub fn simulation(state: usize, states: usize) -> Option<Self> {
+        (state < states).then(|| Self {
+            state,
+            pair: if state + 1 < states {
+                Pair::State(state + 1)
+            } else {
+                Pair::Itself
+            },
+            trace: TraceSource::Supplied(RawPrefix {
+                len: state + 1,
+                brand: PhantomData,
+            }),
+            pass: AliasPass::Display,
+            executor: Executor::Main(MainEnd::Finished),
+            brand: PhantomData,
+        })
+    }
+
     /// The index of the state shown
     pub const fn state(&self) -> usize {
         self.state

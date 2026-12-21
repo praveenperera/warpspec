@@ -29,6 +29,7 @@ pub mod packed;
 pub mod search_counts;
 pub mod stop;
 pub mod trace_recovery;
+pub mod walk;
 #[cfg(feature = "wire")]
 pub mod wire;
 

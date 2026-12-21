@@ -95,6 +95,16 @@ fn a_simulation_s_whole_stats_record_is_refused() {
     );
     write_module(
         d,
+        "SimDomainStats",
+        &format!("{spec}\nPost == ~(\"behavior\" \\in DOMAIN TLCGet(\"stats\"))"),
+    );
+    std::fs::write(
+        d.join("SimDomainStats.cfg"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    write_module(
+        d,
         "SimWholeStats",
         &format!("{spec}\nPost == TLCGet(\"stats\").traces = 2 /\\ TLCGet(\"stats\") # [a |-> 1]"),
     );
@@ -104,11 +114,14 @@ fn a_simulation_s_whole_stats_record_is_refused() {
     )
     .unwrap();
     for b in BACKENDS {
-        for (name, more) in [
-            ("SimExternalStats", &["-postCondition", "Ops!Post"][..]),
-            ("SimWholeStats", &[]),
-        ] {
-            let (code, text) = simulate(d, b, name, more);
+        let (code, text) = simulate(d, b, "SimExternalStats", &["-postCondition", "Ops!Post"]);
+        assert_eq!(code, Some(1), "{b}: {text}");
+        assert!(
+            text.contains("-postCondition") && !text.contains("is false"),
+            "{b}: {text}"
+        );
+        for name in ["SimDomainStats", "SimWholeStats"] {
+            let (code, text) = simulate(d, b, name, &[]);
             assert_eq!(code, Some(1), "{b} {name}: {text}");
             assert!(
                 text.contains("TLCGet(\"stats\") in a POSTCONDITION: its field")

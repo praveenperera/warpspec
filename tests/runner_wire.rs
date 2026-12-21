@@ -27,6 +27,9 @@ fn request(search: Search) -> Request {
 
 fn walks() -> HostExit {
     let request = request(Search::Simulate(WalkRequest {
+        seed: 1,
+        depth: std::num::NonZeroU64::MIN,
+        workers: std::num::NonZeroU32::MIN,
         requested: 3.try_into().unwrap(),
         selected_walk: None,
     }));
