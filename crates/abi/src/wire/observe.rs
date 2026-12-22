@@ -275,8 +275,12 @@ impl Observation {
                     .map(|(k, _)| u32::try_from(k).map_err(|_| at(line, "too many action slots")))
                     .collect::<Result<_, _>>()?;
                 if matching.is_empty() {
-                    let mut known: Vec<&str> = slots.iter().map(|s| op_name(s)).collect();
-                    known.dedup();
+                    let mut known: Vec<&str> = Vec::new();
+                    for op in slots.iter().map(|s| op_name(s)) {
+                        if !known.contains(&op) {
+                            known.push(op);
+                        }
+                    }
                     return Err(at(
                         line,
                         format!(
@@ -695,9 +699,9 @@ pub fn mixed_violation_note(obs_line: usize, failures: &[(FalsePredicate, String
 
 #[cfg(test)]
 mod tests {
-    use super::{Actual::*, Observed};
+    use super::{Actual::*, Observation, Observed, RawLine};
     use serde_json::json;
-    use std::vec;
+    use std::{borrow::ToOwned, format, vec};
 
     #[test]
     fn tagged_sets_keep_ambiguous_members_until_matching() {
@@ -712,6 +716,20 @@ mod tests {
                 [{"#set": [1, 1]}, true], [{"#set": [1]}, false]
             ]}))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn an_unknown_action_lists_each_operator_once_in_slot_order() {
+        let raw = RawLine {
+            line: 3,
+            fields: serde_json::Map::from_iter([("action".to_owned(), json!("Stop"))]),
+        };
+        let slots = ["Send(1)", "Recv(1)", "Send(2)", "Recv(2)"];
+        let error = Observation::resolve(&raw, &["x"], &slots).unwrap_err();
+        assert!(
+            format!("{error}").ends_with("the spec's actions are Send, Recv"),
+            "{error}"
         );
     }
 

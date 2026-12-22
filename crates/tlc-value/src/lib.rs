@@ -44,7 +44,7 @@ pub mod tlc_ext;
 pub mod val;
 
 pub use function::{
-    DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy,
+    DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy, SelectMiss,
     layout_sort_stops, tlc_order,
 };
 pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
@@ -60,7 +60,7 @@ pub use val::{
     holds_unlisted_union, holds_unsorted, is_empty_reducible, is_reducible, is_set_enum,
     is_unlisted, lazy_len, materialize, member, model_type, same, set_enum_items, set_len,
     sort_dedup_with, storage_sort_stops, strictly_sorted, subset_at, subseteq, tlc_enumerable,
-    tlc_is_empty, tlc_size, to_set_enum, try_sort_by, union_finite, union_walk_refused,
+    tlc_is_empty, tlc_prints, tlc_size, to_set_enum, try_sort_by, union_finite, union_walk_refused,
     unprintable_initial, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_sema::{Atom, Interner};

@@ -13,15 +13,19 @@
 //! - `C2cDeep`: ok (exit 0), 2,560 distinct, 5,632 generated, depth 3
 //! - `SymAsymWideSafe`: ok (exit 0), 6,144 distinct, 14,336 generated, depth 2
 //! - `SymAsymWideFail`: violation (exit 12), `Inv` violated on `(c, 1) -> (a, 1)`
+//! - `OrbitMix` with `Kept` and `First`: ok (exit 0), 4,200 distinct, 7,200 generated, depth 5
+//! - `OrbitMix` with `Late`: violation (exit 12) at `(4, a, 1)`, 3,601 distinct, 5,401 generated
+//! - `OrbitMix` with `Deep`: violation (exit 12) at `(4, a, 600)`, 4,200 distinct, 7,198 generated
 
 #[path = "support/harness.rs"]
 mod harness;
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-use harness::{AUTO_COLD, counts, json, run};
+use harness::{AUTO_COLD, counts, json, run, warpspec};
 
 const C2C_TLA: &str = r#"---- MODULE C2c ----
 EXTENDS Naturals, TLC
@@ -114,6 +118,80 @@ INVARIANT TypeOK
 INVARIANT Inv
 ";
 
+/// Orbits with asymmetric invariants over five levels. Turn reaches `x = b` first at `k = 1`,
+/// Step reaches `x = a` first at `k = 2..4`, and Back returns to `k = 1` with the member that
+/// breaks Kept, whose orbit was found two levels before. Odd builds from `x = a` alone, so
+/// keeping any later member changes the counts too
+const ORBIT_MIX_TLA: &str = r#"---- MODULE OrbitMix ----
+EXTENDS Naturals, TLC
+CONSTANTS a, b, c, d
+VARIABLES k, x, y
+Init == k = 0 /\ x \in {c, d} /\ y \in 1..600
+Turn == k = 0 /\ k' = 1 /\ y' = y /\ ((x = c /\ x' = b) \/ (x = d /\ x' = a))
+Step == k \in 1..3 /\ k' = k + 1 /\ y' = y /\ x' \in {a, b}
+Back == k = 3 /\ x = a /\ k' = 1 /\ x' = a /\ y' = y
+Odd == k = 2 /\ x = a /\ k' = 5 /\ x' = x /\ y' = y
+Next == Turn \/ Step \/ Back \/ Odd
+Perms == Permutations({a, b})
+TypeOK == k \in 0..5 /\ x \in {a, b, c, d} /\ y \in 1..600
+Kept == k = 1 => x = b
+First == k = 2 => x = a
+Late == k = 4 => x = b
+Deep == ~(k = 4 /\ y = 600)
+====
+"#;
+
+/// The `(k, x, y)` values of an `OrbitMix` state
+type MixState = (u64, &'static str, u64);
+
+/// A set of `OrbitMix` invariants and what TLC finds with them
+struct Mix {
+    invariants: &'static [&'static str],
+    /// Distinct and generated states, and the depth
+    counts: (u64, u64, u64),
+    /// The invariant that fails, and the states that reach it
+    fails: Option<(&'static str, [MixState; 5])>,
+}
+
+/// Every state each invariant would fail on is a copy TLC never checks
+const MIX_SAFE: Mix = Mix {
+    invariants: &["Kept", "First"],
+    counts: (4_200, 7_200, 5),
+    fails: None,
+};
+
+/// The first new orbit at `k = 4` fails
+const MIX_LATE: Mix = Mix {
+    invariants: &["Late"],
+    counts: (3_601, 5_401, 5),
+    fails: Some((
+        "Late",
+        [
+            (0, "c", 1),
+            (1, "b", 1),
+            (2, "a", 1),
+            (3, "a", 1),
+            (4, "a", 1),
+        ],
+    )),
+};
+
+/// The last new orbit fails, after copies of every earlier one
+const MIX_DEEP: Mix = Mix {
+    invariants: &["Deep"],
+    counts: (4_200, 7_198, 5),
+    fails: Some((
+        "Deep",
+        [
+            (0, "c", 600),
+            (1, "b", 600),
+            (2, "a", 600),
+            (3, "a", 600),
+            (4, "a", 600),
+        ],
+    )),
+};
+
 fn write_spec(dir: &Path, name: &str, tla: &str, cfg: &str) -> (PathBuf, PathBuf) {
     let p = dir.join(format!("{name}.tla"));
     let c = dir.join(format!("{name}.cfg"));
@@ -124,6 +202,105 @@ fn write_spec(dir: &Path, name: &str, tla: &str, cfg: &str) -> (PathBuf, PathBuf
 
 fn arg(p: &Path) -> &str {
     p.to_str().expect("UTF-8 path")
+}
+
+/// A visited-index mode, and the index the report names for it
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Exact,
+    Wide,
+    Slots,
+    Compact,
+    Spill,
+    AutoRam,
+}
+
+impl Mode {
+    const ALL: [Mode; 6] = [
+        Mode::Exact,
+        Mode::Wide,
+        Mode::Slots,
+        Mode::Compact,
+        Mode::Spill,
+        Mode::AutoRam,
+    ];
+
+    /// The flags that select it, spilling to `dir`
+    fn flags(self, dir: &str) -> Vec<&str> {
+        match self {
+            Mode::Exact => vec![],
+            Mode::Wide => vec!["--fp128"],
+            Mode::Slots => vec!["--slots", "8192"],
+            Mode::Compact => vec!["--compact", "4096"],
+            Mode::Spill => vec!["--compact", "64", "--spill", dir, "--spill-ram", "0"],
+            Mode::AutoRam => vec!["--auto-ram", "4K"],
+        }
+    }
+
+    /// Asserts that report `v`'s search ended on this mode's index
+    fn assert_index(self, v: &Value, label: &str) {
+        let index = &v["runner"]["index"];
+        let kind = match self {
+            Mode::Exact | Mode::Slots => "narrow",
+            Mode::Wide => "wide",
+            Mode::Compact => "compact",
+            Mode::Spill | Mode::AutoRam => "spill",
+        };
+        assert_eq!(index["kind"], kind, "{label}: {v}");
+        if kind == "spill" {
+            assert!(index["file_runs"].as_u64() > Some(0), "{label}: {v}");
+        }
+    }
+}
+
+impl Mix {
+    fn write(&self, dir: &Path) -> (PathBuf, PathBuf) {
+        let mut cfg = format!("{C2C_CFG}CHECK_DEADLOCK FALSE\n");
+        for i in self.invariants {
+            cfg.push_str(&format!("INVARIANT {i}\n"));
+        }
+        write_spec(dir, "OrbitMix", ORBIT_MIX_TLA, &cfg)
+    }
+
+    /// Asserts TLC's exit code, counts, invariant and trace
+    fn assert_matches(&self, out: &Output, label: &str) -> Value {
+        let v = json(out);
+        let code = if self.fails.is_some() { 12 } else { 0 };
+        assert_eq!(out.status.code(), Some(code), "{label}: {v}");
+        assert_eq!(counts(&v), self.counts, "{label}: {v}");
+        match self.fails {
+            None => assert_eq!(v["result"], "ok", "{label}: {v}"),
+            Some((invariant, states)) => {
+                assert_eq!(v["violation"]["property"], invariant, "{label}: {v}");
+                let trace: Vec<Value> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{label}: missing trace: {v}"))
+                    .iter()
+                    .map(|s| s["vars"].clone())
+                    .collect();
+                let want = states.map(|(k, x, y)| json!({"k": k, "x": x, "y": y}));
+                assert_eq!(trace, want, "{label}: {v}");
+            }
+        }
+        v
+    }
+}
+
+/// One `OrbitMix` search: its CPU backend, thread count and visited index
+#[derive(Clone, Copy, Debug)]
+struct Search(&'static str, &'static str, Mode);
+
+impl Search {
+    /// The check of `spec`, spilling under `dir`, with `extra` arguments
+    fn command(self, (spec, cfg): &(PathBuf, PathBuf), dir: &Path, extra: &[&str]) -> Command {
+        let Search(backend, threads, mode) = self;
+        let spill = dir.join("spill");
+        let mut args = vec!["check", arg(spec), arg(cfg), "--cpu", "--json"];
+        args.extend(["--cpu-backend", backend, "--threads", threads]);
+        args.extend(mode.flags(arg(&spill)));
+        args.extend(extra);
+        warpspec(&args)
+    }
 }
 
 fn check_ok(
@@ -152,6 +329,12 @@ fn check_ok(
     assert_eq!(o.status.code(), Some(0), "{label}: {v}");
     assert_eq!(v["result"], "ok", "{label}: {v}");
     assert_eq!(counts(&v), want, "{label}: {v}");
+    if extra.contains(&"--spill") {
+        // the runs, not only the memory in front of them, took part
+        let index = &v["runner"]["index"];
+        assert_eq!(index["kind"], "spill", "{label}: {v}");
+        assert!(index["file_runs"].as_u64() > Some(0), "{label}: {v}");
+    }
 }
 
 /// Issue #36 repro (`C2c`): exact 28,672 generated, 12,288 distinct, depth 2 across
@@ -386,6 +569,88 @@ fn asymmetric_invariant_under_symmetry_agrees_across_storage_modes_and_threads()
             }
         }
     }
+}
+
+/// `mix` in every storage mode on `backend`, with one and four workers. The growing tables pass
+/// 4,096 states, and the spill runs hold the first member of the orbits Back returns to
+fn storage_modes_match_tlc(backend: &'static str) {
+    for mix in [MIX_SAFE, MIX_LATE, MIX_DEEP] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = mix.write(dir.path());
+        for mode in Mode::ALL {
+            for threads in ["1", "4"] {
+                let search = Search(backend, threads, mode);
+                let label = format!("{:?} {search:?}", mix.invariants);
+                let out = search.command(&spec, dir.path(), &[]).output();
+                let v = mix.assert_matches(&out.expect("run warpspec"), &label);
+                assert_eq!(v["cpu_backend"], backend, "{label}: {v}");
+                mode.assert_index(&v, &label);
+            }
+        }
+    }
+}
+
+#[test]
+fn asymmetric_invariants_see_each_orbits_first_state_with_jit() {
+    storage_modes_match_tlc("jit");
+}
+
+#[test]
+fn asymmetric_invariants_see_each_orbits_first_state_with_rustc() {
+    storage_modes_match_tlc("rustc");
+}
+
+/// Pauses `mix` after each level under every storage mode and recovers it: on the same backend
+/// and storage, under another storage, or on the other backend, taking the three in turn so
+/// each meets every mode. A recovered search knows the orbits it saved: it checks no copy of
+/// one, keeps every first state, and gives TLC's answer
+fn recovery_matches_tlc(mix: &Mix) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = mix.write(dir.path());
+    let saved = dir.path().join("saved");
+    for (i, mode) in Mode::ALL.into_iter().enumerate() {
+        let other = Mode::ALL[(i + 1) % Mode::ALL.len()];
+        for depth in 1..=4 {
+            let (from, to) = match (i + depth) % 3 {
+                0 => (Search("jit", "4", mode), Search("jit", "1", mode)),
+                1 => (Search("rustc", "1", mode), Search("rustc", "4", other)),
+                _ => (Search("jit", "1", mode), Search("rustc", "4", mode)),
+            };
+            let label = format!("{:?} {from:?} to {to:?} at {depth}", mix.invariants);
+            let _ = std::fs::remove_dir_all(&saved);
+            let save = ["--checkpoint", arg(&saved), "--checkpoint-interval", "0"];
+            let paused = from
+                .command(&spec, dir.path(), &save)
+                .env("TLAGPU_PAUSE_AT_DEPTH", depth.to_string())
+                .output()
+                .expect("run warpspec");
+            let v = json(&paused);
+            assert_eq!(paused.status.code(), Some(3), "{label}: {v}");
+            assert_eq!(v["result"], "paused", "{label}: {v}");
+            assert_eq!(v["checkpoint"]["depth"], depth, "{label}: {v}");
+
+            let recover = ["--recover", arg(&saved)];
+            let out = to.command(&spec, dir.path(), &recover).output();
+            let v = mix.assert_matches(&out.expect("run warpspec"), &label);
+            assert_eq!(v["checkpoint"]["recovered_depth"], depth, "{label}: {v}");
+            to.2.assert_index(&v, &label);
+        }
+    }
+}
+
+#[test]
+fn recovery_checks_no_copy_of_a_saved_orbit() {
+    recovery_matches_tlc(&MIX_SAFE);
+}
+
+#[test]
+fn recovery_checks_the_first_new_orbit_past_the_checkpoint() {
+    recovery_matches_tlc(&MIX_LATE);
+}
+
+#[test]
+fn recovery_checks_the_last_new_orbit_past_the_checkpoint() {
+    recovery_matches_tlc(&MIX_DEEP);
 }
 
 /// Under `SYMMETRY` with `PrintT` and `--threads 4`, no speculative batch may print twice

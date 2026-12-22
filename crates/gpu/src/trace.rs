@@ -4,9 +4,10 @@
 //! (`warpspec_trace::twopass`): count successors/pruned records/overflows, turn counts into
 //! prefix offsets on the host, then emit successors and pruned records at those offsets.
 //! The ordered trace runs the same count pass, then `ws_tr_ordered` writes one record per
-//! counted copy of every enabled build, which [`OrderedRecords::builds`] alone decodes.
+//! counted copy of every enabled build, which [`OrderedRecords::rows`] alone decodes.
 
 use std::fmt;
+use std::ops::Range;
 
 use warpspec_abi::trace_recovery::TraceSlots;
 use warpspec_abi::{FaultKind, PrunedCodes, SiteRef, TRUNCATED_SITE, classify_site};
@@ -35,8 +36,15 @@ pub struct TraceCounts {
 }
 
 impl TraceCounts {
+    /// Whether `row` is what the count pass counted of state `i`, or its records up to the
+    /// failing build the row was cut at
     fn agrees(&self, i: usize, row: &[Build], flags: PrunedCodes) -> bool {
-        if row.len() != self.generated[i] as usize || row.first().is_some_and(|b| b.copy != 0) {
+        if row.first().is_some_and(|b| b.copy != 0) {
+            return false;
+        }
+        let generated = self.generated[i] as usize;
+        let cut = row.len() < generated && row.last().is_some_and(ends_the_search);
+        if row.len() != generated && !cut {
             return false;
         }
         let kept = row
@@ -71,13 +79,24 @@ impl TraceCounts {
             }
             Candidate::Kept { .. } | Candidate::Pruned { .. } | Candidate::Incomplete(_) => None,
         });
-        // one fork can hide a kept copy or a failed prune, never both
+        // one fork can hide a kept copy or a failed prune, never both, and a cut row leaves
+        // out whatever follows its failure
         let hidden = (self.kids[i] as usize)
             .checked_sub(kept)
             .and_then(|k| k.checked_add((self.npruned[i] as usize).checked_sub(failed_prunes)?));
-        hidden.is_some_and(|n| n <= forks)
-            && failure.map_or(NO_SLOT, |f| f.0) == self.over[i]
-            && failure.is_none_or(|(_, site)| self.site[i] == NO_SITE || self.site[i] == site)
+        hidden.is_some_and(|n| cut || n <= forks)
+            && failure.unwrap_or((NO_SLOT, NO_SITE)) == (self.over[i], self.site[i])
+    }
+}
+
+/// Whether a serial search stops at `b` whatever states it has met, so nothing after it is
+/// ever read. A failed check on a kept or pruned successor stops only some searches
+fn ends_the_search(b: &Build) -> bool {
+    match b.result {
+        Candidate::Overflow { .. }
+        | Candidate::Fault { .. }
+        | Candidate::BeforeInsertion { .. } => true,
+        Candidate::Kept { .. } | Candidate::Pruned { .. } | Candidate::Incomplete(_) => false,
     }
 }
 
@@ -97,17 +116,18 @@ pub trait TraceDevice {
     /// None to reconstruct from kept words and [`Self::eval`] where possible
     fn initial_stream(&mut self) -> Result<Option<Vec<Candidate>>, Self::Error>;
 
-    /// One record per counted build copy of the first `offsets.ends().len()` states of
-    /// `uploaded`, including prunes and failures, each with `words` state words and
-    /// `cursor_words` cursor words. Size buffers for at least one whole parent, even if it
-    /// exceeds the byte budget
+    /// The rows of the first `offsets.ends().len()` states of `uploaded`, one record per
+    /// counted build copy, including prunes and failures, each with `words` state words and
+    /// `cursor_words` cursor words. A device that reads records back returns
+    /// [`OrderedRecords::rows`], which may stop early. Size buffers for at least one whole
+    /// parent, even if it exceeds the byte budget
     fn emit_ordered(
         &mut self,
         uploaded: &Self::Uploaded,
         offsets: &OrderedOffsets,
         words: usize,
         cursor_words: usize,
-    ) -> Result<Vec<Build>, Self::Error>;
+    ) -> Result<Vec<Row>, Self::Error>;
 
     /// Evaluates fingerprints and invariant codes on `n` states via `ws_tr_eval`.
     fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), Self::Error>;
@@ -132,7 +152,7 @@ pub trait TraceDevice {
 
 /// What `ws_tr_ordered` writes for one launch, read back as one column per field with one
 /// entry per counted copy of each build in the walk's order: the one form a device hands its
-/// ordered records over in, so [`Self::builds`] is their only decoder
+/// ordered records over in, so [`Self::rows`] is their only decoder
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrderedRecords {
     /// The physical slot that made the build
@@ -174,10 +194,13 @@ pub enum OrderedRecordError {
     /// The record at `at` is a successor that left a variable unassigned, which its words do
     /// not show
     Unassigned { at: usize },
-    /// The record at `at` is a failed build whose site is no error Next raises before the
-    /// successor is generated: an error after generation (such as a VIEW raising), or a
+    /// The record at `at` raised a TLC error at a site that is no error Next raises before
+    /// the successor is generated: an error after generation (such as a VIEW raising), or a
     /// sentinel only another outcome carries
     Site { at: usize, site: SiteRef },
+    /// The record at `at` is a value past the state encoding whose site is neither a table
+    /// site nor `NO_SITE`, the only ones the lowering gives an encoding limit
+    Limit { at: usize, site: SiteRef },
 }
 
 impl OrderedRecordError {
@@ -196,6 +219,7 @@ impl OrderedRecordError {
             | Self::Outcome { .. }
             | Self::Copy { .. }
             | Self::Fault { .. }
+            | Self::Limit { .. }
             | Self::Site {
                 site:
                     SiteRef::Table(_)
@@ -240,6 +264,10 @@ impl fmt::Display for OrderedRecordError {
                 f,
                 "ordered record {at} failed at {site:?}, which no error in Next names"
             ),
+            Self::Limit { at, site } => write!(
+                f,
+                "ordered record {at} is past the encoding at {site:?}, which no encoding limit names"
+            ),
         }
     }
 }
@@ -260,15 +288,46 @@ impl OrderedRecords {
         }
     }
 
-    /// The builds the records describe, in order, refused when any record is malformed or
-    /// is a failure whose record cannot name what TLC reports of it
-    pub fn builds(
+    /// Each parent's builds in order, up to the first build every serial search stops at:
+    /// its row ends there and no parent after it has one, since the search reads neither.
+    ///
+    /// A record that is malformed, or a failure that does not name what TLC reports of it,
+    /// refuses the rows only from its own parent on, so the parents before it can still end
+    /// the search. The next expansion starts at that parent and gets the error
+    pub fn rows(
         &self,
+        offsets: &OrderedOffsets,
         words: usize,
         cursor_words: usize,
-    ) -> Result<Vec<Build>, OrderedRecordError> {
-        let n = self.slot.len();
+    ) -> Result<Vec<Row>, OrderedRecordError> {
+        self.check_lengths(offsets.total(), words, cursor_words)?;
+        let mut rows = Vec::with_capacity(offsets.ends().len());
+        let mut start = 0;
+        for &end in offsets.ends() {
+            let row = match self.row(start..end, words, cursor_words) {
+                Ok(row) => row,
+                Err(_) if !rows.is_empty() => break,
+                Err(e) => return Err(e),
+            };
+            let stops = row.last().is_some_and(ends_the_search);
+            rows.push(row);
+            if stops {
+                break;
+            }
+            start = end;
+        }
+        Ok(rows)
+    }
+
+    /// Refuses columns that do not hold `n` whole records
+    fn check_lengths(
+        &self,
+        n: usize,
+        words: usize,
+        cursor_words: usize,
+    ) -> Result<(), OrderedRecordError> {
         if [
+            self.slot.len(),
             self.copy.len(),
             self.outcome.len(),
             self.code.len(),
@@ -283,20 +342,31 @@ impl OrderedRecords {
         {
             return Err(OrderedRecordError::Length);
         }
-        let mut out = Vec::with_capacity(n);
-        for at in 0..n {
+        Ok(())
+    }
+
+    /// The builds of the one parent whose records are `records`, cut after the first that
+    /// ends the search. The columns must already have passed [`Self::check_lengths`]
+    fn row(
+        &self,
+        records: Range<usize>,
+        words: usize,
+        cursor_words: usize,
+    ) -> Result<Row, OrderedRecordError> {
+        let first = records.start;
+        let mut out: Row = Vec::with_capacity(records.len());
+        for at in records {
             let cursor = self.cursor[at * cursor_words..(at + 1) * cursor_words].to_vec();
             let (slot, copy) = (self.slot[at], self.copy[at]);
             // copies of one build are consecutive, numbered from 0, from the same cursor
-            let follows = at.checked_sub(1).is_some_and(|before| {
+            let follows = at > first && {
+                let before = at - 1;
                 self.slot[before] == slot
                     && self.copy[before].checked_add(1) == Some(copy)
                     && self.outcome[before] == self.outcome[at]
                     && out.last().is_some_and(|b: &Build| b.cursor == cursor)
-            });
-            if copy != 0
-                && (!follows || self.outcome[at] == warpspec_abi::TracedBuild::Fork.as_wire())
-            {
+            };
+            if copy != 0 && !follows {
                 return Err(OrderedRecordError::Copy { at });
             }
             let state = self.words[at * words..(at + 1) * words].to_vec();
@@ -321,6 +391,9 @@ impl OrderedRecords {
                 copy,
                 result,
             });
+            if out.last().is_some_and(ends_the_search) {
+                break;
+            }
         }
         Ok(out)
     }
@@ -348,7 +421,7 @@ fn failed(at: usize, fault: u32, site: u64, words: usize) -> Result<Candidate, O
             | SiteRef::Generated
             | SiteRef::Fork
             | SiteRef::Truncated
-            | SiteRef::Incomplete) => Err(OrderedRecordError::Site { at, site }),
+            | SiteRef::Incomplete) => Err(OrderedRecordError::Limit { at, site }),
         },
         Some(raised) => match classified {
             SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed => Ok(Candidate::Fault {
@@ -428,7 +501,8 @@ impl<D: TraceDevice> Tracer<D> {
         {
             return Err(D::stopped_error("incomplete count pass".into()));
         }
-        // both emit passes must reject a sentinel before sizing any record buffer
+        // a saturated count means "at least this many", so it sizes no buffer, and every
+        // expansion refuses it here before either emit pass lays out its records
         for (i, &generated) in c.generated.iter().enumerate() {
             let kept = c.kids[i];
             let failed_pruned = c.npruned[i];
@@ -525,7 +599,7 @@ impl<D: TraceDevice> Expand for Tracer<D> {
         let mut roots = Vec::with_capacity(states.len());
         for (at, item) in self.evidence.items() {
             let InitItem::Kept(i) = item else {
-                return Err(D::stopped_error("missing pruned Init".into()));
+                return Err(OrderedRecordError::PrunedInit.into());
             };
             if at as usize != roots.len() {
                 return Err(D::stopped_error("invalid Init ordinal".into()));
@@ -551,15 +625,18 @@ impl<D: TraceDevice> Expand for Tracer<D> {
         if !column_fits(offsets.total(), self.words.max(self.cursor_words)) {
             return Err(D::stopped_error("ordered trace buffer too large".into()));
         }
-        let records = if offsets.total() == 0 {
-            Vec::new()
+        let rows = if offsets.total() == 0 {
+            vec![Row::new(); offsets.ends().len()]
         } else {
             self.dev
                 .emit_ordered(&uploaded, &offsets, self.words, self.cursor_words)?
         };
-        let rows = offsets
-            .rows(records)
-            .map_err(|e| D::stopped_error(e.into()))?;
+        // an empty answer would expand the same parents forever
+        if rows.is_empty() || rows.len() > offsets.ends().len() {
+            return Err(D::stopped_error(
+                "ordered stream has the wrong number of rows".into(),
+            ));
+        }
         for (i, row) in rows.iter().enumerate() {
             if !c.agrees(i, row, self.flags) {
                 return Err(D::stopped_error(
@@ -607,7 +684,6 @@ impl<D: TraceDevice> Expand for Tracer<D> {
     fn expand(&mut self, states: &[u64]) -> Result<Expansion, Self::Error> {
         let w = self.words.max(1);
         let (uploaded, counts) = self.count(states)?;
-        // A saturated count stops here, before the emit pass's buffers are sized from it.
         let counted = Counted::new(
             counts.kids,
             counts.generated,
@@ -707,7 +783,7 @@ mod tests {
             o: &OrderedOffsets,
             _: usize,
             _: usize,
-        ) -> Result<Vec<Build>, SearchError> {
+        ) -> Result<Vec<Row>, SearchError> {
             let mut builds = Vec::new();
             for (&s, &end) in states.iter().zip(o.ends()) {
                 builds.push(Build {
@@ -734,7 +810,7 @@ mod tests {
                 }
                 assert_eq!(builds.len(), end);
             }
-            Ok(builds)
+            o.rows(builds).map_err(|e| SearchError::Stopped(e.into()))
         }
     }
 
@@ -855,10 +931,21 @@ mod tests {
         r
     }
 
+    /// Each build of [`records`] decoded as its own parent's row, so none is cut by the
+    /// failure before it
+    fn decode(r: &OrderedRecords) -> Result<Vec<Build>, OrderedRecordError> {
+        r.check_lengths(7, 2, 1)?;
+        let mut out = Vec::new();
+        for records in [0..2, 2..3, 3..4, 4..5, 5..6, 6..7] {
+            out.extend(r.row(records, 2, 1)?);
+        }
+        Ok(out)
+    }
+
     #[test]
-    fn copies_cannot_cross_parents_or_repeat_a_fork() {
+    fn copies_cannot_cross_parents_and_a_fork_ends_its_row() {
         let mut r = records();
-        let builds = r.builds(2, 1).unwrap();
+        let builds = decode(&r).unwrap();
         let mut c = TraceCounts {
             kids: vec![1],
             generated: vec![1],
@@ -876,10 +963,69 @@ mod tests {
         assert!(!c.agrees(0, &builds[6..], flags));
         r.outcome[..2].fill(TracedBuild::Fork.as_wire());
         r.site[..2].fill(TraceSlots::FORK_SITE);
-        assert!(matches!(
-            r.builds(2, 1),
+        assert_eq!(r.row(0..2, 2, 1).unwrap().len(), 1);
+        // a row cannot open with a copy of the parent before it
+        assert_eq!(
+            records().row(1..2, 2, 1),
             Err(OrderedRecordError::Copy { at: 1 })
-        ));
+        );
+    }
+
+    #[test]
+    fn rows_end_at_the_first_failure_whatever_follows_it() {
+        let offsets = |counts: &[u32]| OrderedOffsets::new(counts, usize::MAX).unwrap();
+        let shape = |r: &OrderedRecords, counts: &[u32]| {
+            r.rows(&offsets(counts), 2, 1)
+                .map(|rows| rows.iter().map(Vec::len).collect::<Vec<_>>())
+        };
+        // records 4, 5 and 6 fail, so the search never reads past record 4
+        assert_eq!(shape(&records(), &[4, 0, 3]), Ok(vec![4, 0, 1]));
+        assert_eq!(shape(&records(), &[2, 3, 1, 1]), Ok(vec![2, 3]));
+        let mut r = records();
+        r.outcome[5] = 9;
+        r.code[6] = 1;
+        assert_eq!(shape(&r, &[4, 0, 3]), Ok(vec![4, 0, 1]));
+        assert_eq!(shape(&r, &[2, 3, 1, 1]), Ok(vec![2, 3]));
+        // a record no search can read holds back its own parent and the ones after it, and
+        // stops the expansion only once the search reaches that parent
+        r.outcome[3] = 9;
+        assert_eq!(shape(&r, &[2, 0, 2, 3]), Ok(vec![2, 0]));
+        assert_eq!(
+            shape(&r, &[4, 3]),
+            Err(OrderedRecordError::Outcome { at: 3 })
+        );
+        assert_eq!(shape(&r, &[4, 2]), Err(OrderedRecordError::Length));
+    }
+
+    #[test]
+    fn a_cut_row_must_still_agree_with_its_counts() {
+        let flags = PrunedCodes::CANONICAL;
+        // a kept build in two copies, two prunes one of which fails, then the failure at slot 2
+        let row = records().row(0..7, 2, 1).unwrap();
+        assert_eq!(row.len(), 5);
+        let counts = |kids, npruned, over, site| TraceCounts {
+            kids: vec![kids],
+            generated: vec![7],
+            npruned: vec![npruned],
+            over: vec![over],
+            site: vec![site],
+        };
+        assert!(counts(2, 1, 2, 5).agrees(0, &row, flags));
+        // what the row leaves out may only add to its counts
+        assert!(counts(3, 2, 2, 5).agrees(0, &row, flags));
+        assert!(!counts(1, 1, 2, 5).agrees(0, &row, flags));
+        assert!(!counts(2, 0, 2, 5).agrees(0, &row, flags));
+        // the count pass names the same first failure, site included
+        assert!(!counts(2, 1, 3, 5).agrees(0, &row, flags));
+        assert!(!counts(2, 1, 2, NO_SITE).agrees(0, &row, flags));
+        // a row short of its count with no failure to end it is incomplete
+        assert!(!counts(2, 1, NO_SLOT, NO_SITE).agrees(0, &row[..4], flags));
+        // a site with no failure belongs to no build
+        let mut c = counts(2, 1, NO_SLOT, NO_SITE);
+        c.generated[0] = 4;
+        assert!(c.agrees(0, &row[..4], flags));
+        c.site[0] = 5;
+        assert!(!c.agrees(0, &row[..4], flags));
     }
 
     #[test]
@@ -892,7 +1038,7 @@ mod tests {
             result,
         };
         assert_eq!(
-            records().builds(2, 1).unwrap(),
+            decode(&records()).unwrap(),
             [
                 build(
                     0,
@@ -969,7 +1115,7 @@ mod tests {
         let with = |f: fn(&mut OrderedRecords)| {
             let mut r = records();
             f(&mut r);
-            r.builds(2, 1).unwrap_err()
+            decode(&r).unwrap_err()
         };
         assert_eq!(with(|r| r.inv.truncate(1)), OrderedRecordError::Length);
         // a second copy whose cursor moved is no copy of the build before it
@@ -1009,7 +1155,7 @@ mod tests {
             let mut r = records();
             r.site[4] = site;
             assert_eq!(
-                r.builds(2, 1).unwrap_err(),
+                decode(&r).unwrap_err(),
                 OrderedRecordError::Site { at: 4, site: named },
                 "raised fault {named:?}"
             );
@@ -1018,7 +1164,7 @@ mod tests {
             let mut r = records();
             r.site[4] = site;
             assert!(matches!(
-                r.builds(2, 1).unwrap()[4].result,
+                decode(&r).unwrap()[4].result,
                 Candidate::Fault { site: s, .. } if s == site
             ));
         }
@@ -1034,8 +1180,8 @@ mod tests {
             let mut r = records();
             r.site[5] = site;
             assert_eq!(
-                r.builds(2, 1).unwrap_err(),
-                OrderedRecordError::Site { at: 5, site: named },
+                decode(&r).unwrap_err(),
+                OrderedRecordError::Limit { at: 5, site: named },
                 "encoding limit {named:?}"
             );
         }
@@ -1043,7 +1189,7 @@ mod tests {
             let mut r = records();
             r.site[5] = site;
             assert!(matches!(
-                r.builds(2, 1).unwrap()[5].result,
+                decode(&r).unwrap()[5].result,
                 Candidate::Overflow { site: s, .. } if s == site
             ));
         }
@@ -1115,7 +1261,7 @@ mod tests {
             o: &OrderedOffsets,
             words: usize,
             cursor_words: usize,
-        ) -> Result<Vec<Build>, SearchError> {
+        ) -> Result<Vec<Row>, SearchError> {
             let mut r = OrderedRecords::zeroed(o.total(), words, cursor_words);
             let mut at = 0;
             for &s in &states[..o.ends().len()] {
@@ -1136,7 +1282,7 @@ mod tests {
                     }
                 }
             }
-            r.builds(words, cursor_words)
+            r.rows(o, words, cursor_words)
                 .map_err(SearchError::OrderedRecord)
         }
     }
@@ -1170,6 +1316,35 @@ mod tests {
                 (1, vec![410, 411, 412]),
             ]
         );
+    }
+
+    /// State 5 deadlocks, and state 6, later in the level, raises in a constraint its
+    /// record cannot name: the search stops at 5 and never needs 6's record
+    #[test]
+    fn an_unreadable_record_past_the_first_failure_does_not_hide_it() {
+        let script: Script = |s| match s {
+            5 => vec![],
+            6 => {
+                let raised = FaultKind::ConstraintError(warpspec_abi::FaultCause::EvalError);
+                vec![(0, 1, TracedBuild::Failed, raised.to_code())]
+            }
+            _ => unreachable!(),
+        };
+        let run = |init: Vec<u64>| {
+            let mut meta = base_meta(init, vec!["Inv"]);
+            meta.check_deadlock = true;
+            let kernel = Kernel { fam: 1, script };
+            reconstruct_ordered(&mut Tracer::new(kernel, &meta, 8).unwrap(), 100)
+        };
+        let path = run(vec![5, 6]).unwrap();
+        assert_eq!((path.initial(), path.end), (0, OrderedEnd::Deadlock));
+        // the search needs the record here, so it has no answer
+        assert!(matches!(
+            run(vec![6, 5]),
+            Err(warpspec_trace::search::Error::Expand(
+                SearchError::OrderedRecord(OrderedRecordError::Constraint { at: 0 })
+            ))
+        ));
     }
 
     #[test]
@@ -1234,6 +1409,10 @@ mod tests {
             OrderedRecordError::Outcome { at: 0 },
             OrderedRecordError::Copy { at: 0 },
             OrderedRecordError::Fault { at: 0, code: 0 },
+            OrderedRecordError::Limit {
+                at: 0,
+                site: SiteRef::Generated,
+            },
             OrderedRecordError::Site {
                 at: 0,
                 site: SiteRef::None,

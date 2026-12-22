@@ -782,12 +782,12 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
             opts.slots_log2, opts.max_slots_log2
         ))));
     }
-    if opts.frontier == 0 || opts.max_frontier > MAX_FRONTIER || opts.frontier > opts.max_frontier {
-        return Err(eyre::Report::new(SearchError::Capacity(format!(
-            "the Metal frontier holds 1 to 2^32 - 1 states and grows from {} to at most {}",
-            opts.frontier, opts.max_frontier
-        ))));
-    }
+    warpspec_gpu::bfs::check_frontier(
+        "Metal",
+        (opts.frontier, opts.max_frontier),
+        Some(MAX_FRONTIER),
+    )
+    .map_err(eyre::Report::new)?;
     let n_init = model.init_states() as u64;
     if n_init > opts.max_frontier {
         return Err(eyre::Report::new(warpspec_gpu::CapacityLimit::new(

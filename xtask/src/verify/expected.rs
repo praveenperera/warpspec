@@ -35,17 +35,20 @@ pub enum TlcBug {
     ViewLiveness,
     /// TLC's simulator never checks an initial-state `PROPERTY`
     SimulationInitialProperty,
+    /// A `SYMMETRY` set member that is not a permutation merges states and hides violations
+    NonPermutationSymmetry,
 }
 
 impl TlcBug {
     /// Every documented class
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::SymmetryLiveness,
         Self::LazyExcept,
         Self::UnicodeFingerprint,
         Self::TemporalDnfLimit,
         Self::ViewLiveness,
         Self::SimulationInitialProperty,
+        Self::NonPermutationSymmetry,
     ];
 
     /// The class's name in a baseline row
@@ -57,6 +60,7 @@ impl TlcBug {
             Self::TemporalDnfLimit => "temporal_dnf_limit",
             Self::ViewLiveness => "view_liveness",
             Self::SimulationInitialProperty => "simulation_initial_property",
+            Self::NonPermutationSymmetry => "non_permutation_symmetry",
         }
     }
 
@@ -116,6 +120,11 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = &[
         "symmetry/NQ/MC",
         BugSource::TlcSuiteBaseline,
         TlcBug::SymmetryLiveness,
+    ),
+    (
+        "NotPerm",
+        BugSource::IntegrationTest,
+        TlcBug::NonPermutationSymmetry,
     ),
     (
         "Github1515Enabled",

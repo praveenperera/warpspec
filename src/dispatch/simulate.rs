@@ -1,6 +1,6 @@
 //! Bind each walk to one startup and publish only the verified result
-use super::{CheckEffects, Engine, Path, Retry, Run, eligibility, report};
-use crate::request::{Backend, Cpu, Depth, Mode, Request, Seed};
+use super::{CheckEffects, CpuOnly, Engine, Path, Retry, Run, eligibility, report};
+use crate::request::{Backend, Cpu, Depth, Mode, Request, Seed, Walk};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
@@ -10,13 +10,13 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, FinalReport, LiveEffects, ReadyRun, RunConfig, SimOptions, StartupOutcome,
-    Stop, WalkKind, WalkPlan,
+    self as interp, FinalReport, LiveEffects, Options, ReadyRun, RunConfig, SimOptions,
+    StartupOutcome, Stop, WalkKind, WalkPlan,
 };
 
 pub(super) fn check(
     r: Request,
-    cpu_option: Option<&'static str>,
+    cpu_option: Option<CpuOnly>,
     mut output: report::Output,
     effects: &std::sync::Arc<CheckEffects>,
     cache: Option<&crate::cache::Store>,
@@ -24,49 +24,14 @@ pub(super) fn check(
     let Mode::Walk(w) = r.mode else {
         unreachable!()
     };
-    let (seed, replay) = match w.seed {
-        Seed::Random => (
-            RandomState::new().build_hasher().finish() & ((1 << 53) - 1),
-            None,
-        ),
-        Seed::Fixed { seed, replay } => (seed, replay),
+    let plan = match plan(w, &r.options, output.tlc.is_some()) {
+        Ok(plan) => plan,
+        Err(stop) => return output.stop(stop),
     };
-    if let Some(id) = replay
-        && id >= w.traces
-    {
-        return output.stop(Stop::Unsupported(format!(
-            "--replay {id}: the run walks behaviors 0 to {}",
-            w.traces - 1
-        )));
-    }
-    let workers = r.options.workers;
     // nothing shares the printer before its search starts
     if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
-        tlc.simulation_seed = Some(seed as i64);
+        tlc.simulation_seed = Some(plan.options.startup_seed as i64);
     }
-    let plan = WalkPlan {
-        kind: if w.generate {
-            WalkKind::Generate
-        } else {
-            WalkKind::Simulate
-        },
-        configured_traces: w.configured_traces.unwrap_or(w.traces as i64),
-        aril: w.aril,
-        options: SimOptions {
-            traces: w.traces,
-            depth: match w.depth {
-                Depth::Unlimited => i32::MAX as u64,
-                Depth::Steps(n) => u64::from(n),
-            },
-            seed: warpspec_abi::walk::behavior_seed(seed, w.aril),
-            startup_seed: seed,
-            replay,
-            refuse_draws: output.tlc.is_some() && r.options.seed.is_some(),
-            file: w.file,
-            workers,
-            per_worker: Some(w.traces / u64::from(workers)),
-        },
-    };
     let mut prints = Vec::new();
     let config = RunConfig {
         grant: effects.grant(),
@@ -76,10 +41,11 @@ pub(super) fn check(
     let result = interp::startup_walk(&r.spec, &r.cfg, config, plan, |started| match started {
         StartupOutcome::Settled(done) => {
             if let Backend::Gpu { cuda } = r.backend {
+                let found = output.settled_message(&done);
                 prints = done.prints;
                 Err(eligibility::mode(
                     cuda,
-                    "startup settled the check before the GPU walks",
+                    &format!("startup settled the check before the GPU walks: {found}"),
                     &mut output,
                 ))
             } else {
@@ -106,6 +72,49 @@ pub(super) fn check(
         }
     });
     output.show(result, prints, effects)
+}
+
+/// The walks `w` asks for, drawing a seed where it fixes none
+pub(super) fn plan(w: Walk, options: &Options, tlc: bool) -> Result<WalkPlan, Stop> {
+    let (seed, replay) = match w.seed {
+        Seed::Random => (
+            RandomState::new().build_hasher().finish() & ((1 << 53) - 1),
+            None,
+        ),
+        Seed::Fixed { seed, replay } => (seed, replay),
+    };
+    if let Some(id) = replay
+        && id >= w.traces
+    {
+        return Err(Stop::Unsupported(format!(
+            "--replay {id}: the run walks behaviors 0 to {}",
+            w.traces - 1
+        )));
+    }
+    let workers = options.workers;
+    Ok(WalkPlan {
+        kind: if w.generate {
+            WalkKind::Generate
+        } else {
+            WalkKind::Simulate
+        },
+        configured_traces: w.configured_traces.unwrap_or(w.traces as i64),
+        aril: w.aril,
+        options: SimOptions {
+            traces: w.traces,
+            depth: match w.depth {
+                Depth::Unlimited => i32::MAX as u64,
+                Depth::Steps(n) => u64::from(n),
+            },
+            seed: warpspec_abi::walk::behavior_seed(seed, w.aril),
+            startup_seed: seed,
+            replay,
+            refuse_draws: tlc && options.seed.is_some(),
+            file: w.file,
+            workers,
+            per_worker: Some(w.traces / u64::from(workers)),
+        },
+    })
 }
 
 fn execute(

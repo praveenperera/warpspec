@@ -1,14 +1,15 @@
 //! Expression frames belong to one diagnostic evaluation on one machine
 
 use std::cell::{Cell, RefCell};
-use warpspec_sema::hir::{Expr, ExprId, ExprKind};
+use std::collections::HashSet;
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId};
 
 use crate::{
     CheckError,
     error::{Fault, R, TlcError},
     eval::{Ctx, Machine, St},
     load::SpecLoc,
-    value::{Lazy, Value},
+    value::{Lazy, Origin, Value, tlc_prints},
 };
 
 /// A failure together with the frames active when it was raised
@@ -65,8 +66,9 @@ pub(crate) enum Thrown {
     /// An exception raised where it is, outside any value's source: the evaluator's own error,
     /// or an operation on a value TLC holds with no source
     Nested,
-    /// An operation on a value whose source the interpreter cannot tell: TLC raises it as a
-    /// `FingerprintException` only when its replay built that value
+    /// An operation on a value whose source the interpreter cannot tell, which TLC raises as a
+    /// `FingerprintException` only when its replay built that value, or one whose message
+    /// prints a value TLC fails to print, which raises that error in its place
     UnknownSource,
 }
 
@@ -127,8 +129,16 @@ pub(crate) struct CallStack {
     gone_on: RefCell<Option<GoneOn>>,
 }
 
+/// Whether `v` is a value TLC's call-stack tool never gives a source
+fn is_scalar(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+    )
+}
+
 /// Whether TLC can print the value without normalizing a set or materializing a lazy value
-pub(crate) fn formats_without_source(v: &Value) -> bool {
+fn formats_without_source(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(formats_without_source),
@@ -136,12 +146,31 @@ pub(crate) fn formats_without_source(v: &Value) -> bool {
         Value::Fun(kv, _) => kv
             .iter()
             .all(|(k, x)| formats_without_source(k) && formats_without_source(x)),
-        Value::Lazy(l) => matches!(
-            &**l,
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings
-        ),
+        Value::Lazy(l) => match &**l {
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
+            Lazy::Seq(s) => formats_without_source(s),
+            // a set enumeration of at most one member does zero comparisons in `normalize()`
+            Lazy::Unreduced(xs, _, Origin::Enum) if xs.len() <= 1 => {
+                xs.iter().all(formats_without_source)
+            }
+            _ => false,
+        },
         Value::LazyFun(_) => false,
     }
+}
+
+/// The sources of `permuted`, the state SYMMETRY puts in place of the `built` one a pass holds:
+/// `permute` makes a new value, with no source, of each it changes. One that is equal may still
+/// be new, as a set of permuted members is
+pub(crate) fn permuted_sources(built: &[Value], permuted: &[Value]) -> Vec<ValueSource> {
+    built
+        .iter()
+        .zip(permuted)
+        .map(|(old, new)| match old == new {
+            true => ValueSource::Unknown,
+            false => ValueSource::Unsourced,
+        })
+        .collect()
 }
 
 impl Machine<'_> {
@@ -227,23 +256,17 @@ impl Machine<'_> {
         result
     }
 
-    /// `fault` as an evaluation outside the call-stack tool ([`Self::fingerprinting`]) raises
-    /// it: only a value already built by Init can carry a source into the VIEW
-    pub(crate) fn unsourced(&self, fault: Fault) -> Fault {
-        if self
-            .calls
-            .failure
-            .borrow()
-            .as_ref()
-            .is_some_and(|f| matches!(f.diagnostic.stack, DiagnosticStack::State { .. }))
-        {
-            return fault;
-        }
+    /// `fault`, raised by `view` evaluated on state `t` outside the call-stack tool
+    /// ([`Self::fingerprinting`]). What the VIEW builds has no source, so an error is raised
+    /// where it is unless the VIEW reads a value the pass may have built, whose source the
+    /// failure held already names or leaves unknown
+    pub(crate) fn unsourced(&self, fault: Fault, view: &Expr, t: St<'_>) -> Fault {
         let fault = match fault {
             Fault::Sourced(why) => Fault::Eval(why),
             other => other,
         };
         if self.calls.pass.get() == Some(DiagnosticPass::Init)
+            && !self.reads_sourced(view, t, &mut HashSet::new())
             && let Ok(raised) = CheckError::raised(fault.clone())
         {
             self.freeze(raised, None);
@@ -251,14 +274,37 @@ impl Machine<'_> {
         fault
     }
 
+    /// Whether `e` may read a value holding a source from state `t` or from what an evaluation
+    /// before it left, such as a register
+    fn reads_sourced(&self, e: &Expr, t: St<'_>, seen: &mut HashSet<OpId>) -> bool {
+        let sourced = match &e.kind {
+            ExprKind::Var(v) | ExprKind::Primed(v) => match t {
+                St::None => false,
+                St::Full(t) => !is_scalar(&t[v.index()]),
+                St::Partial(t) => t[v.index()].as_ref().is_some_and(|v| !is_scalar(v)),
+            },
+            ExprKind::Builtin(b, _) => b.impure(),
+            ExprKind::Call(id, _) | ExprKind::OpRef(id) => {
+                seen.insert(*id) && self.reads_sourced(&self.prog.hir.ops[*id].body, t, seen)
+            }
+            _ => false,
+        };
+        if sourced {
+            return true;
+        }
+        let mut any = false;
+        e.each_child(&mut |c| any = any || self.reads_sourced(c, t, seen));
+        any
+    }
+
     /// How TLC raises the failure the diagnostic evaluation holds, none when it holds none
     pub(crate) fn thrown(&self) -> Option<Thrown> {
         self.calls.failure.borrow().as_ref().map(|f| {
             match (&f.diagnostic.stack, f.unknown_source) {
-                (DiagnosticStack::Fingerprint { .. } | DiagnosticStack::State { .. }, _) => {
+                (_, true) => Thrown::UnknownSource,
+                (DiagnosticStack::Fingerprint { .. } | DiagnosticStack::State { .. }, false) => {
                     Thrown::Fingerprint
                 }
-                (DiagnosticStack::Nested(_), true) => Thrown::UnknownSource,
                 (DiagnosticStack::Nested(_), false) => Thrown::Nested,
             }
         })
@@ -357,7 +403,12 @@ impl Machine<'_> {
         formatted: &[&Value],
     ) {
         if self.calls.pass.get().is_some() {
-            let unknown = source.is_none() && !formatted.iter().all(|v| formats_without_source(v));
+            let unknown = !formatted.iter().all(|v| {
+                formats_without_source(v)
+                    // an error printing a value inside one the pass built goes through that
+                    // source too, so only whether it prints matters
+                    || source.is_some() && tlc_prints(v, self.budget())
+            });
             self.calls
                 .failure
                 .replace(Some(self.capture(fault, source, unknown)));

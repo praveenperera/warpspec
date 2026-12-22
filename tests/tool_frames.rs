@@ -857,10 +857,14 @@ Show == PrintT("after")
 }
 
 fn fixture(dir: &Path, body: &str, cfg: &str) -> String {
+    module_fixture(dir, &format!("EXTENDS Naturals, TLC\n{body}"), cfg)
+}
+
+fn module_fixture(dir: &Path, body: &str, cfg: &str) -> String {
     let path = dir.join("Order");
     fs::write(
         path.with_extension("tla"),
-        format!("---- MODULE Order ----\nEXTENDS Naturals, TLC\n{body}\n====\n"),
+        format!("---- MODULE Order ----\n{body}\n====\n"),
     )
     .unwrap();
     fs::write(path.with_extension("cfg"), cfg).unwrap();
@@ -2069,8 +2073,19 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         ),
         ("R == [a |-> 1]", r#"R[{1, "a"}] = 1"#),
         ("T == <<1>>", r#"T[{1, "a"}] = 1"#),
+        ("", r#"<<1>>[{1, "a"}] = 1"#),
+        ("", r#"[a |-> 1][{1, "a"}] = 1"#),
+        ("", r#"<<1>>[SUBSET {1, "a"}] = 1"#),
+        ("", r#"[a |-> 1][SUBSET {1, "a"}] = 1"#),
         (r#"R == [a |-> {1, "a"}]"#, r#"R["b"] = 1"#),
         (r#"T == <<{1, "a"}>>"#, "T[2] = 1"),
+        // TLC raises the error of printing the receiver, not of the missing key, though the
+        // pass built the receiver
+        ("", r#"[a |-> {1, "a"}]["b"] = 1"#),
+        ("", r#"[a |-> UNION {1}]["b"] = 1"#),
+        ("", r#"[a |-> (UNION {1}) \cup {2}]["b"] = 1"#),
+        ("", r#"<<{1, "a"}>>[2] = 1"#),
+        ("R == [a |-> UNION {1}]", r#"R["b"] = 1"#),
     ] {
         let spec = initial_formatting_case(dir.path(), definitions, expr);
         let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
@@ -2083,6 +2098,271 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         assert_eq!(report["error"]["reason"], "unsupported", "{report}");
         for field in ["stats", "verdict", "trace", "violation"] {
             assert!(report[field].is_null(), "{expr}: {report}");
+        }
+    }
+}
+
+/// Checks that the failure on the first initial state of `spec` is placed by the message `stack`,
+/// with the generated, distinct and queued counts of `totals`, as TLC answers where it runs
+fn placed_failure(spec: &str, stack: &str, totals: (u64, u64, u64)) {
+    let (generated, distinct, queued) = totals;
+    let flags = ["-tool", "-workers", "1", "-fp", "0", spec];
+    let out = run(&[&["tlc"][..], &flags].concat());
+    let mut answers = vec![out];
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    if jar.is_file() {
+        let dir = tempfile::tempdir().unwrap();
+        answers.push(oracle_command(&jar, dir.path(), &flags).output().unwrap());
+    }
+    for out in answers {
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(75), "{text}");
+        let ids = events(&text);
+        let at = ids.iter().position(|&id| id == "2102:1");
+        let at = at.unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(ids[at + 1], stack, "{text}");
+        assert_totals(&text, generated, distinct, queued, 1);
+    }
+    let report = json_check(spec, 75);
+    assert_eq!(report["result"], "error", "{report}");
+    for (field, count) in [
+        ("generated", generated),
+        ("distinct", distinct),
+        ("queue", queued),
+    ] {
+        assert_eq!(report["stats"][field], count, "{field}: {report}");
+    }
+}
+
+/// A wrong-kind key formats only the key in TLC (`TupleValue.apply` and `RecordValue.apply`),
+/// never the receiver, so an unprintable member in the receiver does not prevent placing the
+/// error for either a built or an unsourced receiver, and valid accesses that leave the mixed
+/// set unused pass
+#[test]
+fn wrong_type_keys_do_not_format_the_receiver() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    for (definitions, expr) in [
+        ("", r#"<<{1, "a"}>>["a"] = 1"#),
+        ("", r#"[a |-> {1, "a"}][1] = 1"#),
+        (r#"T == <<{1, "a"}>>"#, r#"T["a"] = 1"#),
+        (r#"R == [a |-> {1, "a"}]"#, "R[1] = 1"),
+        ("", r#"<<{1, "a"}>>[<<1>>] = 1"#),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        placed_failure(&spec, "2147:1", (2, 1, 1));
+    }
+    for (definitions, expr) in [
+        ("T == <<SUBSET (1..30)>>", r#"T["a"] = 1"#),
+        ("R == [a |-> SUBSET (1..30)]", "R[1] = 1"),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        placed_failure(&spec, "2103:1", (1, 1, 1));
+    }
+    for view in [
+        r#"IF x.a = 0 THEN <<{1, "a"}>>["a"] ELSE x"#,
+        r#"IF x.a = 0 THEN [a |-> {1, "a"}][1] ELSE x"#,
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!(
+                "VARIABLE x\nInit == x \\in {{[a |-> 0], [a |-> 1]}}\nNext == UNCHANGED x\nV == {view}"
+            ),
+            "INIT Init NEXT Next VIEW V",
+        );
+        placed_failure(&spec, "2103:1", (1, 0, 0));
+    }
+    for (definitions, expr) in [
+        ("", r#"<<1, {1, "a"}>>[1] = 1"#),
+        ("", r#"[a |-> 1, b |-> {1, "a"}]["a"] = 1"#),
+        (r#"T == <<1, {1, "a"}>>"#, "T[1] = 1"),
+        (r#"R == [a |-> 1, b |-> {1, "a"}]"#, r#"R["a"] = 1"#),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{definitions} {expr}: {text}");
+        assert_totals(&text, 4, 2, 0, 1);
+        let report = json_check(&spec, 0);
+        assert_eq!(report["result"], "ok", "{definitions} {expr}: {report}");
+        assert_eq!(
+            (
+                &report["stats"]["generated"],
+                &report["stats"]["distinct"],
+                &report["stats"]["queue"],
+            ),
+            (&4.into(), &2.into(), &0.into()),
+            "{definitions} {expr}: {report}"
+        );
+        if jar.is_file() {
+            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+                .output()
+                .unwrap();
+            let expected = String::from_utf8(oracle.stdout).unwrap();
+            assert_eq!(oracle.status.code(), Some(0), "{expected}");
+            assert_totals(&expected, 4, 2, 0, 1);
+        }
+    }
+}
+
+/// A receiver the pass built raises through its source, which TLC's second pass goes past, so
+/// both initial states count where printing the receiver raises nothing of its own
+#[test]
+fn printable_receivers_the_pass_built_count_every_initial_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for set in [
+        "{2, 1}",
+        "SUBSET {1}",
+        "SUBSET (1..30)",
+        "[1..9 -> 1..9]",
+        "<<SUBSET {1}, Nat>>",
+        "Seq({1})",
+        r"Nat \cap Int",
+        r"(SUBSET {1}) \cup {{2}}",
+        r"{i \in SUBSET {1} : i # {}}",
+        r"Nat \ {1}",
+        r#"{i \in SUBSET {1} : i = "a"}"#,
+        r"[i \in SUBSET {1} |-> i]",
+    ] {
+        let body = format!(
+            "EXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x \\in {{0, 1}}\nNext == x' = x\nInv == [a |-> {set}][\"b\"] = 1"
+        );
+        let spec = module_fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv");
+        placed_failure(&spec, "2147:1", (2, 1, 1));
+    }
+}
+
+/// TLC prints set enumerations and unions via `normalize()` (`compareTo`) without
+/// fingerprinting their members, and falls back on lazy filters and lambda domains, so
+/// printable non-concrete values report TLC's exact stack and totals while unprintable
+/// combinations stop without an answer
+#[test]
+fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let spec_for = |defs: &str, inv: &str| {
+        let body = format!(
+            "EXTENDS Naturals, Integers, Sequences, TLC\nVARIABLE x\n{defs}\nInit == x \\in {{0, 1}}\nNext == UNCHANGED x\nInv == {inv}"
+        );
+        module_fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv")
+    };
+
+    // printable built-receiver cases: TLC reports frame 2147 after 2102 with 2/1/1
+    for inv in [
+        "<<1>>[{Nat}] = 1",
+        r#"[a |-> {Nat}]["b"] = 1"#,
+        "<<1>>[{1}] = 1",
+        "<<1>>[{Int}] = 1",
+        "<<1>>[{STRING}] = 1",
+        "<<1>>[{SUBSET Nat}] = 1",
+        "<<1>>[{Seq(Nat)}] = 1",
+        "<<1>>[{Nat, Int}] = 1",
+        "<<1>>[{Int, Nat}] = 1",
+        "<<1>>[{Nat, Nat}] = 1",
+        "<<1>>[{{Nat}, {Int}}] = 1",
+        "<<1>>[{SUBSET Nat, SUBSET Int}] = 1",
+        "<<1>>[UNION {{Nat}}] = 1",
+        "<<1>>[UNION (SUBSET {Nat})] = 1",
+        "<<1>>[UNION (SUBSET {Nat, Int})] = 1",
+        r#"[a |-> UNION (SUBSET {Nat})]["b"] = 1"#,
+        "<<1>>[SUBSET {Nat}] = 1",
+        "<<1>>[SUBSET {Nat, Int}] = 1",
+        r"<<1>>[{y \in Nat : y = 1}] = 1",
+        r"<<1>>[{y \in SUBSET Nat : TRUE}] = 1",
+        r"<<1>>[[y \in Nat \cup {Nat} |-> y]] = 1",
+    ] {
+        let spec = spec_for("", inv);
+        placed_failure(&spec, "2147:1", (2, 1, 1));
+        for backend in ["auto", "interp"] {
+            let out = command()
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(75), "{backend} {inv}: {text}");
+            let ids = events(&text);
+            let at = ids.iter().position(|&id| id == "2102:1").expect(&text);
+            assert_eq!(ids[at + 1], "2147:1", "{backend} {inv}: {text}");
+            assert_totals(&text, 2, 1, 1, 1);
+        }
+    }
+
+    // neighboring passing case: accessing the valid field succeeds on both interp and auto
+    let passing = spec_for("", r#"Nat \in [a |-> {Nat}]["a"]"#);
+    for backend in ["auto", "interp"] {
+        let out = command()
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &passing])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert_totals(&text, 4, 2, 0, 1);
+    }
+    if jar.is_file() {
+        let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &passing])
+            .output()
+            .unwrap();
+        let expected = String::from_utf8(oracle.stdout).unwrap();
+        assert_eq!(oracle.status.code(), Some(0), "{expected}");
+        assert_totals(&expected, 4, 2, 0, 1);
+    }
+
+    // unsourced single-element `{Nat}` prints without comparisons: frame 2103 with 1/1/1
+    for (defs, inv) in [
+        ("T == <<1>>", "T[{Nat}] = 1"),
+        ("R == [a |-> {Nat}]", r#"R["b"] = 1"#),
+        ("", "1 = {Nat}"),
+    ] {
+        let spec = spec_for(defs, inv);
+        placed_failure(&spec, "2103:1", (1, 1, 1));
+    }
+
+    // unprintable multi-element, nested, UNION, filter and lazy-function domain cases:
+    // TLC fails while printing the formatted value and replaces the original error, so
+    // WarpSpec stops without an answer on both interp and auto
+    for inv in [
+        "<<1>>[{Nat, 1}] = 1",
+        "<<1>>[{1, 2, Nat}] = 1",
+        "<<1>>[{{Nat}, {1}}] = 1",
+        r#"<<1>>[{{1, "a"}}] = 1"#,
+        r#"[a |-> {{1, "a"}}]["b"] = 1"#,
+        "<<1>>[UNION (SUBSET {Nat, 1})] = 1",
+        r#"<<1>>[UNION (SUBSET {{1, "a"}})] = 1"#,
+        r"<<1>>[UNION ((1..0) \cup {Nat})] = 1",
+        r#"[a |-> UNION ((1..0) \cup {Nat})]["b"] = 1"#,
+        "<<1>>[SUBSET {Nat, 1}] = 1",
+        r#"<<1>>[SUBSET {{1, "a"}}] = 1"#,
+        r#"<<1>>[{y \in SUBSET {1, "a"} : TRUE}] = 1"#,
+        r#"<<1>>[[y \in Nat \cup {1, "a"} |-> y]] = 1"#,
+        r#"[a |-> [y \in Nat \cup {1, "a"} |-> y]]["b"] = 1"#,
+    ] {
+        let spec = spec_for("", inv);
+        for backend in ["auto", "interp"] {
+            let out = command()
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{backend} {inv}: {text}");
+            assert!(
+                !text.contains("states generated"),
+                "{backend} {inv}: {text}"
+            );
+        }
+        let report = json_check(&spec, 1);
+        assert_eq!(report["result"], "stopped", "{inv}: {report}");
+        assert_eq!(report["error"]["reason"], "unsupported", "{inv}: {report}");
+        for field in ["stats", "verdict", "trace", "violation"] {
+            assert!(report[field].is_null(), "{inv}: {report}");
         }
     }
 }
@@ -2672,6 +2952,56 @@ fn an_initial_view_failure_is_traced_as_tlc_fingerprints_the_state() {
         "{text}"
     );
     assert_totals(&text, 1, 0, 0, 1);
+}
+
+/// Whether TLC's second pass counts the initial states after a VIEW's failure depends on
+/// whether the pass built the value the failure is on, so a VIEW that reads one either names
+/// its source or stops without an answer
+#[test]
+fn an_initial_view_failure_counts_the_states_after_it_by_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = |y: &str, view: &str| {
+        format!(
+            "VARIABLES x, y\nInit == y = {y} /\\ x \\in {{0, 1}}\nNext == UNCHANGED <<x, y>>\nV == {view}"
+        )
+    };
+    let cfg = "INIT Init NEXT Next VIEW V";
+    let symmetric = |first: &str, second: &str| {
+        format!(
+            "CONSTANTS a, b\nVARIABLE y\nS == Permutations({{a, b}})\nInit == y = <<{first}>> \\/ y = <<{second}>>\nNext == UNCHANGED y\nV == y[2]"
+        )
+    };
+    let symmetry = "INIT Init NEXT Next VIEW V SYMMETRY S CONSTANTS a = a b = b";
+    for (body, cfg, stack, generated) in [
+        (body("<<1>>", "y[2]"), cfg, "2147:1", 2),
+        // the VIEW builds the tuple it applies, whatever it holds
+        (body("<<1>>", "<<x, y>>[3]"), cfg, "2103:1", 1),
+        // a number never has a source, and the VIEW reads no other value
+        (body("<<1>>", "x.foo"), cfg, "2103:1", 1),
+        (body("<<1>>", "UNION {x}"), cfg, "2103:1", 1),
+        (body("<<1>>", "1 = y"), cfg, "2103:1", 1),
+        // the first state is its own least permutation, and TLC makes a new one of the second
+        (symmetric("a", "b"), symmetry, "2147:1", 2),
+        (symmetric("b", "a"), symmetry, "2103:1", 1),
+    ] {
+        let spec = fixture(dir.path(), &body, cfg);
+        placed_failure(&spec, stack, (generated, 0, 0));
+    }
+    for body in [
+        body("[a |-> <<1>>]", "y.a[2]"),
+        body("<<1>>", "y = 1"),
+        body("<<1>>", "{y, 1}"),
+        // a register keeps the source of the value Init wrote
+        body(r"0 /\ TLCSet(1, <<1>>)", "TLCGet(1)[2]"),
+    ] {
+        let spec = fixture(dir.path(), &body, cfg);
+        let report = json_check(&spec, 1);
+        assert_eq!(report["result"], "stopped", "{body}: {report}");
+        assert_eq!(report["error"]["reason"], "unsupported", "{body}: {report}");
+        for field in ["stats", "verdict", "trace", "violation"] {
+            assert!(report[field].is_null(), "{body}: {report}");
+        }
+    }
 }
 
 #[test]

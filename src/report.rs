@@ -131,7 +131,15 @@ impl Output {
     }
     /// Stops a check whose warpspec could not be pinned against an upgrade
     pub(crate) fn replaced(self, e: &crate::install::PinError) -> ExitCode {
-        stop::pin(&self, e)
+        self.misused(&e.message(), e.hint())
+    }
+    /// Stops a check that cannot begin as it was asked for, with a way around it
+    pub(crate) fn misused(self, message: &str, hint: Option<&str>) -> ExitCode {
+        stop::unstarted(&self, message, hint)
+    }
+    /// What startup found, for a run whose backend never got to answer the check it settled
+    pub(crate) fn settled_message(&self, startup: &warpspec_interp::StartupReport) -> String {
+        answer::settled_message(&startup.verdict, self.check_mode())
     }
     pub(crate) fn new(r: &Request) -> Self {
         let (json, quiet) = match r.effects.output {

@@ -56,7 +56,7 @@
       "items": {
         "$ref": "#/$defs/blocker"
       },
-      "description": "Every reason the spec or the flags keep the check off the GPU, in the order a check meets them"
+      "description": "Every reason the spec or the flags keep the check off the GPU, those of the flags and settings first, then those of the cfg and the spec"
     },
     "device": {
       "type": "object",

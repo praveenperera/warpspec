@@ -227,42 +227,61 @@ fn runner_counts(v: &Value) -> (u64, u64, u64) {
     )
 }
 
+/// An empty directory under the target directory for the spill files of one check
+fn spill_dir(name: &str) -> PathBuf {
+    let dir = target().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("spill dir");
+    dir
+}
+
 #[test]
 fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
     // the wrapped state breaks Inv, but its orbit's representative is Init's state, which a
     // run already holds once the search has spilled, so TLC never checks it
-    let spec = "tests/specs/SymWrap.tla";
-    let (ok, fixed) = runner_bfs(spec, &["--threads", "4", "--slots", "1024"]);
-    assert!(ok, "{fixed}");
-    assert_eq!(runner_counts(&fixed), (41, 42, 41));
-    let mut spilled = 0;
-    for ram in ["256", "1K", "4K"] {
-        let dir = target().join("symwrap-spill").join(ram);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("spill dir");
-        let (ok, v) = runner_bfs(
-            spec,
-            &[
+    for backend in ["jit", "rustc"] {
+        for threads in ["1", "4"] {
+            let base = [
+                "check",
+                "tests/specs/SymWrap.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
                 "--threads",
-                "4",
-                "--auto-start",
-                "16",
-                "--auto-ram",
-                ram,
-                "--auto-spill-dir",
-                dir.to_str().expect("utf-8"),
-            ],
-        );
-        assert!(ok, "--auto-ram {ram}: {v}");
-        assert_eq!(runner_counts(&v), (41, 42, 41), "--auto-ram {ram}");
-        spilled += usize::from(v["extra"]["auto"]["spilled"] == true);
-        assert_eq!(
-            std::fs::read_dir(&dir).expect("spill dir").count(),
-            0,
-            "--auto-ram {ram}"
-        );
+                threads,
+                "--json",
+            ];
+            let passes = |extra: &[&str], tmp: &Path| {
+                let out = warpspec(&[&base[..], extra].concat())
+                    .env("TMPDIR", tmp)
+                    .output()
+                    .expect("run warpspec");
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{backend} {extra:?}: {v}");
+                assert_eq!(v["cpu_backend"], backend, "{v}");
+                assert_eq!(counts(&v), (41, 42, 41), "{backend} {extra:?}: {v}");
+                v
+            };
+            // --auto-ram spills into the temporary directory
+            let dir = spill_dir(&format!("symwrap-spill-{backend}-{threads}"));
+            passes(&["--slots", "1024"], &dir);
+            let mut spilled = 0;
+            for ram in ["256", "1K", "4K"] {
+                let v = passes(&["--auto-ram", ram], &dir);
+                let index = &v["runner"]["index"];
+                if index["kind"] == "spill" {
+                    assert!(index["flushes"].as_u64().expect("flushes") > 0, "{v}");
+                    spilled += 1;
+                }
+                assert_eq!(
+                    std::fs::read_dir(&dir).expect("spill dir").count(),
+                    0,
+                    "{backend} --auto-ram {ram}"
+                );
+            }
+            assert!(spilled > 0, "no budget spilled");
+        }
     }
-    assert!(spilled > 0, "no budget spilled");
 }
 
 /// 80,000 initial states share one VIEW and no temporal PROPERTY reads them again, so the
@@ -773,79 +792,107 @@ fn a_search_that_spills_among_inits_states_stops_on_inits_later_error() {
 #[test]
 fn symmetry_keeps_inits_first_state_of_an_orbit_on_any_thread_count() {
     // Init lists x = a first in each orbit, and only x = b has a second successor
-    let spec = "tests/specs/SymInitWide.tla";
-    for threads in ["1", "8"] {
-        for table in [&[][..], &["--slots", "4096"][..]] {
-            let mut args = vec!["--threads", threads];
-            args.extend_from_slice(table);
-            let (ok, v) = runner_bfs(spec, &args);
-            assert!(ok, "{args:?}: {v}");
-            assert_eq!(runner_counts(&v), (600, 1800, 1), "{args:?}");
+    for backend in ["jit", "rustc"] {
+        for threads in ["1", "8"] {
+            for table in [&[][..], &["--slots", "4096"][..]] {
+                let mut args = vec![
+                    "check",
+                    "tests/specs/SymInitWide.tla",
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--threads",
+                    threads,
+                    "--json",
+                ];
+                args.extend_from_slice(table);
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{args:?}: {v}");
+                assert_eq!(v["cpu_backend"], backend, "{args:?}: {v}");
+                assert_eq!(counts(&v), (600, 1800, 1), "{args:?}: {v}");
+            }
         }
     }
 }
 
 #[test]
 fn a_full_level_table_checks_only_new_successors() {
-    // the level table holds one of the state's two successors, the copy of Init's state
-    // that breaks Inv, and a visited state stands for it, so the run stops on the full
-    // table alone
-    let spec = "tests/specs/SymFan.tla";
-    let dir = target().join("symfan-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("spill dir");
-    let spill = |slots| {
-        let mut args = vec![
-            "--threads",
-            "2",
-            "--compact",
-            "16",
-            "--slots",
-            slots,
-            "--spill",
-        ];
-        args.extend([dir.to_str().expect("utf-8"), "--spill-ram", "0"]);
-        args
-    };
-    let (ok, v) = runner_bfs(spec, &spill("64"));
-    assert!(ok, "{v}");
-    assert_eq!(runner_counts(&v), (7, 9, 7));
-    let out = runner_bfs_output(spec, &spill("1"));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("checker error: table full"), "{stderr}");
-    assert!(!stderr.contains("Inv"), "{stderr}");
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+    // a level table of one slot holds one of the last state's two successors: the other is the
+    // copy of Init's state that breaks Inv, and a visited state stands for it, so the copy takes
+    // no room and is never checked
+    let dir = spill_dir("symfan-spill");
+    for backend in ["jit", "rustc"] {
+        for slots in ["64", "1"] {
+            let out = run(&[
+                "check",
+                "tests/specs/SymFan.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "2",
+                "--compact",
+                "16",
+                "--slots",
+                slots,
+                "--spill",
+                dir.to_str().expect("utf-8"),
+                "--spill-ram",
+                "0",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {slots}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{v}");
+            assert_eq!(counts(&v), (7, 9, 7), "{backend} {slots}: {v}");
+            assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+        }
+    }
 }
 
 #[test]
 fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
-    // depth 1 breaks Second first and then reaches more states than a batch, the last a
+    // depth 1 breaks Second first and then reaches more states than its table holds, the last a
     // SYMMETRY copy of one far back that breaks First; TLC drops the copy and reports Second
-    let dir = target().join("withheldcopy-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("spill dir");
-    let out = run(&[
-        "check",
-        "tests/specs/WithheldCopy.tla",
-        "--cpu",
-        "--threads",
-        "1",
-        "--skip-liveness",
-        "--compact",
-        "16",
-        "--slots",
-        "1024",
-        "--spill",
-        dir.to_str().expect("utf-8"),
-        "--spill-ram",
-        "0",
-        "--json",
-    ]);
-    let v = json(&out);
-    assert_eq!(v["violation"]["property"], "Second", "{v}");
-    assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{v}");
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+    let dir = spill_dir("withheldcopy-spill");
+    for backend in ["jit", "rustc"] {
+        for threads in ["1", "4"] {
+            let out = run(&[
+                "check",
+                "tests/specs/WithheldCopy.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                threads,
+                "--skip-liveness",
+                "--compact",
+                "16",
+                "--slots",
+                "2048",
+                "--spill",
+                dir.to_str().expect("utf-8"),
+                "--spill-ram",
+                "0",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{v}");
+            assert_eq!(v["cpu_backend"], backend, "{v}");
+            assert_eq!(v["violation"]["property"], "Second", "{v}");
+            assert_eq!(counts(&v), (1101, 1101, 2), "{v}");
+            let trace: Vec<&Value> = v["trace"]
+                .as_array()
+                .expect("a trace")
+                .iter()
+                .map(|s| &s["vars"])
+                .collect();
+            let want = |j| serde_json::json!({"x": "a", "p": 1, "j": j});
+            assert_eq!(trace, [&want(0), &want(1)], "{v}");
+            assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+        }
+    }
 }
 
 #[test]
@@ -953,27 +1000,42 @@ const GPU_TIGHTER: &[&str] = &["--slots", "2"];
 /// The compact set and the spill tier forget which member of an orbit they hold, so a search
 /// over them checks a successor's invariants only once they have dropped the states they hold:
 /// SymWrap's last state is a SYMMETRY copy of Init's that breaks Inv, which TLC never checks.
-/// Under SymWrapSpill the compact set has flushed Init's orbit to a file run by then, which
-/// the spill tier reads back. A new orbit that breaks an invariant still fails (SymAsymBad),
-/// and so does one state whose successors overflow the bounded buffers, on the ones it kept
-/// rather than on the full buffer (WideViol), which without the invariant the same flags fill
-/// (WideViolTypeOK). Under a SYMMETRY a full buffer that dropped a successor stops the search
-/// on the full buffer, since a later copy of it is no new orbit, never on an invariant the
-/// copy breaks (OverflowOrbit). The exact search, and the compact and spill searches on the CPU and the
-/// GPU (Metal, or CUDA's direct PTX and NVRTC where a device runs it), all give TLC's verdict.
-/// With Metal the test is `metal::`'s, which macOS CI runs when the runner has a GPU
-#[cfg(not(all(target_os = "macos", feature = "metal")))]
+/// Under SymWrapSpill Init's orbit is in a file run by then, which the spill tier reads back.
+/// A new orbit that breaks an invariant still fails (SymAsymBad), and so does one state whose
+/// successors overflow the bounded buffers, on the ones it kept rather than on the full buffer
+/// (WideViol), which without the invariant the same flags fill (WideViolTypeOK). Under a
+/// SYMMETRY a full buffer that dropped a successor stops the search on the full buffer, since
+/// a later copy of it is no new orbit, never on an invariant the copy breaks (OverflowOrbit).
+/// The exact, compact and spill searches all give TLC's verdict
 #[test]
 fn compact_and_spill_check_invariants_only_on_new_orbits() {
-    orbit_checks();
+    cpu_orbit_checks("jit");
 }
 
-/// The body of `compact_and_spill_check_invariants_only_on_new_orbits`
-fn orbit_checks() {
-    let dir = target().join("compact-sym-defer");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("spill dir");
-    let spill = dir.to_str().expect("utf-8");
+/// `compact_and_spill_check_invariants_only_on_new_orbits` on the rustc runner
+#[test]
+fn compact_and_spill_check_invariants_only_on_new_orbits_with_rustc() {
+    cpu_orbit_checks("rustc");
+}
+
+/// `compact_and_spill_check_invariants_only_on_new_orbits` on CUDA's direct PTX and NVRTC,
+/// where a device runs them. Metal's is in `metal::`
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[test]
+fn compact_and_spill_on_cuda_check_invariants_only_on_new_orbits() {
+    gpu_orbit_checks();
+}
+
+/// Buckets enough for the 601 states of SymWrapSpill
+const ORBIT_COMPACT: &[&str] = &["--compact", "128"];
+
+/// Too few of them, spilling into `dir` with no memory for the runs
+fn orbit_spill(dir: &Path) -> Vec<&str> {
+    let dir = dir.to_str().expect("utf-8");
+    vec!["--compact", "64", "--spill", dir, "--spill-ram", "0"]
+}
+
+fn orbit_cases() -> [OrbitCase; 6] {
     let case = |spec, cfg, (cpu, gpu), exact, compact| OrbitCase {
         spec,
         cfg,
@@ -985,7 +1047,7 @@ fn orbit_checks() {
     let open: (&[&str], &[&str]) = (&[], &[]);
     let tight = (CPU_TIGHT, GPU_TIGHT);
     let tighter = (CPU_TIGHTER, GPU_TIGHTER);
-    let cases = [
+    [
         case(
             "tests/specs/SymWrap.tla",
             "tests/specs/SymWrap.cfg",
@@ -997,8 +1059,8 @@ fn orbit_checks() {
             "tests/specs/SymWrap.tla",
             "tests/specs/SymWrapSpill.cfg",
             open,
-            Verdict::Passes((501, 502, 501)),
-            Verdict::Passes((501, 502, 501)),
+            Verdict::Passes((601, 602, 601)),
+            Verdict::Passes((601, 602, 601)),
         ),
         case(
             "tests/specs/SymAsymBad.tla",
@@ -1028,55 +1090,71 @@ fn orbit_checks() {
             Verdict::Passes((5, 6, 2)),
             Verdict::Overflows,
         ),
-    ];
-    let compact: &[&str] = &["--compact", "64"];
-    let spilled: &[&str] = &["--compact", "64", "--spill", spill, "--spill-ram", "0"];
-    let verdict = |what: &str, out: &Output, want: Verdict| {
-        let v = json(out);
-        match want {
-            Verdict::Passes(c) => {
-                assert_eq!(out.status.code(), Some(0), "{what}: {v}");
-                assert_eq!(counts(&v), c, "{what}: {v}");
-            }
-            Verdict::Fails(inv) => {
-                assert_eq!(out.status.code(), Some(12), "{what}: {v}");
-                assert_eq!(v["violation"]["property"], inv, "{what}: {v}");
-            }
-            Verdict::Overflows => {
-                assert_eq!(v["result"], "stopped", "{what}: {v}");
-                assert_eq!(v["error"]["kind"], "capacity", "{what}: {v}");
-            }
-        }
-        v
-    };
-    // SymWrapSpill's wrapped state is dropped by a read of the file run that holds Init's
-    // orbit, not by the hot tier
-    let read_back = |what: &str, c: &OrbitCase, v: &Value| {
-        if c.cfg.ends_with("SymWrapSpill.cfg") {
-            let s = &v["runner"]["extra"]["spill"];
-            assert!(
-                s["file_runs"].as_u64().expect("file runs") > 0,
-                "{what}: {v}"
-            );
-            assert!(
-                s["found_in_runs"].as_u64().expect("found in runs") > 0,
-                "{what}: {v}"
-            );
-        }
-    };
+    ]
+}
 
-    for c in &cases {
-        let out = run(&["check", c.spec, c.cfg, "--cpu", "--json"]);
-        verdict(&format!("{} exact", c.cfg), &out, c.exact);
-        let mut args = vec!["check", c.spec, c.cfg, "--cpu", "--json"];
-        args.extend(c.cpu);
-        args.extend(spilled);
-        let what = format!("{args:?}");
-        let v = verdict(&what, &run(&args), c.compact);
-        read_back(&what, c, &v);
+/// Asserts that the check `what` names ended as `want`, and returns its report
+fn assert_orbit(what: &str, out: &Output, want: Verdict) -> Value {
+    let v = json(out);
+    match want {
+        Verdict::Passes(c) => {
+            assert_eq!(out.status.code(), Some(0), "{what}: {v}");
+            assert_eq!(counts(&v), c, "{what}: {v}");
+        }
+        Verdict::Fails(inv) => {
+            assert_eq!(out.status.code(), Some(12), "{what}: {v}");
+            assert_eq!(v["violation"]["property"], inv, "{what}: {v}");
+        }
+        Verdict::Overflows => {
+            assert_eq!(out.status.code(), Some(1), "{what}: {v}");
+            assert_eq!(v["result"], "stopped", "{what}: {v}");
+            assert_eq!(v["error"]["kind"], "capacity", "{what}: {v}");
+        }
     }
+    v
+}
 
-    // the GPU backends this machine runs: Metal, or CUDA's direct PTX and NVRTC
+fn cpu_orbit_checks(backend: &str) {
+    let dir = spill_dir(&format!("compact-sym-defer-{backend}"));
+    let spilled = orbit_spill(&dir);
+    for c in &orbit_cases() {
+        // the compiler proves no bound on SymWrapSpill's counter, so --int-bits gives its width
+        let base = [
+            "check",
+            c.spec,
+            c.cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--int-bits",
+            "16",
+            "--json",
+        ];
+        let check = |extra: &[&str], want| {
+            let args = [&base[..], extra].concat();
+            let v = assert_orbit(&format!("{args:?}"), &run(&args), want);
+            assert_eq!(v["cpu_backend"], backend, "{args:?}: {v}");
+            v
+        };
+        check(&[], c.exact);
+        check(&[c.cpu, ORBIT_COMPACT].concat(), c.compact);
+        let v = check(&[c.cpu, &spilled].concat(), c.compact);
+        // Init's orbit left memory with the first 512 states, so a file run drops the
+        // wrapped state
+        if c.cfg.ends_with("SymWrapSpill.cfg") {
+            let index = &v["runner"]["index"];
+            assert_eq!(index["kind"], "spill", "{v}");
+            assert!(index["file_runs"].as_u64().expect("file runs") > 0, "{v}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+    }
+}
+
+/// The compact and spill searches of `orbit_cases` on each GPU backend this machine runs:
+/// Metal, or CUDA's direct PTX and NVRTC
+fn gpu_orbit_checks() {
+    let dir = spill_dir("compact-sym-defer-gpu");
+    let spilled = orbit_spill(&dir);
     #[cfg(all(target_os = "macos", feature = "metal"))]
     let backends: Vec<Option<&str>> = vec![None];
     #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -1088,9 +1166,10 @@ fn orbit_checks() {
         }
     };
     for backend in backends {
-        for c in &cases {
-            for store in [compact, spilled] {
+        for c in &orbit_cases() {
+            for store in [ORBIT_COMPACT, &spilled] {
                 let mut args = vec!["check", c.spec, c.cfg, "--gpu", "--no-trace", "--json"];
+                args.extend(["--int-bits", "16"]);
                 args.extend(c.gpu);
                 args.extend(store);
                 let mut cmd = warpspec(&args);
@@ -1103,10 +1182,13 @@ fn orbit_checks() {
                     eprintln!("skipped: no GPU runs the search here: {v}");
                     return;
                 }
-                let what = format!("{backend:?} {args:?}");
-                let v = verdict(&what, &out, c.compact);
-                if store == spilled {
-                    read_back(&what, c, &v);
+                let v = assert_orbit(&format!("{backend:?} {args:?}"), &out, c.compact);
+                // a read of the file run that holds Init's orbit drops the wrapped state, not
+                // the hot tier
+                if store == spilled && c.cfg.ends_with("SymWrapSpill.cfg") {
+                    let s = &v["runner"]["extra"]["spill"];
+                    assert!(s["file_runs"].as_u64().expect("file runs") > 0, "{v}");
+                    assert!(s["found_in_runs"].as_u64().expect("found") > 0, "{v}");
                 }
                 #[cfg(all(target_os = "macos", feature = "metal"))]
                 assert_eq!(v["backend"], "metal", "{v}");
@@ -1117,6 +1199,7 @@ fn orbit_checks() {
     }
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
+
 #[cfg(unix)]
 #[test]
 fn a_level_that_already_failed_writes_no_spill_file() {
@@ -5476,7 +5559,7 @@ State 6: <Send>
     /// `compact_and_spill_check_invariants_only_on_new_orbits` on Metal
     #[test]
     fn compact_and_spill_on_metal_check_invariants_only_on_new_orbits() {
-        orbit_checks();
+        gpu_orbit_checks();
     }
 
     /// A state of the level past a full frontier still has its invariants checked, and the

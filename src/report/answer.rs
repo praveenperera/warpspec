@@ -616,6 +616,18 @@ fn check_name(kind: CheckKind) -> &'static str {
     }
 }
 
+/// What a check that startup settled would report, for a run that has no answer of its own to give
+pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
+    match verdict {
+        Verdict::PropertyViolated { property, .. } | Verdict::LivenessViolated { property, .. } => {
+            format!("property {property} is violated")
+        }
+        _ => match outcome(verdict, mode, None) {
+            VerdictOutcome::Answered { message, .. } | VerdictOutcome::Stopped(message) => message,
+        },
+    }
+}
+
 impl Answer {
     fn resolve(&self, output: &Output) -> Result<Resolved<'_>, String> {
         let (mut code, mut result, message) =

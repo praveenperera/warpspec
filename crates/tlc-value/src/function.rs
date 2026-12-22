@@ -489,6 +489,18 @@ impl Budget<'_> {
     }
 }
 
+/// Why `TupleValue.apply` or `RecordValue.apply` rejected a lookup, which determines which
+/// value TLC formats in the error message
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectMiss {
+    /// The key had the wrong kind (a non-integer for a tuple or a non-string for a record):
+    /// TLC formats only the key, never the receiver
+    WrongKeyKind,
+    /// The key had the right kind (an integer for a tuple or a string for a record) but was
+    /// outside the domain: TLC formats the receiver and prints the scalar key directly
+    OutOfDomain,
+}
+
 impl Value {
     /// The receiver class and domain evidence of a materialized function, None otherwise
     pub fn fcn_spec(&self) -> Option<FcnSpec> {
@@ -617,32 +629,38 @@ impl Value {
 
     /// `f[k]` as TLC evaluates it, its error outside the domain included
     pub fn select(&self, k: &Value, b: Budget<'_>) -> R<Value> {
-        self.select_placing_miss(k, b, Fault::eval)
+        self.select_placing_miss(k, b, |_, reason| Fault::eval(reason))
     }
 
-    /// `f[k]` as [`Value::select`] gives it, with `miss` turning the message for a key of the
-    /// wrong kind for, or outside the domain of, a tuple or a record into its fault, so a
-    /// diagnostic evaluator can attach the receiver's source: `TupleValue` and `RecordValue`
-    /// raise these themselves
+    /// `f[k]` as [`Value::select`] gives it, with `miss` turning the classification and message
+    /// for a key of the wrong kind for, or outside the domain of, a tuple or a record into its
+    /// fault, so a diagnostic evaluator can attach the receiver's source and check only the
+    /// value TLC formats: `TupleValue` and `RecordValue` raise these themselves
     pub fn select_placing_miss(
         &self,
         k: &Value,
         b: Budget<'_>,
-        miss: impl FnOnce(String) -> Fault,
+        miss: impl FnOnce(SelectMiss, String) -> Fault,
     ) -> R<Value> {
         if let Some(message) = self.receiver_kind_error(k) {
-            return Err(miss(message));
+            return Err(miss(SelectMiss::WrongKeyKind, message));
         }
         match self.apply(k, b).map_err(|e| self.select_fault(k, e))? {
             Some(v) => Ok(v),
             None => match (self.runtime_class(), k) {
-                (RuntimeClass::Tuple, Value::Int(_)) => Err(miss(format!(
-                    "Attempted to access index {k} of tuple\n{self}\nwhich is out of bounds."
-                ))),
-                (RuntimeClass::Record, Value::Str(field)) => Err(miss(format!(
-                    "Attempted to access nonexistent field '{}' of record\n{self}",
-                    field.as_str()
-                ))),
+                (RuntimeClass::Tuple, Value::Int(_)) => Err(miss(
+                    SelectMiss::OutOfDomain,
+                    format!(
+                        "Attempted to access index {k} of tuple\n{self}\nwhich is out of bounds."
+                    ),
+                )),
+                (RuntimeClass::Record, Value::Str(field)) => Err(miss(
+                    SelectMiss::OutOfDomain,
+                    format!(
+                        "Attempted to access nonexistent field '{}' of record\n{self}",
+                        field.as_str()
+                    ),
+                )),
                 _ => Err(self.select_fault(
                     k,
                     Fault::eval(format!(

@@ -13,7 +13,7 @@ use warpspec_sema::evaluation::{Constructor, DefinitionSlot, FunctionTarget};
 use warpspec_sema::plan::Destination;
 use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 use warpspec_tlc_value::order::OrderStamp;
-use warpspec_tlc_value::{FcnKind, RuntimeClass};
+use warpspec_tlc_value::{FcnKind, RuntimeClass, SelectMiss};
 
 use crate::check::MemoryLimit;
 use crate::diagnostic::ValueSource;
@@ -3758,19 +3758,23 @@ impl<'p> Machine<'p> {
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
                 return fv
-                    .select_placing_miss(&k, self.budget(), |reason| {
+                    .select_placing_miss(&k, self.budget(), |miss, reason| {
+                        // TLC's `TupleValue.apply` and `RecordValue.apply` format only the key
+                        // on a wrong-kind key, and only the receiver on a missing index or field
+                        let formatted: &[&Value] = match miss {
+                            SelectMiss::WrongKeyKind => &[&k],
+                            SelectMiss::OutOfDomain => &[&fv],
+                        };
                         match source {
-                            // formatting a nested value can fail before the receiver raises
-                            ValueSource::Built(_)
-                                if !crate::diagnostic::formats_without_source(&fv) => {}
-                            ValueSource::Built(at) => self.freeze(
+                            ValueSource::Built(at) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
                                 Some(at),
+                                formatted,
                             ),
                             ValueSource::Unsourced => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
                                 None,
-                                &[&fv, &k],
+                                formatted,
                             ),
                             // only tuple and record misses reach this callback; the expression
                             // frame keeps their source unknown unless we can place it above

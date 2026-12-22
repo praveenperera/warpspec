@@ -17,6 +17,7 @@ use warpspec_tlc_value::order::{self, Settled};
 
 use crate::action::Succ;
 use crate::check::{check_view_symmetry_order, min_orbit};
+use crate::diagnostic::permuted_sources;
 use crate::error::R;
 use crate::eval::{Ctx, Machine, St};
 use crate::list::List;
@@ -157,7 +158,11 @@ pub(crate) fn state_key<'p>(
         } else {
             None
         };
-        let key = view_key(m, view, St::Full(&orbit.state));
+        let evaluate = || view_key(m, view, St::Full(&orbit.state));
+        let key = match orbit.changed && m.in_diagnostic() {
+            true => m.checking_built(permuted_sources(&built, &orbit.state), evaluate),
+            false => evaluate(),
+        };
         if let Some(prev) = saved_trace {
             *m.trace_prefix.borrow_mut() = prev;
         }
@@ -201,11 +206,11 @@ pub(crate) fn settle_counterexample(rec: Value, budget: Budget<'_>) -> R<Value> 
 }
 
 /// State `t`'s VIEW as TLC fingerprints it. `TLCStateMut.fingerPrint` always evaluates it
-/// with the plain tool, in a diagnostic pass too, so nothing the VIEW builds has a source and
-/// an error keeps the class its operation raised it with
+/// with the plain tool, in a diagnostic pass too, so nothing the VIEW builds has a source, while
+/// a value the pass built and the VIEW reads keeps its own
 fn view_key<'p>(m: &Machine<'p>, view: &'p Expr, t: St<'_>) -> R<Settled> {
     m.fingerprinting(|| fingerprint(m.eval(view, &None, &Ctx::succ(None, t))?, m.budget()))
-        .map_err(|f| m.unsourced(f))
+        .map_err(|f| m.unsourced(f, view, t))
 }
 
 /// The VIEW's value as TLC fingerprints it

@@ -672,3 +672,137 @@ pub enum ExceptComponent {
     /// `[a, b]`
     Index(Vec<Expr>),
 }
+
+impl Expr {
+    /// Calls `f` on this expression and every expression inside it, LET definitions included,
+    /// in no promised order
+    pub fn each(&self, f: &mut dyn FnMut(&Expr)) {
+        f(self);
+        self.kind.each_child(&mut |e| e.each(f));
+    }
+}
+
+impl Def {
+    /// Calls `f` on every expression the definition is written with
+    pub fn each_expr(&self, f: &mut dyn FnMut(&Expr)) {
+        self.each_child(&mut |e| e.each(f));
+    }
+
+    fn each_child(&self, f: &mut dyn FnMut(&Expr)) {
+        match &self.kind {
+            DefKind::Op { params: _, body } => f(body),
+            DefKind::Fcn { bounds, body } => {
+                bounds.iter().for_each(|b| f(&b.set));
+                f(body);
+            }
+            DefKind::Instance {
+                params: _,
+                instance,
+            } => instance.substs.iter().for_each(|s| s.value.each_child(f)),
+        }
+    }
+}
+
+impl OpOrExpr {
+    fn each_child(&self, f: &mut dyn FnMut(&Expr)) {
+        match self {
+            Self::Expr(e) => f(e),
+            Self::Op(_) => {}
+            Self::Lambda(l) => f(&l.body),
+        }
+    }
+}
+
+impl ExprKind {
+    /// Calls `f` on each direct subexpression
+    fn each_child(&self, f: &mut dyn FnMut(&Expr)) {
+        match self {
+            Self::Number(_) | Self::Decimal(..) | Self::Str(_) => {}
+            Self::Name(id) => id
+                .path
+                .iter()
+                .filter_map(|p| p.args.as_ref())
+                .flat_map(|a| &a.items)
+                .for_each(|a| a.each_child(f)),
+            Self::Prefix(_, a)
+            | Self::Postfix(_, a)
+            | Self::Select(a, _)
+            | Self::Paren(a)
+            | Self::UnboundQuant { body: a, .. }
+            | Self::TemporalQuant { body: a, .. }
+            | Self::Label { body: a, .. } => f(a),
+            Self::Infix(_, a, b)
+            | Self::SetOfFcns(a, b)
+            | Self::Action {
+                action: a, sub: b, ..
+            } => {
+                f(a);
+                f(b);
+            }
+            Self::Times(xs)
+            | Self::SetEnum(xs)
+            | Self::Tuple(xs)
+            | Self::BareBracket { args: xs, .. }
+            | Self::Conj(xs)
+            | Self::Disj(xs) => xs.iter().for_each(f),
+            Self::FcnAppl(g, xs) => {
+                f(g);
+                xs.iter().for_each(f);
+            }
+            Self::SubsetOf(b, body) => {
+                f(&b.set);
+                f(body);
+            }
+            Self::SetOfAll(body, bs) | Self::FcnConst(bs, body) => {
+                bs.iter().for_each(|b| f(&b.set));
+                f(body);
+            }
+            Self::Quant { bounds, body, .. } => {
+                bounds.iter().for_each(|b| f(&b.set));
+                f(body);
+            }
+            Self::Record(fs) | Self::RecordSet(fs) => fs.iter().for_each(|(_, e)| f(e)),
+            Self::Except(g, specs) => {
+                f(g);
+                for s in specs {
+                    for c in &s.path {
+                        match c {
+                            ExceptComponent::Field(_) => {}
+                            ExceptComponent::Index(xs) => xs.iter().for_each(&mut *f),
+                        }
+                    }
+                    f(&s.value);
+                }
+            }
+            Self::Fairness { sub, action, .. } => {
+                f(sub);
+                action.each_child(f);
+            }
+            Self::If(c, a, b) => {
+                f(c);
+                f(a);
+                f(b);
+            }
+            Self::Case { arms, other } => {
+                for (p, e) in arms {
+                    f(p);
+                    f(e);
+                }
+                other.iter().for_each(|e| f(e));
+            }
+            Self::Let(items, body) => {
+                for item in items {
+                    match item {
+                        LetItem::Def(d) => d.each_child(f),
+                        LetItem::Recursive(_) => {}
+                    }
+                }
+                f(body);
+            }
+            Self::Choose { set, body, .. } => {
+                set.iter().for_each(|e| f(e));
+                f(body);
+            }
+        }
+    }
+}

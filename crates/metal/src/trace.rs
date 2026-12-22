@@ -7,7 +7,7 @@ use eyre::{Result, eyre};
 use warpspec_gpu::SearchError;
 use warpspec_gpu::trace::{OrderedRecords, TraceCounts, TraceDevice, Tracer as SharedTracer};
 use warpspec_trace::twopass::{Emitted, Offsets, OrderedOffsets};
-use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
+use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
 
 pub use warpspec_gpu::trace::MAX_RUN;
 
@@ -81,7 +81,7 @@ impl TraceDevice for MetalTraceDev {
         o: &OrderedOffsets,
         w: usize,
         cw: usize,
-    ) -> Result<Vec<Build>> {
+    ) -> Result<Vec<Row>> {
         let (n, total) = (o.ends().len(), o.total());
         let room = total.max(1);
         let starts = self.upload(&o.starts(), "ordered record offsets")?;
@@ -128,7 +128,7 @@ impl TraceDevice for MetalTraceDev {
                 inv: read(&inv, total),
             }
         };
-        records.builds(w, cw).map_err(eyre::Report::new)
+        records.rows(o, w, cw).map_err(eyre::Report::new)
     }
 
     fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>)> {

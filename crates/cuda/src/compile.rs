@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256, digest::Output};
 use crate::driver::{Device, DriverError, Image, Module};
 use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_gpu::ChecksRefusal;
-use warpspec_lir::gpu::Blocker;
+use warpspec_lir::Dialect;
+use warpspec_lir::gpu::{Blocker, IntegerLimit};
 use warpspec_ptx::Target;
 use warpspec_trace::GENERATOR_CONTRACT_HASH;
 
@@ -148,8 +149,9 @@ pub enum CompileError {
     /// The GPU is older than the direct PTX emitter's oldest target ([`warpspec_ptx::MIN_SM`]);
     /// the caller says what compiles for it, as only it knows which compilers a check may use
     ArchTooOld { arch: String },
-    /// The model holds integers wider than NVRTC compiles on this platform ([`NVRTC_INT_BITS`])
-    WideInteger { bits: u32, limit: u32 },
+    /// The model holds integers wider than NVRTC compiles on this platform
+    /// ([`Dialect::integer_limit`])
+    WideInteger { bits: u32, limit: IntegerLimit },
     /// The model left out a check TLC makes (skipped pruned-state checks, dropped checks,
     /// unavailable or incompatible liveness checks, or malformed initial-state evidence)
     IncompleteChecks(ChecksRefusal),
@@ -181,7 +183,8 @@ impl fmt::Display for CompileError {
             ),
             Self::WideInteger { bits, limit } => write!(
                 f,
-                "the model holds {bits}-bit integers, and NVRTC's on this platform hold at most {limit} bits"
+                "the model holds {bits}-bit integers, and NVRTC's on this platform hold at most {} bits",
+                limit.bits()
             ),
             Self::IncompleteChecks(error) => write!(f, "{error}"),
         }
@@ -190,10 +193,8 @@ impl fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
-/// The widest integer NVRTC compiles here: the lowering writes __int128 for values wider
-/// than 64 bits, which NVRTC accepts only when asked (`--device-int128`) and only where the
-/// host's C++ has it, as MSVC on Windows does not
-pub const NVRTC_INT_BITS: u32 = if cfg!(windows) { 64 } else { 128 };
+/// The widest integer NVRTC compiles here, the lowering's own limit for the code it gives it
+const NVRTC_LIMIT: IntegerLimit = Dialect::Cuda.integer_limit();
 
 /// NVRTC's options for `arch`
 pub fn options(arch: &str) -> Vec<String> {
@@ -201,24 +202,28 @@ pub fn options(arch: &str) -> Vec<String> {
         format!("--gpu-architecture={arch}"),
         "-std=c++17".to_string(),
     ];
-    if NVRTC_INT_BITS == 128 {
+    // the lowering writes __int128 for values wider than 64 bits, which NVRTC takes only
+    // when asked
+    if NVRTC_LIMIT == IntegerLimit::Bits128 {
         o.push("--device-int128".to_string());
     }
     o
 }
 
-/// Whether NVRTC, whose integers hold `limit` bits, compiles `model`, refused before NVRTC
+/// Whether NVRTC, whose widest integers are `limit`, compiles `model`, refused before NVRTC
 /// meets an `__int128` it would fail on with a log that reads like a fault in the model
-fn fits_nvrtc(model: &Model, limit: u32) -> Result<(), CompileError> {
-    match model.meta().int_bits {
-        bits if bits > limit => Err(CompileError::WideInteger { bits, limit }),
-        _ => Ok(()),
+fn fits_nvrtc(model: &Model, limit: IntegerLimit) -> Result<(), CompileError> {
+    let bits = model.meta().int_bits;
+    if limit.holds(bits) {
+        Ok(())
+    } else {
+        Err(CompileError::WideInteger { bits, limit })
     }
 }
 
 /// Whether `model` is complete and fits NVRTC's integer width `limit`, checked before
 /// touching the cache or invoking NVRTC
-fn check_nvrtc_model(model: &Model, limit: u32) -> Result<(), CompileError> {
+fn check_nvrtc_model(model: &Model, limit: IntegerLimit) -> Result<(), CompileError> {
     warpspec_gpu::check_model_checks(model.meta()).map_err(CompileError::IncompleteChecks)?;
     fits_nvrtc(model, limit)
 }
@@ -301,7 +306,7 @@ pub fn compile_program(
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
-    check_nvrtc_model(model, NVRTC_INT_BITS)?;
+    check_nvrtc_model(model, NVRTC_LIMIT)?;
     let start = Instant::now();
     let version = format!("{}.{}", nvrtc.version.0, nvrtc.version.1);
     let meta = model.meta();
@@ -1044,17 +1049,17 @@ mod tests {
     fn nvrtc_refuses_integers_wider_than_its_own() {
         let (model, _) = wide_model();
         assert_eq!(model.meta().int_bits, 128);
-        match fits_nvrtc(&model, 64) {
+        match fits_nvrtc(&model, IntegerLimit::Bits64) {
             Err(CompileError::WideInteger {
                 bits: 128,
-                limit: 64,
+                limit: IntegerLimit::Bits64,
             }) => {}
             other => panic!("{other:?}"),
         }
-        assert!(fits_nvrtc(&model, 128).is_ok());
+        assert!(fits_nvrtc(&model, IntegerLimit::Bits128).is_ok());
         assert_eq!(
             options("sm_89").contains(&"--device-int128".to_string()),
-            NVRTC_INT_BITS == 128
+            Dialect::Cuda.integer_limit() == IntegerLimit::Bits128
         );
     }
 
@@ -1356,7 +1361,7 @@ mod tests {
         );
         let skipped_model = Model::raw_for_test(skipped, String::new());
         assert!(matches!(
-            check_nvrtc_model(&skipped_model, NVRTC_INT_BITS),
+            check_nvrtc_model(&skipped_model, NVRTC_LIMIT),
             Err(CompileError::IncompleteChecks(ChecksRefusal::SkippedPruned))
         ));
 
@@ -1374,7 +1379,7 @@ mod tests {
         );
         let dropped_model = Model::raw_for_test(dropped, String::new());
         assert!(matches!(
-            check_nvrtc_model(&dropped_model, NVRTC_INT_BITS),
+            check_nvrtc_model(&dropped_model, NVRTC_LIMIT),
             Err(CompileError::IncompleteChecks(ChecksRefusal::DroppedChecks))
         ));
     }
