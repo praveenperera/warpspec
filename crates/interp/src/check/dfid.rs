@@ -139,7 +139,7 @@ impl Search<'_, '_> {
             );
             m.enter_stage(crate::eval::Stage::Search);
             buf.fill(None);
-            match result {
+            match generation_result(result)? {
                 Ok(0) => {}
                 Ok(_) => return Err(Fault::unsupported("DFID action composition counts")),
                 Err(f) => {
@@ -209,7 +209,7 @@ impl Search<'_, '_> {
                             return Err(mismatch());
                         }
                         let decision = self.recover_failure(&f, false)?;
-                        let result = self.replay_actions(id, 0, &source, depth, &mut buf)?;
+                        let result = self.replay_actions(id, &source, depth, &mut buf)?;
                         return self.failed_after(f, result, decision).map(Some);
                     }
                     return self.dfid_failure(f);

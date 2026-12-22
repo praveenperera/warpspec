@@ -976,10 +976,6 @@ fn continued_invariants_come_in_the_order_tlc_met_them() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Late\nINVARIANT Early\n";
     for (run, code, v) in check_every_run(MET_ORDER, cfg, &[], &["--continue", "--threads", "1"]) {
         let at = format!("stop on {run:?}: {v}");
-        if matches!(run, Run::JitCompact | Run::JitSpill) {
-            assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
-            continue;
-        }
         assert_eq!(code, Some(11), "{at}");
         assert_eq!(totals(&at, &v), [4, 4, 0], "{at}");
         assert_eq!(
@@ -991,10 +987,6 @@ fn continued_invariants_come_in_the_order_tlc_met_them() {
     let cfg = format!("{cfg}CHECK_DEADLOCK FALSE\n");
     for (run, code, v) in check_every_run(MET_ORDER, &cfg, &[], &["--continue", "--threads", "1"]) {
         let at = format!("finished on {run:?}: {v}");
-        if matches!(run, Run::JitCompact | Run::JitSpill) {
-            assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
-            continue;
-        }
         assert_eq!(code, Some(12), "{at}");
         assert_eq!(totals(&at, &v), [4, 4, 0], "{at}");
         let found: Vec<(Value, Vec<Value>)> = (v["violations"].as_array().expect(&at).iter())

@@ -339,7 +339,9 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
     // initial PROPERTY predicate, where this search would stop at the property and drop
     // them, so it refuses any PROPERTY as the compiled engines do rather than answer
     // otherwise than TLC
-    if prog.continue_search && !(props.action_props.is_empty() && props.init_props.is_empty()) {
+    if prog.continue_search.is_some()
+        && !(props.action_props.is_empty() && props.init_props.is_empty())
+    {
         return Err(Stop::Unsupported(
             "--continue does not check PROPERTIES as TLC's -continue does; rerun with \
              --skip-liveness"

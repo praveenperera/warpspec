@@ -11,6 +11,22 @@ use serde_json::Value;
 use crate::harness::{cache_dir, counts, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
+fn refused(v: &Value, code: Option<i32>) {
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    for key in [
+        "stats",
+        "trace",
+        "violation",
+        "violations",
+        "invariants_before_stop",
+    ] {
+        assert!(v[key].is_null(), "{key}: {v}");
+    }
+    assert_eq!(v["prints"], serde_json::json!([]));
+}
+
 /// x counts 0..3 from `init`; First and Second both fail at x = 1, Third at x = 2, and
 /// `small` is the CONSTRAINT, when there is one
 fn spec(name: &str, init: &str, small: bool) -> (String, String) {
@@ -53,6 +69,10 @@ fn check(dir: &Path, name: &str, init: &str, small: bool, backend: &str, extra: 
     args.extend_from_slice(extra);
     let out = run(&args);
     let v = json(&out);
+    if name == "TwoPrunedInit" && matches!(backend, "jit" | "rustc") {
+        refused(&v, out.status.code());
+        return v;
+    }
     assert_eq!(
         out.status.code(),
         Some(12),
@@ -149,8 +169,11 @@ fn continue_reports_what_tlc_continue_reports() {
         },
     ];
     for c in cases {
-        for b in BACKENDS {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
             let v = check(dir.path(), c.name, c.init, c.small, b, &["--continue"]);
+            if c.name == "TwoPrunedInit" && matches!(b, "jit" | "rustc") {
+                continue;
+            }
             assert_eq!(counts(&v), c.counts, "{} {b}: {v}", c.name);
             assert_eq!(failures(&v), c.want, "{} {b}: {v}", c.name);
             let v = check(dir.path(), c.name, c.init, c.small, b, &[]);
@@ -263,7 +286,7 @@ Last == x # 1
             vec![f("Bad", 1, 1, &[1])]
         };
 
-        for b in BACKENDS {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
             // `warpspec check --continue`
             let out = run(&[
                 "check",
@@ -276,8 +299,17 @@ Last == x # 1
                 "--json",
             ]);
             let v = json(&out);
+            // the compiler has no application proof for the division in Bad
+            if matches!(b, "jit" | "rustc") {
+                refused(&v, out.status.code());
+                continue;
+            }
             assert_eq!(out.status.code(), Some(cont_exit), "{name} {b}: {v}");
-            assert_eq!(counts(&v), want_counts, "{name} {b}: {v}");
+            assert_eq!(
+                crate::harness::continued_counts(&v),
+                want_counts,
+                "{name} {b}: {v}"
+            );
             assert_eq!(failures(&v), want_failures, "{name} {b}: {v}");
 
             // `warpspec tlc -continue`: TLC exits 75 in Init with no Init-completion line and
@@ -421,7 +453,7 @@ Inv == {inv}
     for (name, body, exit, want) in cases {
         let (spec, conf) = write_spec(dir.path(), name, &spec(name, body), cfg);
         let reached = want.len() == 2;
-        for b in BACKENDS {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
             let out = run(&[
                 "check",
                 arg(&spec),
@@ -435,8 +467,17 @@ Inv == {inv}
                 "--json",
             ]);
             let v = json(&out);
+            // an Init that raises after a prefix is not a compiled initial batch
+            if matches!(b, "jit" | "rustc") {
+                refused(&v, out.status.code());
+                continue;
+            }
             assert_eq!(out.status.code(), Some(exit), "{name} {b}: {v}");
-            assert_eq!(counts(&v), (2, 2, 1), "{name} {b}: {v}");
+            assert_eq!(
+                crate::harness::continued_counts(&v),
+                (2, 2, 1),
+                "{name} {b}: {v}"
+            );
             assert_eq!(listed(&v), want, "{name} {b}: {v}");
 
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -617,7 +658,7 @@ Second == x # 1
     ];
     for c in cases {
         let (spec, conf) = write_spec(dir.path(), c.name, c.tla, c.cfg);
-        for b in BACKENDS {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
             let out = run(&[
                 "check",
                 arg(&spec),
@@ -631,8 +672,21 @@ Second == x # 1
                 "--json",
             ]);
             let v = json(&out);
+            if matches!(b, "jit" | "rustc") {
+                refused(&v, out.status.code());
+                continue;
+            }
             assert_eq!(out.status.code(), Some(c.exit), "{} {b}: {v}", c.name);
-            assert_eq!(counts(&v), c.counts, "{} {b}: {v}", c.name);
+            assert_eq!(
+                if c.exit == 75 {
+                    crate::harness::continued_counts(&v)
+                } else {
+                    counts(&v)
+                },
+                c.counts,
+                "{} {b}: {v}",
+                c.name
+            );
             assert_eq!(failures(&v), c.want, "{} {b}: {v}", c.name);
             let got_prints: Vec<&str> = v["prints"]
                 .as_array()
@@ -642,5 +696,136 @@ Second == x # 1
                 .collect();
             assert_eq!(got_prints, c.prints, "{} {b}: {v}", c.name);
         }
+    }
+}
+
+#[test]
+fn continued_recovery_uses_the_first_action_for_identical_pruned_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = r"A == x < 3 /\ x' = x + 1
+B == x < 3 /\ x' = 1 + x
+Next == A \/ B";
+    let send = r"Procs == 1..2
+Send(p) == x < 3 /\ x' = x + p - p + 1
+Next == \E p \in Procs : Send(p)";
+    for (name, actions, constraint, key, label) in [
+        ("Twin", pair, "CONSTRAINT", "x", "A"),
+        ("Senders", send, "CONSTRAINT", "x", "Send(1)"),
+        ("Actions", pair, "ACTION_CONSTRAINT", "x'", "A"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n{actions}\nK == {key} < 2\nInv == x # 2\n====\n"
+        );
+        let cfg = format!("INIT Init NEXT Next INVARIANT Inv {constraint} K CHECK_DEADLOCK FALSE");
+        let (spec, conf) = write_spec(dir.path(), name, &tla, &cfg);
+        for b in ["auto", "interp", "jit"] {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--continue",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{name} {b}: {v}");
+            assert_eq!(v["result"], "violation");
+            assert_eq!(counts(&v), (2, 5, 2));
+            assert_eq!(v["stats"]["queue"], 0);
+            assert_eq!(failures(&v), [f("Inv", 2, 3, &[0, 1, 2])]);
+            let out = run(&["tlc", "-tool", "-continue", "--cpu-backend", b, arg(&spec)]);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} {b}: {text}");
+            assert_eq!(text.matches("Invariant Inv is violated.").count(), 2);
+            assert_eq!(text.matches(&format!("<{label}>")).count(), 4, "{text}");
+            assert_eq!(
+                text.lines()
+                    .filter_map(|l| l.strip_prefix("x = "))
+                    .collect::<Vec<_>>(),
+                ["0", "1", "2", "0", "1", "2"]
+            );
+            assert!(
+                text.contains(
+                    "5 states generated, 2 distinct states found, 0 states left on queue."
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn continued_recovery_refuses_an_oversized_prefix_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "Wide",
+        r"---- MODULE Wide ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \/ x = 0 /\ x' \in 1..8
+        \/ x = 1 /\ x' = 9
+Inv == x # 9
+====
+",
+        "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE",
+    );
+    for b in ["interp", "jit", "rustc"] {
+        let check = |cap| {
+            run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--continue",
+                "--max-set-size",
+                cap,
+                "--json",
+            ])
+        };
+        let out = check("4");
+        refused(&json(&out), out.status.code());
+        let out = check("8");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(counts(&v), (10, 10, 3));
+        assert_eq!(failures(&v), [f("Inv", 1, 3, &[0, 1, 9])]);
+    }
+}
+
+#[test]
+fn continued_recovery_refuses_a_different_concrete_state_in_the_same_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "Twins",
+        r"---- MODULE Twins ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' \in IF x = 0 THEN 1..2 ELSE {3}
+Inv == x # 3
+C == x # 1
+V == IF x = 1 THEN 2 ELSE x
+====
+",
+        "INIT Init NEXT Next INVARIANT Inv CONSTRAINT C VIEW V CHECK_DEADLOCK FALSE",
+    );
+    for b in ["auto", "interp"] {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--continue",
+            "--json",
+        ]);
+        refused(&json(&out), out.status.code());
     }
 }

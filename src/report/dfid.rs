@@ -13,7 +13,9 @@ pub(crate) struct Dfid {
 
 impl Output {
     pub(super) fn check_mode(&self) -> CheckMode {
-        if self.dfid.is_some() {
+        if self.continued.is_some() {
+            CheckMode::Continue
+        } else if self.dfid.is_some() {
             CheckMode::Dfid
         } else {
             CheckMode::Bfs

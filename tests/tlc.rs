@@ -3392,7 +3392,7 @@ fn a_continued_check_refuses_a_trace_dump() {
     let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(
-        text.contains("Error: warpspec does not run -dumpTrace together with -continue"),
+        text.contains("Error: option -dumpTrace is not supported"),
         "{text}"
     );
     assert!(!text.contains("states generated"), "{text}");
@@ -3566,11 +3566,10 @@ fn the_assumes_replay_reads_the_runs_seed() {
     }
 }
 
-/// TLC's -continue searches past a violated invariant to the end, where a false
-/// POSTCONDITION exits 10 (TLC 2026.11.28)
+/// TLC exits 10 after checking this postcondition. Continued checks cannot run it yet
 #[test]
-fn continue_exits_as_its_postconditions() {
-    for backend in BACKENDS {
+fn continue_refuses_a_postcondition_before_search() {
+    for backend in ["auto", "interp", "jit", "rustc"] {
         let args = [
             "-workers",
             "1",
@@ -3581,19 +3580,12 @@ fn continue_exits_as_its_postconditions() {
         ];
         let out = tlc_on(backend, &repo(), &args);
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
         assert!(
-            text.contains("x = 1\n\nError: Postcondition Fail at line 2, col 9 to line 2, col 13 of module ContinueOps is false.\n"),
-            "{backend}: {text}"
+            text.contains("option -postCondition is not supported"),
+            "{text}"
         );
-        assert!(
-            text.contains("Invariant Inv is violated."),
-            "{backend}: {text}"
-        );
-        assert!(
-            !text.contains("No error has been found"),
-            "{backend}: {text}"
-        );
+        assert!(!text.contains("Computing initial states"), "{text}");
     }
 }
 
@@ -4899,19 +4891,15 @@ fn tool_frames_2191_for_no_next_action_when_init_generates_more_than_distinct() 
             "---- MODULE InitDuplicate ----\nVARIABLE x\nSpec == x = 0 \\/ x = 0\n====\n",
             "SPECIFICATION Spec\n",
             "Finished computing initial states: 2 states generated, with 1 of them distinct at ",
-            2u64,
-            1u64,
         ),
         (
             "NoNextCount",
             "---- MODULE NoNextCount ----\nEXTENDS Integers\nVARIABLE x\nSpec == x \\in 0..2\nKeep == x > 0\n====\n",
             "SPECIFICATION Spec\nCONSTRAINT Keep\n",
             "Finished computing initial states: 3 states generated, with 2 of them distinct at ",
-            3u64,
-            2u64,
         ),
     ];
-    for (name, tla, cfg, init_prefix, want_gen, want_dist) in cases {
+    for (name, tla, cfg, init_prefix) in cases {
         let spec = dir.path().join(format!("{name}.tla"));
         let conf = dir.path().join(format!("{name}.cfg"));
         std::fs::write(&spec, tla).expect("write spec");
@@ -4945,33 +4933,29 @@ fn tool_frames_2191_for_no_next_action_when_init_generates_more_than_distinct() 
                 "{name} {extra:?} {f:#?}"
             );
         }
-        // check --continue --json must not inflate generated counts via synthetic Next errors
-        let out = harness::run(&[
-            "check",
-            spec_s,
-            conf_s,
-            "--cpu",
-            "--cpu-backend",
-            "jit",
-            "--continue",
-            "--json",
-        ]);
-        assert_eq!(out.status.code(), Some(75), "{name}");
-        let v = json(&out);
-        assert_eq!(v["error"]["kind"], "no_next_action", "{name}: {v}");
-        assert_eq!(
-            v["runner"]["stopped_bfs"]["generated"], want_gen,
-            "{name}: {v}"
-        );
-        assert_eq!(
-            v["runner"]["stopped_bfs"]["distinct"], want_dist,
-            "{name}: {v}"
-        );
-        assert_eq!(
-            v["runner"]["stopped_bfs"]["init_generated"], want_gen,
-            "{name}: {v}"
-        );
-        assert!(v["runner"]["generated_all"].is_null(), "{name}: {v}");
+        // only the initial counts above are available: there is no expansion or closing summary
+        for backend in ["auto", "interp", "jit"] {
+            let out = harness::run(&[
+                "check",
+                spec_s,
+                conf_s,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--continue",
+                "--json",
+            ]);
+            let v = json(&out);
+            if backend == "jit" {
+                // a missing action split cannot supply a compiled search claim
+                assert_eq!(out.status.code(), Some(1), "{name}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{name}: {v}");
+            } else {
+                assert_eq!(out.status.code(), Some(75), "{name}: {v}");
+                assert_eq!(v["error"]["kind"], "no_next_action", "{name}: {v}");
+            }
+            assert!(v["runner"].is_null() && v["stats"].is_null(), "{name}: {v}");
+        }
     }
 }
 

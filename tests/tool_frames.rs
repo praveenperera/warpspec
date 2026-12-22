@@ -200,7 +200,7 @@ Next == x' = x
     for (flags, exit) in [
         (&["-help"][..], 0),
         (&["-bogus"][..], 1),
-        (&["-continue"][..], 1),
+        (&["-difftrace"][..], 1),
     ] {
         fs::write(&first, "old").unwrap();
         fs::write(&last, "old").unwrap();
@@ -286,22 +286,7 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         );
     }
     for args in [
-        &["-dfid", "2"][..],
-        &["-continue"],
-        &[
-            "-simulate",
-            "num=3",
-            "-depth",
-            "-1",
-            "-seed",
-            "-9",
-            "-aril",
-            "2",
-        ],
-        &["-generate"],
-        &["-checkpoint", "1", "-metadir", "dir"],
-        &["-recover", "dir"],
-        &["-coverage", "0"],
+        &["-coverage", "0"][..],
         &["-dump", "dot", "file"],
         &["-dumpTrace", "json", "trace"],
         &["-difftrace"],
@@ -312,6 +297,22 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
             "{args:?}"
         );
     }
+    // accepted options reach configuration loading, not an unsupported-mode error
+    for args in [
+        &["-continue"][..],
+        &["-checkpoint", "1", "-metadir", "dir"],
+        &["-recover", "dir"],
+    ] {
+        assert_eq!(
+            frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),
+            [(2262, 0), (2187, 0), (5001, 1)],
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        frames(&run(&["tlc", "-tool", "-dfid", "2", "Missing"]), 151),
+        [(2262, 0), (2271, 0), (5001, 1)]
+    );
 }
 
 fn oracle_command(jar: &Path, dir: &Path, args: &[&str]) -> Command {
@@ -771,7 +772,7 @@ fn environment_options_and_refusals_use_the_requested_names() {
     for (key, value, code) in [
         ("WARPSPEC_CACHE_DIR", "  ", 1102),
         ("WARPSPEC_CODE_CACHE_MAX", "bad", 1102),
-        ("WARPSPEC_LIVE_SPILL_RAM", "1M", 1000),
+        ("WARPSPEC_LIVE_SPILL_RAM", "bad", 1102),
         ("WARPSPEC_CPU_BACKEND", "invalid", 1102),
         ("WARPSPEC_CACHE_MAX", "bad", 1102),
     ] {
@@ -792,12 +793,12 @@ fn environment_options_and_refusals_use_the_requested_names() {
         .output()
         .unwrap();
     assert!(frames(&out, 0).contains(&(2193, 0)));
-    for args in [&["-continue"][..], &["-dfid", "1"]] {
+    for args in [&["-coverage", "0"][..], &["-dumpTrace", "json", "trace"]] {
         let out = run(&[&["tlc", "-tool"], args, &["S"]].concat());
         assert!(
             String::from_utf8(out.stdout)
                 .unwrap()
-                .contains(&format!("search mode {} is not supported", args[0]))
+                .contains(&format!("option {} is not supported", args[0]))
         );
     }
 }
@@ -2663,4 +2664,214 @@ fn an_initial_view_failure_is_traced_as_tlc_fingerprints_the_state() {
         "{text}"
     );
     assert_totals(&text, 1, 0, 0, 1);
+}
+
+#[test]
+fn continued_errors_keep_their_frames_without_an_earlier_violation() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = "Keep == IF x = 1 THEN <<1>>[x+4] = 1 ELSE TRUE";
+    let cases = [
+        (
+            r"VARIABLE x
+Init == x = 1 \div 0
+Next == x' = x"
+                .to_owned(),
+            "INIT Init NEXT Next",
+            75,
+            &[2189, 1000, 2179, 2103, 2200, 2199, 2194, 2186][..],
+        ),
+        (
+            "VARIABLES x,y\nInit == x = 0\nNext == UNCHANGED <<x,y>>".into(),
+            "INIT Init NEXT Next",
+            255,
+            &[2189, 2102, 2186],
+        ),
+        (
+            format!("VARIABLE x\nInit == x = 0\nNext == x' = 1\n{bad}"),
+            "INIT Init NEXT Next CONSTRAINT Keep",
+            75,
+            &[
+                2189, 2190, 1000, 2121, 2217, 2217, 2121, 2217, 2217, 2147, 2200, 2199, 2194, 2186,
+            ],
+        ),
+        (
+            format!("VARIABLE x\nInit == x = 1\nNext == x' = x\n{bad}"),
+            "INIT Init NEXT Next CONSTRAINT Keep",
+            75,
+            &[2189, 2102, 2147, 2200, 2199, 2194, 2186],
+        ),
+        (
+            "VARIABLE x\nSpec == x \\in 0..2\nKeep == x > 0".into(),
+            "SPECIFICATION Spec CONSTRAINT Keep",
+            75,
+            &[2189, 2191, 2115, 2186],
+        ),
+    ];
+    for (body, cfg, code, expected) in cases {
+        let spec = fixture(dir.path(), &body, cfg);
+        for backend in ["auto", "interp"] {
+            let out = command()
+                .args([
+                    "tlc",
+                    "-tool",
+                    "-continue",
+                    "-workers",
+                    "1",
+                    "--cpu-backend",
+                    backend,
+                    &spec,
+                ])
+                .output()
+                .unwrap();
+            let tail: Vec<_> = frames(&out, code)
+                .into_iter()
+                .map(|(id, _)| id)
+                .skip_while(|id| *id != 2189)
+                .collect();
+            assert_eq!(tail, expected, "{body}: {backend}");
+        }
+    }
+}
+
+#[test]
+fn continued_prints_stay_between_the_search_and_recovery_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    for (body, expected) in [
+        (
+            r#"VARIABLE x
+Init == x \in 0..2 /\ PrintT(<<"init", x>>)
+Next == x' = x
+Inv == x # 1"#,
+            &[
+                "<<\"init\", 0>>",
+                "<<\"init\", 1>>",
+                "2107:1",
+                "<<\"init\", 2>>",
+            ][..],
+        ),
+        (
+            r#"VARIABLE x
+Init == x = 0
+Next == x = 0 /\ x' \in 1..3 /\ PrintT(<<"next", x'>>)
+Inv == x # 2"#,
+            &[
+                "<<\"next\", 1>>",
+                "<<\"next\", 2>>",
+                "2110:1",
+                "2121:1",
+                "2217:4",
+                "<<\"next\", 1>>",
+                "<<\"next\", 2>>",
+                "<<\"next\", 3>>",
+                "2217:4",
+                "<<\"next\", 3>>",
+            ],
+        ),
+    ] {
+        let spec = fixture(dir.path(), body, "INIT Init NEXT Next INVARIANT Inv");
+        for backend in ["auto", "interp"] {
+            let out = command()
+                .args([
+                    "tlc",
+                    "-tool",
+                    "-continue",
+                    "-deadlock",
+                    "--cpu-backend",
+                    backend,
+                    &spec,
+                ])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(0), "{text}");
+            let actual: Vec<_> = events(&text)
+                .into_iter()
+                .filter(|e| {
+                    e.starts_with("<<") || matches!(*e, "2107:1" | "2110:1" | "2121:1" | "2217:4")
+                })
+                .collect();
+            assert_eq!(actual, expected, "{backend}: {text}");
+        }
+    }
+}
+
+#[test]
+fn continued_errors_include_the_reason_before_diagnostic_violations() {
+    let dir = tempfile::tempdir().unwrap();
+    for (init, next, inv, code, exit) in [
+        (
+            "x \\in 0..3",
+            "x' = x",
+            "IF x = 1 THEN <<1>>[x+4] = 1 ELSE TRUE",
+            "2102:1",
+            75,
+        ),
+        (
+            "x = 0",
+            "x = 0 /\\ x' \\in {1,2}",
+            "IF x = 1 THEN <<1>>[x+4] = 1 ELSE x # 2",
+            "2111:1",
+            255,
+        ),
+        ("x = 0", "x' = <<1>>[x+4]", "x # 1", "1000:1", 75),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == {init}\nNext == {next}\nInv == {inv}"),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let out = run(&["tlc", "-tool", "-continue", "-deadlock", &spec]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{text}");
+        let (_, after) = text.split_once(&format!("STARTMSG {code}")).expect(&text);
+        let (frame, rest) = after.split_once("@!@!@ENDMSG").unwrap();
+        assert!(frame.contains("which is out of bounds."), "{text}");
+        if code == "2102:1" {
+            assert!(
+                frame.contains("While working on the initial state:\nx = 1"),
+                "{text}"
+            );
+            assert!(!rest.contains("STARTMSG 2121"), "{text}");
+        } else if code == "2111:1" {
+            assert!(rest.contains("STARTMSG 2110:1"), "{text}");
+            assert_eq!(text.matches("STARTMSG 2110:1").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn continued_errors_keep_each_recovery_print_with_its_trace_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let next = r#"VARIABLE x
+Init == x = 0
+Next == \/ x < 3 /\ x' = x + 1 /\ PrintT(<<"p",x>>)
+        \/ x = 3 /\ Assert(FALSE,"nx") /\ x' = 0"#;
+    for (inv, deadlock, code) in [
+        (r"x \in Nat", false, 14),
+        (r#"x # 3 \/ Assert(FALSE,"inv")"#, false, 14),
+        (r"x \in Nat", true, 11),
+    ] {
+        let cfg = if deadlock {
+            "INIT Init NEXT Next INVARIANT Inv"
+        } else {
+            "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE"
+        };
+        let spec = fixture(dir.path(), &format!("{next}\nInv == {inv}"), cfg);
+        let oracle = compare(&["-continue", &spec], code);
+        let expected = events(&oracle);
+        let before: Vec<_> = expected
+            .iter()
+            .copied()
+            .take_while(|e| !e.starts_with("2132:"))
+            .filter(|e| e.starts_with("<<"))
+            .collect();
+        assert_eq!(before, [r#"<<"p", 0>>"#, r#"<<"p", 1>>"#, r#"<<"p", 2>>"#]);
+        assert_eq!(
+            expected.iter().filter(|e| e.starts_with("2132:")).count(),
+            if deadlock { 1 } else { 2 }
+        );
+        let auto = run(&["tlc", "-tool", "-continue", "--cpu-backend", "auto", &spec]);
+        assert_eq!(auto.status.code(), Some(code));
+        assert_eq!(events(std::str::from_utf8(&auto.stdout).unwrap()), expected);
+    }
 }

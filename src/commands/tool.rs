@@ -17,9 +17,9 @@ use warpspec_abi::{
     wire::{StopDisposition, StopTag},
 };
 use warpspec_interp::{
-    AfterAssigned, CheckError, DiagnosticStack, EvaluationDiagnostic, InitDiagnostic,
-    InitialContext, Lasso, PostconditionHeld, PostconditionOutcome, PropertyKind, Stats, Trace,
-    Verdict, print_text,
+    AfterAssigned, CheckError, ContinueKind as K, ContinueRaise, DiagnosticStack,
+    EvaluationDiagnostic, InitDiagnostic, InitialContext, Lasso, PostconditionHeld,
+    PostconditionOutcome, PropertyKind, Stats, Trace, Verdict, print_text,
 };
 use warpspec_interp::{CheckMessages, InitCount, InitStep, InvariantErrorAt, Replay, TableauError};
 use warpspec_syntax::cfg::ErrorKind;
@@ -340,7 +340,17 @@ impl Printer {
             Answer::Settled(r) => &r.messages,
             Answer::Finished(r) => &r.report.messages,
         };
-        if let Err(e) = self.write_user(a.prints()) {
+        if let Err(e) = self.write_user(
+            prepared
+                .startup
+                .constants
+                .iter()
+                .chain(prepared.startup.assumptions)
+                .chain(prepared.events.iter().filter_map(|e| match e {
+                    Event::Print(p) => Some(*p),
+                    _ => None,
+                })),
+        ) {
             self.preamble();
             return self.write_fault(e);
         }
@@ -511,45 +521,85 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
         if out.simulation.is_none() {
             out.emit(2189, 0, "Computing initial states...");
         }
-        out.prints(groups.initial);
-        if let Some(sim) = out.simulation
-            && !matches!(verdict, Verdict::InitError { .. })
-        {
-            let generated = sim
-                .stats
-                .initial
-                .map_or(sim.stats.states_generated, |i| i.0);
-            out.emit(
-                2269,
-                0,
-                format_args!("Computed {generated} initial states..."),
-            );
-        }
-        if let Some(init) = report.stats.init {
-            out.events.push(Event::Init(init));
-        }
-        out.prints(groups.search);
-        if out.simulation.is_none()
-            && messages.temporal.is_some()
-            && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })
-        {
-            out.events.push(Event::Live(&report.stats));
-            if matches!(verdict, Verdict::Passed) {
-                out.events.push(Event::LiveDone);
+        if let Verdict::Continued(items) = verdict {
+            let split = items.partition_point(|f| f.initial());
+            let mut cursor = groups.startup.len();
+            for (failures, end, count) in [
+                (
+                    &items[..split],
+                    cursor + groups.initial.len(),
+                    report.stats.init,
+                ),
+                (&items[split..], report.prints.len(), None),
+            ] {
+                for f in failures {
+                    let at = f.display.as_ref().map_or(end, |d| d.before);
+                    out.prints(
+                        report
+                            .prints
+                            .get(cursor..at)
+                            .ok_or(TranscriptError::InvalidPrintRange)?,
+                    );
+                    cursor = at;
+                    out.continued(
+                        a,
+                        f,
+                        report.init_diagnostic.as_ref(),
+                        messages.evaluation.as_deref(),
+                    )?;
+                }
+                out.prints(
+                    report
+                        .prints
+                        .get(cursor..end)
+                        .ok_or(TranscriptError::InvalidPrintRange)?,
+                );
+                cursor = end;
+                if let Some(count) = count {
+                    out.events.push(Event::Init(count));
+                }
             }
+        } else {
+            out.prints(groups.initial);
+            if let Some(sim) = out.simulation
+                && !matches!(verdict, Verdict::InitError { .. })
+            {
+                let generated = sim
+                    .stats
+                    .initial
+                    .map_or(sim.stats.states_generated, |i| i.0);
+                out.emit(
+                    2269,
+                    0,
+                    format_args!("Computed {generated} initial states..."),
+                );
+            }
+            if let Some(init) = report.stats.init {
+                out.events.push(Event::Init(init));
+            }
+            out.prints(groups.search);
+            if out.simulation.is_none()
+                && messages.temporal.is_some()
+                && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })
+            {
+                out.events.push(Event::Live(&report.stats));
+                if matches!(verdict, Verdict::Passed) {
+                    out.events.push(Event::LiveDone);
+                }
+            }
+            out.recorded(
+                Recorded {
+                    verdict,
+                    message: &resolved.message,
+                    trace: report.trace.as_ref(),
+                    init: report.init_diagnostic.as_ref(),
+                    warn_stuttering: messages.warn_stuttering && out.simulation.is_none(),
+                    checks: a.checks(),
+                    events: a.events(),
+                },
+                states,
+            )?;
         }
-        out.recorded(
-            Recorded {
-                verdict,
-                message: &resolved.message,
-                trace: report.trace.as_ref(),
-                init: report.init_diagnostic.as_ref(),
-                warn_stuttering: messages.warn_stuttering && out.simulation.is_none(),
-                checks: a.checks(),
-                events: a.events(),
-            },
-            states,
-        )?;
         out.prints(&report.liveness_prints);
         if let Some(why) = resolved.resolution_error() {
             out.emit(1000, 1, why);
@@ -605,6 +655,7 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
         if let Some(stats) = &resolved.stats {
             out.events.push(Event::Summary(stats));
             if (resolved.code == 0
+                || matches!(verdict, Verdict::Continued(items) if items.iter().any(|f| matches!(f.kind, K::InvariantError { at: ContinueRaise::Kept { replay: Replay::Quiet, .. }, .. })))
                 || matches!(
                     verdict,
                     Verdict::LivenessError { .. }
@@ -657,7 +708,9 @@ impl<'a> PreparedTranscript<'a> {
                         return Err(TranscriptError::InvalidHeader);
                     }
                     header = true;
-                    self.header(verdict, message, rows.peek(), trace, init)?;
+                    if !matches!(verdict, Verdict::Continued(_)) {
+                        self.header(verdict, message, rows.peek(), trace, init)?;
+                    }
                 }
                 OutputEvent::Behavior if last_only => self.emit(2120, 0, "The error state is:\n"),
                 OutputEvent::Behavior => match verdict {
@@ -857,25 +910,7 @@ impl<'a> PreparedTranscript<'a> {
                 check_code(message),
                 message,
             ),
-            Verdict::NextError { message, .. } => match message {
-                CheckError::NonBoolean(_) | CheckError::NoChoice(_) => self.unexpected_exception(
-                    "java.lang.RuntimeException",
-                    check_code(message),
-                    message,
-                ),
-                CheckError::Raised(error) => match error.class().tlc_exception() {
-                    Some(TlcException::Runtime | TlcException::Fingerprint) => self
-                        .unexpected_exception(
-                            "java.lang.RuntimeException",
-                            check_code(message),
-                            message,
-                        ),
-                    Some(TlcException::Eval) | None => self.emit(check_code(message), 1, message),
-                },
-                CheckError::Incomplete(_) | CheckError::Unprintable(_) => {
-                    self.emit(check_code(message), 1, message)
-                }
-            },
+            Verdict::NextError { message, .. } => self.next_error(message),
             Verdict::InitError {
                 at: InitStep::Incomplete,
                 ..
@@ -894,23 +929,7 @@ impl<'a> PreparedTranscript<'a> {
                 ..
             }
             | Verdict::InitPropertyError { message, .. } => {
-                if let Some(InitDiagnostic::Evaluation {
-                    context,
-                    diagnostic,
-                    ..
-                }) = init
-                    && let InitialContext::AtState(state) = context.as_ref()
-                {
-                    self.events.push(Event::Nested {
-                        id: 2102,
-                        prefix: String::new(),
-                        code: check_code(&diagnostic.fault),
-                        reason: diagnostic.fault.to_string(),
-                        suffix: format!("\nWhile working on the initial state:\n{}\n", state.text),
-                    });
-                } else {
-                    self.nested(1000, "", check_code(message), message)
-                }
+                self.init_error(message, init, "");
             }
             Verdict::InitTemporalError { error, .. } => match error {
                 TlcError::Undefined(_) => self.emit(fault_code(error), 1, error),
@@ -935,6 +954,185 @@ impl<'a> PreparedTranscript<'a> {
             }
             Verdict::Passed | Verdict::Continued(_) => return Err(TranscriptError::InvalidHeader),
         }
+        Ok(())
+    }
+
+    fn next_error(&mut self, message: &CheckError) {
+        match message {
+            CheckError::NonBoolean(_) | CheckError::NoChoice(_) => self.unexpected_exception(
+                "java.lang.RuntimeException",
+                check_code(message),
+                message,
+            ),
+            CheckError::Raised(error) => match error.class().tlc_exception() {
+                Some(TlcException::Runtime | TlcException::Fingerprint) => self
+                    .unexpected_exception(
+                        "java.lang.RuntimeException",
+                        check_code(message),
+                        message,
+                    ),
+                Some(TlcException::Eval) | None => self.emit(check_code(message), 1, message),
+            },
+            CheckError::Incomplete(_) | CheckError::Unprintable(_) => {
+                self.emit(check_code(message), 1, message)
+            }
+        }
+    }
+
+    fn init_error(&mut self, message: &CheckError, init: Option<&InitDiagnostic>, prefix: &str) {
+        if let Some(InitDiagnostic::Evaluation {
+            context,
+            diagnostic,
+            ..
+        }) = init
+            && let InitialContext::AtState(state) = context.as_ref()
+        {
+            self.events.push(Event::Nested {
+                id: 2102,
+                prefix: prefix.to_owned(),
+                code: check_code(&diagnostic.fault),
+                reason: diagnostic.fault.to_string(),
+                suffix: format!("\nWhile working on the initial state:\n{}\n", state.text),
+            });
+        } else {
+            self.nested(1000, prefix, check_code(message), message)
+        }
+    }
+
+    fn continued(
+        &mut self,
+        answer: &'a Answer,
+        f: &'a warpspec_interp::ContinueFailure,
+        init: Option<&'a InitDiagnostic>,
+        replay: Option<&EvaluationDiagnostic>,
+    ) -> Result<(), TranscriptError> {
+        let rows = States::with_trace(answer, f.trace.as_ref())
+            .ok_or(TranscriptError::InvalidRow)?
+            .0;
+        match &f.kind {
+            K::Invariant(name) if f.depth == 1 => {
+                return self.initial(2107, "Invariant", name, rows.first());
+            }
+            K::Invariant(name) => self.emit(2110, 1, format_args!("Invariant {name} is violated.")),
+            K::Deadlock => self.emit(2114, 1, "Deadlock reached."),
+            K::InvariantError {
+                name,
+                message,
+                at: ContinueRaise::Initial(_),
+            } => self.init_error(
+                message,
+                init,
+                &format!("Evaluating invariant {name} failed on an initial state:\n"),
+            ),
+            K::InitError { message, .. } => {
+                self.init_error(message, init, "Evaluating Init failed: ")
+            }
+            K::InvariantError {
+                name,
+                message,
+                at: ContinueRaise::Kept { .. } | ContinueRaise::Pruned(_),
+            } => {
+                self.nested(
+                    2111,
+                    &format!("Evaluating invariant {name} failed.\n"),
+                    check_code(message),
+                    message,
+                );
+            }
+            K::NextError { message, .. } => self.next_error(message),
+            K::InitIncomplete { message } => {
+                let state = &rows.first().ok_or(TranscriptError::MissingRow)?.variables;
+                self.emit(
+                    2102,
+                    1,
+                    format_args!("{message}\nWhile working on the initial state:\n{state}\n"),
+                );
+            }
+        }
+        if !f.initial() {
+            if let Some(display) = &f.display {
+                self.recorded(
+                    Recorded {
+                        verdict: answer.verdict(),
+                        message: "",
+                        trace: f.trace.as_ref(),
+                        init,
+                        warn_stuttering: false,
+                        checks: &[],
+                        events: display.first.events(),
+                    },
+                    States(rows),
+                )?;
+            } else if !rows.is_empty() {
+                self.emit(2121, 1, "The behavior up to this point is:");
+                self.events.extend(rows.into_iter().map(Event::Row));
+            }
+        }
+        if let K::InvariantError {
+            message,
+            at: ContinueRaise::Kept { .. } | ContinueRaise::Pruned(_),
+            ..
+        } = &f.kind
+        {
+            self.next_error(message);
+            self.repeated_behavior(answer, f)?;
+        }
+        for (name, trace) in &f.diagnostics {
+            let rows = States::with_trace(answer, Some(trace))
+                .ok_or(TranscriptError::InvalidRow)?
+                .0;
+            if f.initial() {
+                self.initial(2107, "Invariant", name, rows.first())?;
+            } else {
+                self.emit(2110, 1, format_args!("Invariant {name} is violated."));
+                self.emit(2121, 1, "The behavior up to this point is:");
+                self.events.extend(rows.into_iter().map(Event::Row));
+            }
+        }
+        if let Some(diagnostic) = replay
+            && matches!(f.kind, K::NextError { .. } | K::InvariantError { .. })
+        {
+            if let K::InvariantError { name, .. } = &f.kind {
+                self.nested(
+                    2111,
+                    &format!("Evaluating invariant {name} failed.\n"),
+                    check_code(&diagnostic.fault),
+                    &diagnostic.fault,
+                );
+                self.repeated_behavior(answer, f)?;
+            }
+            if matches!(diagnostic.stack, DiagnosticStack::Nested(_)) {
+                self.next_error(&diagnostic.fault);
+            }
+            self.repeated_behavior(answer, f)?;
+            self.diagnostic(Some(diagnostic));
+        }
+        Ok(())
+    }
+
+    fn repeated_behavior(
+        &mut self,
+        answer: &'a Answer,
+        f: &'a warpspec_interp::ContinueFailure,
+    ) -> Result<(), TranscriptError> {
+        let rows =
+            States::with_trace(answer, f.trace.as_ref()).ok_or(TranscriptError::InvalidRow)?;
+        if let Some(transcript) = f.display.as_ref().and_then(|d| d.repeated.as_ref()) {
+            return self.recorded(
+                Recorded {
+                    verdict: answer.verdict(),
+                    message: "",
+                    trace: f.trace.as_ref(),
+                    init: None,
+                    warn_stuttering: false,
+                    checks: &[],
+                    events: transcript.events(),
+                },
+                rows,
+            );
+        }
+        self.emit(2121, 1, "The behavior up to this point is:");
+        self.events.extend(rows.0.into_iter().map(Event::Row));
         Ok(())
     }
 
@@ -984,6 +1182,11 @@ impl<'a> PreparedTranscript<'a> {
                 Some(InitDiagnostic::Predicate { stack, .. }) => return self.nested_stack(stack),
                 _ => None,
             },
+            Verdict::Continued(_) => match init {
+                Some(InitDiagnostic::Evaluation { diagnostic, .. }) => Some(diagnostic),
+                Some(InitDiagnostic::Predicate { stack, .. }) => return self.nested_stack(stack),
+                _ => return,
+            },
             Verdict::Passed
             | Verdict::NoNextAction
             | Verdict::Deadlock
@@ -993,7 +1196,6 @@ impl<'a> PreparedTranscript<'a> {
             | Verdict::Assumption { .. }
             | Verdict::SpecError { .. }
             | Verdict::TemporalError { .. }
-            | Verdict::Continued(_)
             | Verdict::InvariantError { .. }
             | Verdict::InitError { .. }
             | Verdict::NextError { .. }
@@ -1001,6 +1203,10 @@ impl<'a> PreparedTranscript<'a> {
             | Verdict::LivenessError { .. }
             | Verdict::InitTemporalError { .. } => return,
         };
+        self.diagnostic(diagnostic);
+    }
+
+    fn diagnostic(&mut self, diagnostic: Option<&EvaluationDiagnostic>) {
         match diagnostic {
             Some(EvaluationDiagnostic {
                 stack:
@@ -1340,6 +1546,15 @@ struct States<'a>(Vec<State<'a>>);
 impl<'a> States<'a> {
     // read structured rows, never state boundaries inferred from user text
     fn parse(answer: &'a Answer) -> Option<Self> {
+        Self::with_trace(
+            answer,
+            match answer {
+                Answer::Finished(r) => r.report.trace.as_ref(),
+                Answer::Settled(_) => None,
+            },
+        )
+    }
+    fn with_trace(answer: &'a Answer, trace: Option<&'a Trace>) -> Option<Self> {
         let mut rows = Vec::new();
         let mut displayed = answer.alias().map(|alias| alias.rows.iter());
         let mut extend = |value: &'a serde_json::Value| {
@@ -1393,9 +1608,7 @@ impl<'a> States<'a> {
             }
             extend(&lasso.json["stem"])?;
             extend(&lasso.json["cycle"])?;
-        } else if let Answer::Finished(r) = answer
-            && let Some(t) = &r.report.trace
-        {
+        } else if let Some(t) = trace {
             extend(&t.json["trace"])?;
         }
         if displayed.is_some_and(|mut rows| rows.next().is_some()) {

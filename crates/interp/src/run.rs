@@ -680,6 +680,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.phase.started.plan.is_some()
     }
 
+    /// Whether the continued search needs checks or effects absent from the wire history
+    pub fn continue_needs_interpreter(&self) -> bool {
+        self.prog.continue_search.is_some()
+            && (!self.prog.prop_parts.is_empty() || self.needs_tlc_runtime())
+    }
+
     /// Whether TLC's message stream needs the original runtime during search
     ///
     /// A compiled claim has no temporal transcript or ordered effects. The JVM property
@@ -975,7 +981,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     max_set_size: NonZeroU64::new(self.prog.max_set_size)
                         .ok_or_else(|| self.rejected())?,
                 }
-            } else if self.prog.continue_search {
+            } else if self.prog.continue_search.is_some() {
                 claim::Search::Continue
             } else {
                 claim::Search::Bfs
@@ -1391,6 +1397,111 @@ mod tests {
                 assert_eq!(outcomes[0].held, PostconditionHeld::True);
             } else {
                 assert!(matches!(result, Err(Stop::Fault(_))));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn continued_replay_requires_every_violation_in_order() {
+        use crate::{CompileRequest, CompileTarget, EffectGrant, Options};
+        use claim::{
+            Admission, Candidate, Check, ContinueExit, Event, ExitClaim, Expansion, ExpansionExit,
+            ExpansionFault, FatalEvent, FinishedCounts, History, InitialCheck, Predicate,
+            SearchExit, Visit,
+        };
+        use warpspec_abi::check_order::Fate;
+        let dir = std::env::temp_dir().join(format!("warpspec-continued-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("Replay.tla");
+        let cfg = spec.with_extension("cfg");
+        std::fs::write(&spec,"---- MODULE Replay ----\nVARIABLE x\nInit == x = 0\nNext == x = 1 /\\ x' = 0\nInv == x # 0\n====").unwrap();
+        std::fs::write(&cfg, "INIT Init NEXT Next INVARIANT Inv").unwrap();
+        for deadlock in [false, true] {
+            for name in [Some("Inv"), Some("Wrong"), None] {
+                let options = Options {
+                    continue_search: true,
+                    no_deadlock: !deadlock,
+                    ..Options::default()
+                };
+                let result = startup(
+                    &spec,
+                    &cfg,
+                    RunConfig::recorded(options, Limits::default()),
+                    |out| {
+                        let StartupOutcome::Ready(ready) = out else {
+                            panic!("expected search")
+                        };
+                        let snapshot = ready.snapshot().unwrap().clone();
+                        let input = snapshot
+                            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                                EffectGrant::Denied,
+                            )))
+                            .unwrap();
+                        let bound = ready.bind_input(&input).unwrap();
+                        let history = History {
+                            roots: vec![Candidate {
+                                state: vec![0],
+                                admission: Admission::New,
+                            }],
+                            rows: vec![Expansion {
+                                parent: 0,
+                                visit: Visit::Dequeue,
+                                emissions: vec![],
+                            }],
+                        };
+                        let violations = name
+                            .into_iter()
+                            .map(|n| Event::Initial {
+                                ordinal: 0,
+                                failure: InitialCheck::Invariant {
+                                    which: Check {
+                                        index: 0,
+                                        name: n.to_owned().try_into().unwrap(),
+                                    },
+                                    fate: Fate::Kept,
+                                    predicate: Predicate::Violated {},
+                                },
+                            })
+                            .collect();
+                        let exit = if deadlock {
+                            ContinueExit::Interrupted {
+                                earlier: violations,
+                                terminal: Box::new(FatalEvent::Expansion(ExpansionExit {
+                                    history,
+                                    failure: ExpansionFault::Deadlock,
+                                })),
+                            }
+                        } else {
+                            ContinueExit::Finished {
+                                violations,
+                                counts: FinishedCounts::Recorded(history),
+                            }
+                        };
+                        let claim = ExitClaim::new(
+                            ready.claim_request(&bound)?,
+                            SearchExit::Continue(exit),
+                        )
+                        .unwrap();
+                        let exit = ready.bind_claim(
+                            &bound,
+                            claim,
+                            CompiledRegisters::Unused(ready.prove_unused().unwrap()),
+                            CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                        )?;
+                        let (run, verified) = ready.accept_claim(exit)?;
+                        Ok(run.finish(verified)?.report.verdict)
+                    },
+                );
+                if name == Some("Inv") {
+                    let Verdict::Continued(items) = result.unwrap() else {
+                        panic!("missing violations")
+                    };
+                    assert_eq!(items.len(), 1 + usize::from(deadlock));
+                    assert_eq!(items[0].kind, crate::ContinueKind::Invariant("Inv".into()));
+                } else {
+                    assert!(matches!(result, Err(Stop::Fault(_))), "{result:?}");
+                }
             }
         }
         std::fs::remove_dir_all(dir).unwrap();

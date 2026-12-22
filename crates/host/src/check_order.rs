@@ -2721,8 +2721,7 @@ fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
         return RowStop::Damaged("invalid pruned check code");
     };
     let predicate = match decoded.kind {
-        // a pruned code names one invariant, where -continue checks them all
-        InvFailureKind::Violated | InvFailureKind::Overflow if mode == CheckMode::Continue => {
+        InvFailureKind::Overflow if mode == CheckMode::Continue => {
             return RowStop::Refusal("missing continued pruned invariant evidence");
         }
         InvFailureKind::Violated => Predicate::Violated {},
@@ -3284,9 +3283,20 @@ fn search_indexed<P: Spec>(
                                 admission: Admission::Pruned,
                             },
                         });
-                        // TLC stops at the first copy whose check fails
+                        // every pruned copy is checked, even when the preceding one failed
                         if code != 0 {
-                            stop = Some(pruned_failure::<P>(mode, code));
+                            let failure = pruned_failure::<P>(mode, code);
+                            if mode == CheckMode::Continue
+                                && let RowStop::Fault(ExpansionFault::Check(failure)) = failure
+                            {
+                                events.push(Event::Successor {
+                                    row: index as u64,
+                                    emission: row.emissions.len() as u64 - 1,
+                                    failure,
+                                });
+                                continue;
+                            }
+                            stop = Some(failure);
                             if let Visit::Iteration { unchecked, .. } = &mut row.visit {
                                 *unchecked = u64::from(b.copies - copy - 1);
                                 failed_action = Some(action);
@@ -4741,9 +4751,14 @@ mod tests {
             assert_eq!(refusal(&pruned(PRUNED_PROP | 1)), "missing pruned property evidence");
             assert_eq!(damage(&pruned(PRUNED_PROP)), "invalid pruned check code");
             assert_eq!(damage(&pruned(2)), "missing invariant");
-            // a pruned code names one invariant, where -continue checks every one
-            let exit = settle_with(vec![(1, 1, BuildOutcome::Pruned { code: 1 }, 5)], Count::Exact, Search::Continue, false);
-            assert_eq!(refusal(&exit), "missing continued pruned invariant evidence");
+            // a pruned successor reports its first violation for every copy
+            let exit = settle_with(vec![(1, 2, BuildOutcome::Pruned { code: 1 }, 5)], Count::Exact, Search::Continue, false);
+            use warpspec_abi::wire::claim::{ContinueExit, Event};
+            let SearchExit::Continue(ContinueExit::Finished { violations, .. }) = exit else { panic!("{exit:?}") };
+            assert!(matches!(violations.as_slice(), [
+                Event::Successor { row: 0, emission: 0, .. },
+                Event::Successor { row: 0, emission: 1, .. }
+            ]));
         }
 
         #[test]

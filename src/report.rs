@@ -1,5 +1,6 @@
 //! Publish a check only after all finalizers have run
 mod answer;
+mod continued;
 mod dfid;
 pub(crate) use dfid::Dfid;
 mod simulate;
@@ -51,6 +52,8 @@ pub(crate) struct Output {
     pub(crate) hint: Option<&'static str>,
     quiet: bool,
     no_trace: bool,
+    continued: Option<warpspec_abi::check_order::ContinueExitPolicy>,
+    trace_limit: Option<u64>,
 }
 
 impl Output {
@@ -114,6 +117,8 @@ impl Output {
             hint: None,
             quiet,
             no_trace: r.effects.no_trace,
+            continued: matches!(r.mode, Mode::Continue).then_some(r.options.continue_policy),
+            trace_limit: r.features.trace_limit,
         }
     }
 

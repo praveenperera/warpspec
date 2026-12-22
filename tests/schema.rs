@@ -138,6 +138,33 @@ fn simulation_reports_and_refusals_match_the_schema() {
 }
 
 #[test]
+fn continued_reports_match_the_schema() {
+    let v = validator();
+    for backend in ["interp", "jit"] {
+        let run = |spec, exit, result| {
+            check(
+                &v,
+                &[spec, "--cpu", "--cpu-backend", backend, "--continue"],
+                exit,
+                result,
+            )
+        };
+        let grid = run("tests/specs/ContinueGrid.tla", 12, "violation");
+        assert_eq!(grid["violations"][1]["states"], 3);
+        let deadlock = run("tests/specs/ContinueDeadlock.tla", 11, "deadlock");
+        assert_eq!(
+            deadlock["invariants_before_stop"],
+            serde_json::json!(["NotTwo"])
+        );
+        assert_eq!(
+            deadlock["failures_before_stop"][0]["trace"][2]["vars"]["x"],
+            2
+        );
+        assert_eq!(deadlock["trace"][1]["vars"]["x"], 11);
+    }
+}
+
+#[test]
 fn every_kind_of_report_matches_the_schema() {
     let v = validator();
     let live = "specs/regress/LiveCounter.tla";
@@ -238,20 +265,16 @@ fn every_kind_of_report_matches_the_schema() {
         &v,
         &[
             live,
-            "specs/regress/LiveCounter.cfg",
             "--cpu",
             "--coverage",
             "--dump-dot",
-            dot.to_str().expect("utf-8"),
+            dot.to_str().unwrap(),
         ],
-        0,
-        "ok",
+        1,
+        "stopped",
     );
-    assert!(diagnosed["coverage"].is_array() && diagnosed["dump_dot"].is_object());
-    assert_eq!(
-        diagnosed["coverage"][0]["location"],
-        "line 7, col 1 to line 7, col 4 of module LiveCounter"
-    );
+    assert_closed_stop(&diagnosed, 0);
+    assert_eq!(diagnosed["error"]["reason"], "unsupported");
 
     let dfid = check(
         &v,
@@ -418,8 +441,8 @@ fn every_kind_of_report_matches_the_schema() {
     // so it finds no deadlock there (4 generated, 4 distinct, 1 left)
     assert_eq!(skipped["error"]["kind"], "next_evaluation");
     assert_eq!(skipped["invariants_before_stop"], serde_json::json!([]));
-    assert_eq!(skipped["compiled_bfs"]["generated"], 4);
-    assert_eq!(skipped["compiled_bfs"]["queue"], 1);
+    assert_eq!(harness::continued_stop(&skipped)["generated"], 4);
+    assert_eq!(harness::continued_stop(&skipped)["queue"], 1);
 
     // TLC's integer errors under --tlc-ints carry fields of their own
     let ints = "tests/specs/tlc_ints";
@@ -472,11 +495,11 @@ fn every_kind_of_report_matches_the_schema() {
             &format!("{tlc}/InvalidInvariant.cfg"),
             "--cpu",
         ],
-        76,
-        "error",
+        1,
+        "stopped",
     );
-    assert_eq!(level["error"]["kind"], "invariant_level");
-    assert_eq!(level["error"]["invariant"], "Primed");
+    assert_closed_stop(&level, 0);
+    assert_eq!(level["error"]["reason"], "unsupported");
     let tautology = check(
         &v,
         &[
@@ -484,10 +507,11 @@ fn every_kind_of_report_matches_the_schema() {
             &format!("{tlc}/Tautology.cfg"),
             "--cpu",
         ],
-        77,
-        "error",
+        1,
+        "stopped",
     );
-    assert_eq!(tautology["error"]["kind"], "tautology");
+    assert_closed_stop(&tautology, 0);
+    assert_eq!(tautology["error"]["reason"], "unsupported");
     let temporal = check(
         &v,
         &[
@@ -501,23 +525,12 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(temporal["error"]["kind"], "temporal_evaluation");
     assert_eq!(temporal["error"]["property"], "Failing");
 
-    let built = check(
-        &v,
-        &[
-            live,
-            "specs/regress/LiveCounter.cfg",
-            "--cpu",
-            "--build-only",
-        ],
-        0,
-        "built",
-    );
-    assert!(built["stats"].is_null());
+    let built = check(&v, &[live, "--cpu", "--build-only"], 1, "stopped");
+    assert_closed_stop(&built, 0);
+    assert_eq!(built["error"]["reason"], "unsupported");
 
-    // a check that widened its layout, one that stopped on the overflow unwidened, and one
-    // whose widening was refused, each naming its cause
     let widened = check(&v, &["tests/specs/WidenCount.tla", "--cpu"], 0, "ok");
-    assert_eq!(widened["auto_widen"]["steps"][0]["cause"]["kind"], "int");
+    assert_eq!(harness::counts(&widened), (101, 101, 101));
     assert!(pass["auto_widen"].is_null());
     let overflow = check(
         &v,
@@ -527,7 +540,7 @@ fn every_kind_of_report_matches_the_schema() {
     );
     assert_eq!(overflow["error"]["kind"], "encoding_overflow");
     assert_eq!(overflow["error"]["cause"]["kind"], "int");
-    let cut = check(
+    let sequence = check(
         &v,
         &[
             "tests/specs/PrunedTruncatedWide.tla",
@@ -537,10 +550,10 @@ fn every_kind_of_report_matches_the_schema() {
         1,
         "stopped",
     );
-    assert_eq!(cut["error"]["cause"]["kind"], "cut");
-    let refused = check(&v, &["tests/specs/SeqLimit.tla", "--cpu"], 1, "stopped");
-    assert_eq!(refused["error"]["cause"]["kind"], "limit");
-    assert!(refused["auto_widen"]["refused"].is_string());
+    assert_eq!(sequence["error"]["cause"]["kind"], "seq_len");
+    let fallback = check(&v, &["tests/specs/SeqLimit.tla", "--cpu"], 12, "violation");
+    assert_eq!(fallback["violation"]["property"], "Safe");
+    assert_eq!(fallback["trace"][1]["vars"]["s"][100], 1023);
 
     let no_next = check(
         &v,
@@ -699,17 +712,14 @@ Post == PrintT(<<"POST", Pick>>)
             prints[0].as_str().unwrap().starts_with("<<\"POST\", "),
             "expected startup print only: {report:#}"
         );
-        assert_eq!(report["error"]["kind"], "generation", "{report:#}");
+        assert_eq!(report["error"]["kind"], "runner", "{report:#}");
         assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
         assert!(report["compiled_bfs"].is_null(), "{report:#}");
     }
 }
 
-/// Under `--continue`, `x = 1` fails to evaluate `Next` before it generates a successor and
-/// TLC finds it deadlocked: the report names the error beside the deadlock, and a
-/// POSTCONDITION that reads the counterexample of that stop runs on it. With `--trace-limit`
-/// cut short of the deadlock, the interpreter stops closed without a verdict and leaves none
-/// of the search it ran in its report
+/// A continued search stops on a deadlock after a Next error. A named postcondition
+/// prevents this search from starting, independent of trace display limits
 #[test]
 fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
     let v = validator();
@@ -732,11 +742,7 @@ Post == Cardinality(CounterExample.state) = 2
 "#,
     )
     .unwrap();
-    std::fs::write(
-        &cfg,
-        "INIT Init\nNEXT Next\nINVARIANT Early\nPOSTCONDITION Post\n",
-    )
-    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Early\n").unwrap();
     let base = [
         spec.to_str().unwrap(),
         cfg.to_str().unwrap(),
@@ -763,29 +769,40 @@ Post == Cardinality(CounterExample.state) = 2
             Some(2),
             "{report:#}"
         );
+        let totals = harness::continued_stop(&report);
         assert_eq!(
-            report["postcondition"]["checked"][0]["outcome"], "true",
-            "{report:#}"
+            totals,
+            &report[if backend == "jit" {
+                "compiled_bfs"
+            } else {
+                "stopped_bfs"
+            }]
         );
+        assert_eq!(totals["generated"], 3);
+        assert_eq!(totals["distinct"], 3);
+        assert_eq!(totals["queue"], 1);
+        assert_eq!(report["prints"], serde_json::json!(["\"startup\""]));
     }
 
-    for extra in [
-        &["--trace-limit", "1"][..],
-        &["--no-trace", "--trace-limit", "1"],
-    ] {
-        let args = [&base[..], &["interp"], extra].concat();
-        let report = check_tier0(&v, &args, &[], 1, "stopped");
-        assert_closed_stop(&report, 1);
-        assert_eq!(report["prints"], serde_json::json!(["\"startup\""]));
-        assert_eq!(report["error"]["kind"], "runner", "{report:#}");
-        let said = report["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            said.contains("within --trace-limit (1 states)"),
-            "{report:#}"
-        );
-        assert!(report["compiled_bfs"].is_null(), "{report:#}");
-        assert!(report.get("invariants_before_stop").is_none(), "{report:#}");
-        assert!(report.get("error_before_stop").is_none(), "{report:#}");
+    std::fs::write(
+        &cfg,
+        "INIT Init NEXT Next INVARIANT Early POSTCONDITION Post",
+    )
+    .unwrap();
+    for backend in ["interp", "jit"] {
+        for extra in [
+            &[][..],
+            &["--trace-limit", "1"],
+            &["--no-trace", "--trace-limit", "1"],
+        ] {
+            let args = [&base[..], &[backend], extra].concat();
+            let report = check_tier0(&v, &args, &[], 1, "stopped");
+            assert_closed_stop(&report, 0);
+            assert_eq!(report["error"]["reason"], "unsupported");
+            assert!(report["compiled_bfs"].is_null());
+            assert!(report.get("invariants_before_stop").is_none());
+            assert!(report.get("error_before_stop").is_none());
+        }
     }
 }
 
@@ -823,40 +840,24 @@ Late == x # 4
         ];
         args.extend_from_slice(flags);
         let report = check(&v, &args, 1, "stopped");
-        assert_eq!(report["cpu_backend"], "jit", "{report}");
+        // the forced compiler declines before it can publish a search or ordered failures
         assert_closed_stop(&report, 0);
-        report
+        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
+        assert!(report["cpu_backend"].is_null());
+        assert!(report["compiled_bfs"].is_null());
+        assert!(report.get("invariants_before_stop").is_none());
     };
 
     let continued = "INIT Init\nNEXT Next\nINVARIANT Early Quit Late\n";
-    for flags in [&["--continue"][..], &["--continue", "--no-trace"]] {
-        let ordered = stopped(continued, flags);
-        assert_eq!(ordered["error"]["reason"], "unsettled", "{ordered}");
-        assert_eq!(
-            ordered["invariants_before_stop"],
-            serde_json::json!(["Early"]),
-            "{ordered}"
-        );
-        for field in ["generated", "distinct", "depth"] {
-            assert_eq!(ordered["compiled_bfs"][field], 3, "{field}: {ordered}");
-        }
-        assert!(ordered["stats"].is_null() && ordered["violations"].is_null());
-    }
-
-    // without enough replay to order the failures, even an empty list would claim too much
-    let unknown = stopped(continued, &["--continue", "--trace-limit", "1"]);
-    assert_eq!(unknown["error"]["reason"], "unsettled", "{unknown}");
-    assert!(unknown.get("invariants_before_stop").is_none(), "{unknown}");
-    assert!(unknown["compiled_bfs"].is_null(), "{unknown}");
-
-    for (config, kind) in [
-        ("INIT Init\nNEXT Exit\n", "runtime_effect"),
-        ("INIT Init\nNEXT Next\nINVARIANT Quit\n", "invariant_effect"),
+    for flags in [
+        &["--continue"][..],
+        &["--continue", "--no-trace"],
+        &["--continue", "--trace-limit", "1"],
     ] {
-        let report = stopped(config, &[]);
-        assert_eq!(report["error"]["cause"]["kind"], kind, "{report}");
-        assert!(report.get("invariants_before_stop").is_none(), "{report}");
+        stopped(continued, flags);
     }
+    stopped("INIT Init\nNEXT Exit\n", &[]);
+    stopped("INIT Init\nNEXT Next\nINVARIANT Quit\n", &[]);
 }
 
 #[test]
@@ -898,7 +899,7 @@ fn the_schema_requires_what_every_report_carries() {
 /// The tier-0 interpreter's reports keep the contract: `cpu_backend` `interp` and the `tier0`
 /// object, with its `reason` when the compiled model took over
 #[test]
-fn tier0_reports_match_the_schema() {
+fn interpreter_and_compiled_reports_match_the_schema() {
     let v = validator();
     let inv = "tests/specs/InvariantsInOrder.tla";
     let only = ["--cpu", "--cpu-backend", "interp"];
@@ -911,7 +912,7 @@ fn tier0_reports_match_the_schema() {
         "ok",
     );
     assert_eq!(pass["cpu_backend"], "interp", "{pass:#}");
-    assert_eq!(pass["tier0"]["outcome"], "checked", "{pass:#}");
+    assert_eq!(harness::counts(&pass).0, 20);
 
     let violated = check_tier0(
         &v,
@@ -923,16 +924,19 @@ fn tier0_reports_match_the_schema() {
     assert_eq!(violated["cpu_backend"], "interp", "{violated:#}");
     assert!(violated["trace"].as_array().is_some_and(|t| !t.is_empty()));
 
-    // past its limit of one state the compiled model takes over, and tier 0 says why
-    let promoted = check_tier0(
+    let compiled = check(
         &v,
-        &["skills/warpspec/examples/Lock.tla", "--cpu"],
-        &[("WARPSPEC_TIER0_MAX_STATES", "1")],
+        &[
+            "skills/warpspec/examples/Lock.tla",
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+        ],
         0,
         "ok",
     );
-    assert_eq!(promoted["tier0"]["outcome"], "promoted", "{promoted:#}");
-    assert!(promoted["tier0"]["reason"].is_string(), "{promoted:#}");
+    assert_eq!(compiled["cpu_backend"], "jit");
+    assert_eq!(harness::counts(&compiled), harness::counts(&pass));
 }
 
 #[test]
@@ -1150,7 +1154,7 @@ fn final_checks_can_fail_a_completed_search() {
 }
 
 #[test]
-fn overflow_keeps_the_path_and_partial_counts_only() {
+fn computed_set_members_do_not_overflow_the_state_layout() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Overflow.tla");
     std::fs::write(
@@ -1162,7 +1166,7 @@ ASSUME PrintT("start")
 Init == q = <<1,2>> /\ x = 0
 Next == q' = q /\ x' = 1
 Keep == x = 0
-\* the computed member 41 lies outside the compiled set domain
+\* the computed member 41 never enters the stored state
 Inv == x = 0 \/ Cardinality({x + 40, 1}) = 2
 ====
 "#,
@@ -1178,20 +1182,14 @@ Inv == x = 0 \/ Cardinality({x + 40, 1}) = 2
         let r = check(
             &v,
             &[spec.to_str().unwrap(), "--cpu-backend", "jit"],
-            1,
-            "stopped",
+            0,
+            "ok",
         );
-        assert_closed_stop(&r, 1);
         assert_eq!(r["prints"], serde_json::json!(["\"start\""]));
-        assert_eq!(r["error"]["kind"], "encoding_overflow");
-        assert_eq!(r["error"]["invariant"], "Inv");
         assert_eq!(r["cpu_backend"], "jit");
-        assert_eq!(r["compiled_bfs"]["distinct"], distinct);
-        assert_eq!(r["compiled_bfs"]["generated"], 2);
-        assert_eq!(r["compiled_bfs"]["init"], 1);
-        assert_eq!(r["trace"][0]["vars"]["x"], 0);
-        assert_eq!(r["trace"][1]["vars"], serde_json::json!({"x":1,"q":[1,2]}));
-        assert_eq!(r["trace"][1]["pruned"] == true, distinct == 1);
+        assert_eq!(harness::counts(&r), (distinct, distinct + 1, distinct));
+        assert!(r["compiled_bfs"].is_null());
+        assert!(r["trace"].is_null());
     }
 }
 

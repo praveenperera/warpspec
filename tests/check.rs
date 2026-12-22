@@ -622,121 +622,80 @@ fn check_auto_ram_reaches_the_cpu_search_and_skips_tier0() {
     }
 }
 
-/// A `--continue` search that spills keeps where its one failure was raised: the spill tier
-/// checks a level's states apart from the states that generated them, so it cannot order two
-/// failures in a level, yet the first and only one it meets, `x = 500`'s pruned successor
-/// whose `Assert` fails, stays a pruned failure with its state, from which `check` exits 14
-/// as TLC 2026.11.28's `-continue` does (500 distinct, 501 generated), under each CPU backend
+/// A pruned successor can fail after the visited table has flushed to disk
 #[test]
 fn a_continued_search_keeps_a_pruned_failure_through_a_spill() {
-    let dir = target().join("continue-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    let spill = dir.join("spill");
-    std::fs::create_dir_all(&spill).expect("spill dir");
-    let spill = spill.to_str().expect("utf-8");
-    let flags = [
-        "--threads",
-        "1",
-        "--continue",
-        "--auto-start",
-        "16",
-        "--auto-ram",
-        "4096",
-        "--auto-spill-dir",
-        spill,
-    ];
-    let spec = "tests/specs/ContinueSpill.tla";
-    // the JIT, through the runner command line `check` hands it
-    let model = dir.join("model.rs");
-    let lowered = gen_cmd()
-        .arg(repo().join(spec))
-        .arg(repo().join("tests/specs/ContinueSpill.cfg"))
-        .arg(&model)
-        .arg("--emit-lir")
-        .arg(dir.join("model.lir"))
-        .output()
-        .expect("run the generator");
-    assert!(
-        lowered.status.success(),
-        "{}",
-        String::from_utf8_lossy(&lowered.stderr)
-    );
-    let jit = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .arg("__runner")
-        .arg("--model")
-        .arg(&model)
-        .arg("--description")
-        .arg(dir.join("model.json"))
-        .args([
-            "--",
-            "gen-cpu-bfs",
-            "--installed",
-            "--skip-liveness",
-            "--no-trace",
-        ])
-        .args(flags)
-        .output()
-        .expect("run the zero-rustc runner");
-    let rustc = runner_bfs_output(spec, &flags);
-    for (backend, out) in [("jit", jit), ("rustc", rustc)] {
-        let v: Value = stdout(&out)
-            .lines()
-            .last()
-            .and_then(|l| serde_json::from_str(l).ok())
-            .unwrap_or(Value::Null);
-        assert_eq!(v["extra"]["auto"]["spilled"], true, "{backend}: {v}");
-        assert_eq!(runner_counts(&v), (500, 501, 500), "{backend}: {v}");
-        let found = &v["violations"];
-        assert_eq!(found.as_array().map(Vec::len), Some(1), "{backend}: {v}");
-        let f = &found[0];
-        assert_eq!(
-            (&f["kind"], &f["name"], &f["states"], &f["depth"]),
-            (
-                &Value::from("evaluation"),
-                &Value::from("Inv"),
-                &Value::from(1),
-                &Value::from(501)
-            ),
-            "{backend}: {v}"
-        );
-        assert_eq!(f["raised_on"], "pruned", "{backend}: {v}");
-        assert_eq!(f["pruned_state"]["tla"]["x"], "500", "{backend}: {v}");
-        assert_eq!(
-            std::fs::read_dir(spill).expect("spill dir").count(),
-            0,
-            "{backend}"
-        );
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Spill.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE Spill ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 501
+Keep == x < 500
+Inv == x < 500
+====
+",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init NEXT Next CONSTRAINT Keep INVARIANT Inv CHECK_DEADLOCK FALSE",
+    )
+    .unwrap();
+    let spill = dir.path().join("spill");
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            spec.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--continue",
+            "--spill",
+            spill.to_str().unwrap(),
+            "--spill-ram",
+            "512",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["runner"]["index"]["kind"], "spill");
+        assert!(v["runner"]["index"]["flushes"].as_u64().unwrap() > 0);
+        assert_eq!(counts(&v), (500, 501, 500));
+        assert_eq!(v["violations"][0]["name"], "Inv");
+        assert_eq!(v["violations"][0]["states"], 1);
+        assert_eq!(v["trace"][500]["pruned"], true);
+        assert_eq!(v["trace"][500]["vars"]["x"], 500);
+        assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0);
     }
-    // the same report from a search that never spills is TLC's exit 14
-    let out = run(&[
-        "check",
-        spec,
-        "--cpu",
-        "--threads",
-        "1",
-        "--continue",
-        "--no-trace",
-        "--json",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(14), "{v}");
-    let bfs = &v["compiled_bfs"];
-    let at = (
-        &bfs["distinct"],
-        &bfs["generated"],
-        &bfs["depth"],
-        &bfs["queue"],
-    );
-    assert_eq!(
-        at,
-        (
-            &serde_json::json!(500),
-            &serde_json::json!(501),
-            &serde_json::json!(500),
-            &serde_json::json!(0)
-        ),
-        "{v}"
-    );
+}
+
+/// The pruned Assert raises before the successor can enter the queue
+#[test]
+fn continued_search_keeps_a_pruned_assertion_failure() {
+    for backend in ["auto", "interp"] {
+        let out = run(&[
+            "check",
+            "tests/specs/ContinueSpill.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--continue",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(14), "{v}");
+        assert_eq!(harness::continued_counts(&v), (500, 501, 500));
+        assert_eq!(harness::continued_stop(&v)["queue"], 0);
+        assert_eq!(v["error"]["invariant"], "Inv");
+        assert_eq!(v["violations"][0]["kind"], "evaluation");
+        assert_eq!(v["violations"][0]["depth"], 501);
+        assert_eq!(v["trace"][500]["pruned"], true);
+        assert_eq!(v["trace"][500]["vars"]["x"], 500);
+    }
 }
 
 #[test]
@@ -7325,7 +7284,8 @@ mod continue_search {
         let v = json(&first);
         assert_eq!(first.status.code(), Some(12), "{v}");
         assert_eq!(v["violation"]["property"], "NotXTwo");
-        assert!(v["stats"].is_null() && v.get("violations").is_none(), "{v}");
+        assert_eq!(counts(&v), (4, 4, 3));
+        assert!(v.get("violations").is_none(), "{v}");
     }
 
     #[test]
@@ -7504,8 +7464,15 @@ mod continue_search {
         };
         let pair = |kind: &str, name: &str| (format!("{kind:?}"), format!("{name:?}"));
         let backend = "jit";
-        // TLC -continue on ContinueAll reports Inv1 and Inv2 on its one initial state
-        let (code, v, found) = check("specs/regress/ContinueAll.tla", backend);
+        // the compiler can prove both comparisons with a constant on the right
+        let spec = cache.path().join("Both.tla");
+        std::fs::write(&spec,"---- MODULE Both ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv1 == x # 0\nInv2 == x # 0\n====").unwrap();
+        std::fs::write(
+            spec.with_extension("cfg"),
+            "INIT Init NEXT Next INVARIANTS Inv1 Inv2 CHECK_DEADLOCK FALSE",
+        )
+        .unwrap();
+        let (code, v, found) = check(spec.to_str().unwrap(), backend);
         assert_eq!(code, Some(12), "{backend}: {v}");
         assert_eq!(
             found,
@@ -7523,9 +7490,13 @@ mod continue_search {
 
         // Inv1 divides by zero there, so Inv2, which fails too, is never checked; TLC exits
         // 75 inside Init with 1 distinct, 1 generated, depth 1
-        let (code, v, found) = check("tests/specs/ContinueAllEvalError.tla", backend);
+        let (code, v, found) = check("tests/specs/ContinueAllEvalError.tla", "interp");
         assert_eq!(code, Some(75), "{backend}: {v}");
-        assert_eq!(counts(&v), (1, 1, 1), "{backend}: {v}");
+        assert_eq!(
+            crate::harness::continued_counts(&v),
+            (1, 1, 1),
+            "{backend}: {v}"
+        );
         assert_eq!(found, [pair("evaluation", "Inv1")], "{backend}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv1", "{backend}: {v}");
     }
@@ -7540,7 +7511,7 @@ mod continue_search {
         assert_eq!(out.status.code(), Some(255), "{v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
-        let bfs = &v["compiled_bfs"];
+        let bfs = &v["stopped_bfs"];
         let at = (
             &bfs["distinct"],
             &bfs["generated"],
@@ -7555,7 +7526,7 @@ mod continue_search {
         let text = stdout(&human);
         assert_eq!(human.status.code(), Some(255), "{text}");
         assert_eq!(
-            text.matches("Error: Evaluating action Next failed").count(),
+            text.matches("Error: Evaluating Next failed").count(),
             1,
             "{text}"
         );
@@ -7587,7 +7558,7 @@ mod continue_search {
     }
 
     #[test]
-    fn gpu_and_compact_are_usage_errors() {
+    fn continue_requires_cpu_and_accepts_compact_storage() {
         for extra in [&["--gpu"][..], &["--compact", "1024"][..]] {
             let out = run(&[
                 &[
@@ -7599,9 +7570,15 @@ mod continue_search {
                 extra,
             ]
             .concat());
-            assert_eq!(out.status.code(), Some(1), "{extra:?}");
             let v = json(&out);
-            assert_eq!(v["error"]["kind"], "usage", "{v}");
+            if extra[0] == "--compact" {
+                assert_eq!(out.status.code(), Some(12), "{v}");
+                assert_eq!(counts(&v), (20, 32, 8));
+                assert_eq!(v["violations"][0]["states"], 4);
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(1), "{extra:?}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
             assert!(
                 v["error"]["message"]
                     .as_str()

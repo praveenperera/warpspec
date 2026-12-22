@@ -40,11 +40,11 @@
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stats" }]
     },
     "stopped_bfs": {
-      "description": "The totals TLC closes with after a failure stopped a breadth-first search, counted at the failure as TLC counts them: the failing successor generated and distinct but not queued, the rest of the level queued. Only tier 0 counts these; null after a pass, for a compiled search (see `compiled_bfs`), and for an initial state that violates an invariant or property, after which TLC prints no totals",
+      "description": "The totals TLC closes with after a failure stopped a breadth-first search, counted at the failure as TLC counts them: the failing successor generated and distinct but not queued, the rest of the level queued. The interpreter and tier 0 report these totals; null after a pass, for a compiled search (see `compiled_bfs`), and for an initial state that violates an invariant or property, after which TLC prints no totals",
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stopped_bfs" }]
     },
     "compiled_bfs": {
-      "description": "A compiled search's own counts after a failure stopped it: TLC's at the failure where the search replayed the failing level on one worker, else as the failing level started or as its property check kept them, which need not be TLC's closing totals. The runner does not say which, so these are never typed as TLC's; null after a pass and when tier 0 checked the spec (see `stopped_bfs`)",
+      "description": "A compiled search's own counts after a failure stopped it: TLC's at the failure where the search replayed the failing level on one worker, else as the failing level started or as its property check kept them, which need not be TLC's closing totals. The runner does not say which, so these are never typed as TLC's; null after a pass and when the interpreter or tier 0 checked the spec (see `stopped_bfs`)",
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stopped_bfs" }]
     },
     "simulation": {
@@ -190,6 +190,11 @@
     "violations": {
       "type": ["array", "null"],
       "description": "With --continue, every kind of failure found, the first as `violation` names it. Null when the check cannot report the full list, including when it reports only failures before a stop.",
+      "items": { "$ref": "#/$defs/found" }
+    },
+    "failures_before_stop": {
+      "type": "array",
+      "description": "Failures in encounter order through the Next error or deadlock that ended a continued search.",
       "items": { "$ref": "#/$defs/found" }
     },
     "invariants_before_stop": {

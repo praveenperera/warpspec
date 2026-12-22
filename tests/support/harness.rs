@@ -370,3 +370,22 @@ pub fn wait_for_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// The only counts in a continued report that stopped on a failure
+pub fn continued_stop(v: &Value) -> &Value {
+    assert!(v["stats"].is_null(), "{v}");
+    match (&v["compiled_bfs"], &v["stopped_bfs"]) {
+        (t @ Value::Object(_), Value::Null) | (Value::Null, t @ Value::Object(_)) => t,
+        _ => panic!("expected exactly one set of closing counts: {v}"),
+    }
+}
+
+/// Distinct states, generated states and depth at a continued stop
+pub fn continued_counts(v: &Value) -> (u64, u64, u64) {
+    let s = continued_stop(v);
+    (
+        s["distinct"].as_u64().unwrap(),
+        s["generated"].as_u64().unwrap(),
+        s["depth"].as_u64().unwrap(),
+    )
+}
