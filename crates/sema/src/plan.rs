@@ -210,6 +210,17 @@ pub struct DefinitionSite {
     pub destination: Destination,
 }
 
+/// What a definition startup cannot compute does, where the interpreter refuses it rather than
+/// TLC failing to compute it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefinitionRefusal {
+    /// Startup shows what computing it does, or reads its value
+    Stops,
+    /// Only a finalizer names it and computing it shows nothing. A search that prints no trace
+    /// needs no value, and any other evaluates the definition, which refuses it there
+    LeftToUse,
+}
+
 /// A cfg name resolved to a definition in the initial root table
 #[derive(Clone, Debug)]
 pub struct ConfigReference {
@@ -262,7 +273,7 @@ pub enum StartupStep {
     /// Evaluate a declared constant replacement
     Substitute(ConstantSubstitution),
     /// Evaluate a definition at its own or a replaced slot
-    Define(DefinitionSite),
+    Define(DefinitionSite, DefinitionRefusal),
     /// Read an invariant before behavior selection
     Invariant(ConfigReference),
     /// A TRUE invariant supplied directly in the initial table
@@ -341,7 +352,8 @@ impl ConfigSteps {
         steps.extend(self.view);
         steps.extend(self.symmetry);
         steps.extend(self.mode_error.map(StartupStep::Fail));
-        let mut readers: HashSet<_> = finalizers.filter_map(CfgOp::op).collect();
+        let finalizers = finalizers.filter_map(CfgOp::op).collect();
+        let mut readers = HashSet::new();
         for step in &steps {
             match step {
                 StartupStep::Invariant(r)
@@ -361,7 +373,7 @@ impl ConfigSteps {
                 StartupStep::Behavior(BehaviorSelection::Absent)
                 | StartupStep::ConstantInvariant(_)
                 | StartupStep::Substitute(_)
-                | StartupStep::Define(_)
+                | StartupStep::Define(..)
                 | StartupStep::RequireBehavior
                 | StartupStep::Reward(_)
                 | StartupStep::Periodic(_)
@@ -372,6 +384,7 @@ impl ConfigSteps {
         ModuleWalk {
             fields: steps,
             readers,
+            finalizers,
             storage: StartupStorage(vec![None; operators]),
             steps: Vec::new(),
         }
@@ -381,7 +394,10 @@ impl ConfigSteps {
 /// Builds the definition walk before the ordered fields that will observe its writes
 pub struct ModuleWalk {
     fields: Vec<StartupStep>,
+    /// Definitions whose root entry startup itself reads
     readers: HashSet<OpId>,
+    /// Definitions whose root entry only the end of a search reads
+    finalizers: HashSet<OpId>,
     storage: StartupStorage,
     steps: Vec<StartupStep>,
 }
@@ -395,10 +411,16 @@ impl ModuleWalk {
 
     /// Defer only pure definitions that have no reader of the root entry
     pub fn define(&mut self, site: DefinitionSite, observable: bool) {
-        let eager = observable || self.readers.contains(&site.op);
-        self.storage.visit(site.op, site.at, eager);
-        if eager {
-            self.steps.push(StartupStep::Define(site));
+        let on_refusal = if observable || self.readers.contains(&site.op) {
+            Some(DefinitionRefusal::Stops)
+        } else if self.finalizers.contains(&site.op) {
+            Some(DefinitionRefusal::LeftToUse)
+        } else {
+            None
+        };
+        self.storage.visit(site.op, site.at, on_refusal.is_some());
+        if let Some(on_refusal) = on_refusal {
+            self.steps.push(StartupStep::Define(site, on_refusal));
         }
     }
 

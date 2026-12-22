@@ -392,11 +392,11 @@ impl<'p> Machine<'p> {
                 Ok(Value::TRUE)
             }
             (JavaNative::JsonDeserialize, [Value::Str(p)]) => {
-                let text = self.read_file(p.as_str(), "JsonDeserialize")?;
+                let text = self.read_json(p.as_str(), op, "deserialize")?;
                 formats::json_file_value(&text, p.as_str(), i, budget)
             }
             (JavaNative::NdJsonDeserialize, [Value::Str(p)]) => {
-                let text = self.read_file(p.as_str(), "ndJsonDeserialize")?;
+                let text = self.read_json(p.as_str(), op, "ndDeserialize")?;
                 formats::nd_json_file_value(&text, p.as_str(), i, budget)
             }
             (JavaNative::ToCbor, [v]) => bytes_tuple(cbor::encode(v, "ToCBOR", budget)?, budget),
@@ -416,6 +416,9 @@ impl<'p> Machine<'p> {
                 };
                 Ok(str_of(&formats::svg_elem_made(e, budget, &made)?))
             }
+            (JavaNative::NodesOfDirectedMultiGraph, [_, _, _]) => Err(Fault::unsupported(
+                "SVG!NodesOfDirectedMultiGraph coordinates require the Java graph layout algorithm",
+            )),
             (JavaNative::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)
             }
@@ -1498,11 +1501,15 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// The text of a file
-    fn read_file(&self, path: &str, op: &str) -> R<String> {
-        let p = self.path(path, op)?;
-        let bytes = self.bytes_of(&p, self.read_was(&p, op)?, op)?;
-        utf8(bytes, &p, op)
+    /// A missing JSON file raises the override's IOException at the first use
+    fn read_json(&self, path: &str, op: JavaNative, method: &str) -> R<String> {
+        self.read_if_exists(path, op.id().operator().name)?.ok_or_else(|| {
+            Fault::Method(format!(
+                "Attempted to apply the operator overridden by the Java method\n\
+                 public static tlc2.value.IValue tlc2.overrides.Json.{method}(tlc2.value.impl.StringValue) throws java.io.IOException,\n\
+                 but it produced the following error:\n{path} (No such file or directory)"
+            ))
+        })
     }
 
     /// The text of file `path`, or `None` when nothing is there, read once, as a pipe gives

@@ -307,6 +307,77 @@ impl BuiltinId {
         })
     }
 
+    /// Whether evaluating it may intern a string that is not among its arguments' and that
+    /// `read` does not know from the parsed spec. TLC ranks each string as it interns it
+    pub fn may_make_string(self, read: impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Concat | Self::Tail | Self::SubSeq | Self::ToString | Self::DotDiGraph => true,
+            Self::Java(j) => j.may_make_string(read),
+            // TLC computes a definition that calls it at each use rather than at startup
+            Self::TlcGet => false,
+            Self::BagMethod(_)
+            | Self::Plus
+            | Self::Minus
+            | Self::Times
+            | Self::Div
+            | Self::Mod
+            | Self::Pow
+            | Self::Lt
+            | Self::Gt
+            | Self::Le
+            | Self::Ge
+            | Self::Range
+            | Self::Neg
+            | Self::Nat
+            | Self::IntSet
+            | Self::Real
+            | Self::Union
+            | Self::Intersect
+            | Self::SetMinus
+            | Self::Subseteq
+            | Self::Subset
+            | Self::BigUnion
+            | Self::Domain
+            | Self::Boolean
+            | Self::Strings
+            | Self::Seq
+            | Self::Len
+            | Self::Append
+            | Self::Head
+            | Self::SelectSeq
+            | Self::IsFiniteSet
+            | Self::Cardinality
+            | Self::Print
+            | Self::PrintT
+            | Self::Assert
+            | Self::JavaTime
+            | Self::TlcSet
+            | Self::ColonGt
+            | Self::AtAt
+            | Self::Permutations
+            | Self::SortSeq
+            | Self::RandomElement
+            | Self::Any
+            | Self::TlcEval
+            // the operator each of these applies is walked on its own
+            | Self::FoldSet
+            | Self::FoldFunction
+            | Self::FoldSeq
+            | Self::FoldFunctionOnSet
+            | Self::FoldLeft
+            | Self::FoldRight
+            | Self::FoldLeftDomain
+            | Self::FoldRightDomain
+            | Self::Quantify
+            | Self::SelectInSeq
+            | Self::SelectInSubSeq
+            | Self::SelectLastInSeq
+            | Self::SelectLastInSubSeq
+            | Self::RemoveFirstMatch
+            | Self::FoldBag => false,
+        }
+    }
+
     /// Whether keeping its value across calls can hide an effect or a stale read
     pub fn impure(self) -> bool {
         matches!(self, Self::DotDiGraph) || self.effect_source().is_some_and(|id| !id.pure())
@@ -428,6 +499,7 @@ implemented! {
     CborDeserialize,
     SvgElemToString,
     NodeOfRingNetwork,
+    NodesOfDirectedMultiGraph,
     PointOnLine,
     ChiSquare,
     TlcModelValue,
@@ -526,39 +598,35 @@ impl JavaNative {
     /// no effect, no read, no register, and a value of numbers, Booleans or the strings it
     /// was given
     pub fn same_everywhere(self) -> bool {
+        self.reach() == OverrideEffect::Pure && !self.may_make_string(|_| false)
+    }
+
+    /// Whether TLC's Java may intern a string that is not among its arguments' and that `read`
+    /// does not know from the parsed spec. An operator not shown here to make none may make one
+    pub fn may_make_string(self, read: impl Fn(&str) -> bool) -> bool {
         use JavaNative::*;
-        self.reach() == OverrideEffect::Pure
-            && matches!(
-                self,
-                Atoi | ToCbor
-                    | ChiSquare
-                    | SetToSeq
-                    | SetToSeqs
-                    | AllSubSeqs
-                    | AntiFunction
-                    | Contains
-                    | RemoveFirst
-                    | Suffixes
-                    | IsPrefix
-                    | NodeOfRingNetwork
-                    | PointOnLine
-                    | DyadicReduce
-                    | ConnectedComponents
-                    | LongestCommonPrefix
-                    | IsABag
-                    | IsInjective
-                    | BagIn
-                    | CopiesIn
-                    | BagCardinality
-                    | BagCup
-                    | And
-                    | Or
-                    | Xor
-                    | BitNot
-                    | BitShiftR
-                    | AreConnectedIn
-                    | KSubset
-            )
+        match self {
+            Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | AllSubSeqs | AntiFunction
+            | Contains | RemoveFirst | Suffixes | IsPrefix | IsABag | IsInjective | BagIn
+            | CopiesIn | BagCardinality | BagCup | And | Or | Xor | BitNot | BitShiftR
+            | KSubset => false,
+            // their Java names record fields the text of their own module states too
+            NodeOfRingNetwork | PointOnLine | DyadicReduce | ConnectedComponents
+            | AreConnectedIn => false,
+            // it interns the name of each option it looks up, whether or not the options have it
+            NodesOfDirectedMultiGraph => {
+                let sized = [
+                    "view_width",
+                    "view_height",
+                    "algo",
+                    "node_width",
+                    "node_height",
+                ];
+                let layered = ["Sugiyama", "Eiglsperger"];
+                !sized.into_iter().all(&read) || layered.into_iter().any(&read) && !read("layering")
+            }
+            _ => true,
+        }
     }
 
     /// The effects and external dependencies that constrain evaluation order and reuse

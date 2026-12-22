@@ -9,8 +9,14 @@ use warpspec_interp::{EffectObserver, LiveEffects, ProcessGrant, StartupWrite};
 #[derive(Debug)]
 struct Startup {
     state: Mutex<(EffectGate, LiveStartup)>,
-    /// Whether the owner lets the checker create its own output files
-    outputs: bool,
+    policy: Policy,
+}
+
+#[derive(Debug, PartialEq)]
+enum Policy {
+    All,
+    DenyOutput,
+    ReadOnly,
 }
 
 impl EffectObserver for Startup {
@@ -19,6 +25,9 @@ impl EffectObserver for Startup {
         _: &std::path::Path,
         apply: &mut dyn FnMut(WorldWritePermit<'_>),
     ) -> Result<(), String> {
+        if self.policy == Policy::ReadOnly {
+            return Err("file writes denied".into());
+        }
         let (gate, start) = &mut *self.state.lock().unwrap();
         apply(gate.authorize_write(start).unwrap());
         Ok(())
@@ -28,6 +37,9 @@ impl EffectObserver for Startup {
         _: ProcessGrant,
         launch: &mut dyn FnMut(ProcessPermit<'_>),
     ) -> Result<(), String> {
+        if self.policy == Policy::ReadOnly {
+            return Err("processes denied".into());
+        }
         let (gate, start) = &mut *self.state.lock().unwrap();
         launch(gate.authorize_process(start).unwrap());
         Ok(())
@@ -46,9 +58,11 @@ impl EffectObserver for Startup {
         StartupWrite::Pending
     }
     fn permit_output(&self, path: &std::path::Path) -> Result<(), String> {
-        match self.outputs {
-            true => Ok(()),
-            false => Err(format!("the owner denies {}", path.display())),
+        match self.policy {
+            Policy::All => Ok(()),
+            Policy::DenyOutput | Policy::ReadOnly => {
+                Err(format!("the owner denies {}", path.display()))
+            }
         }
     }
     fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String> {
@@ -67,15 +81,20 @@ impl EffectObserver for Startup {
 
 /// A live owner of startup that grants every effect
 pub fn startup() -> LiveEffects {
-    owner(true)
+    owner(Policy::All)
 }
 
 /// A live owner of startup that grants every effect but the checker's own output files
 pub fn startup_denying_output() -> LiveEffects {
-    owner(false)
+    owner(Policy::DenyOutput)
 }
 
-fn owner(outputs: bool) -> LiveEffects {
+/// Live host reads and buffered prints without process launches or file writes
+pub fn read_only() -> LiveEffects {
+    owner(Policy::ReadOnly)
+}
+
+fn owner(policy: Policy) -> LiveEffects {
     let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
     let auth = gate.grant_live(FirstOwner::Tier0).unwrap().authority;
     let StartupHandle::Perform(auth) = gate.begin_startup(auth).unwrap() else {
@@ -83,6 +102,6 @@ fn owner(outputs: bool) -> LiveEffects {
     };
     LiveEffects::new(Arc::new(Startup {
         state: Mutex::new((gate, auth)),
-        outputs,
+        policy,
     }))
 }

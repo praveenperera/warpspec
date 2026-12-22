@@ -7,7 +7,8 @@ use serde_json::{Value, json as value};
 
 use crate::harness::{counts, json, run};
 use crate::support::{
-    BACKENDS, Run, Tlc, arg, assert_report, check_every_run, check_modes, write_spec,
+    BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, check_every_run, check_modes,
+    write_spec,
 };
 
 pub(crate) fn assert_unsupported(code: Option<i32>, v: &Value, message: &str, prints: &[&str]) {
@@ -710,5 +711,58 @@ fn a_later_cfg_error_behind_a_deferred_invariant_stop_is_refused() {
                 "The constraint Nope specified in the configuration file\nis not defined in the specification.",
             ),
         },
+    );
+}
+
+/// TLC computes `Unused` at startup, which ranks the prefix it makes before `"zz"`, so CHOOSE
+/// takes the prefix and breaks `Inv` (exit 12, 2 generated, 2 distinct). Tier 0 once skipped the
+/// definition and passed. A compiled backend that cannot rank the strings gives no answer
+#[test]
+fn a_string_an_unused_constant_makes_decides_a_later_choose() {
+    let tla = r#"---- MODULE M ----
+EXTENDS SequencesExt
+VARIABLE x
+Unused == LongestCommonPrefix({"reviewprefix1", "reviewprefix2"})
+Init == x = ""
+Next == x' = CHOOSE s \in {"z" \o "z", SubSeq("reviewprefix1", 1, 12)} : TRUE
+Inv == x = "" \/ Len(x) = 2
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (run, code, v) in startup_runs(tla, cfg) {
+        let at = format!("{run:?}");
+        if code == Some(1) {
+            assert!(!matches!(run, Run::Interp | Run::AutoCold), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            for field in ["stats", "violation", "trace"] {
+                assert_eq!(v[field], Value::Null, "{at} {field}: {v}");
+            }
+            continue;
+        }
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["stats"]["generated"], 2, "{at}: {v}");
+        assert_eq!(v["stats"]["distinct"], 2, "{at}: {v}");
+        assert!(v["trace"].to_string().contains("reviewprefix"), "{at}: {v}");
+    }
+}
+
+/// The same prefix used as a state's value is an ordinary constant (2 generated, 1 distinct)
+#[test]
+fn a_common_prefix_of_strings_is_an_ordinary_constant() {
+    let tla = r#"---- MODULE M ----
+EXTENDS SequencesExt
+VARIABLE x
+Prefix == LongestCommonPrefix({"reviewprefix1", "reviewprefix2"})
+Init == x = Prefix
+Next == UNCHANGED x
+====
+"#;
+    assert_verdict(
+        "Prefix",
+        tla,
+        "INIT Init\nNEXT Next\n",
+        &[],
+        Verdict::Ok(1, 2),
     );
 }

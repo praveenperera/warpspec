@@ -603,7 +603,8 @@ impl JavaOverride {
         match self {
             Self::AssertError | Self::Serialize | Self::Deserialize => Conditional(ExceptionText),
             Self::IoEnv | Self::CausalOrder => Conditional(HashOrder),
-            Self::NodesOfDirectedMultiGraph | Self::KSubset => Refused(JavaClass),
+            Self::NodesOfDirectedMultiGraph => Conditional(JavaClass),
+            Self::KSubset => Refused(JavaClass),
             Self::TlcEvalDefinition => Refused(DynamicDefinition),
             _ => Available,
         }
