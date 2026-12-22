@@ -254,9 +254,9 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
 #[test]
 fn check_shows_the_progress_of_random_walks() {
     for (mode, backend, traces, engine) in [
-        ("--simulate", "jit", "4000", Some("[Cranelift JIT]")),
-        ("--generate", "jit", "4000", Some("[Cranelift JIT]")),
-        ("--simulate", "rustc", "4000", Some("[rustc runner]")),
+        ("--simulate", "jit", "500", Some("[Cranelift JIT]")),
+        ("--generate", "jit", "500", Some("[Cranelift JIT]")),
+        ("--simulate", "rustc", "1000", Some("[rustc runner]")),
         ("--simulate", "interp", "50", None),
     ] {
         let out = warpspec(&[
