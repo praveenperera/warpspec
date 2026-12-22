@@ -877,7 +877,8 @@ struct WsTrEmit {
         if (ws_tr_pruned_inv(c)) {
             pcode[pat] = c;
             pslot[pat] = k;
-            pafter[pat] = (ws_u32)(at - at0);
+            // capped as the count is and as the PTX kernel stores it, never wrapped
+            pafter[pat] = at - at0 < WS_TR_SATURATED ? (ws_u32)(at - at0) : WS_TR_SATURATED;
             for (unsigned long long j = 0; j < N; j++) {
                 pit[pat * N + j] = from[j];
             }

@@ -597,7 +597,8 @@ Inv == x \\in {0, 1}
             "{:?}",
             c.settled.err()
         );
-        assert!(matches!(stop_reason(&c), ClaimStop::Refusal { .. }));
+        // the limit is this machine's, not the model's, so the claim is no refusal of it
+        assert!(matches!(stop_reason(&c), ClaimStop::Internal { .. }));
         assert_eq!(c.archive, None);
     }
 

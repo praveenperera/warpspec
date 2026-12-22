@@ -1057,6 +1057,32 @@ impl Stop {
             }
         }
     }
+
+    /// The same stop without the lines the spec printed before it, for a caller that shows
+    /// none of them
+    pub fn without_prints(self) -> Self {
+        match self {
+            Stop::Startup { stop, warned, .. } => Stop::Startup {
+                stop: Box::new(stop.without_prints()),
+                prints: Vec::new(),
+                warned,
+            },
+            Stop::FaultAfterStartup { why, .. } => Stop::Fault(why),
+            Stop::UnsupportedAfterStartup { why, .. } => Stop::Unsupported(why),
+            Stop::TableFull(_) => Stop::TableFull(Printed::default()),
+            Stop::Limit(_)
+            | Stop::MaybeEval(_)
+            | Stop::Unsupported(_)
+            | Stop::Fault(_)
+            | Stop::Spec(_)
+            | Stop::NumberTooBig { .. }
+            | Stop::Config(_)
+            | Stop::ConfigFile(..)
+            | Stop::MissingNext
+            | Stop::ConstantCheck { .. }
+            | Stop::Memory(_) => self,
+        }
+    }
 }
 
 /// A state of a trace, the action into it, whether the constraints pruned it,

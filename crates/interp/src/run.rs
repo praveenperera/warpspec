@@ -220,6 +220,15 @@ pub struct StartupReport {
     pub under_symmetry: Option<UnderSymmetry>,
 }
 
+impl StartupReport {
+    /// The same report without the lines the spec printed, for a caller that shows none of them
+    pub fn without_prints(mut self) -> Self {
+        self.prints.clear();
+        self.messages.before_assumptions = self.messages.before_assumptions.map(|_| 0);
+        self
+    }
+}
+
 /// A lookup TLC's finalizers may make of the finished search: [`Registers`] or [`SeenStates`]
 pub trait LookupKind: sealed::Kind {
     /// What the search hands on for this lookup, where a finalizer may make it

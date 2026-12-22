@@ -24,13 +24,13 @@ pub(crate) fn usage(message: &str, mode: Option<&'static str>) {
     );
 }
 
-/// A check stopped before it began because its warpspec could not be pinned
-pub(super) fn pin(output: &Output, e: &crate::install::PinError) -> ExitCode {
+/// A check stopped before it began, on how it was run rather than on its spec
+pub(super) fn unstarted(output: &Output, message: &str, hint: Option<&str>) -> ExitCode {
     publish(
         output,
         StopTag::Kind(StopKind::Usage),
-        &e.message(),
-        e.hint(),
+        message,
+        hint,
         &[],
         Evidence::None,
     )

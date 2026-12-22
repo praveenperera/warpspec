@@ -123,7 +123,8 @@ struct TrEmit {
         if (ws_tr_pruned_inv(c)) {
             pcode[pat] = c;
             pslot[pat] = k;
-            pafter[pat] = uint(at - at0);
+            // capped as the count is and as the PTX kernel stores it, never wrapped
+            pafter[pat] = at - at0 < WS_TR_SATURATED ? uint(at - at0) : WS_TR_SATURATED;
             for (ulong j = 0; j < N; j++) {
                 pit[pat * N + j] = from[j];
             }

@@ -6,7 +6,7 @@
 //! the generator adds the ones only it can see (liveness PROPERTIES, the constraints that
 //! prune checked states) and the checker CLI those of the machine and the command line (no
 //! device, a flag the backend lacks). The JSON form, `{"kind": "liveness", "subject": ...}`, is what
-//! `warpspec-gen --gpu-eligibility` writes and `warpspec check --json` reports
+//! `warpspec check --json` and `--gpu-report --json` report
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -263,13 +263,23 @@ pub enum IntegerLimit {
 }
 
 impl IntegerLimit {
-    /// Refuse an integer the target compiler cannot represent
-    pub fn check(self, bits: u32) -> Result<(), Blocker> {
-        let limit = match self {
+    /// The widest integer the compiler has
+    pub const fn bits(self) -> u32 {
+        match self {
             Self::Bits64 => 64,
             Self::Bits128 => 128,
-        };
-        if bits > limit {
+        }
+    }
+
+    /// Whether the compiler has integers of `bits` bits
+    pub const fn holds(self, bits: u32) -> bool {
+        bits <= self.bits()
+    }
+
+    /// Refuse an integer the target compiler cannot represent
+    pub fn check(self, bits: u32) -> Result<(), Blocker> {
+        if !self.holds(bits) {
+            let limit = self.bits();
             return Err(Blocker::new(
                 Kind::WideInteger { bits, limit },
                 format!(

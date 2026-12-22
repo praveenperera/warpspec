@@ -144,7 +144,7 @@ fn a_cut_ring_with_a_promoted_property_emits_every_dialect_with_its_pruned_check
             .map(|s| s.label.as_str())
             .collect::<Vec<_>>(),
         [
-            "Overflow: TLC's integers are 32-bit",
+            "integer exceeds the canonical width",
             "The second argument of % should be a positive number"
         ]
     );
@@ -227,8 +227,7 @@ fn a_gpu_target_refuses_what_it_cannot_run_rather_than_dropping_it() {
         .replace("Bound == n <= 5", "Bound == TRUE");
     let d = declined("Counter", &mixed, cfg, GPU);
     assert!(
-        matches!(&d, DeclineReason::LayoutLimit { why, .. }
-            if why == "a value with no packed shape needs the CPU's interned arena"),
+        matches!(&d, DeclineReason::InternedHandle { variable: Some((_, name)) } if name == "n"),
         "{d:?}"
     );
     // a probe may leave checks out, so it never yields a kernel a verdict reads

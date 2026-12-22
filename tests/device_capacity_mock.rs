@@ -656,7 +656,7 @@ impl TraceDevice for Replay {
         o: &OrderedOffsets,
         _: usize,
         _: usize,
-    ) -> Result<Row, SearchError> {
+    ) -> Result<Vec<Row>, SearchError> {
         assert!(matches!(self, Self::Complete | Self::Short));
         let mut builds: Row = states[..o.ends().len()]
             .iter()
@@ -666,7 +666,7 @@ impl TraceDevice for Replay {
         if matches!(self, Self::Short) {
             builds.pop();
         }
-        Ok(builds)
+        o.rows(builds).map_err(|e| SearchError::Stopped(e.into()))
     }
     fn emit(
         &mut self,

@@ -32,9 +32,11 @@ pub mod core_ir;
 pub mod lower;
 pub mod schema;
 pub mod specialize;
+pub mod survey;
 mod symmetry;
 pub mod types;
 
+pub use survey::{GpuRefusal, Survey};
 pub use types::{
     Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant,
@@ -52,7 +54,11 @@ pub fn compile(
     input: &CompilerInput<'_>,
     options: CompileOptions,
 ) -> Result<CompiledPackage, LowerError> {
-    let solved = analysis::analyze(input, options)?;
+    package(analysis::analyze(input, options)?)
+}
+
+/// The passes after the analysis, whose first decline is the check's
+fn package(solved: analysis::Solved<'_, '_>) -> Result<CompiledPackage, LowerError> {
     if matches!(
         solved.proof(solved.search.init.id()),
         analysis::Proof::Proven {
