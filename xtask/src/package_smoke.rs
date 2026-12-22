@@ -65,9 +65,9 @@ pub fn run(root: &Path, work: Option<PathBuf>, keep: bool) -> Result<()> {
     let installed = started.elapsed();
 
     let cache = work.join("cache");
-    doctor(&bin, &cache)?;
+    let hash = doctor(&bin, &cache)?;
     check(root, &bin, &cache, &work.join("specs"))?;
-    runtime_tree(&cache)?;
+    runtime_tree(&cache, &hash)?;
     println!(
         "package-smoke passed: packaged in {:.0?}, installed in {:.0?}, checked in {:.0?}",
         packaged,
@@ -218,8 +218,9 @@ fn json(cmd: &mut Command) -> Result<(Option<i32>, Value)> {
     Ok((output.status.code(), value))
 }
 
-/// The doctor finds the runtime sources embedded and ready for standalone runner builds
-fn doctor(bin: &Path, cache: &Path) -> Result<()> {
+/// The doctor finds the runtime sources embedded and ready for standalone runner builds; returns
+/// the hash that names them
+fn doctor(bin: &Path, cache: &Path) -> Result<String> {
     let (_, v) = json(
         Command::new(bin)
             .args(["doctor", "--json", "--cache-dir"])
@@ -231,13 +232,11 @@ fn doctor(bin: &Path, cache: &Path) -> Result<()> {
         v["runtime"]["available"] == true,
         "runtime not embedded: {v}"
     );
-    ensure!(
-        v["runtime"]["hash"]
-            .as_str()
-            .is_some_and(|hash| !hash.is_empty()),
-        "runtime hash missing: {v}"
-    );
-    Ok(())
+    v["runtime"]["hash"]
+        .as_str()
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| eyre!("runtime hash missing: {v}"))
 }
 
 /// The installed binary checks the spec on the rustc runner, outside the checkout, with TLC's
@@ -285,16 +284,27 @@ fn check(root: &Path, bin: &Path, cache: &Path, specs: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The runtime tree the check wrote holds the published crates' sources, with no kernel crate
-fn runtime_tree(cache: &Path) -> Result<()> {
-    let runtime = cache.join("v1/runtime");
-    let trees: Vec<PathBuf> = std::fs::read_dir(&runtime)
-        .wrap_err_with(|| format!("reading {}", runtime.display()))?
+/// The one entry of `dir`, which must be named `name`
+fn only_entry(dir: &Path, name: &str) -> Result<PathBuf> {
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .wrap_err_with(|| format!("reading {}", dir.display()))?
         .map(|e| e.map(|e| e.path()))
         .collect::<std::io::Result<_>>()?;
-    let [tree] = trees.as_slice() else {
-        bail!("expected one runtime tree, found {trees:?}");
-    };
+    match entries.as_slice() {
+        [entry] if entry.file_name().is_some_and(|n| n == name) => Ok(entry.clone()),
+        _ => bail!(
+            "expected only {name} in {}, found {entries:?}",
+            dir.display()
+        ),
+    }
+}
+
+/// The runtime tree the check built its runner from, named by the `hash` the doctor reports,
+/// holds the published crates' sources, with no kernel crate
+fn runtime_tree(cache: &Path, hash: &str) -> Result<()> {
+    // each runtime's runners build in a target directory of their own, which holds the tree
+    let work = only_entry(&cache.join("v1/targets"), hash)?;
+    let tree = only_entry(&work.join("runtime"), hash)?;
     for file in [
         "abi/Cargo.toml",
         "abi/src/lib.rs",
