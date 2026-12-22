@@ -41,13 +41,14 @@ mod rules;
 mod solve;
 mod transfer;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId, VarId,
 };
+use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{
     ActiveCheck, CapturedBinding, CapturedScope, CompilerInput, DeferredBinding, StartupAction,
 };
@@ -402,6 +403,9 @@ pub(super) struct Applications<'p> {
     pub(super) folds: HashMap<ExprId, FoldProof>,
     /// Maximum number of elements reached by each eager sequence walk
     pub(super) sequence_walks: HashMap<ExprId, u32>,
+    /// Every key each function constructor's bound sets gave it, joined over every evaluation:
+    /// the keys a constructor whose domain a run computes unrolls over
+    pub(super) constructor_keys: HashMap<ExprId, HashSet<CanonValue>>,
     /// Longest intermediate sequence reached by an append or concatenation
     pub(super) sequence_room: u32,
     /// How TLC holds the set each expression evaluates to and what building it charges,
@@ -527,6 +531,27 @@ fn saved<'p>(
     }))
 }
 
+/// The operator of the Java method that makes `check` before its definition is evaluated
+fn bag_method(check: BagCheck) -> JavaOverride {
+    match check {
+        BagCheck::Image => JavaOverride::BagOfAll,
+        BagCheck::Difference => JavaOverride::BagDiff,
+        BagCheck::Subset => JavaOverride::SubBagEq,
+        BagCheck::Union => JavaOverride::BagUnion,
+        BagCheck::Set => JavaOverride::SetToBag,
+        BagCheck::Function => JavaOverride::BagToSet,
+    }
+}
+
+/// Why a Java method whose operand order and checks are not proven has no application
+fn unplanned(java: JavaOverride) -> String {
+    let op = java.operator();
+    format!(
+        "{}!{}, a Java method without a proven operand plan",
+        op.module, op.name
+    )
+}
+
 /// Resolve the target before evaluating any arguments. Dynamic function targets whose
 /// entry could assign or defer effects must not fall back to building all entries
 fn application<'p>(
@@ -586,11 +611,15 @@ fn application<'p>(
             Ok(Application::Walk)
         }
         ExprKind::Builtin(..) if !entry.evaluates_value() => Ok(Application::Predicate),
+        // the operand's checks precede the source body, which gives the result
+        ExprKind::Builtin(b @ BuiltinId::BagMethod(BagCheck::Set | BagCheck::Function), args) => {
+            Ok(Application::EagerOperands(*b, args))
+        }
+        ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(e, unplanned(bag_method(*check))),
+        ExprKind::Builtin(BuiltinId::Java(j), _) => gap(e, unplanned(j.id())),
         ExprKind::Builtin(
             BuiltinId::SelectSeq
             | BuiltinId::SortSeq
-            | BuiltinId::Java(_)
-            | BuiltinId::BagMethod(_)
             | BuiltinId::Quantify
             | BuiltinId::SelectInSeq
             | BuiltinId::SelectInSubSeq
@@ -806,7 +835,7 @@ impl<'a> SearchPlan<'a> {
         {
             for frame in frames {
                 if let Capture::Definitions(group) = frame {
-                    nonrecursive(group)?;
+                    nonrecursive(group, None)?;
                 }
             }
         }
@@ -1262,11 +1291,13 @@ fn admission(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), Decline
     Ok(())
 }
 
-fn nonrecursive(group: &LetGroup) -> Result<(), DeclineReason> {
+/// Declines a recursive definition of `group`, a LET of the operator `within`
+fn nonrecursive(group: &LetGroup, within: Option<&str>) -> Result<(), DeclineReason> {
     if let Some(d) = group.defs.iter().find(|d| d.recursive) {
+        let of = within.map_or(String::new(), |op| format!(" of {op}"));
         return Err(DeclineReason::UnboundedRecursion {
             scc: Vec::new(),
-            why: format!("LET definition {} is recursive", d.name),
+            why: format!("LET definition {}{of} is recursive", d.name),
         });
     }
     Ok(())
@@ -1279,14 +1310,25 @@ fn recursive_lets(
 ) -> Result<(), DeclineReason> {
     search.check_nonrecursive_captures()?;
     let mut result = Ok(());
-    each_reached(input, graph, &mut |_, e| {
-        if result.is_ok()
-            && let ExprKind::Let(g, _) = &e.kind
-        {
-            result = nonrecursive(g);
+    // a Bags operator TLC computes in Java, whose definition recurses in helpers it never
+    // evaluates: the operator is what the model uses, so the decline names it
+    let mut method = None;
+    each_reached(input, graph, &mut |owner, e| match &e.kind {
+        ExprKind::Let(g, _) if result.is_ok() => {
+            let within = owner.map(|id| input.program.ops[id].name.as_str());
+            result = nonrecursive(g, within);
         }
+        ExprKind::Builtin(BuiltinId::BagMethod(check @ (BagCheck::Image | BagCheck::Union)), _)
+            if method.is_none() =>
+        {
+            method = Some(unplanned(bag_method(*check)));
+        }
+        _ => {}
     });
-    result
+    match (result, method) {
+        (Err(_), Some(why)) => Err(DeclineReason::UnsupportedFeature { why }),
+        (result, _) => result,
+    }
 }
 
 /// Declines effects the target cannot perform

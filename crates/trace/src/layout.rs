@@ -907,6 +907,45 @@ mod tests {
     }
 
     #[test]
+    fn a_map_with_a_value_at_an_absent_key_is_malformed() {
+        let vars = vec![Var {
+            name: "m".into(),
+            lay: Lay::Dom {
+                dom: Dom {
+                    univ: 0,
+                    names: vec![false; 2],
+                    val: Ty::Int { lo: 1 },
+                },
+                // one bit more than the keys need
+                chunks: vec![pos(0, 0, 3)],
+                vals: vec![pos(0, 3, 2), pos(0, 5, 2)],
+            },
+        }];
+        let keys = vec![
+            Val::Int(4),
+            Val::Seq(vec![Val::Int(1), Val::Str("a".into())]),
+        ];
+        let l = Layout::new(1, vars, vec![], vec![keys.clone()]).unwrap();
+        // domain {4}, m[4] = 3
+        let good = 0b01 | (2 << 3);
+        assert_eq!(
+            l.try_decode_var(&[good], 0),
+            Ok(Val::Fun(vec![(keys[0].clone(), Val::Int(3))]))
+        );
+        // the tuple is absent and still has a value, a state no packing gives
+        assert_eq!(
+            l.try_decode_var(&[good | (1 << 5)], 0),
+            Err(DecodeError::NonzeroTail)
+        );
+        // a presence bit past the last key
+        assert_eq!(
+            l.try_decode_var(&[good | (1 << 2)], 0),
+            Err(DecodeError::NonzeroTail)
+        );
+        assert_eq!(l.try_decode_var(&[0], 0), Ok(Val::Seq(vec![])));
+    }
+
+    #[test]
     fn wide_sequences_read_both_words() {
         let vars = vec![Var {
             name: "s".into(),

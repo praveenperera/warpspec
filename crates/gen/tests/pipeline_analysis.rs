@@ -1095,6 +1095,14 @@ fn bound_of(e: &str, b: &Bounds, depth: usize) -> Option<String> {
                 false => Some(format!("({})", parts.join(" /\\ "))),
             }
         }
+        Bounds::Map { universe, range } => {
+            let within = format!("DOMAIN {e} \\subseteq {{{}}}", shown(universe).join(", "));
+            let each = bound_of(&format!("{e}[{m}]"), range, depth + 1);
+            Some(match each {
+                Some(each) => format!("({within} /\\ \\A {m} \\in DOMAIN {e} : {each})"),
+                None => format!("({within})"),
+            })
+        }
         Bounds::None | Bounds::Tuple(_) | Bounds::Dynamic => None,
     }
 }

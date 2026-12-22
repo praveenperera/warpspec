@@ -10,15 +10,20 @@
 //!
 //! A sequence is its length then `max_len` element slots, and a sparse set its member count
 //! then `cap` member slots holding its members in TLC's order; every slot past the length or
-//! count holds zero bits, so equal values pack to equal words
+//! count holds zero bits, so equal values pack to equal words. A function whose domain changes
+//! is one presence bit per key of its universe then one value slot per key, zero bits where
+//! the key is absent
+
+use std::collections::BTreeMap;
 
 use warpspec_lir::build::state::{Leaf, read, write};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal, TypedVal};
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::rep::{Kind, Rep, Universes, graph, index};
+use super::rep::{Keys, Kind, MAX_UNIVERSE, Rep, Universes, graph, index};
 use super::stop::{LR, bug, carry};
+use super::walk::u64v;
 use warpspec_sema::hir::VarId;
 
 use crate::pipeline::schema::Placement;
@@ -50,6 +55,12 @@ pub enum Field {
     /// The value at each key, in key order
     Fun {
         keys: Vec<CanonValue>,
+        range: Vec<Field>,
+    },
+    /// One presence bit per key of `universe`, then the value at each, zero where absent
+    Map {
+        present: Option<Leaf>,
+        universe: Vec<CanonValue>,
         range: Vec<Field>,
     },
     /// The length, then one slot per position up to the capacity
@@ -237,6 +248,23 @@ impl Fields<'_> {
                     range: keys.iter().map(|_| self.field(range)).collect::<LR<_>>()?,
                 }
             }
+            VarRepr::Map { universe, range } => {
+                if !distinct(universe) || universe.len() > MAX_UNIVERSE {
+                    return bug(format!(
+                        "the layout of variable {} gives a function one key twice or more keys \
+                         than its presence bits hold",
+                        self.var.index()
+                    ));
+                }
+                self.check_budget(universe.len())?;
+                let bits = u32::try_from(universe.len())
+                    .map_err(|_| limit(self.var, "too many keys to unroll in a packed state"))?;
+                Field::Map {
+                    present: self.leaf(Width::new(bits))?,
+                    universe: universe.clone(),
+                    range: self.elements(range, bits)?,
+                }
+            }
             VarRepr::Seq { max_len, elem, .. } => {
                 let count_width =
                     Width::try_bits_for_count(u64::from(*max_len) + 1, Some(self.var))?;
@@ -306,7 +334,16 @@ fn konst(r: &Rep, v: &CanonValue, u: &Universes) -> LR<StagedVal> {
 
 /// The universe position of `v`, which the layout check proved it has
 fn position(u: &Universes, v: &CanonValue) -> LR<usize> {
-    match u.index(v) {
+    placed(u.index(v), v)
+}
+
+/// The position of the key `v` among the keys of `k`, which the layout check proved it has
+fn key_position(u: &Universes, k: Keys, v: &CanonValue) -> LR<usize> {
+    placed(u.key_index(k, v), v)
+}
+
+fn placed(at: Option<usize>, v: &CanonValue) -> LR<usize> {
+    match at {
         Some(g) => Ok(g),
         None => bug(format!(
             "the layout value {v} is outside the universes, which the check proves"
@@ -404,11 +441,16 @@ impl Field {
                 }
                 all_fit(pairs, u)
             }
-            (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
-                if keys
-                    .iter()
-                    .any(|key| Kind::of_value(key) != Some(*k) || !held(key))
-                {
+            (
+                Field::Fun { keys, range }
+                | Field::Map {
+                    universe: keys,
+                    range,
+                    ..
+                },
+                Rep::Fun(k, r),
+            ) => {
+                if keys.iter().any(|key| u.key_index(*k, key).is_none()) {
                     return bug("a function layout over keys of another kind than its sort's");
                 }
                 all_fit(range.iter().map(|f| (f, &**r)), u)
@@ -437,6 +479,7 @@ impl Field {
                 | Field::Tuple(_)
                 | Field::Record(_)
                 | Field::Fun { .. }
+                | Field::Map { .. }
                 | Field::Seq { .. }
                 | Field::Sparse { .. },
                 _,
@@ -444,25 +487,61 @@ impl Field {
         }
     }
 
-    /// Writes zero bits into every leaf of this part of the state at `place`
-    fn clear(&self, b: &mut BlockBuilder<'_, '_>, place: &StagedPlace) -> BuildResult<()> {
-        let zero = |b: &mut BlockBuilder<'_, '_>, l: &Option<Leaf>| match l {
-            Some(l) => write(b, place.clone(), *l, StagedVal::u64(0)),
-            None => Ok(()),
-        };
+    /// Calls `f` on every leaf of this part of the state, in layout order
+    fn each_leaf(&self, f: &mut dyn FnMut(Leaf) -> BuildResult<()>) -> BuildResult<()> {
         match self {
-            Field::Handle(l) | Field::Bool(l) => zero(b, &Some(*l)),
+            Field::Handle(l) | Field::Bool(l) => f(*l),
             Field::Int { leaf, .. } | Field::Enum { leaf, .. } | Field::BitSet { leaf, .. } => {
-                zero(b, leaf)
+                leaf.map_or(Ok(()), f)
             }
-            Field::Tuple(fs) => fs.iter().try_for_each(|f| f.clear(b, place)),
-            Field::Record(fs) => fs.iter().try_for_each(|(_, f)| f.clear(b, place)),
-            Field::Fun { range, .. } => range.iter().try_for_each(|f| f.clear(b, place)),
-            Field::Seq { len: n, elems } | Field::Sparse { count: n, elems } => {
-                zero(b, n)?;
-                elems.iter().try_for_each(|f| f.clear(b, place))
+            Field::Tuple(fs) => fs.iter().try_for_each(|x| x.each_leaf(f)),
+            Field::Record(fs) => fs.iter().try_for_each(|(_, x)| x.each_leaf(f)),
+            Field::Fun { range, .. } => range.iter().try_for_each(|x| x.each_leaf(f)),
+            Field::Map {
+                present: n,
+                range: elems,
+                ..
+            }
+            | Field::Seq { len: n, elems }
+            | Field::Sparse { count: n, elems } => {
+                n.map_or(Ok(()), &mut *f)?;
+                elems.iter().try_for_each(|x| x.each_leaf(f))
             }
         }
+    }
+
+    /// Writes zero bits into every leaf of this part of the state at `place`
+    fn clear(&self, b: &mut BlockBuilder<'_, '_>, place: &StagedPlace) -> BuildResult<()> {
+        self.each_leaf(&mut |l| write(b, place.clone(), l, StagedVal::u64(0)))
+    }
+
+    /// Writes this part of `state` into the state at `place` as the bits it is packed in,
+    /// which a value a state holds already fits
+    pub fn copy(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        place: &StagedPlace,
+        state: &StagedVal,
+    ) -> BuildResult<()> {
+        let mut words: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        self.each_leaf(&mut |l| {
+            words.entry(l.word()).or_insert((l.state_words(), 0)).1 |= l.bits();
+            Ok(())
+        })?;
+        for (word, (state_words, bits)) in words {
+            let whole = Leaf::new(state_words, word, 0, 64)?;
+            let mut value = read(state.clone(), whole)?;
+            if bits != u64::MAX {
+                let kept = place
+                    .clone()
+                    .index(u64v(word))?
+                    .get()
+                    .bit_and(u64v(!bits))?;
+                value = kept.bit_or(value.bit_and(u64v(bits))?)?;
+            }
+            write(b, place.clone(), whole, value)?;
+        }
+        Ok(())
     }
 
     /// The value of this part of `state` in the register form `rep`
@@ -521,11 +600,11 @@ impl Field {
                     .collect::<LR<_>>()?,
             ),
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
-                let n = u.values(*k).len();
+                let n = u.keys(*k).len();
                 let mut mask = 0u64;
                 let mut vals: Vec<Option<StagedVal>> = vec![None; n];
                 for (key, f) in keys.iter().zip(range) {
-                    let g = position(u, key)?;
+                    let g = key_position(u, *k, key)?;
                     mask |= 1 << g;
                     vals[g] = Some(f.read(b, state, r, u)?);
                 }
@@ -538,6 +617,34 @@ impl Field {
                     StagedVal::u64(mask),
                     StagedVal::array(r.ty(u), elems)?,
                 ])
+            }
+            (
+                Field::Map {
+                    present,
+                    universe,
+                    range,
+                },
+                Rep::Fun(k, r),
+            ) => {
+                let bits = b.share("keys", raw(present)?)?;
+                let mut mask = u64v(0);
+                let mut vals: Vec<Option<StagedVal>> = vec![None; u.keys(*k).len()];
+                for (i, (key, f)) in universe.iter().zip(range).enumerate() {
+                    let g = key_position(u, *k, key)?;
+                    let bit = bits.clone().shift_right(u64v(i as u64))?.bit_and(u64v(1))?;
+                    mask = mask.bit_or(bit.clone().shift_left(u64v(g as u64))?)?;
+                    // an absent key's zero bits read as the zero its register form pads with
+                    vals[g] = Some(StagedVal::select(
+                        bit.ne(u64v(0))?,
+                        f.read(b, state, r, u)?,
+                        r.zero(u)?,
+                    )?);
+                }
+                let elems = vals
+                    .into_iter()
+                    .map(|v| v.map_or_else(|| r.zero(u), Ok))
+                    .collect::<BuildResult<Vec<_>>>()?;
+                StagedVal::tuple(vec![mask, StagedVal::array(r.ty(u), elems)?])
             }
             (Field::BitSet { leaf, universe }, Rep::Members(..)) => {
                 expand_mask(b, raw(leaf)?, universe, rep, u)?
@@ -616,16 +723,38 @@ impl Field {
                 }
                 all
             }
-            (Field::Fun { keys, range }, Rep::Fun(_, r)) => {
+            (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
                 let mut want = 0u64;
                 for x in keys {
-                    want |= 1 << position(u, x)?;
+                    want |= 1 << key_position(u, *k, x)?;
                 }
                 let mut all = v.clone().field(0)?.eq(StagedVal::u64(want))?;
                 for (key, f) in keys.iter().zip(range) {
-                    let g = position(u, key)? as u64;
+                    let g = key_position(u, *k, key)? as u64;
                     let at = v.clone().field(1)?.index(StagedVal::u64(g))?;
                     all = all.and(f.fits(b, &at, r, u)?)?;
+                    all = b.share("fits", all)?;
+                }
+                all
+            }
+            (
+                Field::Map {
+                    universe, range, ..
+                },
+                Rep::Fun(k, r),
+            ) => {
+                let mask = b.share("keys", v.clone().field(0)?)?;
+                let mut allowed = 0u64;
+                for x in universe {
+                    allowed |= 1 << key_position(u, *k, x)?;
+                }
+                // a key the state has no slot for is never dropped
+                let mut all = mask.clone().bit_and(u64v(!allowed))?.eq(u64v(0))?;
+                for (key, f) in universe.iter().zip(range) {
+                    let g = key_position(u, *k, key)? as u64;
+                    let absent = mask.clone().bit_and(u64v(1 << g))?.eq(u64v(0))?;
+                    let at = v.clone().field(1)?.index(u64v(g))?;
+                    all = all.and(absent.or(f.fits(b, &at, r, u)?)?)?;
                     all = b.share("fits", all)?;
                 }
                 all
@@ -716,9 +845,37 @@ impl Field {
                 }
                 Ok(())
             }
-            (Field::Fun { keys, range }, Rep::Fun(_, r)) => {
+            (
+                Field::Map {
+                    present,
+                    universe,
+                    range,
+                },
+                Rep::Fun(k, r),
+            ) => {
+                let mask = b.share("keys", v.clone().field(0)?)?;
+                let mut bits = u64v(0);
+                for (i, (key, f)) in universe.iter().zip(range).enumerate() {
+                    let g = key_position(u, *k, key)? as u64;
+                    let bit = mask.clone().shift_right(u64v(g))?.bit_and(u64v(1))?;
+                    bits = bits.bit_or(bit.clone().shift_left(u64v(i as u64))?)?;
+                    let at = v.clone().field(1)?.index(u64v(g))?;
+                    carry(|held| {
+                        b.if_else(
+                            bit.ne(u64v(0))?,
+                            |b| held.hold(f.store(b, place, at, r, u)),
+                            |b| f.clear(b, place),
+                        )
+                    })?;
+                }
+                match present {
+                    Some(l) => Ok(write(b, place.clone(), *l, bits)?),
+                    None => Ok(()),
+                }
+            }
+            (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
                 for (key, f) in keys.iter().zip(range) {
-                    let g = position(u, key)? as u64;
+                    let g = key_position(u, *k, key)? as u64;
                     f.store(
                         b,
                         place,
@@ -852,6 +1009,24 @@ impl Field {
                         .ok_or_else(|| format!("{v} has another domain"))?;
                     f.pack(x, u, out)?;
                 }
+                Ok(())
+            }
+            Field::Map {
+                present,
+                universe,
+                range,
+            } => {
+                let g = graph(v, u).ok_or_else(|| format!("{v} is no function"))?;
+                let mut bits = 0u64;
+                for (key, x) in &g {
+                    let i = universe
+                        .iter()
+                        .position(|k| k == key)
+                        .ok_or_else(|| format!("{key} is none of the variable's keys"))?;
+                    bits |= 1 << i;
+                    range[i].pack(x, u, out)?;
+                }
+                put(out, present, bits);
                 Ok(())
             }
             Field::Seq { len, elems } => {
@@ -1014,7 +1189,7 @@ pub fn eq(
         Rep::Fun(k, r) => {
             // absent entries hold the zero, so the entries compare whole
             let mut all = x.clone().field(0)?.eq(y.clone().field(0)?)?;
-            for i in 0..u.values(*k).len() as u64 {
+            for i in 0..u.keys(*k).len() as u64 {
                 let p = x.clone().field(1)?.index(StagedVal::u64(i))?;
                 let q = y.clone().field(1)?.index(StagedVal::u64(i))?;
                 all = all.and(eq(b, r, &p, &q, u)?)?;

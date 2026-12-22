@@ -91,6 +91,8 @@ pub enum CoreVerifyError {
     Plan(String),
     /// A set producer or consumer with an inconsistent result or element type
     InvalidSet(TempId),
+    /// A key put into a function whose sort holds no such base, key or value
+    InvalidMap(TempId),
     /// A count past what the ABI's fields hold
     AbiRange(String),
 }
@@ -611,6 +613,7 @@ impl Verifier<'_> {
             | CoreExpr::MakeSeq(_)
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
+            | CoreExpr::Insert { .. }
             | CoreExpr::InternOp { .. } => false,
         }
     }
@@ -746,6 +749,20 @@ impl Verifier<'_> {
             CoreExpr::Binary(CoreBinOp::SubsetEq, x, y) => {
                 *sort == Sort::Bool && !sorts::has_dynamic(&sorts::join(&elem(x)?, &elem(y)?))
             }
+            CoreExpr::Insert { base, key, value } => {
+                let entry = Sort::Function {
+                    dom: Box::new(sorts::of_value(key)),
+                    range: Box::new(sorts::of(value)),
+                };
+                if !matches!(sort, Sort::Function { .. })
+                    || sorts::has_dynamic(sort)
+                    || sorts::join(&sorts::of(base), sort) != *sort
+                    || sorts::join(&entry, sort) != *sort
+                {
+                    return Err(CoreVerifyError::InvalidMap(dst));
+                }
+                true
+            }
             CoreExpr::Val(_)
             | CoreExpr::ReadVar(_)
             | CoreExpr::ReadPrime(_)
@@ -774,6 +791,7 @@ impl Verifier<'_> {
             | CoreExpr::MakeSeq(_)
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
+            | CoreExpr::Insert { .. }
             | CoreExpr::InternOp { .. } => {}
         }
         let mut res = Ok(());
@@ -960,6 +978,7 @@ fn partial(e: &CoreExpr) -> bool {
         | CoreExpr::MakeSeq(_)
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
+        | CoreExpr::Insert { .. }
         | CoreExpr::InternOp { .. } => false,
     }
 }
@@ -1015,6 +1034,7 @@ fn total_on(e: &CoreExpr) -> bool {
         | CoreExpr::MakeSeq(_)
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
+        | CoreExpr::Insert { .. }
         | CoreExpr::InternOp { .. } => false,
     }
 }

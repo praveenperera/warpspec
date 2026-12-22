@@ -32,13 +32,14 @@ use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedArg, StagedLocal, StagedVal, TypedLocal, TypedVal,
 };
 use warpspec_lir::ir::{ArenaFn, Int};
+use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 mod effect;
 
 pub use effect::write_text;
 
-use super::rep::{Kind, Rep, Universes};
+use super::rep::{Keys, Kind, Rep, Universes, ints};
 use super::state::{Field, eq, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use crate::pipeline::core_ir::{
@@ -173,6 +174,8 @@ pub struct Ctx<'m> {
     /// VIEW), where a TLC error stops at the generated site rather than Next's
     generated: bool,
     temps: HashMap<TempId, (StagedLocal, Rep)>,
+    /// The temporaries that hold a variable of the current state as it is
+    reads: HashMap<TempId, VarId>,
 }
 
 pub(super) fn u64v(v: u64) -> StagedVal {
@@ -196,6 +199,7 @@ impl<'m> Ctx<'m> {
             sink: None,
             generated: false,
             temps: HashMap::new(),
+            reads: HashMap::new(),
         }
     }
 
@@ -226,6 +230,12 @@ impl<'m> Ctx<'m> {
                     Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
                 };
                 let local = b.let_val(&format!("v{}", dst.0), v)?;
+                match def {
+                    Def::Expr(CoreExpr::ReadVar(x)) => {
+                        self.reads.insert(*dst, *x);
+                    }
+                    Def::Expr(_) | Def::ReadRegister { .. } => {}
+                }
                 self.bind(*dst, local, rep)
             }
             Stmt::Check { cond, site } => {
@@ -416,7 +426,7 @@ impl<'m> Ctx<'m> {
             Kind::Bool => i.clone().ne(u64v(0)),
             Kind::Str | Kind::Model => i.clone().cast(Int::U32),
             Kind::Int => {
-                let ints = self.u().int_values();
+                let ints = ints(self.u().values(Kind::Int));
                 let mut acc = StagedVal::i64(*ints.last().unwrap_or(&0));
                 for (j, v) in ints.iter().enumerate().rev().skip(1) {
                     acc =
@@ -502,6 +512,13 @@ impl<'m> Ctx<'m> {
             .zip(self.l.var_reps)
             .enumerate()
         {
+            // a variable left as it is keeps its bits, and needs no check that they fit
+            if let CoreVal::Dynamic(id, _) = v
+                && self.reads.get(id).is_some_and(|x| x.index() == i)
+            {
+                field.copy(b, &t.place(), &self.s.get())?;
+                continue;
+            }
             let x = self.operand(v, rep)?;
             let x = b.let_val(&format!("x{i}"), x)?;
             let fits = field.fits(b, &x.get(), rep, self.u())?;
@@ -647,6 +664,7 @@ impl<'m> Ctx<'m> {
         cx.s = t.clone();
         cx.generated = true;
         cx.temps.clear();
+        cx.reads.clear();
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
             let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
@@ -801,6 +819,21 @@ impl<'m> Ctx<'m> {
                         .collect::<BuildResult<_>>()?;
                     Ok(Rep::seq(e, *cap, parts, self.u())?)
                 }
+                // a tuple or record is the function on its positions or names, which a
+                // function whose domain changes may be
+                (Some((l, Rep::Tuple(rs))), Rep::Fun(k @ Keys::Scalar(Kind::Int), e))
+                    if rs.iter().all(|r| r == &**e) =>
+                {
+                    let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
+                    self.graph(&l.get(), keys, *k, e)
+                }
+                (Some((l, Rep::Record(fs))), Rep::Fun(k @ Keys::Scalar(Kind::Str), e))
+                    if fs.iter().all(|(_, r)| r == &**e) =>
+                {
+                    let names = self.l.tree.names();
+                    let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
+                    self.graph(&l.get(), keys, *k, e)
+                }
                 (Some(_), _) => self.l.no("an operand whose form differs from its use"),
                 (None, _) => bug("a temporary read before it is bound"),
             },
@@ -809,6 +842,36 @@ impl<'m> Ctx<'m> {
                 None => self.l.no(format!("the constant {c} in its use's form")),
             },
         }
+    }
+
+    /// The function form over `k` of the register `x`, whose fields are the values at `keys`
+    fn graph(
+        &self,
+        x: &StagedVal,
+        keys: impl Iterator<Item = Option<CanonValue>>,
+        k: Keys,
+        range: &Rep,
+    ) -> LR<StagedVal> {
+        let u = self.u();
+        let mut mask = 0u64;
+        let mut vals = vec![None; u.keys(k).len()];
+        for (i, key) in keys.enumerate() {
+            let Some(j) = key.and_then(|key| u.key_index(k, &key)) else {
+                return self
+                    .l
+                    .no("a function on a key no function the model holds has");
+            };
+            mask |= 1 << j;
+            vals[j] = Some(x.clone().field(super::rep::index(i)?)?);
+        }
+        let vals = vals
+            .into_iter()
+            .map(|v| v.map_or_else(|| range.zero(u), Ok))
+            .collect::<BuildResult<Vec<_>>>()?;
+        Ok(StagedVal::tuple(vec![
+            u64v(mask),
+            StagedVal::array(range.ty(u), vals)?,
+        ]))
     }
 
     /// The common register form of two operands, from whichever is computed at run time. Of
@@ -836,8 +899,50 @@ impl<'m> Ctx<'m> {
         self.operand(v, &Rep::Bool)
     }
 
-    /// Whether the scalar `x` of kind `k` is in its kind's universe, and its position there
-    /// (0 when not). Only a search that compared `x` with the universe answers absence: a
+    /// Whether `x` is one of the keys `keys`, and its position there (0 when not). Only a
+    /// search that compared `x` with them answers absence: a value TLC cannot compare with
+    /// them is declined
+    fn key_position(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: &CoreVal,
+        keys: Keys,
+    ) -> LR<(StagedVal, StagedVal)> {
+        if !self.u().comparable_key(keys, &sorts::of(x)) {
+            return self.l.no("a key of another shape than its function's keys");
+        }
+        if let CoreVal::Static(c) = x {
+            return Ok(match self.u().key_index(keys, c) {
+                Some(i) => (StagedVal::bool(true), u64v(i as u64)),
+                None => (StagedVal::bool(false), u64v(0)),
+            });
+        }
+        if let Keys::Scalar(k) = keys {
+            return self.scalar_position(b, x, k);
+        }
+        let rep = self.rep_of(x)?;
+        if rep == Rep::Handle {
+            return self.l.no("a key held behind a handle");
+        }
+        let v = b.let_val("key", self.operand(x, &rep)?)?;
+        let found = b.let_val("found", StagedVal::bool(false))?;
+        let at = b.let_val("at", u64v(0))?;
+        for (j, key) in self.u().keys(keys).iter().enumerate() {
+            // a key with no value in the form of `x` is one `x` never holds
+            let Some(key) = rep.konst(key, self.u())? else {
+                continue;
+            };
+            let hit = eq(b, &rep, &v.get(), &key, self.u())?;
+            b.if_then(hit, |b| {
+                b.assign_local(&found, StagedVal::bool(true))?;
+                b.assign_local(&at, u64v(j as u64))
+            })?;
+        }
+        Ok((found.get(), at.get()))
+    }
+
+    /// Whether the scalar `x` of kind `k`, which no set of integers is asked of, is in its
+    /// kind's universe, and its position there (0 when not). Only a search that compared `x` with the universe answers absence: a
     /// scalar of another kind, which TLC cannot compare, is declined
     fn position(
         &self,
@@ -856,6 +961,17 @@ impl<'m> Ctx<'m> {
                 None => (StagedVal::bool(false), u64v(0)),
             });
         }
+        self.scalar_position(b, x, k)
+    }
+
+    /// Whether the computed scalar `x` of kind `k` is in its kind's universe, for an integer
+    /// one of the keys functions have, and its position there
+    fn scalar_position(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: &CoreVal,
+        k: Kind,
+    ) -> LR<(StagedVal, StagedVal)> {
         let rep = self.rep_of(x)?;
         let v = self.operand(x, &rep)?;
         match (k, &rep) {
@@ -864,7 +980,7 @@ impl<'m> Ctx<'m> {
                 Ok((StagedVal::bool(true), v.cast(Int::U64)?))
             }
             (Kind::Int, Rep::Int) => {
-                let ints = self.u().int_values();
+                let ints = ints(self.u().keys(Keys::Scalar(Kind::Int)));
                 let contiguous = ints.windows(2).all(|w| w[1] == w[0] + 1);
                 match (ints.first(), ints.last()) {
                     (Some(&lo), Some(&hi)) if contiguous => {
@@ -969,10 +1085,10 @@ impl<'m> Ctx<'m> {
                     }
                     r @ Rep::Fun(k, _) => {
                         let mask = self.operand(v, &r)?.field(0)?;
-                        if matches!(rep, Rep::Members(..)) {
-                            expand_mask(b, mask, u.values(k), rep, u)
-                        } else {
-                            Ok(mask)
+                        match (rep, k) {
+                            (Rep::Members(..), _) => expand_mask(b, mask, u.keys(k), rep, u),
+                            (_, Keys::Scalar(_)) => Ok(mask),
+                            (_, Keys::Compound(_)) => bug("a set of compound keys as a mask"),
                         }
                     }
                     r @ (Rep::Seq(..) | Rep::Handle) => {
@@ -1160,6 +1276,20 @@ impl<'m> Ctx<'m> {
                 | Rep::Seq(..) => self.l.no("a record built in another form"),
             },
             CoreExpr::Except { base, key, value } => self.except(b, base, key, value, rep),
+            CoreExpr::Insert { base, key, value } => {
+                let Rep::Fun(k, r) = rep else {
+                    return bug("a key put into a value that is no represented function");
+                };
+                let Some(j) = u.key_index(*k, key) else {
+                    return bug("a key put into a function whose registers have no slot for it");
+                };
+                let j = j as u64;
+                let f = b.let_val("put", self.operand(base, rep)?)?;
+                let keys = f.get().field(0)?.bit_or(u64v(1 << j))?;
+                b.assign(f.place().field(1)?.index(u64v(j))?, self.operand(value, r)?)?;
+                b.assign(f.place().field(0)?, keys)?;
+                Ok(f.get())
+            }
             CoreExpr::InternOp { .. } => self.l.no("an interned-value operation"),
         }
     }
@@ -1579,14 +1709,14 @@ impl<'m> Ctx<'m> {
                 if **r != *rep {
                     return self.l.no("a function's value in another form");
                 }
-                if self.u().values(*kind).is_empty() {
+                if self.u().keys(*kind).is_empty() {
                     // verify_core precedes every Apply with a domain check that always fails
                     // for an empty domain; emit an evaluation fault here too so this dead
                     // branch can never fabricate a zero if reached directly
                     self.fail_kind(b, FaultKind::new(FaultCause::EvalError, FaultStage::Next))?;
                     return Ok(rep.zero(u)?);
                 }
-                let (_, idx) = self.position(b, k, *kind)?;
+                let (_, idx) = self.key_position(b, k, *kind)?;
                 Ok(fv.field(1)?.index(idx)?)
             }
             Rep::Tuple(rs) => match k {
@@ -1731,11 +1861,11 @@ impl<'m> Ctx<'m> {
         let fv = b.share("base", self.operand(base, rep)?)?;
         match rep {
             Rep::Fun(kind, r) => {
-                if self.u().values(*kind).is_empty() {
+                if self.u().keys(*kind).is_empty() {
                     // no key can be present in an empty domain
                     return Ok(fv);
                 }
-                let (found, idx) = self.position(b, key, *kind)?;
+                let (found, idx) = self.key_position(b, key, *kind)?;
                 let idx = b.share("index", idx)?;
                 let f = b.let_val("ex", fv)?;
                 let present = found.and(

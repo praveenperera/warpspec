@@ -237,7 +237,7 @@ fn layout(
     end: &mut Width,
 ) -> Result<VarLayout, DeclineReason> {
     let Slot { var, name, kept } = slot;
-    let (sort, bounds) = repr::project(c, tree);
+    let (sort, bounds) = repr::project(c, tree, repr::Maps::of(input));
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
     repr::admit(name, &bounds, &repr, kept, opts, input.config.integers)?;
     let bit_offset = *end;

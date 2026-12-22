@@ -74,6 +74,25 @@ impl Kind {
     }
 }
 
+/// The universe the keys of a function register index
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Keys {
+    /// Every scalar of one kind the model names, or for integers only those some function has
+    /// for a key: a set of integers lists its members, so no mask of one spans the kind
+    Scalar(Kind),
+    /// The compound values of one sort some function has for a key, by their place among
+    /// [`Universes`]' lists
+    Compound(usize),
+}
+
+/// The compound values of one sort that a layout, a constant or a constructor gives some
+/// function for a key, in TLC's order. No register holds a function on any other key of the
+/// sort, so a value that is none of them is in no function's domain
+struct Compounds {
+    sort: Sort,
+    keys: Vec<CanonValue>,
+}
+
 /// The values of each scalar kind the model names, in TLC's order, and the longest sequence
 /// a register holds
 pub struct Universes {
@@ -82,8 +101,10 @@ pub struct Universes {
     rooms: SetRooms,
     bools: Vec<CanonValue>,
     ints: Vec<CanonValue>,
+    int_keys: Vec<CanonValue>,
     strs: Vec<CanonValue>,
     models: Vec<CanonValue>,
+    compounds: Vec<Compounds>,
     /// The longest sequence the layout or the model names; a longer one computed at run time
     /// stops the search with an encoding error
     pub seq_cap: u32,
@@ -105,6 +126,7 @@ impl Universes {
         let mut fields = std::collections::BTreeSet::new();
         let mut cap = sequence_room;
         let mut rooms = SetRooms::default();
+        let mut fun_keys = Vec::new();
         for var in layout
             .schema
             .vars
@@ -117,26 +139,38 @@ impl Universes {
                 scalars(v, &mut seen, &mut fields);
                 cap = cap.max(value_seq_cap(v));
                 rooms.constant(v);
+                function_keys(v, &mut fun_keys);
             });
+            repr_keys(&var.repr, &mut fun_keys);
             cap = cap.max(repr_seq_cap(&var.repr));
             rooms.layout(&var.sort, &var.repr);
         }
         let mut seq_domains = false;
         let mut static_sorts = Vec::new();
+        let mut constant_functions = Vec::new();
         visit_program(program, &mut |seen_now| match seen_now {
             Seen::Val(v, keyish) => {
                 if let CoreVal::Static(c) = v {
                     let sort = sorts::of_value(c);
                     if !variant_names(&sort).is_empty() {
-                        static_sorts.push(sort);
+                        static_sorts.push(sort.clone());
                     }
+                    constant_functions.push(sort);
                     cap = cap.max(value_seq_cap(c));
                     rooms.constant(c);
+                    function_keys(c, &mut fun_keys);
                     // a bare integer elsewhere (a bound, an addend) is no member of any set
                     if keyish || !matches!(c.node(), Node::Int(_)) {
                         scalars(c, &mut seen, &mut fields);
                     }
                 }
+            }
+            Seen::Key(c) => {
+                cap = cap.max(value_seq_cap(c));
+                rooms.constant(c);
+                scalars(c, &mut seen, &mut fields);
+                function_keys(c, &mut fun_keys);
+                fun_keys.push(c.clone());
             }
             Seen::Producer(sort, n) => rooms.reserve(sort, n, true),
             Seen::Expr(CoreExpr::First(v)) => rooms.reserve(&sorts::of(v), 1, true),
@@ -198,8 +232,17 @@ impl Universes {
             seed: needs_arena.then(|| std::cell::RefCell::new(super::arena::Seed::new(names))),
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
+            int_keys: canonical(
+                fun_keys
+                    .iter()
+                    .filter(|v| Kind::of_value(v) == Some(Kind::Int))
+                    .cloned()
+                    .collect(),
+                tree,
+            )?,
             strs: Vec::new(),
             models: Vec::new(),
+            compounds: Vec::new(),
             rooms,
             seq_cap: cap,
         };
@@ -212,15 +255,40 @@ impl Universes {
                 .collect();
             *u.values_mut(k) = canonical(xs, tree)?;
         }
+        let mut domains = Vec::new();
+        for sort in program
+            .temps
+            .iter()
+            .chain(
+                layout
+                    .schema
+                    .vars
+                    .iter()
+                    .chain(layout.view.iter().flat_map(|v| &v.vars))
+                    .map(|v| &v.sort),
+            )
+            .chain(&constant_functions)
+        {
+            compound_domains(sort, &mut domains);
+        }
+        for sort in domains {
+            let keys = fun_keys
+                .iter()
+                .filter(|v| sorts::join(&sort, &sorts::of_value(v)) == sort)
+                .cloned()
+                .collect();
+            let keys = canonical(keys, tree)?;
+            u.compounds.push(Compounds { sort, keys });
+        }
         // DOMAIN of a function or a variant record yields its whole domain, which a temporary of
         // the domain's set sort must hold even where a smaller listed set placed that sort
         for sort in &program.temps {
             match sort {
                 Sort::Function { dom, .. } => {
-                    if let Some(k) = Kind::of(dom)
-                        && u.values(k).len() <= MAX_UNIVERSE
+                    if let Some(k) = u.keys_of(dom)
+                        && u.keys(k).len() <= MAX_UNIVERSE
                     {
-                        let n = u.values(k).len() as u32;
+                        let n = u.keys(k).len() as u32;
                         u.rooms.reserve(&Sort::Set(dom.clone()), n, false);
                     }
                 }
@@ -272,31 +340,130 @@ impl Universes {
         }
     }
 
+    /// The universe a function on keys of sort `dom` takes them from
+    fn keys_of(&self, dom: &Sort) -> Option<Keys> {
+        match Kind::of(dom) {
+            Some(k) => Some(Keys::Scalar(k)),
+            None => self
+                .compounds
+                .iter()
+                .position(|c| c.sort == *dom)
+                .map(Keys::Compound),
+        }
+    }
+
+    /// The keys a function register over `k` has a slot for, in TLC's order
+    pub fn keys(&self, k: Keys) -> &[CanonValue] {
+        match k {
+            Keys::Scalar(Kind::Int) => &self.int_keys,
+            Keys::Scalar(k @ (Kind::Bool | Kind::Str | Kind::Model)) => self.values(k),
+            Keys::Compound(i) => &self.compounds[i].keys,
+        }
+    }
+
+    /// The position of `v` among the keys of `k`, none for a value no function over them has
+    /// in its domain
+    pub fn key_index(&self, k: Keys, v: &CanonValue) -> Option<usize> {
+        self.keys(k).iter().position(|x| x == v)
+    }
+
+    /// The compound keys of every function sort the model has
+    pub fn compound_keys(&self) -> impl Iterator<Item = &CanonValue> {
+        self.compounds.iter().flat_map(|c| &c.keys)
+    }
+
+    /// Whether TLC compares a value of sort `key` with the keys of `k`
+    pub fn comparable_key(&self, k: Keys, key: &Sort) -> bool {
+        match k {
+            Keys::Scalar(k) => Kind::of(key) == Some(k),
+            Keys::Compound(i) => !sorts::has_dynamic(&sorts::join(&self.compounds[i].sort, key)),
+        }
+    }
+
     /// The position of the scalar `v` in its kind's universe
     pub fn index(&self, v: &CanonValue) -> Option<usize> {
         let k = Kind::of_value(v)?;
         self.values(k).iter().position(|x| x == v)
     }
+}
 
-    /// The universe's integers, which are all of `Int`'s
-    pub fn int_values(&self) -> Vec<i64> {
-        self.ints
+/// The integers among `xs`, in order
+pub fn ints(xs: &[CanonValue]) -> Vec<i64> {
+    xs.iter()
+        .filter_map(|v| match v.node() {
+            Node::Int(i) => Some(i64::from(i)),
+            Node::Bool(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        })
+        .collect()
+}
+
+/// Every compound sort a function of `sort`, or inside it, has keys of
+fn compound_domains(sort: &Sort, out: &mut Vec<Sort>) {
+    match sort {
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => {}
+        Sort::Set(e) | Sort::Seq(e) => compound_domains(e, out),
+        Sort::Tuple(xs) => xs.iter().for_each(|x| compound_domains(x, out)),
+        Sort::Record(fs) => fs.values().for_each(|x| compound_domains(x, out)),
+        Sort::Variants(rows) => rows
             .iter()
-            .filter_map(|v| match v.node() {
-                Node::Int(i) => Some(i64::from(i)),
-                Node::Bool(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Set(_)
-                | Node::Seq(_)
-                | Node::Rec(_)
-                | Node::Fun(_) => None,
-            })
-            .collect()
+            .flat_map(|fs| fs.values())
+            .for_each(|x| compound_domains(x, out)),
+        Sort::Function { dom, range } => {
+            // a key's own functions come first, since its form names their universe
+            compound_domains(dom, out);
+            compound_domains(range, out);
+            if Kind::of(dom).is_none() && !out.contains(dom) {
+                out.push((**dom).clone());
+            }
+        }
     }
 }
 
-/// Distinct scalars of one kind in TLC's order, strictly increasing so a position names one
+/// Every key of a function inside the constant `v`
+fn function_keys(v: &CanonValue, out: &mut Vec<CanonValue>) {
+    match v.node() {
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
+        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| function_keys(x, out)),
+        Node::Rec(fs) => fs.iter().for_each(|(_, x)| function_keys(x, out)),
+        Node::Fun(kv) => {
+            for (k, x) in kv {
+                function_keys(k, out);
+                function_keys(x, out);
+                out.push(k.clone());
+            }
+        }
+    }
+}
+
+/// Every key a layout's functions may have
+fn repr_keys(r: &VarRepr, out: &mut Vec<CanonValue>) {
+    match r {
+        VarRepr::Function { keys, range }
+        | VarRepr::Map {
+            universe: keys,
+            range,
+        } => {
+            out.extend(keys.iter().cloned());
+            repr_keys(range, out);
+        }
+        VarRepr::Tuple(xs) => xs.iter().for_each(|x| repr_keys(x, out)),
+        VarRepr::Record(fs) => fs.iter().for_each(|(_, x)| repr_keys(x, out)),
+        VarRepr::SparseSet { elem, .. } | VarRepr::Seq { elem, .. } => repr_keys(elem, out),
+        VarRepr::Bool
+        | VarRepr::Int { .. }
+        | VarRepr::Enum { .. }
+        | VarRepr::BitSet { .. }
+        | VarRepr::Interned => {}
+    }
+}
+
+/// Distinct values of one sort in TLC's order, strictly increasing so a position names one
 /// value and a mask walk meets each member once; values TLC cannot order decline
 fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, DeclineReason> {
     let unordered = || DeclineReason::IdentitySensitive {
@@ -356,7 +523,10 @@ impl SetRooms {
             }
             Node::Seq(xs) => xs.iter().for_each(|v| self.constant(v)),
             Node::Rec(fs) => fs.iter().for_each(|(_, v)| self.constant(v)),
-            Node::Fun(kvs) => kvs.iter().for_each(|(_, v)| self.constant(v)),
+            Node::Fun(kvs) => kvs.iter().for_each(|(k, v)| {
+                self.constant(k);
+                self.constant(v);
+            }),
             Node::Int(_) | Node::Bool(_) | Node::Model(_) | Node::Str(_) => {}
         }
     }
@@ -371,9 +541,10 @@ impl SetRooms {
                 self.reserve(s, universe.len().try_into().unwrap_or(u32::MAX), false)
             }
             (Sort::Seq(e), VarRepr::Seq { elem, .. })
-            | (Sort::Function { range: e, .. }, VarRepr::Function { range: elem, .. }) => {
-                self.layout(e, elem)
-            }
+            | (
+                Sort::Function { range: e, .. },
+                VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
+            ) => self.layout(e, elem),
             (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
                 xs.iter().zip(rs).for_each(|(s, r)| self.layout(s, r))
             }
@@ -415,7 +586,7 @@ fn repr_seq_cap(r: &VarRepr) -> u32 {
     match r {
         VarRepr::Seq { max_len, elem, .. } => (*max_len).max(repr_seq_cap(elem)),
         VarRepr::SparseSet { elem, .. } => repr_seq_cap(elem),
-        VarRepr::Function { range, .. } => repr_seq_cap(range),
+        VarRepr::Function { range, .. } | VarRepr::Map { range, .. } => repr_seq_cap(range),
         VarRepr::Tuple(xs) => xs.iter().map(repr_seq_cap).max().unwrap_or(0),
         VarRepr::Record(fs) => fs.iter().map(|(_, x)| repr_seq_cap(x)).max().unwrap_or(0),
         VarRepr::Bool
@@ -467,7 +638,11 @@ fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
     match r {
         VarRepr::Enum { values, .. } => values.iter().for_each(add),
         VarRepr::BitSet { universe, .. } => universe.iter().for_each(add),
-        VarRepr::Function { keys, range } => {
+        VarRepr::Function { keys, range }
+        | VarRepr::Map {
+            universe: keys,
+            range,
+        } => {
             keys.iter().for_each(&mut *add);
             repr_values(range, add);
         }
@@ -483,6 +658,8 @@ fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
 pub enum Seen<'a> {
     Expr(&'a CoreExpr),
     Producer(&'a Sort, u32),
+    /// A constant key put into a function
+    Key(&'a CanonValue),
     Val(&'a CoreVal, bool),
 }
 
@@ -643,6 +820,11 @@ fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
             f(Seen::Val(key, true));
             f(Seen::Val(value, false));
         }
+        CoreExpr::Insert { base, key, value } => {
+            f(Seen::Val(base, false));
+            f(Seen::Key(key));
+            f(Seen::Val(value, false));
+        }
         CoreExpr::InternOp { args, .. } => args.iter().for_each(|v| f(Seen::Val(v, false))),
     }
 }
@@ -669,8 +851,9 @@ pub enum Rep {
     Record(Vec<(String, Rep)>),
     /// Record alternatives ordered by their TLC domains, with one live payload
     Variants(Vec<Rep>),
-    /// The keys' mask over the domain kind's universe and the value at each
-    Fun(Kind, Box<Rep>),
+    /// The mask of the keys present over their universe and the value at each, zero where the
+    /// key is absent
+    Fun(Keys, Box<Rep>),
     /// A sequence of at most `cap` elements: its length and its elements, every position past
     /// the length holding the element form's zero, so plain equality is the value's
     Seq(Box<Rep>, u32),
@@ -755,15 +938,23 @@ impl Rep {
                     .collect::<Result<_, DeclineReason>>()?,
             ),
             Sort::Function { dom, range } => {
-                let k = Kind::of(dom)
+                let k = u
+                    .keys_of(dom)
                     .ok_or_else(|| unsupported(format!("a function on values of sort {dom:?}")))?;
-                check_universe(u.values(k).len())?;
+                check_universe(u.keys(k).len())?;
+                match k {
+                    Keys::Scalar(_) => {}
+                    // a key met at run time is compared with each of them in its own form
+                    Keys::Compound(_) => {
+                        Self::shape(dom, u, 1, width)?;
+                    }
+                }
                 Rep::Fun(
                     k,
                     Box::new(Self::shape(
                         range,
                         u,
-                        copies.saturating_mul(u.values(k).len() as u64),
+                        copies.saturating_mul(u.keys(k).len() as u64),
                         width,
                     )?),
                 )
@@ -799,7 +990,7 @@ impl Rep {
             Rep::Record(fs) => Ty::Tuple(fs.iter().map(|(_, x)| x.ty(u)).collect()),
             Rep::Fun(k, r) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
-                Ty::Array(Box::new(r.ty(u)), u.values(*k).len() as u64),
+                Ty::Array(Box::new(r.ty(u)), u.keys(*k).len() as u64),
             ]),
             Rep::Members(e, cap) | Rep::Seq(e, cap) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
@@ -830,7 +1021,7 @@ impl Rep {
             ),
             Rep::Fun(k, r) => StagedVal::tuple(vec![
                 StagedVal::u64(0),
-                StagedVal::fill(r.zero(u)?, u.values(*k).len() as u64),
+                StagedVal::fill(r.zero(u)?, u.keys(*k).len() as u64),
             ]),
             Rep::Members(e, cap) | Rep::Seq(e, cap) => StagedVal::tuple(vec![
                 StagedVal::u64(0),
@@ -936,14 +1127,11 @@ impl Rep {
                 let Some(graph) = graph(v, u) else {
                     return Ok(None);
                 };
-                let n = u.values(*k).len();
+                let n = u.keys(*k).len();
                 let mut mask = 0u64;
                 let mut vals: Vec<Option<StagedVal>> = vec![None; n];
                 for (key, x) in graph {
-                    if Kind::of_value(&key) != Some(*k) {
-                        return Ok(None);
-                    }
-                    let Some(i) = u.index(&key) else {
+                    let Some(i) = u.key_index(*k, &key) else {
                         return Ok(None);
                     };
                     let Some(p) = r.konst(&x, u)? else {
@@ -971,8 +1159,8 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
     match v.node() {
         Node::Fun(kv) => Some(kv.to_vec()),
         Node::Seq(xs) => {
-            // a sequence is the function on 1..n, whose keys the int universe must name
-            let ints = u.values(Kind::Int);
+            // a sequence is the function on 1..n, whose keys the function keys must name
+            let ints = u.keys(Keys::Scalar(Kind::Int));
             xs.iter()
                 .enumerate()
                 .map(|(i, x)| {

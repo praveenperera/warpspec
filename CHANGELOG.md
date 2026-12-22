@@ -5,6 +5,7 @@
 - Temporal checks under active `SYMMETRY` use the full graph and keep reduced safety counts. The former orbit-check option is a usage error. With `VIEW` as well, use `--skip-liveness` for safety alone. The JSON `symmetry_liveness` object no longer lists unsafe alternatives.
 - With `VIEW`, a pass requires merged states that remain in a temporal check to preserve its predicates. A reported cycle can take several trips around the view graph to return to the same concrete state. If only the view repeats, the check stops without a verdict, even with `--no-trace`. Empty symmetry sets no longer block these checks.
 - Internal failures stop with `error.reason: "fault"` and exit 1 without retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.
+- `--cpu-backend jit` and `--cpu-backend rustc` run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile; the other Bags operators TLC computes in Java still use the interpreter.
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged. The interpreter refused it before.
 
 ## [0.5.0] - 2026-12-13

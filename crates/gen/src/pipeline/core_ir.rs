@@ -726,6 +726,14 @@ pub fn each_operand<'a>(expr: &'a CoreExpr, f: &mut dyn FnMut(&'a CoreVal)) {
             f(key);
             f(value);
         }
+        CoreExpr::Insert {
+            base,
+            key: _,
+            value,
+        } => {
+            f(base);
+            f(value);
+        }
         CoreExpr::InternOp { args, .. } => args.iter().for_each(f),
     }
 }

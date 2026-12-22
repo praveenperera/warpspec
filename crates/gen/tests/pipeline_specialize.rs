@@ -3591,18 +3591,16 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
     assert_eq!(found.stop, None);
     assert_eq!((found.distinct, found.generated), (2, 3));
 
-    // 7. Empty-domain Rep::Fun Apply lowers cleanly without indexing a length-0 array; the
-    // analysis does not follow an EXCEPT at a key outside the domain, which declines
-    for (name, next_body, declined) in [
+    // 7. Empty-domain Rep::Fun Apply lowers cleanly without indexing a length-0 array, and
+    // an EXCEPT at an integer key leaves the empty function as it is
+    for (name, next_body) in [
         (
             "empty_fun_apply",
             "UNCHANGED f /\\ x' = IF x \\in DOMAIN f THEN f[x] ELSE 0",
-            None,
         ),
         (
             "empty_fun_except",
             "f' = [f EXCEPT ![x] = 0] /\\ UNCHANGED x",
-            Some(Declined::Feature),
         ),
     ] {
         let spec = format!(
@@ -3631,10 +3629,6 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
             ModelPurpose::VerdictReady,
         );
         assert_eq!(passed(&ran), (1, 2), "{name}");
-        if let Some(declined) = declined {
-            assert_eq!(ran.core.err(), Some(declined), "{name}");
-            continue;
-        }
         let found = both(&ran);
         assert_eq!(found.stop, None, "{name}");
         assert_eq!((found.distinct, found.generated), (1, 2), "{name}");

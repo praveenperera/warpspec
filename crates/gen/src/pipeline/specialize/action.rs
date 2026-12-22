@@ -27,7 +27,7 @@ use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, let_frame, lookup};
 use super::sets::{Stream, push_frames};
-use super::{Cover, Halt, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool};
+use super::{Cover, Fails, Halt, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool};
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, EffectPhase, Generated, IterPlan,
     Judge, Sort,
@@ -43,10 +43,7 @@ fn unsupported(why: &str) -> A {
 
 /// The region a value walk that stopped ends its path with
 fn halted(h: Halt) -> A {
-    match h {
-        Halt::Fails(f) => Ok(f.action()),
-        Halt::Decline(d) => Err(d),
-    }
+    h.fails().map(Fails::action)
 }
 
 /// One alternative, none, or a choice between several in order
@@ -875,8 +872,7 @@ impl<'a> Spec<'a> {
                     })
                 }
             },
-            Err(Halt::Fails(f)) => Ok(f.judge()),
-            Err(Halt::Decline(d)) => Err(d),
+            Err(h) => h.fails().map(Fails::judge),
         };
         let stmts = self.b.close();
         j.map(|j| judge_prefix(stmts, j))

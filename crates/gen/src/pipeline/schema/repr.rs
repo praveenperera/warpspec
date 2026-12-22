@@ -5,8 +5,9 @@
 //! [`Bounds`] has no variant for a length or cardinality left open, so an open sequence
 //! length or set cardinality is [`OPEN_LEN`]; [`repr_of`] gives it the capacity the
 //! options name (`--seq-words`, `--set-cap`), which the compiled runtime checks as it encodes.
-//! A function's bounds are `Bounds::Tuple([FiniteDomain(keys), range])` under
-//! `Sort::Function`, since [`Bounds`] has no function variant either
+//! A function on one domain throughout has the bounds
+//! `Bounds::Tuple([FiniteDomain(keys), range])` under `Sort::Function`; functions whose
+//! domains differ are a [`Bounds::Map`] where the state can hold them so ([`Maps`])
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -15,6 +16,8 @@ use warpspec_sema::{IntegerPolicy, hir::VarId, startup::CompilerInput};
 use warpspec_value::canon::{CanonValue, CheckedSet, Node, Tree};
 
 use crate::pipeline::analysis::{Cover, Iv};
+use crate::pipeline::lower::rep::MAX_UNIVERSE;
+use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::{
     Bounds, CompileOptions, DeclineReason, EncodingLimit, Sort, VarRepr, Width,
 };
@@ -64,13 +67,35 @@ fn kind(v: &CanonValue) -> Kind {
     }
 }
 
-/// The sort and bounds of every value a cover holds
-pub(crate) fn project(c: &Cover, tree: &Tree) -> (Sort, Bounds) {
+/// How functions whose domains differ are held where a value stands
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Maps {
+    /// As the keys present and a value slot for each key any of them has
+    Stored,
+    /// As a value of varying shape, behind a handle. A set's members are held so, since the
+    /// registers keep them in TLC's order and two such functions have none there, and so is
+    /// any value under SYMMETRY, whose permutations rename keys, or on a GPU
+    Interned,
+}
+
+impl Maps {
+    /// How a state of `input` holds them
+    pub(crate) fn of(input: &CompilerInput<'_>) -> Self {
+        match input.plan.symmetry.is_some() || input.request.target().is_gpu() {
+            true => Maps::Interned,
+            false => Maps::Stored,
+        }
+    }
+}
+
+/// The sort and bounds of every value a cover holds, functions on differing domains as `maps`
+/// says
+pub(crate) fn project(c: &Cover, tree: &Tree, maps: Maps) -> (Sort, Bounds) {
     match c {
-        Cover::Exact(vs) => exact(vs, tree),
+        Cover::Exact(vs) => exact(vs, tree, maps),
         Cover::Int(iv) => (Sort::Int, int_bounds(*iv)),
         Cover::Seq { len, elem } => {
-            let (s, b) = elem_of(elem.as_deref(), tree);
+            let (s, b) = elem_of(elem.as_deref(), tree, maps);
             (
                 Sort::Seq(Box::new(s)),
                 Bounds::SeqLen {
@@ -80,7 +105,7 @@ pub(crate) fn project(c: &Cover, tree: &Tree) -> (Sort, Bounds) {
             )
         }
         Cover::Set { card, elem } => {
-            let (s, b) = elem_of(elem.as_deref(), tree);
+            let (s, b) = elem_of(elem.as_deref(), tree, Maps::Interned);
             // a set holds each member once, so it is never larger than its universe
             let universe = match elem.as_deref() {
                 Some(e) => e.count(),
@@ -120,9 +145,9 @@ fn size_bound(iv: Iv) -> u32 {
     }
 }
 
-fn elem_of(elem: Option<&Cover>, tree: &Tree) -> (Sort, Bounds) {
+fn elem_of(elem: Option<&Cover>, tree: &Tree, maps: Maps) -> (Sort, Bounds) {
     match elem {
-        Some(e) => project(e, tree),
+        Some(e) => project(e, tree, maps),
         None => (Sort::Bottom, Bounds::None),
     }
 }
@@ -153,11 +178,105 @@ fn parts(vs: &[CanonValue]) -> Vec<&[CanonValue]> {
         .collect()
 }
 
+/// The value `v` is a function in TLA+'s sense, as its keys and values: a sequence's are on
+/// `1..n` and a record's on its field names. None for any other value
+fn graph(v: &CanonValue, tree: &Tree) -> Option<Vec<(CanonValue, CanonValue)>> {
+    match v.node() {
+        Node::Fun(kv) => Some(kv.to_vec()),
+        Node::Seq(xs) => (1i32..)
+            .zip(xs)
+            .map(|(i, x)| Some((tree.int(i), x.clone())))
+            .collect(),
+        Node::Rec(fs) => fs
+            .iter()
+            .map(|(n, x)| Some((tree.str(n.clone()).ok()?, x.clone())))
+            .collect(),
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => None,
+    }
+}
+
+/// The sort and bounds of `vs` as functions whose domain changes, none where they are not:
+/// every value is a function, two have different domains, and one is no sequence or record,
+/// or the empty function stands beside a record. Records on other field names are variants or
+/// a dynamic value and sequences of other lengths a sequence, as they are apart from any
+/// function. A map past what a register's key mask holds, on keys TLC cannot order or whose
+/// values take more than one packed leaf keeps the dynamic shape
+fn varying(vs: &[CanonValue], tree: &Tree) -> Option<(Sort, Bounds)> {
+    let kinds: Vec<Kind> = vs.iter().map(kind).collect();
+    let empty = |v: &CanonValue| matches!(v.node(), Node::Seq([]));
+    let function =
+        kinds.contains(&Kind::Fun) || (kinds.contains(&Kind::Rec) && vs.iter().any(empty));
+    if !function {
+        return None;
+    }
+    let graphs = vs
+        .iter()
+        .map(|v| graph(v, tree))
+        .collect::<Option<Vec<_>>>()?;
+    let one_domain = graphs
+        .windows(2)
+        .all(|w| w[0].len() == w[1].len() && w[0].iter().zip(&w[1]).all(|((a, _), (b, _))| a == b));
+    if one_domain {
+        return None;
+    }
+    let (keys, values): (Vec<_>, Vec<_>) = graphs.into_iter().flatten().unzip();
+    let universe = tlc_sorted(tree, &keys)?;
+    if universe.len() > MAX_UNIVERSE {
+        return None;
+    }
+    let dom = sorts::join_all(universe.iter().map(sorts::of_value));
+    let (range, bounds) = exact(&values, tree, Maps::Interned);
+    if sorts::has_dynamic(&dom) || sorts::has_dynamic(&range) || !one_leaf(&range, &bounds, tree) {
+        return None;
+    }
+    Some((
+        Sort::Function {
+            dom: Box::new(dom),
+            range: Box::new(range),
+        },
+        Bounds::Map {
+            universe,
+            range: Box::new(bounds),
+        },
+    ))
+}
+
+/// Whether [`repr_of`] stores a value of `sort` within `bounds` in one packed leaf, which is
+/// what the state decoder reads at each key of a map
+fn one_leaf(sort: &Sort, bounds: &Bounds, tree: &Tree) -> bool {
+    match (sort, bounds) {
+        (Sort::Bool | Sort::Int, _) => true,
+        (Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(_)) => true,
+        (Sort::Set(s), Bounds::SetCap { elem, .. }) => universe(s, elem, tree).is_some(),
+        (
+            Sort::Bottom
+            | Sort::Str
+            | Sort::Model
+            | Sort::Variants(_)
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic,
+            _,
+        ) => false,
+    }
+}
+
 /// The sort and bounds of exactly the values `vs`
-fn exact(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
+fn exact(vs: &[CanonValue], tree: &Tree, maps: Maps) -> (Sort, Bounds) {
     let Some(first) = vs.first() else {
         return (Sort::Bottom, Bounds::None);
     };
+    match maps {
+        Maps::Stored => {
+            if let Some(map) = varying(vs, tree) {
+                return map;
+            }
+        }
+        Maps::Interned => {}
+    }
     let k = kind(first);
     if vs.iter().any(|v| kind(v) != k) {
         return dynamic_shape();
@@ -190,14 +309,10 @@ fn exact(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
             let ps = parts(vs);
             let max = ps.iter().map(|p| p.len()).max().unwrap_or(0);
             let members: Vec<CanonValue> = ps.iter().flat_map(|p| p.iter().cloned()).collect();
-            let (s, b) = match exact(&members, tree) {
+            let (s, b) = match exact(&members, tree, Maps::Interned) {
                 // alternate record domains need a common tag only inside the set
                 (Sort::Dynamic, _) if members.iter().all(|m| matches!(m.node(), Node::Rec(_))) => {
-                    let sort = crate::pipeline::specialize::sorts::join_all(
-                        members
-                            .iter()
-                            .map(crate::pipeline::specialize::sorts::of_value),
-                    );
+                    let sort = sorts::join_all(members.iter().map(sorts::of_value));
                     match (sort, tlc_sorted(tree, &members)) {
                         (s @ Sort::Variants(_), Some(values)) => (s, Bounds::FiniteDomain(values)),
                         _ => dynamic_shape(),
@@ -222,7 +337,7 @@ fn exact(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
                 let positions: Vec<(Sort, Bounds)> = (0..max)
                     .map(|i| {
                         let at: Vec<CanonValue> = ps.iter().map(|p| p[i].clone()).collect();
-                        exact(&at, tree)
+                        exact(&at, tree, maps)
                     })
                     .collect();
                 if positions.windows(2).any(|w| w[0].0 != w[1].0) {
@@ -231,7 +346,7 @@ fn exact(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
                 }
             }
             let elems: Vec<CanonValue> = ps.iter().flat_map(|p| p.iter().cloned()).collect();
-            let (s, b) = exact(&elems, tree);
+            let (s, b) = exact(&elems, tree, maps);
             (
                 Sort::Seq(Box::new(s)),
                 Bounds::SeqLen {
@@ -263,7 +378,7 @@ fn exact(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
             let mut sorts = BTreeMap::new();
             let mut bounds = BTreeMap::new();
             for (n, xs) in by_field {
-                let (s, b) = exact(&xs, tree);
+                let (s, b) = exact(&xs, tree, maps);
                 sorts.insert(n.clone(), s);
                 bounds.insert(n, b);
             }
@@ -288,8 +403,8 @@ fn exact(vs: &[CanonValue], tree: &Tree) -> (Sort, Bounds) {
             let Some(sorted) = tlc_sorted(tree, &keys) else {
                 return dynamic_shape();
             };
-            let (dom, _) = exact(&keys, tree);
-            let (range, rb) = exact(&ranges, tree);
+            let (dom, _) = exact(&keys, tree, Maps::Interned);
+            let (range, rb) = exact(&ranges, tree, maps);
             (
                 Sort::Function {
                     dom: Box::new(dom),
@@ -316,6 +431,7 @@ impl VarRepr {
             Self::Tuple(xs) => xs.iter().any(Self::uses_intern),
             Self::Record(fs) => fs.iter().any(|(_, f)| f.uses_intern()),
             Self::Function { range: elem, .. }
+            | Self::Map { range: elem, .. }
             | Self::SparseSet { elem, .. }
             | Self::Seq { elem, .. } => elem.uses_intern(),
             Self::Bool | Self::Int { .. } | Self::Enum { .. } | Self::BitSet { .. } => false,
@@ -452,6 +568,23 @@ pub(crate) fn repr_of(
             }
             _ => interned(),
         },
+        (
+            Sort::Function { range, .. },
+            Bounds::Map {
+                universe,
+                range: rb,
+            },
+        ) => {
+            let (rr, rw) = repr_of(range, rb, opts, input, tree, var)?;
+            let n = u32::try_from(universe.len()).map_err(|_| limit(var))?;
+            Ok((
+                VarRepr::Map {
+                    universe: universe.clone(),
+                    range: Box::new(rr),
+                },
+                rw.try_mul(n, var)?.try_add(Width::new(n), var)?,
+            ))
+        }
         _ => interned(),
     }
 }
@@ -522,6 +655,8 @@ pub(super) fn admit(
                 (Some(_) | None, _) => None,
             }
         }
+        // a budget bounds what a variable itself is, not what a function's values are
+        (Bounds::Map { .. }, _) | (_, VarRepr::Map { .. }) => None,
         _ => None,
     };
     match limit {
@@ -897,6 +1032,12 @@ fn place_at_word_offset(
             var,
             memo,
         ),
+        VarRepr::Map { universe, range } => {
+            let n = u32::try_from(universe.len()).map_err(|_| limit(var))?;
+            let present = leaf(Width::new(n))?;
+            let run = repeat(range, n, present.end, var, memo)?;
+            group(vec![present, run])
+        }
         VarRepr::Seq {
             max_len: n, elem, ..
         }

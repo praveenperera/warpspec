@@ -24,7 +24,7 @@
 mod arena;
 mod decode;
 pub mod init;
-mod rep;
+pub(crate) mod rep;
 mod state;
 mod stop;
 mod walk;
@@ -481,7 +481,7 @@ fn ranked(r: &VarRepr, tree: &Tree) -> Result<(), LowerError> {
             }
             ranked(x, tree)
         }),
-        VarRepr::Function { range, .. } => ranked(range, tree),
+        VarRepr::Function { range, .. } | VarRepr::Map { range, .. } => ranked(range, tree),
         VarRepr::Seq { elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
     }
 }

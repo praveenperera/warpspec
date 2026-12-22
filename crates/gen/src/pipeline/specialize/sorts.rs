@@ -85,6 +85,13 @@ pub fn join(a: &Sort, b: &Sort) -> Sort {
                 Err(cases) => Sort::Variants(cases),
             }
         }
+        // the empty function is a sequence and a function on any keys, and TLC compares it
+        // with either by its size before any key
+        (Sort::Seq(e), f @ Sort::Function { .. }) | (f @ Sort::Function { .. }, Sort::Seq(e))
+            if **e == Sort::Bottom =>
+        {
+            f.clone()
+        }
         (Sort::Function { dom: d1, range: r1 }, Sort::Function { dom: d2, range: r2 }) => {
             Sort::Function {
                 dom: Box::new(join(d1, d2)),
