@@ -5,7 +5,7 @@
 //! error; and an operator called within its own argument is no
 //! recursion, so its level is the level of what it returns
 
-use crate::harness::{AUTO_COLD, counts, json, repo, run};
+use crate::harness::{AUTO_COLD, SelectCpu, counts, json, repo, run};
 use crate::support::{BACKENDS, arg, stop_totals, write_spec};
 
 /// The first action of the composition leaves y unassigned, so comparing the subscript
@@ -917,7 +917,7 @@ Inv == x \div x = 1
             let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
                 .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
-                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
+                .cpu_backend_env(b)
                 .env("WARPSPEC_NO_GPU", "1")
                 .output()
                 .expect("run warpspec tlc");
@@ -1062,7 +1062,7 @@ fn a_raising_liveness_atom_stops_with_tlcs_error_and_trace() {
             let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-tool", "-workers", "1", name])
                 .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
-                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
+                .cpu_backend_env(b)
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(dir.path())
                 .output()

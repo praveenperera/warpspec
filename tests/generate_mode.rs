@@ -11,7 +11,7 @@ pub mod runner;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use harness::{AUTO_COLD, cache_dir, cpu_backend, json, repo};
+use harness::{AUTO_COLD, SelectCpu, cache_dir, json, repo};
 use serde_json::Value;
 
 const BACKENDS: &[&str] = &[AUTO_COLD, "jit", "rustc"];
@@ -20,7 +20,7 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_warpspec")
 }
 
-fn run_raw(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+fn command(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(bin());
     cmd.args(args)
         .current_dir(cwd)
@@ -31,21 +31,28 @@ fn run_raw(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     for &(k, v) in env {
         cmd.env(k, v);
     }
-    cmd.output().expect("run warpspec")
+    cmd
+}
+
+fn run_raw(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    command(cwd, args, env).output().expect("run warpspec")
 }
 
 fn tlc_on(backend: &str, cwd: &Path, args: &[&str]) -> Output {
     let mut full = vec!["tlc"];
     full.extend_from_slice(args);
-    let mut env = vec![("WARPSPEC_CPU_BACKEND", cpu_backend(backend))];
+    let mut env = Vec::new();
     if backend != AUTO_COLD {
         env.push(("WARPSPEC_TIER0", "off"));
     }
-    run_raw(cwd, &full, &env)
+    command(cwd, &full, &env)
+        .cpu_backend_env(backend)
+        .output()
+        .expect("run warpspec")
 }
 
 fn check_on(backend: &str, cwd: &Path, args: &[&str]) -> Output {
-    let mut full = vec!["check", "--cpu", "--cpu-backend", cpu_backend(backend)];
+    let mut full = vec!["check", "--cpu"];
     if backend == AUTO_COLD {
         full.push("--no-cache");
     }
@@ -54,7 +61,10 @@ fn check_on(backend: &str, cwd: &Path, args: &[&str]) -> Output {
     if backend != AUTO_COLD {
         env.push(("WARPSPEC_TIER0", "off"));
     }
-    run_raw(cwd, &full, &env)
+    command(cwd, &full, &env)
+        .cpu_backend_arg(backend)
+        .output()
+        .expect("run warpspec")
 }
 
 fn stdout(out: &Output) -> String {
@@ -1476,13 +1486,11 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
         if backend == "rustc" {
             env.push(("WARPSPEC_CPU_BACKEND", "rustc"));
         }
-        let sim = run_raw(
+        let sim = command(
             dir.path(),
             &[
                 "check",
                 "--cpu",
-                "--cpu-backend",
-                cpu_backend(backend),
                 "SimTwo.tla",
                 "SimTwo.cfg",
                 "--simulate",
@@ -1495,7 +1503,10 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
                 "--json",
             ],
             &env,
-        );
+        )
+        .cpu_backend_arg(backend)
+        .output()
+        .expect("run warpspec");
         assert_eq!(sim.status.code(), Some(0), "{backend}: {}", stdout(&sim));
         let sv = json(&sim);
         assert_eq!(

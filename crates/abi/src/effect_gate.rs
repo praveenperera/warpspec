@@ -1717,6 +1717,33 @@ impl SearchEffects {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GateId(NonZeroU32);
 
+/// Issues one gate's speculative ledgers to a run that cannot borrow the gate, such as a
+/// recorded run whose every machine keeps a ledger of its own. It neither causes an effect nor
+/// adopts a run: only the gate does that, with a ledger's proof
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerIssuer {
+    gate: GateId,
+    after: AfterSearch,
+}
+
+impl LedgerIssuer {
+    /// A ledger for a speculative run of the issuing gate's check
+    pub const fn speculative_ledger(self, run: SpeculativeRun) -> SpeculativeLedger {
+        SpeculativeLedger {
+            gate: self.gate,
+            after: self.after,
+            run,
+            stage: LedgerStage::Startup,
+            summary: StartupEffectSummary::EMPTY,
+            skipped: EffectCount::ZERO,
+            withheld: WithheldEffects {
+                file_writes: EffectCount::ZERO,
+                process_runs: EffectCount::ZERO,
+            },
+        }
+    }
+}
+
 /// The next gate's id; never wraps, so no two gates in a process share one
 static NEXT_GATE_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -2818,17 +2845,14 @@ impl EffectGate {
 
     /// A ledger for a speculative run of this check, which the check may later adopt
     pub const fn speculative_ledger(&self, run: SpeculativeRun) -> SpeculativeLedger {
-        SpeculativeLedger {
+        self.issuer().speculative_ledger(run)
+    }
+
+    /// What issues this check's ledgers to a run that cannot borrow the gate
+    pub const fn issuer(&self) -> LedgerIssuer {
+        LedgerIssuer {
             gate: self.id,
             after: self.after,
-            run,
-            stage: LedgerStage::Startup,
-            summary: StartupEffectSummary::EMPTY,
-            skipped: EffectCount::ZERO,
-            withheld: WithheldEffects {
-                file_writes: EffectCount::ZERO,
-                process_runs: EffectCount::ZERO,
-            },
         }
     }
 

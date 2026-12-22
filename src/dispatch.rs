@@ -123,6 +123,17 @@ impl Plan {
         }
         Ok(())
     }
+
+    /// Whether an effect-free run of the interpreter beside this check can answer in its
+    /// place: a breadth-first search with no file of the command's own to write, on storage
+    /// the interpreter has
+    fn probed(&self, r: &Request) -> bool {
+        matches!(r.mode, Mode::Bfs)
+            && self.graph.is_none()
+            && r.options.trace_dumps.is_empty()
+            && !self.storage.checkpoint.active()
+            && self.interpreter(None).is_ok()
+    }
 }
 
 fn preflight(r: &Request) -> Result<Plan, Refusal> {
@@ -264,6 +275,7 @@ pub(crate) fn check(r: Request) -> ExitCode {
 }
 
 pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> ExitCode {
+    tier0::one_heap_under_an_address_limit();
     // held for the whole check, so an upgrade waits for it and one that finished first stops it
     // before it reads or writes the cache or runs compiled code
     let pinned = match crate::install::Pinned::acquire() {
@@ -342,6 +354,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             cache.as_ref(),
         );
     }
+    // tier 0's probe, if any, starts before the check's own run loads the spec
+    let mut race = tier0::Race::begin(&r, plan.probed(&r), &effects);
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     let run = interp::startup(
@@ -349,7 +363,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         &r.cfg,
         RunConfig {
             grant: effects.grant(),
-            limits: Default::default(),
+            limits: tier0::search_limits(),
             options: r.options,
         },
         |outcome| match outcome {
@@ -394,8 +408,13 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     && (plan.depth.is_none()
                         || matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp)))
                 {
+                    race.give_up();
                     return interpret(ready, &plan, None, &mut output);
                 }
+                let engines = Engines {
+                    cache: cache.as_ref(),
+                    tier0: &mut race,
+                };
                 if plan.storage.checkpoint.active() {
                     let cpu = match r.backend {
                         Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu,
@@ -407,16 +426,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                             ));
                         }
                     };
-                    return execute(ready, cpu, &plan, r.compile, cache.as_ref(), &mut output);
+                    return execute(ready, cpu, &plan, r.compile, engines, &mut output);
                 }
-                eligibility::dispatch(
-                    ready,
-                    r.backend,
-                    &plan,
-                    r.compile,
-                    cache.as_ref(),
-                    &mut output,
-                )
+                eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
             }
         },
     );
@@ -440,6 +452,15 @@ impl Engine {
 
 #[path = "device/eligibility.rs"]
 pub(crate) mod eligibility;
+
+#[path = "tier0.rs"]
+pub(crate) mod tier0;
+
+/// What the CPU engines of one check share: its code cache and tier 0's probe
+pub(crate) struct Engines<'a> {
+    pub(crate) cache: Option<&'a crate::cache::Store>,
+    pub(crate) tier0: &'a mut tier0::Race,
+}
 
 pub(crate) enum Path {
     Device(crate::device::Backend, String),
@@ -483,21 +504,28 @@ impl Policy {
         matches!(self, Self::PreferJit)
     }
 
+    /// The interpreter's answer where this policy lets it take a spec the compiled pipeline
+    /// declined: tier 0's probe if it proves complete, else the check's own run
     fn decline(
         &self,
         ready: ReadyRun<'_, LiveEffects>,
         plan: &Plan,
         reason: Retry,
+        tier0: &mut tier0::Race,
         output: &mut report::Output,
     ) -> Result<report::Completion, Stop> {
         let reason = match reason {
             Retry::Unsupported(why) => Stop::Unsupported(why),
             Retry::Limit(why) => Stop::Limit(why),
         };
-        if self.permits_fallback() {
-            return interpret(ready, plan, Some(reason.message().into_owned()), output);
+        if !self.permits_fallback() {
+            return Err(reason);
         }
-        Err(reason)
+        let why = reason.message().into_owned();
+        if let Some(settled) = tier0.fallback(&why, output) {
+            return settled;
+        }
+        interpret(ready, plan, Some(why), output)
     }
 }
 
@@ -529,9 +557,10 @@ fn execute(
     cpu: Cpu,
     plan: &Plan,
     opts: CompileOptions,
-    cache: Option<&crate::cache::Store>,
+    engines: Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
+    let Engines { cache, tier0 } = engines;
     let policy = match cpu {
         Cpu::Interp => return interpret(ready, plan, None, output),
         // a compiled search hands its whole graph over once it ends, which costs memory for
@@ -551,12 +580,14 @@ fn execute(
         Cpu::Jit => Policy::Require(Engine::Jit),
         Cpu::Rustc => Policy::Require(Engine::Rustc),
     };
-    let fallback =
-        |ready, why, output| policy.decline(ready, plan, Retry::Unsupported(why), output);
+    let fallback = |ready, why, tier0: &mut tier0::Race, output: &mut report::Output| {
+        policy.decline(ready, plan, Retry::Unsupported(why), tier0, output)
+    };
     if ready.continue_needs_interpreter() {
         return fallback(
             ready,
             "continued checks with properties or runtime effects require the interpreter".into(),
+            tier0,
             output,
         );
     }
@@ -564,13 +595,13 @@ fn execute(
         Ok(s) => s.clone(),
         Err(e) => {
             let why = e.to_string();
-            return fallback(ready, why, output);
+            return fallback(ready, why, tier0, output);
         }
     };
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let input = match snap.compiler_input(request) {
         Ok(i) => i,
-        Err(e) => return fallback(ready, e.to_string(), output),
+        Err(e) => return fallback(ready, e.to_string(), tier0, output),
     };
     let mut package = match pipeline::compile(&input, opts) {
         Ok(p) => p,
@@ -589,6 +620,7 @@ fn execute(
                     output.start(Path::Interpreter);
                     return Ok(report::Completion::finished(run.finish(exit)?));
                 }
+                tier0.give_up();
                 return interpret(ready, plan, None, output);
             }
             DeclineReason::Encoding { name, limit } => {
@@ -598,7 +630,7 @@ fn execute(
                 let why = d.to_string();
                 return match limit {
                     GenerationLimit::Automatic(_) => {
-                        policy.decline(ready, plan, Retry::Limit(why), output)
+                        policy.decline(ready, plan, Retry::Limit(why), tier0, output)
                     }
                     GenerationLimit::Requested(_) => Err(Stop::Limit(why)),
                 };
@@ -615,7 +647,7 @@ fn execute(
                 output.start(Path::Interpreter);
                 return Ok(report::Completion::finished(run.finish(exit)?));
             }
-            d => return fallback(ready, d.to_string(), output),
+            d => return fallback(ready, d.to_string(), tier0, output),
         },
     };
     let model = package
@@ -630,6 +662,7 @@ fn execute(
         return fallback(
             ready,
             "a finalizer that queries VIEW membership".into(),
+            tier0,
             output,
         );
     }
@@ -638,7 +671,7 @@ fn execute(
             || !model.meta.init_pruned.is_empty()
             || model.meta.init_stop.is_some())
     {
-        return fallback(ready, "unsupported initial states".into(), output);
+        return fallback(ready, "unsupported initial states".into(), tier0, output);
     }
     let bound = ready
         .bind_input(&input)
@@ -654,18 +687,28 @@ fn execute(
         Policy::Require(engine) => engine,
     };
     let keyed = cache.and_then(|store| store.keyed(&input, opts, &package));
+    // a warm check searches at once; a cold one first gives tier 0 its head start
+    let warm = match engine {
+        Engine::Jit => keyed.as_ref().and_then(crate::cache::Keyed::cached),
+        Engine::Rustc => None,
+    };
+    if warm.is_some() {
+        tier0.give_up();
+    } else if let Some(settled) = tier0.cold(output) {
+        return settled;
+    }
     // a package or request the runner refuses never ran any of the model's code
-    let mut exit = match run(
-        engine,
-        &package,
-        &request,
-        &plan.storage,
-        cache,
-        keyed.as_ref(),
-        output,
-    ) {
+    let prepared = match prepare(engine, &package, &request, warm, keyed.as_ref()) {
+        Ok(prepared) => prepared,
+        Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
+        Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+    };
+    if let Some(settled) = tier0.before_search(output) {
+        return settled;
+    }
+    let mut exit = match run(prepared, &plan.storage, cache, keyed.as_ref(), output) {
         Ok(exit) => exit,
-        Err(Run::Declined(why)) => return fallback(ready, why, output),
+        Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
     output.checkpoint = exit.checkpoint().cloned();
@@ -690,11 +733,11 @@ fn execute(
             output.hint = Some("Increase --slots or use a growing table");
         }
         let reason = claim_decline(engine, &stop.reason)?;
-        return policy.decline(ready, plan, reason, output);
+        return policy.decline(ready, plan, reason, tier0, output);
     }
     if let Some((which, path)) = invariant_overflow(&claim, &package)? {
         if policy.permits_fallback() {
-            return fallback(ready, "invariant encoding overflow".into(), output);
+            return fallback(ready, "invariant encoding overflow".into(), tier0, output);
         }
         if matches!(claim.outcome(), SearchExit::Dfid(_)) {
             return Err(Stop::Limit(
@@ -714,7 +757,7 @@ fn execute(
                 .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
                 .collect::<Result<Vec<_>, _>>()
             else {
-                return fallback(ready, "noncanonical startup register".into(), output);
+                return fallback(ready, "noncanonical startup register".into(), tier0, output);
             };
             CompiledRegisters::Supplied(entries)
         }
@@ -785,27 +828,52 @@ impl From<rustc::Refused> for Run {
     }
 }
 
-/// The exit of `engine`'s run of `package` for `request`, decoded and bound to the request,
-/// with its compiled code from the cache entry `keyed` names when there is one
-fn run(
+/// A compiled image and the cache entry it came from
+type CachedImage = (warpspec_cranelift::wscode::Artifact, crate::cache::CodeUse);
+
+/// A package and request `engine`'s runner admitted, before any of the model's code runs
+enum Prepared {
+    /// Native code, with the cache entry that holds it if any
+    Jit(Box<JitRun>, Option<crate::cache::CodeUse>),
+    Rustc(rustc::Source),
+}
+
+/// `package` made ready for `request` on `engine`, its native code `warm`'s where the caller
+/// already read it from the cache, else from the cache entry `keyed` names when there is one
+fn prepare(
     engine: Engine,
     package: &CompiledPackage,
     request: &ClaimRequest,
+    warm: Option<CachedImage>,
+    keyed: Option<&crate::cache::Keyed<'_>>,
+) -> Result<Prepared, Run> {
+    match engine {
+        Engine::Jit => {
+            let mut used = None;
+            let image = || {
+                let (artifact, code) = warm.or_else(|| keyed?.image())?;
+                used = Some(code);
+                Some(artifact)
+            };
+            let jit = JitRun::with_image(package, request, image)?;
+            Ok(Prepared::Jit(Box::new(jit), used))
+        }
+        Engine::Rustc => Ok(Prepared::Rustc(rustc::prepare(package, request)?)),
+    }
+}
+
+/// The exit of `prepared`'s run on `storage`, decoded and bound to its request, with the
+/// rustc runner built under the cache entry `keyed` names when there is one
+fn run(
+    prepared: Prepared,
     storage: &Storage,
     cache: Option<&crate::cache::Store>,
     keyed: Option<&crate::cache::Keyed<'_>>,
     output: &mut report::Output,
 ) -> Result<HostExit, Run> {
-    match engine {
-        Engine::Jit => {
-            let mut used = None;
-            let image = || {
-                let (artifact, code) = keyed?.image()?;
-                used = Some(code);
-                Some(artifact)
-            };
-            let jit = JitRun::with_image(package, request, image).map_err(Run::from)?;
-            output.start(Path::Compiled(engine));
+    match prepared {
+        Prepared::Jit(jit, used) => {
+            output.start(Path::Compiled(Engine::Jit));
             let drivers = progress::drivers();
             let exit = jit
                 .search_with(storage)
@@ -814,9 +882,8 @@ fn run(
             output.cached(used);
             Ok(exit)
         }
-        Engine::Rustc => {
-            let source = rustc::prepare(package, request).map_err(Run::from)?;
-            output.start(Path::Compiled(engine));
+        Prepared::Rustc(source) => {
+            output.start(Path::Compiled(Engine::Rustc));
             let take = progress::active().then_some(progress::runner_line as TakeLine);
             let run = |runner: &rustc::Runner, cwd: &std::path::Path| {
                 let exit = runner.run_watched(cwd, storage, take);

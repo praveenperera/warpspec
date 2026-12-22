@@ -10,7 +10,7 @@ use std::process::Command;
 
 use serde_json::json;
 
-use crate::harness::{cache_dir, json, run, stdout};
+use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// The specs whose PROPERTY holds a false constant Assert, and TLC 2.19's answer for each:
@@ -157,7 +157,7 @@ fn tlc(dir: &Path, name: &str, backend: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args(["tlc", "-workers", "1", name])
         .env("WARPSPEC_CACHE_DIR", cache_dir())
-        .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(backend))
+        .cpu_backend_env(backend)
         .env("WARPSPEC_NO_GPU", "1")
         .current_dir(dir)
         .output()

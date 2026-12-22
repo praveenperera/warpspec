@@ -38,6 +38,21 @@ struct Invocation {
     started: Instant,
 }
 
+/// Which run took the check's search path, and when it started
+struct Started {
+    path: Path,
+    at: Instant,
+    by: Answerer,
+}
+
+/// Who answered the check
+enum Answerer {
+    /// The check's own run
+    Check,
+    /// Tier 0's effect-free probe, which the check adopted
+    Tier0Probe,
+}
+
 #[derive(Default)]
 pub(crate) struct Output {
     pub(crate) tlc: Option<Arc<crate::tlc::tool::Printer>>,
@@ -46,7 +61,7 @@ pub(crate) struct Output {
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
     pub(crate) checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
     pub(crate) handles: bool,
-    path: Option<(Path, Instant)>,
+    path: Option<Started>,
     /// The cache entry the compiled code came from, none when the check compiled nothing or
     /// cached nothing
     cache: Option<crate::cache::CodeUse>,
@@ -87,6 +102,15 @@ impl Output {
     /// Starts the run that answers the check; a new path drops any cache entry an earlier
     /// path recorded, since that path's code answers nothing
     pub(crate) fn start_at(&mut self, path: Path, started: Instant) {
+        self.answered_by(path, started, Answerer::Check);
+    }
+
+    /// The check adopted tier 0's probe, which took `path` from `started`
+    pub(crate) fn adopt_at(&mut self, path: Path, started: Instant) {
+        self.answered_by(path, started, Answerer::Tier0Probe);
+    }
+
+    fn answered_by(&mut self, path: Path, at: Instant, by: Answerer) {
         let (engine, reason) = match &path {
             // a device reports its counts only once its search is done
             Path::Device(..) => (None, None),
@@ -98,7 +122,7 @@ impl Output {
         if let Some(engine) = engine {
             progress::search_starts(Search { engine, reason });
         }
-        self.path = Some((path, started));
+        self.path = Some(Started { path, at, by });
         self.cache = None;
     }
 
@@ -278,8 +302,14 @@ impl Output {
                     .unwrap()
                     .push(json!(decline.note()));
             }
-            if let Some((path, started)) = &self.path {
-                out["timings"]["run_s"] = json!(started.elapsed().as_secs_f64());
+            if let Some(Started { path, at, by }) = &self.path {
+                out["timings"]["run_s"] = json!(at.elapsed().as_secs_f64());
+                match by {
+                    Answerer::Check => {}
+                    // a stopped report takes no answer, the probe's included
+                    Answerer::Tier0Probe if result == "stopped" => {}
+                    Answerer::Tier0Probe => out["speculative"] = json!("tier0"),
+                }
                 let cpu = match path {
                     Path::Device(backend, name) => {
                         out["backend"] = json!(match backend {

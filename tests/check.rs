@@ -11,7 +11,8 @@ use std::time::Instant;
 use serde_json::Value;
 
 use harness::{
-    AUTO_COLD, cache_dir, counts, gen_cmd, json, repo, run, stdout, target, tier0, warpspec,
+    AUTO_COLD, SelectCpu, cache_dir, counts, gen_cmd, json, repo, run, stdout, target, tier0,
+    warpspec,
 };
 
 #[test]
@@ -10771,7 +10772,7 @@ fn dump_dot_labels_each_call_as_tlc_does_on_every_cpu_backend() {
             .args(["tlc", "-workers", "1", "-dump", "dot,actionlabels,colorize"])
             .arg(&colored)
             .arg(spec)
-            .env("WARPSPEC_CPU_BACKEND", harness::cpu_backend(backend))
+            .cpu_backend_env(backend)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())

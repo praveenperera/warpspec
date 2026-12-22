@@ -193,8 +193,8 @@ static SANITIZER_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 impl SanitizerSummary {
-    /// Reads compute-sanitizer's output: memcheck and synccheck end with an ERROR summary,
-    /// racecheck with a RACECHECK one, and a leak check adds a LEAK one. The exit code alone
+    /// Reads compute-sanitizer's output: memcheck, synccheck and initcheck end with an ERROR
+    /// summary, racecheck with a RACECHECK one, and a leak check adds a LEAK one. The exit code alone
     /// does not decide, as `--error-exitcode` need not replace a target's own nonzero exit
     pub fn of(text: &str) -> Self {
         let mut seen = false;
@@ -224,13 +224,23 @@ pub enum CudaSanitizer {
     Racecheck,
     /// Barriers and warp-synchronous primitives used with divergent or invalid masks
     Synccheck,
+    /// Reads of device global memory nothing wrote. It runs only where a list names it
+    /// ([`CudaSanitizers::default`]), since a search may allocate a buffer it fills partway
+    Initcheck,
 }
 
 const SANITIZER_NAMES: &[(&str, CudaSanitizer)] = &[
     ("memcheck", CudaSanitizer::Memcheck),
     ("racecheck", CudaSanitizer::Racecheck),
     ("synccheck", CudaSanitizer::Synccheck),
+    ("initcheck", CudaSanitizer::Initcheck),
 ];
+
+/// Every tool's name, comma-separated, for a refusal to list
+fn sanitizer_names() -> String {
+    let names: Vec<&str> = SANITIZER_NAMES.iter().map(|(n, _)| *n).collect();
+    names.join(",")
+}
 
 impl CudaSanitizer {
     /// The tool's name, as `--tool` takes it and the gates' result files and lines name it
@@ -267,13 +277,15 @@ impl FromStr for CudaSanitizers {
                 .iter()
                 .find(|(n, _)| *n == name)
                 .ok_or_else(|| {
-                    eyre!("unknown compute-sanitizer tool {name:?}; tools are memcheck,racecheck,synccheck")
+                    let tools = sanitizer_names();
+                    eyre!("unknown compute-sanitizer tool {name:?}; tools are {tools}")
                 })?;
             set.insert(*t);
         }
 
         if set.is_empty() {
-            bail!("name at least one compute-sanitizer tool: memcheck,racecheck,synccheck");
+            let tools = sanitizer_names();
+            bail!("name at least one compute-sanitizer tool: {tools}");
         }
 
         Ok(Self(set))
@@ -288,14 +300,19 @@ impl fmt::Display for CudaSanitizers {
 }
 
 impl Default for CudaSanitizers {
-    /// All three tools
+    /// memcheck, racecheck and synccheck, whose finding is a defect wherever it appears.
+    /// initcheck is opt-in, until every gate's buffers are known to be written before a read
     fn default() -> Self {
-        Self(SANITIZER_NAMES.iter().map(|(_, t)| *t).collect())
+        Self(BTreeSet::from([
+            CudaSanitizer::Memcheck,
+            CudaSanitizer::Racecheck,
+            CudaSanitizer::Synccheck,
+        ]))
     }
 }
 
 impl CudaSanitizers {
-    /// The tools in the order the gates run them: memcheck, racecheck, synccheck
+    /// The tools in the order the gates run them: memcheck, racecheck, synccheck, initcheck
     pub fn iter(&self) -> impl Iterator<Item = CudaSanitizer> + '_ {
         self.0.iter().copied()
     }
@@ -2459,7 +2476,42 @@ pub fn suite(opts: &SuiteOpts) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::SanitizerSummary;
+    use super::{CudaSanitizer, CudaSanitizers, SanitizerSummary};
+
+    #[test]
+    fn initcheck_runs_only_where_a_list_names_it() {
+        let default = CudaSanitizers::default();
+        assert_eq!(default.to_string(), "memcheck,racecheck,synccheck");
+
+        let all: CudaSanitizers = "initcheck, synccheck,memcheck,racecheck"
+            .parse()
+            .expect("every tool");
+        assert_eq!(all.to_string(), "memcheck,racecheck,synccheck,initcheck");
+        let alone: CudaSanitizers = "initcheck".parse().expect("one tool");
+        assert_eq!(alone.iter().collect::<Vec<_>>(), [CudaSanitizer::Initcheck]);
+
+        assert_eq!(
+            CudaSanitizer::Initcheck.args(),
+            ["--tool", "initcheck", "--error-exitcode", "9"]
+        );
+        for bad in ["initchecks", "", " , "] {
+            let refusal = bad.parse::<CudaSanitizers>().expect_err(bad).to_string();
+            assert!(
+                refusal.ends_with("memcheck,racecheck,synccheck,initcheck"),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_uninitialized_read_is_an_initcheck_finding() {
+        let read = "========= Uninitialized __global__ memory read of size 8 bytes\n";
+        assert_eq!(
+            SanitizerSummary::of(&format!("{read}========= ERROR SUMMARY: 3 errors\n")),
+            SanitizerSummary::Finding("========= ERROR SUMMARY: 3 errors".into())
+        );
+        assert_eq!(SanitizerSummary::of(read), SanitizerSummary::Missing);
+    }
 
     #[test]
     fn sanitizer_summaries_decide_a_clean_run() {

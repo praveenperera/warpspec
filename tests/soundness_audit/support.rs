@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, counts, json, run, tier0};
+use crate::harness::{AUTO_COLD, SelectCpu, counts, json, run, tier0};
 
 /// The CPU backends every audit case runs on: the JIT, the rustc runner, and the default
 /// backend on a cold check, which gives tier 0's verdict wherever tier 0 checks the spec
@@ -103,7 +103,8 @@ pub enum Run {
     JitSpill,
     /// The rustc runner
     Rustc,
-    /// The default backend after [`Run::Jit`] (currently compiled-first until cache flags return)
+    /// The default backend after [`Run::Jit`] with tier 0 off, as a check whose cache holds the
+    /// model's image runs
     AutoWarm,
 }
 
@@ -120,8 +121,6 @@ impl Run {
     ];
 
     /// The backend and flags of this run, spilling under `spill`
-    /// Until cache flags and tier-0 fallback return to the CLI, `AutoCold` and `AutoWarm`
-    /// both run `--cpu-backend auto` on the compiled-first path
     fn args(self, spill: &Path) -> Vec<String> {
         let (backend, flags): (&str, &[&str]) = match self {
             Run::Interp => ("interp", &[]),
@@ -221,9 +220,8 @@ pub fn check_fixture(module: &str, backend: &str) -> (Option<i32>, Value) {
 /// backend, with tier 0 enabled for the default backend. Its exit
 /// code and what it printed
 pub fn tlc_fixture(module: &str, backend: &str) -> (Option<i32>, String) {
-    let cpu = crate::harness::cpu_backend(backend);
-    assert_eq!(
-        cpu, "auto",
+    assert!(
+        matches!(backend, "auto" | AUTO_COLD),
         "warpspec tlc ignores WARPSPEC_CPU_BACKEND; cannot select {backend:?}"
     );
     let (s, c) = (
@@ -231,6 +229,7 @@ pub fn tlc_fixture(module: &str, backend: &str) -> (Option<i32>, String) {
         format!("{TIER0_SPECS}/{module}.cfg"),
     );
     let out = crate::harness::tier0(&["tlc", "-workers", "1", "-config", &c, &s])
+        .cpu_backend_env(backend)
         .env("WARPSPEC_NO_GPU", "1")
         .output()
         .expect("run warpspec tlc");
@@ -414,10 +413,10 @@ pub fn write_module(dir: &Path, name: &str, text: &str) {
 /// `backend`, with no GPU; [`AUTO_COLD`] runs the default backend, so
 /// tier 0 checks first
 pub fn tlc(dir: &Path, backend: &str, args: &[&str]) -> (Option<i32>, String) {
-    let cpu = crate::harness::cpu_backend(backend);
-    let mut full = vec!["tlc", "-workers", "1", "-fp", "0", "--cpu-backend", cpu];
+    let mut full = vec!["tlc", "-workers", "1", "-fp", "0"];
     full.extend_from_slice(args);
     let out = crate::harness::tier0(&full)
+        .cpu_backend_arg(backend)
         .current_dir(dir)
         .env("WARPSPEC_NO_GPU", "1")
         .output()

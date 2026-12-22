@@ -3,55 +3,92 @@
 //! startup's file writes, processes, reads and prints happen once, live, as TLC makes them,
 //! and every later evaluation reads the values startup left rather than evaluating it again.
 //! The writes the search and the finalizers hold reach disk only once the check's answer
-//! is ready, before the first line of the answer is printed ([`CheckEffects::commit`])
+//! is ready, before the first line of the answer is printed ([`CheckEffects::commit`]).
+//!
+//! The one gate has no owner until the machine makes its first effect. Until then the check may
+//! hand it to tier 0's probe ([`CheckEffects::adopt`]), whose ledger the same gate issued; a
+//! machine that made an effect keeps the check for itself, and the gate refuses the probe
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use warpspec_abi::ProbeLedger;
 use warpspec_abi::effect_gate::{
     AfterSearch, EffectEvent, EffectGate, EffectGateError, Finalizers, FirstOwner, Observation,
-    PendingWrite, ProcessPermit, RunEnding, RunHandle, StartupHandle, StartupOutcome,
-    WorldWritePermit,
+    PendingWrite, ProcessPermit, RunEnding, RunHandle, SearchAuthority, SpeculativeRun,
+    StartupHandle, StartupOutcome, WorldWritePermit,
 };
 use warpspec_interp::{
-    EffectObserver, HeldUpdate, HeldWrite, LiveEffects, PendingWrites, ProcessGrant, StartupWrite,
+    EffectObserver, HeldUpdate, HeldWrite, LiveEffects, PendingWrites, ProbeAnswer, ProcessGrant,
+    StartupWrite,
 };
 
 use crate::atomic::{AtomicFile, Installed};
+use crate::runner::runtime::Probe;
 
 warpspec_abi::effect_io!();
+
+/// Who holds the check's one gate
+#[derive(Debug)]
+enum Run {
+    /// Nobody yet: the check's machine takes it with its first effect, unless the check adopts
+    /// tier 0's probe before then
+    Unclaimed,
+    /// The check's own machine
+    Machine(RunHandle),
+    /// Tier 0's probe, whose answer the check took; the machine it replaced makes no effect
+    Probe(RunHandle),
+    /// Nobody again: the held writes were committed, or a transition of the gate was refused
+    Ended,
+}
 
 #[derive(Debug)]
 struct Owner {
     gate: EffectGate,
-    /// The machine's run, `None` after it commits the held writes
-    run: Option<RunHandle>,
+    run: Run,
 }
 
 impl Owner {
-    /// Moves the run past startup, which the machine ended once it makes a search effect, and
+    /// The gate and the machine's run on it, which the machine's first effect starts
+    fn machine(&mut self) -> Result<(&mut EffectGate, &mut RunHandle), String> {
+        if matches!(self.run, Run::Unclaimed) {
+            let start = self.gate.grant_live(FirstOwner::Tier0);
+            let run = start.and_then(|grant| RunHandle::begin(&mut self.gate, grant));
+            self.run = Run::Machine(run.map_err(|e| e.to_string())?);
+        }
+        match &mut self.run {
+            Run::Machine(run) => Ok((&mut self.gate, run)),
+            Run::Probe(_) => Err("tier 0's probe answered the check in this run's place".into()),
+            Run::Unclaimed | Run::Ended => Err("no run owns this effect".into()),
+        }
+    }
+
+    /// Moves the machine's run past startup, which it ended once it makes a search effect, and
     /// gives its search authority
-    fn search(&mut self) -> Result<(), String> {
-        match self.run.take() {
-            Some(start @ RunHandle::Startup(_)) => {
-                match start.evaluated(&mut self.gate, StartupOutcome::Evaluated) {
-                    Ok(search) => {
-                        self.run = Some(search);
-                        Ok(())
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
-            }
-            Some(search @ RunHandle::Search(_)) => {
-                self.run = Some(search);
-                Ok(())
-            }
-            other => {
-                self.run = other;
-                Err("no search owns this effect".into())
-            }
+    fn search(&mut self) -> Result<(&mut EffectGate, &mut SearchAuthority), String> {
+        if let (_, RunHandle::Startup(_)) = self.machine()? {
+            let Run::Machine(start) = std::mem::replace(&mut self.run, Run::Ended) else {
+                unreachable!("the machine holds the gate");
+            };
+            let search = start.evaluated(&mut self.gate, StartupOutcome::Evaluated);
+            self.run = Run::Machine(search.map_err(|e| e.to_string())?);
+        }
+        match self.machine()? {
+            (gate, RunHandle::Search(search)) => Ok((gate, search)),
+            _ => Err("no search owns this effect".into()),
+        }
+    }
+
+    /// Ends the run whose answer stands, the machine's or the probe's, and gives its search
+    fn finish(&mut self) -> Result<RunHandle, String> {
+        if !matches!(self.run, Run::Probe(_)) {
+            self.search()?;
+        }
+        match std::mem::replace(&mut self.run, Run::Ended) {
+            Run::Machine(run) | Run::Probe(run) => Ok(run),
+            Run::Unclaimed | Run::Ended => Err("no run owns the held writes".into()),
         }
     }
 }
@@ -117,17 +154,32 @@ impl Output {
 pub(crate) struct CheckEffects(Mutex<Owner>);
 
 impl CheckEffects {
-    /// An owner whose machine runs startup first, performing its effects
+    /// An owner nobody holds yet, whose machine performs startup's effects unless the check
+    /// adopts tier 0's probe before the first one
     pub(crate) fn new() -> Result<Arc<Self>, EffectGateError> {
         // the machine keeps startup's values for every evaluation after the search, so
         // nothing evaluates startup again
-        let mut gate = EffectGate::new(AfterSearch::Nothing)?;
-        let grant = gate.grant_live(FirstOwner::Tier0)?;
-        let run = RunHandle::begin(&mut gate, grant)?;
+        let gate = EffectGate::new(AfterSearch::Nothing)?;
         Ok(Arc::new(Self(Mutex::new(Owner {
             gate,
-            run: Some(run),
+            run: Run::Unclaimed,
         }))))
+    }
+
+    /// The ledger tier 0's probe of this check reports its refusals to
+    pub(crate) fn probe_ledger(&self) -> ProbeLedger {
+        self.lock().gate.probe_ledger(SpeculativeRun::Tier0)
+    }
+
+    /// Releases the probe's answer and makes the probe the check's owner. The gate refuses a
+    /// probe of another check, and any probe once the check's own machine made an effect
+    pub(crate) fn adopt(&self, probe: Probe) -> Result<ProbeAnswer, EffectGateError> {
+        let mut owner = self.lock();
+        let Owner { gate, run } = &mut *owner;
+        let (grant, answer) = probe.adopt(gate)?;
+        *run = Run::Ended;
+        *run = Run::Probe(RunHandle::adopted(gate, grant)?);
+        Ok(answer)
     }
 
     /// The grant the check's machine runs under
@@ -148,9 +200,9 @@ impl CheckEffects {
             return Ok(());
         }
         let mut owner = self.lock();
-        owner.search().map_err(Error::other)?;
-        let Owner { gate, run } = &mut *owner;
-        let Some(RunHandle::Search(search)) = run else {
+        let mut run = owner.finish().map_err(Error::other)?;
+        let gate = &mut owner.gate;
+        let RunHandle::Search(search) = &mut run else {
             return Err(Error::other("no search owns the held writes"));
         };
         let mut batch = Vec::new();
@@ -158,7 +210,6 @@ impl CheckEffects {
             let ticket = search.reserve_write(gate).map_err(Error::other)?;
             batch.push(Held::new(ticket, w));
         }
-        let run = run.take().expect("the search owns the run");
         run.end(gate, RunEnding::Verdict(Finalizers::Follow))
             .map_err(Error::other)?;
         let mut installed = Vec::new();
@@ -179,8 +230,7 @@ impl CheckEffects {
 impl EffectObserver for CheckEffects {
     fn write(&self, _: &Path, apply: &mut dyn FnMut(WorldWritePermit<'_>)) -> Result<(), String> {
         let mut owner = self.lock();
-        let Owner { gate, run } = &mut *owner;
-        let Some(RunHandle::Startup(StartupHandle::Perform(start))) = run else {
+        let (gate, RunHandle::Startup(StartupHandle::Perform(start))) = owner.machine()? else {
             return Err("a write after startup, which the check holds until finalization".into());
         };
         apply(gate.authorize_write(start).map_err(|e| e.to_string())?);
@@ -195,8 +245,8 @@ impl EffectObserver for CheckEffects {
         let mut owner = self.lock();
         match grant {
             ProcessGrant::Startup => {
-                let Owner { gate, run } = &mut *owner;
-                let Some(RunHandle::Startup(StartupHandle::Perform(start))) = run else {
+                let (gate, RunHandle::Startup(StartupHandle::Perform(start))) = owner.machine()?
+                else {
                     return Err("a startup process after startup ended".into());
                 };
                 // what a process gives depends on the world when it runs, which no evaluation
@@ -207,11 +257,7 @@ impl EffectObserver for CheckEffects {
                 launch(gate.authorize_process(start).map_err(|e| e.to_string())?);
             }
             ProcessGrant::Finalizer => {
-                owner.search()?;
-                let Owner { gate, run } = &mut *owner;
-                let Some(RunHandle::Search(search)) = run else {
-                    return Err("no search owns this process".into());
-                };
+                let (gate, search) = owner.search()?;
                 launch(gate.authorize_process(search).map_err(|e| e.to_string())?);
             }
         }
@@ -225,16 +271,16 @@ impl EffectObserver for CheckEffects {
         line: Vec<String>,
     ) -> Result<(), String> {
         let mut owner = self.lock();
-        if !startup {
-            owner.search()?;
-        }
-        let Owner { gate, run } = &mut *owner;
-        let permit = match run {
-            Some(RunHandle::Startup(StartupHandle::Perform(start))) if startup => {
-                gate.authorize_print(start)
+        let permit = if startup {
+            match owner.machine()? {
+                (gate, RunHandle::Startup(StartupHandle::Perform(start))) => {
+                    gate.authorize_print(start)
+                }
+                _ => return Err("a startup print after startup ended".into()),
             }
-            Some(RunHandle::Search(search)) if !startup => gate.authorize_print(search),
-            _ => return Err("no evaluation owns this print".into()),
+        } else {
+            let (gate, search) = owner.search()?;
+            gate.authorize_print(search)
         };
         permit.map_err(|e| e.to_string())?.buffer(output, line);
         Ok(())
@@ -251,8 +297,7 @@ impl EffectObserver for CheckEffects {
             return Ok(());
         }
         let mut owner = self.lock();
-        let Owner { gate, run } = &mut *owner;
-        let Some(RunHandle::Startup(StartupHandle::Perform(start))) = run else {
+        let (gate, RunHandle::Startup(StartupHandle::Perform(start))) = owner.machine()? else {
             return Err("a startup event after startup ended".into());
         };
         match event {

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{cache_dir, counts, json, repo, run, stdout};
+use crate::harness::{SelectCpu, cache_dir, counts, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 fn refused(v: &Value, code: Option<i32>) {
@@ -326,7 +326,7 @@ Last == x # 1
                 ])
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
+                .cpu_backend_env(b)
                 .current_dir(repo())
                 .output()
                 .expect("run warpspec tlc");
@@ -492,7 +492,7 @@ Inv == {inv}
                 ])
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", crate::harness::cpu_backend(b))
+                .cpu_backend_env(b)
                 .current_dir(repo())
                 .output()
                 .expect("run warpspec tlc");

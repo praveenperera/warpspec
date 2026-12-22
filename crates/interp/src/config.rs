@@ -10,6 +10,7 @@ use crate::capability::{Recorded, RunGrant};
 use crate::check::{Limits, Stop};
 use crate::load::Options;
 use crate::memory::{Gate, MemoryLimit};
+use warpspec_sema::hir::IdSpace;
 
 /// One run's grant, limits and evaluation options
 #[derive(Debug)]
@@ -66,11 +67,13 @@ impl AdmittedStack {
         stop: impl Fn(Stop) -> E,
     ) -> Result<T, E> {
         let bytes = self.bytes;
+        // the run numbers the nodes it loads as its caller does
+        let space = IdSpace::current();
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .name(name.into())
                 .stack_size(bytes)
-                .spawn_scoped(scope, move || work(bytes));
+                .spawn_scoped(scope, move || space.enter(|| work(bytes)));
             match worker {
                 Ok(h) => h.join().unwrap_or_else(|_| {
                     Err(stop(Stop::Fault(format!(

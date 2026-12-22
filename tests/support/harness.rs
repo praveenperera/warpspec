@@ -114,18 +114,53 @@ fn guard_unfiltered_audit() {
 }
 
 /// The backend a test names for the default backend checked cold with tier 0 on, as a user's
-/// first check runs: [`warpspec`] passes it as `--cpu-backend auto` and leaves tier 0
-/// on, so a suite looping over its backends checks tier 0's verdicts against TLC's too.
-/// Until compiled-cache flags and tier-0 fallback return to the CLI, `AUTO_COLD` runs the
-/// same compiled-first `--cpu-backend auto` path as warm `auto`
+/// first check runs: [`warpspec`] passes it as `--cpu-backend auto`, leaves tier 0 on
+/// and keeps the native code cache out (`WARPSPEC_CODE_CACHE_MAX=0`), so an image an earlier
+/// run cached never makes the check warm, and a suite looping over its backends checks tier
+/// 0's verdicts against TLC's too
 pub const AUTO_COLD: &str = "auto-cold";
 
-/// The `--cpu-backend` value of a backend a test names, which is [`AUTO_COLD`]'s `auto`
-pub fn cpu_backend(backend: &str) -> &str {
+/// The `--cpu-backend` value of a backend a test names, which is [`AUTO_COLD`]'s `auto`.
+/// Private, so no caller can pass [`AUTO_COLD`] on as `auto` and lose [`keep_cold`]
+fn cli_backend(backend: &str) -> &str {
     if backend == AUTO_COLD {
         "auto"
     } else {
         backend
+    }
+}
+
+/// Keeps a check of `backend` cold with tier 0 on where `backend` is [`AUTO_COLD`]: no native
+/// code cache to make it warm, and none of tier 0's variables a test's environment may set
+fn keep_cold<'c>(cmd: &'c mut Command, backend: &str) -> &'c mut Command {
+    if backend == AUTO_COLD {
+        cmd.env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE")
+            .env_remove("WARPSPEC_TIER0_MAX_STATES")
+            .env_remove("WARPSPEC_TIER0_MAX_MS")
+            .env("WARPSPEC_CODE_CACHE_MAX", "0");
+    }
+    cmd
+}
+
+/// Selects the CPU backend a test names on a command, the only way a test passes one to a
+/// command it builds itself, so an [`AUTO_COLD`] check stays cold
+pub trait SelectCpu {
+    /// Selects `backend` through `WARPSPEC_CPU_BACKEND`
+    fn cpu_backend_env(&mut self, backend: &str) -> &mut Self;
+    /// Selects `backend` through `--cpu-backend`
+    fn cpu_backend_arg(&mut self, backend: &str) -> &mut Self;
+}
+
+impl SelectCpu for Command {
+    fn cpu_backend_env(&mut self, backend: &str) -> &mut Self {
+        self.env("WARPSPEC_CPU_BACKEND", cli_backend(backend));
+        keep_cold(self, backend)
+    }
+
+    fn cpu_backend_arg(&mut self, backend: &str) -> &mut Self {
+        self.args(["--cpu-backend", cli_backend(backend)]);
+        keep_cold(self, backend)
     }
 }
 
@@ -135,7 +170,7 @@ pub fn warpspec(args: &[&str]) -> Command {
         .windows(2)
         .any(|w| w[0] == "--cpu-backend" && w[1] == AUTO_COLD);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-    cmd.args(args.iter().map(|a| cpu_backend(a)))
+    cmd.args(args.iter().map(|a| cli_backend(a)))
         .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
@@ -147,8 +182,7 @@ pub fn warpspec(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CUDA_BACKEND")
         .current_dir(repo());
     if cold {
-        cmd.env_remove("WARPSPEC_TIER0")
-            .env_remove("WARPSPEC_NO_GPU");
+        keep_cold(&mut cmd, AUTO_COLD).env_remove("WARPSPEC_NO_GPU");
     } else {
         // the tests check the compiled pipeline, which tier 0 would stand in for on a cold
         // check; tests of tier 0 turn it back on with `tier0` or `AUTO_COLD`

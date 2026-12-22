@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{cache_dir, cpu_backend, json, run, stdout};
+use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// A makes x = 1, which fails InvA, before B makes x = 2, which fails InvB, checked first,
@@ -33,7 +33,7 @@ fn tlc(dir: &Path, backend: &str) -> (Option<i32>, String) {
         .args(["tlc", "-config", "MixedOrder.cfg", "MixedOrder"])
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", cpu_backend(backend))
+        .cpu_backend_env(backend)
         .current_dir(dir)
         .output()
         .expect("run warpspec tlc");
@@ -203,7 +203,7 @@ Inv == x # 1\n\
                 .args(["tlc", "-config", &format!("{name}.cfg"), name])
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", cpu_backend(b))
+                .cpu_backend_env(b)
                 .current_dir(dir.path())
                 .output()
                 .expect("run warpspec tlc");
@@ -619,7 +619,7 @@ Next == Early \\/ Bad\n\
             .args(["tlc", "-config", "EarlyFault.cfg", "EarlyFault"])
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", cpu_backend(b))
+            .cpu_backend_env(b)
             .current_dir(dir.path())
             .output()
             .expect("run warpspec tlc");

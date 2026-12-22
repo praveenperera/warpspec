@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', '.github/workflows/miri.yml']
+    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', 'crates/tableau/**', 'crates/host/**', '.github/workflows/miri.yml']
   pull_request:
     branches: [master]
-    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', '.github/workflows/miri.yml']
+    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', 'crates/tableau/**', 'crates/host/**', '.github/workflows/miri.yml']
 
 permissions:
   contents: read
@@ -40,3 +40,16 @@ jobs:
           cargo miri test --locked -p warpspec-abi --no-default-features --lib -- --skip effect_gate:: --skip trace_recovery::
           cargo miri test --locked -p warpspec-store --test word_bytes
           cargo miri test --locked -p warpspec-store --lib -- dense::tests::insert_sets_each_key spill::tests::par_sort
+      # the skipped tests build automata or schedules too large to interpret within minutes
+      - name: Check shared liveness automata and products
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo miri test --locked -p warpspec-tableau --no-default-features --lib -- --skip promise_automata_accept_the_expansions_lassos --skip promise_automaton_stops_at_max_nodes_before_product_blowup --skip a_failing_tick_stops_the_schedule_build_at_once
+      - name: Check model ABI widths, pruned codes and callbacks
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::every_width_has_a_driver model_abi::tests::a_run_admits_only_driven_widths model_abi::tests::a_pruned_event_carries_only_a_code_the_abi_defines
+          # an installed model lives for the rest of the process, so its tables are leaked by design
+          MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::v14_absent_overflow_next_marks_trace_rebuild_unknown
