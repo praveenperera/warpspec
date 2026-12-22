@@ -4782,3 +4782,206 @@ fn a_constant_replaced_by_a_draw_is_refused_where_the_search_reads_it() {
         "RandomElement, which TLC computes from the clock or randomness"
     );
 }
+
+/// Checks `M`, extending `Z` and `Naturals`, whose state is `init` and whose invariant is
+/// `inv`, beside `Z` and the other modules, each given by its body
+fn run_beside(
+    name: &str,
+    z: &str,
+    others: &[(&str, &str)],
+    defs: &str,
+    (init, inv): (&str, &str),
+    cfg: &str,
+) -> Result<Report, Stop> {
+    let others: Vec<(&str, String)> = others
+        .iter()
+        .chain([&("Z", z)])
+        .map(|(m, body)| (*m, format!("---- MODULE {m} ----\n{body}\n====\n")))
+        .collect();
+    let others: Vec<(&str, &str)> = others.iter().map(|(m, t)| (*m, t.as_str())).collect();
+    run_texts(
+        name,
+        &format!(
+            "---- MODULE M ----\nEXTENDS Z, Naturals, TLC\nVARIABLE x\n{defs}\nInit == x = {init}\n\
+             Next == UNCHANGED x\nInv == {inv}\n====\n"
+        ),
+        &others,
+        &format!("INIT Init NEXT Next INVARIANT Inv {cfg}"),
+        &Options::default(),
+    )
+}
+
+/// A module nested in `Z` reads `Z`'s LOCAL `F` wherever it is instantiated, and the root its
+/// own `F`. TLC: exit 0, 2 states generated, 1 distinct, depth 1 for each
+#[test]
+fn a_nested_module_reads_the_local_definition_around_it() {
+    let inner = "LOCAL F == 1\n---- MODULE Inner ----\nG == F\n====";
+    let q = [("Q", "CONSTANT F\nV == F")];
+    let instance = "F == 2\nI == INSTANCE Inner";
+    let scoped = "CONSTANT F <- [Z] R";
+    for (name, z, others, defs, state, cfg) in [
+        ("unused", inner, &[][..], "F == 2", ("0", "x = 0"), ""),
+        (
+            "no_inner",
+            "LOCAL F == 1",
+            &[],
+            "F == 2",
+            ("0", "x = 0"),
+            "",
+        ),
+        (
+            "from_root",
+            inner,
+            &[],
+            instance,
+            ("<<I!G, F>>", "x = <<1, 2>>"),
+            "",
+        ),
+        (
+            "from_outer",
+            &format!("{inner}\nI == INSTANCE Inner\nH == I!G"),
+            &[],
+            "F == 2",
+            ("<<H, F>>", "x = <<1, 2>>"),
+            "",
+        ),
+        (
+            "loaded_twice",
+            &format!("{inner}\nB == INSTANCE Inner\nH == B!G"),
+            &[],
+            "F == 2\nA == INSTANCE Z\nI == INSTANCE Inner",
+            ("<<A!H, I!G, H, A!B!G>>", "x = <<1, 1, 1, 1>>"),
+            "",
+        ),
+        // `Mid`'s own LOCAL K moves apart from the root's too
+        (
+            "two_deep",
+            "LOCAL F == 1\n---- MODULE Mid ----\nLOCAL K == 7\n---- MODULE Inner ----\n\
+             G == <<F, K>>\n====\nI == INSTANCE Inner\n====",
+            &[],
+            "F == 2\nK == 3\nN == INSTANCE Mid",
+            ("<<N!I!G, F, K>>", "x = <<<<1, 7>>, 2, 3>>"),
+            "",
+        ),
+        (
+            "let_and_parameterized",
+            "LOCAL F == 1\n---- MODULE Inner ----\nCONSTANT p\nG == <<F, p>>\n====",
+            &[],
+            "F == 2\nP(p) == INSTANCE Inner",
+            (
+                "<<LET J == INSTANCE Inner WITH p <- F IN J!G, P(9)!G>>",
+                "x = <<<<1, 2>>, <<1, 9>>>>",
+            ),
+            "",
+        ),
+        // a module written before the definition has an `F` of its own
+        (
+            "own",
+            "---- MODULE Inner ----\nF == 5\nG == F\n====\nLOCAL F == 1\nH == F",
+            &[],
+            instance,
+            ("<<I!G, I!F, H, F>>", "x = <<5, 5, 1, 2>>"),
+            "",
+        ),
+        (
+            "local_instance",
+            "LOCAL INSTANCE Q\n---- MODULE Inner ----\nG == F\n====",
+            &[("Q", "F == 1")],
+            instance,
+            ("<<I!G, F>>", "x = <<1, 2>>"),
+            "",
+        ),
+        // `F` reaches Q's constant with no WITH to name it
+        (
+            "implicit",
+            "LOCAL F == 1\nH == LET I == INSTANCE Q IN I!V",
+            &q,
+            "F == 2",
+            ("<<H, F>>", "x = <<1, 2>>"),
+            "",
+        ),
+        (
+            "implicit_inner",
+            "LOCAL F == 1\n---- MODULE Inner ----\nH == LET I == INSTANCE Q IN I!V\n====",
+            &q,
+            instance,
+            ("<<I!H, F>>", "x = <<1, 2>>"),
+            "",
+        ),
+        (
+            "root_value",
+            inner,
+            &[],
+            instance,
+            ("<<I!G, F>>", "x = <<1, 5>>"),
+            "CONSTANT F = 5",
+        ),
+        (
+            "scoped",
+            inner,
+            &[],
+            "F == 2\nR == 8\nI == INSTANCE Inner",
+            ("<<I!G, F>>", "x = <<8, 2>>"),
+            scoped,
+        ),
+    ] {
+        let r = run_beside(&format!("nested_{name}"), z, others, defs, state, cfg)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "{name}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (1, 2, 1),
+            "{name}"
+        );
+    }
+}
+
+/// `Z`'s `F` cannot move apart from the root's where its new name is taken. TLC passes each
+/// spec (exit 0, 2 states generated, 1 distinct); only one that reads an `F`, or whose startup
+/// would show the one left out, is refused
+#[test]
+fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
+    let run = |name: &str, z: &str, defs: &str, state: &str| {
+        run_beside(&format!("clash_{name}"), z, &[], defs, (state, "x = x"), "")
+    };
+    let taken = "LOCAL F == 1\nLOCAL F__local_Z == 3";
+    let inner = "LOCAL F == 1\n---- MODULE Inner ----\nG(F__local_Z) == <<F, F__local_Z>>\n====";
+    let helper = "LOCAL P(v) == 1\nLOCAL P__local_Z == 3";
+    for (name, z, defs) in [
+        ("unused", taken, "F == 2"),
+        ("unused_inner", inner, "F == 2"),
+        ("unused_helper", helper, "P(v) == PrintT(v)"),
+        (
+            "standard",
+            "LOCAL Range == 1\nLOCAL Range__local_Z == 1",
+            "Range == 2",
+        ),
+    ] {
+        assert_eq!(counts(run(name, z, defs, "0")), (1, 2), "{name}");
+    }
+    let distinct = "distinct declarations of F in the loaded modules";
+    let used = "LOCAL F == 1\nLOCAL F__local_Z == 3\nH == F";
+    for (name, z, defs, state) in [
+        ("root_use", taken, "F == 2", "F"),
+        ("own_use", used, "F == 2", "H"),
+        ("inner_use", inner, "F == 2\nI == INSTANCE Inner", "I!G(4)"),
+    ] {
+        assert_eq!(unsupported(run(name, z, defs, state)), distinct, "{name}");
+    }
+    let shown = format!("{distinct}, one of which may show what startup computes of it");
+    let both = format!("{taken}\n{helper}");
+    for (name, z, defs) in [
+        ("print", taken, "F == PrintT(\"hi\")"),
+        ("draw", taken, "F == RandomElement({1, 2})"),
+        ("string", taken, "F == ToString(7)"),
+        ("through_kept", taken, "T(v) == PrintT(v)\nF == T(1)"),
+        ("through_dropped", &both, "P(v) == PrintT(v)\nF == P(1)"),
+        (
+            "through_both",
+            &both,
+            "P(v) == PrintT(v)\nT(v) == P(v)\nF == T(1)",
+        ),
+    ] {
+        assert_eq!(unsupported(run(name, z, defs, "0")), shown, "{name}");
+    }
+}

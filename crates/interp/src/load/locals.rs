@@ -3,14 +3,17 @@
 //! `LOCAL Sum` beside a spec's own `Sum`, or `SetToSeqs` of a `LOCAL INSTANCE SequencesExt`
 //! beside a spec's own `SetToSeqs`). The loaded modules share one namespace, so such a
 //! definition is renamed apart, with each use in its module, once the module's INSTANCEs are
-//! expanded and before another module's INSTANCE copies it
+//! expanded and before another module's INSTANCE copies it. A module nested in it reads the
+//! definition by its new name too, wherever it is instantiated
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use warpspec_syntax::lower::{self, Decl, Def, Module};
+use warpspec_sema::binding::InitialBindings;
+use warpspec_syntax::lower::{self, Ast, Decl, Def, Module, Name};
+use warpspec_syntax::resolved::SymbolKind;
 
-use super::{is_standard_op, is_symbol, mentions};
+use super::{L, Scoping, is_standard_op, is_symbol, mentions, unsupported};
 
 /// The name a LOCAL definition `x` of module `owner` takes apart from the other definitions
 /// of `x`; no TLA+ source can write it, as `__local_` is no module name's prefix of `x`'s
@@ -70,14 +73,30 @@ impl<'s> Clashes<'s> {
 /// bodies are renamed with its own. A private definition and a declaration in a different
 /// module have separate identities even when their names match. Keep the original owner
 /// for binding every renamed occurrence
+///
+/// A definition is renamed only where `m` and every module nested in it that reads it can all
+/// take the new name, and each of those reads it by that name once it is loaded
 pub(super) fn rename_local_clashes(
     m: &mut Module,
     imported: &[String],
     clashes: &Clashes<'_>,
-    renamed: &mut HashMap<String, (String, String)>,
-) {
+    plan: &InitialBindings,
+    scoping: &mut Scoping,
+) -> L<()> {
+    for (x, y) in scoping.nested.get(&m.name).into_iter().flatten() {
+        // only what an INSTANCE copied in could stop a name that renamed cleanly as written
+        *m = (!m.defs.iter().any(|d| d.name == *x))
+            .then(|| rename_module(m, x, y, plan))
+            .flatten()
+            .ok_or_else(|| {
+                unsupported(format!(
+                    "{x}, a LOCAL definition of a module around {}, beside a name {} copies in",
+                    m.name, m.name
+                ))
+            })?;
+    }
     if m.name == clashes.root {
-        return;
+        return Ok(());
     }
     let own = m.decls.iter().filter_map(|d| match d {
         Decl::Sym {
@@ -98,51 +117,84 @@ pub(super) fn rename_local_clashes(
                 // a LOCAL INSTANCE owns a declaration apart from its source
                 && clashes.clashes(&m.name, x)
                 && !clashes.kept(x)
-                && !nested_reads(m, x)
         })
         .cloned()
         .collect();
     for x in todo {
         let y = local_name(&x, &m.name);
-        if let Some(out) = rename_module(m, &x, &y) {
-            *m = out;
-            renamed.insert(y, (m.name.clone(), x));
+        let readers = nested_readers(m, &x, plan);
+        let (Some(out), true) = (
+            rename_module(m, &x, &y, plan),
+            readers
+                .iter()
+                .all(|n| rename_module(n, &x, &y, plan).is_some()),
+        ) else {
+            continue;
+        };
+        for n in readers {
+            let names = scoping.nested.entry(n.name.clone()).or_default();
+            // a module extended and instantiated loads more than once
+            if !names.iter().any(|(_, new)| *new == y) {
+                names.push((x.clone(), y.clone()));
+            }
         }
+        *m = out;
+        scoping.renamed.insert(y, (m.name.clone(), x));
     }
+    Ok(())
 }
 
-/// Whether a module nested in `m` names `x`, which there means `m`'s definition
-fn nested_reads(m: &Module, x: &str) -> bool {
+/// The modules nested in `m`, at any depth, whose scope gives `x` the declaration `m`'s does,
+/// rather than one of their own or none, as for a module written before it
+fn nested_readers<'m>(m: &'m Module, x: &str, plan: &InitialBindings) -> Vec<&'m Module> {
+    let Some(own) = plan.symbol(&m.name, x) else {
+        return Vec::new();
+    };
+    let mut readers = Vec::new();
     let mut inner: Vec<&Module> = m.inner.iter().collect();
     while let Some(n) = inner.pop() {
-        if n.defs.iter().any(|d| mentions(&d.body, x))
-            || n.assumes.iter().any(|a| mentions(&a.expr, x))
-            || n.instances
-                .iter()
-                .any(|i| i.subs.iter().any(|(_, e)| mentions(e, x)))
+        if plan
+            .symbol(&n.name, x)
+            .is_some_and(|s| s.key() == own.key())
         {
-            return true;
+            readers.push(n);
         }
         inner.extend(&n.inner);
     }
-    false
+    readers
+}
+
+/// `a` with each `LET I == INSTANCE M` that leaves `M`'s constant or variable `x` to the
+/// definition `x` around it written `WITH x <- x`, so a rename of the definition reaches it
+fn explicit_instances(a: &Ast, x: &str, plan: &InitialBindings) -> Ast {
+    let mut out = lower::map_children(a, &mut |c| explicit_instances(c, x, plan));
+    if let Ast::LetInstance(inst, _) = &mut out
+        && !inst.subs.iter().any(|(n, _)| n == x)
+        && plan
+            .symbol(&inst.module, x)
+            .is_some_and(|s| matches!(s.kind(), SymbolKind::Constant | SymbolKind::Variable))
+    {
+        inst.subs.push((x.to_string(), Ast::Ident(Name::new(x))));
+    }
+    out
 }
 
 /// `m` with its definition `x` named `y` and every use of `x` in it renamed, or none where a
 /// binder of either name would change what a use names
-fn rename_module(m: &Module, x: &str, y: &str) -> Option<Module> {
+fn rename_module(m: &Module, x: &str, y: &str, plan: &InitialBindings) -> Option<Module> {
     let mut out = m.clone();
     let mut defs = Vec::with_capacity(m.defs.len());
     for d in &m.defs {
         if d.name == y {
             return None;
         }
+        let written = explicit_instances(&d.body, x, plan);
         // a copied definition can bind the same name in an unrelated LET
-        if d.name != x && !mentions(&d.body, x) {
+        if d.name != x && !mentions(&written, x) {
             defs.push(d.clone());
             continue;
         }
-        let body = match lower::rename(&d.body, x, y) {
+        let body = match lower::rename(&written, x, y) {
             Ok(body) if !d.params.iter().any(|p| p == x || p == y) => body,
             _ => {
                 // the module's own definition would hide a recursive reference
@@ -175,7 +227,7 @@ fn rename_module(m: &Module, x: &str, y: &str) -> Option<Module> {
     }
     out.defs = defs;
     for a in &mut out.assumes {
-        a.expr = lower::rename(&a.expr, x, y).ok()?;
+        a.expr = lower::rename(&explicit_instances(&a.expr, x, plan), x, y).ok()?;
     }
     for i in &mut out.instances {
         if i.params.iter().any(|(p, _)| p == x || p == y) {

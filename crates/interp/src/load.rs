@@ -1121,6 +1121,9 @@ struct Scoping {
     /// Each definition a module other than the root sees alone renamed apart, by its new
     /// name: that module and the definition's name there
     renamed: HashMap<String, (String, String)>,
+    /// The definitions of the modules around each nested module that were renamed apart, by the
+    /// nested module's name: each name it reads one by, and the new one
+    nested: HashMap<String, Vec<(String, String)>>,
 }
 
 /// Loads module `name` and those it extends into `out`, expanding its instances; one that
@@ -1312,7 +1315,13 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
         a.expr = lower::resolve_symbols(&a.expr, &user);
     }
 
-    locals::rename_local_clashes(&mut m, &imported, scope.clashes, &mut scope.scoping.renamed);
+    locals::rename_local_clashes(
+        &mut m,
+        &imported,
+        scope.clashes,
+        scope.bindings.plan,
+        &mut scope.scoping,
+    )?;
     // Keep `apart` keyed by each definition's renamed name when a local or bare LOCAL INSTANCE
     // definition was renamed apart within `m`.
     let renamed_here: HashMap<&str, &str> = scope
@@ -1637,6 +1646,10 @@ struct Loader<'a> {
     scopes: Vec<DefScope>,
     index: HashMap<String, OpId>,
     ambiguous: HashMap<String, String>,
+    /// Each loaded definition whose name another already took, of which `ambiguous` refuses
+    /// every use, with its module: startup never computes one
+    /// ([`Self::check_dropped`])
+    dropped: Vec<(usize, Arc<Def>)>,
     vars: HashMap<String, u32>,
     var_names: Vec<String>,
     /// The plan's values by their ids, then each table's function, by the same ids as the
@@ -1702,7 +1715,9 @@ impl<'a> Loader<'a> {
         interner: Interner,
         integers: crate::IntegerPolicy,
     ) -> L<Self> {
-        let Scoping { skipped, renamed } = scoping;
+        let Scoping {
+            skipped, renamed, ..
+        } = scoping;
         let cfg_overrides = bindings.let_overrides();
         let mut l = Loader {
             modules,
@@ -1713,6 +1728,7 @@ impl<'a> Loader<'a> {
             scopes: Vec::new(),
             index: HashMap::new(),
             ambiguous: HashMap::new(),
+            dropped: Vec::new(),
             vars: HashMap::new(),
             var_names: Vec::new(),
             const_table: Vec::new(),
@@ -1760,10 +1776,9 @@ impl<'a> Loader<'a> {
                     // a LOCAL definition may share its name with another module's, and each
                     // module reads its own, which one namespace cannot tell apart
                     Some(_) => {
-                        return Err(unsupported(format!(
-                            "distinct declarations of {} in the loaded modules",
-                            d.name
-                        )));
+                        l.ambiguous
+                            .insert(d.name.clone(), distinct_declarations(&d.name));
+                        l.dropped.push((mi, d.clone()));
                     }
                     None => {
                         let id = OpId::from_index(l.defs.len());
@@ -2069,17 +2084,7 @@ impl<'a> Loader<'a> {
         let makes_strings = op_makes_strings(ops);
         let shows = |id: OpId| effects[id.index()] || makes_strings[id.index()];
         // a definition that draws is computed in its place too, as the search refuses a draw
-        let draws = ops_reaching(ops, |bi| {
-            matches!(
-                bi,
-                BuiltinId::RandomElement
-                    | BuiltinId::Java(
-                        JavaNative::RandomSubset
-                            | JavaNative::RandomSetOfSubsets
-                            | JavaNative::RandomSubsetSet
-                    )
-            )
-        });
+        let draws = ops_reaching(ops, is_draw_bi);
         // a LET INSTANCE includes unused operator bodies. Run the definition at its
         // scheduled site and refuse only if evaluation actually reaches one
         let unevaluated = op_unevaluated(ops);
@@ -2228,6 +2233,95 @@ impl<'a> Loader<'a> {
             }
         }
         Ok(walk.finish(self.plan.clone()))
+    }
+
+    /// Refuses a spec whose startup would show a definition of `dropped`: TLC computes each
+    /// without parameters at startup whether the spec uses it or not, and one that prints,
+    /// draws, makes a string or reaches what the interpreter does not evaluate does more there
+    /// than hold a value nothing reads. `g` resolves the definitions compiled into `ops`
+    fn check_dropped(&self, g: &Globals<'_>, ops: &[OpDef]) -> L<()> {
+        if self.dropped.is_empty() {
+            return Ok(());
+        }
+        let shows = |e: &Expr| {
+            matches!(e.kind, ExprKind::Unsupported(_))
+                || matches!(&e.kind, ExprKind::Builtin(bi, _)
+                    if is_effect_bi(bi) || is_draw_bi(bi) || makes_strings_bi(bi))
+        };
+        // a name two definitions share is compiled as the kept one, and counted as the dropped
+        // one by its spelling, since a use may mean either
+        let either = HashMap::new();
+        let g = Globals {
+            ambiguous: &either,
+            ..*g
+        };
+        let compile = |d: &Def, om: &str, on: &str| {
+            let params: Vec<u32> = d.op_arity.iter().map(|&n| n as u32).collect();
+            warpspec_sema::resolve::java_def_body(g.library, om, on, &params, true)
+                .or_else(|| Resolver::new(&g).def(d).ok())
+        };
+        // the kept definitions using such a name were compiled to a refusal
+        let recompiled: HashMap<usize, Option<Expr>> = self
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| self.dropped.iter().any(|(_, x)| mentions(&d.body, &x.name)))
+            .map(|(i, d)| {
+                let (om, on) = &self.origins[i];
+                (i, compile(d, om, on))
+            })
+            .collect();
+        let dropped: Vec<(&Def, Option<Expr>)> = self
+            .dropped
+            .iter()
+            .map(|(mi, d)| {
+                let (om, on) = warpspec_sema::scoped::written_as(&self.modules[*mi], d);
+                (&**d, compile(d, &om, &on))
+            })
+            .collect();
+        let mut hit = vec![false; ops.len()];
+        let mut shown: HashSet<&str> = HashSet::new();
+        loop {
+            let mut changed = false;
+            let reaches = |body: Option<&Expr>, hit: &[bool]| {
+                body.is_none_or(|e| reaches_expr(e, hit, shows))
+            };
+            let names = |d: &Def, shown: &HashSet<&str>| shown.iter().any(|n| mentions(&d.body, n));
+            for (i, op) in ops
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !hit[*i])
+                .collect::<Vec<_>>()
+            {
+                let body = recompiled.get(&i).map_or(Some(&op.body), Option::as_ref);
+                if reaches(body, &hit) || self.defs.get(i).is_some_and(|d| names(d, &shown)) {
+                    hit[i] = true;
+                    changed = true;
+                }
+            }
+            for (d, body) in &dropped {
+                if !shown.contains(d.name.as_str())
+                    && (reaches(body.as_ref(), &hit) || names(d, &shown))
+                {
+                    shown.insert(&d.name);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        match self.dropped.iter().find(|(mi, d)| {
+            d.params.is_empty()
+                && shown.contains(d.name.as_str())
+                && !self.is_statement(&self.modules[*mi], d)
+        }) {
+            Some((_, d)) => Err(unsupported(format!(
+                "{}, one of which may show what startup computes of it",
+                distinct_declarations(&d.name)
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Whether definition `id` is a statement ([`Self::is_statement`]) of the module it is in.
@@ -2854,6 +2948,7 @@ impl<'a> Loader<'a> {
                 })
             })
             .collect::<L<_>>()?;
+        self.check_dropped(&g, &ops)?;
         // the level of a body that reaches what the interpreter does not compile, such as an
         // INSTANCE it does not expand, is SANY's, by which TLC tells what it computes at
         // startup; any other body shows its level
@@ -4997,6 +5092,11 @@ fn collect_ast_names<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
     }
 }
 
+/// Why a use of `name` is refused where two loaded modules define it apart
+fn distinct_declarations(name: &str) -> String {
+    format!("distinct declarations of {name} in the loaded modules")
+}
+
 /// Whether `n` is an operator symbol, such as `+` or `\ominus`, rather than an identifier
 fn is_symbol(n: &str) -> bool {
     n.starts_with('\\') || !n.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -5234,17 +5334,33 @@ fn op_read_vars(ops: &[OpDef]) -> Vec<BTreeSet<VarId>> {
 /// definition as it computes every one at startup, in their order, so a definition that
 /// makes one is evaluated at startup too
 fn op_makes_strings(ops: &[OpDef]) -> Vec<bool> {
+    ops_reaching(ops, makes_strings_bi)
+}
+
+/// Whether `bi` may make a string ([`op_makes_strings`])
+fn makes_strings_bi(bi: &BuiltinId) -> bool {
     // a Java operator may build a string or a model value from what it reads or computes
-    ops_reaching(ops, |bi| {
-        matches!(
-            bi,
-            BuiltinId::Concat
-                | BuiltinId::Tail
-                | BuiltinId::SubSeq
-                | BuiltinId::ToString
-                | BuiltinId::Java(_)
-        )
-    })
+    matches!(
+        bi,
+        BuiltinId::Concat
+            | BuiltinId::Tail
+            | BuiltinId::SubSeq
+            | BuiltinId::ToString
+            | BuiltinId::Java(_)
+    )
+}
+
+/// Whether `bi` draws at random
+fn is_draw_bi(bi: &BuiltinId) -> bool {
+    matches!(
+        bi,
+        BuiltinId::RandomElement
+            | BuiltinId::Java(
+                JavaNative::RandomSubset
+                    | JavaNative::RandomSetOfSubsets
+                    | JavaNative::RandomSubsetSet
+            )
+    )
 }
 
 /// Which operators reach a builtin `leaf` picks when evaluated, directly or through an
@@ -5259,24 +5375,11 @@ fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&BuiltinId) -> bool + Copy) -> Vec<
 /// Which operators reach an expression `leaf` picks when evaluated, directly or through an
 /// operator they call or pass on
 fn ops_reaching_expr(ops: &[OpDef], leaf: impl Fn(&Expr) -> bool + Copy) -> Vec<bool> {
-    fn reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&Expr) -> bool + Copy) -> bool {
-        if leaf(e) {
-            return true;
-        }
-        match &e.kind {
-            ExprKind::Call(id, _) | ExprKind::OpRef(id) if hit[id.index()] => true,
-            _ => {
-                let mut any = false;
-                e.each_child(&mut |c| any = any || reaches(c, hit, leaf));
-                any
-            }
-        }
-    }
     let mut hit = vec![false; ops.len()];
     loop {
         let mut changed = false;
         for (i, op) in ops.iter().enumerate() {
-            if !hit[i] && reaches(&op.body, &hit, leaf) {
+            if !hit[i] && reaches_expr(&op.body, &hit, leaf) {
                 hit[i] = true;
                 changed = true;
             }
@@ -5289,12 +5392,23 @@ fn ops_reaching_expr(ops: &[OpDef], leaf: impl Fn(&Expr) -> bool + Copy) -> Vec<
 
 /// Whether `e` reaches a builtin `leaf` picks, or an operator `hit` marks
 fn expr_reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&BuiltinId) -> bool + Copy) -> bool {
+    reaches_expr(
+        e,
+        hit,
+        |e| matches!(&e.kind, ExprKind::Builtin(bi, _) if leaf(bi)),
+    )
+}
+
+/// Whether `e` reaches an expression `leaf` picks, or an operator `hit` marks
+fn reaches_expr(e: &Expr, hit: &[bool], leaf: impl Fn(&Expr) -> bool + Copy) -> bool {
+    if leaf(e) {
+        return true;
+    }
     match &e.kind {
-        ExprKind::Builtin(bi, _) if leaf(bi) => true,
         ExprKind::Call(id, _) | ExprKind::OpRef(id) if hit[id.index()] => true,
         _ => {
             let mut any = false;
-            e.each_child(&mut |c| any = any || expr_reaches(c, hit, leaf));
+            e.each_child(&mut |c| any = any || reaches_expr(c, hit, leaf));
             any
         }
     }
