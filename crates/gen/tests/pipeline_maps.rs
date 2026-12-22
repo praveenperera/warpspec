@@ -248,21 +248,66 @@ V == {v}"
     compile(&view("<<x, DOMAIN f>>"), "VIEW V\n", CPU).unwrap();
 }
 
+/// Under SYMMETRY a varying-domain map is interned behind a handle (permuted by the arena on CPU
+/// and declined on GPU), while a fixed-domain function on compound keys holding model values
+/// declines in symmetry lowering
 #[test]
-fn symmetry_declines_a_map() {
-    assert!(matches!(
-        declined(
-            r"CONSTANT P
+fn symmetry_interns_a_map_and_declines_model_compound_keys() {
+    let non_model_body = r"CONSTANT P
 VARIABLE f
 Init == f = [i \in {5} |-> 0]
 Next == \/ DOMAIN f = {5} /\ f' = [i \in {5, 7} |-> 0]
         \/ DOMAIN f = {5, 7} /\ f' = [i \in {5} |-> 0]
+Sym == Permutations(P)";
+    let non_model_cfg = "CONSTANT P = {p1, p2}\nSYMMETRY Sym\n";
+    let non_model = compile(non_model_body, non_model_cfg, CPU).unwrap();
+    assert!(
+        matches!(non_model.plan().schema.vars[0].repr, VarRepr::Interned),
+        "{:?}",
+        non_model.plan().schema.vars[0].repr
+    );
+    assert!(non_model.lir().unwrap().meta.symmetry);
+    assert!(non_model.lir().unwrap().intern.is_some());
+    assert!(matches!(
+        declined(non_model_body, non_model_cfg, GPU),
+        DeclineReason::InternedHandle { variable: Some((_, name)) } if name == "f"
+    ));
+
+    let model_keys = compile(
+        r"CONSTANTS p1, p2
+P == {p1, p2}
+VARIABLE f
+Init == f = [p \in {p1} |-> 0]
+Next == \/ DOMAIN f = {p1} /\ f' = [p \in {p1, p2} |-> 0]
+        \/ DOMAIN f = {p1, p2} /\ f' = [p \in {p1} |-> 0]
 Sym == Permutations(P)",
-            "CONSTANT P = {p1, p2}\nSYMMETRY Sym\n",
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\n",
+        CPU,
+    )
+    .unwrap();
+    assert!(
+        matches!(model_keys.plan().schema.vars[0].repr, VarRepr::Interned),
+        "{:?}",
+        model_keys.plan().schema.vars[0].repr
+    );
+    assert!(model_keys.lir().unwrap().meta.symmetry);
+    assert!(model_keys.lir().unwrap().intern.is_some());
+
+    assert_eq!(
+        declined(
+            r"CONSTANTS p1, p2
+P == {p1, p2}
+VARIABLE f
+Init == f = [k \in {<<p1, 1>>, <<p2, 1>>} |-> 0]
+Next == \E p \in P : f' = [f EXCEPT ![<<p, 1>>] = 1 - @]
+Sym == Permutations(P)",
+            "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\n",
             CPU,
         ),
-        DeclineReason::UnsupportedFeature { .. }
-    ));
+        DeclineReason::UnsupportedFeature {
+            why: "a function on compound keys holding model values under SYMMETRY".into()
+        }
+    );
 }
 
 /// Each Bags operator TLC runs in Java on operands the compiler has no proven plan for, and
