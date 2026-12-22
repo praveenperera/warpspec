@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use warpspec_interp::{
-    InvariantErrorAt, Limits, Options, PropertyKind, RunConfig, Stop, Verdict, check,
+    IntegerPolicy, InvariantErrorAt, Limits, Options, PropertyKind, RunConfig, Stop, Verdict, check,
 };
 
 fn repo() -> PathBuf {
@@ -15,6 +15,14 @@ fn repo() -> PathBuf {
         .and_then(Path::parent)
         .expect("crates/interp/ sits under the repository root")
         .to_path_buf()
+}
+
+/// The options of `warpspec tlc` and `--tlc-ints`, whose integers overflow at 32 bits
+fn tlc_ints() -> Options {
+    Options {
+        integers: IntegerPolicy::Tlc32,
+        ..Options::default()
+    }
 }
 
 fn check_temp(
@@ -334,7 +342,7 @@ Next == x' = x
     let opts_fp0 = Options {
         fp: Some(0),
         workers: 4, // Trace must force 1-worker deterministic execution
-        ..Options::default()
+        ..tlc_ints()
     };
     let r = check_temp(
         "TlcExtOverrides",
@@ -1173,7 +1181,7 @@ Next == x' = x
 ====
 "#,
         "INIT Init\nNEXT Next\n",
-        &Options::default(),
+        &tlc_ints(),
         Limits::default(),
     );
     assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
@@ -3469,6 +3477,26 @@ Next == UNCHANGED x
     assert_eq!(r1.verdict, r4.verdict);
     assert_eq!((r1.stats.distinct, r1.stats.generated), (0, 1));
 
+    // TLC gives a tuple its source, which the permuted function keeps, so its second pass goes
+    // past the error and counts 2 states where the tuple reads `y` (0 distinct, exit 75)
+    let sourced_tla = r#"---- MODULE SymTupleSource ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLES y, x
+Sym == Permutations({p1, p2})
+Init ==
+    /\ y = 1
+    /\ \/ x = (p1 :> <<FALSE, y>>) @@ (p2 :> <<0, y>>)
+       \/ x = (p1 :> <<0, y>>) @@ (p2 :> <<FALSE, y>>)
+Next == UNCHANGED <<x, y>>
+====
+"#;
+    let r = check_temp("SymTupleSource", sourced_tla, cfg, &o1, Limits::default());
+    assert!(
+        matches!(&r, Err(Stop::Unsupported(why)) if why.contains("source")),
+        "{r:?}"
+    );
+
     let par_tla = r#"---- MODULE SymFunEqLenPar ----
 EXTENDS Integers, TLC
 CONSTANTS p1, p2
@@ -4891,6 +4919,8 @@ InvEnabledFunDom == ENABLED (x' \in [F -> {0}])
 InvCapRed == IsFiniteSet(F \cap {{}})
 InvUnionFin == IsFiniteSet(UNION {F})
 InvUnionSubsetFin == IsFiniteSet(UNION {SUBSET F})
+InvUnionSubsetsFin == IsFiniteSet(UNION {SUBSET F, {{}}})
+InvEnumSubset == {F, F0} \subseteq {{}, {{}}}
 InvFilterSubsetFin == IsFiniteSet({y \in SUBSET F : TRUE})
 InvWalkDiff == ENABLED (x' \in (F \ {}))
 ====
@@ -4899,6 +4929,7 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         "InvPass",
         "InvEnabledDirect",
         "InvUnionFin",
+        "InvUnionSubsetFin",
         "InvFilterSubsetFin",
     ] {
         let r = check_temp(
@@ -4949,12 +4980,15 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         "InvCardDiff",
         "InvSetMap",
         "InvEnabledFunDom",
+        // sorting two members compares them, which reads the failing filter
+        "InvUnionSubsetsFin",
+        "InvEnumSubset",
     ] {
         let r = check_temp(
             "FailedFilterPrefix",
             prefix_tla,
             &format!("INIT Init\nNEXT Next\nINVARIANT {inv}\nCHECK_DEADLOCK FALSE\n"),
-            &Options::default(),
+            &tlc_ints(),
             Limits::default(),
         )
         .expect("checked");
@@ -4972,12 +5006,22 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         );
     }
 
+    // `[0..2147483647 -> {}]` has a domain larger than a 32-bit size only under TLC's integers
+    let r = check_temp(
+        "FailedFilterPrefix",
+        prefix_tla,
+        "INIT Init\nNEXT Next\nINVARIANT InvBigIntvEnabled\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(r.verdict, Verdict::Passed);
+
     for inv in [
         "InvEnabledProd",
         "InvEnabledRec",
         "InvEnabledFun",
         "InvCapRed",
-        "InvUnionSubsetFin",
         "InvWalkDiff",
     ] {
         let err = check_temp(
@@ -5146,7 +5190,7 @@ Prop == [][Head(<<>>) = x']_x
     for workers in [1u32, 2u32] {
         let opts = Options {
             workers,
-            ..Options::default()
+            ..tlc_ints()
         };
         let r_ovf = check_temp(
             "ActPropOverflow",
@@ -5167,6 +5211,26 @@ Prop == [][Head(<<>>) = x']_x
             ),
             "workers={workers}: expected NextCause::Overflow, got {:?}",
             r_ovf.verdict
+        );
+        // 64 bits hold the sum, which is not 0
+        let r_math = check_temp(
+            "ActPropOverflow",
+            overflow_tla,
+            "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+            &Options {
+                workers,
+                ..Options::default()
+            },
+            Limits::default(),
+        )
+        .expect("checked in 64 bits");
+        assert_eq!(
+            r_math.verdict,
+            Verdict::PropertyViolated {
+                kind: PropertyKind::Action,
+                property: "Prop".into()
+            },
+            "workers={workers}"
         );
 
         let r_mod = check_temp(

@@ -145,7 +145,7 @@ pub(crate) fn state_key<'p>(
         });
     }
     let built = rebuilt.unwrap_or_else(|| t.to_list());
-    let orbit = min_orbit(&built, perms, budget)?;
+    let orbit = min_orbit(&built, perms, budget).map_err(|f| m.orbit_fault(f, &built))?;
     if let Some(view) = &prog.plan.view {
         check_view_symmetry_order(prog, &built, &orbit)?;
         // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
