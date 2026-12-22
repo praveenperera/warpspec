@@ -306,14 +306,10 @@ fn main() {
     match runtime {
         Ok(runtime) => {
             let mut files = runtime.entries(&out_dir);
-            let kernels = match &layout {
-                Layout::Repository { root } => {
-                    files.extend(kernel_entries(root));
-                    true
-                }
-                Layout::Packaged { .. } => false,
-            };
-            runtime_files(files, kernels, &out_dir);
+            if let Layout::Repository { root } = &layout {
+                files.extend(kernel_entries(root));
+            }
+            runtime_files(files, &out_dir);
         }
         Err(why) => {
             println!(
@@ -322,7 +318,7 @@ fn main() {
             write_if_changed(
                 out_dir.join("runtime_files.rs"),
                 format!(
-                    "/// No files: this build found no runtime sources to embed\npub const FILES: &[(&str, &str)] = &[];\n/// No bundled modules either\npub const BUNDLED_FILES: &[(&str, &str)] = &[];\n/// Names the empty runtime by the crate's version\npub const HASH: &str = \"packaged-{}\";\n/// Whether the runtime sources were embedded\npub const EMBEDDED: bool = false;\n/// Whether the cuda-oxide kernel crate was embedded\npub const CUDA_OXIDE_KERNELS: bool = false;\n",
+                    "/// No files: this build found no runtime sources to embed\npub const FILES: &[(&str, &str)] = &[];\n/// No bundled modules either\npub const BUNDLED_FILES: &[(&str, &str)] = &[];\n/// Names the empty runtime by the crate's version\npub const HASH: &str = \"packaged-{}\";\n/// Whether the runtime sources were embedded\npub const EMBEDDED: bool = false;\n",
                     std::env::var("CARGO_PKG_VERSION").unwrap_or_default()
                 ),
             )
@@ -347,9 +343,8 @@ fn slashed(rel: &Path) -> String {
     rel.to_str().expect("utf-8 path").replace('\\', "/")
 }
 
-/// Writes `runtime_files.rs`: every runtime source in `files` and their hash, and whether
-/// they hold the cuda-oxide `kernels`
-fn runtime_files(mut files: Vec<Entry>, kernels: bool, out_dir: &Path) {
+/// Writes `runtime_files.rs`: every runtime source in `files` and their hash
+fn runtime_files(mut files: Vec<Entry>, out_dir: &Path) {
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     files.dedup_by(|a, b| a.rel == b.rel);
 
@@ -413,11 +408,6 @@ fn runtime_files(mut files: Vec<Entry>, kernels: bool, out_dir: &Path) {
     out.push_str(
         "/// Whether the runtime sources were embedded\npub const EMBEDDED: bool = true;\n",
     );
-    writeln!(
-        out,
-        "/// Whether the cuda-oxide kernel crate was embedded, which only a build in the repository has\npub const CUDA_OXIDE_KERNELS: bool = {kernels};"
-    )
-    .expect("write to a String");
 
     write_if_changed(out_dir.join("runtime_files.rs"), out).expect("write runtime_files.rs");
 }

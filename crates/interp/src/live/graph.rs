@@ -324,6 +324,10 @@ impl<'p> Expand for Revisits<'_, 'p> {
         Ok(())
     }
 
+    fn full(&mut self) -> Stop {
+        Fault::unsupported("TLC's tableau graph past 4294967295 particles or pairs").into()
+    }
+
     fn consistent(&mut self, p: u32, at: u32, s: &Visit) -> Result<bool, Stop> {
         let (schedule, particle) = (&self.plan.schedule, &self.solution.particles[p as usize]);
         schedule.consistent(particle, |k| self.state(k, at, s))

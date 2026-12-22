@@ -45,7 +45,7 @@ After an evaluation error, TLC can expand the parent again to report the call st
 
 A stopped check omits the raw `runner` report. An encoding limit can keep the path and prints up to the limit. A full table can keep the prints that came before it.
 
-On all CPU backends, `check --json` includes `trace_rebuild` if TLC encounters an error when it rebuilds the last step. The JSON trace keeps the search path even if TLC stops printing before the last state.
+On all CPU backends, `check --json` includes `trace_rebuild` if TLC encounters an error when it rebuilds the last step. The JSON trace ends at the last state TLC prints before that error.
 
 When a compiled `check --json` report includes `runner`, `runner.trace_recovery` identifies why recovery could not be verified. If only the display failed, `runner.trace_unprintable` is true. For example, if a constraint fails on a successor with an unreadable lazy value, the report keeps the evaluation error and counts but omits the trace. If no action can reproduce a failing successor of the initial state, TLC prints only the initial state. The JSON trace records the path the search found. If the worker reconstructs that path when it runs `Init` again, `runner.trace_rebuild_detail` is `recovered_null` and `POSTCONDITION` and `-dumpTrace` still use the full path. Otherwise the detail is `null_successor` and neither runs.
 
