@@ -1040,12 +1040,12 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     }
     let mut run = Run::new(outcome, message);
     run.backend = report.cpu_backend;
-    // auto can settle a check in tier zero before attempting compilation
+    // auto can take the answer of tier zero's probe, which ran beside the compiled pipeline
     run.fallback = run.outcome.answered()
         && run.backend.as_deref() == Some("interp")
         && match backend {
             CpuBackend::Interp => false,
-            CpuBackend::Auto => raw["tier0"]["outcome"] != "checked",
+            CpuBackend::Auto => raw["speculative"] != "tier0",
             CpuBackend::Jit | CpuBackend::Rustc => true,
         };
     run.before_stop = report.invariants_before_stop;
@@ -1165,12 +1165,16 @@ mod tests {
         let mut report = serde_json::json!({
             "result":"ok", "exit_code":0, "cpu_backend":"interp",
             "stats":{"distinct":1,"generated":1,"depth":1},
-            "tier0":{"outcome":"checked"}
+            "speculative":"tier0"
         });
         let checked = parse_report_value(&report, Some(0), CpuBackend::Auto);
         assert_eq!(checked.outcome, Outcome::Pass);
         assert!(!checked.fallback);
-        report["tier0"]["outcome"] = "skipped".into();
+        // the check ran the interpreter itself, so the report names no speculative run
+        report
+            .as_object_mut()
+            .expect("a report object")
+            .remove("speculative");
         let fallback = parse_report_value(&report, Some(0), CpuBackend::Auto);
         assert_eq!(fallback.outcome, Outcome::Pass);
         assert!(fallback.fallback);
@@ -1557,7 +1561,7 @@ mod tests {
                 assert_eq!(run.stats.is_some(), !stats.is_null());
                 assert!(run.fallback);
             }
-            report["tier0"] = serde_json::json!({"outcome":"checked"});
+            report["speculative"] = "tier0".into();
             assert!(parse_report_value(&report, Some(75), CpuBackend::Jit).fallback);
         }
     }
