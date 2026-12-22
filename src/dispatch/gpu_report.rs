@@ -4,7 +4,8 @@
 //! The blockers come from the same compiler, admission and flag rules a check runs through
 //! ([`Survey`], [`eligibility`]), so a spec the report calls eligible is one a check starts on
 //! the GPU. Startup runs as a check's does, except that no process runs and no file is
-//! written: a spec whose startup needs either stops the report ([`Withheld`])
+//! written: a spec whose startup needs either stops the report ([`Withheld`]). What startup
+//! prints is never shown, even where it stops or settles the check
 
 use super::{CheckEffects, CpuOnly, Plan, eligibility, simulate};
 use crate::device::ConstraintNames;
@@ -60,6 +61,8 @@ impl EffectObserver for Withheld {
         output: &mut Vec<Vec<String>>,
         line: Vec<String>,
     ) -> Result<(), String> {
+        // the survey reads whether startup printed, so the line stays on the machine and only
+        // what the report shows leaves it out
         self.startup.print(startup, output, line)
     }
 
@@ -122,7 +125,9 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         walks: walk.is_some(),
     };
     let surveyed = |outcome: StartupOutcome<'_, LiveEffects>| match outcome {
-        StartupOutcome::Settled(done) => Ok(Surveyed::Settled(report::Completion::settled(done))),
+        StartupOutcome::Settled(done) => Ok(Surveyed::Settled(report::Completion::settled(
+            done.without_prints(),
+        ))),
         StartupOutcome::Ready(ready) => survey.blockers(&ready).map(Surveyed::Blocked),
     };
     let result = match walk {
@@ -140,7 +145,7 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
     let blockers = match result {
         Ok(Surveyed::Blocked(blockers)) => blockers,
         Ok(Surveyed::Settled(answer)) => return output.show(Ok(answer), Vec::new(), &effects),
-        Err(stop) => return output.show(Err(stop), Vec::new(), &effects),
+        Err(stop) => return output.show(Err(stop.without_prints()), Vec::new(), &effects),
     };
     let device = device(cuda);
     match format {

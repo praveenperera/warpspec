@@ -264,6 +264,119 @@ fn a_spec_whose_assume_runs_a_process_is_refused_without_running_it() {
     assert!(!dir.path().join("ran").exists(), "the report ran IOExec");
 }
 
+/// Runs `warpspec check ARGS` on a one-state spec with the line `startup` and the cfg line
+/// `checked`, with no GPU usable
+fn check_printing(startup: &str, checked: &str, args: &[&str]) -> Output {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("ReportPrint.tla"),
+        format!(
+            "---- MODULE ReportPrint ----\nEXTENDS TLC\nVARIABLE x\n{startup}\n\
+             Init == x = 0\nNext == x' = x\n====\n"
+        ),
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("ReportPrint.cfg"),
+        format!("INIT Init\nNEXT Next\n{checked}\n"),
+    )
+    .expect("write the cfg");
+    warpspec(&[&["check", "ReportPrint.tla"], args].concat())
+        .current_dir(dir.path())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .output()
+        .expect("run warpspec")
+}
+
+/// Both streams of `out`, stdout first
+fn streams(out: &Output) -> String {
+    stdout(out) + &String::from_utf8_lossy(&out.stderr)
+}
+
+/// A startup that prints and then ends the check ends the report with the check's error and
+/// exit code, but without the print, which only the check shows
+#[test]
+fn a_report_that_startup_ends_shows_no_print() {
+    for (startup, checked, code, message) in [
+        // startup settles the check
+        (
+            r#"ASSUME PrintT("startup") /\ FALSE"#,
+            "",
+            10,
+            "Assumption line 4, col 8 to line 4, col 33 of module ReportPrint is false",
+        ),
+        // startup stops the check
+        (
+            r#"Constant == PrintT("startup") /\ FALSE"#,
+            "INVARIANT Constant",
+            151,
+            "The invariant of Constant is equal to FALSE",
+        ),
+    ] {
+        for walk in [&[][..], &["--simulate"]] {
+            let run = |args: &[&str]| check_printing(startup, checked, &[args, walk].concat());
+
+            let out = run(&["--gpu-report"]);
+            let text = streams(&out);
+            assert_eq!(out.status.code(), Some(code), "{text}");
+            assert!(text.contains(message), "{text}");
+            assert!(!text.contains("startup"), "{text}");
+
+            let out = run(&["--gpu-report", "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(code), "{v}");
+            assert_eq!(v["exit_code"], code, "{v}");
+            assert_eq!(v["error"]["message"], message, "{v}");
+            assert_eq!(v["prints"], json!([]), "{v}");
+            assert!(!streams(&out).contains("startup"), "{v}");
+
+            let out = run(&[]);
+            let text = streams(&out);
+            assert_eq!(out.status.code(), Some(code), "{text}");
+            assert!(text.contains(message), "{text}");
+            assert_eq!(text.matches("\"startup\"\n").count(), 1, "{text}");
+
+            let out = run(&["--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(code), "{v}");
+            assert_eq!(v["error"]["message"], message, "{v}");
+            assert_eq!(v["prints"], json!(["\"startup\""]), "{v}");
+        }
+    }
+}
+
+/// A startup that prints and goes on to the search is reported on without the print
+#[test]
+fn a_report_on_a_spec_that_prints_at_startup_shows_no_print() {
+    let run = |args: &[&str]| check_printing(r#"ASSUME PrintT("startup")"#, "", args);
+
+    let out = run(&["--gpu-report"]);
+    assert_eq!(out.status.code(), Some(0), "{}", streams(&out));
+    assert_eq!(
+        streams(&out),
+        format!("GPU eligible: yes ({BACKEND})\n{NO_DEVICE}")
+    );
+
+    let out = run(&["--gpu-report", "--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["kind"], "gpu_report", "{v}");
+    assert_eq!(v["eligible"], true, "{v}");
+    assert!(!streams(&out).contains("startup"), "{v}");
+
+    let out = run(&[]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{}", streams(&out));
+    assert!(text.starts_with("\"startup\"\n"), "{text}");
+
+    let out = run(&["--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["prints"], json!(["\"startup\""]), "{v}");
+}
+
 /// The report checks nothing, so the flags that pick how a check runs or what it writes are
 /// refused beside it
 #[test]
