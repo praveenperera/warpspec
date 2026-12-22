@@ -308,7 +308,7 @@ pub enum VerifyCmd {
         #[arg(long)]
         out: Option<PathBuf>,
         /// compute-sanitizer tools the bundle's regression gates run the host under:
-        /// memcheck,racecheck,synccheck
+        /// memcheck,racecheck,synccheck, or initcheck where the list names it
         #[arg(long, env = "GPU_SANITIZERS", default_value_t = CudaSanitizers::default())]
         sanitizers: CudaSanitizers,
     },
@@ -838,7 +838,7 @@ pub struct SuiteArgs {
     #[arg(long, env = "LM_NCU_SKIP", default_value_t = LmOpts::default().ncu_skip)]
     pub lm_ncu_skip: u64,
     /// compute-sanitizer tools each sanitizer gate runs the host under:
-    /// memcheck,racecheck,synccheck
+    /// memcheck,racecheck,synccheck, or initcheck where the list names it
     #[arg(long, env = "GPU_SANITIZERS", default_value_t = CudaSanitizers::default())]
     pub sanitizers: CudaSanitizers,
 }

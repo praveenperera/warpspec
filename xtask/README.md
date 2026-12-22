@@ -18,7 +18,7 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/compact_check.py` | `cargo xtask verify compact [--gpu] [--wide] [--load L] HOST MODEL[:SLOTS[:FRONTIER]]...` |
 | `scripts/gpu_verify.py build` | `cargo xtask verify gpu-build` |
 | `scripts/gpu_verify.py run` | `./xtask verify gpu-run` inside the unpacked bundle |
-| `scripts/gpu-run.sh TAG [PHASES]` | `cargo xtask verify gpu-suite TAG [PHASES] [--sanitizers memcheck,racecheck,synccheck]` |
+| `scripts/gpu-run.sh TAG [PHASES]` | `cargo xtask verify gpu-suite TAG [PHASES] [--sanitizers memcheck,racecheck,synccheck]` (add `initcheck` by name) |
 | `scripts/tlc.sh` | `cargo xtask tlc run` |
 | `scripts/tlc_bench.sh` | `cargo xtask tlc bench` |
 | `scripts/tlc_profile.sh` | `cargo xtask tlc profile` (runs `scripts/JfrSplit.java`) |
@@ -601,6 +601,10 @@ nightly toolchain with `rust-src` and says how to install whichever is missing.
 `memcheck`, `racecheck` and `synccheck`, each into `<gate>-<tool>-....txt` (such as
 `gen-racecheck-lm_c6-mask.txt`), echoing `<tool> clean (...)` or `<tool> failed (...)`.
 `--sanitizers memcheck` (`GPU_SANITIZERS`, which `verify gpu-run` reads too) runs a subset.
+`initcheck`, which reports reads of device global memory nothing wrote, is opt-in: no gate runs it
+by default, since a buffer that a kernel fills only partway can give a finding that is no defect.
+Name it to run it, as `--sanitizers memcheck,racecheck,synccheck,initcheck` or alone. A finding
+fails the gate as any other tool's does.
 The suite's dry pass checks each tool's flags on `/usr/bin/true` before the suite runs anything
 on the GPU, and `verify gpu-run` refuses a bad `GPU_SANITIZERS` before its corpus pass.
 `cargo xtask verify gpu-modal --sanitizers` (or `GPU_SANITIZERS`) passes the list to the Modal
