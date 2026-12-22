@@ -582,8 +582,6 @@ enum Built {
     Compiles,
     /// The facts count this many entries before normalizing, past TLC's limit
     Declines(Option<u64>),
-    /// The membership check declines before the size check can run
-    IdentitySensitive,
 }
 
 #[test]
@@ -608,7 +606,7 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..3",
             format!(r"{{}} \in ({p} \cup {p})"),
             false,
-            Built::IdentitySensitive,
+            Built::Compiles,
         ),
         (
             "1..2",
@@ -646,7 +644,7 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..3",
             format!(r"Cardinality(({p} \cup {p}) \cap {p}) = 8"),
             true,
-            Built::IdentitySensitive,
+            Built::Declines(Some(16)),
         ),
         (
             "1..3",
@@ -664,7 +662,7 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..2",
             format!(r"Cardinality(({p} \cup {p}) \cap {p}) = 4"),
             false,
-            Built::IdentitySensitive,
+            Built::Compiles,
         ),
         (
             "1..3",
@@ -735,9 +733,6 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
                 assert_eq!(limit, MAX_SET_SIZE, "{body}");
                 Built::Declines(entries)
             }
-            Err(pipeline::CompileError::Compile(LowerError::Declined(
-                DeclineReason::IdentitySensitive { .. },
-            ))) => Built::IdentitySensitive,
             Err(e) => panic!("{body}: {e}"),
         };
         assert_eq!(got, want, "{body}");

@@ -2913,6 +2913,110 @@ V == {projection}"
     }
 }
 
+/// How each candidate meets a powerset TLC keeps lazily, beside whether the compiled test of
+/// the listed members is proven to answer as TLC's rule does
+#[test]
+fn a_powerset_test_compiles_where_its_candidate_is_proven() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    let filter = r"{Q \in SUBSET {1, 2} : Q = {}}";
+    let pairs = r"{1, 2} \X SUBSET {1, 2}";
+    let nested = "SUBSET (SUBSET {1})";
+    let cases = [
+        // a set's members are only tested in the base, where an untyped model value is absent
+        ("SUBSET {1}", r"{m} \notin y", true),
+        ("SUBSET {1}", r"{1} \in y", true),
+        ("SUBSET {1}", r"{} \in y", true),
+        ("SUBSET {1}", r"<<1>> \notin y", false),
+        ("SUBSET {1}", r#"{"a"} \notin y"#, false),
+        ("SUBSET {1}", r"[i \in y |-> TRUE][{1}]", true),
+        ("SUBSET {1}", r"{{1}} \subseteq y", true),
+        ("SUBSET {1}", r"Cardinality({{1}, {2}} \cap y) = 1", true),
+        ("SUBSET {m, 1}", r"{m} \in y", true),
+        // a base that is a powerset fails for a member that is no set
+        ("SUBSET {{1}, {2}}", r"{m} \notin y", true),
+        (nested, r"{m} \notin y", false),
+        (nested, r"{{m}} \notin y", true),
+        (nested, r"{{1}} \in y", true),
+        // each component is tested in its own factor
+        (pairs, r"<<1, {1}>> \in y", true),
+        (pairs, r"<<m, {1}>> \notin y", true),
+        (pairs, r"<<1, m>> \notin y", false),
+        (pairs, r#"<<1, {"a", 2}>> \notin y"#, false),
+        ("[{1} -> SUBSET {1}]", r"<<{1}>> \in y", true),
+        ("[{1} -> SUBSET {1}]", r"<<m>> \notin y", false),
+        // a filter shows only the members it kept
+        (filter, r"{} \in y", true),
+        (filter, r"{m} \notin y", true),
+        (filter, r#"{"a"} \notin y"#, false),
+        (r"{Q \in SUBSET {1, 2} : Q # {}}", r"{1} \in y", true),
+        (r"{Q \in SUBSET {1, 2} : Q # {}}", r"m \notin y", false),
+        (
+            r#"{Q \in SUBSET {m, "a"} : Q = {m}}"#,
+            r"{1} \notin y",
+            false,
+        ),
+        (
+            r"{Q \in SUBSET {{}, {1}} : Q = {{}}}",
+            r#"{{"a"}} \notin y"#,
+            false,
+        ),
+        // a set that lists nothing still tests its candidate in its parts
+        (r"(SUBSET {1}) \X {}", r"<<m, 1>> \notin y", false),
+        (
+            r"({1} \X SUBSET {1}) \cup ((SUBSET {1}) \X {})",
+            r"<<m, {1}>> \notin y",
+            false,
+        ),
+        (
+            r#"{Q \in SUBSET {"a"} : Q = {}} \cup SUBSET {1}"#,
+            r"{1} \in y",
+            false,
+        ),
+        (r"UNION {SUBSET {1}, {{2}}}", r"{1} \in y", true),
+        (r"UNION {SUBSET {1}, {{2}}}", r"m \notin y", false),
+        // what a member holds is no powerset
+        (
+            pairs,
+            r"\A p \in y : (p[1] \in p[2]) = ({p[1]} \subseteq p[2])",
+            true,
+        ),
+        ("SUBSET {1, 2}", r"\A s \in y : m \notin s", true),
+        ("{SUBSET {1}}", r"\A s \in y : m \notin s", false),
+        ("[a |-> SUBSET {1}]", r"m \notin y.a", false),
+        ("[a |-> SUBSET {1}]", r"{1} \in y.a", true),
+    ];
+    for (set, test, compiles) in cases {
+        let tla = module(
+            "Candidate",
+            &format!(
+                r"EXTENDS Integers, FiniteSets
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ y' = y
+Inv == IF x = 0 THEN TRUE ELSE {test}
+V == x"
+            ),
+        );
+        let cfg =
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\nVIEW V\n";
+        with_input(&tla, cfg, |input| {
+            match (pipeline::compile(input, probe()), compiles) {
+                (Ok(_), true) => {}
+                (
+                    Err(LowerError::Declined(DeclineReason::IdentitySensitive {
+                        op: Some(id),
+                        ..
+                    })),
+                    false,
+                ) if id == op(input, "Inv") => {}
+                (got, _) => panic!("{set}, {test}: {:?}", got.err()),
+            }
+        });
+    }
+}
+
 #[test]
 fn an_initial_constraint_tests_the_filter_before_the_view_lists_it() {
     let tla = module(

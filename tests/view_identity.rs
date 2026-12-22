@@ -512,3 +512,193 @@ Inv == IF x = 0 THEN TRUE ELSE {test}"
         }
     }
 }
+
+/// Runs `module` on every backend, and on each compiled one in every storage mode where `stored`
+/// is set, requiring TLC's pass with TLC's distinct and generated counts
+fn passes_with_tlc_counts(module: &str, config: &str, tlc: (u64, u64), stored: bool) {
+    let config = format!("INVARIANT Inv\nCHECK_DEADLOCK FALSE\n{config}");
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = dir.path().join("spill");
+        let modes = [
+            &[][..],
+            &["--compact", "1024"],
+            &["--spill", spill.to_str().unwrap(), "--spill-ram", "0"],
+        ];
+        // compact and spill require a compiled search
+        let used = if stored && backend != "interp" { 3 } else { 1 };
+        for extra in &modes[..used] {
+            let report = check_module(backend, module, &config, 0, extra);
+            let (distinct, generated, _) = counts(&report);
+            assert_eq!(
+                (distinct, generated),
+                tlc,
+                "{backend} {extra:?}: {module}: {report}"
+            );
+        }
+    }
+}
+
+/// Type checks against powersets inside other lazy sets, whose candidates are sets of the
+/// base's own kind. The counts are TLC 2026.11.28's
+#[test]
+fn powerset_type_checks_compile_in_every_storage_mode() {
+    let two = "CONSTANT Node = {1, 2}";
+    let models = "CONSTANT Node = {n1, n2}";
+    let grows = r"Next == \E n \in Node : s' = s \cup {n}";
+    let quorum = r"Quorum == {Q \in SUBSET Node : 2 * Cardinality(Q) > 2}";
+    let cases = [
+        (
+            two,
+            r"VARIABLE s
+Init == s = <<>>
+Next == \E n \in Node : Len(s) < 2 /\ s' = Append(s, {n})
+Inv == s \in Seq(SUBSET Node)"
+                .to_owned(),
+            (7, 7),
+            true,
+        ),
+        (
+            two,
+            r"VARIABLE p
+Init == p = <<1, {}>>
+Next == \E n \in Node : p' = <<n, p[2] \cup {n}>>
+Inv == p \in Node \X SUBSET Node"
+                .to_owned(),
+            (5, 11),
+            true,
+        ),
+        (
+            two,
+            r"VARIABLE f
+Init == f = [i \in Node |-> [j \in Node |-> {}]]
+Next == \E i, j \in Node : f' = [f EXCEPT ![i][j] = {j}]
+Inv == f \in [Node -> [Node -> SUBSET Node]]"
+                .to_owned(),
+            (16, 65),
+            true,
+        ),
+        (
+            two,
+            format!(
+                "VARIABLE s\nInit == s = {{}}\n{grows}\nInv == s \\in (SUBSET Node) \\cup {{{{7}}}}"
+            ),
+            (4, 9),
+            true,
+        ),
+        (
+            two,
+            format!(
+                "VARIABLE s\n{quorum}\nInit == s \\in {{{{}}, {{1}}}}\n{grows}\nInv == (s \\in Quorum) = (s = Node)"
+            ),
+            (4, 10),
+            true,
+        ),
+        (
+            "CONSTANT Node = {1, 2, 3}",
+            format!(
+                "VARIABLE s\nInit == s = {{}}\n{grows}\nInv == (s \\in {{Q \\in SUBSET Node : 2 * Cardinality(Q) > 3}}) = (Cardinality(s) > 1)"
+            ),
+            (8, 25),
+            false,
+        ),
+        (
+            two,
+            r"VARIABLES x, p
+Init == x = 0 /\ p \in Node \X SUBSET Node
+Next == x = 0 /\ x' = 1 /\ p' = <<1, p[2]>>
+Inv == (p[1] \in p[2]) = ({p[1]} \subseteq p[2])"
+                .to_owned(),
+            (12, 16),
+            false,
+        ),
+        // untyped model values as the base, the usual way to write a set of nodes
+        (
+            models,
+            r"VARIABLE p
+Init == p \in {<<n, {}>> : n \in Node}
+Next == \E n \in Node : p' = <<n, {n}>>
+Inv == p \in Node \X SUBSET Node"
+                .to_owned(),
+            (4, 10),
+            true,
+        ),
+        (
+            models,
+            format!(
+                "VARIABLE s\n{quorum}\nInit == s = {{}}\n{grows}\nInv == (s \\in Quorum) = (s = Node)"
+            ),
+            (4, 9),
+            true,
+        ),
+    ];
+    for (config, body, tlc, stored) in cases {
+        let module = format!("EXTENDS Integers, Sequences, FiniteSets\nCONSTANT Node\n{body}");
+        passes_with_tlc_counts(&module, config, tlc, stored);
+    }
+}
+
+/// Each candidate meets a powerset TLC keeps lazily. Where TLC's rule may raise or differ from
+/// a comparison with the listed members, only the interpreter answers, and it stops too where
+/// TLC's answer turns on whether it has listed a stored filter. The exits are TLC 2026.11.28's
+#[test]
+fn powerset_candidates_answer_as_tlc_or_stop() {
+    let power = "SUBSET {1}";
+    let nested = "SUBSET (SUBSET {1})";
+    let pairs = r"{1, 2} \X SUBSET {1, 2}";
+    let kept_empty = r"{Q \in SUBSET {1, 2} : Q = {}}";
+    let hidden_base = r#"{Q \in SUBSET {"a"} : Q = {}} \cup SUBSET {1}"#;
+    let unlisted = [
+        (kept_empty, r#"{"a"} \notin y"#),
+        (hidden_base, r"{1} \in y"),
+    ];
+    for (set, test, tlc_exit) in [
+        (power, r"{m} \notin y", 0),
+        (power, r"{m} \notin SUBSET y", 76),
+        (power, r"[i \in y |-> TRUE][{1}]", 0),
+        (power, r"[i \in y |-> TRUE][m]", 76),
+        (nested, r"{m} \notin y", 76),
+        (nested, r"{{m}} \notin y", 0),
+        (pairs, r"<<1, {1}>> \in y", 0),
+        (pairs, r"<<1, m>> \notin y", 76),
+        (pairs, r#"<<1, {"a", 2}>> \notin y"#, 76),
+        (kept_empty, r"{m} \notin y", 0),
+        (kept_empty, r#"{"a"} \notin y"#, 76),
+        // a filter written in the test is never listed first either
+        ("{}", r#"{"a"} \notin {Q \in SUBSET {1, 2} : Q = {}}"#, 76),
+        (r"(SUBSET {1}) \X {}", r"<<m, 1>> \notin y", 76),
+        (hidden_base, r"{1} \in y", 76),
+        (r"UNION {SUBSET {1}, {{2}}}", r"{1} \in y", 0),
+        (r"UNION {SUBSET {1}, {{2}}}", r"m \notin y", 76),
+    ] {
+        let module = format!(
+            r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ y' = y
+Inv == IF x = 0 THEN TRUE ELSE {test}
+V == x"
+        );
+        let cfg = "INVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\nVIEW V";
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            let exit = match backend {
+                "jit" | "rustc" if tlc_exit == 76 => 1,
+                _ if unlisted.contains(&(set, test)) => 1,
+                _ => tlc_exit,
+            };
+            let report = check_module(backend, &module, cfg, exit, &[]);
+            if exit == 1 {
+                assert_eq!(report["result"], "stopped");
+                assert_eq!(report["error"]["reason"], "unsupported");
+                assert!(report["stats"].is_null() && report["trace"].is_null());
+            } else {
+                assert_eq!(
+                    counts(&report),
+                    (2, 2, 2),
+                    "{backend}: {set}, {test}: {report}"
+                );
+            }
+        }
+    }
+}

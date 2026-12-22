@@ -186,6 +186,111 @@ impl Listing {
     }
 }
 
+/// Whether TLC still tests membership in some set by a powerset's own rule
+/// (`SubsetValue.member`), and how deep. Ordered by what it leaves unproven
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Powersets {
+    /// No powerset
+    None,
+    /// Powersets whose bases hold none
+    Flat,
+    /// A powerset whose base may hold another, so a member of a candidate may meet one too
+    Nested,
+}
+
+/// How much of the sets a membership test delegates to is visible in the members the tested
+/// set lists. Ordered by what it leaves unproven
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Shown {
+    /// Every member of every such set
+    All,
+    /// Only the members one lazy filter, `\cap` or `\` kept, at least one of them: the set
+    /// behind it holds members of their sort, and may hold more
+    Survivors,
+    /// Nothing proven: a set behind the listing may leave no trace in it, as the factors of an
+    /// empty product or a filter that kept nothing do
+    Hidden,
+}
+
+/// What a membership test hands its candidate on to. TLC tests a set it keeps lazily through
+/// the sets it was built from, so its answer can turn on a set the listed members do not show
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Delegates {
+    pub powersets: Powersets,
+    pub shown: Shown,
+}
+
+impl Delegates {
+    /// Nothing but the listed members
+    const NONE: Delegates = Delegates {
+        powersets: Powersets::None,
+        shown: Shown::All,
+    };
+
+    /// Sets nothing is known of
+    const UNKNOWN: Delegates = Delegates {
+        powersets: Powersets::Nested,
+        shown: Shown::Hidden,
+    };
+
+    /// Either, on different evaluations or in different parts of one value
+    fn join(self, o: Delegates) -> Delegates {
+        Delegates {
+            powersets: self.powersets.max(o.powersets),
+            shown: self.shown.max(o.shown),
+        }
+    }
+
+    fn all(parts: impl IntoIterator<Item = Delegates>) -> Delegates {
+        parts.into_iter().fold(Delegates::NONE, Delegates::join)
+    }
+
+    /// Of a set listing the members of several sets together. Once one of them hides members,
+    /// the listing no longer tells which of them its members came from
+    fn merged(self) -> Delegates {
+        Delegates {
+            shown: match self.shown {
+                Shown::All => Shown::All,
+                Shown::Survivors | Shown::Hidden => Shown::Hidden,
+            },
+            ..self
+        }
+    }
+
+    /// Of the members of these sets a lazy set `v` keeps
+    fn surviving(self, v: &Val) -> Delegates {
+        Delegates {
+            shown: match floor(v) {
+                0 => Shown::Hidden,
+                _ => self.shown.max(Shown::Survivors),
+            },
+            ..self
+        }
+    }
+
+    /// Of the parts of a product `v`, which an empty product does not show
+    fn multiplied(self, v: &Val) -> Delegates {
+        Delegates {
+            shown: match floor(v) {
+                0 => Shown::Hidden,
+                _ => self.shown,
+            },
+            ..self
+        }
+    }
+
+    /// Of `SUBSET` of a set testing membership by these
+    fn subset(self) -> Delegates {
+        Delegates {
+            powersets: match self.powersets {
+                Powersets::None => Powersets::Flat,
+                Powersets::Flat | Powersets::Nested => Powersets::Nested,
+            },
+            ..self
+        }
+    }
+}
+
 /// What the analysis knows of the sets among a value's members: a set's members, or the
 /// fields, elements or values of a record, tuple, function or sequence
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -206,6 +311,8 @@ pub(crate) struct Members {
     pub repeats: Count,
     /// Membership in some member may walk a record product's fields
     pub record_fields: bool,
+    /// What testing membership in a member, or in a set anywhere inside one, delegates to
+    pub delegates: Delegates,
     /// What `DOMAIN` gives of every member that is a function, record or sequence
     pub keys: Keys,
 }
@@ -219,6 +326,7 @@ impl Members {
         stored: Count::Unknown,
         repeats: Count::Unknown,
         record_fields: true,
+        delegates: Delegates::UNKNOWN,
         keys: Keys::Unknown,
     };
 
@@ -230,6 +338,7 @@ impl Members {
         stored: Count::ZERO,
         repeats: Count::ZERO,
         record_fields: false,
+        delegates: Delegates::NONE,
         keys: Keys::Unknown,
     };
 
@@ -254,6 +363,7 @@ impl Members {
             stored: self.stored.join(o.stored),
             repeats: self.repeats.join(o.repeats),
             record_fields: self.record_fields || o.record_fields,
+            delegates: self.delegates.join(o.delegates),
             keys: self.keys.join(o.keys),
         }
     }
@@ -333,8 +443,9 @@ pub(crate) struct SetFacts {
     pub deep_unordered: bool,
     /// Membership in the value, or a comparison with it, may enter a powerset
     /// (`SubsetValue.member`), which walks the candidate's members in the order TLC lists
-    /// them: the value is `SUBSET`, or holds or combines one anywhere
-    pub has_subset: bool,
+    /// them: the value is `SUBSET`, or holds or combines one anywhere. With it, whether the
+    /// listed members show every set such a test delegates to
+    pub delegates: Delegates,
     pub members: Members,
     /// What `DOMAIN` gives of the value, where it is a function, record or sequence
     pub keys: Keys,
@@ -353,7 +464,7 @@ impl SetFacts {
         record_fields: true,
         deep_record_fields: true,
         deep_unordered: true,
-        has_subset: true,
+        delegates: Delegates::UNKNOWN,
         members: Members::UNKNOWN,
         keys: Keys::Unknown,
     };
@@ -370,7 +481,7 @@ impl SetFacts {
         record_fields: false,
         deep_record_fields: false,
         deep_unordered: false,
-        has_subset: false,
+        delegates: Delegates::NONE,
         members: Members::NONE,
         keys: Keys::Unknown,
     };
@@ -391,6 +502,7 @@ impl SetFacts {
             stored: self.stored,
             repeats: excess(self.stored, self.least),
             record_fields: self.record_fields,
+            delegates: self.delegates,
             keys: self.keys,
         }
     }
@@ -419,7 +531,7 @@ impl SetFacts {
             deep_record_fields: deep,
             deep_unordered: parts.iter().any(SetFacts::has_unordered)
                 || kept.iter().any(|k| k.deep_unordered),
-            has_subset: parts.iter().chain(kept).any(|p| p.has_subset),
+            delegates: Delegates::all(parts.iter().chain(kept).map(|p| p.delegates)),
             members,
             keys,
         }
@@ -444,7 +556,7 @@ impl SetFacts {
             deep_record_fields: f.deep_record_fields
                 || key.is_some_and(SetFacts::compares_record_fields),
             deep_unordered: f.deep_unordered || key.is_some_and(SetFacts::has_unordered),
-            has_subset: f.has_subset || key.is_some_and(|k| k.has_subset),
+            delegates: Delegates::all(key.map(|k| k.delegates)).join(f.delegates),
             ..f
         }
     }
@@ -471,7 +583,7 @@ impl SetFacts {
             deep_record_fields: f.deep_record_fields || keyed,
             // the bound sets are its domain, listed as TLC holds them
             deep_unordered: f.deep_unordered || bounds.iter().any(SetFacts::has_unordered),
-            has_subset: f.has_subset || bounds.iter().any(|b| b.has_subset),
+            delegates: Delegates::all(bounds.iter().map(|b| b.delegates)).join(f.delegates),
             ..f
         }
     }
@@ -489,7 +601,8 @@ impl SetFacts {
 
     /// The facts of a value taken out of this one: a member it binds or chooses, or a field,
     /// an element or a function's value at a key, held as these facts' members say. Nothing
-    /// is known of the sets inside the part, so they fail closed
+    /// is known of the sets inside the part beyond what a test of any set inside a member may
+    /// delegate to, so they fail closed
     pub fn taken(&self) -> SetFacts {
         let record_fields = self.members.record_fields || self.deep_record_fields;
         // a member TLC holds lazily grows a vector to the entries it enumerates whenever
@@ -509,9 +622,12 @@ impl SetFacts {
             record_fields,
             deep_record_fields: self.deep_record_fields,
             deep_unordered: self.deep_unordered,
-            has_subset: self.has_subset,
+            // a member of `SUBSET S` is a fresh enumeration, whatever a test of the powerset
+            // delegates to
+            delegates: self.members.delegates,
             members: Members {
                 record_fields: self.deep_record_fields,
+                delegates: self.members.delegates,
                 ..Members::UNKNOWN
             },
             keys: self.members.keys,
@@ -561,7 +677,7 @@ impl SetFacts {
                     record_fields,
                     deep_record_fields: self.deep_record_fields,
                     deep_unordered: self.deep_unordered,
-                    has_subset: self.has_subset,
+                    delegates: self.delegates,
                     members: Members {
                         class: SetClass::Unknown,
                         listing: Listing::Unordered,
@@ -569,12 +685,22 @@ impl SetFacts {
                         stored: Count::Unknown,
                         repeats: Count::Unknown,
                         record_fields: self.deep_record_fields,
+                        delegates: self.delegates,
                         keys: Keys::Unknown,
                     },
                     keys: Keys::Unknown,
                 }
             }
-            Keys::Unknown => SetFacts::UNKNOWN.settle(v),
+            // the bound set is one of the sets inside the function
+            Keys::Unknown => SetFacts {
+                delegates: self.delegates,
+                members: Members {
+                    delegates: self.delegates,
+                    ..Members::UNKNOWN
+                },
+                ..SetFacts::UNKNOWN
+            }
+            .settle(v),
         }
     }
 
@@ -609,7 +735,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: elems.iter().any(SetFacts::compares_record_fields),
             deep_unordered: elems.iter().any(SetFacts::has_unordered),
-            has_subset: elems.iter().any(|e| e.has_subset),
+            delegates: members.delegates,
             members,
             keys: Keys::Unknown,
         }
@@ -650,7 +776,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: false,
             deep_unordered: false,
-            has_subset: false,
+            delegates: Delegates::NONE,
             members: Members {
                 class: SetClass::Unknown,
                 listing: Listing::Unordered,
@@ -675,7 +801,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: false,
             deep_unordered: false,
-            has_subset: false,
+            delegates: Delegates::NONE,
             members: Members {
                 enumerated: member_sizes(v),
                 stored: member_sizes(v),
@@ -702,10 +828,11 @@ impl SetFacts {
             // its members are fresh enumerations, listed canonically, of the base's members as
             // the base holds them
             deep_unordered: base.deep_unordered,
-            has_subset: true,
+            delegates: base.delegates.subset(),
             members: Members {
                 enumerated: member_sizes(v),
                 stored: member_sizes(v),
+                delegates: base.members.delegates,
                 ..Members::NONE
             },
             keys: Keys::Unknown,
@@ -719,6 +846,11 @@ impl SetFacts {
             .iter()
             .fold(Count::AtMost(1), |n, d| n.times(d.enumerated));
         let distinct = size(v);
+        let members = elems
+            .iter()
+            .map(SetFacts::as_member)
+            .reduce(Members::sum)
+            .unwrap_or(Members::NONE);
         SetFacts {
             class: SetClass::Enumerated,
             listing: Listing::Canonical,
@@ -730,12 +862,8 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: elems.iter().any(SetFacts::compares_record_fields),
             deep_unordered: elems.iter().any(SetFacts::has_unordered),
-            has_subset: elems.iter().any(|e| e.has_subset),
-            members: elems
-                .iter()
-                .map(SetFacts::as_member)
-                .reduce(Members::sum)
-                .unwrap_or(Members::NONE),
+            delegates: members.delegates,
+            members,
             keys: Keys::Unknown,
         }
     }
@@ -757,7 +885,7 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: a.delegates.join(b.delegates).merged(),
             members,
             keys: Keys::Unknown,
         };
@@ -779,7 +907,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: members.delegates,
             members,
             keys: Keys::Unknown,
         };
@@ -812,7 +940,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: receiver.members.delegates,
             members: receiver.members,
             keys: Keys::Unknown,
         };
@@ -827,7 +955,7 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: a.delegates.join(b.delegates).surviving(v),
             members: a.members,
             keys: Keys::Unknown,
         };
@@ -856,7 +984,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: a.deep_record_fields,
             deep_unordered: a.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: a.members.delegates,
             members: a.members,
             keys: Keys::Unknown,
         };
@@ -871,7 +999,7 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: a.deep_record_fields,
             deep_unordered: a.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: a.delegates.join(b.delegates).surviving(v),
             members: a.members,
             keys: Keys::Unknown,
         };
@@ -896,7 +1024,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: base.deep_record_fields,
             deep_unordered: base.deep_unordered,
-            has_subset: base.has_subset,
+            delegates: base.members.delegates,
             members: base.members,
             keys: Keys::Unknown,
         };
@@ -911,7 +1039,7 @@ impl SetFacts {
             record_fields: base.record_fields,
             deep_record_fields: base.deep_record_fields,
             deep_unordered: base.deep_unordered,
-            has_subset: base.has_subset,
+            delegates: base.delegates.surviving(v),
             members: base.members,
             keys: Keys::Unknown,
         };
@@ -928,6 +1056,7 @@ impl SetFacts {
         // the members are the members' members, which only the deep facts cover
         let members = Members {
             record_fields: outer.deep_record_fields,
+            delegates: outer.members.delegates,
             ..Members::UNKNOWN
         };
         let eager = SetFacts {
@@ -941,7 +1070,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: outer.deep_record_fields,
             deep_unordered: outer.deep_unordered,
-            has_subset: outer.has_subset,
+            delegates: members.delegates,
             members,
             keys: Keys::Unknown,
         };
@@ -958,7 +1087,7 @@ impl SetFacts {
             record_fields: outer.members.record_fields,
             deep_record_fields: outer.deep_record_fields,
             deep_unordered: outer.deep_unordered,
-            has_subset: outer.has_subset,
+            delegates: outer.members.delegates.merged(),
             members,
             keys: Keys::Unknown,
         };
@@ -998,8 +1127,11 @@ impl SetFacts {
             deep_record_fields: parts.iter().any(|p| p.compares_record_fields()),
             // its members hold the parts' members, as the parts hold them
             deep_unordered: parts.iter().any(|p| p.deep_unordered),
-            has_subset: parts.iter().any(|p| p.has_subset),
-            members: Members::BUILT,
+            delegates: Delegates::all(parts.iter().map(|p| p.delegates)).multiplied(v),
+            members: Members {
+                delegates: Delegates::all(parts.iter().map(|p| p.members.delegates)),
+                ..Members::BUILT
+            },
             keys: Keys::Unknown,
         }
     }
@@ -1025,8 +1157,11 @@ impl SetFacts {
             deep_record_fields: [domain, range].iter().any(|p| p.compares_record_fields()),
             // each member's domain is the domain set itself, as TLC holds it
             deep_unordered: domain.has_unordered() || range.deep_unordered,
-            has_subset: domain.has_subset || range.has_subset,
-            members: Members::BUILT,
+            delegates: domain.delegates.join(range.delegates).multiplied(v),
+            members: Members {
+                delegates: domain.delegates.join(range.members.delegates),
+                ..Members::BUILT
+            },
             keys: Keys::Unknown,
         }
     }
@@ -1038,8 +1173,11 @@ impl SetFacts {
             record_fields: of.is_some_and(|s| s.record_fields),
             deep_record_fields: of.is_some_and(SetFacts::compares_record_fields),
             deep_unordered: of.is_some_and(SetFacts::has_unordered),
-            has_subset: of.is_some_and(|s| s.has_subset),
-            members: Members::OPAQUE,
+            delegates: of.map_or(Delegates::NONE, |s| s.delegates),
+            members: Members {
+                delegates: of.map_or(Delegates::NONE, |s| s.members.delegates),
+                ..Members::OPAQUE
+            },
             ..SetFacts::UNKNOWN
         }
     }
@@ -1078,7 +1216,24 @@ impl SetFacts {
     /// own, whose members `SubsetValue.member` walks in that order where canonical evaluation
     /// walks them sorted
     pub fn tests_unordered_in(&self, target: &SetFacts) -> bool {
-        target.has_subset && self.deep_unordered
+        target.has_subset() && self.deep_unordered
+    }
+
+    /// Whether testing membership in the value may enter a powerset
+    pub fn has_subset(&self) -> bool {
+        self.delegates.powersets != Powersets::None
+    }
+
+    /// What a membership test of the set delegates to where that may be a powerset's own rule
+    /// instead of a comparison with the members it lists. An enumeration only compares, and a
+    /// filter the state key listed (`SetPredValue.converted`) is one
+    pub fn lazy_powerset(&self) -> Option<Delegates> {
+        let lazy = match self.class {
+            SetClass::Enumerated | SetClass::Interval => false,
+            SetClass::Lazy(LazyForm::Filter) => self.listing != Listing::Canonical,
+            SetClass::Lazy(_) | SetClass::Unknown => true,
+        };
+        (lazy && self.has_subset()).then_some(self.delegates)
     }
 
     /// These facts of the value `v`: a Boolean, integer, string or model value holds no set,
@@ -1115,7 +1270,7 @@ impl SetFacts {
             record_fields: self.record_fields || o.record_fields,
             deep_record_fields: self.deep_record_fields || o.deep_record_fields,
             deep_unordered: self.deep_unordered || o.deep_unordered,
-            has_subset: self.has_subset || o.has_subset,
+            delegates: self.delegates.join(o.delegates),
             members: self.members.join(o.members),
             keys: self.keys.join(o.keys),
         }
@@ -1136,8 +1291,9 @@ pub(crate) struct StateFacts {
     plain: Option<Plain>,
     record_fields: bool,
     deep_record_fields: bool,
-    has_subset: bool,
+    delegates: Delegates,
     members_record_fields: bool,
+    members_delegates: Delegates,
 }
 
 /// A value that reads the same whether or not TLC normalized it: a set built as an
@@ -1203,8 +1359,9 @@ impl StateFacts {
             plain: Plain::of(f),
             record_fields: f.record_fields,
             deep_record_fields: f.deep_record_fields,
-            has_subset: f.has_subset,
+            delegates: f.delegates,
             members_record_fields: f.members.record_fields,
+            members_delegates: f.members.delegates,
         }
     }
 
@@ -1214,8 +1371,9 @@ impl StateFacts {
             plain: self.plain.zip(o.plain).map(|(a, b)| a.join(b)),
             record_fields: self.record_fields || o.record_fields,
             deep_record_fields: self.deep_record_fields || o.deep_record_fields,
-            has_subset: self.has_subset || o.has_subset,
+            delegates: self.delegates.join(o.delegates),
             members_record_fields: self.members_record_fields || o.members_record_fields,
+            members_delegates: self.members_delegates.join(o.members_delegates),
         }
     }
 
@@ -1228,9 +1386,10 @@ impl StateFacts {
                 least: floor(v),
                 record_fields: self.record_fields,
                 deep_record_fields: self.deep_record_fields,
-                has_subset: self.has_subset,
+                delegates: self.delegates,
                 members: Members {
                     record_fields: self.members_record_fields,
+                    delegates: self.members_delegates,
                     ..Members::UNKNOWN
                 },
                 ..SetFacts::UNKNOWN
@@ -1249,7 +1408,7 @@ impl StateFacts {
             record_fields: self.record_fields,
             deep_record_fields: self.deep_record_fields,
             deep_unordered: false,
-            has_subset: self.has_subset,
+            delegates: self.delegates,
             members: Members {
                 class: p.members_class,
                 listing: Listing::Canonical,
@@ -1257,6 +1416,7 @@ impl StateFacts {
                 stored: member_sizes(v).plus(p.members_repeats),
                 repeats: p.members_repeats,
                 record_fields: self.members_record_fields,
+                delegates: self.members_delegates,
                 keys: p.members_keys,
             },
             keys: p.keys,

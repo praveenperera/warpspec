@@ -34,7 +34,7 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::callgraph::kept;
 use super::domain::{Lazy, Val};
-use super::facts::{LazyForm, Listing, SetClass, SetFacts};
+use super::facts::{Listing, SetFacts};
 use super::proof::{Operation, converted};
 use super::transfer::{
     AsSequence, Binding, BooleanResult, Closure, Cx, Env, Flow, Halt, IntCmp, IntOp, Kit,
@@ -781,9 +781,9 @@ impl<'p> Rules<'p> {
         } else {
             self.eval_as(b, cx, SetUse::Membership)?
                 .bind_with(|s, fs, c| {
-                    Self::lazy_powerset_tested(at, fs)?;
+                    self.kit.powerset_tested(at, x, &s, &fs)?;
                     Self::fields_compared(at, &[fx.of_value(x), fs])?;
-                    Self::unordered_tested(at, fx.holds_unordered(x) && fs.has_subset)?;
+                    Self::unordered_tested(at, fx.holds_unordered(x) && fs.has_subset())?;
                     self.kit.member(at, x, &s, c)
                 })
         }
@@ -800,25 +800,6 @@ impl<'p> Rules<'p> {
                  whose members it walks in that order",
             ),
             false => Ok(()),
-        }
-    }
-
-    /// A lazy powerset or a wrapper that delegates to it can reject a non-enumerable
-    /// candidate or compare its members against the base instead of the listed subsets.
-    /// Only a fingerprinted filter switches to listed membership
-    fn lazy_powerset_tested(at: &Expr, target: SetFacts) -> R<()> {
-        let converted_filter = target.class == SetClass::Lazy(LazyForm::Filter)
-            && target.listing == Listing::Canonical;
-        if target.has_subset
-            && matches!(target.class, SetClass::Lazy(_) | SetClass::Unknown)
-            && !converted_filter
-        {
-            identity(
-                at,
-                "membership in a lazy set holding a powerset whose member test differs from a listed set",
-            )
-        } else {
-            Ok(())
         }
     }
 
@@ -855,12 +836,10 @@ impl<'p> Rules<'p> {
                     .eval_as(e, cx.with_env(env.clone()), SetUse::Membership)?
                     .rescope(&caller);
                 f.bind_with(|v, facts, c| {
-                    Self::lazy_powerset_tested(at, facts)?;
                     Self::fields_compared(e, &[facts])?;
-                    let has_subset = facts.has_subset;
                     Ok(self.kit.pass(c).map(|()| Tested::Whole {
                         set: v.clone(),
-                        has_subset,
+                        facts,
                     }))
                 })
             }
@@ -1415,8 +1394,8 @@ impl<'p> Rules<'p> {
                     // the key is tested in the bound set as `\in` tests it, record fields and
                     // powerset walks alike
                     Self::fields_compared(at, &[fa.of_value(&a), fdom])?;
-                    Self::lazy_powerset_tested(at, fdom)?;
-                    Self::unordered_tested(at, fa.holds_unordered(&a) && fdom.has_subset)?;
+                    self.kit.powerset_tested(at, &a, &dom, &fdom)?;
+                    Self::unordered_tested(at, fa.holds_unordered(&a) && fdom.has_subset())?;
                     let (c, before) = c.split();
                     let inside = self.kit.member(at, &a, &dom, c)?;
                     let f = inside.bind(|t, c| {
@@ -2090,7 +2069,7 @@ impl<'p> Rules<'p> {
                     (v, f)
                 })
                 .unzip();
-            self.tested_operands(at, &prim, &facts)?;
+            self.tested_operands(at, &prim, &vals, &facts)?;
             if let (Prim::TlcEval, [a]) = (&prim, facts.as_slice()) {
                 // TLC converts the operand before it hands it back, which the compiled value
                 // follows only where the conversion leaves it as the analysis holds it
@@ -2110,7 +2089,7 @@ impl<'p> Rules<'p> {
     /// operand's members in the other, `\` and `\subseteq` their left operand's in their
     /// right, an eager `\cup` the right operand's in its left, and `@@` compares both
     /// functions' keys
-    fn tested_operands(&self, at: &Expr, p: &Prim, facts: &[SetFacts]) -> R<()> {
+    fn tested_operands(&self, at: &Expr, p: &Prim, vals: &[Val], facts: &[SetFacts]) -> R<()> {
         // each comparison, with the operand whose membership it tests
         let tested: &[Option<usize>] = match p {
             Prim::Sets(SetOp::Intersect) => &[Some(0), Some(1)],
@@ -2175,7 +2154,9 @@ impl<'p> Rules<'p> {
         };
         for &(m, t) in walks {
             if let (Some(members), Some(target)) = (facts.get(m), facts.get(t)) {
-                Self::lazy_powerset_tested(at, *target)?;
+                if let (Some(xs), Some(s)) = (vals.get(m), vals.get(t)) {
+                    self.kit.powerset_walked(at, xs, s, target)?;
+                }
                 Self::unordered_tested(at, members.tests_unordered_in(target))?;
             }
         }
