@@ -240,6 +240,14 @@ impl Machine<'_> {
         })
     }
 
+    /// Runs `run` outside the diagnostic pass, which TLC's call-stack tool does not follow into
+    pub(crate) fn off_stack<T>(&self, run: impl FnOnce() -> T) -> T {
+        let pass = self.calls.pass.take();
+        let result = run();
+        self.calls.pass.set(pass);
+        result
+    }
+
     pub(crate) fn frame<T>(&self, e: &Expr, run: impl FnOnce() -> R<T>) -> R<T> {
         if self.calls.pass.get().is_none() || self.untraced() {
             return run();

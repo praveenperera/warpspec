@@ -3391,6 +3391,7 @@ impl<'a> Loader<'a> {
                     body,
                     constant: false,
                     startup: Default::default(),
+                    startup_reads_state: false,
                     least_level: 0,
                     uses_cfg_replace,
                     recursive,
@@ -3460,6 +3461,8 @@ impl<'a> Loader<'a> {
                 && !java_clean_ids.contains(&OpId::from_index(i))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
             op.startup = warpspec_sema::evaluation::Startup::of(l, keepable, op.rec_fn);
+            op.startup_reads_state = (op.startup.keeps_value() || op.startup.keeps_domain())
+                && sany_levels[i] > Level::Constant;
             // a substitution by a variable, or by a constant, costs less to read than to keep
             cache_plan[i].subst = !op.constant
                 && op.params.is_empty()
@@ -5776,6 +5779,11 @@ impl Program {
     /// What the machine keeps of operator `id` between evaluations
     pub(crate) fn cache(&self, id: OpId) -> &crate::eval::OpCache {
         &self.caches[id.index()]
+    }
+
+    /// Whether `id`, which TLC computes at startup, reads a state (`OpDef::startup_reads_state`)
+    pub(crate) fn reads_state(&self, id: OpId) -> bool {
+        self.hir.ops[id].startup_reads_state
     }
 
     /// The value the cfg gives the constant `c`

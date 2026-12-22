@@ -130,37 +130,37 @@ Next == x = 0 /\ \E i \in 1..1200 : x' = i
     );
 }
 
-/// A fold over SUBSET must not expand without bound even when the engine
-/// cannot check symmetry and liveness together
+/// A fold over SUBSET must not expand without bound, under symmetry and liveness together, and
+/// gives TLC's counts and verdict on one thread and on four
 #[test]
 fn snapshot_fold_stays_within_budget() {
-    for (cfg, exit) in [("SnapshotFold", 0), ("SnapshotFoldUnfair", 13)] {
+    for (cfg, exit, violated) in [
+        ("SnapshotFold", 0, None),
+        ("SnapshotFoldUnfair", 13, Some("Terminates")),
+    ] {
         let cfg = format!("specs/regress/{cfg}.cfg");
-        let args = [
-            "check",
-            "specs/regress/SnapshotFold.tla",
-            &cfg,
-            "--cpu",
-            "--json",
-        ];
-        let (status, usage) = measure(warpspec(&args), Duration::from_secs(60));
-        assert!(usage.wall < Duration::from_secs(5));
-        assert!(usage.max_rss_kib < 256 * 1024);
-        let out = run(&args);
-        let v = json(&out);
-        assert_eq!(status, out.status);
-        if v["result"] == "stopped" {
-            assert_eq!(status.code(), Some(1), "{v}");
-            assert_eq!(v["cpu_backend"], "interp");
-            assert_eq!(v["error"]["reason"], "unsupported");
-            assert!(v["stats"].is_null() && v["trace"].is_null());
-        } else {
+        for threads in ["1", "4"] {
+            let args = [
+                "check",
+                "specs/regress/SnapshotFold.tla",
+                &cfg,
+                "--cpu",
+                "--json",
+                "--threads",
+                threads,
+            ];
+            let (status, usage) = measure(warpspec(&args), Duration::from_secs(60));
+            assert!(usage.wall < Duration::from_secs(5));
+            assert!(usage.max_rss_kib < 256 * 1024);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(status, out.status);
             assert_eq!(status.code(), Some(exit), "{v}");
+            assert_eq!(v["cpu_backend"], "interp");
             assert_eq!(counts(&v), (860, 1763, 9));
-            if exit == 0 {
+            assert_eq!(v["violation"]["property"].as_str(), violated, "{v}");
+            if violated.is_none() {
                 assert!(v["trace"].is_null());
-            } else {
-                assert_eq!(v["violation"]["property"], "Terminates");
             }
         }
     }

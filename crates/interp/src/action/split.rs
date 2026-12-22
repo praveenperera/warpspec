@@ -149,7 +149,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                 // startup defers pure definitions until first use, so an empty memo does not mean TLC unfolds the call
                 if op.params.is_empty()
                     && !src.replacements.contains_key(n)
-                    && matches!(self.m.constant_value(*id), Ok(Some(_)))
+                    && matches!(self.m.folded(*id), Ok(Some(_)))
                 {
                     return Lookup::Opaque(written);
                 }

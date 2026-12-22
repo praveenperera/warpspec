@@ -1043,3 +1043,135 @@ Post == PrintT(<<TLCGet("diameter"), SetToSeq({"a" \o "1", "z" \o "1"})>>)
         }
     }
 }
+
+/// TLC bounds the level of `f` as constant, since it reads an operator argument that reads `x`
+/// as a constant, and keeps the function from startup, unbuilt and on no state. Its domain and
+/// an entry that needs no state pass (exit 0, 2 distinct, 3 generated, depth 2), and an entry
+/// reading `x` fails at every use (exit 75, 1 distinct, 1 generated), where evaluating the
+/// body in the state of the use once passed. The interpreter gives TLC's answers, which a
+/// default check falls back to, and the compiled backends decline with no answer. TLC keeps
+/// nothing where the body reads `x` itself or never applies `f`, and a kept function nothing
+/// uses stops no check (exit 0, 1 distinct, 2 generated)
+#[test]
+fn a_recursive_function_kept_from_startup_never_reads_a_later_state() {
+    let passed = "App(LAMBDA n : x)";
+    let deep = format!("IF i = 0 THEN {passed} ELSE f[i - 1]");
+    let mixed = format!("IF i = 0 THEN {passed} ELSE IF i = 1 THEN 42 ELSE f[i - 1]");
+    let plain = format!("IF i = 0 THEN {passed} ELSE 42");
+    let direct = "IF i = 0 THEN x ELSE f[i - 1]".to_owned();
+    let flip = "x' = 1 - x";
+    let bit = r"x \in 0..1";
+    let pass = (0, (2, 3, 2));
+    let undefined = (75, (1, 1, 1));
+    for (name, body, inv, (exit, totals)) in [
+        (
+            "DomainOnly",
+            &mixed,
+            format!(r"DOMAIN f = {{0, 1}} /\ {bit}"),
+            pass,
+        ),
+        (
+            "ConstantEntry",
+            &mixed,
+            format!(r"f[1] = 42 /\ {bit}"),
+            pass,
+        ),
+        (
+            "ExceptOther",
+            &mixed,
+            format!(r"[f EXCEPT ![1] = 99][1] = 99 /\ {bit}"),
+            pass,
+        ),
+        ("RecursiveFold", &deep, "Used = x".into(), undefined),
+        ("RecursiveDirect", &deep, "f[1] = x".into(), undefined),
+        (
+            "WholeCompare",
+            &mixed,
+            r"f = [i \in {0, 1} |-> 42]".into(),
+            undefined,
+        ),
+        (
+            "Except",
+            &mixed,
+            "[f EXCEPT ![0] = 99][1] = 42".into(),
+            undefined,
+        ),
+        ("DirectStateRead", &direct, "Used = x".into(), pass),
+        (
+            "PlainDomainOnly",
+            &plain,
+            format!(r"DOMAIN f = {{0, 1}} /\ {bit}"),
+            pass,
+        ),
+        (
+            "PlainConstantEntry",
+            &plain,
+            format!(r"f[1] = 42 /\ {bit}"),
+            pass,
+        ),
+        ("PlainRead", &plain, "f[0] = x".into(), pass),
+    ] {
+        let tla = kept_function(body, flip, &inv);
+        for b in [AUTO_COLD, "interp"] {
+            let (code, v) = check_kept(b, &tla);
+            assert_eq!(
+                (code, counts(&v)),
+                (Some(exit), totals),
+                "{name} on {b}: {v}"
+            );
+            assert!(v["violation"].is_null(), "{name} on {b}: {v}");
+            if exit == 0 {
+                assert_eq!(v["result"], "ok", "{name} on {b}: {v}");
+                continue;
+            }
+            assert_eq!(v["result"], "error", "{name} on {b}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{name} on {b}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{name} on {b}: {v}");
+            let message = v["error"]["message"].as_str().expect("an error message");
+            assert!(
+                message.contains("the identifier x is either undefined"),
+                "{name} on {b}: {v}"
+            );
+        }
+        for b in ["jit", "rustc"] {
+            let (code, v) = check_kept(b, &tla);
+            assert_eq!(code, Some(1), "{name} on {b}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} on {b}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{name} on {b}: {v}");
+            for field in ["stats", "trace", "violation", "simulation"] {
+                assert!(v[field].is_null(), "{field} of {name} on {b}: {v}");
+            }
+        }
+    }
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check_kept(b, &kept_function(&deep, "UNCHANGED x", "x = 0"));
+        assert_eq!(
+            (code, counts(&v)),
+            (Some(0), (1, 2, 1)),
+            "unused on {b}: {v}"
+        );
+    }
+}
+
+/// A spec whose `f` on `{0, 1}` has the entry `body`, which `Used` applies at 1
+fn kept_function(body: &str, next: &str, inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nApp(op(_)) == op(0)\nf[i \\in {{0, 1}}] == {body}\nUsed == App(LAMBDA n : f[1])\nInit == x = 0\nNext == {next}\nInv == {inv}\n====\n"
+    )
+}
+
+/// The exit code and report of checking `tla` on the CPU backend `backend`
+fn check_kept(backend: &str, tla: &str) -> (Option<i32>, serde_json::Value) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "M", tla, INV_CFG);
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ]);
+    (out.status.code(), json(&out))
+}
