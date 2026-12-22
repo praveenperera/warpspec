@@ -1030,6 +1030,11 @@ impl Ops {
         self.0.get_mut(id.index())
     }
 
+    /// Every operator, in table order
+    pub fn as_slice(&self) -> &[OpDef] {
+        &self.0
+    }
+
     /// The number of operators
     pub fn len(&self) -> usize {
         self.0.len()

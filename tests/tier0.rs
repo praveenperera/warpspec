@@ -949,7 +949,7 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
         // a cfg replacement that reaches itself under UNCHANGED, which TLC overflows its
         // stack on (exit 255), stops every tier cleanly
         ("RecursiveUnchanged", &[], Refused, Refused, Refused),
-        // a SYMMETRY member that merges a and b, which TLC takes as given (exit 12 on a -> b)
+        // a SYMMETRY member that merges a and b, by which TLC misses Safe's violation on a -> b
         ("NotPerm", &[], Refused, Refused, Refused),
         // TLC still checks these invariants when liveness is skipped
         ("SkipForall", skip, forall, forall, forall),

@@ -181,6 +181,16 @@ impl Admit<'_, '_> {
             Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => Err(identity(format!(
                 "a {class:?} built in a form the canonical value does not keep"
             ))),
+            // a set enumeration TLC has sorted in place is the set of its members, as one it
+            // was built sorted: nothing reads its written order again
+            Value::Lazy(l) if let Some(members) = l.sorted_literal() => {
+                self.b.admit_items::<CanonValue>(members.len())?;
+                let members = members
+                    .iter()
+                    .map(|x| self.value(x))
+                    .collect::<Result<_, _>>()?;
+                built(self.tree.set(members))
+            }
             Value::Lazy(_) | Value::LazyFun(_) => Err(identity(format!(
                 "TLC keeps this {class:?} unlisted or unbuilt"
             ))),

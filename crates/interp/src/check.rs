@@ -46,6 +46,7 @@ use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use crate::{DiagnosticStack, EvaluationDiagnostic, ShownState, SpecLoc};
 use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_tlc_value::RuntimeClass;
 use warpspec_value::TlcException;
 
 pub use crate::memory::MemoryLimit;
@@ -3116,9 +3117,9 @@ fn unreduced_liveness<'p>(
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
-/// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
-/// which TLC warns "contains less than two elements" and checks without symmetry, though its
-/// one member may be a permutation other than the identity
+/// The SYMMETRY's permutations, each a map of model values; none for a set TLC warns "contains
+/// less than two elements" and checks without symmetry, though its members may be permutations
+/// other than the identity
 pub(crate) fn permutations_of<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     permutations(m, e)
 }
@@ -3439,10 +3440,49 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
+/// The arguments of the operator the SYMMETRY's definition applies outermost. TLC compares
+/// their number with the set's (`Tool.getSymmetryPerms`), and reduces nothing where the set has
+/// no more members than that, so a set whose members are listed one by one never reduces
+fn written_operands(m: &Machine<'_>, e: &Expr) -> usize {
+    let ExprKind::Call(op, _) = &e.kind else {
+        return 0;
+    };
+    match &m.prog.hir.ops[*op].body.kind {
+        ExprKind::SetEnum(xs) | ExprKind::Builtin(_, xs) | ExprKind::Call(_, xs) => xs.len(),
+        ExprKind::If(..) => 3,
+        ExprKind::Case(arms, other) => arms.len() + usize::from(other.is_some()),
+        // the function and its argument, or the record and its field
+        ExprKind::App(..) | ExprKind::Field(..) => 2,
+        // the bounds of a set constructor are no arguments of it
+        ExprKind::SetMap(..) | ExprKind::SetFilter(..) | ExprKind::Choose(..) => 1,
+        _ => 0,
+    }
+}
+
+/// The functions a SYMMETRY lists. TLC checks Java classes before it compares the set's size with
+/// its written operands (`Tool.getSymmetryPerms`) and stops where one is wrong, so a set it would
+/// go on to ignore is refused too. It takes only a set enumeration of `FcnRcdValue`s, never a lazy
+/// set such as `[S -> S]`, nor a tuple or a record
+fn symmetry_members(m: &Machine<'_>, set: &Value) -> R<Items<Value>> {
+    if set.runtime_class() != RuntimeClass::SetEnum {
+        return Err(Fault::unsupported(
+            "a SYMMETRY that is not an enumerated set of functions",
+        ));
+    }
+    let members = set.members(m.budget())?;
+    let function = |p: &Value| p.runtime_class() == RuntimeClass::FcnRcd;
+    if !members.iter().all(function) {
+        return Err(Fault::unsupported(
+            "a SYMMETRY whose members are not functions",
+        ));
+    }
+    Ok(members)
+}
+
 pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
-    let members = set.members(m.budget())?;
-    if members.len() < 2 {
+    let members = symmetry_members(m, &set)?;
+    if members.len() < 2 || members.len() <= written_operands(m, e) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -3450,7 +3490,7 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<At
         let mut map = HashMap::new();
         let graph = p
             .graph(m.budget())?
-            .ok_or_else(|| Fault::unsupported("a SYMMETRY whose members are not functions"))?;
+            .expect("a SYMMETRY member is a function");
         for (k, v) in graph.iter() {
             match (k, v) {
                 (Value::Model(a), Value::Model(_)) => {

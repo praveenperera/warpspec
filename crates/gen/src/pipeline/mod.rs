@@ -21,6 +21,9 @@
 //! metadata leaves out a check TLC makes. A GPU package is then sealed for emission through
 //! [`CompiledPackage::gpu_module`] and [`CompiledPackage::runnable_gpu`], never by a probe or
 //! a fallback that drops checks.
+//!
+//! A SYMMETRY's permutations are parsed once, before the solve, into the group (`symmetry`) that
+//! the solve closes its covers over and lowering canonicalizes each state with.
 //! Nothing in this module imports `warpspec-tlc-value`, tracks TLC heap history, emits raw
 //! Rust text, or retries through a feedback side channel
 
@@ -29,6 +32,7 @@ pub mod core_ir;
 pub mod lower;
 pub mod schema;
 pub mod specialize;
+mod symmetry;
 pub mod types;
 
 pub use types::{

@@ -48,6 +48,7 @@ use warpspec_sema::plan::{
     CfgOp, CfgTarget, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep,
     SubstituteFailure,
 };
+use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod locals;
@@ -103,128 +104,6 @@ pub(crate) struct SpecInfo {
     pub(crate) variables: Option<Vec<SpecEntry>>,
     pub(crate) actionconstraints: Option<Vec<SpecEntry>>,
     pub(crate) constraints: Option<Vec<SpecEntry>>,
-}
-
-/// A derived read takes precedence even if another coordinate retains the variable
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ViewRead {
-    Omitted,
-    Direct,
-    Derived,
-}
-
-#[derive(Default)]
-pub(crate) struct ViewProjection {
-    reads: Vec<ViewRead>,
-    uses_ctx: bool,
-    state_level: bool,
-}
-
-impl ViewProjection {
-    pub(crate) fn order_independent(&self, moved: &[bool]) -> bool {
-        // fixed coordinates never break orbit ties. Moving coordinates must either
-        // be invisible or identify the entire orbit without observing its minimum
-        let mut visible = None;
-        for (i, &moves) in moved.iter().enumerate() {
-            if moves {
-                let read = self.reads[i];
-                if read == ViewRead::Derived || visible.is_some_and(|prev| prev != read) {
-                    return false;
-                }
-                visible = Some(read);
-            }
-        }
-        !self.uses_ctx
-    }
-
-    fn analyze(view: &Expr, ops: &[OpDef], vars: usize) -> Self {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Position {
-            Coordinate,
-            Expression,
-        }
-        #[derive(Clone, Copy, Default)]
-        enum Visit {
-            #[default]
-            New,
-            Active,
-            Done,
-        }
-        fn walk(
-            e: &Expr,
-            pos: Position,
-            ops: &[OpDef],
-            visits: &mut [[Visit; 2]],
-            out: &mut ViewProjection,
-        ) {
-            use ExprKind::*;
-            use Position::Expression;
-            let mut children = Expression;
-            match &e.kind {
-                Var(i) => {
-                    let read = &mut out.reads[i.index()];
-                    if pos == Expression {
-                        *read = ViewRead::Derived;
-                    } else if *read == ViewRead::Omitted {
-                        *read = ViewRead::Direct;
-                    }
-                }
-                // SANY rejects duplicate record fields before lowering
-                Tuple(_) | Record(_) | Label(_) => children = pos,
-                Call(id, _) | OpRef(id) => {
-                    let op = &ops[id.index()];
-                    let role = if matches!(&e.kind, Call(_, args) if args.is_empty())
-                        && op.params.is_empty()
-                        && !op.recursive
-                    {
-                        pos
-                    } else {
-                        Expression
-                    };
-                    // a shared definition may occur both as a coordinate and inside a test
-                    let slot = role as usize;
-                    match visits[id.index()][slot] {
-                        Visit::Active | Visit::Done => {}
-                        Visit::New => {
-                            visits[id.index()][slot] = Visit::Active;
-                            walk(&op.body, role, ops, visits, out);
-                            visits[id.index()][slot] = Visit::Done;
-                        }
-                    }
-                }
-                Primed(_) | Prime(_) | Unchanged(_) | Enabled(_) => out.uses_ctx = true,
-                Builtin(bi, _) => match bi {
-                    BuiltinId::TlcGet | BuiltinId::TlcSet | BuiltinId::Java(JavaNative::Trace) => {
-                        out.uses_ctx = true;
-                        out.state_level = true;
-                    }
-                    _ if bi.impure() || matches!(bi, BuiltinId::Java(JavaNative::TlcFp)) => {
-                        out.uses_ctx = true;
-                    }
-                    _ => {}
-                },
-                Lit(..) | Const(..) | EvalError(..) | Unsupported(..) | Local(..) | Fresh(..)
-                | CallLocal(..) | Lambda(..) | And(..) | Or(..) | Not(..) | Implies(..)
-                | Equiv(..) | Eq(..) | Neq(..) | In(..) | NotIn(..) | If(..) | Case(..)
-                | Let(..) | Quant(..) | Choose(..) | SetEnum(..) | SetFilter(..) | SetMap(..)
-                | FuncCons(..) | FuncSet(..) | RecordSet(..) | Except(..) | App(..) | Field(..)
-                | Product(..) | SquareAct(..) | AngleAct(..) | Compose(..) | Temporal(..) => {}
-            }
-            e.each_child(&mut |child| walk(child, children, ops, visits, out));
-        }
-        let mut out = Self {
-            reads: vec![ViewRead::Omitted; vars],
-            ..Self::default()
-        };
-        walk(
-            view,
-            Position::Coordinate,
-            ops,
-            &mut vec![[Visit::New; 2]; ops.len()],
-            &mut out,
-        );
-        out
-    }
 }
 
 /// A spec and its cfg, ready to check, as one machine reads it: the [`FrozenProgram`] every
@@ -3935,7 +3814,7 @@ impl<'a> Loader<'a> {
         // whereas constant-level builtins like PrintT still are.
         if let (Some(n), Some(e)) = (&cfg.view, &view)
             && level(e) == Level::Constant
-            && !view_projection.state_level
+            && !view_projection.reads_search_state()
             && !matches!(&e.kind, ExprKind::Call(id, _) if ops[id.index()].body.is_bare_literal())
         {
             return Err(unsupported(format!("the VIEW {n}, a constant")));
