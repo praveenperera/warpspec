@@ -172,6 +172,16 @@ pub(crate) enum Mt {
 }
 
 impl Mt {
+    /// Bytes one value takes in memory
+    pub fn bytes(self) -> u64 {
+        match self {
+            Mt::U8 | Mt::S8 => 1,
+            Mt::U16 | Mt::S16 => 2,
+            Mt::U32 => 4,
+            Mt::U64 => 8,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Mt::U8 => "u8",

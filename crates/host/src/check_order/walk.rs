@@ -1,11 +1,11 @@
 //! Walk original builds, without admitting a single state to a visited set
 
-use super::{CheckMode, ReplayCursor, RowStop, failed_build, pruned_failure, violations};
+use super::{CheckMode, RowStop, failed_build, pruned_failure, violations};
 use crate::generated::{BuildOutcome, OrderedWalk, Spec, claim_refusal, par_chunks_ordered};
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::WalkStats;
-use warpspec_abi::walk::Rng;
+use warpspec_abi::walk::{EmissionCounter, Rng, StepRule, visiting_order};
 use warpspec_abi::wire::claim::{
     ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
     SuccessorCheck, WalkEnd, WalkRequest,
@@ -18,7 +18,7 @@ struct Candidate<St> {
 }
 
 fn builds<P: Spec>(cur: &P::St) -> Result<Vec<Candidate<P::St>>> {
-    let mut replay = ReplayCursor::default();
+    let mut replay = EmissionCounter::default();
     let mut candidates = Vec::new();
     let mut damaged = false;
     let result = P::ordered_builds(cur, &mut |b| {
@@ -83,7 +83,7 @@ fn behavior<P: Spec>(
         let candidates = builds::<P>(&cur)?;
         let mut kept = Vec::new();
         let mut successors = Vec::new();
-        let batches: Vec<Vec<Candidate<P::St>>> = if mode == CheckMode::Generate {
+        let rule = if mode == CheckMode::Generate {
             // a drawn copy alone cannot prove the preceding emissions of its build
             if candidates.iter().any(|c| c.step.occurrence.copy != 0) {
                 return Ok((
@@ -91,18 +91,7 @@ fn behavior<P: Spec>(
                     End::Declined("generation with repeated build copies"),
                 ));
             }
-            let (mut eligible, mut other): (Vec<_>, Vec<_>) = candidates
-                .into_iter()
-                .partition(|c| matches!(c.outcome, BuildOutcome::Kept));
-            let pick = rng.pick(eligible.len());
-            let mut chosen = Vec::new();
-            while let Some(i) = retries.retry(eligible.len(), other.len()) {
-                chosen.push(other.swap_remove(i));
-            }
-            if !eligible.is_empty() {
-                chosen.push(eligible.swap_remove(pick));
-            }
-            vec![chosen]
+            StepRule::Successor
         } else {
             // ordered_builds stops on the first failing slot, so a multi-action fault
             // cannot establish whether an earlier randomly chosen action would have kept a state
@@ -116,21 +105,17 @@ fn behavior<P: Spec>(
                     End::Declined("multi-action simulation fault requires per-action evaluation"),
                 ));
             }
-            let action_count = w.actions as usize;
-            let order = rng.action_order(action_count);
-            let mut by_action: Vec<Vec<Candidate<P::St>>> =
-                (0..action_count).map(|_| Vec::new()).collect();
-            for c in candidates {
-                let idx = c.step.occurrence.action as usize;
-                let Some(bucket) = by_action.get_mut(idx) else {
-                    bail!("invalid simulation action id");
-                };
-                bucket.push(c);
-            }
-            order
-                .into_iter()
-                .map(|idx| std::mem::take(&mut by_action[idx]))
-                .collect()
+            StepRule::Action { actions: w.actions }
+        };
+        let Some(batches) = visiting_order(
+            rule,
+            candidates,
+            |c| c.step.occurrence.action,
+            |c| matches!(c.outcome, BuildOutcome::Kept),
+            &mut rng,
+            &mut retries,
+        ) else {
+            bail!("invalid simulation action id");
         };
         for batch in batches {
             for c in batch {

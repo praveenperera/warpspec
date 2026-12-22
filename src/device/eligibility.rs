@@ -2,21 +2,23 @@
 use super::{Path, Plan, execute};
 use crate::{
     device::{
-        Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, cpu_blocker, run_package,
+        Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
+        run_package,
     },
     report,
     request::{Backend as Selection, Cpu, CudaBackend},
 };
 use serde::Serialize;
-use std::time::Instant;
+use std::{convert::Infallible, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::NonEmpty;
-use warpspec_abi::wire::claim::{SearchExit, Stop as ClaimStop};
+use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_gen::pipeline::{
-    self, CheckKind, CompileOptions, CompileRequest, CompileTarget, DeclineReason,
+    self, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
 };
 use warpspec_interp::{
-    BoundClaim, CompiledRegisters, CompiledSeenStates, LiveEffects, ReadyRun, Stop,
+    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, CompilerInput, LiveEffects,
+    ReadyRun, Stop,
 };
 use warpspec_lir::{
     Blocker,
@@ -156,6 +158,243 @@ fn settle_attempt<S, T>(
     }
 }
 
+/// Where a check runs first
+enum Route {
+    Cpu(Cpu),
+    /// The GPU, which `forced` keeps from falling back to the CPU
+    Device {
+        cuda: Option<CudaBackend>,
+        forced: bool,
+    },
+}
+
+impl Route {
+    fn of(selection: Selection) -> Self {
+        match selection {
+            Selection::Cpu(cpu) => Self::Cpu(cpu),
+            // an explicit non-auto --cpu-backend selects that CPU engine directly
+            Selection::Automatic {
+                cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
+                ..
+            } => Self::Cpu(cpu),
+            Selection::Automatic {
+                cpu: Cpu::Auto,
+                cuda,
+            } => Self::Device {
+                cuda,
+                forced: false,
+            },
+            Selection::Gpu { cuda } => Self::Device { cuda, forced: true },
+        }
+    }
+}
+
+/// The compiler and device a GPU run uses, or why the selected one gives none
+fn target(cuda: Option<CudaBackend>) -> Result<Backend, Blocker> {
+    match (platform(cuda), cuda) {
+        (_, Some(CudaBackend::Oxide)) => {
+            Err(cpu_blocker(Kind::Mode, "unsupported CUDA compiler: oxide")
+                .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"))
+        }
+        (Platform::Metal, _) => Ok(Backend::Metal),
+        (Platform::Cuda, Some(CudaBackend::Nvrtc)) => Ok(Backend::Cuda(CudaCompiler::Nvrtc)),
+        (Platform::Cuda, _) => Ok(Backend::Cuda(CudaCompiler::DirectPtx)),
+    }
+}
+
+fn cpu_only(flag: &'static str) -> Blocker {
+    cpu_blocker(Kind::Mode, format!("{flag} requires a CPU search")).about(SubjectKind::Flag, flag)
+}
+
+/// Runs random walks on the selected backend, with `on_cpu` for a CPU selection and for what
+/// automatic mode declines on the GPU
+pub(super) fn dispatch_walks<'a>(
+    ready: ReadyRun<'a, LiveEffects>,
+    selection: Selection,
+    cpu_option: Option<&'static str>,
+    opts: CompileOptions,
+    cache: Option<&crate::cache::Store>,
+    output: &mut report::Output,
+    on_cpu: impl FnOnce(
+        ReadyRun<'a, LiveEffects>,
+        Cpu,
+        &mut report::Output,
+    ) -> Result<report::Completion, Stop>,
+) -> Result<report::Completion, Stop> {
+    let (cuda, forced) = match Route::of(selection) {
+        Route::Cpu(cpu) => return on_cpu(ready, cpu, output),
+        Route::Device { cuda, forced } => (cuda, forced),
+    };
+    let backend = platform(cuda);
+    // settles a run with no claim, which leaves the walks to the CPU or stops
+    let unanswered = |attempt: Attempt<Infallible>, ready, output: &mut report::Output| {
+        settle_attempt(
+            attempt,
+            ready,
+            backend,
+            forced,
+            output,
+            |_, never| match never {},
+            |ready, output| on_cpu(ready, Cpu::Auto, output),
+        )
+    };
+    let blocked = if let Some(flag) = cpu_option {
+        Some(cpu_only(flag))
+    } else if ready.writes_behavior_files() {
+        Some(cpu_blocker(
+            Kind::Mode,
+            "GPU walks do not emit behavior trace files",
+        ))
+    } else if ready.needs_tlc_runtime() {
+        // the interpreter owns initial and action PROPERTY checks, prints, draws and registers
+        Some(cpu_blocker(
+            Kind::CpuOnlyBuiltin,
+            "these walks require the interpreter for TLC runtime operations, properties or seeded draws",
+        ))
+    } else {
+        None
+    };
+    if let Some(why) = blocked {
+        return unanswered(Attempt::Declined(why), ready, output);
+    }
+    let target = match target(cuda) {
+        Ok(target) => target,
+        Err(why) => return unanswered(Attempt::Declined(why), ready, output),
+    };
+    let snapshot = match ready.snapshot() {
+        Ok(s) => s.clone(),
+        Err(e) => {
+            let why = unsupported(e);
+            return unanswered(Attempt::Declined(why), ready, output);
+        }
+    };
+    let input = match snapshot.compiler_input(CompileRequest::verdict(CompileTarget::Gpu)) {
+        Ok(i) => i,
+        Err(e) => return unanswered(Attempt::Declined(unsupported(e)), ready, output),
+    };
+    if let Some(why) = unsearchable(&input) {
+        return unanswered(Attempt::Declined(why), ready, output);
+    }
+    let package = match compiled(&input, opts) {
+        Ok(package) => package,
+        Err(attempt) => return unanswered(attempt, ready, output),
+    };
+    match walks(&ready, target, &input, &package, cache, output) {
+        Attempt::Claim(w) => ready
+            .accept_walk(&w.bound, &package, w.init_generated, w.claim)
+            .map(report::Completion::finished),
+        Attempt::Declined(why) => unanswered(Attempt::Declined(why), ready, output),
+        Attempt::Damaged(message) => unanswered(Attempt::Damaged(message), ready, output),
+    }
+}
+
+/// A device's walks with the run they are bound to
+struct Walked<'run, 's> {
+    bound: BoundInput<'run, 's>,
+    init_generated: u64,
+    claim: ExitClaim,
+}
+
+fn walks<'run, 's>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    target: Backend,
+    input: &'s CompilerInput<'s>,
+    package: &CompiledPackage,
+    cache: Option<&crate::cache::Store>,
+    output: &mut report::Output,
+) -> Attempt<Walked<'run, 's>> {
+    let Some(model) = package.lir() else {
+        return Attempt::Damaged(Mismatch::Package.to_string());
+    };
+    let init_generated = model.meta.init_generated;
+    let Some(bound) = ready.bind_input(input) else {
+        return Attempt::Damaged("compiler input belongs to another run".into());
+    };
+    let request = match ready.walk_request(&bound, package) {
+        Ok(request) => request,
+        Err(e) => return Attempt::Damaged(e.message().into_owned()),
+    };
+    // walk admission reads no device, so its refusal names the walk rather than a missing GPU
+    if !model.meta.walkable_init() {
+        return classify_device_stop(DeviceStop::Walk(WalkDecline::Initial));
+    }
+    match on_device(
+        target,
+        package,
+        request,
+        ConstraintNames::default(),
+        cache,
+        output,
+    ) {
+        Ok(claim) => Attempt::Claim(Walked {
+            bound,
+            init_generated,
+            claim,
+        }),
+        Err(attempt) => attempt,
+    }
+}
+
+/// Runs `request` on the device and gives the claim of an answer, naming the device in the report
+fn on_device<T>(
+    target: Backend,
+    package: &CompiledPackage,
+    request: Request,
+    constraints: ConstraintNames,
+    cache: Option<&crate::cache::Store>,
+    output: &mut report::Output,
+) -> Result<ExitClaim, Attempt<T>> {
+    probe_device(target).map_err(Attempt::Declined)?;
+    let started = Instant::now();
+    let session = match target {
+        Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
+        Backend::Metal => None,
+    };
+    let exit = run_package(target, package, request, constraints, session)
+        .map_err(classify_device_stop)?;
+    if let SearchExit::Stopped(stop) = exit.claim().outcome() {
+        return Err(classify_claim_stop(&stop.reason));
+    }
+    let Some(name) = exit.device.clone() else {
+        return Err(Attempt::Damaged(
+            "GPU search returned a claim without a device name".into(),
+        ));
+    };
+    output.start_at(Path::Device(target, name), started);
+    Ok(exit.into_claim())
+}
+
+/// Why no GPU run answers a check with these obligations, found before anything compiles
+fn unsearchable(input: &CompilerInput<'_>) -> Option<Blocker> {
+    if let Some(first) = input.checks.temporal.first() {
+        return Some(
+            cpu_blocker(
+                Kind::Liveness,
+                format!(
+                    "temporal property {} is not supported on GPU",
+                    first.source.name
+                ),
+            )
+            .about(SubjectKind::Property, &first.source.name),
+        );
+    }
+    input
+        .plan
+        .view
+        .is_some()
+        .then(|| unsupported("GPU search does not support VIEW"))
+}
+
+fn compiled<T>(
+    input: &CompilerInput<'_>,
+    opts: CompileOptions,
+) -> Result<CompiledPackage, Attempt<T>> {
+    pipeline::compile(input, opts).map_err(|error| match super::lower_decline(error) {
+        Ok(reason) => Attempt::Declined(compile_error(reason)),
+        Err(stop) => Attempt::Damaged(stop.message().into_owned()),
+    })
+}
+
 pub(super) fn dispatch(
     ready: ReadyRun<'_, LiveEffects>,
     selection: Selection,
@@ -164,51 +403,22 @@ pub(super) fn dispatch(
     cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    let (cuda, fallback_cpu, forced) = match selection {
-        Selection::Cpu(cpu) => return execute(ready, cpu, plan, opts, cache, output),
-        // an explicit non-auto --cpu-backend selects that CPU engine directly
-        Selection::Automatic {
-            cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
-            ..
-        } => return execute(ready, cpu, plan, opts, cache, output),
-        Selection::Automatic {
-            cpu: Cpu::Auto,
-            cuda,
-        } => (cuda, Cpu::Auto, false),
-        Selection::Gpu { cuda } => (cuda, Cpu::Auto, true),
+    let (cuda, forced) = match Route::of(selection) {
+        Route::Cpu(cpu) => return execute(ready, cpu, plan, opts, cache, output),
+        Route::Device { cuda, forced } => (cuda, forced),
     };
     let backend = platform(cuda);
     let outcome = if let Some(flag) = plan.cpu_option {
-        Attempt::Declined(
-            cpu_blocker(Kind::Mode, format!("{flag} requires a CPU search"))
-                .about(SubjectKind::Flag, flag),
-        )
+        Attempt::Declined(cpu_only(flag))
     } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
         Attempt::Declined(
             cpu_blocker(Kind::Mode, "GPU liveness graphs cannot spill")
                 .about(SubjectKind::Env, "WARPSPEC_LIVE_SPILL_RAM"),
         )
     } else {
-        match (backend, cuda) {
-            (_, Some(CudaBackend::Oxide)) => Attempt::Declined(
-                cpu_blocker(Kind::Mode, "unsupported CUDA compiler: oxide")
-                    .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"),
-            ),
-            (Platform::Metal, _) => attempt(&ready, Backend::Metal, opts, cache, output),
-            (Platform::Cuda, Some(CudaBackend::Nvrtc)) => attempt(
-                &ready,
-                Backend::Cuda(CudaCompiler::Nvrtc),
-                opts,
-                cache,
-                output,
-            ),
-            (Platform::Cuda, _) => attempt(
-                &ready,
-                Backend::Cuda(CudaCompiler::DirectPtx),
-                opts,
-                cache,
-                output,
-            ),
+        match target(cuda) {
+            Ok(target) => attempt(&ready, target, opts, cache, output),
+            Err(why) => Attempt::Declined(why),
         }
     };
     settle_attempt(
@@ -221,7 +431,7 @@ pub(super) fn dispatch(
             let (run, verified) = ready.accept_claim(claim)?;
             Ok(report::Completion::finished(run.finish(verified)?))
         },
-        |ready, output| execute(ready, fallback_cpu, plan, opts, cache, output),
+        |ready, output| execute(ready, Cpu::Auto, plan, opts, cache, output),
     )
 }
 
@@ -344,20 +554,8 @@ fn attempt<'a>(
         Err(e) => return Attempt::Declined(unsupported(e)),
     };
     // check cheap obligation/feature blockers before probing hardware or compiling GPU code
-    if let Some(first) = input.checks.temporal.first() {
-        return Attempt::Declined(
-            cpu_blocker(
-                Kind::Liveness,
-                format!(
-                    "temporal property {} is not supported on GPU",
-                    first.source.name
-                ),
-            )
-            .about(SubjectKind::Property, &first.source.name),
-        );
-    }
-    if input.plan.view.is_some() {
-        return Attempt::Declined(unsupported("GPU search does not support VIEW"));
+    if let Some(why) = unsearchable(&input) {
+        return Attempt::Declined(why);
     }
     let Some(registers) = ready.prove_unused() else {
         return Attempt::Declined(unsupported("finalizers need registers"));
@@ -369,18 +567,10 @@ fn attempt<'a>(
         Ok(c) => c,
         Err(b) => return Attempt::Declined(b),
     };
-    let package = match pipeline::compile(&input, opts) {
+    let package = match compiled(&input, opts) {
         Ok(package) => package,
-        Err(error) => {
-            return match super::lower_decline(error) {
-                Ok(reason) => Attempt::Declined(compile_error(reason)),
-                Err(stop) => Attempt::Damaged(stop.message().into_owned()),
-            };
-        }
+        Err(attempt) => return attempt,
     };
-    if let Err(b) = probe_device(target) {
-        return Attempt::Declined(b);
-    }
     let Some(model) = package.lir() else {
         return Attempt::Damaged(Mismatch::Package.to_string());
     };
@@ -395,26 +585,14 @@ fn attempt<'a>(
         Ok(req) => req,
         Err(e) => return Attempt::Damaged(e.message().into_owned()),
     };
-    let started = Instant::now();
-    let session = match target {
-        Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
-        Backend::Metal => None,
+    let claim = match on_device(target, &package, request, constraints, cache, output) {
+        Ok(claim) => claim,
+        Err(attempt) => return attempt,
     };
-    let exit = match run_package(target, &package, request, constraints, session) {
-        Ok(exit) => exit,
-        Err(error) => return classify_device_stop(error),
-    };
-    if let SearchExit::Stopped(stop) = exit.claim().outcome() {
-        return classify_claim_stop(&stop.reason);
-    }
-    let Some(name) = exit.device.clone() else {
-        return Attempt::Damaged("GPU search returned a claim without a device name".into());
-    };
-    output.start_at(Path::Device(target, name), started);
     match ready.bind_packed_claim(
         &bound,
         &package,
-        exit.into_claim(),
+        claim,
         CompiledRegisters::Unused(registers),
         CompiledSeenStates::Unused(seen),
     ) {
@@ -452,7 +630,7 @@ fn classify_device_stop<T>(error: DeviceStop) -> Attempt<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{Evidence, Metadata, Mismatch};
+    use crate::device::{Evidence, Metadata, Mismatch, WalkMismatch};
     use std::num::NonZeroU64;
     use warpspec_abi::SiteRef;
     use warpspec_abi::stop::CapacityKind;
@@ -517,6 +695,9 @@ mod tests {
             DeviceStop::Claim(ClaimError::Evidence),
             DeviceStop::Request(Mismatch::Model),
             DeviceStop::Metadata(Metadata::NoSlots),
+            WalkMismatch::Totals.into(),
+            WalkMismatch::Replay.into(),
+            WalkMismatch::State(0).into(),
         ] {
             assert!(
                 matches!(classify_device_stop::<()>(err), Attempt::Damaged(_)),
@@ -529,6 +710,40 @@ mod tests {
             panic!("expected Damaged stop");
         };
         assert_eq!(msg, "GPU search failed: kernel fault");
+    }
+
+    #[test]
+    fn damaged_walks_stop_even_automatic_selection() {
+        for forced in [true, false] {
+            let result = settle_attempt(
+                classify_device_stop::<()>(WalkMismatch::Replay.into()),
+                (),
+                Platform::Cuda,
+                forced,
+                &mut report::Output::default(),
+                |(), ()| panic!("a damaged walk settled"),
+                |(), _| panic!("a damaged walk fell back to the CPU"),
+            );
+            assert!(matches!(result, Ok(report::Completion::RunnerFault(_))));
+        }
+    }
+
+    #[test]
+    fn walks_the_kernels_cannot_judge_are_declined() {
+        for why in [
+            WalkDecline::Initial,
+            WalkDecline::Encoding,
+            WalkDecline::ChoiceFault,
+            WalkDecline::Copies,
+            WalkDecline::Retries,
+            WalkDecline::Fault,
+        ] {
+            let Attempt::Declined(b) = classify_device_stop::<()>(DeviceStop::Walk(why)) else {
+                panic!("expected Declined for {why:?}");
+            };
+            assert_eq!(b.kind, Kind::UnsupportedConstruct);
+            assert_eq!(b.reason, why.to_string());
+        }
     }
 
     #[test]

@@ -183,7 +183,7 @@ fn a_view_model_is_refused_by_the_compact_search_and_the_simulator() {
             "{err}"
         );
     }
-    let err = warpspec_metal::sim::Simulator::new(&model)
+    let err = warpspec_metal::sim::Simulator::new(&model, warpspec_metal::StepRule::Successor)
         .err()
         .expect("refused");
     assert!(

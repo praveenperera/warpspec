@@ -15,8 +15,9 @@ pub mod trace;
 
 use std::fmt;
 use std::sync::OnceLock;
+use warpspec_lir::gpu::{Blocker, step_rule_source};
 use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
-use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady, gpu::Blocker};
+use warpspec_lir::{Dialect, GpuModule, RunnableGpu, VerdictReady};
 use warpspec_store::cset;
 
 pub use compile::{
@@ -24,6 +25,7 @@ pub use compile::{
     compile_program,
 };
 pub use warpspec_cachefile::CacheDir;
+pub use warpspec_gpu::sim::StepRule;
 pub use warpspec_lir::meta::{ModelMeta, Stop};
 
 /// Types and helpers every model sees, after `#define WS_W <words>`; `WS_HOST` builds it for
@@ -39,19 +41,21 @@ pub const SIM_KERNELS: &str = include_str!("../cu/sim.cuh");
 pub enum Program {
     /// The breadth-first search's, cu/bfs.cuh
     Search,
-    /// The random walks of `--simulate`, cu/sim.cuh
-    Simulate,
+    /// The random walks of `--simulate` and `--generate`, cu/sim.cuh, choosing each step by a
+    /// rule fixed when they compile
+    Simulate(StepRule),
 }
 
-/// Wrap CUDA C++ model source with its word-count macros, prelude, and kernel definitions for
+/// Wrap CUDA C++ model source with its word-count macros, prelude and the search kernels for
 /// raw NVRTC compilation checks outside verdict execution
-pub fn format_program_source(words: usize, symmetry: bool, cu: &str, program: Program) -> String {
-    let kernels = match program {
-        Program::Search => KERNELS,
-        Program::Simulate => SIM_KERNELS,
-    };
+pub fn format_program_source(words: usize, symmetry: bool, cu: &str) -> String {
+    wrap(words, symmetry, cu, "", KERNELS)
+}
+
+/// `rule` holds what the kernels read after the model
+fn wrap(words: usize, symmetry: bool, cu: &str, rule: &str, kernels: &str) -> String {
     format!(
-        "#define WS_W {words}\n#define WS_ORDERED_SEED {}\n{PRELUDE}\n{cu}\n{kernels}",
+        "#define WS_W {words}\n#define WS_ORDERED_SEED {}\n{PRELUDE}\n{cu}\n{rule}{kernels}",
         u8::from(symmetry),
     )
 }
@@ -222,14 +226,22 @@ impl Model {
     }
 
     /// The whole program for `program`'s kernels, refused when the module does not lower to
-    /// CUDA C++
+    /// CUDA C++ or the walks cannot take its steps
     pub fn program_source(&self, program: Program) -> Result<String, Blocker> {
         let meta = self.meta();
-        Ok(format_program_source(
+        let (rule, kernels) = match program {
+            Program::Search => (String::new(), KERNELS),
+            Program::Simulate(rule) => (
+                step_rule_source(rule, &meta.tlc_action_ids, Dialect::Cuda)?,
+                SIM_KERNELS,
+            ),
+        };
+        Ok(wrap(
             meta.words,
             meta.symmetry,
             self.try_cu()?,
-            program,
+            &rule,
+            kernels,
         ))
     }
 

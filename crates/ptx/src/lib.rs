@@ -35,6 +35,7 @@ mod tests;
 use std::fmt;
 
 pub use kernels::abi;
+use warpspec_abi::walk::StepRule;
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::{GpuModule, Probe, Purpose, VerdictReady};
 
@@ -143,9 +144,16 @@ fn search_kernels<P: Purpose>(m: &GpuModule<P>, target: Target) -> Result<String
 /// The simulation's PTX module of the model `m` for `target` (`--simulate`): cu/sim.cuh's
 /// kernels `ws_sim_start`, `ws_sim_walk`, `ws_sim_replay` and `ws_sim_init` (ptx/src/sim.rs has the
 /// details), or the blocker that keeps the model off this backend. A verified model that
-/// checks pruned states comes lowered with those checks, as for [`emit`]
-pub fn emit_simulation(m: &GpuModule<VerdictReady>, target: Target) -> Result<String, Blocker> {
-    let ptx = sim::module(&warpspec_lir::opt::optimize(m), target)
+/// checks pruned states comes lowered with those checks, as for [`emit`]. The kernels take
+/// steps by `rule` alone, and a rule they have no room for is a blocker
+pub fn emit_simulation(
+    m: &GpuModule<VerdictReady>,
+    rule: StepRule,
+    target: Target,
+) -> Result<String, Blocker> {
+    rule.device_check(&m.meta.tlc_action_ids)
+        .map_err(warpspec_lir::gpu::step_rule_blocker)?;
+    let ptx = sim::module(&warpspec_lir::opt::optimize(m), rule, target)
         .map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
 }

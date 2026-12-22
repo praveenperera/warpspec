@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use warpspec_abi::walk::StepRule;
 use warpspec_lir::{GpuModule, VerifiedModule, verify};
 use warpspec_ptx::{Target, emit, emit_simulation};
 
@@ -47,6 +48,12 @@ const SIMULATION: [&str; 4] = [
     "ws_sim_init",
 ];
 
+/// The rule `--simulate` steps `m` by
+fn by_action(m: &GpuModule<warpspec_lir::VerdictReady>) -> StepRule {
+    let actions = m.meta.tlc_action_ids.iter().max().map_or(1, |a| a + 1);
+    StepRule::Action { actions }
+}
+
 /// Assembles the search's and the simulation's modules of the model `src` for every arch in
 /// [`ARCHS`], giving ptxas's errors
 fn assemble(ptxas: &Path, dir: &Path, name: &str, m: &VerifiedModule) -> Result<(), String> {
@@ -54,10 +61,13 @@ fn assemble(ptxas: &Path, dir: &Path, name: &str, m: &VerifiedModule) -> Result<
     for arch in ARCHS {
         let target = Target::parse(arch).expect("a known arch");
         let search = emit(m, target).map_err(|b| format!("{arch}: {b}"))?;
-        let simulation = emit_simulation(m, target).map_err(|b| format!("{arch}: {b}"))?;
+        let walks = |rule| emit_simulation(m, rule, target).map_err(|b| format!("{arch}: {b}"));
+        let simulate = walks(by_action(m))?;
+        let generate = walks(StepRule::Successor)?;
         for (what, ptx, entries) in [
             ("search", &search, &SEARCH[..]),
-            ("sim", &simulation, &SIMULATION[..]),
+            ("simulate", &simulate, &SIMULATION[..]),
+            ("generate", &generate, &SIMULATION[..]),
         ] {
             for k in entries {
                 if !ptx.contains(&format!(".entry {k}(")) {
@@ -154,7 +164,9 @@ fn width_fixtures_emit_without_an_assembler() {
         let m = GpuModule::try_from(warpspec_gen::fixtures::width(words)).expect("a GPU module");
         assert_eq!(m.meta.words, words);
         assert!(!emit(&m, target).unwrap().is_empty());
-        assert!(!emit_simulation(&m, target).unwrap().is_empty());
+        for rule in [by_action(&m), StepRule::Successor] {
+            assert!(!emit_simulation(&m, rule, target).unwrap().is_empty());
+        }
     }
 }
 

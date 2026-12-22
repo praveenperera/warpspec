@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--simulate`, `--generate` and `--replay` run on Metal and CUDA again. A seed gives the same behaviors, counts and counterexample as on the CPU. Automatic selection tries the GPU first, and `--gpu` stops with the reason if it cannot walk the model.
 - Temporal checks under active `SYMMETRY` use the full graph and keep reduced safety counts. The former orbit-check option is a usage error. With `VIEW` as well, use `--skip-liveness` for safety alone. The JSON `symmetry_liveness` object no longer lists unsafe alternatives.
 - With `VIEW`, a pass requires merged states that remain in a temporal check to preserve its predicates. A reported cycle can take several trips around the view graph to return to the same concrete state. If only the view repeats, the check stops without a verdict, even with `--no-trace`. Empty symmetry sets no longer block these checks.
 - Internal failures stop with `error.reason: "fault"` and exit 1 without retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.

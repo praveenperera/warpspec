@@ -35,6 +35,7 @@ use warpspec_trace::{
     reconstruct_ordered,
 };
 
+use super::sim::{WalkDecline, WalkMismatch};
 use super::{DeviceRequest, Metadata, Mismatch, cpu_blocker};
 
 /// What a device run claims: the canonical claim the supervisor verifies, with the partial
@@ -48,6 +49,15 @@ pub struct DeviceExit {
 }
 
 impl DeviceExit {
+    /// The claim of settled walks, which have no search progress
+    pub(super) fn of_walks(device: String, claim: ExitClaim) -> Self {
+        Self {
+            device: Some(device),
+            claim,
+            progress: None,
+        }
+    }
+
     /// The canonical claim
     pub fn claim(&self) -> &ExitClaim {
         &self.claim
@@ -95,6 +105,8 @@ pub enum DeviceStop {
     Request(Mismatch),
     /// The device or its trace lacks or contradicts the evidence a claim needs
     Evidence(Evidence),
+    /// A walk ended on evidence the GPU's kernels cannot give
+    Walk(WalkDecline),
     /// Claim admission rejected the evidence
     Claim(ClaimError),
 }
@@ -216,6 +228,8 @@ impl DeviceStop {
             Self::Evidence(e @ Evidence::OrderedRecord(err)) if err.is_unsupported() => {
                 Some(cpu_blocker(Kind::UnsupportedConstruct, e))
             }
+            // walks have no effects, so the CPU can walk the same behaviors again
+            Self::Walk(why) => Some(cpu_blocker(Kind::UnsupportedConstruct, why)),
             Self::Driver(_)
             | Self::Claim(_)
             | Self::Evidence(
@@ -252,7 +266,7 @@ impl DeviceStop {
         }
     }
 
-    fn of_search(error: SearchError) -> Self {
+    pub(super) fn of_search(error: SearchError) -> Self {
         match error {
             SearchError::Device(m) => Self::Device(m),
             SearchError::Load(m) => Self::Load(m),
@@ -276,6 +290,7 @@ impl fmt::Display for DeviceStop {
             Self::Metadata(m) => write!(f, "{m}"),
             Self::Request(m) => write!(f, "{m}"),
             Self::Evidence(e) => write!(f, "{e}"),
+            Self::Walk(w) => write!(f, "{w}"),
             Self::Claim(e) => write!(f, "{e}"),
         }
     }
@@ -393,6 +408,8 @@ pub enum Disagreement {
     InitFailed { ordinal: u64 },
     /// A state before the end of the ordered walk failed
     EarlyFailure,
+    /// The device's walks and the steps rebuilt from its records differ
+    Walk(WalkMismatch),
 }
 
 impl fmt::Display for Disagreement {
@@ -424,6 +441,7 @@ impl fmt::Display for Disagreement {
                 f,
                 "the GPU search drained, yet initial state {ordinal} fails a check"
             ),
+            Self::Walk(w) => write!(f, "the GPU's walk {w}"),
             Self::EarlyFailure => f.write_str("the ordered trace kept a failure before its end"),
         }
     }
@@ -582,7 +600,7 @@ fn trace_error<E: TraceExpandError>(e: TraceError<E>) -> DeviceStop {
 /// How a tracer that failed to expand settles: a buffer the device had no memory for stops
 /// the run as the search's own would, a typed record error is that record's evidence, and
 /// anything else is damaged trace evidence
-fn expand_stop<E: TraceExpandError>(e: &E) -> DeviceStop {
+pub(super) fn expand_stop<E: TraceExpandError>(e: &E) -> DeviceStop {
     if let Some(m) = e.memory() {
         return DeviceStop::Memory(m);
     }
@@ -689,13 +707,13 @@ where
 }
 
 /// What the first serial failure is: a check the claim names, or a value outside the encoding
-enum Failure<T> {
+pub(super) enum Failure<T> {
     Check { check: T, bits: u64 },
     Encoding { site: u64, bits: u64 },
 }
 
 /// An invariant failure from its code, kept or pruned
-fn invariant(
+pub(super) fn invariant(
     request: &DeviceRequest<'_>,
     code: u32,
     fate: Fate,
@@ -734,7 +752,7 @@ fn invariant(
     }
 }
 
-fn fault(site: u64, raised: RaisedKind) -> Result<Fault, DeviceStop> {
+pub(super) fn fault(site: u64, raised: RaisedKind) -> Result<Fault, DeviceStop> {
     match raised {
         RaisedKind::Unknown => Err(Evidence::UnknownRaised.into()),
         RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined => {

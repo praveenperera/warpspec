@@ -90,7 +90,7 @@ If a `CONSTRAINT` removes an initial state, the GPU can lack the state values ne
 
 ### The interpreter and the CPU backends
 
-Simulation runs on the CPU. Automatic selection tries the JIT for supported safety checks and uses the interpreter when the compiler cannot check the model. Explicit compiled checks stop with exit 1 if a required check is unavailable. The TLC command uses the interpreter for checks that need its event stream.
+Simulation runs on the GPU or the CPU. Automatic selection tries the GPU, then the JIT for supported safety checks, and uses the interpreter when the compiler cannot check the model. Explicit compiled checks stop with exit 1 if a required check is unavailable. The TLC command uses the interpreter for checks that need its event stream.
 
 On Linux, the generator checks the process address-space limit before it expands a set into action branches. If there is not enough space, it stops generation rather than return a partial set of successors.
 
@@ -114,7 +114,9 @@ warpspec tlc -generate num=2,file=walk,stats=off -depth 30 tests/specs/Jugs
 
 `--simulate` checks each successor of the chosen action in order before it picks one to follow. `--generate` checks a drawn candidate and retries if a constraint removes it. Both check invariants and properties before state and action constraints. If no successor remains, a deadlock ends the run with exit 11 unless deadlock checking is off. A completed sample says nothing about behaviors that were not checked.
 
-Behavior numbers start at zero. Keep the mode, seed, depth, trace count and optional `--aril` unchanged for replay. Each behavior has its own SplitMix64 stream. A positive aril changes this stream, not the seed for startup. The first failure in behavior order wins, even with several workers. JSON reports the number in `simulation.failing_trace`. Replay cannot reproduce model draws or register writes shared between behaviors. Generation stops if candidate effects cannot be isolated. GPU walk requests stop with exit 1.
+Behavior numbers start at zero. Keep the mode, seed, depth, trace count and optional `--aril` unchanged for replay. Each behavior has its own SplitMix64 stream. A positive aril changes this stream, not the seed for startup. The first failure in behavior order wins, even with several workers. JSON reports the number in `simulation.failing_trace`. Replay cannot reproduce model draws or register writes shared between behaviors. Generation stops if candidate effects cannot be isolated.
+
+Walks use a GPU when one is available and give the same behaviors, counts and counterexample there as on the CPU. `--gpu` requires the GPU: if it cannot walk the model, the command stops with exit 1 and gives the reason in `gpu_ineligible`. Without `--gpu` the walks start again on the CPU. Use `--cpu` to skip the GPU. Properties, `VIEW`, prints, behavior files, and initial states that a constraint excludes need the CPU. So can a model where evaluating one of several choices raises an error. See [simulating on the GPU](architecture.md#simulating-on-the-gpu).
 
 With automatic CPU selection, behavior files, TLC's `-seed`, initial and action properties, and checks that need the TLC runtime use the interpreter. If you force `--cpu-backend jit` or `--cpu-backend rustc` for these cases, the command stops with exit 1 and no verdict. The native `warpspec check --seed` option works with either compiled backend.
 
@@ -206,7 +208,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise NVIDIA GPU 0); `--gpu` stops with the reasons when the model cannot run there |
 | `--cpu-backend auto\|jit\|interp\|rustc` | What checks a CPU check's model (`WARPSPEC_CPU_BACKEND`); `auto` runs a cold check on the interpreter and the rest on the GPU when one can run it, else on the Cranelift JIT ([the interpreter](#the-interpreter-and-the-cpu-backends)), `interp` runs the interpreter alone, and only `rustc` compiles with rustc. `cranelift` is another name for `jit` |
 | `--threads N\|auto` | CPU threads (default 1, `auto` selects one per core) |
-| `--simulate` | Walk random behaviors instead of every state, as TLC's `-simulate` does, with `--num-traces N` (or `--traces`, default 10000), `--depth N` (default 100) and `--seed N`; runs on the CPU. `--replay N` with `--seed` walks behavior `N` alone |
+| `--simulate` | Walk random behaviors instead of every state, as TLC's `-simulate` does, with `--num-traces N` (or `--traces`, default 10000), `--depth N` (default 100) and `--seed N`; runs on the GPU when it can, or on the CPU. `--replay N` with `--seed` walks behavior `N` alone |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states, as TLC's `-dfid` does (CPU) |
 | `--continue` | Keep searching past violations, then report each failure with a shortest trace, as TLC's `-continue` does (CPU) |
 | `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search without runtime effects every `--checkpoint-interval` seconds (default 300) and on Ctrl-C or SIGTERM (exit 3). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. |

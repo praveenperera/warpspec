@@ -1182,7 +1182,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
             ),
         ] {
-            let Err(err) = crate::sim::Simulator::new(&m) else {
+            let Err(err) = crate::sim::Simulator::new(&m, crate::StepRule::Successor) else {
                 panic!("a simulation of a model without its checks");
             };
             assert_eq!(err.to_string(), why);

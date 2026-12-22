@@ -172,7 +172,7 @@ The CUDA backend's default compiler: `ptx/` (`warpspec-ptx`) writes the kernels 
 - `nvrtc`: NVRTC only, as in [CUDA through NVRTC](#cuda-through-nvrtc); a missing NVRTC is a `device` blocker, and a `WARPSPEC_NVRTC` that does not load stops the check.
 - `oxide`: the cuda-oxide runner, above.
 
-The emitter writes the simulation's kernels too (`ptx/src/sim.rs`: `ws_sim_init`, `ws_sim_start`, `ws_sim_walk` and `ws_sim_replay`, with `cu/sim.cuh`'s parameters, draws and walk records), so `--simulate` takes this path with no NVRTC, falling back to NVRTC as a search does; its PTX is cached under its own key (`warpspec_cuda::compile_direct_program`). The emitter writes the liveness pass's kernels too ([CUDA liveness](#cuda-liveness)), which `--simulate` never runs. The search's module carries the trace kernels (`ptx/src/trace.rs`), and both programs are lowered with the checks on the states a constraint prunes (`warpspec_gen::direct_lir::lower`).
+The emitter writes the simulation's kernels too (`ptx/src/sim.rs`: `ws_sim_init`, `ws_sim_start`, `ws_sim_walk` and `ws_sim_replay`, with `cu/sim.cuh`'s parameters, draws and walk records), so `--simulate` and `--generate` take this path with no NVRTC; each has its own kernels, cached under their own key. The emitter writes the liveness pass's kernels too ([CUDA liveness](#cuda-liveness)), which `--simulate` never runs. The search's module carries the trace kernels (`ptx/src/trace.rs`), and both programs are lowered with the checks on the states a constraint prunes (`warpspec_gen::direct_lir::lower`).
 
 The search is the NVRTC path's: the same `cuda/src/search.rs` drives the same kernels (`ws_seed`, or the ordered seed under SYMMETRY, `ws_expand`, `ws_step`, `ws_rehash`, `ws_check`, `ws_filter`, `ws_vinsert` and `ws_fingerprints`), with `bfs.cuh`'s parameter lists, control words (`warpspec_ptx::abi`), table layout, `slot_of`, probe limit, counters, error bits, warp-level flushes and compact-set geometry. So `--compact`, `--spill`, `--slots`, `--frontier`, `--no-deadlock`, the GPU eligibility checks and the GPU's traces all behave as they do with NVRTC. The model's functions are inlined into the kernels as `warpspec-cranelift` inlines them, after the shared optimizer below. `ws_fingerprint`, `ws_invariants` and the emit path, which inserts a successor into the table or compact set and records its errors, are `.func`s called from each kernel. The emitter targets `sm_70` and newer: each known arch gets the oldest PTX ISA version that has it (6.0 for sm_70 up to 9.0 for sm_110), and an arch newer than any it knows, such as a future `sm_130`, gets the newest known arch below it, whose PTX the driver can JIT forward. Relaxed atomic loads read the slots other threads change (`ld.relaxed.gpu`), and the table and compact-set updates are `atom.cas`. Any IR the emitter does not translate gets an `unsupported_construct` blocker naming the construct.
 
@@ -231,7 +231,7 @@ Whatever keeps a check off its GPU backend is reported the same way, as a list o
 | `kind` | Found by | Example |
 |---|---|---|
 | `device` | the CLI's probe | `WARPSPEC_NO_GPU` set, no NVIDIA driver, no NVRTC where a check compiles with it (and no consent to download it) or one that does not support the arch, an arch older than sm_70 under direct PTX, a `WARPSPEC_NVRTC` that does not load, an unknown `WARPSPEC_CUDA_BACKEND`, no Metal device, a missing cuda-oxide piece; the hint is the install step |
-| `mode` | the CLI | `--continue` with `--gpu`, `--simulate` on cuda-oxide |
+| `mode` | the CLI | `--continue` with `--gpu`, behavior files from GPU walks |
 | `liveness` | the generator, and the CLI on Metal and CUDA | one per PROPERTY the liveness pass checks, at its definition: on Metal and CUDA when the lowering cannot translate the atoms or the cfg has a SYMMETRY, on cuda-oxide always, and for the zero-rustc CPU backend when the CPU lowering cannot translate the atoms; on CUDA also one for the model when NVRTC would build its kernels, and on both GPUs a level whose failures the GPU cannot order |
 | `wide_integer` | the CLI | on Windows, NVRTC's compile step refuses a model holding 128-bit integers with one blocker for the model, which the direct PTX backend runs; every lowering holds 128-bit integers, Metal's as two-word structs ([above](#128-bit-integers-in-msl)) |
 | `unsupported_construct` | the lowering, the direct PTX emitter and the generator | generated code the MSL or CUDA lowering, or IR the PTX emitter, does not translate, named |
@@ -689,7 +689,7 @@ The generator stages each runtime operator as a chain of calls into the checker'
 
 ## Simulation
 
-`warpspec check --simulate` and `--generate` walk random behaviors on the CPU instead of searching every reachable state, as TLC's `-simulate` and `-generate` do, to look for deep bugs in a model too large to search. Each run walks `--num-traces` behaviors (10,000 by default) of at most `--depth` steps after the initial state (100 by default, TLC's `-depth`) on `--threads` workers. `--simulate` and `--generate` refuse `--gpu` as well as the search's sizing flags (`--slots`, `--compact`, `--spill`, `--frontier`, `--trace-limit`), `--continue`, `--dfid`, and `--checkpoint` and `--recover`.
+`warpspec check --simulate` and `--generate` walk random behaviors instead of searching every reachable state, as TLC's `-simulate` and `-generate` do, to look for deep bugs in a model too large to search. Each run walks `--num-traces` behaviors (10,000 by default) of at most `--depth` steps after the initial state (100 by default, TLC's `-depth`) on `--threads` workers. `--simulate` and `--generate` refuse the search's sizing flags (`--slots`, `--compact`, `--spill`, `--frontier`, `--trace-limit`), `--continue`, `--dfid`, and `--checkpoint` and `--recover`.
 
 Every initial state's invariants are checked first, those the CONSTRAINT prunes included, as TLC checks them, so a failing initial state stops the run whatever the seed, and an Init that no state satisfies (after the CONSTRAINT) stops it as an error, as TLC does, instead of passing with no behavior walked. Each behavior then starts from an initial state picked uniformly at random. At each step the walk expands the current state, checks the invariants of every successor (those the CONSTRAINT or ACTION_CONSTRAINT prunes included, with the lowest failing code winning and a pruned one ending the trace), stops on a value outside the encoding, and, when the cfg checks deadlock, stops on a state with no successor the CONSTRAINT keeps (only after checking pruned successors for invariant violations, `cli/tests/specs/SimAllPruned.tla`). In `--simulate` mode the walk picks uniformly among kept successors; in `--generate` mode it draws one candidate at a time as TLC's generator does. When the cfg does not check deadlock, a behavior ends early at a state with no kept successor.
 
@@ -719,7 +719,25 @@ The interpreter reuses storage for lazy functions and filters between simulation
 
 ### Simulating on the GPU
 
-Simulation and generation run on the CPU only. `--gpu --simulate` and `--gpu --generate` stop with a typed refusal and no answer, and the default backend routes `--simulate` and `--generate` directly to the CPU walk dispatcher (`src/dispatch/simulate.rs`).
+`--simulate`, `--generate` and `--replay` run on Metal, on CUDA through direct PTX and on CUDA through NVRTC. The default backend tries the GPU first, as a search does, and `--gpu` requires it. The seed, aril, trace count and depth mean the same on every backend, and so does the answer: the same behaviors, counts, failure and counterexample for a given seed.
+
+`crates/abi/src/walk.rs` owns the draws: each behavior's generator (`Rng::for_trace`), how a step is chosen (`StepRule`) and the order its successors are tried (`visiting_order`). `--simulate` shuffles Next's actions and follows a kept successor of the first action that has one. `--generate` draws among every successor and retries when a constraint prunes the one drawn. The kernels in `crates/cuda/cu/sim.cuh`, `crates/metal/msl/sim.metal` and `crates/ptx/src/sim.rs` implement the same rule and are compiled for the one the run needs.
+
+`crates/gpu/src/sim.rs` walks the behaviors in chunks, in order of their number. A failing walk stops only the walks numbered above it, so the lowest failing behavior and the counts before it do not depend on timing or chunk size, even when a later behavior fails in fewer steps or meets an error or an encoding limit.
+
+The kernels report what they counted and where a behavior failed, not a verdict. `src/device/sim.rs` settles that report on every backend. For a failing behavior it replays the walk's states, expands each with the ordered trace kernels and takes every step again with the same generator. Each state, count, error and failing check must be the one rebuilt; otherwise the run stops with `error.reason: "fault"`, in automatic mode too. The rebuilt behavior becomes a typed walk claim, and the started interpreter verifies it (`ReadyRun::accept_walk`) before it publishes a verdict, trace, count or finalizer result, as it does for a compiled CPU walk.
+
+Walks the GPU cannot answer are declined with a typed blocker before anything is published. `--gpu` then stops with exit 1 and no answer, and automatic selection walks on the CPU from the first behavior:
+
+| Declined | Why |
+|---|---|
+| temporal, initial-state and `[][A]_v` properties, prints, register writes and draws, behavior files, `warpspec tlc -seed` walks that can reach a draw | The interpreter owns these events |
+| `VIEW`, or an initial state a constraint prunes | The kernels start from Init's complete kept vector |
+| a model the GPU compiler refuses, such as one with interned values | As for a search |
+| an error or encoding limit in one of several actions, or anywhere in a `--generate` step | Whether the walk reaches that choice depends on draws the kernels have not made |
+| several copies of one successor, or a failing step with more pruned successors than the kernels keep, under `--generate` | The kernels do not record which was drawn |
+
+An error raised by Next's only action under `--simulate` is reported from the GPU. `tests/device_walks.rs` compares every backend's claims and reports with the CPU's.
 
 ## Exit codes and TLC's command line
 

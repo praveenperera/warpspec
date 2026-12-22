@@ -14,7 +14,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fixtures::{gpu, gpu_probe};
-use warpspec_lir::gpu::{EntryPoint, PrunedCoverage};
+use warpspec_abi::walk::StepRule;
+use warpspec_lir::gpu::{EntryPoint, PrunedCoverage, step_rule_source};
 use warpspec_lir::meta::Pruned;
 use warpspec_lir::{Dialect, ModelMeta};
 
@@ -67,10 +68,26 @@ fn cuda_tu(code: &str, meta: &ModelMeta) -> String {
 /// The translation unit of `d`'s walks (cuda/cu/sim.cuh, or metal/msl/sim.metal's behind the
 /// MSL shim) over the model `src`, built for the host, which walks `traces` behaviors of at
 /// most `depth` steps from `seed`
-fn sim_tu(name: &str, d: Dialect, traces: u64, depth: u64, seed: u64) -> (String, ModelMeta) {
+fn sim_tu(
+    name: &str,
+    d: Dialect,
+    generate: bool,
+    traces: u64,
+    depth: u64,
+    seed: u64,
+) -> (String, ModelMeta) {
     // the walks check the states the CONSTRAINT prunes, as the CPU's do
     let low = gpu(name, d).unwrap_or_else(|e| panic!("{name}: {e}"));
     let meta = low.meta().clone();
+    let slots = &meta.tlc_action_ids;
+    let rule = if generate {
+        StepRule::Successor
+    } else {
+        // every action of these models has a slot, and slots follow the actions
+        let actions = slots.last().expect("a slot") + 1;
+        StepRule::Action { actions }
+    };
+    let rule = step_rule_source(rule, slots, d).expect("a rule the kernels take");
     let words = meta.words as u64;
     let init: Vec<String> = meta.init.iter().map(|w| format!("{w}ull")).collect();
     let pruned = meta
@@ -81,7 +98,7 @@ fn sim_tu(name: &str, d: Dialect, traces: u64, depth: u64, seed: u64) -> (String
     let (head, driver) = match d {
         Dialect::Cuda => (
             format!(
-                "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n#include \"{sim}\"\n",
+                "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n{rule}#include \"{sim}\"\n",
                 prelude = root().join("crates/cuda/cu/prelude.cuh").display(),
                 code = low.code(),
                 sim = root().join("crates/cuda/cu/sim.cuh").display(),
@@ -93,10 +110,10 @@ fn sim_tu(name: &str, d: Dialect, traces: u64, depth: u64, seed: u64) -> (String
             let sim = std::fs::read_to_string(root().join("crates/metal/msl/sim.metal"))
                 .expect("the MSL walks");
             let cut = sim
-                .find("/// The generator of behavior `id`")
+                .find("/// Behavior `id`'s walk at its initial state")
                 .expect("ws_sim_begin in sim.metal");
             (
-                format!("{}{}\n", msl_head(low.code(), &meta), &sim[..cut]),
+                format!("{}{rule}{}\n", msl_head(low.code(), &meta), &sim[..cut]),
                 "msl_sim.h",
             )
         }
@@ -208,7 +225,7 @@ fn line(distinct: u64, generated: u64, depth: u64, stop: &str, code: u64) -> Str
 #[test]
 fn cardinality_fault_stops_before_the_first_successor() {
     for d in [Dialect::Cuda, Dialect::Msl] {
-        let (tu, _) = sim_tu("cardinality_fault", d, 1, 2, 1);
+        let (tu, _) = sim_tu("cardinality_fault", d, false, 1, 2, 1);
         let flags: &[&str] = match d {
             Dialect::Cuda => &[],
             Dialect::Msl => &["-fsigned-char"],
@@ -309,45 +326,38 @@ fn pruned_states_fail_their_checks_on_the_host() {
 #[test]
 fn cuda_simulates_the_cpu_s_behaviors_on_the_host() {
     let sanitize = ["-fsanitize=undefined,address", "-fno-sanitize-recover=all"];
-    let run = |name: &str, traces, depth, seed| {
-        let (tu, meta) = sim_tu(name, Dialect::Cuda, traces, depth, seed);
-        let out =
-            build_run(&format!("{name}.sim"), &tu, &sanitize).unwrap_or_else(|e| panic!("{e}"));
+    let walk = |name: &str, generate, traces, depth, seed| {
+        let (tu, meta) = sim_tu(name, Dialect::Cuda, generate, traces, depth, seed);
+        let out = build_run(&format!("{name}.{generate}.sim"), &tu, &sanitize)
+            .unwrap_or_else(|e| panic!("{e}"));
         let v: serde_json::Value =
             serde_json::from_str(&out).unwrap_or_else(|e| panic!("{out}: {e}"));
         (v, meta)
     };
-    let (v, meta) = run("trace_diehard", 2000, 30, 7);
-    assert_eq!(v["failing"], 141, "{v}");
-    assert_eq!(v["completed"], 141, "{v}");
-    // an invariant failed; the trace has the walk's states and the failing successor
-    assert_eq!(v["err"], 1, "{v}");
-    assert_eq!(v["failing_steps"].as_u64().unwrap() + 2, 27, "{v}");
-    assert_eq!(
-        v["generated"].as_u64().unwrap() + meta.init_generated,
-        25537,
-        "{v}"
-    );
+    let run = |name: &str, traces, depth, seed| walk(name, false, traces, depth, seed);
+    // the lowest failing behavior and the states the CPU counts up to it, under each mode
+    for (generate, behavior, states) in [(false, 265, 7976), (true, 230, 6909)] {
+        let (v, meta) = walk("trace_diehard", generate, 2000, 30, 7);
+        assert_eq!(v["failing"], behavior, "{v}");
+        assert_eq!(v["completed"], behavior, "{v}");
+        assert_eq!(v["err"], 1, "{v}");
+        assert_eq!(
+            v["generated"].as_u64().unwrap() + meta.init_generated,
+            states,
+            "{v}"
+        );
 
-    let (v, meta) = run("ewd998_n3", 500, 100, 1);
-    assert_eq!(v["failing"], serde_json::Value::Null, "{v}");
-    assert_eq!(
-        (
-            v["completed"].as_u64(),
-            v["steps"].as_u64(),
-            v["max_depth"].as_u64()
-        ),
-        (Some(500), Some(23548), Some(100)),
-        "{v}"
-    );
-    assert_eq!(
-        v["generated"].as_u64().unwrap() + meta.init_generated,
-        146148,
-        "{v}"
-    );
+        let (v, _) = walk("trace_diehard", generate, 200, 30, 7);
+        assert_eq!(v["failing"], serde_json::Value::Null, "{v}");
+        assert_eq!(
+            ["completed", "steps", "max_depth", "generated"].map(|k| v[k].as_u64()),
+            [200, 6000, 30, 6000].map(Some),
+            "{v}"
+        );
+    }
 
     // a deadlock (16) and an overflow computing a successor (4)
-    assert_eq!(run("trace_deadlock", 50, 100, 1).0["err"], 16);
+    assert_eq!(run("trace_widedead", 50, 100, 1).0["err"], 16);
     assert_eq!(run("trace_overflow", 50, 100, 3).0["err"], 4);
     let (v, _) = run("trace_initinv", 10, 10, 1);
     assert!(v["init_failure"].is_u64(), "{v}");
@@ -383,7 +393,7 @@ fn cuda_simulates_the_cpu_s_behaviors_on_the_host() {
 #[test]
 fn simulation_stops_on_a_pruned_branch_s_first_copy_on_the_host() {
     for d in [Dialect::Cuda, Dialect::Msl] {
-        let (tu, meta) = sim_tu("sim_pruned_copies", d, 1, 2, 1);
+        let (tu, meta) = sim_tu("sim_pruned_copies", d, false, 1, 2, 1);
         let flags: &[&str] = match d {
             Dialect::Cuda => &[],
             Dialect::Msl => &["-fsigned-char"],
@@ -409,8 +419,8 @@ fn simulation_stops_on_a_pruned_branch_s_first_copy_on_the_host() {
     }
     for (name, traces, depth, seed) in [("trace_diehard", 2000, 30, 7), ("trace_pruned", 50, 10, 7)]
     {
-        let walk = |d| {
-            let (tu, _) = sim_tu(name, d, traces, depth, seed);
+        let walk = |d, generate| {
+            let (tu, _) = sim_tu(name, d, generate, traces, depth, seed);
             let flags: &[&str] = if d == Dialect::Msl {
                 &["-fsigned-char"]
             } else {
@@ -418,7 +428,13 @@ fn simulation_stops_on_a_pruned_branch_s_first_copy_on_the_host() {
             };
             build_run(&format!("{name}.{d:?}.sim"), &tu, flags).unwrap_or_else(|e| panic!("{e}"))
         };
-        assert_eq!(walk(Dialect::Cuda), walk(Dialect::Msl), "{name}");
+        for generate in [false, true] {
+            assert_eq!(
+                walk(Dialect::Cuda, generate),
+                walk(Dialect::Msl, generate),
+                "{name} {generate}"
+            );
+        }
     }
 }
 

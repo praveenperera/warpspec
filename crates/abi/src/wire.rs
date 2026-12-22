@@ -2821,6 +2821,18 @@ pub mod claim {
         SafetyTemporal { path: Path, property: Check },
     }
 
+    impl WalkEnd {
+        /// A walk that failed after `path`, `attempts` being the steps it tried from the last
+        /// state in order, the failing one last where it was generated
+        pub fn failure(path: Path, attempts: Vec<Step>, failure: ExpansionFault) -> Self {
+            Self::Failure {
+                path,
+                successors: attempts,
+                failure,
+            }
+        }
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Record {
