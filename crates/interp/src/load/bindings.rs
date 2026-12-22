@@ -112,6 +112,9 @@ impl<'a> Bindings<'a> {
             ),
             internal: HashMap::new(),
         };
+        for name in &self.cfg_names {
+            sites.refs.require_bound(name);
+        }
         for (i, (d, (owner, _))) in loader.defs.iter().zip(&loader.origins).enumerate() {
             let source = loader
                 .replaced_defs
@@ -137,9 +140,6 @@ impl<'a> Bindings<'a> {
             for a in &m.assumes {
                 sites.visit(&m.name, &a.expr)?;
             }
-        }
-        for name in &self.cfg_names {
-            sites.refs.require_bound(name);
         }
         Ok(sites.refs)
     }
@@ -262,7 +262,7 @@ impl<'a> Sites<'a> {
             .map_or(base, |(_, n)| n.as_str());
         [name, original, base, renamed]
             .into_iter()
-            .any(|n| self.bindings.affects(n))
+            .any(|n| self.refs.requires_bound(n))
     }
 
     /// Records the occurrence `name` written in module `owner`, of a spelling the cfg binds

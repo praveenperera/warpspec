@@ -520,8 +520,12 @@ fn execute(
             DeclineReason::ResourceLimit { stop, .. } if !policy.permits_fallback() => {
                 return Err(Stop::Limit(stop.to_string()));
             }
-            d @ DeclineReason::UnsupportedEffect { .. } if !policy.permits_fallback() => {
-                let (run, exit) = ready.initial_before_refusal(d.to_string())?;
+            d @ (DeclineReason::UnsupportedEffect { .. }
+            | DeclineReason::UnsupportedFeature { .. })
+                if (!policy.permits_fallback() || plan.interpreter(None).is_err())
+                    && ready.checks_initial_registers() =>
+            {
+                let (run, exit) = ready.initial_only(d.to_string())?;
                 output.start(Path::Interpreter);
                 return Ok(report::Completion::finished(run.finish(exit)?));
             }

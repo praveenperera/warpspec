@@ -2875,3 +2875,117 @@ Next == \/ x < 3 /\ x' = x + 1 /\ PrintT(<<"p",x>>)
         assert_eq!(events(std::str::from_utf8(&auto.stdout).unwrap()), expected);
     }
 }
+
+#[test]
+fn zero_state_success_keeps_startup_prints_and_closing_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body, cfg, prints) in [
+        ("AssumeOnly", r#"ASSUME PrintT("ass")"#, "", 1),
+        ("ConstantOnly", "D == TRUE", "INVARIANT D", 0),
+    ] {
+        let spec = dir.path().join(name);
+        fs::write(
+            spec.with_extension("tla"),
+            format!("---- MODULE {name} ----\nEXTENDS Naturals, TLC\n{body}\n===="),
+        )
+        .unwrap();
+        fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        let arg = spec.to_str().unwrap();
+        let tool = compare(&[arg], 0);
+        assert!(events(&tool).ends_with(&[
+            "2189:0", "2190:0", "2193:0", "2200:0", "2199:0", "2194:0", "2186:0"
+        ]));
+        let plain = run(&["tlc", arg]);
+        assert!(plain.status.success());
+        for text in [tool, String::from_utf8(plain.stdout).unwrap()] {
+            assert_eq!(text.lines().filter(|l| *l == "\"ass\"").count(), prints);
+            assert!(text.lines().any(
+                |l| l == "0 states generated, 0 distinct states found, 0 states left on queue."
+            ));
+            assert!(text.contains("The depth of the complete state graph search is 0."));
+        }
+    }
+}
+
+#[test]
+fn cfg_prints_run_at_startup_and_at_each_direct_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("PrintBody");
+    for (field, next, exit, prints) in [
+        ("POSTCONDITION D", "3 - x", 0, 2),
+        ("INVARIANT D", "3 - x", 0, 3),
+        ("ALIAS D INVARIANT Safe", "x + 1", 12, 7),
+    ] {
+        fs::write(
+            spec.with_extension("tla"),
+            format!(
+                r#"---- MODULE PrintBody ----
+EXTENDS Naturals, TLC
+CONSTANT C
+VARIABLE x
+D == PrintT("post")
+Init == x = 1
+Next == x' = {next}
+Safe == x < 3
+===="#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            spec.with_extension("cfg"),
+            format!("INIT Init NEXT Next CONSTANT C <- D {field}"),
+        )
+        .unwrap();
+        let text = compare(&[spec.to_str().unwrap()], exit);
+        assert_eq!(
+            text.lines().filter(|l| *l == "\"post\"").count(),
+            prints,
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn initial_register_violation_precedes_compiler_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("InitialRead.tla");
+    fs::write(
+        &spec,
+        r#"---- MODULE InitialRead ----
+EXTENDS Naturals, TLC, TLCExt
+CONSTANT C
+VARIABLE x
+D == TLCGetOrDefault(1, TRUE)
+ASSUME TLCSet(1, FALSE)
+Init == x = 1
+Next == x' = 3 - x
+===="#,
+    )
+    .unwrap();
+    fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init NEXT Next CONSTANT C <- D INVARIANT D",
+    )
+    .unwrap();
+    let spill = dir.path().join("spill");
+    for flags in [
+        &["--cpu-backend", "jit"][..],
+        &["--cpu-backend", "rustc"],
+        &["--compact", "64"],
+        &["--spill", spill.to_str().unwrap()],
+    ] {
+        let out = command()
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .args(["check", "--json", "--cpu"])
+            .args(flags)
+            .arg(&spec)
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(12), "{flags:?}: {report}");
+        assert_eq!(report["violation"]["property"], "D");
+        assert_eq!(report["trace"].as_array().unwrap().len(), 1);
+        assert_eq!(report["trace"][0]["vars"]["x"], 1);
+        assert!(report["stats"].is_null());
+    }
+}

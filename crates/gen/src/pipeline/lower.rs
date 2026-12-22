@@ -204,7 +204,7 @@ fn prepare_layout(
 ) -> Result<Prepared, LowerError> {
     let input = core.layout().input();
     let program = core.program();
-    if (layout.has_symmetry || input.plan.symmetry.is_some())
+    if (layout.has_symmetry || !input.permutations.is_empty())
         && !(layout.has_symmetry
             && input.plan.view.is_none()
             && layout.view.is_none()

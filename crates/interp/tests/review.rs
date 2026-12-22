@@ -4402,3 +4402,138 @@ fn ordered_startup_keeps_distinct_declarations_and_body_bindings() {
         (1, 2)
     );
 }
+
+#[test]
+fn cfg_entries_evaluate_bodies_but_nested_references_read_startup_values() {
+    let model = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, TLCExt
+CONSTANT C
+VARIABLE x
+D == TLCGetOrDefault(1, TRUE)
+ASSUME TLCSet(1, FALSE)
+Init == x = 1
+Next == x' = 3 - x
+Inv == x > 0 /\ D
+Safe == x < 4
+===="#;
+    let run = |text: &str, field: &str| {
+        run_text(
+            "cfg_body",
+            text,
+            &format!("INIT Init NEXT Next CONSTANT C <- D {field}"),
+            &Options::default(),
+        )
+    };
+    let initial = run(model, "INVARIANT D").unwrap();
+    assert_eq!(trace_xs(&initial), [json!(1)]);
+    assert_eq!(violated(Ok(initial)), "D");
+    assert_eq!(counts(run(model, "INVARIANT Inv")), (2, 3));
+    let post = model
+        .replace("1, TRUE", "1, FALSE")
+        .replace("TLCSet(1, FALSE)", "TLCSet(1, TRUE)");
+    let r = run(&post, "POSTCONDITION D").unwrap();
+    let warpspec_interp::Postconditions::Ran { outcomes } =
+        &r.finalized.as_ref().unwrap().postconditions
+    else {
+        panic!("missing postcondition")
+    };
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
+    assert_eq!(counts(Ok(r)), (2, 3));
+
+    let step = model
+        .replace("3 - x", r"(x % 9) + 1 /\ TLCSet(1, x)")
+        .replace("1, FALSE", "1, 1")
+        .replace("1, TRUE", "1, 0");
+    let constraint = step.replace(
+        "D == TLCGetOrDefault(1, 0)",
+        "D == TLCGetOrDefault(1, 0) < 4",
+    );
+    for field in ["CONSTRAINT D", "ACTION_CONSTRAINT D"] {
+        assert_eq!(counts(run(&constraint, field)), (4, 5));
+    }
+    let alias = step.replace(
+        "D == TLCGetOrDefault(1, 0)",
+        "D == [y |-> TLCGetOrDefault(1, 0)]",
+    );
+    let r = run(&alias, "INVARIANT Safe ALIAS D").unwrap();
+    assert_eq!((r.stats.generated, r.stats.distinct), (4, 4));
+    let rows = &r.finalized.as_ref().unwrap().alias.as_ref().unwrap().rows;
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.shown.text.as_str())
+            .collect::<Vec<_>>(),
+        ["y = 1", "y = 1", "y = 2", "y = 3"]
+    );
+    assert_eq!(violated(Ok(r)), "Safe");
+}
+
+#[test]
+fn singleton_symmetry_requires_a_function_but_no_model_value_permutation() {
+    let run = |sy: &str, prop: &str| {
+        run_text(
+            "one_function",
+            &format!(
+                r#"---- MODULE M ----
+EXTENDS TLC
+CONSTANTS a, b, Proc
+VARIABLE x
+Sy == {sy}
+Init == x \in {{1,2}}
+Next == UNCHANGED x
+Prop == []<>(x \in {{1,2}})
+===="#
+            ),
+            &format!("INIT Init NEXT Next SYMMETRY Sy CONSTANTS a = a b = b Proc = {{1}} {prop}"),
+            &Options::default(),
+        )
+    };
+    for sy in [
+        "Permutations(Proc)",
+        r#"Permutations({"p"})"#,
+        r"{[i \in {a} |-> 1]}",
+        r"{[i \in {a} |-> b]}",
+        "{[a |-> 1]}",
+        "{[a |-> b]}",
+    ] {
+        for prop in ["", "PROPERTY Prop"] {
+            assert_eq!(counts(run(sy, prop)), (2, 4), "{sy} {prop}");
+        }
+    }
+    for sy in ["{3}", "Permutations({1,2})"] {
+        assert!(matches!(run(sy, ""), Err(Stop::Unsupported(_))), "{sy}");
+    }
+}
+
+#[test]
+fn instance_override_leaves_other_declarations_with_the_same_name_alone() {
+    for (extends, sibling, other, expected) in [
+        ("", "Foo == 5", "Foo", 5),
+        ("", "J == INSTANCE M", "J!Foo", 1),
+        ("", "J == INSTANCE N", "J!Foo", 1),
+        ("EXTENDS M", "", "Foo", 1),
+    ] {
+        let text = format!(
+            r#"---- MODULE S ----
+{extends}
+VARIABLE x
+I == INSTANCE M
+{sibling}
+Init == x \in {{I!Foo, {other}}}
+Next == UNCHANGED x
+Bound == x \in {{2, {expected}}} /\ I!Foo = 2 /\ {other} = {expected}
+===="#
+        );
+        let r = run_inline(
+            "qualified-override",
+            "S",
+            &text,
+            "INIT Init NEXT Next CONSTANT I!Foo = 2 INVARIANT Bound",
+            &[
+                ("M", "---- MODULE M ----\nFoo == 1\n===="),
+                ("N", "---- MODULE N ----\nFoo == 1\n===="),
+            ],
+        );
+        assert_eq!(counts(r), (2, 4));
+    }
+}

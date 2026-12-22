@@ -786,25 +786,17 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.complete(SearchInput::InitialOnly(why))
     }
 
-    /// Check initial states whose invariants depend on Init's register writes in order
-    /// before refusing a compiled search. No successor runs on this path
-    pub fn initial_before_refusal(
-        self,
-        why: String,
-    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+    /// Whether initial invariants can read registers written by startup or Init
+    pub fn checks_initial_registers(&self) -> bool {
         use crate::uses::Uses;
         let started = &self.phase.started;
         let uses = &self.prog.uses;
-        if !uses.expr(started.init).any_of(Uses::WRITES_REGISTERS)
-            || !started
+        (!self.m.regs.borrow().is_empty() || uses.expr(started.init).any_of(Uses::WRITES_REGISTERS))
+            && started
                 .props
                 .invariants
                 .iter()
                 .any(|p| uses.scoped(p.expr, &p.env).any_of(Uses::READS_REGISTERS))
-        {
-            return Err(after_startup(&self.m, Stop::Unsupported(why)));
-        }
-        self.complete(SearchInput::InitialOnly(why))
     }
 
     fn complete(

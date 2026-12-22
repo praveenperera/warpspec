@@ -182,6 +182,11 @@ impl References {
         self.required.insert(unqualified(name).to_owned());
     }
 
+    /// Whether all occurrences with this terminal name need an explicit binding
+    pub fn requires_bound(&self, name: &str) -> bool {
+        self.required.contains(unqualified(name))
+    }
+
     /// Bind the occurrence `name`
     pub fn bind(&mut self, name: &Name, bound: SiteBinding) -> Result<(), ReferenceError> {
         self.record(name, Reference::Bound(bound))
@@ -228,7 +233,7 @@ impl References {
         if let Some(why) = local_only {
             return Err(why.clone());
         }
-        if self.required.contains(unqualified(name)) {
+        if self.requires_bound(name) {
             return Err(ReferenceError::UnboundOverride {
                 name: name.to_owned(),
             });

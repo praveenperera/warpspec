@@ -31,7 +31,7 @@ pub(crate) struct Conjunct {
     pub early: Option<Vec<VarId>>,
 }
 
-/// Where a conjunct's expression is: the call of the `j`th CONSTRAINT, or conjunct `k` of
+/// Where a conjunct's expression is: the whole `j`th CONSTRAINT, or conjunct `k` of
 /// the conjunction that is a CONSTRAINT's whole body, which evaluating the call evaluates in
 /// turn with no frame
 #[derive(Clone, Copy)]
@@ -288,37 +288,33 @@ fn op_reads(ops: &[OpDef]) -> Vec<Reads> {
     }
 }
 
-/// The cfg's CONSTRAINTs `constraints` (each a call of a definition, plus any `_Possible!_Track`
-/// calls appended for `_POSSIBLE`), split into their conjuncts in TLC's order, each marked with
-/// what it reads when it may be asked early
+/// Split constraint calls into conjuncts where possible and mark what each reads
 pub(crate) fn conjuncts(ops: &[OpDef], constraints: &[Expr]) -> Vec<Conjunct> {
     let all = op_reads(ops);
     let mut out = Vec::new();
+    let early = |e: &Expr| {
+        let r = reads(e, &all);
+        r.vars.filter(|_| r.pure).map(|v| v.into_iter().collect())
+    };
     for (j, c) in constraints.iter().enumerate() {
-        let ExprKind::Call(id, args) = &c.kind else {
-            unreachable!("a CONSTRAINT is a call of the definition the cfg names")
-        };
-        let op = &ops[id.index()];
-        let early = |e: &Expr| {
-            let r = reads(e, &all);
-            r.vars.filter(|_| r.pure).map(|v| v.into_iter().collect())
-        };
-        match &op.body.kind {
-            // a kept definition is computed once, so it is asked whole; `_Track` calls pass arguments
-            ExprKind::And(xs)
-                if !op.startup.keeps_value() && op.params.is_empty() && args.is_empty() =>
-            {
-                for (k, x) in xs.iter().enumerate() {
-                    out.push(Conjunct {
-                        at: ConjunctAt::Part(*id, k),
-                        early: early(x),
-                    });
-                }
+        if let ExprKind::Call(id, args) = &c.kind
+            && args.is_empty()
+            && let op = &ops[id.index()]
+            && !op.startup.keeps_value()
+            && op.params.is_empty()
+            && let ExprKind::And(xs) = &op.body.kind
+        {
+            for (k, x) in xs.iter().enumerate() {
+                out.push(Conjunct {
+                    at: ConjunctAt::Part(*id, k),
+                    early: early(x),
+                });
             }
-            _ => out.push(Conjunct {
+        } else {
+            out.push(Conjunct {
                 at: ConjunctAt::Whole(j),
                 early: early(c),
-            }),
+            });
         }
     }
     out

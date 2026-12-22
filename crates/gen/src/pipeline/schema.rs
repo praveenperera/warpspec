@@ -204,7 +204,7 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
     let plan = LayoutPlan {
         schema,
         view,
-        has_symmetry: plan.symmetry.is_some(),
+        has_symmetry: !input.permutations.is_empty(),
         has_constraints,
         has_action_constraints,
         has_pruned_checks: has_constraints || has_action_constraints,

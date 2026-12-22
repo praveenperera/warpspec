@@ -10,7 +10,7 @@ use warpspec_abi::wire::claim::{ArtifactId, StartupId};
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
 use crate::hir::{Expr, ExprId, LetGroup};
-use crate::plan::{CheckPlan, ResolvedProgram};
+use crate::plan::{CheckPlan, ResolvedProgram, StartupStep};
 
 /// A register's key as it crosses from startup to a worker or compiler, its name apart from
 /// any interner
@@ -219,14 +219,20 @@ impl<'s> CompilerInput<'s> {
     /// Names of the cfg's state and action constraints in plan order, `None` for any
     /// synthetic constraint that does not name a single operator
     pub fn constraint_names(&self) -> (Vec<Option<&str>>, Vec<Option<&str>>) {
-        let name = |expr: &Expr| match expr.kind {
-            crate::hir::ExprKind::Call(id, _) => self.program.ops.get(id).map(|o| o.name.as_str()),
-            _ => None,
-        };
-        (
-            self.plan.constraints.iter().map(name).collect(),
-            self.plan.action_constraints.iter().map(name).collect(),
-        )
+        // a written body can itself be a call to a different definition. The cfg
+        // supplies the names; generated tracking predicates follow the named ones
+        let mut state = Vec::new();
+        let mut action = Vec::new();
+        for step in &self.plan.startup.steps {
+            match step {
+                StartupStep::Constraint(r) => state.push(Some(r.name.as_str())),
+                StartupStep::ActionConstraint(r) => action.push(Some(r.name.as_str())),
+                _ => {}
+            }
+        }
+        state.resize(self.plan.constraints.len(), None);
+        action.resize(self.plan.action_constraints.len(), None);
+        (state, action)
     }
 }
 

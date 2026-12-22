@@ -3905,6 +3905,17 @@ impl<'p> Machine<'p> {
         Ok(sets)
     }
 
+    /// Evaluate a cfg finalizer without reading its own startup value
+    pub(crate) fn call_written_global(&self, id: OpId, args: &'p [Expr], cx: &Ctx) -> R<Value> {
+        let op = &self.prog.hir.ops[id];
+        if op.startup.keeps_value() {
+            check_arity(op, args)?;
+            self.eval(&op.body, &None, cx)
+        } else {
+            self.call_global(id, args, &None, cx)
+        }
+    }
+
     pub(crate) fn call_global(
         &self,
         id: OpId,

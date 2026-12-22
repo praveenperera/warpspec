@@ -569,7 +569,7 @@ impl Finalizers {
                 held,
             };
             let context = Context::Postcondition(last.clone());
-            let r = m.in_context(context, || m.call_global(op, args, &None, &Ctx::CONSTANT));
+            let r = m.in_context(context, || m.call_written_global(op, args, &Ctx::CONSTANT));
             let held = match r {
                 Ok(Value::Bool(true)) => {
                     out.push(outcome(PostconditionHeld::True));
@@ -717,7 +717,7 @@ fn alias_on(
     };
     let (r, lookup_raised) = m.with_levels(level, Some(successor), || {
         m.in_context(Context::Alias(frame), || {
-            let r = m.call_global(op, &[], &None, &cx);
+            let r = m.call_written_global(op, &[], &cx);
             let raised = matches!(&*m.context(), Context::Alias(f) if f.lookup_raised.get());
             (r, raised)
         })

@@ -45,7 +45,7 @@ use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use crate::{DiagnosticStack, EvaluationDiagnostic, ShownState, SpecLoc};
-use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::hir::Expr;
 use warpspec_value::TlcException;
 
 pub use crate::memory::MemoryLimit;
@@ -169,10 +169,7 @@ impl CheckError {
     }
 
     fn predicate(prog: &Program, expr: &Expr, fallback: &str) -> Self {
-        let location = match &expr.kind {
-            ExprKind::Call(id, _) => prog.check_locations.get(id),
-            _ => None,
-        };
+        let location = prog.check_locations.get(&expr.id());
         Self::non_boolean(location.map_or(fallback, String::as_str))
     }
 
@@ -3417,6 +3414,9 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<At
         let graph = p
             .graph(m.budget())?
             .ok_or_else(|| Fault::unsupported("a SYMMETRY whose members are not functions"))?;
+        if members.len() < 2 {
+            return Ok(Vec::new());
+        }
         for (k, v) in graph.iter() {
             match (k, v) {
                 (Value::Model(a), Value::Model(_)) => {
@@ -3445,7 +3445,7 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<At
         }
         out.push(map);
     }
-    if out.len() < 2 {
+    if out.is_empty() {
         return Ok(Vec::new());
     }
     group(out, &|| m.past_deadline())

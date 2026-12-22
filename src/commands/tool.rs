@@ -507,7 +507,14 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
         let report = match a {
             Answer::Settled(r) => {
                 out.startup = StartupPrints::split(&r.prints, &r.messages);
-                out.header(verdict, &resolved.message, states.0.first(), None, None)?;
+                if let Some(stats) = &resolved.stats {
+                    out.emit(2189, 0, "Computing initial states...");
+                    out.events.push(Event::Init(InitCount::default()));
+                    out.completed();
+                    out.events.push(Event::Summary(stats));
+                } else {
+                    out.header(verdict, &resolved.message, states.0.first(), None, None)?;
+                }
                 return Ok(out);
             }
             Answer::Finished(r) => &r.report,
@@ -641,11 +648,7 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
             out.events.push(Event::LiveDone);
         }
         if resolved.code == 0 {
-            out.emit(
-                2193,
-                0,
-                "Model checking completed. No error has been found.",
-            );
+            out.completed();
         }
         out.stack(
             verdict,
@@ -677,6 +680,14 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
 }
 
 impl<'a> PreparedTranscript<'a> {
+    fn completed(&mut self) {
+        self.emit(
+            2193,
+            0,
+            "Model checking completed. No error has been found.",
+        );
+    }
+
     fn emit(&mut self, id: u16, class: u8, text: impl Display) {
         self.events.push(Event::Frame(id, class, text.to_string()));
     }

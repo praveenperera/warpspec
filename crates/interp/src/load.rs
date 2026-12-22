@@ -320,7 +320,7 @@ pub struct FrozenProgram {
     /// `PropPart::Opaque`, keyed by the node's [`ExprId`]
     pub(crate) prop_locs: HashMap<ExprId, String>,
     /// Bodies of named predicates, as SANY identifies a non-Boolean result
-    pub(crate) check_locations: HashMap<OpId, String>,
+    pub(crate) check_locations: HashMap<ExprId, String>,
     /// Where each POSTCONDITION's definition is written, in the cfg's order, as TLC names it in
     /// its errors; none where the cfg names no definition
     pub(crate) postcondition_locations: Vec<Option<String>>,
@@ -3099,7 +3099,24 @@ impl<'a> Loader<'a> {
             level: self.original_level(n.as_str(), op),
             op,
         };
-        let call = |id| Expr::new(ExprKind::Call(id, Vec::new()));
+        let body_location = |id: OpId| {
+            let (m, n) = self.origins.get(id.index())?;
+            lower::body_location(self.parsed.get(m)?, n)
+        };
+        let mut check_locations = HashMap::new();
+        // TLC selects the body, not a reference to the value installed at startup.
+        // keep ordinary calls for non-folded definitions, including recursive domains
+        let mut written = |id: OpId| -> L<Expr> {
+            let expr = if ops[id.index()].startup.keeps_value() {
+                top(&self.defs[id.index()].body)?
+            } else {
+                Expr::new(ExprKind::Call(id, Vec::new()))
+            };
+            if let Some(at) = body_location(id) {
+                check_locations.insert(expr.id(), at);
+            }
+            Ok(expr)
+        };
         // TLC's lookup of a field's name in its root table, as `processConfig` refuses it
         let read_field = |field: CfgField, n: &cfg::Name| -> L<OpId> {
             let word = field.word();
@@ -3146,10 +3163,12 @@ impl<'a> Loader<'a> {
                     .push(StartupStep::ConstantInvariant(n.name.clone()));
                 continue;
             };
-            fields
-                .invariants
-                .push(StartupStep::Invariant(reference(n, id)));
-            invariants.push((n.name.clone(), call(id)));
+            if let Some(expr) = schedule(&mut fields.invariants, written(id)) {
+                fields
+                    .invariants
+                    .push(StartupStep::Invariant(reference(n, id)));
+                invariants.push((n.name.clone(), expr));
+            }
         }
         let mut spec_checks = Vec::new();
         let mut init_sources = Vec::new();
@@ -3258,7 +3277,7 @@ impl<'a> Loader<'a> {
                     ))));
                 init_sources.extend(self.init_source(&self.defs[id.index()].body));
                 spec_init_names = Some(vec![n.name.clone()]);
-                Some(call(id))
+                schedule(&mut fields.behavior, written(id))
             });
             let next = cfg.next.as_ref().and_then(|n| {
                 let id = schedule(&mut fields.behavior, read_field(CfgField::Next, n))?;
@@ -3268,7 +3287,9 @@ impl<'a> Loader<'a> {
                         n, id,
                     ))));
                 spec_next_name = Some(n.name.clone());
-                Some(call(id))
+                // the action splitter needs the declaration to name its actions and
+                // indexes its written body directly, without evaluating this call
+                Some(Expr::new(ExprKind::Call(id, Vec::new())))
             });
             if cfg.init.is_none() && cfg.next.is_none() {
                 fields
@@ -3469,7 +3490,9 @@ impl<'a> Loader<'a> {
                         field.cfg_word()
                     ))));
                 }
-                exprs.push(call(id));
+                if let Some(expr) = schedule(steps, written(id)) {
+                    exprs.push(expr);
+                }
             }
         }
         if let Some(n) = &cfg.rl_reward
@@ -3546,7 +3569,7 @@ impl<'a> Loader<'a> {
                         "the VIEW {n}, which is not a state predicate"
                     ))));
             }
-            Some(call(id))
+            schedule(&mut fields.view, written(id))
         });
         let view_projection = view
             .as_ref()
@@ -3564,7 +3587,7 @@ impl<'a> Loader<'a> {
             fields
                 .symmetry
                 .push(StartupStep::Symmetry(reference(n, id)));
-            Some(call(id))
+            schedule(&mut fields.symmetry, written(id))
         });
         // TLC does not reject an undefined or constant ALIAS when reading the cfg: if no
         // counterexample trace is printed the check passes, and when a trace is printed TLC
@@ -3584,20 +3607,6 @@ impl<'a> Loader<'a> {
         } else {
             resolved_postconditions
         };
-        let body_location = |id: OpId| {
-            let (m, n) = self.origins.get(id.index())?;
-            lower::body_location(self.parsed.get(m)?, n)
-        };
-        let check_locations = invariants
-            .iter()
-            .map(|(_, e)| e)
-            .chain(&constraints)
-            .chain(&action_constraints)
-            .filter_map(|e| match e.kind {
-                ExprKind::Call(id, _) => Some((id, body_location(id)?)),
-                _ => None,
-            })
-            .collect();
         let postcondition_locations = postconditions
             .iter()
             .map(|c| body_location(c.op()?))
