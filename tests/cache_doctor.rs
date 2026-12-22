@@ -44,7 +44,14 @@ fn detects_corrupt_images_and_blank_directories() {
             assert!(root.join("xdg/warpspec/v1/code").is_dir());
         }
     }
-    assert!(!dir.path().join("   ").exists());
+    // Windows strips trailing spaces from a looked up path, so read the names instead
+    let blank = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .find(|name| name.to_str().is_some_and(|name| name.trim().is_empty()));
+    assert_eq!(blank, None);
+    // there it would resolve to the root itself
+    assert!(!root.join("v1").exists());
     let doctor = || run(&["doctor", "--json"], "cache");
     let ok = doctor();
     assert_eq!(ok.status.code(), Some(0), "{ok:?}");
@@ -91,7 +98,7 @@ fn foreign_target_is_skipped_without_modifying_the_image() {
     };
     let generated = run(&["gen", "M.tla", "M.cfg", "model.rs", "--target", "wscode"]);
     assert_eq!(generated.status.code(), Some(0), "{generated:?}");
-    let path = fs::read_dir(root.join("v1/code"))
+    let path = fs::read_dir(root.join("v1").join("code"))
         .unwrap()
         .next()
         .unwrap()

@@ -1163,6 +1163,9 @@ pub struct Meta {
     /// fingerprint can stand for several states
     #[serde(default)]
     pub view: bool,
+    /// Rows a VIEW search must replay without consulting the fingerprint table
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     /// The first error after the initial states already generated
     pub init_stop: Option<InitStop>,
     /// Whether `invariants_hold` fails with one code only (the generated model's

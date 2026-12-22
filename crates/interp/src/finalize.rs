@@ -313,7 +313,7 @@ mod fold {
 
     use super::FoldOutcome;
     use crate::error::{Fault, R};
-    use crate::eval::{Ctx, Machine};
+    use crate::eval::Machine;
 
     /// Proof that TLC's startup replaced a definition by the value it folded to, which only
     /// a fold that succeeded gives. No caller makes one, so no name is refused as a constant
@@ -396,17 +396,10 @@ mod fold {
         if !m.prog.hir.ops[id].startup.keeps_value() {
             return Ok(FoldOutcome::NotConstantLevel);
         }
-        if m.prog.plan.startup.is_eager(id) {
-            return Ok(match m.prog.cache(id).memo.borrow().is_some() {
-                true => FoldOutcome::Folded,
-                false => FoldOutcome::FoldFailed,
-            });
-        }
-        match m.call_global(id, &[], &None, &Ctx::CONSTANT) {
-            Ok(_) => Ok(FoldOutcome::Folded),
-            Err(f) if f.is_refusal() => Err(f),
-            Err(_) => Ok(FoldOutcome::FoldFailed),
-        }
+        Ok(match m.folded(id)? {
+            Some(_) => FoldOutcome::Folded,
+            None => FoldOutcome::FoldFailed,
+        })
     }
 }
 

@@ -70,9 +70,16 @@ pub struct Lowering<'m> {
 /// The VIEW's block and the packed key its value is stored in
 pub struct ViewKey<'m> {
     pub body: &'m Block,
+    /// Absent if no kept state yields a value
+    pub shape: Option<ViewShape<'m>>,
+}
+
+/// Register and storage forms of a successful projection
+pub struct ViewShape<'m> {
+    /// Exhaustive canonical values for a projection containing arena handles
+    pub alternatives: Option<&'m [CanonValue]>,
     pub field: Field,
     pub rep: Rep,
-    pub words: u64,
 }
 
 impl Lowering<'_> {
@@ -133,6 +140,8 @@ pub enum Role {
     Build,
     /// `fault`: a stop answers its fault code
     Fault,
+    /// The projection check on a kept initial state, before the runner owns an arena
+    InitialView,
     /// Invariant `code` of `invariants_hold`: a failing check answers its error code
     Invariant(u32),
     /// The VIEW key a fingerprint hashes: no check can fail there, as every state fingerprinted
@@ -624,7 +633,9 @@ impl<'m> Ctx<'m> {
                 })?;
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
             }
-            Role::Invariant(_) | Role::Fingerprint => bug("a successor outside a slot walk"),
+            Role::InitialView | Role::Invariant(_) | Role::Fingerprint => {
+                bug("a successor outside a slot walk")
+            }
         }
     }
 
@@ -651,13 +662,15 @@ impl<'m> Ctx<'m> {
             // the host reads an incomplete successor from its site, as an encoding check
             // whose error is TLC's
             Role::Fault => Ok(b.ret(StagedVal::u32(warpspec_abi::FAULT_OVERFLOW))?),
-            Role::Invariant(_) | Role::Fingerprint => bug("a successor outside a slot walk"),
+            Role::InitialView | Role::Invariant(_) | Role::Fingerprint => {
+                bug("a successor outside a slot walk")
+            }
         }
     }
 
     /// The VIEW's checks on the successor, and that its value fits the key
     fn view_checks(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        let (Some(view), Some(t)) = (&self.l.view, &self.t) else {
+        let (Some(_), Some(t)) = (&self.l.view, &self.t) else {
             return Ok(());
         };
         let mut cx = self.clone();
@@ -665,12 +678,30 @@ impl<'m> Ctx<'m> {
         cx.generated = true;
         cx.temps.clear();
         cx.reads.clear();
-        let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
-            let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
-            cx.guard_fail(b, ok, None)
+        carry(|k| b.block(|b| k.hold(cx.view_fault(b))))
+    }
+
+    /// The structural fingerprint of the projected value, never the concrete row
+    pub fn view_hash(&mut self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
+        let Some(view) = &self.l.view else {
+            return bug("missing VIEW projection");
         };
-        carry(|k| b.block(|b| k.hold(cx.block_then(b, view.body, &fits))))
+        self.block_then(b, view.body, &|cx, b, v| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
+            let x = cx.operand(v, &view.rep)?;
+            let h = match view.alternatives {
+                Some(values) => {
+                    let out = b.let_val("content_hash", u64v(0))?;
+                    view.match_value(b, &x, cx.u(), values, Some(&out))?;
+                    out.get()
+                }
+                None => cx.l.view_hash(b, x, &view.rep)?,
+            };
+            b.if_then(h.clone().eq(u64v(0))?, |b| b.ret(u64v(1)))?;
+            Ok(b.ret(h)?)
+        })
     }
 
     /// Writes the VIEW key of state `s` into `key`, whose checks the state passed already
@@ -679,6 +710,9 @@ impl<'m> Ctx<'m> {
             return bug("a VIEW key without a VIEW");
         };
         let store = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
             view.field
                 .store(b, &key.place(), x.get(), &view.rep, cx.u())
@@ -692,8 +726,14 @@ impl<'m> Ctx<'m> {
             return bug("a VIEW check without a VIEW");
         };
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            let mut ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            if let Some(values) = view.alternatives {
+                ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
+            }
             cx.guard_fail(b, ok, None)
         };
         self.block_then(b, view.body, &fits)
@@ -762,7 +802,7 @@ impl<'m> Ctx<'m> {
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
                 Ok(b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))?)
             }
-            Role::Fault => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
+            Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Invariant(code) => {
                 let flag = if kind.is_encoding_limit() {
@@ -782,6 +822,11 @@ impl<'m> Ctx<'m> {
         op: ArenaFn,
         args: Vec<StagedVal>,
     ) -> LR<StagedVal> {
+        if self.role == Role::InitialView {
+            return self
+                .l
+                .no("a VIEW computation that needs the runner's arena");
+        }
         let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
         self.guard_fail(b, result.get().field(1)?, None)?;
         Ok(result.get().field(0)?)
@@ -1305,6 +1350,9 @@ impl<'m> Ctx<'m> {
     ) -> LR<StagedVal> {
         let u = self.u();
         match rep {
+            Rep::Handle if self.l.view.is_some() => {
+                self.l.no("an ambiguous handle order under VIEW")
+            }
             Rep::Handle => Ok(StagedVal::arena(
                 warpspec_lir::ir::ArenaFn::SymLess,
                 vec![x, y],

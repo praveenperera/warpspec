@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use warpspec_interp::{Limits, Options, PropertyKind, RunConfig, Stop, Verdict, check};
+use warpspec_interp::{
+    InvariantErrorAt, Limits, Options, PropertyKind, RunConfig, Stop, Verdict, check,
+};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5693,5 +5695,801 @@ fn view_aliases_only_need_agreement_while_a_check_remains_live() {
     ] {
         let r = run(model, cfg);
         assert!(matches!(r, Err(Stop::Unsupported(_))), "{cfg}: {r:?}");
+    }
+}
+
+/// TLC bounds the level of a definition that passes an operator reading the state by the call's
+/// arguments, so it computes one at startup, drops the error and evaluates it at each use
+#[test]
+fn a_definition_passing_a_state_reading_operator_is_evaluated_at_each_use() {
+    let fold = r"Fold(op(_, _), set, base) ==
+  LET f[s \in SUBSET set] ==
+        IF s = {} THEN base ELSE LET x == CHOOSE x \in s : TRUE IN op(x, f[s \ {x}])
+  IN  f[set]
+Sum == Fold(LAMBDA n, a : snap[n] + a, {1, 2}, 0)
+Inv == Sum = 2 + c";
+    for (name, defs) in [
+        ("StateFold", fold),
+        (
+            "StateFcn",
+            r"App(op(_), s) == LET f[t \in s] == op(t) IN f[1]
+Sum == App(LAMBDA n : snap[1], {1})
+Inv == Sum = 1 + c",
+        ),
+        (
+            "StateCall",
+            r"App(op(_), s) == op(1)
+Sum == App(LAMBDA n : snap[1], {1})
+Inv == Sum = 1 + c",
+        ),
+        (
+            "StateNamed",
+            r"App(op(_), s) == LET f(t) == op(t) IN f(1)
+R(n) == snap[1]
+Sum == App(R, {1})
+Inv == Sum = 1 + c",
+        ),
+        // an operator never applied raises no error, so TLC keeps the value startup computes
+        (
+            "StateUnread",
+            r"App(op(_), s) == IF s = {} THEN 7 ELSE op(1)
+Sum == App(LAMBDA n : c, {})
+Inv == Sum = 7",
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers
+VARIABLES snap, c
+{defs}
+Init == snap = [n \in {{1, 2}} |-> 1] /\ c = 0
+Next == c < 2 /\ c' = c + 1 /\ snap' = [snap EXCEPT ![1] = @ + 1]
+====
+"
+        );
+        let r = check_temp(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &Options::default(),
+            Limits::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "{name}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (3, 3, 3),
+            "{name}"
+        );
+    }
+
+    // TLC evaluates ENABLED at startup against an empty state: unprimed variable reads
+    // raise an undefined-identifier error that startup drops (so unused definitions never
+    // refuse the spec and used ones re-evaluate per state), while constant-only ENABLED
+    // folds cleanly
+    for (name, defs, cfg) in [
+        (
+            "UnusedEnabled",
+            r"App(op(_)) == op(1)
+Unused == App(LAMBDA n : ENABLED (x < 2 /\ x' = n))
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "UsedEnabled",
+            r"App(op(_)) == op(1)
+Used == App(LAMBDA n : ENABLED (x < 2 /\ x' = n))
+Init == x = 0
+Next == UNCHANGED x
+Inv == Used",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "UnusedPrintEnabled",
+            r#"App(op(_)) == op(1)
+UnusedPrint == IF PrintT("hi") THEN App(LAMBDA n : ENABLED (x < 2 /\ x' = n)) ELSE FALSE
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "ConstantEnabled",
+            r"App(op(_)) == op(1)
+Folded == App(LAMBDA n : ENABLED (x' = n))
+Init == x = 0
+Next == UNCHANGED x
+Inv == Folded",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+    ] {
+        let tla =
+            format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\n{defs}\n====\n");
+        let r = check_temp(name, &tla, cfg, &Options::default(), Limits::default())
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "{name}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (1, 2, 1),
+            "{name}"
+        );
+    }
+}
+
+/// TLC computes a definition it bounds at constant level once at startup, on no state. One that
+/// passes an operator reading the state fails there, and TLC drops the error and evaluates the
+/// body at each use. Every row is TLC's own answer, with how often it printed
+#[test]
+fn a_startup_fold_that_reads_the_state_is_dropped_as_tlc_drops_it() {
+    struct Case {
+        name: &'static str,
+        defs: &'static str,
+        next: &'static str,
+        inv: &'static str,
+        /// Generated states, distinct states and depth
+        counts: (u64, u64, u64),
+        prints: usize,
+        violated: bool,
+    }
+    let stays = |name, defs, inv| Case {
+        name,
+        defs,
+        next: "UNCHANGED x",
+        inv,
+        counts: (2, 1, 1),
+        prints: 0,
+        violated: false,
+    };
+    let flips = |name, defs, inv, prints| Case {
+        name,
+        defs,
+        next: "x' = 1 - x",
+        inv,
+        counts: (3, 2, 2),
+        prints,
+        violated: false,
+    };
+    let violated = |name, defs, inv| Case {
+        counts: (2, 2, 2),
+        violated: true,
+        ..flips(name, defs, inv, 0)
+    };
+    let used = r"Used == App(LAMBDA n : [i \in D |-> x])";
+    let print_then_fun =
+        r#"P == App(LAMBDA n : IF PrintT("p") THEN [i \in D |-> x] ELSE [i \in D |-> 0])"#;
+    for case in [
+        // nothing reads the definition, so its error never shows
+        stays(
+            "FoldUnused",
+            r"Unused == App(LAMBDA n : [i \in D |-> x])",
+            "x = 0",
+        ),
+        stays(
+            "FoldUnusedInline",
+            r"Unused == App(LAMBDA n : [i \in {1} |-> x])",
+            "x = 0",
+        ),
+        // each use reads its own state
+        flips("FoldUsed", used, "Used[1] = x", 0),
+        violated("FoldUsedViolated", used, "Used[1] = 0"),
+        flips(
+            "FoldUsedInline",
+            r"Used == App(LAMBDA n : [i \in {1} |-> x])",
+            "Used[1] = x",
+            0,
+        ),
+        flips("FoldUsedWhole", used, "Used = <<x>>", 0),
+        // TLC never evaluates an unread LET definition, so the fold succeeds
+        flips(
+            "FoldInnerUnused",
+            r"I == App(LAMBDA n : LET f == [i \in D |-> x] IN 42)",
+            "I = 42",
+            0,
+        ),
+        flips(
+            "FoldPrintAfterFun",
+            r#"P == App(LAMBDA n : LET f == [i \in D |-> x] IN PrintT("p"))"#,
+            "P",
+            1,
+        ),
+        // a fold that prints before it fails prints again at each use
+        flips("FoldPrintThenFun", print_then_fun, r"x \in 0..1", 1),
+        flips("FoldPrintThenFunUsed", print_then_fun, "P[1] = x", 3),
+        flips(
+            "FoldPrintBefore",
+            r#"P == App(LAMBDA n : IF PrintT("p") THEN x ELSE 0)"#,
+            "P = x",
+            3,
+        ),
+        // TLC holds a function on SUBSET unbuilt, so this fold keeps a value it never forces
+        flips(
+            "FoldLazyFun",
+            r#"P == App(LAMBDA n : IF PrintT("p") THEN <<[i \in SUBSET D |-> x], 3>> ELSE 0)"#,
+            "P[2] = 3",
+            1,
+        ),
+        // a filter, intersection or difference TLC holds unlisted fails only where it is asked
+        flips(
+            "FoldFilterMember",
+            r#"P == App(LAMBDA n : PrintT("p") /\ {1} \in {i \in SUBSET D : x = 1})"#,
+            "P = (x = 1)",
+            3,
+        ),
+        flips(
+            "FoldFilterOther",
+            r#"P == App(LAMBDA n : PrintT("p") /\ {} \in {i \in SUBSET D : i = {} \/ x = 0})"#,
+            "P",
+            1,
+        ),
+        flips(
+            "FoldCap",
+            r#"P == App(LAMBDA n : PrintT("p") /\ {1} \in ((SUBSET D) \cap {i \in SUBSET D : x = 0}))"#,
+            "P = (x = 0)",
+            3,
+        ),
+        flips(
+            "FoldDiff",
+            r#"P == App(LAMBDA n : PrintT("p") /\ Cardinality((SUBSET D) \ {i \in SUBSET D : x = 0}) = 0)"#,
+            "P = (x = 0)",
+            3,
+        ),
+        // a membership test reads a named set without computing it first
+        flips(
+            "FoldEnumMember",
+            r"S == {App(LAMBDA n : x), 7}",
+            r"x \in S /\ 1 - x \notin S",
+            0,
+        ),
+        flips(
+            "FoldFilterNamed",
+            r"S == {i \in 0..3 : App(LAMBDA n : i = x)}",
+            r"x \in S /\ 1 - x \notin S",
+            0,
+        ),
+        // a recursive function keeps its domain alone
+        flips(
+            "FoldDomain",
+            r"f[y \in App(LAMBDA n : {x, x + 1})] == IF y = x THEN 1 ELSE f[y - 1] + 1",
+            "f[x + 1] = 2",
+            0,
+        ),
+        // definitions that read one another fail and recover together
+        flips(
+            "FoldChain",
+            "A == App(LAMBDA n : x)\nB == A + 1\nC == IF PrintT(\"p\") THEN B + A ELSE 0",
+            "C = 2 * x + 1",
+            3,
+        ),
+        // an action reads the definition where it stands
+        Case {
+            next: r"x' \in S",
+            ..flips(
+                "FoldAction",
+                r"S == App(LAMBDA n : {1 - x})",
+                r"x \in 0..1",
+                0,
+            )
+        },
+    ] {
+        let Case {
+            name,
+            defs,
+            next,
+            inv,
+            counts,
+            prints,
+            violated,
+        } = case;
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, TLC, FiniteSets
+VARIABLE x
+D == {{1}}
+App(op(_)) == op(0)
+{defs}
+Init == x = 0
+Next == {next}
+Inv == {inv}
+====
+"
+        );
+        // workers start from what the first machine's startup kept or dropped
+        for workers in [1, 4] {
+            let r = check_temp(
+                name,
+                &tla,
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+                &Options {
+                    workers,
+                    ..Options::default()
+                },
+                Limits::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name} on {workers}: {e:?}"));
+            if violated {
+                assert!(
+                    matches!(&r.verdict, Verdict::Violated { invariant } if invariant == "Inv"),
+                    "{name}: {:?}",
+                    r.verdict
+                );
+            } else {
+                assert_eq!(r.verdict, Verdict::Passed, "{name} on {workers}");
+            }
+            assert_eq!(
+                (r.stats.generated, r.stats.distinct, r.stats.depth),
+                counts,
+                "{name} on {workers}"
+            );
+            assert_eq!(r.prints.len(), prints, "{name} on {workers}");
+        }
+    }
+}
+
+/// TLC keeps a function on a set it holds lazily without building an entry, so the definition
+/// keeps the empty state it was computed on, and applying it later is TLC's error
+#[test]
+fn a_function_startup_kept_unbuilt_still_reads_no_state() {
+    let r = check_temp(
+        "FoldKeptUnbuilt",
+        r"---- MODULE FoldKeptUnbuilt ----
+EXTENDS Integers
+VARIABLE x
+App(op(_)) == op(0)
+P == App(LAMBDA n : [i \in SUBSET {1} |-> x])
+Init == x = 0
+Next == x' = 1 - x
+Inv == P[{1}] = x
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("TLC's evaluation error");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InvariantError { message, at: InvariantErrorAt::Initial(_), .. }
+                if message.to_string().contains("the identifier x is either undefined")
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (1, 1));
+}
+
+/// A filter TLC holds lazily keeps its value at startup though its predicate fails on a member,
+/// and printing it lists the members and meets the error, which stops the next-state action
+#[test]
+fn printing_a_constant_filter_that_fails_on_a_member_is_tlcs_error() {
+    let r = check_temp(
+        "PrintFailedFilter",
+        r"---- MODULE PrintFailedFilter ----
+EXTENDS TLC, Naturals
+VARIABLE v
+Max(s) == {x \in s : \A y \in s : x >= y}
+Silly == {s \in SUBSET {1, 2} : \A x \in s : IF x = Max(s) THEN TRUE ELSE (x + 1) \in s}
+Init == v = 0
+Next == PrintT(Silly) = FALSE /\ v' = v
+====
+",
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("TLC's evaluation error");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::NextError {
+                cause: warpspec_interp::NextCause::Eval,
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (1, 1, 1)
+    );
+}
+
+/// TLC keeps a recursive function it bounds at constant level from startup, unbuilt and on no
+/// state. A use shares its domain and any entry that needs no state, and an entry that reads
+/// the state through an operator argument fails (exit 75) where the body evaluated in the state
+/// of the use would answer. Every row is TLC's own answer, with how often it printed
+#[test]
+fn a_recursive_function_startup_kept_never_reads_the_state_of_a_use() {
+    #[derive(Clone, Copy)]
+    enum Tlc {
+        /// Distinct and generated states, depth and prints
+        Passes(u64, u64, u64, usize),
+        /// Reading `x` where there is no state fails, with the distinct and generated states
+        Undefined(u64, u64),
+        /// `Inv` fails, with the distinct and generated states
+        Violates(u64, u64),
+    }
+    use Tlc::{Passes, Undefined, Violates};
+    let flips = Passes(2, 3, 2, 0);
+    let fails = Undefined(1, 1);
+
+    let flip = "x' = 1 - x";
+    let stay = "UNCHANGED x";
+    let bit = r"x \in 0..1";
+    // `f[1]` reads the state through `f[0]`
+    let deep = r"f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]";
+    // `f[1]` needs no state
+    let mixed =
+        r"f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE IF i = 1 THEN 42 ELSE f[i - 1]";
+    // TLC builds this one, which never applies itself, and so keeps nothing where that fails
+    let plain = r"f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE 42";
+    let direct = r"f[i \in {0, 1}] == IF i = 0 THEN x ELSE f[i - 1]";
+    let printed = r#"f[i \in IF PrintT("d") THEN {0, 1} ELSE {}] ==
+  IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]"#;
+    // an entry that is itself a function TLC leaves unbuilt
+    let nested = r"f[i \in {0, 1, 2}] ==
+  IF i = 0 THEN App(LAMBDA n : x)
+  ELSE IF i = 1 THEN [j \in SUBSET {0} |-> IF j = {} THEN App(LAMBDA n : x) ELSE 42]
+  ELSE f[i - 1]";
+    let action = |read: &str| {
+        format!(
+            r"f[i \in {{0, 1, 2}}] ==
+  IF i = 0 THEN App(LAMBDA n : x)
+  ELSE IF i = 1 THEN App(LAMBDA n : x' = 1 - {read}) ELSE f[i - 1]"
+        )
+    };
+    let with = |f: &str, more: &str| format!("{f}\n{more}");
+    let and_bit = |inv: &str| format!(r"{inv} /\ {bit}");
+
+    let cases: Vec<(&str, String, &str, String, Tlc)> = vec![
+        // the domain and an entry that needs no state pass at every use
+        (
+            "KeptDomain",
+            mixed.into(),
+            flip,
+            and_bit("DOMAIN f = {0, 1}"),
+            flips,
+        ),
+        ("KeptEntry", mixed.into(), flip, and_bit("f[1] = 42"), flips),
+        (
+            "KeptArgument",
+            mixed.into(),
+            flip,
+            and_bit("f[1 - x + x] = 42"),
+            flips,
+        ),
+        (
+            "KeptNextDomain",
+            mixed.into(),
+            r"x' \in DOMAIN f",
+            bit.into(),
+            Passes(2, 5, 2, 0),
+        ),
+        (
+            "KeptNextEntry",
+            mixed.into(),
+            r"x' = 1 - x /\ f[1]' = 42",
+            bit.into(),
+            flips,
+        ),
+        (
+            "KeptEnabledEntry",
+            mixed.into(),
+            flip,
+            and_bit("ENABLED (x' = f[1])"),
+            flips,
+        ),
+        (
+            "KeptExcept",
+            mixed.into(),
+            flip,
+            and_bit("[f EXCEPT ![1] = 99][1] = 99"),
+            flips,
+        ),
+        (
+            "KeptAlias",
+            with(mixed, "h == f"),
+            flip,
+            and_bit(r"h[1] = 42 /\ DOMAIN h = {0, 1}"),
+            flips,
+        ),
+        (
+            "KeptUsedEntry",
+            with(mixed, "Used == App(LAMBDA n : f[1])"),
+            flip,
+            and_bit("Used = 42"),
+            flips,
+        ),
+        // an entry that reads the state fails, wherever the use forces it
+        (
+            "RecursiveFold",
+            with(deep, "Used == App(LAMBDA n : f[1])"),
+            flip,
+            "Used = x".into(),
+            fails,
+        ),
+        (
+            "RecursiveDirect",
+            deep.into(),
+            flip,
+            "f[1] = x".into(),
+            fails,
+        ),
+        (
+            "RecursivePrinted",
+            printed.into(),
+            flip,
+            "f[1] = x".into(),
+            fails,
+        ),
+        (
+            "RecursiveArgument",
+            mixed.into(),
+            flip,
+            "f[x] = x".into(),
+            fails,
+        ),
+        (
+            "RecursiveWhole",
+            deep.into(),
+            flip,
+            r"f = [i \in {0, 1} |-> x]".into(),
+            fails,
+        ),
+        (
+            "RecursiveWholeConstant",
+            mixed.into(),
+            flip,
+            r"f = [i \in {0, 1} |-> 42]".into(),
+            fails,
+        ),
+        (
+            "RecursiveExcept",
+            deep.into(),
+            flip,
+            "[f EXCEPT ![0] = 5][1] = x".into(),
+            fails,
+        ),
+        (
+            "RecursiveExceptZero",
+            mixed.into(),
+            flip,
+            "[f EXCEPT ![0] = 99][1] = 42".into(),
+            fails,
+        ),
+        (
+            "RecursiveExceptOne",
+            mixed.into(),
+            flip,
+            "[f EXCEPT ![1] = 99][0] = x".into(),
+            fails,
+        ),
+        (
+            "RecursiveAlias",
+            with(mixed, "h == f"),
+            flip,
+            "h[0] = x".into(),
+            fails,
+        ),
+        (
+            "RecursiveLet",
+            mixed.into(),
+            flip,
+            "LET h == f IN h[0] = x".into(),
+            fails,
+        ),
+        (
+            "RecursiveEnabled",
+            deep.into(),
+            flip,
+            "ENABLED (x' = f[1])".into(),
+            fails,
+        ),
+        (
+            "RecursiveNext",
+            deep.into(),
+            "x' = 1 - f[1]",
+            bit.into(),
+            fails,
+        ),
+        (
+            "RecursivePrimed",
+            deep.into(),
+            r"x' = 1 - x /\ f[1]' = x'",
+            bit.into(),
+            fails,
+        ),
+        // a function an entry returns unbuilt holds no state either
+        (
+            "NestedEntry",
+            nested.into(),
+            flip,
+            and_bit("f[2][{0}] = 42"),
+            flips,
+        ),
+        (
+            "NestedRead",
+            nested.into(),
+            flip,
+            "f[2][{}] = x".into(),
+            fails,
+        ),
+        (
+            "NestedLet",
+            nested.into(),
+            flip,
+            "LET h == f[2] IN h[{}] = x".into(),
+            fails,
+        ),
+        // an entry applied as an action is walked on the step, and only a value in it is not
+        (
+            "ActionWalk",
+            action("x"),
+            r"f[2] /\ x \in 0..1",
+            bit.into(),
+            flips,
+        ),
+        (
+            "ActionRead",
+            action("f[0]"),
+            r"f[2] /\ x \in 0..1",
+            bit.into(),
+            fails,
+        ),
+        // TLC keeps nothing of a function that reads the state itself, or never applies itself
+        (
+            "RecursiveState",
+            with(direct, "Used == App(LAMBDA n : f[1])"),
+            flip,
+            "Used = x".into(),
+            flips,
+        ),
+        (
+            "StateWhole",
+            direct.into(),
+            flip,
+            r"DOMAIN f = {0, 1} /\ f = [i \in {0, 1} |-> x]".into(),
+            flips,
+        ),
+        (
+            "DomainOnly",
+            plain.into(),
+            flip,
+            and_bit("DOMAIN f = {0, 1}"),
+            flips,
+        ),
+        (
+            "ConstantEntry",
+            plain.into(),
+            flip,
+            and_bit("f[1] = 42"),
+            flips,
+        ),
+        ("PlainRead", plain.into(), flip, "f[0] = x".into(), flips),
+        (
+            "PlainWhole",
+            plain.into(),
+            flip,
+            r"f # [i \in {0, 1} |-> 42]".into(),
+            flips,
+        ),
+        (
+            "KeptViolated",
+            mixed.into(),
+            flip,
+            r"f[1] = 42 /\ x = 0".into(),
+            Violates(2, 2),
+        ),
+        (
+            "RecursiveConstant",
+            r"f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : 42) ELSE f[i - 1]".into(),
+            flip,
+            "f[1] = 42".into(),
+            flips,
+        ),
+        (
+            "RecursiveUnused",
+            deep.into(),
+            stay,
+            "x = 0".into(),
+            Passes(1, 2, 1, 0),
+        ),
+        (
+            "RecursiveUnusedPrint",
+            printed.into(),
+            stay,
+            "x = 0".into(),
+            Passes(1, 2, 1, 1),
+        ),
+        // startup itself drops the error of this application, and nothing else makes one
+        (
+            "RecursiveApplied",
+            with(deep, r#"P == IF PrintT("p") THEN f[1] ELSE 0"#),
+            stay,
+            "x = 0".into(),
+            Passes(1, 2, 1, 1),
+        ),
+        // the entry startup reads holds no state, so TLC keeps its value
+        (
+            "RecursiveEntry",
+            r"f[i \in {0, 1}] ==
+  IF i = 1 THEN 7 ELSE IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]
+P == App(LAMBDA n : f[1])"
+                .into(),
+            flip,
+            and_bit("P = 7"),
+            flips,
+        ),
+        // the domain fails at startup, so TLC keeps nothing and evaluates it at each use
+        (
+            "RecursiveDomain",
+            r"f[i \in App(LAMBDA n : {x, x + 1})] ==
+  IF i = x THEN App(LAMBDA n : x) ELSE f[i - 1]"
+                .into(),
+            flip,
+            r"f[x + 1] = x /\ DOMAIN f = {x, x + 1}".into(),
+            flips,
+        ),
+    ];
+    for (name, defs, next, inv, tlc) in cases {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, TLC
+VARIABLE x
+App(op(_)) == op(0)
+{defs}
+Init == x = 0
+Next == {next}
+Inv == {inv}
+====
+"
+        );
+        for workers in [1, 4] {
+            let r = check_temp(
+                name,
+                &tla,
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+                &Options {
+                    workers,
+                    ..Options::default()
+                },
+                Limits::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name} on {workers}: {e:?}"));
+            let states = (r.stats.distinct, r.stats.generated);
+            match tlc {
+                Passes(distinct, generated, depth, prints) => {
+                    assert_eq!(r.verdict, Verdict::Passed, "{name} on {workers}");
+                    assert_eq!(states, (distinct, generated), "{name} on {workers}");
+                    assert_eq!(r.stats.depth, depth, "{name} on {workers}");
+                    assert_eq!(r.prints.len(), prints, "{name} on {workers}");
+                }
+                Undefined(distinct, generated) => {
+                    let (Verdict::InvariantError { message, .. }
+                    | Verdict::NextError { message, .. }) = &r.verdict
+                    else {
+                        panic!("{name} on {workers}: {:?}", r.verdict);
+                    };
+                    assert!(
+                        message
+                            .to_string()
+                            .contains("the identifier x is either undefined"),
+                        "{name} on {workers}: {message}"
+                    );
+                    assert_eq!(states, (distinct, generated), "{name} on {workers}");
+                }
+                Violates(distinct, generated) => {
+                    assert!(
+                        matches!(&r.verdict, Verdict::Violated { invariant } if invariant == "Inv"),
+                        "{name} on {workers}: {:?}",
+                        r.verdict
+                    );
+                    assert_eq!(states, (distinct, generated), "{name} on {workers}");
+                }
+            }
+        }
     }
 }

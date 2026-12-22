@@ -69,6 +69,42 @@ pub(crate) enum Binding<'p> {
     Let(&'p LetDef, LetFrom, Memo<'p>),
 }
 
+/// The state a function's entries read. TLC's `FcnLambdaValue` keeps the states it was built
+/// on, so where it was built, and not where it is applied, settles what its body reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryState {
+    /// The state of the use, which evaluates the constructor anew
+    Use,
+    /// No state: TLC keeps the function from startup, unbuilt on its empty state
+    Startup,
+}
+
+impl EntryState {
+    /// The context an entry is evaluated in where the function is used in `cx`
+    fn context<'a>(self, cx: &'a Ctx<'a>) -> &'a Ctx<'a> {
+        match self {
+            Self::Use => cx,
+            Self::Startup => &Ctx::CONSTANT,
+        }
+    }
+}
+
+/// A recursive function definition as a use of it finds it
+struct RecursiveFunction {
+    /// The domain of each bound
+    sets: Vec<Value>,
+    state: EntryState,
+}
+
+/// One entry of a recursive function, its argument checked and bound
+pub(crate) struct RecursiveEntry<'p> {
+    pub(crate) body: &'p Expr,
+    pub(crate) env: Env<'p>,
+    /// What the entry reads as a value. TLC walks an entry applied as an action on the step
+    /// being built instead, whatever the function was built on
+    state: EntryState,
+}
+
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
 #[derive(Clone)]
@@ -79,6 +115,7 @@ enum Callable<'p> {
         sets: Vec<Value>,
         body: &'p Expr,
         env: Env<'p>,
+        state: EntryState,
     },
 }
 
@@ -100,6 +137,7 @@ enum Cached<'p> {
         sets: Vec<Value>,
         body: &'p Expr,
         env: CachedEnv<'p>,
+        state: EntryState,
     },
 }
 
@@ -112,6 +150,7 @@ impl<'p> Cached<'p> {
                 sets,
                 body,
                 env,
+                state,
             } => {
                 let cached_env = match (env, owner) {
                     (Some(f), Some(o)) if Rc::ptr_eq(f, o) => CachedEnv::SelfFrame,
@@ -122,6 +161,7 @@ impl<'p> Cached<'p> {
                     sets: sets.clone(),
                     body,
                     env: cached_env,
+                    state: *state,
                 }
             }
         }
@@ -135,6 +175,7 @@ impl<'p> Cached<'p> {
                 sets,
                 body,
                 env,
+                state,
             } => {
                 let env = match env {
                     CachedEnv::SelfFrame => owner.cloned(),
@@ -145,6 +186,7 @@ impl<'p> Cached<'p> {
                     sets,
                     body,
                     env,
+                    state,
                 }
             }
         }
@@ -235,7 +277,7 @@ enum Written<'p, 'e> {
 /// What keeps a set enumeration's value once it is built
 enum Keep<'e, 'p> {
     /// A global definition's kept value, which TLC sorts as it pre-evaluates it
-    Global(&'e RefCell<Option<Value>>),
+    Global(&'e RefCell<Fold<Value>>),
     /// A LET definition's kept value, which TLC keeps unsorted
     Let(&'e Memo<'p>),
 }
@@ -409,32 +451,73 @@ pub(crate) struct CachePlan {
     pub(crate) state_memo: Option<(Vec<VarId>, MemoShape)>,
 }
 
+/// What TLC's `SpecProcessor` holds of a definition it computes at startup. TLC computes each
+/// in its place and drops the error of one that fails. Here only a definition whose startup
+/// shows (`StartupOrder::eager`) is computed there, and any other at its first use, so a
+/// missing value alone would not tell one still to compute from one TLC failed to compute
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Fold<T> {
+    /// Not computed yet
+    #[default]
+    Pending,
+    /// Every use reads this value
+    Folded(T),
+    /// Computing it failed, so every use evaluates the definition in its own state
+    Unfolded,
+}
+
+impl<T> Fold<T> {
+    pub(crate) fn value(&self) -> Option<&T> {
+        match self {
+            Self::Folded(v) => Some(v),
+            Self::Pending | Self::Unfolded => None,
+        }
+    }
+
+    /// Records that TLC failed to compute the definition, which leaves a value an earlier step
+    /// kept in place
+    fn drop_error(&mut self) {
+        if let Self::Pending = self {
+            *self = Self::Unfolded;
+        }
+    }
+
+    /// The same state holding what `f` makes of the value
+    pub(crate) fn try_map<U, E>(&self, f: impl FnOnce(&T) -> Result<U, E>) -> Result<Fold<U>, E> {
+        Ok(match self {
+            Self::Pending => Fold::Pending,
+            Self::Folded(v) => Fold::Folded(f(v)?),
+            Self::Unfolded => Fold::Unfolded,
+        })
+    }
+}
+
 /// What the machine keeps of one global operator between evaluations, beside its resolved
 /// definition, which holds none of it
 #[derive(Debug, Default)]
 pub(crate) struct OpCache {
-    /// The kept value of a constant zero-argument definition
-    pub(crate) memo: RefCell<Option<Value>>,
+    /// The value of a definition TLC computes at startup
+    pub(crate) memo: RefCell<Fold<Value>>,
     /// What an INSTANCE substitution's pure, state-level definition keeps between uses
     pub(crate) subst: Option<SubstMemo>,
     /// What a pure state-level 0-arg definition reading a subset of state variables keeps
     /// between calls with identical values of those variables
     pub(crate) state_memo: Option<StateMemo>,
-    /// The domain sets evaluated once for a constant recursive function definition
-    pub(crate) rec_dom: RefCell<Option<Vec<Value>>>,
+    /// The domain sets of a recursive function definition TLC computes at startup
+    pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
 }
 
 impl OpCache {
     /// An empty cache of the shape `plan` gives
     pub(crate) fn of(plan: &CachePlan) -> Self {
         OpCache {
-            memo: RefCell::new(None),
+            memo: RefCell::default(),
             subst: plan.subst.then(SubstMemo::default),
             state_memo: plan
                 .state_memo
                 .clone()
                 .map(|(vars, shape)| StateMemo::new(vars, shape)),
-            rec_dom: RefCell::new(None),
+            rec_dom: RefCell::default(),
         }
     }
 }
@@ -1043,6 +1126,8 @@ pub(crate) struct Machine<'p> {
     startup_draws: RefCell<Result<DrawRecorder, String>>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     lazy_depth: Cell<u32>,
+    /// The definition being computed as TLC computes it at startup, if any ([`Machine::fold`])
+    folding: Cell<Option<Folding>>,
     /// TLC carries KeepLazy into expressions nested in the target of an application
     keep_lazy: Cell<bool>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
@@ -1106,6 +1191,15 @@ pub enum Stage {
     Init,
     /// Exploring successor states from Next
     Search,
+}
+
+/// What the definition a fold computes reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Folding {
+    /// No state, so an error in it is the same at every use
+    Constant,
+    /// The state, of which startup has none, so each use may do what the fold cannot
+    ReadsState,
 }
 
 /// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
@@ -1285,6 +1379,7 @@ impl<'p> Machine<'p> {
             liveness_prints: RefCell::default(),
             startup_draws: RefCell::new(Ok(DrawRecorder::default())),
             lazy_depth: Cell::new(0),
+            folding: Cell::new(None),
             keep_lazy: Cell::new(false),
             cyclic_frames: RefCell::new(Vec::new()),
             lazy_funs: RefCell::default(),
@@ -1643,8 +1738,8 @@ impl<'p> Machine<'p> {
     }
 
     fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if let Some((result, inner)) = self.recursive_entry(e, env, cx)? {
-            return self.eval(result, &inner, cx);
+        if let Some(entry) = self.recursive_entry(e, env, cx)? {
+            return self.eval(entry.body, &entry.env, entry.state.context(cx));
         }
         match &e.kind {
             ExprKind::Lit(l) => Ok(self.prog.literal(l)),
@@ -2016,11 +2111,13 @@ impl<'p> Machine<'p> {
                 })
             }
             // TLC's `enabled` reads unprimed variables from its `s0`: the state, the next
-            // state inside `e'` (which TLC evaluates with the next state as `s0`), or the
-            // initial state as far as Init has assigned it, where a variable not yet assigned
-            // is TLC's undefined-identifier error
+            // state inside `e'` (which TLC evaluates with the next state as `s0`), an empty
+            // state during constant folding (where reading any unprimed variable raises
+            // TLC's undefined-identifier error and constant-only ENABLED folds cleanly), or
+            // the initial state as far as Init has assigned it, where a variable not yet
+            // assigned is TLC's undefined-identifier error
             ExprKind::Enabled(a) => match cx.cur {
-                St::Full(_) => {
+                St::Full(_) | St::None => {
                     let base = if cx.primed {
                         self.next_state_level()
                     } else {
@@ -2060,7 +2157,7 @@ impl<'p> Machine<'p> {
             ExprKind::Builtin(BuiltinId::Union, args) => {
                 args.iter().all(|arg| self.fresh_unions(arg, next))
             }
-            ExprKind::Call(id, _) if !self.kept(*id) => {
+            ExprKind::Call(id, _) if !self.may_keep(*id) => {
                 self.fresh_unions(&self.prog.hir.ops[*id].body, next)
             }
             ExprKind::If(_, yes, no) => self.fresh_unions(yes, next) && self.fresh_unions(no, next),
@@ -2216,6 +2313,21 @@ impl<'p> Machine<'p> {
         self.effects.set(was);
         match walked {
             Ok(_) => {}
+            // a predicate that reads the state fails on whichever member a later operation of
+            // the fold asks about, so the filter keeps it rather than the failure alone
+            Err(f)
+                if !reducible
+                    && self.folding.get() == Some(Folding::ReadsState)
+                    && f.is_tlc_error() =>
+            {
+                return self.alloc_lazy_filter(LazyFilterEntry {
+                    bind: b,
+                    set,
+                    body,
+                    env: env.clone(),
+                    ctx: SnapCtx::from_ctx(cx),
+                });
+            }
             Err(f) if !reducible => match TlcError::of(&f) {
                 Some(err) => {
                     return Ok(Value::Lazy(LazySet::new(Lazy::FailedFilter(
@@ -2380,8 +2492,7 @@ impl<'p> Machine<'p> {
                 let cache = self.prog.cache(*id);
                 match &op.body.kind {
                     ExprKind::SetFilter(b, body)
-                        if op.params.is_empty()
-                            && (!self.kept(*id) || cache.memo.borrow().is_none()) =>
+                        if op.params.is_empty() && cache.memo.borrow().value().is_none() =>
                     {
                         Some(((b, body), None))
                     }
@@ -2428,7 +2539,7 @@ impl<'p> Machine<'p> {
             }
             let holds = self.bool(body, &env2, cx);
             self.effects.set(was);
-            return lazily(holds, "{x \\in S : P}'s P");
+            return self.lazily(holds, "{x \\in S : P}'s P");
         }
         let set = self.eval(&b.set, env, cx)?;
         if value::is_reducible(&set) {
@@ -2448,7 +2559,7 @@ impl<'p> Machine<'p> {
         }
         let holds = self.bool(body, &env2, cx);
         self.effects.set(was);
-        lazily(holds, "{x \\in S : P}'s P")
+        self.lazily(holds, "{x \\in S : P}'s P")
     }
 
     /// Whether `x` is a member of the set `set` evaluates to. TLC tests a set it has just
@@ -2460,6 +2571,9 @@ impl<'p> Machine<'p> {
     /// (`SpecProcessor.evalConstantDefn`'s `deepNormalize`), evaluating it again at each use
     /// otherwise
     fn member_of(&self, x: &Value, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
+        if let ExprKind::Call(id, _) = &set.kind {
+            self.settle(*id)?;
+        }
         if let Some((filter, fenv)) = self.fresh_filter(set, env) {
             let none = None;
             return self.filter_member(x, filter, fenv.unwrap_or(&none), cx);
@@ -2530,7 +2644,7 @@ impl<'p> Machine<'p> {
                     match keep {
                         Keep::Global(memo) => {
                             self.clear_sources(&v)?;
-                            *memo.borrow_mut() = Some(v.clone());
+                            *memo.borrow_mut() = Fold::Folded(v.clone());
                         }
                         Keep::Let(memo) => memo.put(&xcx, &v),
                     }
@@ -2583,10 +2697,10 @@ impl<'p> Machine<'p> {
                 if !op.params.is_empty() {
                     return None;
                 }
-                if !self.kept(*id) {
+                if !self.may_keep(*id) {
                     return Some(Written::Members(xs, None, *cx, None));
                 }
-                if let Some(v) = &*cache.memo.borrow() {
+                if let Some(v) = cache.memo.borrow().value() {
                     return Some(Written::Kept(v.clone()));
                 }
                 Some(Written::Members(
@@ -2688,8 +2802,10 @@ impl<'p> Machine<'p> {
                         sets,
                         body,
                         env: lenv,
+                        state,
                     }) => {
-                        let v = self.build_func_cons(binds, &sets, body, &lenv, cx)?;
+                        let v =
+                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                         memo.put(cx, &v);
                         return Ok(v);
                     }
@@ -2714,8 +2830,10 @@ impl<'p> Machine<'p> {
                             sets,
                             body,
                             env: lenv,
+                            state,
                         }) => {
-                            let v = self.build_func_cons(binds, &sets, body, &lenv, cx)?;
+                            let v =
+                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                             memo.put(cx, &v);
                             return Ok(v);
                         }
@@ -2843,9 +2961,13 @@ impl<'p> Machine<'p> {
                                 | ExprKind::Builtin(BuiltinId::Boolean | BuiltinId::Range, _)
                         )
                     }) {
-                        return lazily(Err(f), "a function over an indirect domain");
+                        return self.lazily(Err(f), "a function over an indirect domain");
                     }
-                    return Err(f.wrapped().sourced());
+                    // a function built outside the call-stack tool has no source to wrap with
+                    return Err(match self.untraced() {
+                        true => f,
+                        false => f.wrapped().sourced(),
+                    });
                 }
                 other => other?,
             };
@@ -2853,18 +2975,32 @@ impl<'p> Machine<'p> {
             self.budget().push(&mut kv, entry)?;
             Ok(true)
         });
+        let unbuilt = || {
+            self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+                binds,
+                sets: sets.to_vec(),
+                body,
+                env: env.clone(),
+                ctx: SnapCtx::from_ctx(cx),
+                excepts: Vec::new(),
+            }))
+        };
         match walked {
-            Ok(false) => {
-                return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
-                    binds,
-                    sets: sets.to_vec(),
-                    body,
-                    env: env.clone(),
-                    ctx: SnapCtx::from_ctx(cx),
-                    excepts: Vec::new(),
-                }));
-            }
+            Ok(false) => return unbuilt(),
             Ok(true) => {}
+            // TLC builds no entry of a function on a set it holds lazily until it must. In a
+            // fold the error is dropped unless TLC meets it there, so the function has to
+            // stay unbuilt to tell whether the definition keeps a value
+            Err(f)
+                if !eager
+                    && self.in_fold()
+                    && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) =>
+            {
+                return match build {
+                    FunctionBuild::Construct(_) => unbuilt(),
+                    FunctionBuild::Force => Err(f),
+                };
+            }
             Err(
                 Fault::Eval(why)
                 | Fault::Method(why)
@@ -2895,6 +3031,21 @@ impl<'p> Machine<'p> {
             Value::on_normalized_domain(kv, dom, self.budget())
         } else {
             Value::fun(kv, dom, self.budget())
+        }
+    }
+
+    /// `r`, computed eagerly for `what`, which TLC computes only where it is used: an error
+    /// there may be one TLC never meets or reports as another, so the interpreter cannot
+    /// report it as TLC would. In a fold it only has to fail as TLC's does, since TLC drops
+    /// whichever error it is: nothing there comes from a state, so each set still has the form
+    /// TLC built it in
+    fn lazily<T>(&self, r: R<T>, what: &str) -> R<T> {
+        match r {
+            Err(f) if f.is_tlc_error() && !self.in_fold() => Err(Fault::unsupported(format!(
+                "an error in {what}, which TLC evaluates only where it is used: {}",
+                f.message()
+            ))),
+            r => r,
         }
     }
 
@@ -2949,8 +3100,8 @@ impl<'p> Machine<'p> {
         mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         let _g = self.enter()?;
-        if let Some((result, inner)) = self.recursive_entry(e, env, cx)? {
-            return self.eval_lazy_mode(result, &inner, cx, mode);
+        if let Some(entry) = self.recursive_entry(e, env, cx)? {
+            return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
         }
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
@@ -2976,6 +3127,7 @@ impl<'p> Machine<'p> {
                     sets,
                     body,
                     env: env.clone(),
+                    state: EntryState::Use,
                 })
             }
             ExprKind::Label(x) => self.eval_lazy_mode(x, env, cx, mode),
@@ -3122,8 +3274,8 @@ impl<'p> Machine<'p> {
                     if !op.params.is_empty() || op.rec_fn {
                         return ValueSource::Unknown;
                     }
-                    if self.kept(*id) {
-                        return match self.prog.cache(*id).memo.borrow().is_some() {
+                    if self.may_keep(*id) {
+                        return match self.prog.cache(*id).memo.borrow().value().is_some() {
                             true => ValueSource::Unsourced,
                             false => ValueSource::Unknown,
                         };
@@ -3184,7 +3336,7 @@ impl<'p> Machine<'p> {
         };
         let owner = self.prog.hir.ops.saved_domain_owner(*id)?;
         let cache = self.prog.cache(owner);
-        if cache.rec_dom.borrow().is_some() {
+        if cache.rec_dom.borrow().value().is_some() {
             return None;
         }
         self.early_domains.borrow_mut().push((owner, sets.to_vec()));
@@ -3195,14 +3347,6 @@ impl<'p> Machine<'p> {
     /// unions in `self.shared_cups` (matching `cache.memo`) so walking the domain refuses rather
     /// than yielding duplicate members after an in-place build such as `Cardinality`
     fn store_rec_dom(&self, id: OpId, sets: Vec<Value>) -> R<()> {
-        // a cfg substitution can read a later definition before TLC keeps its value
-        if self
-            .startup_at
-            .get()
-            .is_some_and(|at| !self.prog.plan.startup.keeps(id, at))
-        {
-            return Ok(());
-        }
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         for v in &sets {
@@ -3216,46 +3360,97 @@ impl<'p> Machine<'p> {
                     .push((l.clone(), op.name.clone()));
             }
         }
-        *cache.rec_dom.borrow_mut() = Some(sets);
+        *cache.rec_dom.borrow_mut() = Fold::Folded(sets);
         Ok(())
     }
 
-    /// Whether the definition can supply a single value. After startup an eager
-    /// definition with no value failed to fold and TLC evaluates its body at every use
-    pub(crate) fn kept(&self, id: OpId) -> bool {
-        let op = &self.prog.hir.ops[id];
-        let cache = self.prog.cache(id);
-        op.startup.keeps_value() && (!self.past_fold(id) || cache.memo.borrow().is_some())
+    /// Whether TLC has come to the step of startup that computes `id`. One a cfg substitution
+    /// reads before its step is evaluated there as written
+    fn fold_due(&self, id: OpId) -> bool {
+        self.startup_at
+            .get()
+            .is_none_or(|at| self.prog.plan.startup.keeps(id, at))
     }
 
-    fn past_fold(&self, id: OpId) -> bool {
-        self.startup_at.get().is_none() && self.prog.plan.startup.eager[id.index()]
+    /// Whether a use of `id` may read a value TLC computed at startup rather than the body.
+    /// It settles a definition that reads the state ([`Self::settle`]) first, as its body
+    /// means something else at each use
+    pub(crate) fn kept(&self, id: OpId) -> R<bool> {
+        self.settle(id)?;
+        Ok(self.may_keep(id))
     }
 
-    /// The value available when TLC reads the cfg, before register writes can take effect
-    pub(crate) fn constant_value(&self, id: OpId) -> R<Option<Value>> {
-        self.kept(id)
-            .then(|| self.call_global(id, &[], &None, &Ctx::CONSTANT))
-            .transpose()
+    /// [`Self::kept`] by what is known so far, which holds once the use has been evaluated
+    fn may_keep(&self, id: OpId) -> bool {
+        self.prog.hir.ops[id].startup.keeps_value()
+            && self.fold_due(id)
+            && !matches!(*self.prog.cache(id).memo.borrow(), Fold::Unfolded)
     }
 
-    /// Returns `op`'s cached domain sets if already stored, otherwise evaluates `binds` (under
-    /// `Ctx::CONSTANT` when `op.startup.keeps_domain()` is true) and caches them without holding a
-    /// `RefCell` borrow across `bind_sets` or `store_rec_dom`
-    fn get_or_eval_rec_dom(&self, id: OpId, binds: &'p [Bind], cx: &Ctx) -> R<Vec<Value>> {
-        let op = &self.prog.hir.ops[id];
-        let cache = self.prog.cache(id);
-        let cached = cache.rec_dom.borrow().clone();
-        if let Some(sets) = cached {
-            return Ok(sets);
+    /// Computes `id` if it reads the state and TLC has already tried to compute it
+    fn settle(&self, id: OpId) -> R<()> {
+        if self.prog.reads_state(id) {
+            self.folded(id)?;
         }
-        let keep = op.startup.keeps_domain() && !self.past_fold(id);
-        let dom_cx = if keep { &Ctx::CONSTANT } else { cx };
-        let sets = self.bind_sets(binds, &None, dom_cx)?;
-        if keep {
-            self.store_rec_dom(id, sets.clone())?;
+        Ok(())
+    }
+
+    /// The value TLC holds in place of the definition `id`, computed now if startup left it for
+    /// its first use, or `None` where TLC evaluates the body at each use
+    pub(crate) fn folded(&self, id: OpId) -> R<Option<Value>> {
+        if !self.prog.hir.ops[id].startup.keeps_value() {
+            return Ok(None);
         }
-        Ok(sets)
+        match &*self.prog.cache(id).memo.borrow() {
+            Fold::Folded(v) => return Ok(Some(v.clone())),
+            Fold::Unfolded => return Ok(None),
+            Fold::Pending => {}
+        }
+        if !self.fold_due(id) {
+            return Ok(None);
+        }
+        match self.fold_global(id) {
+            Ok(v) => Ok(Some(v)),
+            Err(f) if f.is_refusal() => Err(f),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The recursive function `id` as a use of it in `cx` finds it. TLC computes the domain
+    /// alone at startup, and where that succeeds it keeps the function, unbuilt on startup's
+    /// empty state, so every use shares the domain and an entry that reads the state fails.
+    /// Where it fails TLC keeps nothing, and each use evaluates `binds` and the entries itself.
+    /// It holds no `RefCell` borrow across an evaluation
+    fn recursive_function(&self, id: OpId, binds: &'p [Bind], cx: &Ctx) -> R<RecursiveFunction> {
+        let (mut kept, pending) = match &*self.prog.cache(id).rec_dom.borrow() {
+            Fold::Folded(sets) => (Some(sets.clone()), false),
+            Fold::Unfolded => (None, false),
+            Fold::Pending => (None, true),
+        };
+        if pending && self.prog.hir.ops[id].startup.keeps_domain() && self.fold_due(id) {
+            kept = match self.fold_domain(id, binds) {
+                Ok(sets) => Some(sets),
+                Err(f) if f.is_refusal() => return Err(f),
+                Err(_) => None,
+            };
+        }
+        let sets = match kept {
+            Some(sets) => sets,
+            None => self.bind_sets(binds, &None, cx)?,
+        };
+        Ok(RecursiveFunction {
+            sets,
+            state: self.entry_state(id),
+        })
+    }
+
+    /// The state the entries of the recursive function `id` read, by whether startup kept its
+    /// domain
+    fn entry_state(&self, id: OpId) -> EntryState {
+        match &*self.prog.cache(id).rec_dom.borrow() {
+            Fold::Folded(_) => EntryState::Startup,
+            Fold::Pending | Fold::Unfolded => EntryState::Use,
+        }
     }
 
     /// Whether IOUtils has read its environment in this machine
@@ -3306,25 +3501,25 @@ impl<'p> Machine<'p> {
             op.body.kind,
             ExprKind::Builtin(BuiltinId::Java(JavaNative::IoEnv), _)
         ) {
-            return self.initialize_io_utils();
+            self.initialize_io_utils()?;
+            // each use reads the environment IOUtils now holds
+            *cache.memo.borrow_mut() = Fold::Unfolded;
+            return Ok(());
         }
+        let own = slot == DefinitionSlot::Own;
         if !op.rec_fn {
-            return match slot {
-                DefinitionSlot::Own => self.call_global(id, &[], &None, &Ctx::CONSTANT),
-                DefinitionSlot::Replacement => self.fold_global(id),
+            if own && cache.memo.borrow().value().is_some() {
+                return Ok(());
             }
-            .map(|_| ());
+            return self.fold_global(id).map(drop);
         }
-        if !op.startup.keeps_domain()
-            || (slot == DefinitionSlot::Own && cache.rec_dom.borrow().is_some())
-        {
+        if !op.startup.keeps_domain() || (own && cache.rec_dom.borrow().value().is_some()) {
             return Ok(());
         }
         let ExprKind::FuncCons(binds, _) = &op.body.kind else {
             return Ok(());
         };
-        let sets = self.bind_sets(binds, &None, &Ctx::CONSTANT)?;
-        self.store_rec_dom(id, sets)
+        self.fold_domain(id, binds).map(drop)
     }
 
     fn call_global_lazy(
@@ -3338,33 +3533,20 @@ impl<'p> Machine<'p> {
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
-            if self.kept(id) {
-                // pure constants can fold on first use. If that fold fails,
-                // SpecProcessor leaves the definition to the caller's EvalControl
-                match self.call_global(id, args, env, cx) {
-                    Err(f)
-                        if mode == FunctionTarget::KeepLazy
-                            && f.is_tlc_error()
-                            && !self.prog.plan.startup.eager[id.index()] => {}
-                    result => {
-                        // only a value SpecProcessor kept at startup holds no source
-                        let source = match cache.memo.borrow().is_some() {
-                            true => ValueSource::Unsourced,
-                            false => ValueSource::Unknown,
-                        };
-                        return result.map(|v| Callable::Val(v, source));
-                    }
-                }
+            // a definition SpecProcessor failed to compute is left to the caller's EvalControl
+            if let Some(v) = self.folded(id)? {
+                return Ok(Callable::Val(v, ValueSource::Unsourced));
             }
             if op.rec_fn
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
             {
-                let sets = self.get_or_eval_rec_dom(id, binds, cx)?;
+                let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
                 return Ok(Callable::Lambda {
                     binds,
                     sets,
                     body,
                     env: None,
+                    state,
                 });
             }
             let body_mode = if op.rec_fn {
@@ -3400,8 +3582,8 @@ impl<'p> Machine<'p> {
             return self.eval_lazy_mode(&op.body, &None, cx, body_mode);
         }
         if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
-            let (body, inner) = self.saved_entry(op, owner, args, env, cx)?;
-            return self.eval_lazy_mode(body, &inner, cx, mode);
+            let entry = self.saved_entry(op, owner, args, env, cx)?;
+            return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(
@@ -3465,6 +3647,23 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Evaluates the entry `body` of a function used in `cx`, whose entries read `state`. A
+    /// function the entry returns unbuilt was built on that state too, and keeps it
+    fn eval_entry(
+        &self,
+        body: &'p Expr,
+        env: &Env<'p>,
+        state: EntryState,
+        cx: &Ctx,
+        mode: FunctionTarget,
+    ) -> R<Callable<'p>> {
+        let mut result = self.eval_lazy_mode(body, env, state.context(cx), mode)?;
+        if let (EntryState::Startup, Callable::Lambda { state: kept, .. }) = (state, &mut result) {
+            *kept = EntryState::Startup;
+        }
+        Ok(result)
+    }
+
     /// Applies `target` to `args`, evaluating the body lazily under `result_mode` when `Some`
     fn apply_callable(
         &self,
@@ -3474,7 +3673,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         result_mode: Option<FunctionTarget>,
     ) -> R<Callable<'p>> {
-        let (binds, sets, body, fenv) = match target {
+        let (binds, sets, body, fenv, state) = match target {
             Callable::Val(fv, source) => {
                 // TLC checks it applies a function before it evaluates the argument
                 if !fv.is_fcn() {
@@ -3520,9 +3719,12 @@ impl<'p> Machine<'p> {
                 sets,
                 body,
                 env,
-            } => (binds, sets, body, env),
+                state,
+            } => (binds, sets, body, env, state),
         };
         let key = self.function_key(args, env, cx)?;
+        let use_cx = cx;
+        let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
         let domain_miss = |key: &Value| -> Fault {
             let mut ks = String::new();
@@ -3550,7 +3752,7 @@ impl<'p> Machine<'p> {
         let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
-            self.eval_lazy_mode(body, &inner, cx, mode)
+            self.eval_entry(body, &inner, state, use_cx, mode)
         } else {
             self.eval(body, &inner, cx)
                 .map(|v| Callable::Val(v, ValueSource::Unknown))
@@ -3586,41 +3788,58 @@ impl<'p> Machine<'p> {
         })
     }
 
-    /// Evaluates the definition body and replaces the stored value only on success
+    /// Whether a definition is being computed as TLC computes it at startup
+    pub(crate) fn in_fold(&self) -> bool {
+        self.folding.get().is_some()
+    }
+
+    /// Runs `compute` as `SpecProcessor.evalConstantDefn` runs at startup, wherever the run is now.
+    /// The control and the diagnostic stack of a use are not startup's, and an error TLC drops
+    /// there must leave no trace at the use
+    fn fold<T>(&self, id: OpId, compute: impl FnOnce() -> R<T>) -> R<T> {
+        let folding = self.folding.replace(Some(if self.prog.reads_state(id) {
+            Folding::ReadsState
+        } else {
+            Folding::Constant
+        }));
+        let keep_lazy = self.keep_lazy.replace(false);
+        let read_stateless = self.read_stateless.get();
+        let result = self.off_stack(compute);
+        self.read_stateless.set(read_stateless);
+        self.keep_lazy.set(keep_lazy);
+        self.folding.set(folding);
+        result
+    }
+
+    /// Computes `id` as startup does and records how that ended: TLC keeps the value once it has
+    /// normalized it, and keeps none on an error. A refusal decides neither
     fn fold_global(&self, id: OpId) -> R<Value> {
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         let ranked = self.prog.interner.ranked();
-        // a deferred SpecProcessor fold runs with startup control even when
-        // the first use happens to be an application
-        let outer = self.keep_lazy.replace(false);
-        let result = self.eval(&op.body, &None, &Ctx::CONSTANT);
-        self.keep_lazy.set(outer);
-        let v = result?;
+        let result = self.fold(id, || {
+            let v = self.eval(&op.body, &None, &Ctx::CONSTANT)?;
+            v.normalize_constant(self.budget())?;
+            Ok(v)
+        });
         // TLC computes every such definition at startup, in their order, and interns a
         // string one makes then; the startup pass computes each that may make one, so
         // a new string here is one that pass missed, whose rank may not be TLC's
-        let at = self.startup_at.get();
-        if at.is_none() && self.prog.interner.ranked() != ranked {
+        if self.startup_at.get().is_none() && self.prog.interner.ranked() != ranked {
             return Err(Fault::unsupported(format!(
                 "the constant definition {}, which makes a string TLC interns as it computes the definitions at startup",
                 op.name
             )));
         }
-        // TLC keeps a definition's value from its own step of startup on; a
-        // substitution or replacement computing it earlier leaves it to be computed
-        // again there
-        if at.is_some_and(|at| !self.prog.plan.startup.keeps(id, at)) {
-            return Ok(v);
-        }
-        // SpecProcessor discards a constant that fails deepNormalize. Its
-        // body runs again at the use site with the current action's source
-        if let Err(fault) = v.normalize_constant(self.budget()) {
-            if fault.is_refusal() {
-                return Err(fault);
+        let v = match result {
+            Ok(v) => v,
+            Err(f) => {
+                if !f.is_refusal() {
+                    cache.memo.borrow_mut().drop_error();
+                }
+                return Err(f);
             }
-            return Ok(v);
-        }
+        };
         self.clear_sources(&v)?;
         if let Value::Lazy(l) = &v
             && self.shared_repeat(&v)?
@@ -3629,8 +3848,23 @@ impl<'p> Machine<'p> {
                 .borrow_mut()
                 .push((l.clone(), op.name.clone()));
         }
-        *cache.memo.borrow_mut() = Some(v.clone());
+        *cache.memo.borrow_mut() = Fold::Folded(v.clone());
         Ok(v)
+    }
+
+    /// [`Self::fold_global`] for a recursive function, of which TLC computes the domain alone
+    fn fold_domain(&self, id: OpId, binds: &'p [Bind]) -> R<Vec<Value>> {
+        let sets = match self.fold(id, || self.bind_sets(binds, &None, &Ctx::CONSTANT)) {
+            Ok(sets) => sets,
+            Err(f) => {
+                if !f.is_refusal() {
+                    self.prog.cache(id).rec_dom.borrow_mut().drop_error();
+                }
+                return Err(f);
+            }
+        };
+        self.store_rec_dom(id, sets.clone())?;
+        Ok(sets)
     }
 
     pub(crate) fn call_global(
@@ -3643,17 +3877,14 @@ impl<'p> Machine<'p> {
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         if op.params.is_empty() {
-            if self.kept(id) {
-                if let Some(v) = &*cache.memo.borrow() {
-                    return Ok(v.clone());
-                }
-                return self.fold_global(id);
+            if let Some(v) = self.folded(id)? {
+                return Ok(v);
             }
             if op.rec_fn
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
             {
-                let sets = self.get_or_eval_rec_dom(id, binds, cx)?;
-                return self.build_func_cons(binds, &sets, body, &None, cx);
+                let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
+                return self.build_func_cons(binds, &sets, body, &None, state.context(cx));
             }
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
@@ -3677,8 +3908,8 @@ impl<'p> Machine<'p> {
             return self.eval(&op.body, &None, cx);
         }
         if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
-            let (body, inner) = self.saved_entry(op, owner, args, env, cx)?;
-            return self.eval(body, &inner, cx);
+            let entry = self.saved_entry(op, owner, args, env, cx)?;
+            return self.eval(entry.body, &entry.env, entry.state.context(cx));
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(
@@ -3710,7 +3941,7 @@ impl<'p> Machine<'p> {
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-    ) -> R<(&'p Expr, Env<'p>)> {
+    ) -> R<RecursiveEntry<'p>> {
         let owner = &self.prog.hir.ops[owner_id];
         let (ExprKind::FuncCons(binds, _), [arg]) = (&owner.body.kind, args) else {
             return Err(Fault::unsupported("unexpected saved function application"));
@@ -3724,13 +3955,17 @@ impl<'p> Machine<'p> {
             .rev()
             .find(|(id, _)| *id == owner_id)
             .map(|(_, sets)| sets.clone());
-        let sets = match active {
-            Some(sets) => sets,
-            None => self.get_or_eval_rec_dom(owner_id, binds, cx)?,
+        let RecursiveFunction { sets, state } = match active {
+            Some(sets) => RecursiveFunction {
+                sets,
+                state: self.entry_state(owner_id),
+            },
+            None => self.recursive_function(owner_id, binds, cx)?,
         };
         let key = self.eval(arg, env, cx)?;
         self.check_function_key(&key, &sets)?;
-        function_entry(&op.body, None, key, None)
+        let (body, env) = function_entry(&op.body, None, key, None)?;
+        Ok(RecursiveEntry { body, env, state })
     }
 
     fn check_function_key(&self, arg: &Value, sets: &[Value]) -> R<()> {
@@ -4126,12 +4361,13 @@ impl<'p> Machine<'p> {
                 sets,
                 body,
                 env,
+                state,
             } => self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                 binds,
                 sets,
                 body,
                 env,
-                ctx: SnapCtx::from_ctx(cx),
+                ctx: SnapCtx::from_ctx(state.context(cx)),
                 excepts: Vec::new(),
             })),
         }
@@ -4661,25 +4897,6 @@ fn keys_listed(v: &Value) -> bool {
             .is_some_and(|spec| spec.kind == FcnKind::DomainFcn)
 }
 
-/// `r`, computed eagerly for `what`, which TLC computes only where it is used: an error
-/// there may be one TLC never meets, so the interpreter cannot report it as TLC would
-fn lazily<T>(r: R<T>, what: &str) -> R<T> {
-    r.map_err(|f| match f {
-        Fault::Eval(why)
-        | Fault::Method(why)
-        | Fault::Sourced(why)
-        | Fault::Undefined(why)
-        | Fault::Module(why)
-        | Fault::Arithmetic(_, why)
-        | Fault::EmptySequence(why)
-        | Fault::Overflow(why)
-        | Fault::Assert(why) => Fault::unsupported(format!(
-            "an error in {what}, which TLC evaluates only where it is used: {why}"
-        )),
-        u => u,
-    })
-}
-
 /// Resets the evaluation depth when an evaluation returns
 pub(crate) struct DepthGuard<'a>(&'a Cell<u32>);
 
@@ -4770,7 +4987,7 @@ impl<'p> Machine<'p> {
         e: &'p Expr,
         env: &Env<'p>,
         cx: &Ctx,
-    ) -> R<Option<(&'p Expr, Env<'p>)>> {
+    ) -> R<Option<RecursiveEntry<'p>>> {
         let args = match &e.kind {
             ExprKind::CallLocal(_, args) | ExprKind::Call(_, args) => args,
             _ => return Ok(None),
@@ -4793,7 +5010,17 @@ impl<'p> Machine<'p> {
                 };
                 let key = self.eval(arg, env, cx)?;
                 self.check_function_key(&key, &domain.sets)?;
-                return function_entry(helper, scope, key, Some(domain.clone())).map(Some);
+                let state = match &e.kind {
+                    ExprKind::Call(id, _) => self
+                        .prog
+                        .hir
+                        .ops
+                        .saved_domain_owner(*id)
+                        .map_or(EntryState::Use, |owner| self.entry_state(owner)),
+                    _ => EntryState::Use,
+                };
+                let (body, env) = function_entry(helper, scope, key, Some(domain.clone()))?;
+                return Ok(Some(RecursiveEntry { body, env, state }));
             }
             at = &frame.next;
         }
@@ -4901,6 +5128,8 @@ impl<'p> Machine<'p> {
             sets,
             body,
             env: fenv,
+            // an action walks the entry on the step being built, not on the function's state
+            state: _,
         } = target
         else {
             if matches!(
@@ -5769,6 +5998,7 @@ mod tests {
                     sets: Vec::new(),
                     body: &body,
                     env: env.clone(),
+                    state: EntryState::Use,
                 };
                 memo.put_callable(&Ctx::CONSTANT, &lam, Some(frame), &cyclic);
                 assert!(cyclic.borrow().is_empty());
@@ -5796,6 +6026,7 @@ mod tests {
                     sets: Vec::new(),
                     body: &body,
                     env: inner.clone(),
+                    state: EntryState::Use,
                 };
                 memo.put_callable(&Ctx::CONSTANT, &lam, Some(outer_frame), &cyclic);
                 assert_eq!(cyclic.borrow().len(), 1);

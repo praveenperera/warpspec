@@ -206,7 +206,7 @@ impl<'t> Admitted<'t> {
                         self.vt,
                         self.width,
                         self.code,
-                        self.extras,
+                        self.extras.clone(),
                         &request,
                         storage,
                     )

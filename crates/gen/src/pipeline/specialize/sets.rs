@@ -1061,7 +1061,7 @@ impl<'a> Spec<'a> {
             MemberShape::Union(parts) => parts.iter().any(|p| self.tests_subsets(p)),
             MemberShape::Functions(d, r) => self.tests_subsets(d) || self.tests_subsets(r),
             MemberShape::Subsets(_) => true,
-            MemberShape::Whole(e, _) => self.set_facts(e).has_subset,
+            MemberShape::Whole(e, _) => self.set_facts(e).has_subset(),
         }
     }
 

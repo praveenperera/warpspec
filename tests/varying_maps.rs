@@ -541,7 +541,38 @@ Inv == TRUE",
     .declines(&Answer::pass((71, 71, 71)));
 }
 
-/// `SYMMETRY` and `VIEW` over a map stay with the interpreter
+/// A VIEW that only reads a map compiles, and so does one of a function on compound keys
+#[test]
+fn a_view_that_holds_no_map_compiles() {
+    let cfg = "VIEW V\nINIT Init\nNEXT Next\n";
+    Model::new(
+        "ViewKeys",
+        r"EXTENDS Integers
+VARIABLES f, x
+Step == \/ DOMAIN f = {5} /\ f' = [i \in {5, 7} |-> 0]
+        \/ DOMAIN f = {5, 7} /\ f' = [i \in {5} |-> 0]
+        \/ f' = f
+Init == f = [i \in {5} |-> 0] /\ x = 0
+Next == x' = (x + 1) % 4 /\ Step
+V == <<DOMAIN f, x = 0>>",
+        cfg,
+    )
+    .compiles(&Answer::pass((3, 7, 2)));
+    Model::new(
+        "ViewPairs",
+        r#"EXTENDS Integers
+VARIABLES f, x
+Keys == {<<i, "a">> : i \in 1..2}
+Init == f = [k \in Keys |-> 0] /\ x = 0
+Next == /\ x' = (x + 1) % 3
+        /\ \E k \in Keys : f' = [f EXCEPT ![k] = 1 - @]
+V == f"#,
+        cfg,
+    )
+    .compiles(&Answer::pass((4, 9, 3)));
+}
+
+/// `SYMMETRY` over a map and a `VIEW` of one stay with the interpreter
 #[test]
 fn symmetry_and_view_over_a_map_decline() {
     let step = r"\/ DOMAIN f = {5} /\ f' = [i \in {5, 7} |-> 0]

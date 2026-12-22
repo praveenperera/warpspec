@@ -210,6 +210,30 @@ Inv == {inv}"
 }
 
 #[test]
+fn a_view_of_a_map_declines() {
+    let view = |v: &str| {
+        format!(
+            r"VARIABLES f, x
+Init == f = [i \in {{5}} |-> 0] /\ x = 0
+Next == /\ x' = 1 - x
+        /\ \/ DOMAIN f = {{5}} /\ f' = [i \in {{5, 7}} |-> 0]
+           \/ DOMAIN f = {{5, 7}} /\ f' = [i \in {{5}} |-> 0]
+V == {v}"
+        )
+    };
+    for held in ["f", "<<x, f>>", "[at |-> f]"] {
+        assert_eq!(
+            declined(&view(held), "VIEW V\n", CPU),
+            DeclineReason::UnsupportedFeature {
+                why: "a VIEW of a function whose domain changes".into()
+            },
+            "{held}"
+        );
+    }
+    compile(&view("<<x, DOMAIN f>>"), "VIEW V\n", CPU).unwrap();
+}
+
+#[test]
 fn symmetry_declines_a_map() {
     assert!(matches!(
         declined(

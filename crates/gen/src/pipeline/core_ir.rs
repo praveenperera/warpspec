@@ -431,6 +431,22 @@ fn walk_init(
     })
 }
 
+/// Prove every initial row is discarded before specializing an unreachable VIEW
+pub(super) fn all_pruned(init: &Action) -> Result<bool, DeclineReason> {
+    let mut pruned = true;
+    let _ = walk_init(init, HashMap::new(), &mut |event| {
+        if let InitEvent::Generated {
+            decision: InitDecision::Keep,
+            ..
+        } = event
+        {
+            pruned = false;
+        }
+        Ok(())
+    })?;
+    Ok(pruned)
+}
+
 /// One startup action, even when several actions share a name or predicate
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
@@ -854,8 +870,13 @@ fn calls_runtime(stmt: &Stmt) -> bool {
 
 /// Whether evaluating a state check needs the checker's runtime
 pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
+    block_needs_runtime(&inv.body)
+}
+
+/// Whether evaluating a block would observe or modify the runtime
+pub(super) fn block_needs_runtime(block: &Block) -> bool {
     let mut found = false;
-    each_block_stmt(&inv.body, &mut |s| found |= calls_runtime(s));
+    each_block_stmt(block, &mut |s| found |= calls_runtime(s));
     found
 }
 

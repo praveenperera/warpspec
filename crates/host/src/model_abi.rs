@@ -603,6 +603,7 @@ struct LiveFns {
 
 /// A checked model: its callbacks, and its names and tables copied into the runner
 struct Loaded {
+    unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     ctx: *mut c_void,
     words: usize,
     successors: SuccFn,
@@ -802,8 +803,10 @@ pub type LiveAtomFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const 
 
 /// What the runner knows of a model compiled in this process beyond what the C ABI's table
 /// says, which a model library cannot give: the generator's description of the lowering tells it
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Extras {
+    /// Initial states the search checks without a key
+    pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     /// Whether TLC stops with an error evaluating the VIEW of an initial state once Init's
     /// states before it are checked (the generated model's `INIT_ERROR`), as the runner then
     /// does too; only a model with `has_view` sets it
@@ -1248,6 +1251,7 @@ unsafe fn parse_checked(
     }));
 
     Ok(Loaded {
+        unkeyed_init: extras.unkeyed_init,
         ctx: vt.ctx,
         words: m.words,
         successors,
@@ -1820,6 +1824,10 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     #[inline]
     fn meta() -> &'static SpecMeta {
         current().meta
+    }
+
+    fn unkeyed_init() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> {
+        current().unkeyed_init.clone()
     }
 
     fn init() -> &'static [[u64; W]] {

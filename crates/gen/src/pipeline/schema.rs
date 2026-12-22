@@ -186,6 +186,11 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
     let view = match solved.view() {
         // the VIEW's value occupies one slot past the state's variables
         Some(v) => {
+            if repr::holds_map(&repr::project(v, tree, repr::Maps::Stored).1) {
+                return Err(DeclineReason::UnsupportedFeature {
+                    why: "a VIEW of a function whose domain changes".into(),
+                });
+            }
             let slot = VarId::from_index(input.program.vars.len());
             let mut end = Width::ZERO;
             let slot = Slot {

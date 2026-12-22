@@ -16,16 +16,16 @@ pub use crate::check_order::{
 
 /// A replay cut belongs to an occurrence, not to its fingerprint
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Event {
+enum Event<T> {
     EffectsThrough(u32),
-    Candidate(u32, Item),
+    Candidate(u32, T),
 }
 
-fn ordered(
+fn ordered<T>(
     mode: CheckMode,
-    items: impl IntoIterator<Item = (u32, Item)>,
+    items: impl IntoIterator<Item = (u32, T)>,
     mut advance: impl FnMut(u32),
-) -> impl Iterator<Item = (u32, Item)> {
+) -> impl Iterator<Item = (u32, T)> {
     let constraint_first = mode.constraint_before_invariants();
     let mut through = None;
     items.into_iter().flat_map(move |(at, item)| {
@@ -54,6 +54,35 @@ fn start_through<P: Spec>(at: u32) {
 /// check stops before its constraint; a duplicate in BFS still runs its effects
 pub(crate) fn replay<P: Spec>(mode: CheckMode) -> impl Iterator<Item = (u32, Item)> {
     ordered(mode, items::<P>(), |at| {
+        if P::meta().runtime.is_some() {
+            start_through::<P>(at);
+        }
+    })
+}
+
+/// Claim replay needs even a passing pruned row to account for every generation
+pub(crate) enum ClaimRoot {
+    Listed(Item),
+    Unkeyed(warpspec_abi::wire::claim::UnkeyedInit),
+}
+
+pub(crate) fn claim_roots<P: Spec>(mode: CheckMode) -> impl Iterator<Item = (u32, ClaimRoot)> {
+    use warpspec_abi::wire::claim::UnkeyedInit;
+    let others = P::unkeyed_init();
+    let mut roots = items::<P>().into_iter()
+        .filter(|(_, item)| others.is_empty() || matches!(item, Item::Kept(_)))
+        .map(|(at, item)| (at, ClaimRoot::Listed(item)))
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        for row in others {
+            let at = match row {
+                UnkeyedInit::Pruned { at, .. } | UnkeyedInit::View { at, .. } => at,
+            };
+            roots.push((at, ClaimRoot::Unkeyed(row)));
+        }
+        roots.sort_by_key(|(at, _)| *at);
+    }
+    ordered(mode, roots, |at| {
         if P::meta().runtime.is_some() {
             start_through::<P>(at);
         }

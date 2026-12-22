@@ -367,6 +367,7 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
 /// answer
 #[test]
 fn a_walk_tests_a_lazy_filter_as_tlc_does() {
+    hidden_members_never_pass();
     let filter = |pred: &str| format!("{{p \\in ({{0, 1}} \\X (0..1)) : {pred}}}");
     let div = filter("6 \\div (p[1] - 1) > 0");
     let assert = filter("Assert(p[1] # 1, \"boom\")");
@@ -426,6 +427,82 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
             Some(want_interp),
             "{name} on interp"
         );
+    }
+}
+
+/// A stored lazy set compares a tested value with members its listing hides. TLC 2026.11.28
+/// exits 76 on each unsafe case, 2 distinct and 2 generated, where the compiled checks passed
+/// after comparing with the listed members alone. The others pass with the same counts
+fn hidden_members_never_pass() {
+    let cases = [
+        // (set, test, passes, what the interpreter exits with)
+        (
+            "{p \\in {m, \"a\"} \\X {1} : p[1] = m}",
+            "<<1, 1>> \\notin s",
+            false,
+            1,
+        ),
+        (
+            "{p \\in {1} \\X {1} : p[1] = 2}",
+            "~({<<\"a\", 1>>} \\subseteq s)",
+            false,
+            1,
+        ),
+        (
+            "({m, \"a\"} \\X {1}) \\ {<<\"a\", 1>>}",
+            "<<1, 1>> \\notin s",
+            false,
+            76,
+        ),
+        ("{1} \\X {}", "<<\"a\", 1>> \\notin s", false, 76),
+        (
+            "{p \\in {m, \"a\"} \\X {1} : p[1] = m}",
+            "<<m, 1>> \\in s",
+            true,
+            0,
+        ),
+        (
+            "{p \\in {1, 2} \\X {1, 2} : FALSE}",
+            "<<1, 2>> \\notin s",
+            true,
+            0,
+        ),
+    ];
+    for (i, (set, test, passes, interp)) in cases.into_iter().enumerate() {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers\nCONSTANT m\nVARIABLES n, s\nView == n\n\
+             Init == n = 0 /\\ s = {set}\nNext == n = 0 /\\ n' = 1 /\\ s' = s\n\
+             Inv == n = 0 \\/ {test}\n====\n"
+        );
+        let cfg = format!("{}INVARIANT Inv\nCONSTANT m = m\n", cfg(true));
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+            // compact and spill require a compiled search
+            let used = if b == "interp" { 1 } else { 3 };
+            for (j, mode) in modes(dir.path(), &i.to_string())
+                .iter()
+                .take(used)
+                .enumerate()
+            {
+                let (code, v) = check(&spec, &conf, b, mode);
+                let at = format!("{set}, {test} on {b} {mode:?}: {v}");
+                let want = match b {
+                    _ if passes => 0,
+                    "jit" | "rustc" => 1,
+                    _ if j > 0 => 1,
+                    _ => interp,
+                };
+                assert_eq!(code, Some(want), "{at}");
+                if want == 1 {
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+                } else {
+                    let (d, g, _) = stopped_counts(&v);
+                    assert_eq!((d, g), (2, 2), "{at}");
+                }
+            }
+        }
     }
 }
 

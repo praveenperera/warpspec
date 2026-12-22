@@ -1053,6 +1053,7 @@ pub fn analyze<'i, 's>(
     let graph = CallGraph::new(input, prepared.roots(input));
     unsupported(input, &graph)?;
     admission(input, &graph)?;
+    startup_functions(input, &graph)?;
     let search = prepared.admit()?;
 
     let sccs = graph.sccs();
@@ -1239,6 +1240,29 @@ fn unsupported(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), Decli
         Some(why) => Err(DeclineReason::UnsupportedFeature { why }),
         None => Ok(()),
     }
+}
+
+/// Declines where the search reaches a recursive function that reads the state and that TLC
+/// keeps from startup. TLC keeps it unbuilt on startup's empty state, so an entry reading the
+/// state fails at every use, where its compiled body would read the state searched. The
+/// interpreter owns whether startup kept the function and what a use of it gives
+fn startup_functions(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {
+    let ops = &input.program.ops;
+    for (id, op) in ops.iter().filter(|(id, _)| graph.reachable[id.index()]) {
+        let owner = op.rec_dom_owner.unwrap_or(id);
+        let function = &ops[owner];
+        if function.startup.keeps_domain() && function.startup_reads_state {
+            return Err(DeclineReason::IdentitySensitive {
+                op: Some(owner),
+                expr: None,
+                why: format!(
+                    "the recursive function {} reads the state and TLC keeps it from startup",
+                    function.name
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Declines where a startup value the search reads is not canonical

@@ -45,7 +45,7 @@ After an evaluation error, TLC can expand the parent again to report the call st
 
 A stopped check omits the raw `runner` report. An encoding limit can keep the path and prints up to the limit. A full table can keep the prints that came before it.
 
-On all CPU backends, `check --json` includes `trace_rebuild` if TLC encounters an error when it rebuilds the last step. The JSON trace keeps the search path even if TLC stops printing before the last state.
+On all CPU backends, `check --json` includes `trace_rebuild` if TLC encounters an error when it rebuilds the last step. The JSON trace ends at the last state TLC prints before that error.
 
 When a compiled `check --json` report includes `runner`, `runner.trace_recovery` identifies why recovery could not be verified. If only the display failed, `runner.trace_unprintable` is true. For example, if a constraint fails on a successor with an unreadable lazy value, the report keeps the evaluation error and counts but omits the trace. If no action can reproduce a failing successor of the initial state, TLC prints only the initial state. The JSON trace records the path the search found. If the worker reconstructs that path when it runs `Init` again, `runner.trace_rebuild_detail` is `recovered_null` and `POSTCONDITION` and `-dumpTrace` still use the full path. Otherwise the detail is `null_successor` and neither runs.
 
@@ -187,6 +187,12 @@ The report never prints what the spec's `Print` calls print, writes its files or
 `--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
 
 ### Counterexamples, VIEW and SYMMETRY
+
+Membership in a powerset TLC keeps lazily can raise an error even when membership in a list of the same subsets returns false. `m \in SUBSET {1}` fails for a value that is not a set, and `{"a", 2} \in SUBSET {1}` fails because `"a"` cannot be compared with `1`. The same rule applies to a stored `SUBSET S` and to any lazy set that tests through one, such as `A \X SUBSET S`, `[A -> SUBSET S]`, `Seq(SUBSET S)`, a union with a powerset or a filter over one. Including the set in a `VIEW` does not change the rule.
+
+Any other set TLC keeps lazily is tested through the sets it was built from too, and comparing the value with a member the result does not list can raise the same error. For `y = {p \in {1} \X {1} : p[1] = 2}`, which lists nothing, `<<"a", 1>> \in y` can fail because TLC compares `"a"` with `1`. This holds for a filter, `\cap`, `\`, a product, a record set, a function set and a union over one, and for `\in`, `\notin`, `\subseteq`, `\cap`, `\` and an application of a function on the set.
+
+Compiled checks keep these tests when the tested value is proven comparable with every member TLC may compare it with, listed or not. Type checks such as `p \in Node \X SUBSET Node` and `s \in Quorum` can therefore compile when the values are subsets of the right kind, and `<<1, 2>> \notin edges` compiles for `edges = {e \in {1, 2} \X {1, 2} : FALSE}`. Otherwise, automatic selection uses the interpreter when the storage mode permits it, and an explicit compiled backend stops without a verdict. Without a `VIEW`, this can also happen when a variable is assigned sets that hide members of kinds TLC cannot compare, such as a filter that keeps nothing over `{1} \X {1}` in one step and over `{"a"} \X {1}` in another. With or without one, it happens when a model value is tested in an empty product with a powerset factor. An explicit set such as `{{}, {1}}` uses ordinary membership. For a stored filter such as `{i \in SUBSET {1} : TRUE}`, compiled checks accept `{1} \in y` and decline `m \notin y` for a model value `m`, whether or not the view includes `y`.
 
 Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, and liveness violations print the lasso's stem and cycle. Each state prints through the cfg's `ALIAS` when it names one, as TLC prints it.
 

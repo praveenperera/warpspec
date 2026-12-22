@@ -8,6 +8,8 @@
 - Internal failures stop with `error.reason: "fault"` and exit 1 without retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.
 - `--cpu-backend jit` and `--cpu-backend rustc` run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile; the other Bags operators TLC computes in Java still use the interpreter.
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged. The interpreter refused it before.
+- The interpreter evaluates a definition that passes a state-reading operator, such as a fold over a `LAMBDA`, at each use as TLC does instead of reporting a false evaluation error. An unused one no longer stops the check.
+- A recursive function that reads the state only through an operator argument, such as `f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]`, keeps no state, as in TLC. Its domain and any entry that needs no state answer, and an entry that reads the state is an evaluation error (exit 75) instead of a pass. The compiled backends decline a search that uses one.
 
 ## [0.5.0] - 2026-12-13
 

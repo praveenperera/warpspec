@@ -2603,12 +2603,23 @@ impl<P: Spec> Discoveries<P> {
         self.states.into_iter().map(|s| s.as_ref()[..P::words()].to_vec()).collect()
     }
 
-    fn admit(&mut self, index: &mut crate::explore::ClaimIndex, state: P::St)
+    fn admit(&mut self, index: &mut crate::explore::ClaimIndex, mode: CheckMode, state: P::St)
         -> Result<warpspec_abi::wire::claim::Candidate, crate::explore::IndexStop>
     {
         use warpspec_abi::wire::claim::{Admission, Candidate};
         let admission = match index.admit::<P>(&self.states, &state)? {
-            Some(discovery) => Admission::Seen { discovery },
+            Some(discovery) => {
+                // TLC's random depth-first order picks which state stands for a merged class,
+                // so no verdict of this search's own representative is TLC's
+                if mode == CheckMode::Dfid
+                    && P::meta().view
+                    && self.states[discovery as usize].as_ref()[..P::words()]
+                        != state.as_ref()[..P::words()]
+                {
+                    return Err(crate::explore::IndexStop::MergedView);
+                }
+                Admission::Seen { discovery }
+            }
             None => {
                 self.states.push(state);
                 Admission::New
@@ -2821,6 +2832,10 @@ fn search_indexed<P: Spec>(
         crate::explore::IndexStop::Full(limit) => Ok(SearchExit::Stopped(EngineStop {
             reason: Stop::Capacity { limit }, progress: Progress::Unavailable,
         })),
+        crate::explore::IndexStop::MergedView => Ok(crate::generated::claim_refusal(
+            "--dfid under the cfg's VIEW merged distinct states, whose representative depends on TLC's discovery order",
+            Progress::Unavailable,
+        )),
     };
     let damaged = |why: &'static str| SearchExit::Stopped(EngineStop {
         reason: Stop::Internal { message: why.to_owned().try_into().expect("nonempty fault") },
@@ -2853,14 +2868,10 @@ fn search_indexed<P: Spec>(
     };
     let mut events = Vec::new();
     let walk = matches!(request.search, Search::Generate(_) | Search::Simulate(_));
-    for (position, (at, item)) in replay_init::<P>(mode).enumerate() {
+    use crate::init_order::ClaimRoot;
+    use warpspec_abi::wire::claim::UnkeyedInit;
+    for (position, (at, item)) in crate::init_order::claim_roots::<P>(mode).enumerate() {
         let ordinal = u64::from(at);
-        let Item::Kept(index) = item else {
-            return Ok(refusal(
-                "missing pruned Init state",
-                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
-            ));
-        };
         // histories require every root, but a walk names the failing state by its
         // original place in the batch, including any passing pruned states before it
         if !walk && ordinal != position as u64 {
@@ -2869,9 +2880,38 @@ fn search_indexed<P: Spec>(
                 crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
             ));
         }
-        let state = P::init()[index];
-        if !walk {
-            let root = match seen.admit(table, state) {
+        let (state, fate) = match item {
+            ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Fate::Kept),
+            ClaimRoot::Listed(Item::Pruned(_)) => return Ok(refusal(
+                "missing pruned Init state",
+                crate::init_order::claim_progress::<P>(mode, position as u64, seen.states.len()),
+            )),
+            ClaimRoot::Unkeyed(UnkeyedInit::Pruned { state, .. }) => {
+                if !meta.view || state.len() != P::words() {
+                    return Ok(damaged("invalid pruned initial row"));
+                }
+                let mut padded = vec![0; P::W];
+                padded[..P::words()].copy_from_slice(&state);
+                history.roots.push(Candidate { state, admission: Admission::Pruned });
+                (P::load(&padded), Fate::Pruned)
+            }
+            ClaimRoot::Unkeyed(UnkeyedInit::View { state, fault, .. }) => {
+                if !meta.view || meta.init_error != Some(InitStop::View) || ordinal + 1 != meta.init_generated {
+                    return Ok(damaged("invalid initial VIEW failure"));
+                }
+                if mode != CheckMode::Bfs {
+                    return Ok(refusal("unsupported initial VIEW failure", Progress::Unavailable));
+                }
+                history.roots.push(Candidate { state, admission: Admission::BeforeInsertion });
+                return Ok(SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+                    checked: history.roots,
+                    tail: InitTail::Immediate,
+                    failure: InitFault::Check(InitialCheck::View { fault }),
+                })));
+            }
+        };
+        if !walk && fate == Fate::Kept {
+            let root = match seen.admit(table, mode, state) {
                 Ok(root) => root,
                 Err(stop) => return capacity(stop),
             };
@@ -2888,7 +2928,7 @@ fn search_indexed<P: Spec>(
             let overflow = predicate == (Predicate::EncodingOverflow {});
             let failure = InitialCheck::Invariant {
                 which,
-                fate: Fate::Kept,
+                fate,
                 predicate,
             };
             match request.search {
@@ -3018,7 +3058,7 @@ fn search_indexed<P: Spec>(
                     generated_in =
                         generated_in.checked_add(1).ok_or_else(|| eyre!("checkpoint count overflow"))?;
                     let restored = seen
-                        .admit(table, state)
+                        .admit(table, mode, state)
                         .map_err(|_| eyre!("cannot restore checkpoint discovery"))?;
                     ensure!(restored == *candidate, "inconsistent checkpoint discovery");
                 }
@@ -3200,7 +3240,7 @@ fn search_indexed<P: Spec>(
                             stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
                             return true;
                         };
-                        let candidate = match seen.admit(table, *b.state) {
+                        let candidate = match seen.admit(table, mode, *b.state) {
                             Ok(c) => c,
                             Err(error) => {
                                 stop = Some(RowStop::Storage(error));
@@ -3290,7 +3330,28 @@ fn search_indexed<P: Spec>(
                 }
                 BuildOutcome::Failed { fault, site } => {
                     stop = Some(match replay.next(action, b.slot, b.cursor, 0) {
-                        Some(occurrence) => failed_build(fault, site, occurrence),
+                        Some(occurrence) => {
+                            let raised = warpspec_abi::FaultKind::from_code(fault)
+                                .filter(|kind| !kind.is_pruning())
+                                .and_then(|kind| kind.raised())
+                                .filter(|r| *r != RaisedKind::Unknown);
+                            if meta.view && site == warpspec_abi::GENERATED_SITE
+                                && let Some(raised) = raised
+                            {
+                                row.emissions.push(Emission {
+                                    occurrence,
+                                    candidate: Candidate {
+                                        state: b.state.as_ref()[..P::words()].to_vec(),
+                                        admission: Admission::BeforeInsertion,
+                                    },
+                                });
+                                RowStop::Fault(ExpansionFault::Check(SuccessorCheck::View {
+                                    fault: warpspec_abi::wire::claim::Fault { site, raised },
+                                }))
+                            } else {
+                                failed_build(fault, site, occurrence)
+                            }
+                        }
                         None => RowStop::Damaged(ACTIONS_OUT_OF_ORDER),
                     });
                     true

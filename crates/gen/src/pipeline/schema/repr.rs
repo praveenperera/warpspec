@@ -241,6 +241,19 @@ fn varying(vs: &[CanonValue], tree: &Tree) -> Option<(Sort, Bounds)> {
     ))
 }
 
+/// Whether some value within `bounds` is a function whose domain changes. A VIEW holds none: its
+/// key hashes a value's structure, and such a function is a sequence, a record or neither by the
+/// domain it has at the time
+pub(super) fn holds_map(bounds: &Bounds) -> bool {
+    match bounds {
+        Bounds::Map { .. } => true,
+        Bounds::SeqLen { elem, .. } | Bounds::SetCap { elem, .. } => holds_map(elem),
+        Bounds::Tuple(parts) => parts.iter().any(holds_map),
+        Bounds::Record(fields) => fields.values().any(holds_map),
+        Bounds::None | Bounds::IntRange { .. } | Bounds::FiniteDomain(_) | Bounds::Dynamic => false,
+    }
+}
+
 /// Whether [`repr_of`] stores a value of `sort` within `bounds` in one packed leaf, which is
 /// what the state decoder reads at each key of a map
 fn one_leaf(sort: &Sort, bounds: &Bounds, tree: &Tree) -> bool {
