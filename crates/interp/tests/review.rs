@@ -813,6 +813,46 @@ fn a_symmetry_set_of_fewer_than_two_is_ignored() {
 }
 
 #[test]
+fn a_symmetry_set_is_checked_for_functions_before_its_size() {
+    let check_set = |set: &str| {
+        let tla = format!(
+            "---- MODULE SymSet ----\nEXTENDS Integers\nCONSTANTS a, b\nVARIABLE x\nP == {{a, b}}\n\
+             Init == x = a\nNext == x' \\in P\nSym == {set}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCONSTANTS a = a b = b\nSYMMETRY Sym\n";
+        run_inline("symmetry-set", "SymSet", &tla, cfg, &[])
+    };
+    // TLC: exit 255, "The symmetry values must be function records."
+    for set in ["{1, 2}", "{1}", "{<<1>>, <<2>>}", "{[f |-> 1], [f |-> 2]}"] {
+        match check_set(set) {
+            Err(Stop::Unsupported(m)) => {
+                assert_eq!(m, "a SYMMETRY whose members are not functions", "{set}")
+            }
+            other => panic!("expected {set} refused, got {other:?}"),
+        }
+    }
+    // TLC: exit 255, "The symmetry operator must specify a set of functions."
+    for set in ["[P -> P]", "[{a} -> {a}]", "1..0"] {
+        match check_set(set) {
+            Err(Stop::Unsupported(m)) => {
+                assert_eq!(
+                    m, "a SYMMETRY that is not an enumerated set of functions",
+                    "{set}"
+                )
+            }
+            other => panic!("expected {set} refused, got {other:?}"),
+        }
+    }
+    // TLC accepts functions over any domain and ignores a set this small: exit 0
+    let r = check_set(r"{[i \in {1} |-> 1], [i \in {2} |-> 2]}").expect("a report");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (2, 5, 2)
+    );
+}
+
+#[test]
 fn slots_fill_where_the_compiled_checkers_table_does() {
     // x = 5 fails Inv as the sixth distinct state, which five slots cannot hold, but its
     // level is checked to the end, so the failure is TLC's with TLC's totals

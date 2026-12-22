@@ -46,6 +46,7 @@ use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use crate::{DiagnosticStack, EvaluationDiagnostic, ShownState, SpecLoc};
 use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_tlc_value::RuntimeClass;
 use warpspec_value::TlcException;
 
 pub use crate::memory::MemoryLimit;
@@ -3458,9 +3459,29 @@ fn written_operands(m: &Machine<'_>, e: &Expr) -> usize {
     }
 }
 
+/// The functions a SYMMETRY lists. TLC checks Java classes before it compares the set's size with
+/// its written operands (`Tool.getSymmetryPerms`) and stops where one is wrong, so a set it would
+/// go on to ignore is refused too. It takes only a set enumeration of `FcnRcdValue`s, never a lazy
+/// set such as `[S -> S]`, nor a tuple or a record
+fn symmetry_members(m: &Machine<'_>, set: &Value) -> R<Items<Value>> {
+    if set.runtime_class() != RuntimeClass::SetEnum {
+        return Err(Fault::unsupported(
+            "a SYMMETRY that is not an enumerated set of functions",
+        ));
+    }
+    let members = set.members(m.budget())?;
+    let function = |p: &Value| p.runtime_class() == RuntimeClass::FcnRcd;
+    if !members.iter().all(function) {
+        return Err(Fault::unsupported(
+            "a SYMMETRY whose members are not functions",
+        ));
+    }
+    Ok(members)
+}
+
 pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
-    let members = set.members(m.budget())?;
+    let members = symmetry_members(m, &set)?;
     if members.len() < 2 || members.len() <= written_operands(m, e) {
         return Ok(Vec::new());
     }
@@ -3469,7 +3490,7 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<At
         let mut map = HashMap::new();
         let graph = p
             .graph(m.budget())?
-            .ok_or_else(|| Fault::unsupported("a SYMMETRY whose members are not functions"))?;
+            .expect("a SYMMETRY member is a function");
         for (k, v) in graph.iter() {
             match (k, v) {
                 (Value::Model(a), Value::Model(_)) => {

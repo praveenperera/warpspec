@@ -2,12 +2,34 @@
 //! though a member swaps A and B, where reducing by that swap would merge x = A with x = B:
 //! one of a single member, and one with no more members than its definition's outermost
 //! operator is written with arguments, as a set whose members are listed has; and a member
-//! that is not a permutation, which TLC takes as given and every engine refuses
-//! (TLC 2026.11.28)
+//! that is not a permutation, which TLC takes as given and every engine refuses. A set TLC would
+//! ignore must still be an enumerated set of functions, as TLC checks that first (TLC 2026.11.28)
 
 use serde_json::json;
 
-use crate::support::{Expect, Tlc, assert_every_run, assert_report, check_fixture_with};
+use crate::support::{
+    Expect, Tlc, assert_every_run, assert_report, check_every_run, check_fixture_with,
+};
+
+/// Asserts every run of a spec over `S == {a, b}` whose SYMMETRY is defined as `set` reports `want`
+fn assert_symmetry_set(set: &str, want: &Tlc) {
+    let tla = format!(
+        r"---- MODULE M ----
+EXTENDS Integers, Sequences, TLC
+CONSTANTS a, b
+VARIABLE x
+S == {{a, b}}
+Init == x = a
+Next == x' \in S
+Sym == {set}
+Safe == x \in S
+===="
+    );
+    let cfg = "INIT Init\nNEXT Next\nCONSTANTS a = a b = b\nSYMMETRY Sym\nINVARIANT Safe\n";
+    for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
+        assert_report(&format!("{set} on {run:?}"), code, v, want);
+    }
+}
 
 #[test]
 fn a_symmetry_set_of_one_permutation_reduces_nothing() {
@@ -30,6 +52,15 @@ fn a_symmetry_set_of_one_permutation_reduces_nothing() {
         &[],
         &Expect::everywhere(Tlc::Passed((2, 4, 1))),
     );
+    // functions TLC accepts and then ignores, though they permute no model values: exit 0,
+    // 2 distinct states, 5 generated, depth 2, where a reduction would keep one state
+    for set in [
+        r"{[i \in {1} |-> a]}",
+        r#"{[s \in {"f"} |-> a]}"#,
+        r"{<<a>> @@ <<b>>}",
+    ] {
+        assert_symmetry_set(set, &Tlc::Passed((2, 5, 2)));
+    }
 }
 
 #[test]
@@ -51,5 +82,18 @@ fn a_symmetry_member_that_is_not_a_permutation_is_refused() {
             let (code, v) = check_fixture_with("NotPerm", &args);
             assert_report(&format!("NotPerm {args:?}"), code, v, &Tlc::Refused);
         }
+    }
+    // TLC checks that the set enumerates functions before it ignores one this small, and exits
+    // 255 on each of these before the search
+    for set in [
+        "{1, 2}",
+        r"{[v \in S |-> v], a}",
+        "{<<a>>}",
+        "{[f |-> a]}",
+        "1..0",
+        "[{a} -> {a}]",
+        r"{f \in [S -> S] : f[a] # f[b]}",
+    ] {
+        assert_symmetry_set(set, &Tlc::Refused);
     }
 }
