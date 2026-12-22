@@ -207,6 +207,21 @@ Inv == {inv}"
     compile(&built, "INVARIANT Inv\n", CPU).unwrap();
     let applied = sets(r"\A n \in x : [i \in x |-> i + 1][n] = n + 1");
     compile(&applied, "INVARIANT Inv\n", GPU).unwrap();
+    // a fixed domain compiles there on integers and only on a CPU on tuples
+    let fixed = |key: &str, other: &str| {
+        format!(
+            r"VARIABLE f
+Init == f = [k \in {{{key}, {other}}} |-> 0]
+Next == f' = [f EXCEPT ![{key}] = 1 - @]"
+        )
+    };
+    compile(&fixed("4", "7"), "", GPU).unwrap();
+    let pairs = fixed("<<1, 2>>", "<<2, 1>>");
+    compile(&pairs, "", CPU).unwrap();
+    assert!(matches!(
+        declined(&pairs, "", GPU),
+        DeclineReason::UnsupportedFeature { why } if why.starts_with("a function on values of sort")
+    ));
 }
 
 #[test]

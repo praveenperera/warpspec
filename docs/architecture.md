@@ -538,7 +538,7 @@ A constructor over a domain known only at run time, such as `[y \in DOMAIN B \cu
 
 - A map under `SYMMETRY`, whose permutations rename keys.
 - A `VIEW` whose value is or holds a map. Its key hashes the value's structure, which for a map depends on the domain of the moment. A `VIEW` may still read one, as `DOMAIN f` does.
-- A map on a GPU target, for a search or random walks. A variable holding one falls back to an interned handle, and an expression building one is refused by name, both before any device work. Automatic selection then runs the CPU.
+- A map on a GPU target, for a search or random walks. A variable holding one falls back to an interned handle, and an expression building one is refused by name, both before any device work. Automatic selection then runs the CPU. A function on compound keys such as tuples, even on a domain that never changes, is refused on a GPU as well.
 - An operand of another kind passed to `SetToBag` or `BagToSet`, where TLC raises an error.
 - An invariant that fails to evaluate on a successor, as for any other function.
 

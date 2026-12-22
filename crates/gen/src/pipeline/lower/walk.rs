@@ -987,8 +987,9 @@ impl<'m> Ctx<'m> {
     }
 
     /// Whether the scalar `x` of kind `k`, which no set of integers is asked of, is in its
-    /// kind's universe, and its position there (0 when not). Only a search that compared `x` with the universe answers absence: a
-    /// scalar of another kind, which TLC cannot compare, is declined
+    /// kind's universe, and its position there (0 when not). Only a search that compared `x`
+    /// with the universe answers absence: a scalar of another kind, which TLC cannot compare,
+    /// is declined
     fn position(
         &self,
         b: &mut BlockBuilder<'_, '_>,

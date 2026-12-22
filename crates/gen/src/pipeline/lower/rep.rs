@@ -93,6 +93,15 @@ struct Compounds {
     keys: Vec<CanonValue>,
 }
 
+/// Whether a register may hold a function on tuples, records, sets or functions
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompoundKeys {
+    /// By their place among the ones the model gives some function
+    Indexed,
+    /// On a GPU, where no test runs a search over them
+    Refused,
+}
+
 /// The values of each scalar kind the model names, in TLC's order, and the longest sequence
 /// a register holds
 pub struct Universes {
@@ -121,6 +130,7 @@ impl Universes {
         tree: &Tree,
         sequence_room: u32,
         names: &[String],
+        compound: CompoundKeys,
     ) -> Result<Self, DeclineReason> {
         let mut seen: Vec<CanonValue> = Vec::new();
         let mut fields = std::collections::BTreeSet::new();
@@ -270,6 +280,10 @@ impl Universes {
             .chain(&constant_functions)
         {
             compound_domains(sort, &mut domains);
+        }
+        match compound {
+            CompoundKeys::Indexed => {}
+            CompoundKeys::Refused => domains.clear(),
         }
         for sort in domains {
             let keys = fun_keys
