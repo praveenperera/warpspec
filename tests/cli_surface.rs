@@ -247,7 +247,7 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
             0,
             json!([
                 ["Init", 2, 2],
-                ["Add", 6, 10],
+                ["Add", 6, 12],
                 ["Swap", 0, 8],
                 ["Never", 0, 0]
             ]),
@@ -291,7 +291,7 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
                     rows.map(|a| a[k].as_u64().unwrap()).sum::<u64>()
                 };
                 assert_eq!(r["stats"]["distinct"], sum("distinct"), "{cpu}: {r}");
-                assert_eq!(r["stats"]["generated"], sum("generated") + pruned);
+                assert_eq!(r["stats"]["generated"], sum("generated"), "{cpu}: {r}");
                 let holds = if key == "dump_dot" {
                     json!({"path":"out","nodes":graph.0,"edges":graph.1})
                 } else {
@@ -1180,6 +1180,124 @@ fn a_failed_user_log_preserves_the_state_dump() {
         "{text}"
     );
     assert_eq!(fs::read(dump).unwrap(), b"before");
+}
+
+/// A model that prints `startup` before its search and `search` at each of its 12 steps, whose
+/// trace file is longer than one block of a file size limit where its dump is not
+#[cfg(target_os = "linux")]
+fn printing_model(startup: &str, search: &str) -> TempDir {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        format!("---- MODULE Ring ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME PrintT(\"{startup}\")\nInit == x = 0\nNext == PrintT(\"{search}\") /\\ x' = x + 1\nInv == x < 12\n====\n"),
+    )
+    .unwrap();
+    dir
+}
+
+/// `warpspec tlc` writing the trace of [`printing_model`] and its prints to `prints.log`,
+/// under a file size limit of `blocks`
+#[cfg(target_os = "linux")]
+fn logged(dir: &TempDir, blocks: &str, dump: bool) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(dir.path())
+        .args(["-c", "ulimit -f \"$1\"; shift; exec \"$@\"", "sh", blocks])
+        .arg(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["tlc", "--cpu-backend", "interp"]);
+    if dump {
+        cmd.args(["-dump", "states"]);
+    }
+    cmd.args(["-userFile", "prints.log"])
+        .args(["-dumpTrace", "json", "trace.json", "Ring"]);
+    cmd
+}
+
+/// Whether live progress wrote the startup prints first or the answer did, a failed commit
+/// leaves them once and nothing the search printed
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_commit_leaves_only_startup_prints_in_the_user_file() {
+    for dump in [true, false] {
+        for interval in ["3600", "0.00001"] {
+            let dir = printing_model("startup", "search");
+            fs::write(dir.path().join("states.dump"), "before").unwrap();
+            let out = logged(&dir, "1", dump)
+                .env("WARPSPEC_PROGRESS_INTERVAL", interval)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{dump} {interval}: {out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                text.contains("cannot commit the check's writes: File too large"),
+                "{text}"
+            );
+            assert!(!text.contains("is violated"), "{text}");
+            let prints = fs::read_to_string(dir.path().join("prints.log")).unwrap();
+            assert_eq!(prints, "\"startup\"\n", "{dump} {interval}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("states.dump")).unwrap(),
+                "before"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_user_file_write_leaves_no_trace_file() {
+    let long = "p".repeat(2000);
+    for dump in [true, false] {
+        // the search's prints pass the limit, or the startup's alone do
+        for (startup, search, kept) in [("startup", &*long, "\"startup\"\n"), (&long, "s", "")] {
+            let dir = printing_model(startup, search);
+            fs::write(dir.path().join("states.dump"), "before").unwrap();
+            let out = logged(&dir, "1", dump).output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{dump}: {out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains("File too large"), "{text}");
+            assert!(!text.contains("is violated"), "{text}");
+            let prints = fs::read_to_string(dir.path().join("prints.log")).unwrap();
+            assert_eq!(prints, kept, "{dump}");
+            assert!(!dir.path().join("trace.json").exists(), "{dump}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("states.dump")).unwrap(),
+                "before"
+            );
+        }
+    }
+}
+
+/// A pipe cannot give back what it took, so it takes the search's prints only once the
+/// commit succeeded
+#[cfg(target_os = "linux")]
+#[test]
+fn a_user_file_that_is_a_pipe_takes_the_search_prints_after_the_commit() {
+    for dump in [true, false] {
+        for (blocks, code) in [("1", 1), ("unlimited", 12)] {
+            let dir = printing_model("startup", "search");
+            let pipe = dir.path().join("prints.log");
+            let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+            assert!(made.success());
+            let reader = std::thread::spawn(move || fs::read_to_string(pipe).unwrap());
+            let out = logged(&dir, blocks, dump).output().unwrap();
+            assert_eq!(out.status.code(), Some(code), "{dump}: {out:?}");
+            let prints = reader.join().unwrap();
+            let mut expected = "\"startup\"\n".to_owned();
+            if code == 12 {
+                // as TLC does, the 12 steps print in the search, again as the trace of the false
+                // invariant is recovered and again as its counterexample is built
+                expected += &"\"search\"\n".repeat(3 * 12);
+                expected += "\"CounterExample written: trace.json\"\n";
+            }
+            assert_eq!(prints, expected, "{dump} {blocks}");
+            assert_eq!(dir.path().join("states.dump").exists(), dump && code == 12);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

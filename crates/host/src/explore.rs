@@ -500,6 +500,29 @@ fn expand_chunk<P: Spec>(
     Ok(chunk)
 }
 
+/// The slots that built the `pruned` successors of `s` the constraints prune, each with how
+/// many, as the model's ordered walk names them. None where it has no such walk or the walk
+/// does not find as many, and where the search writes registers, which another walk of `s`
+/// could read differently
+fn pruned_slots<P: Spec>(s: &P::St, pruned: u64) -> Option<Vec<(u32, u64)>> {
+    use crate::generated::{BuildOutcome, OrderedWalk, writes_registers};
+    if writes_registers::<P>() {
+        return None;
+    }
+    let mut slots = Vec::new();
+    let end = crate::rt::rehearse(|| {
+        crate::rt::expand_begin();
+        P::ordered_builds(s, &mut |b| {
+            if let BuildOutcome::Pruned { .. } = b.outcome {
+                slots.push((b.slot, u64::from(b.copies)));
+            }
+            false
+        })
+    });
+    let found: u64 = slots.iter().map(|(_, n)| n).sum();
+    (matches!(end, OrderedWalk::Walked(_)) && found == pruned).then_some(slots)
+}
+
 /// Expands chunks of `level` on up to `threads` workers until they hold `budget` bytes; the
 /// chunks expanded, which cover a prefix of `level`, in level order
 fn expand<P: Spec>(
@@ -1301,7 +1324,13 @@ fn search<P: Spec>(
                     tot.gen_all += e.gen_all;
                     tot.gen_in += e.gen_in;
                     if let Some(c) = cov.as_deref_mut() {
-                        c.pruned(e.gen_all - e.gen_in - e.failed);
+                        let pruned = e.gen_all - e.gen_in - e.failed;
+                        if pruned > 0 {
+                            match pruned_slots::<P>(from, pruned) {
+                                Some(slots) => slots.into_iter().for_each(|(slot, n)| c.pruned(slot, n)),
+                                None => c.pruned_unplaced(pruned),
+                            }
+                        }
                     }
 
                     // the level reports the failure TLC meets first when the search placed it,
@@ -1564,7 +1593,7 @@ mod tests {
     fn parallel_rows_retain_the_family_cursor_before_each_build() {
         use crate::generated::{OrderedWalk, Registry};
         use super::test_support::{Models, family::Params};
-        assert_eq!(Models::NAMES, &["family"]);
+        assert_eq!(Models::NAMES, &["family", "pruned"]);
         let state = Params::init()[0];
         let storage = Storage { workers: std::num::NonZeroUsize::new(2), ..Default::default() };
         let mut rows = OrderedRows::new::<Params>(&storage, crate::check_order::CheckMode::Bfs);
@@ -1731,7 +1760,8 @@ mod tests {
         let r = rows(&four);
         assert_eq!(r, rows(&one));
         // TLC's -coverage generated counts, less the 1607014 of SendMsg's that the
-        // CONSTRAINT pruned, which no action is credited with here
+        // CONSTRAINT pruned, whose action this model, written before the ordered walk, does
+        // not name
         let generated: Vec<(&str, u64)> = r.iter().map(|(a, _, g)| (a.as_str(), *g)).collect();
         assert_eq!(
             generated,
@@ -1745,10 +1775,38 @@ mod tests {
             ]
         );
         assert_eq!(four["coverage"]["constraint_pruned"], 1_607_014);
+        assert_eq!(four["coverage"]["constraint_pruned_unplaced"], 1_607_014);
         assert_eq!(r.iter().map(|(_, d, _)| d).sum::<u64>(), 1_520_618);
         // TLC credits Init and InitiateProbe with these; the other actions' split depends on
         // the order Init's states are listed in, which differs from TLC's
         assert_eq!((r[0].1, r[1].1), (192, 1464));
+    }
+
+    #[test]
+    fn a_pruned_successor_counts_under_the_action_that_generated_it() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        use super::test_support::pruned::Params;
+        // Next steps from x = 0 to 1, which Keep keeps, and to 2, which it prunes
+        let init = Params::init()[0];
+        let slots = pruned_slots::<Params>(&init, 1).expect("the ordered walk names it");
+        assert_eq!(slots.iter().map(|(_, n)| n).sum::<u64>(), 1);
+        // a count the walk does not explain is credited to no action
+        assert_eq!(pruned_slots::<Params>(&init, 2), None);
+
+        let mut cov = Coverage::new::<Params>();
+        let mut dump = Dump { w: None, witness: None, first: FirstStop::Clear };
+        search::<Params>(false, false, 1, false, Bound::default(), 1, crate::generated::TLC_MAX_SET_SIZE, Some(&mut cov), &mut dump).unwrap();
+        assert_eq!(
+            cov.json(),
+            json!({
+                "actions": [
+                    {"action": "Init", "distinct": 1, "generated": 1},
+                    {"action": "Next", "distinct": 1, "generated": 2},
+                ],
+                "constraint_pruned": 1,
+                "constraint_pruned_unplaced": 0,
+            })
+        );
     }
 
     /// A dump's states, each with whether it is initial

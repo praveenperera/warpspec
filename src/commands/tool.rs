@@ -4,8 +4,8 @@ use crate::report::{Answer, Diff, Resolved};
 use std::{
     fmt::Display,
     fs::File,
-    io::Write,
-    path::PathBuf,
+    io::{self, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc, Mutex, PoisonError,
@@ -83,7 +83,75 @@ enum UserLog {
     /// untouched
     Named(UserFiles),
     /// The last `-userFile`, created
-    Open(File),
+    Open(UserFile),
+}
+
+/// Where a command's prints go once its `-userFile`s are created
+pub(crate) enum UserOutput {
+    Console,
+    File,
+}
+
+/// An open `-userFile`, by whether what it took can be taken back
+enum UserFile {
+    /// A regular file, which a failed write or commit leaves as it was before
+    Regular(File),
+    /// A pipe or a device, which keeps every byte it took
+    Stream(File),
+}
+
+impl UserFile {
+    fn create(path: &Path) -> io::Result<Self> {
+        let file = File::create(path)?;
+        Ok(if file.metadata()?.is_file() {
+            Self::Regular(file)
+        } else {
+            Self::Stream(file)
+        })
+    }
+
+    /// Writes `prints` and runs `commit`, so that a failure of either leaves none of `prints`
+    /// in a regular file and `commit` does not run once writing them failed. A stream takes
+    /// them after `commit`, which a write that then fails cannot undo
+    fn write<'a>(
+        &self,
+        prints: impl IntoIterator<Item = &'a Vec<String>>,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Regular(file) => {
+                let mut file: &File = file;
+                let start = file.stream_position()?;
+                let Err(error) = write_prints(file, prints).and_then(|()| commit()) else {
+                    return Ok(());
+                };
+                match file
+                    .set_len(start)
+                    .and_then(|()| file.seek(SeekFrom::Start(start)))
+                {
+                    Ok(_) => Err(error),
+                    Err(e) => Err(io::Error::new(
+                        error.kind(),
+                        format!("{error}; cannot restore the user output log file: {e}"),
+                    )),
+                }
+            }
+            Self::Stream(file) => {
+                commit()?;
+                write_prints(file, prints)
+            }
+        }
+    }
+}
+
+fn write_prints<'a>(
+    mut file: &File,
+    prints: impl IntoIterator<Item = &'a Vec<String>>,
+) -> io::Result<()> {
+    for p in prints {
+        writeln!(file, "{}", print_text(p))?;
+    }
+    file.flush()
 }
 
 pub(crate) struct Printer {
@@ -119,21 +187,25 @@ pub(crate) struct Transcript<'a> {
 }
 
 impl Transcript<'_> {
-    pub(crate) fn write_user(&self) -> std::io::Result<()> {
+    /// Commits the check's other writes with the prints the `-userFile` has yet to take,
+    /// which a regular file keeps only when `commit` succeeds
+    pub(crate) fn commit_user(&self, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let UserLog::Open(file) = &self.printer.user else {
+            return commit();
+        };
         let prepared = &self.prepared;
         let live = self.printer.printed().head;
-        self.printer.write_user(
-            prepared
-                .startup
-                .constants
-                .iter()
-                .chain(prepared.startup.assumptions)
-                .chain(prepared.events.iter().filter_map(|e| match e {
-                    Event::Print(p) => Some(*p),
-                    _ => None,
-                }))
-                .skip(live.unwrap_or(0)),
-        )
+        let prints = prepared
+            .startup
+            .constants
+            .iter()
+            .chain(prepared.startup.assumptions)
+            .chain(prepared.events.iter().filter_map(|e| match e {
+                Event::Print(p) => Some(*p),
+                _ => None,
+            }))
+            .skip(live.unwrap_or(0));
+        file.write(prints, commit)
     }
 
     pub(crate) fn emit(self) -> ExitCode {
@@ -198,26 +270,21 @@ impl Printer {
     }
     /// Creates the `-userFile`s, once the command has passed the checks that can stop it
     /// before it runs, so a stopped command leaves them untouched
-    pub(crate) fn create_user_files(&mut self) -> Result<(), ExitCode> {
+    pub(crate) fn create_user_files(&mut self) -> Result<UserOutput, ExitCode> {
         let UserLog::Named(files) = &self.user else {
-            return Ok(());
+            return Ok(UserOutput::Console);
         };
-        let mut created = None;
-        for path in files.earlier.iter().chain([&files.last]) {
-            match File::create(path) {
-                Ok(file) => created = Some(file),
-                Err(_) => {
-                    return Err(bad_command(
-                        self.stream.0,
-                        &super::ArgError::Tlc("Failed to create user output log file.".into()),
-                    ));
-                }
+        let earlier: io::Result<Vec<_>> = files.earlier.iter().map(File::create).collect();
+        match earlier.and_then(|_| UserFile::create(&files.last)) {
+            Ok(file) => {
+                self.user = UserLog::Open(file);
+                Ok(UserOutput::File)
             }
+            Err(_) => Err(bad_command(
+                self.stream.0,
+                &super::ArgError::Tlc("Failed to create user output log file.".into()),
+            )),
         }
-        if let Some(file) = created {
-            self.user = UserLog::Open(file);
-        }
-        Ok(())
     }
     fn preamble(&self) {
         self.stream.version();
@@ -283,18 +350,11 @@ impl Printer {
         );
         ExitCode::from(code)
     }
-    fn write_user<'a>(
-        &self,
-        prints: impl IntoIterator<Item = &'a Vec<String>>,
-    ) -> std::io::Result<()> {
-        if let UserLog::Open(file) = &self.user {
-            let mut file: &File = file;
-            for p in prints {
-                writeln!(file, "{}", print_text(p))?;
-            }
-            file.flush()?;
+    fn write_user<'a>(&self, prints: impl IntoIterator<Item = &'a Vec<String>>) -> io::Result<()> {
+        match &self.user {
+            UserLog::Open(file) => file.write(prints, || Ok(())),
+            UserLog::Console | UserLog::Named(_) => Ok(()),
         }
-        Ok(())
     }
 
     fn prints(&self, prints: &[Vec<String>]) {
@@ -2010,6 +2070,25 @@ mod tests {
             },
             States(vec![]),
         )
+    }
+
+    #[test]
+    fn a_failed_commit_keeps_what_the_user_file_already_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prints.log");
+        let user = UserFile::create(&path).unwrap();
+        let line = |s: &str| vec![vec![s.to_owned()]];
+        let text = || std::fs::read_to_string(&path).unwrap();
+
+        user.write(&line("startup"), || Ok(())).unwrap();
+        let failed = user.write(&line("search"), || {
+            assert_eq!(text(), "startup\nsearch\n");
+            Err(io::Error::other("no room"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "no room");
+        assert_eq!(text(), "startup\n");
+        user.write(&line("next"), || Ok(())).unwrap();
+        assert_eq!(text(), "startup\nnext\n");
     }
 
     #[test]

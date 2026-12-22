@@ -77,21 +77,12 @@ impl Diagnostics<'_> {
 /// The table as TLC prints it, `<Action location>: distinct:generated`, with the actions that
 /// generated no state flagged
 fn coverage(c: &CoverageReport) {
-    // a pruned successor is in no action's count, so an action at 0 may have fired
-    let (flag, none) = if c.constraint_pruned == 0 {
-        ("never generated a state", "generated no states")
-    } else {
-        (
-            "generated no state the CONSTRAINT kept",
-            "generated no states the CONSTRAINT kept",
-        )
-    };
     println!("Coverage (distinct states found:states generated, per action):");
     let mut zero = Vec::new();
     for a in &c.actions {
         let row = format!("  <{}>: {}:{}", a.placed(), a.distinct, a.generated);
         if a.generated == 0 {
-            println!("{row}  <- {flag}");
+            println!("{row}  <- never generated a state");
             zero.push(a.name.as_str());
         } else {
             println!("{row}");
@@ -104,13 +95,13 @@ fn coverage(c: &CoverageReport) {
             "these actions"
         };
         println!(
-            "Warning: {what} {none} (zero coverage): {}.",
+            "Warning: {what} generated no states (zero coverage): {}.",
             zero.join(", ")
         );
     }
     if c.constraint_pruned > 0 {
         println!(
-            "{} generated successors the CONSTRAINT pruned are not in any action's count (TLC counts them under the action that generated them).",
+            "The constraints pruned {} of the generated successors.",
             c.constraint_pruned
         );
     }

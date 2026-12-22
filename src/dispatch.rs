@@ -255,10 +255,13 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         }
     };
     // nothing shares the printer before its search starts
-    if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut)
-        && let Err(code) = tlc.create_user_files()
-    {
-        return code;
+    if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
+        match tlc.create_user_files() {
+            Ok(crate::tlc::tool::UserOutput::Console) => {}
+            // live progress writes startup's prints to it during the search
+            Ok(crate::tlc::tool::UserOutput::File) => output.report_size_limit(),
+            Err(code) => return code,
+        }
     }
     let dumps = std::mem::take(&mut r.dumps);
     r.options.coverage = dumps.coverage;
@@ -272,7 +275,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     shown: staged.dump.path.clone(),
                     format: staged.dump.format,
                 });
-                output.state_dump = Some(staged);
+                output.stage(staged);
             }
             Err(e) => {
                 return output.stop(Stop::Fault(format!("cannot write the state dump: {e}")));

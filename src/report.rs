@@ -57,7 +57,10 @@ pub(crate) struct Output {
     pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
     pub(crate) hint: Option<&'static str>,
     /// The state dump the search writes beside its destination
-    pub(crate) state_dump: Option<Staged>,
+    state_dump: Option<Staged>,
+    /// Held from the first file the check writes for its own output until its report is done,
+    /// so it covers the commit and the stop that may follow
+    limit: Option<dump::LimitErrors>,
     /// Print each trace state after the first with only the variables that changed
     pub(crate) diff_trace: bool,
     quiet: bool,
@@ -67,6 +70,17 @@ pub(crate) struct Output {
 }
 
 impl Output {
+    /// Keeps the file size limit an error from here until the report is done
+    pub(crate) fn report_size_limit(&mut self) {
+        self.limit.get_or_insert_with(dump::LimitErrors::new);
+    }
+
+    /// Takes the dump the search is about to write
+    pub(crate) fn stage(&mut self, dump: Staged) {
+        self.report_size_limit();
+        self.state_dump = Some(dump);
+    }
+
     pub(crate) fn start(&mut self, path: Path) {
         self.start_at(path, Instant::now());
     }
@@ -162,6 +176,7 @@ impl Output {
             index: None,
             hint: None,
             state_dump: None,
+            limit: None,
             diff_trace: false,
             quiet,
             no_trace: r.effects.no_trace,
@@ -183,6 +198,7 @@ impl Output {
         effects: &CheckEffects,
     ) -> ExitCode {
         self.end_progress();
+        self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
             Ok(Completion::Paused) => {

@@ -10726,9 +10726,8 @@ fn dump_dot_and_coverage_match_tlc() {
         /// TLC 2026.11.28's `-workers 1 -dump dot,actionlabels` of the same model
         oracle: &'static str,
         exit: i32,
-        /// TLC's `-coverage` rows (distinct:generated), with an action's disjuncts summed
-        /// and the successors the CONSTRAINT pruned taken out; `None` when the run stops
-        /// early, where TLC's counts include its trace search
+        /// TLC's `-coverage` rows (distinct:generated), with an action's disjuncts summed;
+        /// `None` when the run stops early, where TLC's counts include its trace search
         coverage: Option<&'static [(&'static str, u64, u64)]>,
         pruned: u64,
     }
@@ -10755,7 +10754,7 @@ fn dump_dot_and_coverage_match_tlc() {
             exit: 0,
             coverage: Some(&[
                 ("Init", 1, 1),
-                ("Inc", 3, 6),
+                ("Inc", 3, 8),
                 ("Dec", 0, 6),
                 ("Flip", 4, 24),
                 ("Wait", 0, 20),
@@ -10810,7 +10809,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/OnlyPruned.tla"],
             oracle: "onlypruned",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("Next", 0, 0)]),
+            coverage: Some(&[("Init", 1, 1), ("Next", 0, 1)]),
             pruned: 1,
         },
         Case {
@@ -10891,7 +10890,7 @@ fn dump_dot_and_coverage_match_tlc() {
             assert_eq!(v["coverage_constraint_pruned"], c.pruned, "{}", c.oracle);
             let (distinct, generated, _) = counts(&v);
             assert_eq!(rows.iter().map(|r| r.1).sum::<u64>(), distinct);
-            assert_eq!(rows.iter().map(|r| r.2).sum::<u64>() + c.pruned, generated);
+            assert_eq!(rows.iter().map(|r| r.2).sum::<u64>(), generated);
         } else if c.exit != 75 {
             assert!(
                 !v["trace"].as_array().expect("a trace").is_empty(),
@@ -11094,10 +11093,10 @@ fn dump_dot_and_coverage_match_tlc() {
     assert_eq!(human.status.code(), Some(0), "{text}");
     for line in [
         "Coverage (distinct states found:states generated, per action):",
-        "  <Inc line 11, col 1 to line 11, col 3 of module Coverage>: 3:6\n",
-        "  <Stuck line 15, col 1 to line 15, col 5 of module Coverage>: 0:0  <- generated no state the CONSTRAINT kept",
-        "Warning: 1 action generated no states the CONSTRAINT kept (zero coverage): Stuck.",
-        "2 generated successors the CONSTRAINT pruned",
+        "  <Inc line 11, col 1 to line 11, col 3 of module Coverage>: 3:8\n",
+        "  <Stuck line 15, col 1 to line 15, col 5 of module Coverage>: 0:0  <- never generated a state",
+        "Warning: 1 action generated no states (zero coverage): Stuck.",
+        "The constraints pruned 2 of the generated successors.",
     ] {
         assert!(text.contains(line), "{line:?} in\n{text}");
     }

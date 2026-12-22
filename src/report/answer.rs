@@ -801,16 +801,15 @@ impl Answer {
         } else {
             None
         };
-        let finish = || {
-            if let Some(t) = &transcript {
-                t.write_user()?;
-            }
-            if let Some((writes, files)) = writes {
-                effects.commit(writes, files).map_err(|e| {
-                    std::io::Error::other(format!("cannot commit the check's writes: {e}"))
-                })?;
-            }
-            Ok(())
+        let commit = || match writes {
+            Some((writes, files)) => effects.commit(writes, files).map_err(|e| {
+                std::io::Error::other(format!("cannot commit the check's writes: {e}"))
+            }),
+            None => Ok(()),
+        };
+        let finish = || match &transcript {
+            Some(t) => t.commit_user(commit),
+            None => commit(),
         };
         let dump = match self.commit_dump(state_dump, finish) {
             Ok(dump) => dump,

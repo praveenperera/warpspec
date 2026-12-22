@@ -17,18 +17,18 @@ pub(crate) struct Staged {
     pub(crate) dump: StateDump,
     file: NamedTempFile,
     target: Target,
-    _limit: LimitErrors,
 }
 
 /// Turns a write past the file size limit into an error the check reports, where SIGXFSZ
-/// would end the process without a word, until it drops
-struct LimitErrors {
+/// would end the process without a word, until it drops. The check's [`super::Output`] owns
+/// the only one, as each puts back the disposition it found
+pub(super) struct LimitErrors {
     #[cfg(unix)]
     saved: libc::sighandler_t,
 }
 
 impl LimitErrors {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             // SAFETY: signal only replaces the disposition, which dropping puts back
             #[cfg(unix)]
@@ -93,12 +93,7 @@ impl Staged {
         };
         let (file, target) = open()
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dump.path.display())))?;
-        Ok(Self {
-            dump,
-            file,
-            target,
-            _limit: LimitErrors::new(),
-        })
+        Ok(Self { dump, file, target })
     }
 
     /// Where the search writes
@@ -125,7 +120,11 @@ impl Staged {
             Target::Rename(real) => {
                 let backup = if real.try_exists().map_err(failed)? {
                     let dir = tempfile::tempdir_in(parent(&real)).map_err(failed)?;
-                    fs::hard_link(&real, dir.path().join("previous")).map_err(failed)?;
+                    let previous = dir.path().join("previous");
+                    back_up(&real, &previous, |real, previous| {
+                        fs::hard_link(real, previous)
+                    })
+                    .map_err(failed)?;
                     Some(dir)
                 } else {
                     None
@@ -152,6 +151,16 @@ impl Staged {
             }
         }
     }
+}
+
+/// Keeps the file at `real` as `previous` too, by `link`, or as a copy on a file system
+/// without hard links
+fn back_up(
+    real: &Path,
+    previous: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    link(real, previous).or_else(|_| fs::copy(real, previous).map(drop))
 }
 
 /// The directory `path` is in
@@ -207,6 +216,18 @@ mod tests {
             (fs::read_to_string(&path).unwrap().as_str(), entries()),
             ("after", 1)
         );
+    }
+
+    #[test]
+    fn a_file_system_without_hard_links_keeps_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, previous) = (dir.path().join("real"), dir.path().join("previous"));
+        let no_links = |_: &Path, _: &Path| Err(io::ErrorKind::Unsupported.into());
+        assert!(back_up(&real, &previous, no_links).is_err());
+        fs::write(&real, "before").unwrap();
+        back_up(&real, &previous, no_links).unwrap();
+        fs::write(&real, "after").unwrap();
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "before");
     }
 
     #[test]

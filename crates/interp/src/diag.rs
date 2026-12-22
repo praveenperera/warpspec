@@ -121,7 +121,7 @@ impl ActionCoverage {
 pub struct CoverageReport {
     /// Init's row, then each action's by where the spec writes it, the root module's first
     pub actions: Vec<ActionCoverage>,
-    /// Successors the constraints pruned, which no action is credited with
+    /// How many of the generated successors the constraints pruned
     pub constraint_pruned: u64,
 }
 
@@ -297,7 +297,10 @@ impl Graph {
             match to {
                 Went::New(_) => c.step(&act.name, true),
                 Went::Seen(_) => c.step(&act.name, false),
-                Went::Pruned => c.pruned += 1,
+                Went::Pruned => {
+                    c.step(&act.name, false);
+                    c.pruned += 1;
+                }
             }
         }
         let Some(w) = &mut self.dump else {
