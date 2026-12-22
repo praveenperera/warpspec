@@ -27,8 +27,8 @@ use crate::check::Lasso;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::finalize::{
-    self, Finalized, Finalizers, LassoStates, LivenessRecovery, RecoveredWalk, Unreplayed,
-    liveness_postconditions,
+    self, Finalized, Finalizers, LassoStates, LivenessRecovery, RecoveredWalk, TraceSteps,
+    Unreplayed, liveness_postconditions,
 };
 use crate::list::List;
 use crate::render::show_state;
@@ -89,10 +89,18 @@ impl Violation {
             states,
             stem,
             close,
+            actions,
+            ..
         } = &self.states;
         let postconditions = liveness_postconditions(finalizers, CheckEnd::LivenessViolated);
         let lasso = fin::Lasso::new(*stem, states.len(), *close, postconditions)
             .ok_or_else(|| Fault::unsupported("a lasso TLC's liveness printer cannot show"))?;
+        let closing = self.states.closing();
+        let steps = TraceSteps {
+            actions,
+            reported: true,
+            close: Some(&closing),
+        };
         let mut walked;
         let recovery: &mut dyn LivenessRecovery = match &self.walk {
             Some(walk) => {
@@ -103,7 +111,7 @@ impl Violation {
         };
         match finalizers {
             Some(f) => f
-                .print_liveness(m, lasso, states, counts, recovery)
+                .print_liveness(m, lasso, (states, steps), counts, recovery)
                 .map(Some),
             None => finalize::recover_liveness(lasso, states, recovery).map(|()| None),
         }
@@ -350,19 +358,20 @@ pub(crate) fn render_walk<'a>(
             cycle_json.push(step);
         }
     }
+    let (first, last) = (stem + 1, all.len());
+    let back = (cycle != 1)
+        .then(|| label(all[last - 1], all[stem]))
+        .transpose()?;
     let behavior = lasso_behavior(
         all.iter().map(|&s| states[s as usize].clone()).collect(),
+        all.windows(2)
+            .map(|w| lookup(w[0], w[1]).cloned())
+            .collect(),
+        back.cloned(),
         stem,
         cycle,
     );
-    let (first, last) = (stem + 1, all.len());
-    let back_to = if cycle == 1 {
-        // a one-state cycle repeats that state, which TLC prints as stuttering even when an
-        // action of Next leaves it unchanged
-        text.push_str(&format!("State {}: Stuttering\n", last + 1));
-        json!({"state": last, "action": "Stuttering"})
-    } else {
-        let l = label(all[last - 1], all[stem])?;
+    let back_to = if let Some(l) = back {
         text.push_str(&format!(
             "Back to state {first}: <{}>\n\n",
             op_name(&l.name)
@@ -372,6 +381,11 @@ pub(crate) fn render_walk<'a>(
             back["call"] = json!(call);
         }
         back
+    } else {
+        // a one-state cycle repeats that state, which TLC prints as stuttering even when an
+        // action of Next leaves it unchanged
+        text.push_str(&format!("State {}: Stuttering\n", last + 1));
+        json!({"state": last, "action": "Stuttering"})
     };
     Ok((
         Lasso {
@@ -437,6 +451,8 @@ fn render_views<'p>(
     }
     let behavior = lasso_behavior(
         shown.iter().map(|(s, _)| s.clone()).collect(),
+        shown.iter().skip(1).map(|(_, l)| l.clone()).collect(),
+        witness.back.clone(),
         stem_len,
         cycle_len,
     );
@@ -468,7 +484,13 @@ fn render_views<'p>(
 
 /// The states of a lasso of `stem` states into a cycle of `cycle`, its last state stepping
 /// back to the cycle's first, or to itself in a one-state cycle TLC shows as stuttering
-fn lasso_behavior(states: Vec<List<Value>>, stem: usize, cycle: usize) -> LassoStates {
+fn lasso_behavior(
+    states: Vec<List<Value>>,
+    actions: Vec<Option<Label>>,
+    back: Option<Label>,
+    stem: usize,
+    cycle: usize,
+) -> LassoStates {
     let close = if cycle == 1 {
         LassoClose::Stutter
     } else {
@@ -478,5 +500,7 @@ fn lasso_behavior(states: Vec<List<Value>>, stem: usize, cycle: usize) -> LassoS
         states,
         stem,
         close,
+        actions,
+        back,
     }
 }

@@ -40,7 +40,8 @@ pub(super) fn check(
         )));
     }
     let workers = r.options.workers;
-    if let Some(tlc) = &mut output.tlc {
+    // nothing shares the printer before its search starts
+    if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
         tlc.simulation_seed = Some(seed as i64);
     }
     let plan = WalkPlan {
@@ -87,6 +88,10 @@ pub(super) fn check(
         }
         StartupOutcome::Ready(ready) => {
             prints = ready.startup_prints();
+            // the TLC transcript has no message for a walk's live counts
+            if output.tlc.is_none() {
+                output.report_progress(&ready);
+            }
             eligibility::dispatch_walks(
                 ready,
                 r.backend,

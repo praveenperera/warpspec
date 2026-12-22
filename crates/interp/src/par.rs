@@ -1299,6 +1299,7 @@ fn skip_value(r: &mut WireReader<'_>) {
 pub(crate) struct WireLabel {
     pub name: String,
     pub args: Option<LabelArgs<(Range<usize>, usize), String>>,
+    pub split: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1373,6 +1374,7 @@ fn encode_label(buf: &mut Vec<u8>, l: &Label, base_ranked: usize, fresh: &mut bo
     WireLabel {
         name: l.name.to_string(),
         args,
+        split: l.split,
     }
 }
 
@@ -1398,6 +1400,7 @@ pub(crate) fn decode_label(
     Ok(Label {
         name: Rc::from(l.name.as_str()),
         args,
+        split: l.split,
     })
 }
 

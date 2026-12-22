@@ -46,6 +46,8 @@ pub(crate) struct Act {
 pub(crate) struct Label {
     pub name: Rc<str>,
     pub args: Option<LabelArgs<List<Value>, Rc<str>>>,
+    /// Which of TLC's actions it is, among those Next splits into
+    pub split: u64,
 }
 
 impl Label {
@@ -74,11 +76,25 @@ impl Act {
         self.split
     }
 
+    /// The call a state graph labels its edges with, `Send(r1,r2)`, its arguments with no
+    /// space between them as TLC writes them there
+    pub fn graph_label(&self) -> String {
+        match &self.args {
+            None => self.name.to_string(),
+            Some(LabelArgs::Values(xs)) => {
+                let args: Vec<String> = xs.iter().map(ToString::to_string).collect();
+                format!("{}({})", self.name, args.join(","))
+            }
+            Some(LabelArgs::WithOperator(s)) => format!("{}({s})", self.name),
+        }
+    }
+
     /// The label a successor from this action is traced under
     pub fn label(&self) -> Label {
         Label {
             name: self.name.clone(),
             args: self.args.clone(),
+            split: self.split,
         }
     }
 }

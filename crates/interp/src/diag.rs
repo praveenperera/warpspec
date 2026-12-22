@@ -1,15 +1,24 @@
 //! Diagnostics and `--continue` tracking for tier-0 (`warpspec-interp`):
 //! per-action coverage (`--coverage`), state/graph dumps (`--dump-dot`, `--dump-states`),
 //! and collecting all failure kinds (`--continue`).
+//!
+//! One [`Graph`] writes both for every engine: the interpreter's search feeds it each step as
+//! it meets it, and a compiled search's claim feeds it the history the claim was admitted
+//! with, so the labels, the order and the counts come from the same place
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use warpspec_abi::wire::claim;
+
+use crate::action::Act;
 use crate::capability::Authority;
-use crate::check::{CheckError, InitTotals, Trace};
+use crate::check::{CheckError, InitTotals, Stats, Trace};
 use crate::error::{Fault, R};
+use crate::eval::Machine;
 use crate::finalize::Transcript;
 use crate::host::OutputPermit;
 use crate::load::Program;
@@ -26,107 +35,172 @@ pub enum DumpFormat {
     States,
 }
 
+impl DumpFormat {
+    fn header(self) -> &'static str {
+        match self {
+            DumpFormat::States => "",
+            DumpFormat::Dot { colorize: true, .. } => {
+                "strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nedge [colorscheme=\"paired12\"]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n"
+            }
+            DumpFormat::Dot { .. } => {
+                "strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n"
+            }
+        }
+    }
+
+    /// The dump of a check that ended before its search met a state
+    pub fn empty(self) -> String {
+        match self {
+            DumpFormat::States => String::new(),
+            DumpFormat::Dot { .. } => format!("{}}}\n}}\n", self.header()),
+        }
+    }
+}
+
 /// Request to write explored states to `path` in `format`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DumpOption {
     pub path: PathBuf,
+    /// The file the dump is for, which errors name where `path` only stages it
+    pub shown: PathBuf,
     pub format: DumpFormat,
 }
 
-/// Summary of the dump written by a tier-0 search.
+/// Which of TLC's `-dumpTrace` formats a counterexample file has
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TraceFormat {
+    Json,
+    /// A TLA+ module of this name
+    Tla {
+        module: String,
+    },
+}
+
+/// A counterexample file to write, which TLC writes as a POSTCONDITION of its own
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceDump {
+    pub format: TraceFormat,
+    /// As given, relative to the working directory as in TLC
+    pub path: String,
+    /// Print TLC's `CounterExample written: PATH` once it is
+    pub announce: bool,
+}
+
+/// What a search's dump holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DumpReport {
-    Dot {
-        path: PathBuf,
-        nodes: u64,
-        edges: u64,
-    },
-    States {
-        path: PathBuf,
-        states: u64,
-    },
+    Dot { nodes: u64, edges: u64 },
+    States { states: u64 },
 }
 
 /// One row of a `--coverage` table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionCoverage {
+    /// `Init`, or the action's name
     pub action: String,
+    /// The name TLC gives the row: the cfg's initial predicate for Init's
+    pub name: String,
+    /// Where the spec writes that definition, when its text shows it
+    pub location: Option<String>,
     pub distinct: u64,
     pub generated: u64,
+}
+
+impl ActionCoverage {
+    /// The row's definition as TLC names it, with where it is written when that is known
+    pub fn placed(&self) -> String {
+        match &self.location {
+            Some(at) => format!("{} {at}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 /// Per-action coverage reported by a tier-0 search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoverageReport {
+    /// Init's row, then each action's by where the spec writes it, the root module's first
     pub actions: Vec<ActionCoverage>,
+    /// How many of the generated successors the constraints pruned
     pub constraint_pruned: u64,
 }
 
 /// Tracks `--coverage` counts during tier-0 BFS.
-pub(crate) struct CoverageTracker {
-    init: (u64, u64),
+struct CoverageTracker {
+    init: Option<(u64, u64)>,
+    /// Each action's name with the states it generated and those that were new
     actions: Vec<(String, u64, u64)>,
     index: HashMap<String, usize>,
     pruned: u64,
 }
 
 impl CoverageTracker {
-    pub(crate) fn new(action_names: &[String]) -> Self {
-        let mut actions = Vec::new();
-        let mut index = HashMap::new();
-        for name in action_names {
-            let base = base_action(name);
-            if !index.contains_key(base) {
-                index.insert(base.to_string(), actions.len());
-                actions.push((base.to_string(), 0, 0));
-            }
-        }
-        Self {
-            init: (0, 0),
-            actions,
-            index,
+    /// Every action Next splits into, those never taken included
+    fn new<'n>(names: impl Iterator<Item = &'n str>) -> Self {
+        let mut tracker = Self {
+            init: None,
+            actions: Vec::new(),
+            index: HashMap::new(),
             pruned: 0,
-        }
+        };
+        names.for_each(|name| {
+            tracker.row(name);
+        });
+        tracker
     }
 
-    pub(crate) fn init(&mut self, generated: u64, distinct: u64) {
-        self.init.0 += generated;
-        self.init.1 += distinct;
-    }
-
-    pub(crate) fn step(&mut self, action: &str, new: bool) {
-        let base = base_action(action);
-        let idx = match self.index.get(base) {
+    fn row(&mut self, name: &str) -> &mut (String, u64, u64) {
+        let i = match self.index.get(name) {
             Some(&i) => i,
             None => {
                 let i = self.actions.len();
-                self.index.insert(base.to_string(), i);
-                self.actions.push((base.to_string(), 0, 0));
+                self.index.insert(name.to_owned(), i);
+                self.actions.push((name.to_owned(), 0, 0));
                 i
             }
         };
-        self.actions[idx].1 += 1;
-        self.actions[idx].2 += u64::from(new);
+        &mut self.actions[i]
     }
 
-    pub(crate) fn pruned(&mut self) {
-        self.pruned += 1;
+    fn step(&mut self, action: &str, new: bool) {
+        let row = self.row(action);
+        row.1 += 1;
+        row.2 += u64::from(new);
     }
 
-    pub(crate) fn finish(self) -> CoverageReport {
-        let mut rows = Vec::with_capacity(self.actions.len() + 1);
-        rows.push(ActionCoverage {
-            action: "Init".to_string(),
-            generated: self.init.0,
-            distinct: self.init.1,
-        });
-        for (action, generated, distinct) in self.actions {
-            rows.push(ActionCoverage {
-                action,
-                distinct,
-                generated,
-            });
-        }
+    fn finish(self, prog: &Program, stats: &Stats) -> CoverageReport {
+        let site = |name: &str| prog.sites.as_ref()?.action(name);
+        let (generated, distinct) = self.init.unwrap_or((stats.generated, stats.distinct));
+        let init = prog.sites.as_ref().and_then(|s| s.init.as_deref());
+        let name = init.unwrap_or("Init");
+        let mut rows = vec![ActionCoverage {
+            action: "Init".into(),
+            name: name.into(),
+            location: site(name).map(|s| s.head.location()),
+            generated,
+            distinct,
+        }];
+        let mut actions: Vec<_> = self
+            .actions
+            .into_iter()
+            .map(|(name, generated, distinct)| {
+                let site = site(&name);
+                // what the spec's text does not place comes last, in Next's order
+                let at = site.as_ref().map_or((usize::MAX, 0, 0), |s| {
+                    (s.place, s.head.begin_line, s.head.begin_col)
+                });
+                let row = ActionCoverage {
+                    action: name.clone(),
+                    location: site.map(|s| s.head.location()),
+                    name,
+                    distinct,
+                    generated,
+                };
+                (at, row)
+            })
+            .collect();
+        actions.sort_by_key(|(at, _)| *at);
+        rows.extend(actions.into_iter().map(|(_, row)| row));
         CoverageReport {
             actions: rows,
             constraint_pruned: self.pruned,
@@ -134,30 +208,214 @@ impl CoverageTracker {
     }
 }
 
-fn base_action(name: &str) -> &str {
-    name.split_once('(').map_or(name, |(b, _)| b)
+/// Where a generated successor went
+#[derive(Clone, Copy)]
+pub(crate) enum Went<'s> {
+    /// A state met for the first time
+    New(&'s [Value]),
+    /// A state met before, by the one that stands for it
+    Seen(&'s [Value]),
+    /// The CONSTRAINT or ACTION_CONSTRAINT rejected it
+    Pruned,
 }
 
-/// Computes a 64-bit TLC-style fingerprint for a state (used as DOT node IDs).
-pub(crate) fn state_fp(prog: &Program, state: &[Value], budget: Budget<'_>) -> R<i64> {
-    let fp64 = ValueFp64::new(usize::from(prog.fp.unwrap_or(0)))?;
-    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
-    for (name, val) in prog.hir.vars.iter().zip(state.iter()) {
-        let vfp = match fp64.fingerprint(val, budget) {
-            Ok(x) => x as u64,
-            Err(_) => {
-                // Fall back to deterministic FNV-1a over TLA+ text when a lazy value
-                // has no FP64 implementation, so DOT dumping never fails on valid states.
-                let mut s = String::new();
-                val.write_tla(&mut s);
-                fnv1a(s.as_bytes())
+/// A search's state dump and action coverage, fed in the order one-worker TLC meets the
+/// states and stopped where it stops
+pub(crate) struct Graph {
+    cov: Option<CoverageTracker>,
+    dump: Option<DumpWriter>,
+    /// The state being expanded: its node, once a step names it, and whether a successor of
+    /// it was pruned
+    from: Option<Node>,
+    pruned: bool,
+    stopped: bool,
+}
+
+type Node = i64;
+
+impl Graph {
+    /// What the run asked for, none when it asked for neither. A dump's file is created with
+    /// the permit the run's authority grants for it, so a run that may not create host files
+    /// stops instead, even where the dump would hold no state
+    pub(crate) fn new(m: &Machine<'_>) -> R<Option<Self>> {
+        let prog = m.prog;
+        if !prog.coverage && prog.dump.is_none() {
+            return Ok(None);
+        }
+        let actions = m.actions.get().map_or(&[][..], |a| a);
+        Ok(Some(Self {
+            cov: prog
+                .coverage
+                .then(|| CoverageTracker::new(actions.iter().map(|a| &*a.act.name))),
+            dump: prog
+                .dump
+                .as_ref()
+                .map(|opt| dump_writer(opt, prog, &m.authority))
+                .transpose()?,
+            from: None,
+            pruned: false,
+            stopped: false,
+        }))
+    }
+
+    /// Init generated `generated` states, all of which pass, `states` the distinct ones
+    pub(crate) fn init<'s>(
+        &mut self,
+        m: &Machine<'_>,
+        generated: u64,
+        states: impl ExactSizeIterator<Item = &'s [Value]>,
+    ) -> R<()> {
+        if let Some(c) = &mut self.cov {
+            c.init = Some((generated, states.len() as u64));
+        }
+        if let Some(w) = &mut self.dump {
+            for s in states {
+                w.init(m.prog, m.budget(), s)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The next step's state is another one
+    pub(crate) fn expand(&mut self) {
+        self.from = None;
+        self.pruned = false;
+    }
+
+    /// `act` generated a successor of `from`, which went `to`
+    pub(crate) fn step(
+        &mut self,
+        m: &Machine<'_>,
+        from: &[Value],
+        act: &Act,
+        to: Went<'_>,
+    ) -> R<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        if let Some(c) = &mut self.cov {
+            match to {
+                Went::New(_) => c.step(&act.name, true),
+                Went::Seen(_) => c.step(&act.name, false),
+                Went::Pruned => {
+                    c.step(&act.name, false);
+                    c.pruned += 1;
+                }
+            }
+        }
+        let Some(w) = &mut self.dump else {
+            return Ok(());
+        };
+        let (state, new) = match to {
+            Went::New(s) => (s, true),
+            Went::Seen(s) => (s, false),
+            Went::Pruned => {
+                self.pruned = true;
+                return Ok(());
             }
         };
-        h ^= fnv1a(name.as_bytes()).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = h.rotate_left(27) ^ vfp.wrapping_mul(0x94d0_49bb_1331_11eb);
-        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if w.format == DumpFormat::States {
+            return if new { w.state(m.prog, state) } else { Ok(()) };
+        }
+        let from = match self.from {
+            Some(id) => id,
+            None => *self.from.insert(w.id(m.prog, from, m.budget())?),
+        };
+        let to = w.id(m.prog, state, m.budget())?;
+        w.edge(from, to, act)?;
+        if new {
+            w.node(m.prog, to, state)?;
+        }
+        Ok(())
     }
-    Ok(h as i64)
+
+    /// Every successor of `from` passed, so TLC ranks it even where it kept none of them
+    pub(crate) fn expanded(&mut self, m: &Machine<'_>, from: &[Value]) -> R<()> {
+        if self.pruned
+            && let Some(w) = &mut self.dump
+            && w.format != DumpFormat::States
+        {
+            let from = w.id(m.prog, from, m.budget())?;
+            w.rank(from);
+        }
+        Ok(())
+    }
+
+    /// The search expanded every state of a level
+    pub(crate) fn level(&mut self) -> R<()> {
+        match &mut self.dump {
+            Some(w) => w.level(),
+            None => Ok(()),
+        }
+    }
+
+    /// The search met the failure it stops at, so what it evaluates again is no step of it
+    pub(crate) fn stop(&mut self) {
+        self.stopped = true;
+    }
+
+    /// The reports of a search that ended with `stats`, its dump written out
+    pub(crate) fn finish(
+        self,
+        prog: &Program,
+        stats: &Stats,
+    ) -> R<(Option<CoverageReport>, Option<DumpReport>)> {
+        let dump = self.dump.map(DumpWriter::finish).transpose()?;
+        Ok((self.cov.map(|c| c.finish(prog, stats)), dump))
+    }
+
+    /// Feeds the steps of a claim's admitted `history`, whose words `decode` reads. Its last
+    /// row is the one the search stopped in where it `failed`
+    pub(crate) fn replay(
+        &mut self,
+        m: &Machine<'_>,
+        history: &claim::History,
+        failed: bool,
+        decode: impl Fn(&[u64]) -> R<Vec<Value>>,
+    ) -> R<()> {
+        let invalid = || Fault::Internal("a claimed history this run did not make".into());
+        let mut states = Vec::new();
+        for root in &history.roots {
+            if root.admission == claim::Admission::New {
+                states.push(decode(&root.state)?);
+            }
+        }
+        let generated = history.roots.len() as u64;
+        self.init(m, generated, states.iter().map(Vec::as_slice))?;
+        let actions = m.actions.get().ok_or_else(invalid)?;
+        let mut level_end = states.len();
+        for (i, row) in history.rows.iter().enumerate() {
+            if i == level_end {
+                self.level()?;
+                level_end = states.len();
+            }
+            let from = states.get(i).ok_or_else(invalid)?.clone();
+            self.expand();
+            for e in &row.emissions {
+                let act = usize::try_from(e.occurrence.action)
+                    .ok()
+                    .and_then(|a| actions.get(a))
+                    .ok_or_else(invalid)?;
+                let to = match e.candidate.admission {
+                    claim::Admission::New => {
+                        states.push(decode(&e.candidate.state)?);
+                        Went::New(states.last().ok_or_else(invalid)?)
+                    }
+                    claim::Admission::Seen { discovery } => {
+                        let i = usize::try_from(discovery).map_err(|_| invalid())?;
+                        Went::Seen(states.get(i).ok_or_else(invalid)?)
+                    }
+                    claim::Admission::Pruned => Went::Pruned,
+                    claim::Admission::BeforeInsertion => return Err(invalid()),
+                };
+                self.step(m, &from, &act.act, to)?;
+            }
+            if !failed || i + 1 < history.rows.len() {
+                self.expanded(m, &from)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -193,197 +451,212 @@ fn java_bucket(key: &str, len: usize) -> u32 {
     (h ^ (h >> 16)) & (buckets as u32 - 1)
 }
 
-/// Writes explored states to a file in TLC's `-dump` or `-dump dot` format.
-pub(crate) struct DumpWriter {
+/// Writes explored states to a file in TLC's `-dump` or `-dump dot` format: each state keyed
+/// by a fingerprint, one edge per successor kept, and one `rank = same` group per level of the
+/// states with a successor, the first of which holds every initial state
+struct DumpWriter {
     out: BufWriter<File>,
     path: PathBuf,
     format: DumpFormat,
+    fp64: ValueFp64,
     nodes: u64,
     edges: u64,
+    /// Each action's color under `colorize`, numbered from 2 in the order the search meets
+    /// them
     colors: HashMap<String, u32>,
-    rank: Vec<i64>,
+    rank: Vec<Node>,
+    /// The open group is Init's, which holds every initial state already
     init_level: bool,
-    stopped: bool,
 }
 
 impl DumpWriter {
     /// Creates the dump `opt` names, with the live gate owner's permit for it
-    pub(crate) fn create(opt: &DumpOption, permit: OutputPermit<'_>) -> R<Self> {
+    fn create(opt: &DumpOption, prog: &Program, permit: OutputPermit<'_>) -> R<Self> {
         let file = permit.create().map_err(|e| {
-            Fault::Internal(format!("create dump file {}: {e}", opt.path.display()))
+            Fault::Internal(format!(
+                "cannot write the state dump: {}: {e}",
+                opt.shown.display()
+            ))
         })?;
         let mut w = Self {
             out: BufWriter::with_capacity(1 << 16, file),
-            path: opt.path.clone(),
+            path: opt.shown.clone(),
             format: opt.format,
+            fp64: ValueFp64::new(usize::from(prog.fp.unwrap_or(0)))?,
             nodes: 0,
             edges: 0,
             colors: HashMap::new(),
             rank: Vec::new(),
             init_level: false,
-            stopped: false,
         };
-        if let DumpFormat::Dot { colorize, .. } = opt.format {
-            w.write_bytes(b"strict digraph DiskGraph {\nnode [shape=box,style=rounded]\n")?;
-            if colorize {
-                w.write_bytes(b"edge [colorscheme=\"paired12\"]\n")?;
-            }
-            w.write_bytes(b"nodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n")?;
-        }
+        w.text(opt.format.header())?;
         Ok(w)
     }
 
-    fn write_bytes(&mut self, b: &[u8]) -> R<()> {
+    fn text(&mut self, text: &str) -> R<()> {
         self.out
-            .write_all(b)
-            .map_err(|e| Fault::Internal(format!("write dump {}: {e}", self.path.display())))
+            .write_all(text.as_bytes())
+            .map_err(|e| self.failed(e))
     }
 
-    fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> R<()> {
-        self.out
-            .write_fmt(args)
-            .map_err(|e| Fault::Internal(format!("write dump {}: {e}", self.path.display())))
+    fn failed(&self, e: std::io::Error) -> Fault {
+        Fault::Internal(format!(
+            "cannot write the state dump: {}: {e}",
+            self.path.display()
+        ))
     }
 
-    pub(crate) fn stop(&mut self) {
-        self.stopped = true;
-    }
-
-    pub(crate) fn init(&mut self, prog: &Program, fp: i64, state: &[Value]) -> R<()> {
-        if self.stopped {
-            return Ok(());
+    /// The node a graph names `state` by, a 64-bit fingerprint of TLC's form
+    fn id(&self, prog: &Program, state: &[Value], budget: Budget<'_>) -> R<Node> {
+        let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+        for (name, val) in prog.hir.vars.iter().zip(state) {
+            // a lazy value with no FP64 of its own still has its text
+            let fp = match self.fp64.fingerprint(val, budget) {
+                Ok(fp) => fp as u64,
+                Err(_) => {
+                    let mut s = String::new();
+                    val.write_tla(&mut s);
+                    fnv1a(s.as_bytes())
+                }
+            };
+            h ^= fnv1a(name.as_bytes()).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h = h.rotate_left(27) ^ fp.wrapping_mul(0x94d0_49bb_1331_11eb);
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
+        Ok(h as Node)
+    }
+
+    /// The next state of a plain dump
+    fn state(&mut self, prog: &Program, state: &[Value]) -> R<()> {
         self.nodes += 1;
         let (shown, _, _) = show_state(prog, state.iter().map(Some))?;
-        match self.format {
-            DumpFormat::States => {
-                let n = self.nodes;
-                self.write_fmt(format_args!("State {n}:\n{shown}\n\n"))?;
-            }
-            DumpFormat::Dot { .. } => {
-                let mut esc = String::new();
-                escape_dot(&shown, &mut esc);
-                self.write_fmt(format_args!("{fp} [label=\"{esc}\",style = filled]\n"))?;
-                self.rank.push(fp);
-                self.init_level = true;
-            }
-        }
-        Ok(())
+        self.text(&format!("State {}:\n{shown}\n\n", self.nodes))
     }
 
-    pub(crate) fn node(&mut self, prog: &Program, fp: i64, state: &[Value]) -> R<()> {
-        if self.stopped {
-            return Ok(());
-        }
-        self.nodes += 1;
+    fn label(prog: &Program, state: &[Value]) -> R<String> {
         let (shown, _, _) = show_state(prog, state.iter().map(Some))?;
-        match self.format {
-            DumpFormat::States => {
-                let n = self.nodes;
-                self.write_fmt(format_args!("State {n}:\n{shown}\n\n"))?;
-            }
-            DumpFormat::Dot { .. } => {
-                let mut esc = String::new();
-                escape_dot(&shown, &mut esc);
-                self.write_fmt(format_args!("{fp} [label=\"{esc}\"]\n"))?;
-            }
-        }
-        Ok(())
+        let mut label = String::new();
+        escape_dot(&shown, &mut label);
+        Ok(label)
     }
 
-    pub(crate) fn edge(&mut self, from: i64, to: i64, action: &str) -> R<()> {
-        if self.stopped {
-            return Ok(());
+    fn init(&mut self, prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<()> {
+        if self.format == DumpFormat::States {
+            return self.state(prog, state);
         }
-        let DumpFormat::Dot { labels, colorize } = self.format else {
-            return Ok(());
-        };
+        let (id, label) = (self.id(prog, state, budget)?, Self::label(prog, state)?);
+        self.nodes += 1;
+        self.rank.push(id);
+        self.init_level = true;
+        self.text(&format!("{id} [label=\"{label}\",style = filled]\n"))
+    }
+
+    fn node(&mut self, prog: &Program, id: Node, state: &[Value]) -> R<()> {
+        self.nodes += 1;
+        let label = Self::label(prog, state)?;
+        self.text(&format!("{id} [label=\"{label}\",tooltip=\"{label}\"];\n"))
+    }
+
+    /// Puts `from` in its level's group, once: a state's successors are written together
+    fn rank(&mut self, from: Node) {
         if !self.init_level && self.rank.last() != Some(&from) {
             self.rank.push(from);
         }
-        self.edges += 1;
-        let base = base_action(action);
-        let label = if labels { base } else { "" };
-        let mut esc = String::new();
-        escape_dot(label, &mut esc);
-        if colorize {
-            let next_color = (self.colors.len() as u32) + 2;
-            let color = *self.colors.entry(base.to_string()).or_insert(next_color);
-            self.write_fmt(format_args!(
-                "{from} -> {to} [label=\"{esc}\",color=\"{color}\",fontcolor=\"{color}\"];\n"
-            ))?;
-        } else {
-            self.write_fmt(format_args!("{from} -> {to} [label=\"{esc}\"];\n"))?;
-        }
-        Ok(())
     }
 
-    pub(crate) fn rank_group(&mut self) -> R<()> {
-        let DumpFormat::Dot { .. } = self.format else {
+    fn edge(&mut self, from: Node, to: Node, act: &Act) -> R<()> {
+        let DumpFormat::Dot { labels, colorize } = self.format else {
             return Ok(());
         };
-        if self.rank.is_empty() {
-            self.init_level = false;
-            return Ok(());
+        self.rank(from);
+        self.edges += 1;
+        let mut label = String::new();
+        if labels {
+            escape_dot(&act.graph_label(), &mut label);
         }
-        self.write_bytes(b"{rank = same;")?;
-        for id in std::mem::take(&mut self.rank) {
-            self.write_fmt(format_args!(" {id};"))?;
-        }
-        self.write_bytes(b"}\n")?;
-        self.init_level = false;
-        Ok(())
+        let color = if colorize {
+            // the calls `A(1)` and `A(2)` of one action share a color
+            let next = self.colors.len() as u32 + 2;
+            self.colors
+                .entry(act.name.to_string())
+                .or_insert(next)
+                .to_string()
+        } else {
+            "black".into()
+        };
+        self.text(&format!(
+            "{from} -> {to} [label=\"{label}\",color=\"{color}\",fontcolor=\"{color}\"];\n"
+        ))
     }
 
-    pub(crate) fn finish(mut self) -> R<DumpReport> {
-        if let DumpFormat::Dot { colorize, .. } = self.format {
-            self.rank_group()?;
-            self.write_bytes(b"}\n")?;
-            if colorize && !self.colors.is_empty() {
-                let mut entries: Vec<(String, u32)> = self.colors.drain().collect();
-                let len = entries.len();
-                entries.sort_by_key(|(k, _)| java_bucket(k, len));
-                self.write_bytes(b"subgraph cluster_legend {\n")?;
-                for (name, color) in entries {
-                    let mut esc = String::new();
-                    escape_dot(&name, &mut esc);
-                    self.write_fmt(format_args!(
-                        "\"{esc}\" [color=\"{color}\",fontcolor=\"{color}\"];\n"
-                    ))?;
-                }
-                self.write_bytes(b"}\n")?;
-            }
-            self.write_bytes(b"}\n")?;
+    /// Closes the group of the level just expanded
+    fn level(&mut self) -> R<()> {
+        self.init_level = false;
+        if self.rank.is_empty() {
+            return Ok(());
         }
-        self.out
-            .flush()
-            .map_err(|e| Fault::Internal(format!("flush dump {}: {e}", self.path.display())))?;
+        let mut group = String::from("{rank = same; ");
+        for id in self.rank.drain(..) {
+            let _ = write!(group, "{id};");
+        }
+        group.push_str("}\n");
+        self.text(&group)
+    }
+
+    /// The legend `colorize` adds for more than one action, each action in its color, listed
+    /// in the order TLC's Java `HashMap` of them iterates
+    fn legend(&mut self) -> R<()> {
+        self.text("subgraph cluster_legend {graph[style=bold];label = \"Next State Actions\" style=\"solid\"\nnode [ labeljust=\"l\",colorscheme=\"paired12\",style=filled,shape=record ]\n")?;
+        let mut actions: Vec<(String, u32)> = self.colors.drain().collect();
+        let len = actions.len();
+        // colors count up in the order the actions were added, which breaks ties in a bucket
+        actions.sort_by_key(|(name, color)| (java_bucket(name, len), *color));
+        for (name, color) in actions {
+            let mut label = String::new();
+            escape_dot(&name, &mut label);
+            // a node id cannot hold the `!` of an instance's action, so TLC writes `:`
+            let id = name.replace('!', ":");
+            self.text(&format!("{id} [label=\"{label}\",fillcolor={color}]\n"))?;
+        }
+        self.text("}")
+    }
+
+    fn finish(mut self) -> R<DumpReport> {
+        if self.format != DumpFormat::States {
+            self.level()?;
+            if self.colors.len() > 1 {
+                self.text("}\n")?;
+                self.legend()?;
+                self.text("}\n")?;
+            } else {
+                self.text("}\n}\n")?;
+            }
+        }
+        self.out.flush().map_err(|e| self.failed(e))?;
         Ok(match self.format {
             DumpFormat::Dot { .. } => DumpReport::Dot {
-                path: self.path,
                 nodes: self.nodes,
                 edges: self.edges,
             },
-            DumpFormat::States => DumpReport::States {
-                path: self.path,
-                states: self.nodes,
-            },
+            DumpFormat::States => DumpReport::States { states: self.nodes },
         })
     }
 }
 
 /// Writes an empty dump when a search stops before admitting any state.
-pub(crate) fn empty_dump(opt: &DumpOption, permit: OutputPermit<'_>) -> R<DumpReport> {
-    DumpWriter::create(opt, permit)?.finish()
+pub(crate) fn empty_dump(prog: &Program, authority: &Authority<'_>) -> R<Option<DumpReport>> {
+    let Some(opt) = &prog.dump else {
+        return Ok(None);
+    };
+    dump_writer(opt, prog, authority)?.finish().map(Some)
 }
 
-/// The dump `opt` names, created with the permit `authority` grants for it: a run that may
-/// not create host files stops instead, even where the dump would hold no state
-pub(crate) fn dump_writer(opt: &DumpOption, authority: &Authority<'_>) -> R<DumpWriter> {
+/// The dump `opt` names, created with the permit `authority` grants for it
+fn dump_writer(opt: &DumpOption, prog: &Program, authority: &Authority<'_>) -> R<DumpWriter> {
     let permit = authority
         .output_file(&opt.path)
         .map_err(Fault::unsupported)?;
-    DumpWriter::create(opt, permit)
+    DumpWriter::create(opt, prog, permit)
 }
 
 /// Kind of failure recorded by `--continue` on tier 0.
@@ -557,16 +830,6 @@ impl ContinueTracker {
     }
 }
 
-/// Include actions that never produce a successor
-pub(crate) fn next_action_names(m: &crate::eval::Machine<'_>) -> Vec<String> {
-    m.actions
-        .get()
-        .expect("actions split at startup")
-        .iter()
-        .map(|a| a.act.name.to_string())
-        .collect()
-}
-
 /// Hold one completed behavior until the whole report is ready to publish
 pub(crate) fn sim_behavior_file(
     prefix: &Path,
@@ -605,7 +868,7 @@ pub(crate) fn sim_behavior_file(
     Ok(crate::HeldWrite {
         path,
         data: out.into_bytes(),
-        append: false,
+        update: crate::HeldUpdate::Replace,
         create_parents: true,
     })
 }

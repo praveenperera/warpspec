@@ -3392,7 +3392,7 @@ fn a_continued_check_refuses_a_trace_dump() {
     let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(
-        text.contains("Error: option -dumpTrace is not supported"),
+        text.contains("Error: warpspec does not run -dumpTrace together with -continue"),
         "{text}"
     );
     assert!(!text.contains("states generated"), "{text}");
@@ -6084,6 +6084,89 @@ fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
             .collect()
     };
     assert_eq!(places(&outs[3]), places(&touts[3]), "{}", touts[3]);
+}
+
+/// A successor a CONSTRAINT or an ACTION_CONSTRAINT prunes counts under the action that
+/// generated it, so `Up`, whose every successor is pruned, still generated two states
+#[test]
+fn coverage_counts_pruned_successors_as_tlc_does() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let dir = work.path();
+    std::fs::write(
+        dir.join("Prune.tla"),
+        r"---- MODULE Prune ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y \in {0, 1}
+Add(k) == x < 3 /\ x' = x + k /\ y' = y
+Up == x = 0 /\ x' = 9 /\ y' = y
+Swap == y' = 1 - y /\ x' = x
+Never == FALSE /\ UNCHANGED <<x, y>>
+Next == (\E k \in {1, 2} : Add(k)) \/ Up \/ Swap \/ Never
+Small == x < 4
+Step == ~(x = 2 /\ x' = 3)
+====
+",
+    )
+    .expect("the module");
+    let actions = |out: &str| -> Vec<String> {
+        coverage(&framed(out))
+            .into_iter()
+            .filter(|(c, _)| *c == 2772)
+            .map(|(_, t)| t)
+            .collect()
+    };
+    for (cfg, constraint) in [
+        ("State.cfg", "CONSTRAINT Small"),
+        ("Step.cfg", "CONSTRAINT Small\nACTION_CONSTRAINT Step"),
+    ] {
+        std::fs::write(
+            dir.join(cfg),
+            format!("INIT Init\nNEXT Next\n{constraint}\n"),
+        )
+        .expect("the cfg");
+        let args = ["-tool", "-coverage", "1", "-config", cfg, "Prune"];
+        for backend in ["interp", "auto", "jit", "rustc"] {
+            let ours = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(args)
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(dir)
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&ours);
+            assert_eq!(ours.status.code(), Some(0), "{cfg} {backend}: {text}");
+            assert_eq!(
+                actions(&text),
+                [
+                    "<Add line 5, col 1 to line 5, col 6 of module Prune>: 6:12",
+                    "<Up line 6, col 1 to line 6, col 2 of module Prune>: 0:2",
+                    "<Swap line 7, col 1 to line 7, col 4 of module Prune>: 0:8",
+                    "<Never line 8, col 1 to line 8, col 5 of module Prune>: 0:0",
+                ],
+                "{cfg} {backend}"
+            );
+            // with Init's two states, the rows add up to the total
+            assert!(
+                text.contains("24 states generated, 8 distinct states found"),
+                "{cfg} {backend}: {text}"
+            );
+        }
+        let Some(jar) = tlc_jar() else {
+            eprintln!("skipped TLC's side: no TLC or no java");
+            continue;
+        };
+        let theirs = stdout(&tlc_from(
+            jar.as_os_str(),
+            dir,
+            &dir.join(cfg).with_extension("meta"),
+            &args,
+        ));
+        let ours = stdout(&tlc_in(dir, &args));
+        assert_eq!(actions(&ours), actions(&theirs), "{cfg}: {theirs}");
+    }
 }
 
 #[test]

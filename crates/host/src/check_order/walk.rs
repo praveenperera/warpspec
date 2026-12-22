@@ -221,9 +221,11 @@ pub(super) fn search<P: Spec>(
     } else {
         (w.workers.get() as usize).min(std::thread::available_parallelism().map_or(1, usize::from))
     };
+    crate::progress::simulated(initial, 0);
     while start < end {
         let limit = end.min(start.saturating_add(workers as u64));
         let ids: Vec<_> = (start..limit).collect();
+        let before = (stats.generated, stats.completed_walks);
         let results = par_chunks_ordered(&[ids], 1, workers, |_: &mut (), _, chunk| {
             behavior::<P>(chunk[0], w, mode, deadlock)
         });
@@ -244,6 +246,8 @@ pub(super) fn search<P: Spec>(
                 End::Declined(why) => return Ok(claim_refusal(why, Progress::Unavailable)),
             }
         }
+        // only accepted behaviors count, as the final totals do
+        crate::progress::simulated(stats.generated - before.0, stats.completed_walks - before.1);
         start = limit;
     }
     Ok(SearchExit::Simulate(SimulationExit {

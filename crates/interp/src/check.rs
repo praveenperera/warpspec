@@ -798,7 +798,7 @@ impl Trace {
 }
 
 /// TLC's histogram of new successors per expanded parent
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outdegree([u64; 32]);
 
 impl Outdegree {
@@ -828,7 +828,7 @@ impl Outdegree {
 }
 
 /// Facts recorded by the checker for the message stream, including on a passing run
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckMessages {
     /// On-disk modules checked by SANY
     pub modules: Vec<std::path::PathBuf>,
@@ -1365,6 +1365,7 @@ impl<'a> Terminal<'a> {
         match exit {
             SearchExit::Dfid(DfidExit::Finished { .. })
             | SearchExit::Bfs(BfsExit::Finished { .. }) => Ok(Self::Pass(None)),
+            SearchExit::Bfs(BfsExit::Recorded(h)) => Ok(Self::Pass(Some(h))),
             SearchExit::Dfid(DfidExit::InitFailure(e))
             | SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
             SearchExit::Dfid(DfidExit::ExpansionFailure(e))
@@ -1392,6 +1393,8 @@ pub(crate) enum BoundEvidence {
         stats: Stats,
         initial: u64,
         lookups: Lookups,
+        /// The claim itself where it holds the whole graph
+        graph: Option<Box<WireReplay>>,
     },
     Witness(Box<WireReplay>),
 }
@@ -1648,14 +1651,18 @@ impl WireReplay {
                 }
             }
         }
-        if matches!(terminal, Terminal::Pass(None)) {
+        if let Terminal::Pass(history) = terminal
+            && w.continued.is_none()
+        {
             if let ClosingTotals::Bfs(t) = w.claim.unverified_totals() {
                 require(t.finished())?;
             }
+            let recorded = history.is_some();
             return Ok(BoundEvidence::Passed {
                 stats: w.stats(),
                 initial: w.expected.init.ok_or_else(mismatch)?.generated,
                 lookups,
+                graph: recorded.then(|| Box::new(w)),
             });
         }
         w.lookups.set(Some(lookups));
@@ -1664,6 +1671,32 @@ impl WireReplay {
 
     fn terminal(&self) -> R<Terminal<'_>> {
         Terminal::of(self.claim.outcome())
+    }
+
+    /// The coverage and state dump of the claimed search, from the history it was admitted
+    /// with
+    pub(crate) fn graph(
+        &self,
+        m: &Machine<'_>,
+    ) -> R<(
+        Option<crate::diag::CoverageReport>,
+        Option<crate::diag::DumpReport>,
+    )> {
+        let Some(mut graph) = crate::diag::Graph::new(m)? else {
+            return Ok((None, None));
+        };
+        let decode = |words: &[u64]| self.decode(words);
+        match self.terminal()? {
+            Terminal::Pass(Some(h)) => graph.replay(m, h, false, decode)?,
+            Terminal::Expansion(e) => graph.replay(m, &e.history, true, decode)?,
+            Terminal::Init(_) => {}
+            Terminal::Pass(None) | Terminal::Cycle(_) => {
+                return Err(Fault::Internal(
+                    "a compiled search that recorded no state graph".into(),
+                ));
+            }
+        }
+        graph.finish(m.prog, &self.expected)
     }
 
     fn stats(&self) -> Stats {
@@ -2397,10 +2430,8 @@ struct Search<'m, 'p> {
     exec: crate::uses::ExecutionPlan,
     /// What the search checks
     checks: Checks,
-    /// Per-action coverage tracker (`--coverage`)
-    cov: Option<crate::diag::CoverageTracker>,
-    /// State/graph dump writer (`--dump-dot`, `--dump-states`)
-    dump: Option<crate::diag::DumpWriter>,
+    /// State dump and per-action coverage (`--dump-dot`, `--dump-states`, `--coverage`)
+    graph: Option<crate::diag::Graph>,
     /// Failure collector (`--continue`)
     cont: Option<crate::diag::ContinueTracker>,
     /// What a run that finalizes in the interpreter keeps of the trace
@@ -2728,17 +2759,7 @@ fn run_with<'a, F: FnMut(Progress)>(
                 None,
                 under_symmetry,
                 None,
-                prog.dump
-                    .as_ref()
-                    .map(|opt| {
-                        let permit = m
-                            .authority
-                            .output_file(&opt.path)
-                            .map_err(Fault::unsupported)?;
-                        crate::diag::empty_dump(opt, permit)
-                    })
-                    .transpose()
-                    .map_err(stop)?,
+                crate::diag::empty_dump(prog, &m.authority).map_err(stop)?,
             ),
             finalized,
         ))
@@ -2826,16 +2847,12 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
             }
         }
     };
-    let cov = prog
-        .coverage
-        .then(|| crate::diag::CoverageTracker::new(&crate::diag::next_action_names(m)));
-    let dump = prog
-        .dump
-        .as_ref()
-        .map(|opt| crate::diag::dump_writer(opt, &m.authority))
-        .transpose()
-        .map_err(stop)?;
     let cont = prog.continue_search.map(crate::diag::ContinueTracker::new);
+    // a claim's own history gives the graph, which its last expansion alone cannot
+    let graph = match &replay {
+        None => crate::diag::Graph::new(m).map_err(stop)?,
+        Some(_) => None,
+    };
     // what TLC computes once at startup is done; what follows it computes for each state
     m.enter_stage(crate::eval::Stage::Search);
     m.distinct.set(Some(0));
@@ -2860,8 +2877,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         live_deferred: unreduced.is_some(),
         exec: exec.clone(),
         checks: Checks::All,
-        cov,
-        dump,
+        graph,
         cont,
         finalizing: request.finalizing,
         replay,
@@ -2972,13 +2988,10 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
             "liveness on a graph stopped by TLCSet before the next dequeue".into(),
         ));
     }
-    let cov_report = s.cov.take().map(crate::diag::CoverageTracker::finish);
-    let dump_report = s
-        .dump
-        .take()
-        .map(crate::diag::DumpWriter::finish)
-        .transpose()
-        .map_err(stop)?;
+    let (cov_report, dump_report) = match s.graph.take() {
+        Some(graph) => graph.finish(prog, &s.stats).map_err(stop)?,
+        None => (None, None),
+    };
     // the temporal properties are checked once the search found every state, and nothing
     // else, as TLC checks them
     let finalizing = s.finalizing.take();
@@ -3075,8 +3088,7 @@ fn unreduced_liveness<'p>(
         live_deferred: false,
         exec,
         checks: Checks::Temporal,
-        cov: None,
-        dump: None,
+        graph: None,
         cont: None,
         finalizing: None,
         replay: None,
@@ -4319,8 +4331,7 @@ impl<'m, 'p> Search<'m, 'p> {
             && self.checks == Checks::All
             && self.prog.plan.view.is_none()
             && self.perms.is_empty()
-            && self.cov.is_none()
-            && self.dump.is_none()
+            && self.graph.is_none()
             && self.cont.is_none()
             && par::can_parallelize(self.prog, &self.limits, self.live.as_ref()))
         .then(|| InitFan {
@@ -4596,21 +4607,9 @@ impl<'m, 'p> Search<'m, 'p> {
             self.m.init_end.set(Some(self.m.prints.borrow().len()));
             *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
         }
-        if let Some(c) = &mut self.cov {
-            c.init(self.stats.generated, self.stats.distinct);
-        }
-        if self.dump.is_some() {
-            let budget = self.m.budget();
-            let fps: Vec<i64> = level
-                .iter()
-                .map(|&id| crate::diag::state_fp(self.prog, &self.nodes[id as usize].state, budget))
-                .collect::<R<_>>()?;
-            if let Some(w) = &mut self.dump {
-                for (&id, fp) in level.iter().zip(fps) {
-                    w.init(self.prog, fp, &self.nodes[id as usize].state)?;
-                }
-                w.rank_group()?;
-            }
+        if let Some(g) = &mut self.graph {
+            let states = level.iter().map(|&id| &*self.nodes[id as usize].state);
+            g.init(self.m, self.stats.generated, states)?;
         }
         self.within_limits()?;
 
@@ -4632,8 +4631,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut depth = 0;
         let mut par_eligible = self.replay.is_none()
             && self.checks == Checks::All
-            && self.cov.is_none()
-            && self.dump.is_none()
+            && self.graph.is_none()
             && self.cont.is_none()
             && par::can_parallelize(self.prog, &self.limits, self.live.as_ref());
         let check_invs_on_kept = self.prog.plan.view.is_none()
@@ -4698,8 +4696,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
             }
             self.end_of_level()?;
-            if let Some(w) = &mut self.dump {
-                w.rank_group()?;
+            if let Some(g) = &mut self.graph {
+                g.level()?;
             }
             level = next_level;
         }
@@ -4731,6 +4729,9 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         let parent_start = self.nodes.len();
         let s = self.nodes[i as usize].state.clone();
+        if let Some(g) = &mut self.graph {
+            g.expand();
+        }
         if self.prog.uses_trace {
             let prefix = self.trace_records(i)?;
             *self.m.trace_prefix.borrow_mut() = Some(prefix);
@@ -5014,14 +5015,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 );
                 return Ok(Some((Verdict::Continued(cont.finish()), None)));
             } else {
-                if let Some(w) = &mut self.dump {
-                    w.stop();
+                if let Some(g) = &mut self.graph {
+                    g.stop();
                 }
                 let f = Failure::Deadlock(i);
                 let decision = self.recover_failure(&f, false)?;
                 let replay = self.liveness_replay(&f, i)?;
                 return self.failed_after(f, (replay, None), decision).map(Some);
             }
+        }
+        if let Some(g) = &mut self.graph {
+            g.expanded(self.m, &s)?;
         }
         let expansion = self.liveness_step(i)?;
         match expansion {
@@ -5033,8 +5037,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     ));
                 }
                 let error = TlcError::of(fault.fault()).ok_or_else(|| fault.fault().clone())?;
-                if let Some(w) = &mut self.dump {
-                    w.stop();
+                if let Some(g) = &mut self.graph {
+                    g.stop();
                 }
                 let f = Failure::Liveness {
                     from: i,
@@ -5066,8 +5070,8 @@ impl<'m, 'p> Search<'m, 'p> {
     /// recovering the states by running Init and Next again between the ALIAS rows, names the
     /// property, then runs the POSTCONDITIONs, with no worker walk of the counterexample
     fn safety_temporal(&mut self, property: String, path: &[u32]) -> R<(Verdict, Option<Trace>)> {
-        if let Some(w) = &mut self.dump {
-            w.stop();
+        if let Some(g) = &mut self.graph {
+            g.stop();
         }
         let m = self.m;
         let Some(g) = self.live.as_ref() else {
@@ -5117,6 +5121,12 @@ impl<'m, 'p> Search<'m, 'p> {
             liveness_postconditions(fin, CheckEnd::Answered),
         )
         .ok_or_else(|| Fault::unsupported("an empty safety-temporal trace"))?;
+        let actions: Vec<_> = steps.iter().skip(1).map(|step| step.1.clone()).collect();
+        let trace = TraceSteps {
+            actions: &actions,
+            reported: true,
+            close: None,
+        };
         let rp = ViewReplay::new(self);
         let mut walked;
         let recovery: &mut dyn LivenessRecovery = if replayed {
@@ -5129,9 +5139,9 @@ impl<'m, 'p> Search<'m, 'p> {
         match finalizing {
             Some(f) => {
                 let prints = m.prints.borrow().len();
-                let finalized = f
-                    .finalizers
-                    .print_liveness(m, lasso, &states, counts, recovery)?;
+                let finalized =
+                    f.finalizers
+                        .print_liveness(m, lasso, (&states, trace), counts, recovery)?;
                 *f.done.borrow_mut() = Some(CompletedDisplay {
                     before: prints,
                     finalized,
@@ -7018,47 +7028,24 @@ impl<'m, 'p> Search<'m, 'p> {
                 match admitted {
                     Admitted::New(id) => {
                         next_level.push_within_capacity(id);
-                        if let Some(c) = &mut self.cov {
-                            c.step(&act.name, true);
-                        }
-                        if self.dump.is_some() {
-                            let budget = self.m.budget();
-                            let from_fp = crate::diag::state_fp(self.prog, s, budget)?;
-                            let to_fp = crate::diag::state_fp(
-                                self.prog,
-                                &self.nodes[id as usize].state,
-                                budget,
-                            )?;
-                            if let Some(w) = &mut self.dump {
-                                w.edge(from_fp, to_fp, &act.name)?;
-                                w.node(self.prog, to_fp, &self.nodes[id as usize].state)?;
-                            }
+                        if let Some(g) = &mut self.graph {
+                            let new = crate::diag::Went::New(&self.nodes[id as usize].state);
+                            g.step(self.m, s, act, new)?;
                         }
                         Went::Kept(id)
                     }
                     Admitted::Seen(j) => {
-                        if let Some(c) = &mut self.cov {
-                            c.step(&act.name, false);
-                        }
-                        if self.dump.is_some() {
-                            let budget = self.m.budget();
-                            let from_fp = crate::diag::state_fp(self.prog, s, budget)?;
-                            let to_fp = crate::diag::state_fp(
-                                self.prog,
-                                &self.nodes[j as usize].state,
-                                budget,
-                            )?;
-                            if let Some(w) = &mut self.dump {
-                                w.edge(from_fp, to_fp, &act.name)?;
-                            }
+                        if let Some(g) = &mut self.graph {
+                            let seen = crate::diag::Went::Seen(&self.nodes[j as usize].state);
+                            g.step(self.m, s, act, seen)?;
                         }
                         Went::Seen(j)
                     }
                 }
             }
         } else {
-            if let Some(c) = &mut self.cov {
-                c.pruned();
+            if let Some(g) = &mut self.graph {
+                g.step(self.m, s, act, crate::diag::Went::Pruned)?;
             }
             Went::Pruned
         };
@@ -7191,8 +7178,8 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                     }
                 } else if let Some((k, breach)) = self.invariants(eff_st, depth)? {
-                    if let Some(w) = &mut self.dump {
-                        w.stop();
+                    if let Some(g) = &mut self.graph {
+                        g.stop();
                     }
                     return Ok(Some(Failure::Invariant(k, at(&went), breach)));
                 }
@@ -7856,6 +7843,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let steps = TraceSteps {
             actions: &actions,
             reported: end.counterexample_on_console(),
+            close: None,
         };
         let initial = matches!(
             (&failure, partial, path),
@@ -7884,7 +7872,8 @@ impl<'m, 'p> Search<'m, 'p> {
                         "an ALIAS on a trace whose last state is incomplete",
                     ));
                 }
-                if follow {
+                // TLC writes no trace dump for an error evaluating the spec
+                if follow && fin.has_cfg_checks() {
                     return Err(Fault::unsupported(
                         "POSTCONDITIONs over a trace whose last state is incomplete",
                     ));

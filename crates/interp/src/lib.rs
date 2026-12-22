@@ -85,7 +85,7 @@ pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
     ActionCoverage, ContinueDisplay, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport,
-    DumpFormat, DumpOption, DumpReport,
+    DumpFormat, DumpOption, DumpReport, TraceDump, TraceFormat,
 };
 pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
 pub use eval::Draws;
@@ -93,7 +93,7 @@ pub use finalize::{
     AliasedTrace, DisplayKind, DisplayRow, Finalized, FinalizerDef, FoldEvidence,
     PostconditionHeld, PostconditionOutcome, Postconditions, Transcript, WitnessOutcome,
 };
-pub use java::{EffectObserver, HeldWrite, PendingWrites, StartupWrite};
+pub use java::{EffectObserver, HeldUpdate, HeldWrite, PendingWrites, StartupWrite};
 pub use load::SpecLoc;
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, FingerprintSource, Options};
 pub use render::ShownState;
