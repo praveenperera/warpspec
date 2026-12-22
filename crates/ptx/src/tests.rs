@@ -92,8 +92,8 @@ mod trace_sim;
 /// One sink event recorded by [`Rec`] in emission order, paired with `Rec::generated`
 #[derive(Clone, Copy)]
 enum RecEvent {
-    Emit { idx: usize, at_gen: u64 },
-    Pruned { code: u32, at_gen: u64 },
+    Emit,
+    Pruned,
     Overflow { at_gen: u64 },
 }
 
@@ -123,21 +123,14 @@ impl interp::Sink for Rec {
         });
     }
     fn emit(&mut self, s: Value) {
-        let idx = self.emitted.len();
         self.emitted.push(words(&s));
-        self.events.push(RecEvent::Emit {
-            idx,
-            at_gen: self.generated,
-        });
+        self.events.push(RecEvent::Emit);
     }
 
     fn pruned(&mut self, code: u32) {
         self.pruned_at.push((self.emitted.len(), code));
         self.pruned.push(code);
-        self.events.push(RecEvent::Pruned {
-            code,
-            at_gen: self.generated,
-        });
+        self.events.push(RecEvent::Pruned);
     }
 }
 

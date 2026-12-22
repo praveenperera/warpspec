@@ -1,4 +1,4 @@
-//! Shared GPU random-walk simulation orchestration (`--simulate`) for CUDA and Metal.
+//! Shared GPU random-walk simulation orchestration (`--simulate`, `--generate`) for CUDA and Metal.
 //!
 //! Behaviors run a chunk at a time, one thread each, in order of their number. Each chunk
 //! advances `SEG` steps per dispatch, adapting launches per synchronization to aim for
@@ -7,8 +7,10 @@
 
 use std::time::Instant;
 
+use crate::SearchError;
 use crate::abi::{WALK_DONE, WALK_FAILED};
-use crate::mix;
+
+pub use warpspec_abi::walk::StepRule;
 
 /// Behaviors one chunk walks at once by default.
 pub const CHUNK: u64 = 1 << 18;
@@ -23,6 +25,9 @@ pub const MAX_PER_SYNC: u32 = 1024;
 /// Simulation parameters independent of backend-specific threadgroup tuning.
 #[derive(Clone, Copy, Debug)]
 pub struct SimOptions {
+    /// The first behavior walked, 0 but for a behavior selected by its number.
+    pub first: u64,
+    /// Behaviors walked, from `first` on.
     pub traces: u64,
     /// Maximum steps a behavior takes after its initial state.
     pub depth: u64,
@@ -46,6 +51,20 @@ pub struct Totals {
     pub max_depth: u64,
 }
 
+impl Totals {
+    /// Counts a walk that ended without a failure, None where a total passes a u64
+    fn complete(&mut self, w: &Walk) -> Option<()> {
+        self.completed = self.completed.checked_add(1)?;
+        self.steps = self.steps.checked_add(w.steps)?;
+        self.generated = self.generated.checked_add(w.generated)?;
+        self.max_depth = self.max_depth.max(w.steps);
+        Some(())
+    }
+}
+
+/// What stops a run whose totals no longer fit
+const COUNT_OVERFLOW: &str = "the walks' totals pass a u64";
+
 /// The behavior that stopped the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failed {
@@ -57,12 +76,16 @@ pub struct Failed {
     pub err: u64,
     /// Lowest invariant code a successor of that state failed with, or 0.
     pub code: u32,
+    /// Successors the behavior counted, those of the failing step included.
+    pub generated: u64,
 }
 
 /// One walk record returned by the simulation kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Walk {
     pub rng: u64,
+    /// The generator `--generate` draws its retries from.
+    pub retries: u64,
     pub generated: u64,
     pub steps: u64,
     pub status: u32,
@@ -94,6 +117,28 @@ pub struct SimOutcome {
     pub command_buffers: u64,
 }
 
+/// A model's simulation kernels on a device, as the host settles their walks.
+pub trait Walker {
+    /// The device's name.
+    fn device_name(&self) -> String;
+
+    /// The invariant code of each of Init's states, in Init's order.
+    fn init_codes(&mut self) -> Result<Vec<u32>, SearchError>;
+
+    /// Walks the behaviors `o` asks for: the totals of every behavior before the first that
+    /// failed, and that failure.
+    fn walk(&mut self, o: &SimOptions) -> Result<SimOutcome, SearchError>;
+
+    /// Walks behavior `id` alone for at most `depth` steps: its states from the initial one
+    /// to the last it reached, and how it ended.
+    fn replay(
+        &mut self,
+        o: &SimOptions,
+        id: u64,
+        depth: u64,
+    ) -> Result<(Vec<Vec<u64>>, Walk), SearchError>;
+}
+
 /// Backend adapter for [`run`].
 pub trait SimDevice {
     type RunState;
@@ -114,7 +159,7 @@ pub trait SimDevice {
     fn start_chunk(
         &self,
         state: &mut Self::RunState,
-        seed_mix: u64,
+        seed: u64,
         base: u64,
         n: u64,
         depth: u64,
@@ -172,10 +217,9 @@ pub fn reduce_chunk_rows<E>(
                 r.status
             )));
         }
-        totals.completed += 1;
-        totals.steps += r.steps;
-        totals.generated += r.generated;
-        totals.max_depth = totals.max_depth.max(r.steps);
+        totals
+            .complete(&r)
+            .ok_or_else(|| stopped_error(COUNT_OVERFLOW.into()))?;
     }
     if let Some(low_idx) = low {
         let r = walk_at(low_idx as usize);
@@ -185,12 +229,16 @@ pub fn reduce_chunk_rows<E>(
                 r.status
             )));
         }
-        totals.generated += r.generated;
+        totals.generated = totals
+            .generated
+            .checked_add(r.generated)
+            .ok_or_else(|| stopped_error(COUNT_OVERFLOW.into()))?;
         return Ok(Some(Failed {
             id: base + low_idx,
             steps: r.steps,
             err: u64::from(r.err),
             code: r.code,
+            generated: r.generated,
         }));
     }
     Ok(None)
@@ -221,7 +269,6 @@ pub fn run<D: SimDevice>(
     let chunk = opts.chunk.clamp(1, dev.max_chunk()).min(opts.traces);
     let mut state = dev.alloc_run(chunk, MAX_PER_SYNC)?;
     let need = opts.depth.div_ceil(u64::from(SEG));
-    let seed_mix = mix(opts.seed);
     let setup_s = base_setup_s + t_setup.elapsed().as_secs_f64();
 
     let t0 = Instant::now();
@@ -237,12 +284,16 @@ pub fn run<D: SimDevice>(
     };
 
     let mut per_sync: u32 = 4;
-    let mut base = 0u64;
-    while base < opts.traces && out.failed.is_none() {
-        let n = chunk.min(opts.traces - base);
+    let end = opts
+        .first
+        .checked_add(opts.traces)
+        .ok_or_else(|| D::stopped_error("the last behavior's number passes a u64".into()))?;
+    let mut base = opts.first;
+    while base < end && out.failed.is_none() {
+        let n = chunk.min(end - base);
         dev.start_chunk(
             &mut state,
-            seed_mix,
+            opts.seed,
             base,
             n,
             opts.depth,

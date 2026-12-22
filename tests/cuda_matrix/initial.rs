@@ -7,7 +7,7 @@ pub mod pipeline;
 
 use device::CudaCompiler;
 use warpspec_cuda::{
-    CacheDir, CompileError, Kernels, Model, Program,
+    CacheDir, CompileError, Kernels, Model, Program, StepRule,
     compile::compile_direct_for_device,
     compile_program,
     driver::{Device, Driver},
@@ -91,7 +91,13 @@ pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value,
     let module = GpuModule::try_from(verified).unwrap();
     let model = Model::from_module(module, "SpillAllPruned").unwrap();
     let kernels = compile(dev, backend, &model, Program::Search, None)?;
-    let simulation = compile(dev, backend, &model, Program::Simulate, None)?;
+    let simulation = compile(
+        dev,
+        backend,
+        &model,
+        Program::Simulate(StepRule::Successor),
+        None,
+    )?;
     let codes = Simulator::open(&simulation, 0)
         .unwrap()
         .init_codes()

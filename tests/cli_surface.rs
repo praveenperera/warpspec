@@ -168,20 +168,7 @@ fn tlc_continues_in_occurrence_order_and_exits_zero() {
 fn unsupported_requests_stop_without_search_results() {
     let dir = model();
     for flags in [
-        &["--gpu", "--simulate"][..],
-        &[
-            "--gpu",
-            "--generate",
-            "--traces",
-            "2^4",
-            "--depth",
-            "-1",
-            "--seed",
-            "2",
-            "--replay",
-            "0",
-        ],
-        &["--dump-dot", "x.dot"],
+        &["--dump-dot", "x.dot"][..],
         &["--dump-trace-tla", "Trace.tla"],
         &["--coverage"],
         &["--gpu-report"],

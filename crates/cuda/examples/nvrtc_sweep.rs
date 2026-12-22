@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use warpspec_cuda::nvrtc::Nvrtc;
-use warpspec_cuda::{ModelMeta, Program, format_program_source};
+use warpspec_cuda::{ModelMeta, format_program_source};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,7 +30,7 @@ fn main() {
         )
         .expect("parse the metadata");
         let cu = std::fs::read_to_string(path).expect("read the model");
-        let src = format_program_source(meta.words, meta.symmetry, &cu, Program::Search);
+        let src = format_program_source(meta.words, meta.symmetry, &cu);
         let start = Instant::now();
         // no cache, so every compile is cold
         let line = match nvrtc.compile(&src, &format!("{}.cu", meta.name), &opts) {

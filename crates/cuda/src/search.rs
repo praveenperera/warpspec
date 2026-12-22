@@ -1483,7 +1483,13 @@ mod tests {
             ))
         ));
         assert!(matches!(
-            Simulator::open(&unloaded(model(), crate::Program::Simulate), 0),
+            Simulator::open(
+                &unloaded(
+                    model(),
+                    crate::Program::Simulate(crate::StepRule::Successor)
+                ),
+                0
+            ),
             Err(SearchError::Checks(
                 warpspec_gpu::ChecksRefusal::DroppedChecks
             ))
@@ -1503,7 +1509,13 @@ mod tests {
             String::new(),
         );
         assert!(matches!(
-            Simulator::open(&unloaded(skipped.clone(), crate::Program::Simulate), 0),
+            Simulator::open(
+                &unloaded(
+                    skipped.clone(),
+                    crate::Program::Simulate(crate::StepRule::Successor)
+                ),
+                0
+            ),
             Err(SearchError::Checks(
                 warpspec_gpu::ChecksRefusal::SkippedPruned
             ))

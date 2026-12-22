@@ -35,17 +35,15 @@ mod simulate;
 pub(crate) use effects::CheckEffects;
 
 enum Refusal {
-    Search(&'static str),
     Storage(String),
     Feature(&'static str),
 }
 
 impl Refusal {
     fn stop(self, tlc: bool) -> Stop {
-        let (kind, flag) = match self {
-            Self::Search(f) => ("search mode", f),
+        let flag = match self {
             Self::Storage(why) => return Stop::Unsupported(why),
-            Self::Feature(f) => ("option", f),
+            Self::Feature(f) => f,
         };
         let flag = if tlc {
             match flag {
@@ -58,7 +56,7 @@ impl Refusal {
         } else {
             flag
         };
-        Stop::Unsupported(format!("{kind} {flag} is not supported"))
+        Stop::Unsupported(format!("option {flag} is not supported"))
     }
 }
 
@@ -97,9 +95,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             ));
         }
         Mode::Dfid(n) => Some(*n),
-        Mode::Walk(_) if matches!(r.backend, Backend::Gpu { .. }) => {
-            return Err(Refusal::Search("GPU simulation"));
-        }
         Mode::Walk(_) => None,
     };
     let Features {
@@ -280,7 +275,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Err(e) => return output.stop(Stop::Fault(format!("the check's effects: {e}"))),
     };
     if matches!(r.mode, Mode::Walk(_)) {
-        return simulate::check(r, output, &effects, cache.as_ref());
+        return simulate::check(r, plan.cpu_option, output, &effects, cache.as_ref());
     }
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner

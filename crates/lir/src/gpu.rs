@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use warpspec_abi::walk::{MAX_DEVICE_RETRIES, StepRule, StepRuleError};
 
 use crate::{Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, c, meta, traced::TraceWalk};
 
@@ -450,6 +451,42 @@ impl<P: Purpose> GpuModule<P> {
             dialect,
         })
     }
+}
+
+/// The definitions the simulation kernels of `dialect` (sim.cuh, sim.metal) read after the
+/// model: how a step chooses, and the TLC action of each slot in `slots`. Refused where the
+/// kernels cannot take `rule`'s steps
+pub fn step_rule_source(
+    rule: StepRule,
+    slots: &[u32],
+    dialect: Dialect,
+) -> Result<String, Blocker> {
+    rule.device_check(slots).map_err(step_rule_blocker)?;
+    // the kernels compile only the chosen rule's sink, so the other's table is one unused entry
+    let (generate, actions) = match rule {
+        StepRule::Action { actions } => (0, actions),
+        StepRule::Successor => (1, 1),
+    };
+    let table = match dialect {
+        Dialect::Cuda => "WS_CONST ws_u32",
+        Dialect::Msl => "constant uint",
+    };
+    let ids: Vec<String> = slots.iter().map(|a| format!("{a}u")).collect();
+    Ok(format!(
+        "#define WS_SIM_GENERATE {generate}\n#define WS_SIM_ACTIONS {actions}u\n\
+         #define WS_SIM_RETRIES {MAX_DEVICE_RETRIES}u\n\
+         {table} WS_SIM_ACTION[] = {{{}}};\n",
+        ids.join(", ")
+    ))
+}
+
+/// The blocker of a walk whose steps no GPU kernel can take
+pub fn step_rule_blocker(why: StepRuleError) -> Blocker {
+    let kind = match why {
+        StepRuleError::Actions(_) => Kind::Capacity,
+        StepRuleError::Slot(_) => Kind::UnsupportedConstruct,
+    };
+    Blocker::new(kind, why.to_string(), "run with --cpu")
 }
 
 pub(crate) fn metadata<P: Purpose>(
