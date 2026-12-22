@@ -5,7 +5,20 @@
 
 use serde_json::json;
 
-use crate::support::{Expect, Tlc, assert_every_run, assert_report, check_fixture_with};
+use crate::support::{
+    Expect, Tlc, assert_every_run, assert_report, check_every_run, check_fixture_with,
+};
+
+/// Checks SYMMETRY `Sy == {sy}` beside the definition `{def} == {}` on every run
+fn assert_symmetry(def: &str, sy: &str, constant: &str, want: &Tlc) {
+    let tla = format!(
+        "---- MODULE M ----\nVARIABLE x\n{def} == {{}}\nSy == {sy}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+    );
+    let cfg = format!("INIT Init\nNEXT Next\nSYMMETRY Sy\n{constant}");
+    for (run, code, v) in check_every_run(&tla, &cfg, &[], &[]) {
+        assert_report(&format!("{sy} {constant} on {run:?}"), code, v, want);
+    }
+}
 
 #[test]
 fn a_symmetry_set_of_one_permutation_reduces_nothing() {
@@ -22,6 +35,11 @@ fn a_symmetry_set_of_one_permutation_reduces_nothing() {
         &[],
         &Expect::everywhere(Tlc::Passed((2, 4, 1))),
     );
+    // TLC reads the written operand of P(1) even where the cfg gives P a value (exit 0,
+    // 1 distinct, 2 generated, depth 1)
+    for constant in ["CONSTANT P = {}\n", ""] {
+        assert_symmetry("P(v)", "P(1)", constant, &Tlc::Passed((1, 2, 1)));
+    }
 }
 
 #[test]
@@ -52,4 +70,6 @@ fn a_symmetry_set_tlc_rejects_is_no_pass_though_it_would_reduce_nothing() {
     for name in ["SymRecordMember", "SymEmptySet"] {
         assert_every_run(name, &[], &Expect::everywhere(Tlc::Refused));
     }
+    // TLC exits 255: a name alone has no operands, whatever its cfg value
+    assert_symmetry("P", "P", "CONSTANT P = {}\n", &Tlc::Refused);
 }

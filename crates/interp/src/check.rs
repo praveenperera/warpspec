@@ -45,7 +45,7 @@ use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use crate::{DiagnosticStack, EvaluationDiagnostic, ShownState, SpecLoc};
-use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::hir::{Expr, OpDef};
 use warpspec_tlc_value::RuntimeClass;
 use warpspec_value::TlcException;
 
@@ -3407,22 +3407,11 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
-/// Whether SANY gives `e` no operands: an operator or constant named alone, or `{}`
-fn written_without_operands(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Const(_) => true,
-        ExprKind::Call(_, args) | ExprKind::Builtin(_, args) | ExprKind::SetEnum(args) => {
-            args.is_empty()
-        }
-        _ => false,
-    }
-}
-
-/// The permutations of the SYMMETRY whose defining body is `e`, each a map of model values; none
+/// The permutations of the SYMMETRY that `op` defines, each a map of model values; none
 /// for a set of fewer than two, which TLC warns "contains less than two elements" and checks
 /// without symmetry, though its one member may be a permutation other than the identity
-pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
-    let set = m.eval(e, &None, &Ctx::CONSTANT)?;
+pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Vec<HashMap<Atom, Value>>> {
+    let set = m.eval(&op.body, &None, &Ctx::CONSTANT)?;
     // TLC takes only a set it holds listed, of functions it holds built, and stops (exit 255)
     // on a set such as `[S -> S]` and on records and tuples, whatever their graphs
     if set.runtime_class() != RuntimeClass::SetEnum {
@@ -3442,7 +3431,7 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<At
     if members.len() < 2 {
         // TLC sets such a set aside by the operands of its expression, and crashes sizing the
         // group (exit 255) where there are none, as in `{}`
-        if written_without_operands(e) {
+        if op.operandless_body {
             return Err(Fault::unsupported(
                 "a SYMMETRY of fewer than two functions written without operands, such as {}",
             ));

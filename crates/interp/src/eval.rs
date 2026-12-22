@@ -519,6 +519,17 @@ pub(crate) enum Installation {
     Root,
 }
 
+impl Installation {
+    /// Add a write to `destination`. Each write goes to its own module's table, so a later
+    /// declaration write leaves an earlier root entry in place
+    fn record(self, destination: Destination) -> Self {
+        match (self, destination) {
+            (Self::Root, _) | (_, Destination::DeclarationAndRoot) => Self::Root,
+            (Self::Unwritten | Self::Declaration, Destination::Declaration) => Self::Declaration,
+        }
+    }
+}
+
 impl OpCache {
     /// An empty cache of the shape `plan` gives
     pub(crate) fn of(plan: &CachePlan) -> Self {
@@ -3548,10 +3559,9 @@ impl<'p> Machine<'p> {
         } else {
             self.fold_global(id)?;
         }
-        cache.installed.set(match destination {
-            Destination::DeclarationAndRoot => Installation::Root,
-            Destination::Declaration => Installation::Declaration,
-        });
+        cache
+            .installed
+            .set(cache.installed.get().record(destination));
         Ok(())
     }
 

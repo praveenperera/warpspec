@@ -1499,6 +1499,18 @@ pub fn unqualified(name: &str) -> &str {
     QualifiedName::parse(name).terminal()
 }
 
+/// Whether `body` applies its outer operator to no operands as SANY reads it: a name alone, a
+/// literal, or `{}`. A cfg value replaces a whole application, so only the source tells `P(1)`
+/// from `P` after resolution
+pub fn written_without_operands(body: &Ast) -> bool {
+    match body {
+        Ast::Ident(_) | Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) => true,
+        Ast::Apply(_, args) | Ast::Intrinsic(_, args) | Ast::SetEnum(args) => args.is_empty(),
+        Ast::Label(e) => written_without_operands(e),
+        _ => false,
+    }
+}
+
 /// For each of a definition's parameters, of the arities `params`, whether evaluating its
 /// body `body` as an expression reads that parameter at most once: a value parameter the body
 /// names once, outside any binder, LET definition, LAMBDA, ENABLED, `[A]_v`, `<<A>>_v` or
@@ -1661,6 +1673,23 @@ mod tests {
     use crate::binding::Meaning;
     use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
     use crate::order::Interner;
+
+    /// Only the source of an application keeps the operand a cfg value discards
+    #[test]
+    fn written_operands_are_those_of_the_outer_operator() {
+        let m = parse_module(
+            "M",
+            "---- MODULE M ----\nP(v) == {}\nQ == {}\nA == P(1)\nB == Q\nC == {}\nD == {1}\nE == Q \\cup Q\n====\n",
+        )
+        .expect("a module");
+        let bare: Vec<_> = m
+            .defs
+            .iter()
+            .filter(|d| super::written_without_operands(&d.body))
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(bare, ["P", "Q", "B", "C"]);
+    }
 
     /// Every occurrence of `name` in `a`
     fn occurrences<'a>(a: &'a Ast, name: &str, out: &mut Vec<&'a Name>) {

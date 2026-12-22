@@ -2960,6 +2960,7 @@ impl<'a> Loader<'a> {
                     name: d.name.clone(),
                     params: params.clone(),
                     literal_body: warpspec_sema::overrides::StartupLiteral::of(&d.body).is_some(),
+                    operandless_body: warpspec_sema::resolve::written_without_operands(&d.body),
                     read_once,
                     body,
                     constant: false,

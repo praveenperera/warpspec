@@ -976,6 +976,9 @@ pub struct OpDef {
     pub name: String,
     /// TLC resolves this definition to a literal when passed as an operator
     pub literal_body: bool,
+    /// Whether the body as written applies its outer operator to no operands, whatever a cfg
+    /// value leaves of the resolved expression. TLC reads the operands of a SYMMETRY there
+    pub operandless_body: bool,
     /// The arity of each parameter, 0 for a value
     pub params: Vec<u32>,
     pub body: Expr,
@@ -1103,6 +1106,7 @@ mod tests {
         let def = |name: &str| OpDef {
             name: name.into(),
             literal_body: false,
+            operandless_body: false,
             params: vec![],
             body: Expr::bool(false),
             constant: true,

@@ -244,7 +244,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
             StartupStep::View(r) => require_definition(m, r, "view function")?,
             StartupStep::Symmetry(r) => {
                 // TLC evaluates the original expression even if startup already stored its value
-                perms = permutations(m, &prog.hir.ops[r.op].body).map_err(stop)?;
+                perms = permutations(m, &prog.hir.ops[r.op]).map_err(stop)?;
             }
             StartupStep::Fail(e) => {
                 return Err(match e {

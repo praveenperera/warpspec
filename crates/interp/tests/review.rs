@@ -4250,6 +4250,44 @@ fn ordered_startup_distinguishes_declaration_and_root_writes() {
     assert_eq!(r.prints, [["\"assume\""]]);
 }
 
+/// TLC keeps the root write of `D` beside the later substitution's write to `B`'s table, and
+/// rejects the constant invariant (exit 151). In one module the substitution runs first and
+/// `D` never reaches the root table, so an empty Init passes (exit 0)
+#[test]
+fn a_later_declaration_write_keeps_the_root_entry() {
+    let cfg = "CONSTANT C <- D INIT Init NEXT Next INVARIANT D";
+    let opts = Options::default();
+    let body = "VARIABLE x\nInit == x \\in {}\nNext == UNCHANGED x\n====\n";
+    let stop = run_texts(
+        "root_then_declaration",
+        &format!("---- MODULE M ----\nEXTENDS A, B\n{body}"),
+        &[
+            ("A", "---- MODULE A ----\nD == FALSE\n====\n"),
+            ("B", "---- MODULE B ----\nCONSTANT C\n====\n"),
+        ],
+        cfg,
+        &opts,
+    )
+    .expect_err("a constant invariant");
+    let stop = match stop {
+        Stop::Startup { stop, .. } => *stop,
+        stop => stop,
+    };
+    assert_eq!(
+        stop,
+        Stop::ConstantCheck {
+            message: "The invariant of D is equal to FALSE".into()
+        }
+    );
+    let r = run_text(
+        "declaration_before_root",
+        &format!("---- MODULE M ----\nCONSTANT C\nD == FALSE\n{body}"),
+        cfg,
+        &opts,
+    );
+    assert_eq!(counts(r), (0, 0));
+}
+
 #[test]
 fn ordered_startup_validates_symmetry_before_assumptions() {
     let m = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSym == {1}\nASSUME PrintT(\"assume\")\n====\n";
@@ -4523,6 +4561,45 @@ Prop == []<>(x \in {{1,2}})
             stop => stop,
         };
         assert!(matches!(stop, Stop::Unsupported(_)), "{sy}: {stop:?}");
+    }
+}
+
+/// TLC reads the operands of the SYMMETRY as written, though a cfg value for `P` replaces the
+/// whole of `P(1)`: with one it sets the empty set aside, and with none it exits 255
+#[test]
+fn a_cfg_value_does_not_erase_the_operands_of_a_symmetry() {
+    let run = |def: &str, sy: &str, constant: &str| {
+        run_text(
+            "symmetry_operands",
+            &format!(
+                "---- MODULE M ----\nVARIABLE x\n{def} == {{}}\nSy == {sy}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+            &format!("INIT Init NEXT Next SYMMETRY Sy {constant}"),
+            &Options::default(),
+        )
+    };
+    let value = "CONSTANT P = {}";
+    for constant in [value, ""] {
+        assert_eq!(counts(run("P(v)", "P(1)", constant)), (1, 2), "{constant}");
+    }
+    for (def, sy, constant) in [
+        ("P(v)", "{}", ""),
+        ("P", "P", value),
+        ("P", "P", ""),
+        ("P", "lab :: P", value),
+    ] {
+        let stop = match run(def, sy, constant).expect_err(sy) {
+            Stop::Startup { stop, .. } => *stop,
+            stop => stop,
+        };
+        assert_eq!(
+            stop,
+            Stop::Unsupported(
+                "a SYMMETRY of fewer than two functions written without operands, such as {}"
+                    .into()
+            ),
+            "{sy} {constant}"
+        );
     }
 }
 
