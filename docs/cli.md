@@ -155,9 +155,11 @@ The interpreter reports counts during serial and parallel breadth-first searches
 
 If a caller reads stdout before stderr, a full stderr pipe can cause `check` to omit progress lines and notes. The verdict and totals still go to stdout.
 
-For example, [SymView](../tests/specs/tier0/SymView.tla) uses a `VIEW` that includes a variable changed by `SYMMETRY`. TLC applies the view to the least state in each symmetry class. The generator cannot reproduce this order, so the interpreter checks the model.
+For example, [SymView](../tests/specs/tier0/SymView.tla) uses a `VIEW` that includes a variable changed by `SYMMETRY`. TLC applies the view to the least state in each symmetry class, and so does WarpSpec on every backend.
 
-When symmetry moves several variables, the interpreter can check a view that keeps all of them unchanged in tuples or records. For example, if only `x` and `y` move, `<<x, y>>` can omit a counter and `[a |-> x, b |-> <<y, c + 1>>]` can use a fixed variable `c`. A view can also ignore all moving variables. The interpreter stops if the view keeps only some of them, uses one in a calculation or test, or reads checker context or causes effects. It also stops if a lazy filter occurs beside another variable that moves.
+When symmetry moves several variables, WarpSpec can check a view that keeps all of them unchanged in tuples or records. For example, if only `x` and `y` move, `<<x, y>>` can omit a counter and `[a |-> x, b |-> <<y, c + 1>>]` can use a fixed variable `c`. A view can also ignore all moving variables. The check stops if the view keeps only some of them, uses one in a calculation or test, or reads checker context or causes effects. With a lazy filter beside another variable that moves, the interpreter stops, and a compiled check answers only if nothing it evaluates can tell whether TLC has listed the filter.
+
+TLC applies a `SYMMETRY` only if its set has more members than the outermost operator of its definition is written with arguments, and otherwise warns that the set "contains less than two elements". WarpSpec follows this rule: `{f, g}` reduces nothing, while `Permutations(S)` does.
 
 On Unix, SIGTERM during an interpreter search prints the last complete set of partial counts to the progress stream if it is writable. If a pipe is full, the process skips the line and exits without waiting for a reader. The shell reports status 143. There is no verdict or checkpoint. `--quiet` and `--json` suppress these counts too.
 

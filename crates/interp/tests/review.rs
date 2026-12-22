@@ -807,6 +807,8 @@ fn a_symmetry_set_of_fewer_than_two_is_ignored() {
     // TLC warns that the set "contains less than two elements" and checks every state,
     // though its one member swaps A and B (TLC: exit 12 at x = B; 2 distinct, 4 generated)
     assert_eq!(violated(run("SingleSwap")), "Safe");
+    // so it does for a set with no more members than its definition lists
+    assert_eq!(violated(run("WrittenSwap")), "Safe");
     assert_eq!(passed("SymmetricSingleton"), (2, 4, 1));
 }
 

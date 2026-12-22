@@ -3116,9 +3116,9 @@ fn unreduced_liveness<'p>(
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
-/// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
-/// which TLC warns "contains less than two elements" and checks without symmetry, though its
-/// one member may be a permutation other than the identity
+/// The SYMMETRY's permutations, each a map of model values; none for a set TLC warns "contains
+/// less than two elements" and checks without symmetry, though its members may be permutations
+/// other than the identity
 pub(crate) fn permutations_of<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     permutations(m, e)
 }
@@ -3439,10 +3439,29 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
+/// The arguments of the operator the SYMMETRY's definition applies outermost. TLC compares
+/// their number with the set's (`Tool.getSymmetryPerms`), and reduces nothing where the set has
+/// no more members than that, so a set whose members are listed one by one never reduces
+fn written_operands(m: &Machine<'_>, e: &Expr) -> usize {
+    let ExprKind::Call(op, _) = &e.kind else {
+        return 0;
+    };
+    match &m.prog.hir.ops[*op].body.kind {
+        ExprKind::SetEnum(xs) | ExprKind::Builtin(_, xs) | ExprKind::Call(_, xs) => xs.len(),
+        ExprKind::If(..) => 3,
+        ExprKind::Case(arms, other) => arms.len() + usize::from(other.is_some()),
+        // the function and its argument, or the record and its field
+        ExprKind::App(..) | ExprKind::Field(..) => 2,
+        // the bounds of a set constructor are no arguments of it
+        ExprKind::SetMap(..) | ExprKind::SetFilter(..) | ExprKind::Choose(..) => 1,
+        _ => 0,
+    }
+}
+
 pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
     let members = set.members(m.budget())?;
-    if members.len() < 2 {
+    if members.len() < 2 || members.len() <= written_operands(m, e) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();

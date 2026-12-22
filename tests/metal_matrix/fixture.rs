@@ -15,12 +15,7 @@ use device::{ConstraintNames, DeviceExit, DeviceRequest, DeviceStop};
 use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{Request, Search};
 use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledPackage};
-use warpspec_lir::{
-    Dialect, RunnableGpu,
-    build::{ModuleBuilder, StagedVal as V},
-    ir::{Int, Module, Pass, Ty},
-    lower_module, verify,
-};
+use warpspec_lir::{Dialect, RunnableGpu, ir::Module, lower_module, verify};
 use warpspec_metal::{
     Model,
     bfs::{MAX_FRONTIER, MIN_SLOTS_LOG2},
@@ -148,64 +143,38 @@ pub fn compact_options(buckets: u64, spill: Option<(&std::path::Path, u64)>) -> 
 /// Which invariant the two-counter SYMMETRY fixture checks
 #[derive(Clone, Copy, Debug)]
 pub enum OrbitCheck {
-    /// `Lead == a >= b`, which only the orbit member TLC keeps satisfies
+    /// `f[P1] >= f[P2]`, which only the orbit member TLC keeps satisfies
     Lead,
-    /// `Low == b < 2`, which TLC finds violated at `(2, 2)`
+    /// `f[P2] < 2`, which TLC finds violated at `(2, 2)`
     Low,
 }
 
-/// Two counters `a` and `b`, one word each, each stepping from 0 to 2, under a SYMMETRY that
-/// swaps them: its fingerprint hashes the sorted pair, so `(1, 0)` and `(0, 1)` are one orbit.
-/// The generator refuses SYMMETRY, so this is the verified module it would emit for
+/// Two counters, each stepping from 0 to 2, under a SYMMETRY that swaps them
 ///
-/// ```tla
-/// CONSTANTS P1, P2
-/// Init == f = [p \in {P1, P2} |-> 0]
-/// Next == \E p \in {P1, P2} : f[p] < 2 /\ f' = [f EXCEPT ![p] = @ + 1]
-/// ```
-///
-/// with `SYMMETRY Permutations({P1, P2})`, `a = f[P1]` and `b = f[P2]`. TLC keeps the first
-/// member of an orbit it meets: 9 states generated, 6 distinct, depth 5, `Lead` holds, and
-/// `Low` fails at `(2, 2)` through `(1, 0)`, `(2, 0)` and `(2, 1)`. Without the SYMMETRY,
-/// `Lead` fails at `(0, 1)`
+/// TLC keeps the first member of an orbit it meets: 9 states generated, 6 distinct, depth 5,
+/// `Lead` holds, and `Low` fails at `(2, 2)` through `(1, 0)`, `(2, 0)` and `(2, 1)`. Without the
+/// SYMMETRY, `Lead` fails at `(0, 1)`
+const ORBIT: &str = "---- MODULE Orbit ----
+EXTENDS Naturals, TLC
+CONSTANTS P1, P2
+VARIABLE f
+Proc == {P1, P2}
+Swap == Permutations(Proc)
+Init == f = [p \\in Proc |-> 0]
+Next == \\E p \\in Proc : f[p] < 2 /\\ f' = [f EXCEPT ![p] = @ + 1]
+Lead == f[P1] >= f[P2]
+Low == f[P2] < 2
+====
+";
+
+/// The Metal module of the swapped counters, checking one asymmetric invariant
 pub fn orbit(check: OrbitCheck) -> RunnableGpu {
-    let mut raw = warpspec_gen::fixtures::width(2).into_module();
-    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 2);
-    let mut m = ModuleBuilder::new();
-    m.func("invariants_hold", Ty::Int(Int::U32), false, |f| {
-        let s = f.param("s", state.clone(), Pass::Ref)?;
-        let (a, b) = (s.get().index(V::u64(0))?, s.get().index(V::u64(1))?);
-        let failed = match check {
-            OrbitCheck::Lead => a.lt(b)?,
-            OrbitCheck::Low => b.ge(V::u64(2))?,
-        };
-        f.body().ret(failed.cast(Int::U32)?)
-    })
-    .unwrap();
-    m.func("fingerprint", Ty::Int(Int::U64), false, |f| {
-        let s = f.param("s", state.clone(), Pass::Ref)?;
-        let mut body = f.body();
-        let a = body.let_val("a", s.get().index(V::u64(0))?)?;
-        let b = body.let_val("b", s.get().index(V::u64(1))?)?;
-        let swap = body.let_val("swap", b.get().lt(a.get())?)?;
-        let lo = V::select(swap.get(), b.get(), a.get())?;
-        let hi = V::select(swap.get(), a.get(), b.get())?;
-        let prime = || V::u64(0x0100_0000_01b3);
-        let h = V::u64(0xcbf2_9ce4_8422_2325)
-            .bit_xor(lo)?
-            .wrapping_mul(prime())?
-            .bit_xor(hi)?
-            .wrapping_mul(prime())?;
-        body.ret(h.bit_or(V::u64(1))?)
-    })
-    .unwrap();
-    let hooks = m.finish().unwrap().funcs;
-    raw.funcs
-        .retain(|f| !hooks.iter().any(|hook| hook.name == f.name));
-    raw.funcs.extend(hooks);
-    raw.meta.symmetry = true;
-    raw.meta.invariant_names = vec![format!("{check:?}")];
-    seal(raw, "Orbit")
+    let cfg = format!(
+        "CONSTANTS P1 = P1 P2 = P2\nINIT Init\nNEXT Next\nSYMMETRY Swap\nINVARIANT {check:?}\nCHECK_DEADLOCK FALSE\n"
+    );
+    package("Orbit", ORBIT, &cfg, None)
+        .runnable_gpu(Dialect::Msl)
+        .unwrap_or_else(|e| panic!("Orbit {check:?}: {e}"))
 }
 
 /// SpillAllPruned's verified module with the one initial state its CONSTRAINT prunes,

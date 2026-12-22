@@ -19,6 +19,7 @@ use crate::pipeline::core_ir::{
     FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt,
 };
 use crate::pipeline::specialize::sorts;
+use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The most members a represented set or function domain may have: one mask word
@@ -78,7 +79,6 @@ impl Kind {
 /// a register holds
 pub struct Universes {
     pub(super) seed: Option<std::cell::RefCell<super::arena::Seed>>,
-    pub(super) symmetry: bool,
     rooms: SetRooms,
     bools: Vec<CanonValue>,
     ints: Vec<CanonValue>,
@@ -100,8 +100,11 @@ impl Universes {
         tree: &Tree,
         sequence_room: u32,
         names: &[String],
+        symmetry: Option<&Group>,
     ) -> Result<Self, DeclineReason> {
         let mut seen: Vec<CanonValue> = Vec::new();
+        // a permutation may move a value the layout holds to one the model never names
+        seen.extend(symmetry.into_iter().flat_map(Group::atoms).cloned());
         let mut fields = std::collections::BTreeSet::new();
         let mut cap = sequence_room;
         let mut rooms = SetRooms::default();
@@ -194,7 +197,6 @@ impl Universes {
             }
         }
         let mut u = Universes {
-            symmetry: layout.has_symmetry,
             seed: needs_arena.then(|| std::cell::RefCell::new(super::arena::Seed::new(names))),
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
@@ -304,6 +306,24 @@ fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, De
         expr: None,
         why: "values TLC cannot order against each other".into(),
     };
+    // TLC orders model values of two types through no third value, so an untyped one between
+    // them would leave the sort without a total order
+    let types: std::collections::BTreeSet<char> = xs
+        .iter()
+        .filter_map(|v| match v.node() {
+            Node::Model(m) => m.model_type(),
+            Node::Bool(_)
+            | Node::Int(_)
+            | Node::Str(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        })
+        .collect();
+    if types.len() > 1 {
+        return Err(unordered());
+    }
     let mut bad = false;
     xs.sort_by(|a, b| {
         tree.cmp(a, b).unwrap_or_else(|_| {
@@ -690,9 +710,6 @@ impl Rep {
         width: &mut NodeBudget,
     ) -> Result<Rep, DeclineReason> {
         width.charge(copies)?;
-        if u.symmetry && sort.permuted_sequence() {
-            return Ok(Rep::Handle);
-        }
         Ok(match sort {
             Sort::Dynamic => Rep::Handle,
             Sort::Bool => Rep::Bool,

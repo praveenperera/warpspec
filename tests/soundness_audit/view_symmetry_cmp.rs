@@ -334,8 +334,8 @@ Next == UNCHANGED x
         tla,
         cfg,
         &Tlc::Passed((1, 4, 1)),
-        &Tlc::Refused,
-        &Tlc::Refused,
+        &Tlc::Passed((1, 4, 1)),
+        &Tlc::Passed((1, 4, 1)),
     );
 
     let tup_tla = r#"---- MODULE SymTupCycleDiffLen ----
@@ -384,27 +384,50 @@ Inv == x = y
 "#;
 const PROJECTION_CFG: &str = "CONSTANTS a1 = a1 a2 = a2 b1 = b1 b2 = b2\nINIT Init\nNEXT Next\nVIEW V\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
 
-fn check_projection(name: &str, tla: &str, cfg: &str, want: &Tlc) {
+/// Checks a projection on the interpreter and on every compiled backend and storage mode,
+/// where `compiled` is None if no backend may answer
+fn check_projection(name: &str, tla: &str, cfg: &str, tier0: &Tlc, compiled: Option<&Tlc>) {
     let dir = tempfile::tempdir().unwrap();
     let tla = tla.replace("MODULE Project", &format!("MODULE {name}"));
     let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
-    for backend in ["interp", AUTO_COLD, "auto", "jit", "rustc"] {
+    let spill = dir.path().join("spill");
+    let compact = ["--compact", "1024"];
+    let spilled = [
+        "--compact",
+        "1024",
+        "--spill",
+        arg(&spill),
+        "--spill-ram",
+        "0",
+    ];
+    for (backend, ran, storage) in [
+        ("interp", "interp", &[][..]),
+        (AUTO_COLD, "jit", &[]),
+        ("auto", "jit", &[]),
+        ("jit", "jit", &[]),
+        ("jit", "jit", &compact),
+        ("jit", "jit", &spilled),
+        ("rustc", "rustc", &[]),
+        ("rustc", "rustc", &compact),
+        ("rustc", "rustc", &spilled),
+    ] {
+        let _ = std::fs::remove_dir_all(&spill);
+        let mut args = vec!["--cpu-backend", backend];
+        args.extend_from_slice(storage);
         let expected = match backend {
-            "jit" | "rustc" => &Tlc::Stopped("runner"),
-            _ => want,
+            "interp" => tier0,
+            _ => compiled.unwrap_or(&Tlc::Unsupported),
         };
-        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
-        let at = format!("{name} {backend}");
+        let (code, v) = check_with(&spec, &conf, &args, &[]);
+        let at = format!("{name} {backend} {storage:?}");
         let report = assert_report(&at, code, v, expected);
-        if matches!(expected, Tlc::Stopped(_)) {
-            assert_eq!(report["result"], "stopped", "{at}");
-            assert_eq!(report["error"]["reason"], "unsupported", "{at}");
-            for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
+        if matches!(expected, Tlc::Unsupported) {
+            for field in ["compiled_bfs", "stopped_bfs"] {
                 assert!(report[field].is_null(), "{at}: {report}");
             }
             assert_eq!(report["prints"], serde_json::json!([]), "{at}");
         } else {
-            assert_eq!(report["cpu_backend"], "interp", "{at}");
+            assert_eq!(report["cpu_backend"], ran, "{at}");
             match expected {
                 Tlc::Violated(..) => assert_eq!(counts(&report), (2, 3, 2), "{at}"),
                 Tlc::InitEvaluation => assert_eq!(counts(&report), (0, 1, 1), "{at}"),
@@ -445,7 +468,8 @@ fn view_symmetry_keeps_all_moving_coordinates() {
         ("Nested", nested, (5, 13, 3)),
         ("Product", product, (1, 5, 1)),
     ] {
-        check_projection(name, &tla, PROJECTION_CFG, &Tlc::Passed(totals));
+        let want = Tlc::Passed(totals);
+        check_projection(name, &tla, PROJECTION_CFG, &want, Some(&want));
     }
 }
 
@@ -456,15 +480,20 @@ fn view_symmetry_checks_the_first_concrete_successor() {
         serde_json::json!({"x":"a2","y":"a2","c":0}),
         serde_json::json!({"x":"a1","y":"a2","c":1}),
     ];
-    check_projection("Failure", PROJECTION, &cfg, &Tlc::Violated("Inv", &trace));
+    let want = Tlc::Violated("Inv", &trace);
+    check_projection("Failure", PROJECTION, &cfg, &want, Some(&want));
 }
 
 #[test]
 fn view_symmetry_reports_a_constant_coordinate_error() {
     let tla = PROJECTION.replace("V == <<x, y>>", r"V == <<x, y, 1 \div 0>>");
-    check_projection("ErrView", &tla, PROJECTION_CFG, &Tlc::InitEvaluation);
+    let want = Tlc::InitEvaluation;
+    check_projection("ErrView", &tla, PROJECTION_CFG, &want, Some(&want));
 }
 
+/// Whether TLC lists `d` depends on SANY's variable order. The interpreter refuses such a state,
+/// while a compiled search answers once nothing the check evaluates can tell, and declines the
+/// invariant that can
 #[test]
 fn view_symmetry_refuses_a_lazy_filter_beside_a_complete_projection() {
     let tla = PROJECTION
@@ -477,7 +506,21 @@ fn view_symmetry_refuses_a_lazy_filter_beside_a_complete_projection() {
             r"Next == c < 2 /\ x' \in A /\ y' \in A /\ c' = c + 1",
             "Next == UNCHANGED <<x, y, c, d>>",
         );
-    check_projection("FilterPair", &tla, PROJECTION_CFG, &Tlc::Stopped("runner"));
+    check_projection(
+        "FilterPair",
+        &tla,
+        PROJECTION_CFG,
+        &Tlc::Unsupported,
+        Some(&Tlc::Passed((1, 2, 1))),
+    );
+    let observed = tla.replace("Inv == x = y", r#"Inv == ~(<<1, "a">> \in d)"#);
+    check_projection(
+        "FilterRead",
+        &observed,
+        &format!("{PROJECTION_CFG}INVARIANT Inv\n"),
+        &Tlc::Unsupported,
+        None,
+    );
 }
 
 #[test]
@@ -494,7 +537,7 @@ fn view_symmetry_refuses_partial_derived_and_context_reads() {
         ("Context", r#"<<x, y, TLCGet("level")>>"#),
     ] {
         let tla = PROJECTION.replace("V == <<x, y>>", &format!("V == {view}"));
-        check_projection(name, &tla, PROJECTION_CFG, &Tlc::Stopped("runner"));
+        check_projection(name, &tla, PROJECTION_CFG, &Tlc::Unsupported, None);
     }
     let trace = PROJECTION
         .replace(
@@ -510,13 +553,15 @@ fn view_symmetry_refuses_partial_derived_and_context_reads() {
         "InitialTrace",
         &trace,
         PROJECTION_CFG,
-        &Tlc::Stopped("runner"),
+        &Tlc::Unsupported,
+        None,
     );
 }
 
 /// Simultaneous `VIEW` + `SYMMETRY` matches TLC's `VIEW(min_orbit(s))` semantics across
-/// symmetric fixed-variable views (compiled + tier-0) and asymmetric / moved-variable views
-/// (tier-0 + `auto` fallback; compiled-only refuses cleanly).
+/// symmetric fixed-variable views and asymmetric views of one moved variable, on every backend
+/// and storage mode. A view that may tell which image TLC picks among several moved variables
+/// is refused.
 #[test]
 fn view_with_symmetry_symmetric_and_asymmetric() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -540,7 +585,7 @@ Next == y < 2 /\ x' \in {s1, s2} /\ y' = y + 1
         cfg,
         &Tlc::Passed((3, 6, 3)),
         &Tlc::Passed((3, 6, 3)),
-        &Tlc::Stopped("runner"),
+        &Tlc::Passed((3, 6, 3)),
     );
 
     // 2. Asymmetric VIEW on a single orbit: TLC evaluates VIEW(min_orbit(s)) -> (1, 3, 1)
@@ -560,8 +605,8 @@ Next == UNCHANGED x
         asym1_tla,
         cfg,
         &Tlc::Passed((1, 3, 1)),
-        &Tlc::Refused,
-        &Tlc::Refused,
+        &Tlc::Passed((1, 3, 1)),
+        &Tlc::Passed((1, 3, 1)),
     );
 
     // 3. Discriminating VIEW(min_orbit(s)) vs min_orbit(VIEW(s)) in one variable: TLC gives (2, 4, 1)
@@ -581,8 +626,8 @@ Next == UNCHANGED st
         asym2_tla,
         cfg,
         &Tlc::Passed((2, 4, 1)),
-        &Tlc::Refused,
-        &Tlc::Refused,
+        &Tlc::Passed((2, 4, 1)),
+        &Tlc::Passed((2, 4, 1)),
     );
 
     // dropping b can make the view depend on SANY's variable order
@@ -693,8 +738,8 @@ Next == (x' = s2 /\ y' = 0) \/ (x' = s1 /\ y' = 1)
         inv_pass_tla,
         inv_cfg,
         &Tlc::Passed((2, 5, 2)),
-        &Tlc::Refused,
-        &Tlc::Stopped("runner"),
+        &Tlc::Passed((2, 5, 2)),
+        &Tlc::Passed((2, 5, 2)),
     );
 
     // 2. Asymmetric invariant violation on unseen view y = 1: TLC exits 12 with 2-state trace
@@ -719,8 +764,8 @@ Next == x' = s2 /\ y' = 1
         inv_fail_tla,
         inv_cfg,
         &Tlc::Violated("Inv", &inv_trace),
-        &Tlc::Refused,
-        &Tlc::Stopped("runner"),
+        &Tlc::Violated("Inv", &inv_trace),
+        &Tlc::Violated("Inv", &inv_trace),
     );
 
     // 3. CONSTRAINT + ACTION_CONSTRAINT under VIEW + SYMMETRY: TLC (3, 8, 3)
@@ -743,8 +788,8 @@ Next == y < 3 /\ x' \in {s1, s2} /\ y' = y + 1
         con_tla,
         con_cfg,
         &Tlc::Passed((3, 8, 3)),
-        &Tlc::Refused,
-        &Tlc::Stopped("runner"),
+        &Tlc::Passed((3, 8, 3)),
+        &Tlc::Passed((3, 8, 3)),
     );
 
     // 4. TLCGet("level") inside VIEW with SYMMETRY: TLC (2, 4, 2)
@@ -1130,9 +1175,9 @@ fn symmetry_interned_initial_and_ambiguous_successor() {
         dir.path(),
         "SymMulti",
         (&spec, &conf),
-        &Tlc::Stopped("runner"),
         &fault,
-        &Tlc::Stopped("runner"),
-        &Tlc::Stopped("runner"),
+        &fault,
+        &Tlc::Refused,
+        &Tlc::Refused,
     );
 }

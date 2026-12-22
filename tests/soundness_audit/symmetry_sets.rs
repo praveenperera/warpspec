@@ -1,7 +1,9 @@
-//! A SYMMETRY set of fewer than two elements: TLC warns that it "contains less than two
-//! elements" and checks every state, though its one member swaps A and B, where reducing by
-//! that swap would merge x = A with x = B; and a member that is not a permutation, which
-//! TLC takes as given and every engine refuses (TLC 2026.11.28)
+//! A SYMMETRY set TLC warns "contains less than two elements" and checks every state under,
+//! though a member swaps A and B, where reducing by that swap would merge x = A with x = B:
+//! one of a single member, and one with no more members than its definition's outermost
+//! operator is written with arguments, as a set whose members are listed has; and a member
+//! that is not a permutation, which TLC takes as given and every engine refuses
+//! (TLC 2026.11.28)
 
 use serde_json::json;
 
@@ -16,6 +18,12 @@ fn a_symmetry_set_of_one_permutation_reduces_nothing() {
         &[],
         &Expect::everywhere(Tlc::Violated("Safe", &swap)),
     );
+    // the identity beside the swap, listed: still exit 12, Safe at x = B
+    assert_every_run(
+        "WrittenSwap",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Safe", &swap)),
+    );
     // TLC: 2 distinct states, 4 generated, depth 1
     assert_every_run(
         "SymmetricSingleton",
@@ -27,7 +35,7 @@ fn a_symmetry_set_of_one_permutation_reduces_nothing() {
 #[test]
 fn a_symmetry_member_that_is_not_a_permutation_is_refused() {
     // `[m \in S |-> a]` maps both a and b to a, so reducing by it merges x = b into x = a and
-    // hides the violation TLC finds (TLC: exit 12 on a -> b, 2 generated, 2 distinct)
+    // hides the violation of Safe on a -> b, which TLC misses (exit 0, 2 generated, 1 distinct)
     assert_every_run("NotPerm", &[], &Expect::everywhere(Tlc::Refused));
     let spill = tempfile::tempdir().expect("a spill directory");
     let spill = spill.path().join("spill");
