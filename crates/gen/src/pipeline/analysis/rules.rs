@@ -196,39 +196,6 @@ impl<'p> Rules<'p> {
         self.record(e, s);
     }
 
-    /// State coordinates fingerprinted whole, not merely read to compute the VIEW.
-    /// Only unconditional constructors preserve a coordinate through the expression
-    pub(super) fn view_coordinates(&mut self) -> R<Vec<VarId>> {
-        let Some(view) = &self.input.plan.view else {
-            return Ok(Vec::new());
-        };
-        let mut todo = vec![(view, Env::default())];
-        let mut vars = Vec::new();
-        while let Some((expr, env)) = todo.pop() {
-            self.tick(expr)?;
-            let (e, env) = self.alias(view, expr, env)?;
-            if let ExprKind::Var(id) = e.kind {
-                vars.push(id);
-            } else if let ExprKind::Tuple(xs) = &e.kind {
-                todo.extend(xs.iter().map(|x| (x, env.clone())));
-            } else if let ExprKind::Record(fields) = &e.kind {
-                todo.extend(fields.iter().map(|(_, x)| (x, env.clone())));
-            } else if let ExprKind::Call(id, args) = &e.kind
-                && !args.is_empty()
-                && !self.program.ops[*id].recursive
-                && self.program.ops[*id].params.iter().all(|&n| n == 0)
-            {
-                let op = Closure::Global(*id);
-                let cx = Cx::state(Vec::new()).with_env(env);
-                let bindings = self.bind_args(e, &self.params_of(&op), args, &cx)?;
-                todo.push(self.body_of(e, op, bindings)?);
-            }
-        }
-        vars.sort_unstable();
-        vars.dedup();
-        Ok(vars)
-    }
-
     /// What every evaluated expression was proven to do
     pub fn into_proofs(self) -> (HashMap<ExprId, Summary>, Applications<'p>) {
         (self.proofs, self.applications)

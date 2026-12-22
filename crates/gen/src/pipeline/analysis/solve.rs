@@ -36,7 +36,7 @@ use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::domain::{Cover, Lost, Val};
-use super::facts::{LazyForm, Listing, SetClass, SetFacts, StateFacts};
+use super::facts::{SetFacts, StateFacts};
 use super::rules::Rules;
 use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
 use super::{Applications, Capture, SearchPlan};
@@ -107,7 +107,6 @@ struct Solver<'s, 'p> {
     nvars: usize,
     generated: Vec<Option<Cover>>,
     view: Option<Cover>,
-    coordinates: Vec<VarId>,
     kept_sets: HashMap<VarId, u32>,
     /// How every assignment met so far, and every one the walks before this one met, held
     /// each variable's values, joined
@@ -130,10 +129,8 @@ pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -
     let mut held = vec![None; nvars];
     let mut explored = vec![None; nvars];
     for _ in 0..FACT_ROUNDS {
-        let mut rules = Rules::new(input);
         let mut s = Solver {
-            coordinates: rules.view_coordinates()?,
-            rules,
+            rules: Rules::new(input),
             input,
             search,
             nvars,
@@ -214,14 +211,7 @@ impl<'p> Solver<'_, 'p> {
     /// where a VIEW is fingerprinted instead
     fn explored(&mut self, m: &Made) -> Vec<(Val, SetFacts)> {
         if self.input.plan.view.is_some() {
-            let mut held = self.as_assigned(m);
-            for id in &self.coordinates {
-                let (_, facts) = &mut held[id.index()];
-                if facts.class == SetClass::Lazy(LazyForm::Filter) {
-                    facts.listing = Listing::Canonical;
-                }
-            }
-            return held;
+            return self.as_assigned(m);
         }
         self.read_explored = true;
         m.values

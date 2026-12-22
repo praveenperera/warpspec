@@ -1224,13 +1224,10 @@ impl SetFacts {
         self.delegates.powersets != Powersets::None
     }
 
-    /// What a membership test of the set delegates to where that may be a powerset's own rule
-    /// instead of a comparison with the members it lists. An enumeration only compares, and a
-    /// filter the state key listed (`SetPredValue.converted`) is one
+    /// What membership may delegate to a powerset, even for a filter in the state key
     pub fn lazy_powerset(&self) -> Option<Delegates> {
         let lazy = match self.class {
             SetClass::Enumerated | SetClass::Interval => false,
-            SetClass::Lazy(LazyForm::Filter) => self.listing != Listing::Canonical,
             SetClass::Lazy(_) | SetClass::Unknown => true,
         };
         (lazy && self.has_subset()).then_some(self.delegates)

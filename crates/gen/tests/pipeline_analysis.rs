@@ -2900,7 +2900,7 @@ V == {projection}"
         }
         with_input(&tla, &cfg, |input| {
             let result = pipeline::compile(input, probe());
-            if set == "{{}, {1}}" || (set == filter && view == "<<x,y>>") {
+            if set == "{{}, {1}}" {
                 result.unwrap();
             } else {
                 let err = result.expect_err("expected a membership decline");

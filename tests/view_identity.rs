@@ -437,27 +437,50 @@ V == x = 0"#,
 }
 
 #[test]
-fn a_filter_must_be_in_the_key_to_use_its_listed_membership() {
-    let body = r#"CONSTANT m
-Init == x = 0 /\ y = {i \in SUBSET {1} : TRUE}
+fn compiled_filter_membership_requires_a_proven_candidate_in_either_view() {
+    for view in ["<<x,y>>", "x"] {
+        let module = format!(
+            r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {{i \in SUBSET {{1}} : TRUE}}
 Next == x = 0 /\ x' = 1 /\ y' = y
-Inv == IF x = 0 THEN TRUE ELSE m \notin y
-Pair(a,b) == <<a,b>>"#;
-    let cfg = "INVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m";
-    for backend in ["jit", "rustc"] {
-        let report = check(backend, &format!("{body}\nV == Pair(x,y)"), cfg, 0);
-        assert_eq!(counts(&report), (2, 2, 2));
-        // TLC raises on the unlisted filter instead of reporting a pass
-        let report = check(backend, &format!("{body}\nV == x"), cfg, 1);
-        assert_eq!(report["result"], "stopped");
-        assert_eq!(report["error"]["reason"], "unsupported");
-        assert!(report["stats"].is_null() && report["trace"].is_null());
+V == {view}"
+        );
+        let cfg = "VIEW V\nCONSTANT m = m";
+        let valid = format!(
+            r"{module}
+Inv == IF x = 0 THEN TRUE ELSE {{1}} \in y"
+        );
+        passes_with_tlc_counts(&valid, cfg, (2, 2), true);
+
+        let invalid = format!(
+            r"{module}
+Inv == IF x = 0 THEN TRUE ELSE m \notin y"
+        );
+        let cfg = format!("INVARIANT Inv\nCHECK_DEADLOCK FALSE\n{cfg}");
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            // TLC passes with the pair and exits 76 with x alone, where the interpreter stops
+            let exit = match backend {
+                AUTO_COLD | "interp" if view == "<<x,y>>" => 0,
+                _ => 1,
+            };
+            let report = check_module(backend, &invalid, &cfg, exit, &[]);
+            if exit == 1 {
+                assert_eq!(report["result"], "stopped");
+                assert_eq!(report["error"]["reason"], "unsupported");
+                assert!(report["stats"].is_null() && report["trace"].is_null());
+            } else {
+                assert_eq!(counts(&report), (2, 2, 2));
+            }
+        }
     }
 }
 
 #[test]
 fn stored_powersets_keep_their_membership_errors() {
     let power = "SUBSET {1}";
+    let filter = r"{s \in SUBSET {1} : s # {}}";
     let union = r"(SUBSET {1}) \cup {{2}}";
     let member = r"m \notin y";
     for (set, view, test, tlc_exit) in [
@@ -469,7 +492,8 @@ fn stored_powersets_keep_their_membership_errors() {
         (power, "", r#"{"a", 2} \notin y"#, 76),
         (power, "x", r"~({m} \subseteq y)", 76),
         ("{{}, {1}}", "x", member, 0),
-        (r"{s \in SUBSET {1} : s # {}}", "<<x,y>>", member, 0),
+        (filter, "<<x,y>>", member, 0),
+        (filter, "x", member, 76),
     ] {
         let mut module = format!(
             r"EXTENDS Integers
@@ -494,10 +518,11 @@ Inv == IF x = 0 THEN TRUE ELSE {test}"
             ] {
                 // compact and spill require a compiled search, including under auto
                 let exit = match backend {
+                    _ if set == filter && view == "x" => 1,
                     "interp" if !extra.is_empty() => 1,
                     "interp" => tlc_exit,
                     AUTO_COLD if extra.is_empty() => tlc_exit,
-                    _ if tlc_exit == 76 => 1,
+                    _ if set == filter || tlc_exit == 76 => 1,
                     _ => 0,
                 };
                 let report = check_module(backend, &module, &cfg, exit, extra);
