@@ -39,7 +39,7 @@ fn names(m: &Module) -> Vec<&str> {
 }
 
 fn id(n: &str) -> Ast {
-    Ast::Ident(n.to_owned())
+    Ast::Ident(n.into())
 }
 
 fn num(n: i64) -> Ast {
@@ -47,7 +47,7 @@ fn num(n: i64) -> Ast {
 }
 
 fn apply(n: &str, args: Vec<Ast>) -> Ast {
-    Ast::Apply(n.to_owned(), args)
+    Ast::Apply(n.into(), args)
 }
 
 fn bin(op: &'static str, l: Ast, r: Ast) -> Ast {
@@ -300,7 +300,8 @@ TQ == \EE t : t = x
             vec![Ast::Lambda(
                 vec!["t".into()],
                 Box::new(bin("=", id("t"), id("x")))
-            )]
+            )],
+            warpspec_syntax::lower::Site::fresh()
         )
     );
 }
@@ -341,22 +342,50 @@ Lab == lab :: x = 1
     );
     assert_eq!(
         *body(&m, "Ang"),
-        Ast::Temporal("<<>>_", vec![id("A"), id("x")])
+        Ast::Temporal(
+            "<<>>_",
+            vec![id("A"), id("x")],
+            warpspec_syntax::lower::Site::fresh()
+        )
     );
     assert_eq!(
         *body(&m, "Fair"),
         and_chain(vec![
-            Ast::Temporal("WF", vec![id("vars"), id("A")]),
-            Ast::Temporal("SF", vec![Ast::Tuple(vec![id("x")]), id("A")]),
+            Ast::Temporal(
+                "WF",
+                vec![id("vars"), id("A")],
+                warpspec_syntax::lower::Site::fresh()
+            ),
+            Ast::Temporal(
+                "SF",
+                vec![Ast::Tuple(vec![id("x")]), id("A")],
+                warpspec_syntax::lower::Site::fresh()
+            ),
         ])
     );
     let x_is = |n| bin("=", id("x"), num(n));
     assert_eq!(
         *body(&m, "Live"),
         and_chain(vec![
-            Ast::Temporal("[]", vec![Ast::Temporal("<>", vec![x_is(1)])]),
-            Ast::Temporal("~>", vec![x_is(0), x_is(1)]),
-            Ast::Temporal("ENABLED", vec![id("A")]),
+            Ast::Temporal(
+                "[]",
+                vec![Ast::Temporal(
+                    "<>",
+                    vec![x_is(1)],
+                    warpspec_syntax::lower::Site::fresh()
+                )],
+                warpspec_syntax::lower::Site::fresh()
+            ),
+            Ast::Temporal(
+                "~>",
+                vec![x_is(0), x_is(1)],
+                warpspec_syntax::lower::Site::fresh()
+            ),
+            Ast::Temporal(
+                "ENABLED",
+                vec![id("A")],
+                warpspec_syntax::lower::Site::fresh()
+            ),
         ])
     );
     assert_eq!(
@@ -932,7 +961,7 @@ X == [r EXCEPT ![k] = @ + v]
     let leaves = |a: &Ast| -> Vec<String> {
         fn walk(a: &Ast, out: &mut Vec<String>) {
             match a {
-                Ast::Ident(n) => out.push(n.clone()),
+                Ast::Ident(n) => out.push(n.to_string()),
                 Ast::Num(n) => out.push(n.to_string()),
                 Ast::At => out.push("@".into()),
                 _ => children(a).into_iter().for_each(|c| walk(c, out)),
@@ -1271,7 +1300,7 @@ fn raw_synonym_operator_params_do_not_shadow_canonical_ops() {
     let raw_post = m.defs.iter().find(|d| d.name == "RawPost").unwrap();
     assert_eq!(raw_post.params, ["$syn:⁺"]);
     assert_eq!(raw_post.op_arity, [1]);
-    assert_eq!(raw_post.body, Ast::Apply("^+".to_owned(), vec![num(0)]));
+    assert_eq!(raw_post.body, Ast::Apply("^+".into(), vec![num(0)]));
 
     let canon_post = m.defs.iter().find(|d| d.name == "CanonPost").unwrap();
     assert_eq!(canon_post.params, ["^+"]);

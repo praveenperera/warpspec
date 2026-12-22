@@ -56,6 +56,21 @@ pub fn tlc_interned_names(path: &Path, library: &Library) -> Vec<String> {
     tlc_interned_names_with_spec_te(path, library, true)
 }
 
+/// The modules TLC loads for the spec in `path` as it processes the cfg, in the order SANY
+/// analyzes them: those the root module reaches and, with `generate_spec_te`, `_TLCTrace` and
+/// the modules it reaches, which TLC loads to write a trace (`-noGenerateSpecTE`, `-noTE`,
+/// `-tool` and `-continue` turn that off). A module loaded only beside the root, such as the
+/// generated `_POSSIBLE` module's, is not among them. A spec that does not load gives the
+/// loader's diagnostics
+pub fn tlc_loaded_modules(
+    path: &Path,
+    library: &Library,
+    generate_spec_te: bool,
+) -> Result<Vec<String>, Vec<Diagnostic>> {
+    let files = sema::load::load_for_tlc_with(path, library, generate_spec_te)?;
+    Ok(files.iter().map(|f| f.name.to_string()).collect())
+}
+
 /// Like [`tlc_interned_names`], controlling whether TLC loads `_TLCTrace` and its extensions
 /// (`generate_spec_te = false` matches `-noGenerateSpecTE` / `-noTE` / `-tool` / `-continue`)
 pub fn tlc_interned_names_with_spec_te(

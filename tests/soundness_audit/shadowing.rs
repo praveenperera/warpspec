@@ -1121,7 +1121,8 @@ fn local_integers_shadowing_tlc_trace_dependency_is_refused() {
 
     for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
         let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
-        assert_eq!(code, Some(1), "broken local Integers.tla on {b}: {v}");
+        assert_eq!(code, Some(150), "broken local Integers.tla on {b}: {v}");
+        assert_eq!(v["error"]["kind"], "spec", "{v}");
         assert_eq!(
             v["result"], "stopped",
             "broken local Integers.tla on {b}: {v}"
@@ -1140,7 +1141,7 @@ fn local_integers_shadowing_tlc_trace_dependency_is_refused() {
     let tlc_default = run_tlc(&[]);
     assert_eq!(
         tlc_default.status.code(),
-        Some(1),
+        Some(150),
         "warpspec tlc default with broken local Integers.tla: stdout={} stderr={}",
         String::from_utf8_lossy(&tlc_default.stdout),
         String::from_utf8_lossy(&tlc_default.stderr),

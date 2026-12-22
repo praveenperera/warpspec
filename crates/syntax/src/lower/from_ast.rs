@@ -13,8 +13,9 @@ use crate::diag::{Diagnostic, Phase, Range};
 use crate::ops;
 
 use super::{
-    Assume, Ast, Bound, DECIMAL, Decl, Def, FUNCTION_APP, FUNCTION_ARG, Instance, Module, PathEl,
-    THEOREM_STATEMENT, UNBOUNDED, children, map_children, resolve_def_symbols, resolve_symbols,
+    Assume, Ast, Bound, DECIMAL, Decl, Def, FUNCTION_APP, FUNCTION_ARG, Instance, Module, Name,
+    PathEl, Site, THEOREM_STATEMENT, UNBOUNDED, children, map_children, resolve_def_symbols,
+    resolve_symbols,
 };
 
 use select::Target;
@@ -639,7 +640,7 @@ impl Lowerer<'_> {
             .map(|n| Bound {
                 names: vec![n.name.to_string()],
                 tuple: false,
-                set: Ast::Ident(UNBOUNDED.to_owned()),
+                set: Ast::Ident(Name::from(UNBOUNDED.to_owned())),
                 shares_set: false,
             })
             .collect()
@@ -661,8 +662,8 @@ impl Lowerer<'_> {
                 self.boxed(&l.body)?,
             )),
             OpOrExpr::Op(op) => {
-                let l = || Ast::Ident("$l".to_owned());
-                let r = || Ast::Ident("$r".to_owned());
+                let l = || Ast::Ident(Name::from("$l".to_owned()));
+                let r = || Ast::Ident(Name::from("$r".to_owned()));
                 let symbol = ops::get(&op.name)
                     .ok_or_else(|| self.error(op.range, format!("unknown operator {}", op.name)))?;
                 let (params, body) = if symbol.is_prefix() {
@@ -689,7 +690,7 @@ impl Lowerer<'_> {
             // `(A \/ B) \/ <>C` into one list would change which parts are atoms
             "/\\" => Ast::And(vec![l, r]),
             "\\/" => Ast::Or(vec![l, r]),
-            "~>" => Ast::Temporal("~>", vec![l, r]),
+            "~>" => Ast::Temporal("~>", vec![l, r], Site::fresh()),
             "\\X" => Ast::Product(vec![l, r]),
             other => Ast::Bin(other, Box::new(l), Box::new(r)),
         })
@@ -701,7 +702,7 @@ impl Lowerer<'_> {
             Some("~") => Ast::Not(e),
             Some("-.") => Ast::Neg(e),
             Some("UNCHANGED") => Ast::Unchanged(e),
-            Some(k @ ("[]" | "<>" | "ENABLED")) => Ast::Temporal(k, vec![*e]),
+            Some(k @ ("[]" | "<>" | "ENABLED")) => Ast::Temporal(k, vec![*e], Site::fresh()),
             Some(k @ ("SUBSET" | "UNION" | "DOMAIN")) => Ast::Prefix(k, e),
             _ => {
                 return Err(self.error(op.range, format!("unknown prefix operator {}", op.name)));
@@ -712,7 +713,7 @@ impl Lowerer<'_> {
     fn postfix(&self, op: &ast::Ident, e: Ast) -> Ast {
         match &*op.name {
             "'" => Ast::Prime(Box::new(e)),
-            other => Ast::Apply(name(other), vec![e]),
+            other => Ast::Apply(Name::from(name(other)), vec![e]),
         }
     }
 
@@ -722,7 +723,7 @@ impl Lowerer<'_> {
                 "TRUE" => Ast::Bool(true),
                 "FALSE" => Ast::Bool(false),
                 "@" => Ast::At,
-                n => Ast::Ident(n.to_owned()),
+                n => Ast::Ident(Name::from(n.to_owned())),
             });
         }
         // a qualified name or a selector: the definition `selection_name` names, which the
@@ -760,9 +761,9 @@ impl Lowerer<'_> {
         }
         let joined = select::path_name(&steps);
         Ok(if applied {
-            Ast::Apply(joined, args)
+            Ast::Apply(Name::from(joined), args)
         } else {
-            Ast::Ident(joined)
+            Ast::Ident(Name::from(joined))
         })
     }
 
@@ -798,9 +799,10 @@ impl Lowerer<'_> {
             ExprKind::FcnAppl(f, args) => Ast::App(self.boxed(f)?, self.all(args)?),
             ExprKind::Select(r, f) => Ast::Field(self.boxed(r)?, f.name.to_string()),
             ExprKind::Number(text) => Ast::Num(self.number(text, e.range)?),
-            ExprKind::Decimal(int, frac) => {
-                Ast::Apply(DECIMAL.to_owned(), vec![Ast::Str(format!("{int}.{frac}"))])
-            }
+            ExprKind::Decimal(int, frac) => Ast::Apply(
+                Name::from(DECIMAL.to_owned()),
+                vec![Ast::Str(format!("{int}.{frac}"))],
+            ),
             ExprKind::Str(s) => Ast::Str(s.to_string()),
             ExprKind::Paren(x) => self.expr(x)?,
             ExprKind::SetEnum(v) => Ast::SetEnum(self.all(v)?),
@@ -847,7 +849,7 @@ impl Lowerer<'_> {
                 if *square {
                     Ast::BoxAction(b(action), b(sub))
                 } else {
-                    Ast::Temporal("<<>>_", vec![action, sub])
+                    Ast::Temporal("<<>>_", vec![action, sub], Site::fresh())
                 }
             }
             ExprKind::Tuple(v) => Ast::Tuple(self.all(v)?),
@@ -858,7 +860,11 @@ impl Lowerer<'_> {
             } => {
                 let sub = self.expr(sub)?;
                 let action = self.op_or_expr(action)?;
-                Ast::Temporal(if *strong { "SF" } else { "WF" }, vec![sub, action])
+                Ast::Temporal(
+                    if *strong { "SF" } else { "WF" },
+                    vec![sub, action],
+                    Site::fresh(),
+                )
             }
             ExprKind::BareBracket { open, .. } => {
                 return Err(self.error(
@@ -886,7 +892,11 @@ impl Lowerer<'_> {
                     "\\EE"
                 };
                 let names = names.iter().map(|n| n.name.to_string()).collect();
-                Ast::Temporal(k, vec![Ast::Lambda(names, self.boxed(body)?)])
+                Ast::Temporal(
+                    k,
+                    vec![Ast::Lambda(names, self.boxed(body)?)],
+                    Site::fresh(),
+                )
             }
             ExprKind::If(c, t, f) => {
                 let c = self.boxed(c)?;
@@ -917,7 +927,7 @@ impl Lowerer<'_> {
             } => {
                 let set = match set {
                     Some(s) => self.expr(s)?,
-                    None => Ast::Ident(UNBOUNDED.to_owned()),
+                    None => Ast::Ident(Name::from(UNBOUNDED.to_owned())),
                 };
                 let bound = Bound {
                     names: names.iter().map(|n| n.name.to_string()).collect(),
@@ -1010,7 +1020,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                 } else {
                     Ast::Tuple(args)
                 };
-                Ast::Apply(app.to_owned(), vec![arg])
+                Ast::Apply(Name::from(app.to_owned()), vec![arg])
             }
             Ast::Ident(x) if x == f => whole.clone(),
             _ => map_children(a, &mut |c| rewrite(c, f, app, whole)),
@@ -1021,9 +1031,14 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             .iter()
             .map(|b| {
                 if b.tuple {
-                    Ast::Tuple(b.names.iter().map(|n| Ast::Ident(n.clone())).collect())
+                    Ast::Tuple(
+                        b.names
+                            .iter()
+                            .map(|n| Ast::Ident(Name::from(n.clone())))
+                            .collect(),
+                    )
                 } else {
-                    Ast::Ident(b.names[0].clone())
+                    Ast::Ident(Name::from(b.names[0].clone()))
                 }
             })
             .collect();
@@ -1036,10 +1051,10 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
     let app = format!("{name}{FUNCTION_APP}");
     let whole = Ast::FuncCons(
         bounds.clone(),
-        Box::new(Ast::Apply(app.clone(), vec![arg_of(&bounds)])),
+        Box::new(Ast::Apply(Name::from(app.clone()), vec![arg_of(&bounds)])),
     );
     // the argument is destructured into the bound names
-    let arg = Ast::Ident(FUNCTION_ARG.to_owned());
+    let arg = Ast::Ident(Name::from(FUNCTION_ARG.to_owned()));
     let nth = |v: &Ast, i: usize| Ast::App(Box::new(v.clone()), vec![Ast::Num(i as i64 + 1)]);
     let part = |j: usize| {
         if bounds.len() == 1 {

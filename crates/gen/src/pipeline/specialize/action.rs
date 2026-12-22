@@ -813,19 +813,20 @@ impl<'a> Spec<'a> {
             };
         }
         let state: Vec<CoreVal> = st.primed.into_iter().flatten().collect();
-        let plan = self.input.plan;
-        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = plan
+        let checks = &self.input.checks;
+        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = checks
             .constraints
             .iter()
-            .map(|c| (c, FaultStage::Constraint, Mode::Candidate))
+            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
             .collect();
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
             Mode::Next | Mode::State | Mode::Candidate | Mode::Step | Mode::Primed => {
                 cs.extend(
-                    plan.action_constraints
+                    checks
+                        .action_constraints
                         .iter()
-                        .map(|c| (c, FaultStage::ActionConstraint, Mode::Step)),
+                        .map(|c| (c.expr, FaultStage::ActionConstraint, Mode::Step)),
                 );
                 EffectPhase::Successor
             }

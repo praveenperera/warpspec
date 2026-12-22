@@ -1,6 +1,7 @@
 //! Modules and their units: declarations, definitions, LET, RECURSIVE, INSTANCE, ASSUME and
 //! THEOREM (`generateModule` through `processAssumption`)
 
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use super::builtins::op;
@@ -57,7 +58,43 @@ impl Generator<'_> {
         self.check_for_undefined_recursive_ops(node);
         self.module_nesting_level -= 1;
         self.finish_module(node, ctx);
+        let scope = self.resolved_scope();
+        self.module_mut(node).scope = scope;
         Ok(node)
+    }
+
+    /// What every non-built-in name resolves to through the symbol table's stack of module
+    /// contexts (`SymbolTable.resolveSymbol`), with the module whose context holds it. An
+    /// inner module's stack holds each enclosing module's context below its own, so EXTENDS,
+    /// which merges into the top context alone, and INSTANCE, which adds only a name no
+    /// context on the stack resolves, keep their distinct rules
+    fn resolved_scope(&self) -> BTreeMap<Rc<str>, (NodeId, NodeId)> {
+        let holders: HashMap<CtxId, NodeId> = self
+            .table
+            .module_contexts
+            .iter()
+            .map(|(&module, &ctx)| (ctx, module))
+            .collect();
+        let mut scope = BTreeMap::new();
+        for ctx in self.stack.iter().rev() {
+            let Some(&holder) = holders.get(ctx) else {
+                continue;
+            };
+            let context = &self.table.contexts[ctx.0];
+            for (space, name, _) in context.pairs() {
+                let Some(sym) = context.symbol(name) else {
+                    continue;
+                };
+                let builtin = matches!(
+                    &self.graph[sym].kind,
+                    NodeKind::OpDef(d) if d.kind == OpDefKind::BuiltIn
+                );
+                if *space == Space::Symbol && !builtin {
+                    scope.entry(name.clone()).or_insert((sym, holder));
+                }
+            }
+        }
+        scope
     }
 
     fn generate_unit(&mut self, unit: &Unit, cm: NodeId) -> Gen<()> {

@@ -585,6 +585,7 @@ impl ReportError {
             StopTag::Kind(StopKind::Capacity | StopKind::RecountLimit) => Stopped::Capacity,
             StopTag::Kind(
                 StopKind::Usage
+                | StopKind::InvariantLevel
                 | StopKind::Generation
                 | StopKind::Build
                 | StopKind::GpuUnavailable

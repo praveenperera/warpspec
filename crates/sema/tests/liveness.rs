@@ -1,19 +1,19 @@
 use warpspec_sema::level::{Global, LevelSemantics, ModuleNames, module_level};
 use warpspec_sema::liveness::{Property, Setup, SpecBox, always_name, property, setup, spec_box};
-use warpspec_syntax::lower::{Ast, Module, expand, parse_module};
+use warpspec_syntax::lower::{Ast, Module, Name, expand, parse_module};
 
 #[derive(Clone, Copy)]
 struct Names<'a>(&'a Module);
 
 impl<'a> ModuleNames<'a> for Names<'a> {
-    fn global(&self, n: &str) -> Global<'a> {
+    fn global(&self, n: &Name) -> Global<'a> {
         if n == "x" {
             Global::Variable
         } else {
             self.0
                 .defs
                 .iter()
-                .find(|d| d.name == n)
+                .find(|d| d.name == n.as_str())
                 .map_or(Global::Constant, |d| Global::Def(d))
         }
     }
@@ -120,7 +120,7 @@ fn instance_and_let_preserve_the_bound_of_the_box_operand() {
     assert!(matches!(classify("I!Q"), Property::Invariant(Ast::Let(..))));
     assert!(matches!(
         classify("Prop"),
-        Property::Temporal(Ast::Temporal("[]", _))
+        Property::Temporal(Ast::Temporal("[]", _, _))
     ));
 }
 

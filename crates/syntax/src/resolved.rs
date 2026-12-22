@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use crate::sema::graph::{Graph, NodeId, NodeKind, OpDecl, OpDef, Subst, kind, levels};
+use crate::sema::graph::{Graph, NodeId, NodeKind, OpDecl, OpDef, OpDefKind, Subst, kind, levels};
 use crate::sema::level::{exported_all_params, exported_level};
 
 /// A TLA+ level: what a formula may mention
@@ -154,6 +154,8 @@ pub struct Declared {
     /// 0, or the number of arguments an operator constant `F(_, _)` takes; always 0 for a
     /// variable
     pub arity: usize,
+    /// The declaration it is
+    pub key: DeclKey,
 }
 
 /// A module
@@ -207,6 +209,26 @@ impl<'a> ModuleRef<'a> {
         self.module().extendees.iter().map(move |&id| this.wrap(id))
     }
 
+    /// The symbol `name` (SANY's spelling, `I!D` for a named instance's definition) denotes
+    /// in the module's body, its enclosing modules' contexts included
+    pub fn symbol(&self, name: &str) -> Option<SymbolRef<'a>> {
+        let &(id, holder) = self.module().scope.get(name)?;
+        Some(SymbolRef {
+            graph: self.graph,
+            id,
+            holder,
+        })
+    }
+
+    /// Every name the module's body can name, by SANY's spelling, with what it denotes
+    pub fn symbols(&self) -> impl Iterator<Item = (&'a str, SymbolRef<'a>)> + use<'a> {
+        let graph = self.graph;
+        self.module()
+            .scope
+            .iter()
+            .map(move |(name, &(id, holder))| (&**name, SymbolRef { graph, id, holder }))
+    }
+
     /// The modules nested in this one's body, in order
     pub fn inner_modules(&self) -> impl Iterator<Item = ModuleRef<'a>> + use<'a> {
         let this = *self;
@@ -234,6 +256,7 @@ impl<'a> ModuleRef<'a> {
                 Declared {
                     name: decl.name.to_string(),
                     arity: arity(decl.arity),
+                    key: DeclKey(id),
                 }
             })
             .collect()
@@ -350,6 +373,122 @@ impl<'a> DefRef<'a> {
         self.def().source.map(|id| DefRef {
             graph: self.graph,
             id,
+        })
+    }
+
+    /// The declaration SANY's symbol table selects for it
+    pub fn key(&self) -> DeclKey {
+        DeclKey(self.id)
+    }
+
+    /// The bodies TLC's lookup (`SymbolNodeValueLookupProvider.lookup`) reads a binding on,
+    /// outermost first: its own body, then while that is a substitution wrapper of a bare
+    /// INSTANCE, the body the wrapper holds
+    pub fn body_layers(&self) -> Vec<BodyKey> {
+        let mut layers = Vec::new();
+        let mut body = self.def().body;
+        while let Some(id) = body {
+            layers.push(BodyKey(id));
+            body = match &self.graph[id].kind {
+                NodeKind::SubstIn(s) if !s.ap => Some(s.body),
+                _ => None,
+            };
+        }
+        layers
+    }
+
+    /// The definition whose text it copies, following every INSTANCE back to the one
+    /// written in a module; itself when it is written
+    pub fn written(&self) -> DefRef<'a> {
+        let mut def = *self;
+        while let Some(source) = def.source() {
+            def = source;
+        }
+        def
+    }
+}
+
+/// The identity of a declaration: two names denote one declaration exactly when SANY's
+/// symbol table selects one node for both, which is what TLC sets a binding on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeclKey(NodeId);
+
+/// The identity of a definition body, which every declaration sharing that body reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BodyKey(NodeId);
+
+/// What a name in a module's scope denotes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolKind {
+    /// A CONSTANT, `F(_)` included
+    Constant,
+    /// A VARIABLE
+    Variable,
+    /// A user-defined operator or function, an instance's `I!D` included
+    Definition,
+    /// The name of a named instance, a theorem, an assumption or another symbol no
+    /// binding can set
+    Other,
+}
+
+/// A name of a module's scope, as SANY's symbol table resolves it once the module is
+/// generated, an inner module seeing its enclosing modules' contexts below its own
+#[derive(Clone, Copy)]
+pub struct SymbolRef<'a> {
+    graph: &'a Graph,
+    id: NodeId,
+    holder: NodeId,
+}
+
+impl fmt::Debug for SymbolRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SymbolRef({:?} in {})",
+            self.graph[self.id].name(),
+            self.holder().name()
+        )
+    }
+}
+
+impl<'a> SymbolRef<'a> {
+    /// The declaration it selects
+    pub fn key(&self) -> DeclKey {
+        DeclKey(self.id)
+    }
+
+    /// The module whose own context holds it: the module itself, or an enclosing one
+    pub fn holder(&self) -> ModuleRef<'a> {
+        ModuleRef {
+            graph: self.graph,
+            id: self.holder,
+        }
+    }
+
+    /// What it denotes
+    pub fn kind(&self) -> SymbolKind {
+        match &self.graph[self.id].kind {
+            NodeKind::OpDecl(d) if d.kind == kind::CONSTANT_DECL => SymbolKind::Constant,
+            NodeKind::OpDecl(d) if d.kind == kind::VARIABLE_DECL => SymbolKind::Variable,
+            NodeKind::OpDef(d) if d.kind == OpDefKind::UserDefined => SymbolKind::Definition,
+            _ => SymbolKind::Other,
+        }
+    }
+
+    /// The number of arguments it takes
+    pub fn arity(&self) -> usize {
+        match &self.graph[self.id].kind {
+            NodeKind::OpDecl(d) => arity(d.arity),
+            NodeKind::OpDef(d) => usize::try_from(d.arity).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// The definition it is, for [`SymbolKind::Definition`]
+    pub fn definition(&self) -> Option<DefRef<'a>> {
+        (self.kind() == SymbolKind::Definition).then_some(DefRef {
+            graph: self.graph,
+            id: self.id,
         })
     }
 }

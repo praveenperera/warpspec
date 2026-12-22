@@ -25,7 +25,8 @@ use warpspec_tlc_value::RecordForm;
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
 };
-use crate::check::{Breach, CheckError, Limits, NextCause, Pruner, permutations_of};
+use crate::check::{Breach, CheckError, Limits, NextCause, Pruner};
+use crate::constraints::{ActiveConstraints, Asked};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
@@ -33,7 +34,7 @@ use crate::fingerprint::{self, State};
 use crate::list::List;
 use crate::live::Recorder;
 use crate::load::{FrozenProgram, Program};
-use crate::snapshot::FrozenSemanticStore;
+use crate::snapshot::{FrozenPermutation, FrozenSemanticStore};
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
 };
@@ -50,12 +51,13 @@ pub(crate) const WINDOW: usize = 1024;
 /// Stack size per worker thread (32 MiB; virtual pages cost no RSS until touched).
 const WORKER_STACK: usize = 32 << 20;
 
-/// Whether `prog` and `limits` are eligible for multi-threaded parallel BFS.
+/// Whether the check on `m` and `limits` are eligible for multi-threaded parallel BFS.
 pub(crate) fn can_parallelize(
-    prog: &Program,
+    m: &Machine<'_>,
     limits: &Limits,
     live: Option<&Recorder<'_>>,
 ) -> bool {
+    let prog = m.prog;
     if prog.workers <= 1 || prog.possible || prog.uses_trace || prog.uses_pick_successor {
         return false;
     }
@@ -72,7 +74,7 @@ pub(crate) fn can_parallelize(
     if limits.memory.address_space.is_some() {
         return false;
     }
-    !search_uses_impure(prog)
+    !search_uses_impure(m)
 }
 
 /// Whether any invariant expression reaches `TLCGet("level")`.
@@ -113,24 +115,24 @@ fn is_impure_expr(prog: &Program, e: &Expr) -> bool {
     }
 }
 
-pub(crate) fn search_uses_impure(prog: &Program) -> bool {
-    search_reaches(prog, &|e: &Expr| is_impure_expr(prog, e))
+pub(crate) fn search_uses_impure(m: &Machine<'_>) -> bool {
+    search_reaches(m, &|e: &Expr| is_impure_expr(m.prog, e))
 }
 
 /// Whether the search reaches an IOUtils operator, whose first call initializes IOUtils
-fn search_initializes_io_utils(prog: &Program) -> bool {
-    search_reaches(prog, &|e: &Expr| {
+fn search_initializes_io_utils(m: &Machine<'_>) -> bool {
+    search_reaches(m, &|e: &Expr| {
         matches!(&e.kind, ExprKind::Builtin(bi, _)
             if bi.effect_source().is_some_and(|id| id.environment_init().is_some()))
     })
 }
 
 /// Whether an expression the search evaluates reaches one `pred` holds of
-fn search_reaches(prog: &Program, pred: &impl Fn(&Expr) -> bool) -> bool {
+fn search_reaches(m: &Machine<'_>, pred: &impl Fn(&Expr) -> bool) -> bool {
+    let prog = m.prog;
     let op_hit = ops_reaching_pred(prog.hir.ops.defs(), pred);
     let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, pred);
-    prog.plan.checked_exprs().any(check_expr)
-        || prog.prop_parts.iter().any(|p| check_expr(p.expr()))
+    m.checked_exprs().any(check_expr) || prog.prop_parts.iter().any(|p| check_expr(p.expr()))
 }
 
 pub(crate) fn ops_reaching_pred(
@@ -1415,6 +1417,10 @@ struct WorkerInit {
     /// values it kept, its model values and whether IOUtils read its environment, which each
     /// worker then holds through the interned names it starts from rather than reads again
     store: FrozenSemanticStore,
+    /// The group startup resolved from the SYMMETRY, which no worker evaluates again
+    permutations: Vec<FrozenPermutation>,
+    /// The constraints startup kept, which no worker decides again
+    constraints: Arc<ActiveConstraints>,
     limits: Limits,
     deadline: Option<Instant>,
 }
@@ -1538,6 +1544,7 @@ impl ParPool {
     pub(crate) fn new(
         m: &Machine<'_>,
         prog: &Program,
+        perms: &[HashMap<Atom, Value>],
         limits: &Limits,
         deadline: Option<Instant>,
     ) -> Option<Self> {
@@ -1548,12 +1555,17 @@ impl ParPool {
         // a worker may not read the host, so one would refuse to initialize IOUtils where the
         // coordinator's startup left that to the search
         let environment_loaded = m.io_utils_initialized();
-        if !environment_loaded && search_initializes_io_utils(prog) {
+        if !environment_loaded && search_initializes_io_utils(m) {
             return None;
         }
         // values holding a lazy closure live in the coordinator's arena and cannot move to a
         // worker
         let store = FrozenSemanticStore::freeze(m).ok()?;
+        let permutations = perms
+            .iter()
+            .map(|p| FrozenPermutation::freeze(p, store.names()))
+            .collect::<Result<_, _>>()
+            .ok()?;
         let base_atoms: Vec<Atom> = store
             .names()
             .iter()
@@ -1564,6 +1576,8 @@ impl ParPool {
         let init = Arc::new(WorkerInit {
             program: Arc::clone(prog.frozen()),
             store,
+            permutations,
+            constraints: Arc::clone(m.constraints()),
             limits: limits.clone(),
             deadline,
         });
@@ -1815,17 +1829,8 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         guard.armed = false;
         return;
     }
-    let perms = match &prog.plan.symmetry {
-        Some(e) => match permutations_of(&m, e) {
-            Ok(p) => p,
-            Err(_) => {
-                mark_init(&shared, true);
-                guard.armed = false;
-                return;
-            }
-        },
-        None => Vec::new(),
-    };
+    let perms: Vec<_> = init.permutations.iter().map(|p| p.thaw(&atoms)).collect();
+    m.activate_constraints(Arc::clone(&init.constraints));
     let props = match crate::live::resolve_props(&m) {
         Ok(p) => p,
         Err(_) => {
@@ -2029,7 +2034,6 @@ enum WorkerInModel {
 
 fn worker_judge<'a>(
     m: &Machine<'a>,
-    prog: &'a Program,
     s: &[Value],
     t: St<'_>,
     level: u64,
@@ -2045,17 +2049,18 @@ fn worker_judge<'a>(
     }
     m.level.set(level);
     let cx = Ctx::succ(None, t);
-    for c in &prog.conjuncts[known.held..] {
+    for c in &m.constraints().conjuncts(Asked::All)[known.held..] {
         match early::holds(m, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
             Ok(true) => {}
             Ok(false) => return Ok(WorkerInModel::Pruned),
             Err(why) => return Ok(WorkerInModel::NotBoolean(Pruner::Constraint, why)),
         }
     }
-    if !prog.plan.action_constraints.is_empty() {
+    let mut steps = m.action_constraints(Asked::All).peekable();
+    if steps.peek().is_some() {
         m.level.set(level.saturating_sub(1));
         let cx = Ctx::succ(Some(s), t);
-        for c in &prog.plan.action_constraints {
+        for c in steps {
             match m
                 .eval(c, &None, &cx)
                 .map_err(|f| (Pruner::ActionConstraint, f))?
@@ -2231,7 +2236,7 @@ fn expand_one_parent<'p>(
                 }
                 next_admit_entries = entries.len().saturating_add(4096);
             }
-            let kept = match worker_judge(m, prog, &s, t.st(), depth + 1, known) {
+            let kept = match worker_judge(m, &s, t.st(), depth + 1, known) {
                 Ok(WorkerInModel::Kept) => true,
                 Ok(WorkerInModel::Pruned) => false,
                 Ok(WorkerInModel::NotBoolean(by, why)) => {
@@ -2923,6 +2928,59 @@ mod tests {
                 .unwrap()
             );
         }
+    }
+
+    #[test]
+    fn the_pool_starts_under_every_symmetry_startup_accepts() {
+        use crate::load::{LoadMode, Options, load};
+        use crate::startup::{Begun, run_startup};
+
+        let dir =
+            std::env::temp_dir().join(format!("warpspec_pool_symmetry_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a spec directory");
+        let (spec, cfg) = (dir.join("M.tla"), dir.join("M.cfg"));
+        for (sy, extra, group) in [
+            ("Permutations({a})", "", 0),
+            (r"{[i \in {a} |-> 1]}", "", 0),
+            (r"{f \in Permutations({1}) : FALSE}", "", 0),
+            ("Permutations({a, b})", "", 1),
+            ("Permutations({a})", "Sy <- Pair", 1),
+        ] {
+            std::fs::write(
+                &spec,
+                format!(
+                    "---- MODULE M ----\nEXTENDS TLC\nCONSTANTS a, b\nVARIABLE x\n\
+                     Pair == Permutations({{a, b}})\nSy == {sy}\nInit == x = a\n\
+                     Next == UNCHANGED x\n====\n"
+                ),
+            )
+            .expect("write the spec");
+            std::fs::write(
+                &cfg,
+                format!("INIT Init NEXT Next SYMMETRY Sy CONSTANTS a = a b = b {extra}"),
+            )
+            .expect("write the cfg");
+            let opts = Options {
+                workers: 2,
+                ..Options::default()
+            };
+            let prog = load(&spec, &cfg, &opts, LoadMode::Bfs).expect("load the spec");
+            let m = Machine::with_limits(
+                &prog,
+                crate::capability::grant(crate::capability::Recorded::default()),
+                Cutoff::default(),
+                Default::default(),
+                crate::eval::stack_for(None),
+            );
+            let Begun::Searching(started) = run_startup(&m, &mut Vec::new()).expect("startup")
+            else {
+                panic!("{sy} {extra}: expected a search");
+            };
+            assert_eq!(started.perms.len(), group, "{sy} {extra}");
+            let pool = ParPool::new(&m, &prog, &started.perms, &Limits::default(), None);
+            assert_eq!(pool.map(|p| p.handles.len()), Some(2), "{sy} {extra}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the spec directory");
     }
 
     /// A worker that panics as it starts fails the pool, which joins every peer first

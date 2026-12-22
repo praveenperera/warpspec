@@ -107,7 +107,7 @@ use crate::capability::{RunGrant, host_of};
 use crate::check::{
     BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
     StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    run_started, settle, stop,
+    run_started, settle_result, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -463,23 +463,7 @@ fn begin<'run, C: RunGrant, T>(
     } else {
         run_startup(&m, &mut notes)
     };
-    let begun = match m.memory.stopped() {
-        Some(why) => Err(Stop::Memory(why)),
-        None => begun.map_err(|e| settle(&m, &limits, e)),
-    };
-    let started = match begun.map_err(|stop| {
-        let prints = m.prints.take();
-        let warned = std::mem::take(&mut m.messages.borrow_mut().constant_invariants);
-        if prints.is_empty() && warned.is_empty() {
-            stop
-        } else {
-            Stop::Startup {
-                stop: Box::new(stop),
-                prints,
-                warned,
-            }
-        }
-    })? {
+    let started = match settle_result(&m, &limits, begun)? {
         Begun::Settled {
             verdict,
             under_symmetry,
@@ -602,18 +586,21 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
         let sim = &plan.options;
         let mut files = Vec::new();
-        let found = match evidence {
-            Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
-            None => crate::simulate::search(
-                m,
-                *self.phase.started,
-                sim,
-                context.kind,
-                self.start,
-                &mut files,
-            ),
-        }
-        .map_err(|e| settle(m, &self.limits, after_startup(m, e)))?;
+        let found = settle_result(
+            m,
+            &self.limits,
+            match evidence {
+                Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
+                None => crate::simulate::search(
+                    m,
+                    *self.phase.started,
+                    sim,
+                    context.kind,
+                    self.start,
+                    &mut files,
+                ),
+            },
+        )?;
         context.completed =
             matches!(found.verdict, Verdict::Passed).then_some(found.stats.traces_completed);
         m.walk.set(Some(context));
@@ -724,8 +711,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             _ => false,
         };
         let hit = ops_reaching_pred(self.prog.hir.ops.defs(), &runtime);
-        self.prog
-            .plan
+        self.m
             .checked_exprs()
             .chain(self.prog.prop_parts.iter().map(|p| p.expr()))
             .any(|e| expr_reaches_pred(e, &hit, &runtime))
@@ -747,12 +733,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// Proof that no finalizer of this run makes the lookup `K`, where none does: what the
     /// ALIAS, the `_POSSIBLE` checks and the POSTCONDITIONs reach, and what the trace recovery
-    /// before them evaluates ([`warpspec_sema::plan::CheckPlan::recovery_reads`]), through every operator,
+    /// before them evaluates ([`Machine::recovery_reads`]), through every operator,
     /// reference and wrapper. A name the cfg gives that defines nothing, or a built-in the
     /// call graph cannot follow, proves nothing
     pub fn prove_unused<K: LookupKind>(&self) -> Option<UnusedProof<'run, K>> {
         let prog = self.prog;
-        let plan = &prog.plan;
         let proof = UnusedProof {
             brand: PhantomData,
             kind: PhantomData,
@@ -768,7 +753,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         };
         let hit = ops_reaching_pred(prog.hir.ops.defs(), &makes);
         let mut roots = Finalizers::resolved_roots(prog)?;
-        roots.extend(plan.recovery_reads());
+        roots.extend(self.m.recovery_reads());
         roots
             .into_iter()
             .all(|e| !expr_reaches_pred(e, &hit, &makes))
@@ -813,25 +798,25 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok(())
     }
 
-    /// Check initial states whose invariants depend on Init's register writes in order
-    /// before refusing a compiled search. No successor runs on this path
-    pub fn initial_before_refusal(
+    /// Check initial states in order, then stop with `why` before expanding any successor
+    pub fn initial_only(
         self,
         why: String,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.complete(SearchInput::InitialOnly(why), |_| {})
+    }
+
+    /// Whether initial invariants can read registers written by startup or Init
+    pub fn checks_initial_registers(&self) -> bool {
         use crate::uses::Uses;
         let started = &self.phase.started;
         let uses = &self.prog.uses;
-        if !uses.expr(started.init).any_of(Uses::WRITES_REGISTERS)
-            || !started
+        (!self.m.regs.borrow().is_empty() || uses.expr(started.init).any_of(Uses::WRITES_REGISTERS))
+            && started
                 .props
                 .invariants
                 .iter()
                 .any(|p| uses.scoped(p.expr, &p.env).any_of(Uses::READS_REGISTERS))
-        {
-            return Err(Stop::Unsupported(why));
-        }
-        self.complete(SearchInput::InitialOnly(why), |_| {})
     }
 
     fn complete(
@@ -916,8 +901,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 SearchInput::InitialOnly(why),
             ),
         };
-        let (found, ending) =
-            r.map_err(|e| settle(&self.m, &self.limits, after_startup(&self.m, e)))?;
+        let (found, ending) = settle_result(&self.m, &self.limits, r)?;
         let registers = match unused_registers {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {
@@ -1219,7 +1203,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }
         };
         if let Some(regs) = &registers {
-            if !crate::par::search_uses_impure(self.prog) && *regs != *self.m.regs.borrow() {
+            if !crate::par::search_uses_impure(&self.m) && *regs != *self.m.regs.borrow() {
                 return Err(self.rejected());
             }
             if self.prog.possible
@@ -1374,9 +1358,7 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].held, PostconditionHeld::True);
         for supply in [false, true] {
-            let result = startup_in(
-                LoadMode::Bfs,
-                None,
+            let result = startup(
                 &spec,
                 &cfg,
                 RunConfig::recorded(Options::default(), Limits::default()),

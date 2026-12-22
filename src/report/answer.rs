@@ -686,7 +686,11 @@ impl Answer {
             }
         }
         let (stats, messages) = match self {
-            Answer::Settled(r) => (None, &r.messages),
+            // a successful run without a behavior has TLC's zero totals
+            Answer::Settled(r) => (
+                matches!(r.verdict, Verdict::Passed).then(Stats::default),
+                &r.messages,
+            ),
             Answer::Finished(r) if r.simulation.is_some() => (None, &r.report.messages),
             Answer::Finished(r) => (
                 closing_stats(

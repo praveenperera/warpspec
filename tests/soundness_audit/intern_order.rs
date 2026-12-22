@@ -868,6 +868,15 @@ fn cfg_overrides_take_their_place_in_startup_order() {
                 "---- MODULE {name} ----\nEXTENDS Sequences, TLC\n{defs}VARIABLE x\nInit == x = CHOOSE s \\in {set} : TRUE\nNext == UNCHANGED x\nInv == {inv}\n====\n"
             );
             check_all_modes(dir.path(), &name, &tla, &cfg(over), |at, code, v| {
+                if set.contains("\\o") && (at.contains(" jit ") || at.contains(" rustc ")) {
+                    crate::startup_checks::assert_unsupported(
+                        code,
+                        v,
+                        "a sequence operation on a string",
+                        &[],
+                    );
+                    return;
+                }
                 if miss {
                     assert_eq!(code, Some(12), "{at}: {v}");
                     assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");

@@ -9,8 +9,8 @@
 
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
-    BACKENDS, Run, Verdict, arg, assert_verdict, assert_verdict_past, check_every_run, tlc,
-    write_spec,
+    BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
+    check_every_run, tlc, write_spec,
 };
 
 const INV_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -461,6 +461,30 @@ fn a_substituted_draw_in_a_constant_invariant_runs_before_init() {
             "{text}"
         );
     }
+    // TLC: D enters the root table with A, and B's later substitution leaves it there, so D is
+    // rejected (exit 151). In one module the substitution runs first and the empty Init passes
+    // (exit 0, 0 distinct, 0 generated)
+    let cfg = "CONSTANT C <- D\nINIT Init\nNEXT Next\nINVARIANT D\n";
+    let body = "VARIABLE x\nInit == x \\in {}\nNext == UNCHANGED x\n====\n";
+    let split = format!("---- MODULE M ----\nEXTENDS A, B\n{body}");
+    let modules = [("A", "D == FALSE"), ("B", "CONSTANT C")];
+    for (run, code, v) in check_every_run(&split, cfg, &modules, &[]) {
+        let want = Tlc::Config("The invariant of D is equal to FALSE");
+        let v = assert_report(&format!("{run:?}"), code, v, &want);
+        assert_eq!(v["result"], "stopped", "{run:?}: {v}");
+        for answer in ["stats", "violation", "trace"] {
+            assert!(v[answer].is_null(), "{answer} on {run:?}: {v}");
+        }
+    }
+    let single = format!("---- MODULE M ----\nCONSTANT C\nD == FALSE\n{body}");
+    for (run, code, v) in check_every_run(&single, cfg, &[], &[]) {
+        // the generator refuses a variable no generated state gives a value
+        let want = match run {
+            Run::Interp | Run::AutoCold | Run::AutoWarm => Tlc::Passed((0, 0, 0)),
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => Tlc::Unsupported,
+        };
+        assert_report(&format!("{run:?}"), code, v, &want);
+    }
 }
 
 /// TLC draws the constant `C` once at startup and the search reads that draw, so whichever
@@ -574,22 +598,20 @@ Show == [same |-> x = Pick]
 
 /// Without `-seed`, substituting a `RandomElement` operator for a constant declared in an
 /// extended module (as `MCReachabilityTestRandomGraphs` does) is unobservable when computed
-/// once vs per extending module, so tier 0 checks it with TLC's counts (0 distinct, 0
-/// generated, exit 0) while the compiled pipeline still refuses it; a print in the same
-/// substitution stays refused everywhere
+/// once vs per extending module. Startup finishes without a search on every backend
+/// (0 distinct, 0 generated, exit 0)
 #[test]
 fn an_extended_constant_substituted_by_unseeded_random_draw_checks_on_tier0() {
     let base = "---- MODULE Base ----\nEXTENDS Naturals, TLC\nCONSTANT S\nTest == \\A n \\in S : n \\in 1..4\n====\n";
     let main =
         "---- MODULE M ----\nEXTENDS Base\nDraw == {RandomElement(1..4)}\nASSUME Test\n====\n";
     let cfg = "CONSTANT S <- Draw\n";
-    assert_verdict_past(
+    crate::startup_checks::assert_tlc_or_stop(
         "extended_random_sub",
         main,
         cfg,
         &[("Base", base)],
-        Verdict::Refused,
-        Verdict::Ok(0, 0),
+        crate::startup_checks::Answer::Ok(0, 0),
     );
 }
 

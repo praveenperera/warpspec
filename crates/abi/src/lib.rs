@@ -297,6 +297,7 @@ mod tests {
             StopKind::Usage,
             StopKind::Spec,
             StopKind::Config,
+            StopKind::InvariantLevel,
             StopKind::Generation,
             StopKind::Build,
             StopKind::GpuUnavailable,

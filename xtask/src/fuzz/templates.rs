@@ -12,6 +12,15 @@
 //! - `hostile-text`: identifiers that are Rust, CUDA or MSL keywords or generated helper
 //!   names, strings and comments holding quotes, backslashes, comment and raw-string syntax and
 //!   non-ASCII text, all reaching the generated code through `gen/src/text.rs`
+//! - `module-overrides`: Java callbacks and root or scoped overrides across nested modules,
+//!   local binders and implicit or explicit instance substitutions, symbol operators, LOCAL
+//!   definitions beside a root override, equal bodies with separate prints, Java methods
+//!   behind a replaced operator, scoped invariants, conflicting constant folds and operator
+//!   tables with a repeated row or set on a definition, cfg fields replaced by Java
+//!   methods, definitions another module wrote replaced by printing bodies, variables named
+//!   like a loaded Java method, SPECIFICATION conjuncts replaced by Java methods or
+//!   definitions, uses bound to TLCGet, scoped replacements of a Java method another `<-`
+//!   names, and a scalar value beside a table of the same name
 //! - `multiplicity`: primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate
 //!   one successor many times (often past 16), beside nested and multi-path `EXCEPT`s, and
 //!   unbuilt unions walked with their repeats, held, assigned or converted by `TLCEval`
@@ -59,8 +68,845 @@ use serde::Serialize;
 use super::diff::Check;
 use super::spec::{MODULE, Rng};
 
+/// A nested module can inherit an earlier root import or introduce its own
+fn nested_overrides(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["nested_module"]);
+    if rng.below(4) == 0 {
+        let import = if rng.below(2) == 0 {
+            features.insert("inherited_extends");
+            "EXTENDS Naturals"
+        } else {
+            features.insert("inherited_instance");
+            "INSTANCE Naturals"
+        };
+        let x = rng.range(2, 250);
+        return TextSpec {
+            module: format!(
+                r#"---- MODULE {MODULE} ----
+{import}
+---- MODULE Z ----
+LOCAL INSTANCE Naturals
+InZ(v) == v \in Nat
+====
+Q == INSTANCE Z
+VARIABLE x
+Small == {{0, 1}}
+Init == x = {x}
+Next == UNCHANGED x
+Inv == ~Q!InZ(x)
+====
+"#
+            ),
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Nat <- Small\n".to_owned(),
+            features,
+        };
+    }
+    let (import, binder, argument, call) = match rng.below(4) {
+        0 => {
+            features.insert("formal_parameter");
+            (
+                "LOCAL INSTANCE Naturals",
+                "F(Nat, v) == v \\in Nat",
+                "I == INSTANCE Arg WITH Nat <- Nat",
+                "F({v}, v) /\\ I!Has(v)",
+            )
+        }
+        1 => {
+            features.insert("instance_parameter");
+            (
+                "LOCAL INSTANCE Naturals",
+                "P(Nat) == INSTANCE Arg WITH Nat <- Nat",
+                "",
+                "P(Nat)!Has(v)",
+            )
+        }
+        k => {
+            let import = if k == 2 {
+                "EXTENDS Naturals"
+            } else {
+                "LOCAL INSTANCE Naturals"
+            };
+            let inst = if rng.below(2) == 0 {
+                features.insert("implicit_substitution");
+                "I == INSTANCE Arg"
+            } else {
+                features.insert("explicit_substitution");
+                "I == INSTANCE Arg WITH Nat <- Nat"
+            };
+            (import, "", inst, "I!Has(v)")
+        }
+    };
+    features.insert(if import.starts_with("EXTENDS") {
+        "shared_import"
+    } else {
+        "local_import"
+    });
+    let root = if rng.below(2) == 0 {
+        features.insert("missing_root");
+        ""
+    } else {
+        features.insert("visible_root");
+        "INSTANCE Naturals"
+    };
+    let polarity = if rng.below(2) == 0 {
+        features.insert("negative_membership");
+        "~"
+    } else {
+        features.insert("positive_membership");
+        ""
+    };
+    let binding = if rng.below(2) == 0 {
+        "Nat <- Small"
+    } else {
+        "Nat = {0, 1}"
+    };
+    let x = rng.range(2, 250);
+    TextSpec {
+        module: format!(
+            r#"---- MODULE {MODULE} ----
+---- MODULE Arg ----
+CONSTANT Nat
+Has(v) == v \in Nat
+====
+---- MODULE Z ----
+{binder}
+{import}
+---- MODULE Inner ----
+{argument}
+Own(v) == {call}
+====
+J == INSTANCE Inner
+InZ(v) == J!Own(v)
+====
+{root}
+Q == INSTANCE Z
+VARIABLE x
+Small == {{0, 1}}
+Init == x = {x}
+Next == UNCHANGED x
+Inv == {polarity}Q!InZ(x)
+====
+"#
+        ),
+        cfg: format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT {binding}\n"),
+        features,
+    }
+}
+
+/// A root whose one variable `x` starts where `init` says, with `defs` beside it and the inner
+/// modules `inner` written before them, checked against the invariant `Inv`
+fn startup_root(imports: &str, inner: &str, defs: &str, init: &str) -> String {
+    format!(
+        "---- MODULE {MODULE} ----\n{imports}{inner}VARIABLE x\n{defs}Init == {init}\n\
+         Next == UNCHANGED x\n====\n"
+    )
+}
+
+/// The cfg of [`startup_root`] with each of `constants` on its own `CONSTANT` line
+fn startup_cfg(constants: &[String]) -> String {
+    let mut cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n".to_owned();
+    for c in constants {
+        cfg.push_str(&format!("CONSTANT {c}\n"));
+    }
+    cfg
+}
+
+/// The declaration a use reaches decides what a cfg replacement or value changes, and how TLC
+/// computes it at startup: symbol operators scoped to their standard module, LOCAL
+/// definitions a root override must miss, equal bodies with their own prints, Java methods
+/// behind a replaced operator their TLA+ body names, invariants whose scoped body hides an
+/// action or holds while the written one does not, constant folds that disagree, and operator
+/// tables with a repeated row
+fn startup_overrides(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::new();
+    let (module, constants) = match rng.below(11) {
+        0 => {
+            features.insert("infix_symbol");
+            let (a, b) = (rng.range(1, 30), rng.range(1, 30));
+            let scope = if rng.below(2) == 0 {
+                features.insert("scoped_symbol");
+                "[Naturals] "
+            } else {
+                features.insert("unscoped_symbol");
+                ""
+            };
+            // Java installs addition after a value, so `+ = [Naturals] v` keeps the sum
+            let binding = if rng.below(3) == 0 {
+                format!("+ = [Naturals] {}", rng.range(1, 30))
+            } else {
+                format!("+ <- {scope}Left")
+            };
+            let want = *rng.pick(&[a, a + b]);
+            let defs = format!("Left(p, q) == p\nInv == x = {want}\n");
+            (
+                startup_root("EXTENDS Naturals\n", "", &defs, &format!("x = {a} + {b}")),
+                vec![binding],
+            )
+        }
+        1 => {
+            features.insert("prefix_symbol");
+            let n = rng.range(1, 30);
+            let scope = if rng.below(2) == 0 { "[Integers] " } else { "" };
+            let want = *rng.pick(&[n, -n]);
+            let defs = format!("Identity(a) == a\nInv == x = {want}\n");
+            (
+                startup_root("EXTENDS Integers\n", "", &defs, &format!("x = -{n}")),
+                vec![format!("-. <- {scope}Identity")],
+            )
+        }
+        2 => {
+            features.insert("user_symbol");
+            let v = rng.range(1, 30);
+            let inner = "---- MODULE Z ----\na ++ b == b\nOut == 1 ++ 2\n====\nINSTANCE Z\n";
+            let want = *rng.pick(&[v, 2]);
+            let defs = format!("Inv == x = {want} /\\ Out = {want}\n");
+            (
+                startup_root(
+                    "EXTENDS Naturals, TLC\n",
+                    inner,
+                    &defs,
+                    "x = (PrintT(\"arg\") ++ 2)",
+                ),
+                vec![format!("++ = [{MODULE}] {v}")],
+            )
+        }
+        k @ (3 | 4) => {
+            // Z's own Foo prints once at startup, apart from the root's that the cfg replaces;
+            // the renamed copy is read where Z writes it
+            let (local, out_body, want) = if k == 3 {
+                features.insert("renamed_local");
+                let c = rng.range(1, 30);
+                (c.to_string(), "Foo".to_owned(), c.to_string())
+            } else {
+                features.insert("equal_bodies");
+                let c = rng.range(1, 30).to_string();
+                ("PrintT(\"from_foo\")".to_owned(), c.clone(), c)
+            };
+            let v = rng.range(1, 30);
+            let (inst, out) = if rng.below(2) == 0 {
+                ("INSTANCE Z\n", "Out")
+            } else {
+                ("I == INSTANCE Z\n", "I!Out")
+            };
+            let inner = format!(
+                "---- MODULE Z ----\nEXTENDS TLC\nLOCAL Foo == {local}\nOut == {out_body}\n====\n{inst}"
+            );
+            let root_foo = if k == 3 { "99" } else { local.as_str() };
+            let defs =
+                format!("Foo == {root_foo}\nInv == x = {v} /\\ {out} = {want} /\\ Foo = {v}\n");
+            let scope = if rng.below(2) == 0 {
+                format!("[{MODULE}] ")
+            } else {
+                String::new()
+            };
+            (
+                startup_root("EXTENDS TLC\n", &inner, &defs, "x = Foo"),
+                vec![format!("Foo = {scope}{v}")],
+            )
+        }
+        5 => {
+            features.insert("java_helper");
+            // a nested module keeps the Len its enclosing module held at its opening dashes,
+            // whichever way it imports Sequences itself, so the root's `Len <- Zero` reaches
+            // it; declared before the root instantiates Sequences, its import is its own Len,
+            // which stays Java's
+            let import = if rng.below(2) == 0 {
+                "EXTENDS Sequences"
+            } else {
+                "LOCAL INSTANCE Sequences"
+            };
+            let (imports, after) = if rng.below(2) == 0 {
+                features.insert("inherited_helper");
+                ("EXTENDS Sequences, Naturals\n", "")
+            } else {
+                features.insert("independent_helper");
+                ("EXTENDS Naturals\n", "LOCAL INSTANCE Sequences\n")
+            };
+            let inner = format!(
+                "---- MODULE Inner ----\n{import}\nL(s) == Len(s)\n\
+                 Keep(s) == SelectSeq(s, LAMBDA e : TRUE)\n====\nI == INSTANCE Inner\n{after}"
+            );
+            let (a, b) = (rng.range(1, 9), rng.range(1, 9));
+            let len = *rng.pick(&[0, 2]);
+            let defs = format!(
+                "Zero(s) == 0\nInv == /\\ Len(x) = 0\n       /\\ I!L(x) = {len}\n       \
+                 /\\ SelectSeq(x, LAMBDA e : TRUE) = x\n       /\\ I!Keep(x) = x\n       \
+                 /\\ Tail(x) = <<{b}>>\n"
+            );
+            (
+                startup_root(imports, &inner, &defs, &format!("x = <<{a}, {b}>>")),
+                vec!["Len <- Zero".to_owned()],
+            )
+        }
+        6 => {
+            features.insert("invariant_level");
+            let defs = "Helper == x' = x\nInv == Helper /\\ x = 0\n";
+            (
+                startup_root("", "", defs, "x = 0"),
+                vec![format!("Helper = [{MODULE}] TRUE")],
+            )
+        }
+        k @ (7 | 8) => {
+            let init = if k == 7 {
+                features.insert("invariant_deferral");
+                format!("x = {}", rng.range(0, 9))
+            } else {
+                features.insert("invariant_no_state");
+                "x \\in {}".to_owned()
+            };
+            let binding = if rng.below(2) == 0 {
+                format!("Inv <- [{MODULE}] TrueDef")
+            } else {
+                format!("Inv = [{MODULE}] TRUE")
+            };
+            (
+                startup_root("", "", "TrueDef == TRUE\nInv == FALSE\n", &init),
+                vec![binding],
+            )
+        }
+        9 => {
+            features.insert("conflicting_folds");
+            let scope = if rng.below(2) == 0 {
+                format!("[{MODULE}] ")
+            } else {
+                String::new()
+            };
+            let large = *rng.pick(&["TRUE", "FALSE"]);
+            let defs = format!("Large == {large}\nAlias == 99\nInv == Alias /\\ ~Large\n");
+            (
+                startup_root("", "", &defs, "x = 0"),
+                vec!["Alias <- Large".to_owned(), format!("Large = {scope}FALSE")],
+            )
+        }
+        _ => {
+            features.insert("first_table_row");
+            let rows = rng.range(3, 40);
+            let key = rng.range(0, rows - 1);
+            let mut constants: Vec<String> = (0..rows).map(|i| format!("F({i}) = {i}")).collect();
+            constants.push(format!("F({key}) = {}", rng.range(100, 999)));
+            let defs = format!("CONSTANT F(_)\nInv == x = {key}\n");
+            (
+                startup_root("", "", &defs, &format!("x = F({key})")),
+                constants,
+            )
+        }
+    };
+    TextSpec {
+        module,
+        cfg: startup_cfg(&constants),
+        features,
+    }
+}
+
+/// What a cfg binding reaches and how TLC applies it: SANY's scope of a nested module whose
+/// own import may shadow an enclosing name, a replacement by a definition whose body runs
+/// afresh at each use, an operator symbol keyed by its exact spelling or reached through a
+/// named instance, a Java method put where another number of arguments is applied, a chain
+/// of replacements whose arities disagree, an operator table on a definition, a cfg field a
+/// Java method replaces, a replaced definition a module other than the root wrote, a
+/// variable whose name TLC's table holds for a loaded Java method, a SPECIFICATION conjunct
+/// replaced by a Java method or a definition, a use bound to TLCGet under another name, a
+/// Java method a scoped `<-` replaces that another `<-` names, a scalar value beside an
+/// operator table of the same name in either order, and a cfg field or SPECIFICATION conjunct
+/// naming what TLC's table holds as a value: a standard module's Java method, over a value the
+/// cfg gave its name or not, or an operator table, directly or through a `<-`; a cfg field
+/// naming a theorem, which TLC's table lacks, or TRUE, which it holds; an INIT naming what
+/// startup folded to a value; a SPECIFICATION conjunct that is a variable or a built-in value;
+/// an operator table whose arity matters only where it is applied; and a CONSTRAINT over a
+/// definition whose scoped binding another reference reads
+fn binding_classes(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::new();
+    let (module, constants) = match rng.below(21) {
+        0 => {
+            features.insert("inner_scope");
+            let outer = *rng.pick(&["LOCAL INSTANCE Naturals\n", "INSTANCE Naturals\n", ""]);
+            let inner = *rng.pick(&["EXTENDS Naturals\n", "LOCAL INSTANCE Naturals\n", ""]);
+            let neg = *rng.pick(&["", "\\lnot "]);
+            let z = format!(
+                "---- MODULE Z ----\n{outer}---- MODULE Inner ----\n{inner}Has(v) == v \\in Nat\n\
+                 ====\nI == INSTANCE Inner\nHasInZ(v) == I!Has(v)\n====\nINSTANCE Z\n"
+            );
+            let defs = format!("Small == {{0, 1}}\nInv == {neg}HasInZ(x)\n");
+            (
+                startup_root("EXTENDS Naturals\n", &z, &defs, "x = 200"),
+                vec!["Nat <- Small".to_owned()],
+            )
+        }
+        1 => {
+            features.insert("direct_invocation");
+            let init = *rng.pick(&["<<Foo, P, Foo>>", "<<P, Foo, Foo>>"]);
+            let scope = if rng.below(2) == 0 {
+                format!("[{MODULE}] ")
+            } else {
+                String::new()
+            };
+            // TLC's startup folds in declaration order, so which of the two comes first sets
+            // how many times the replaced uses print
+            let (printing, constant) = ("P == PrintT(\"p\")\n", "Foo == 1\n");
+            let [first, second] = if rng.below(2) == 0 {
+                [printing, constant]
+            } else {
+                [constant, printing]
+            };
+            let defs = format!("{first}{second}Inv == x = <<TRUE, TRUE, TRUE>>\n");
+            (
+                startup_root("EXTENDS TLC\n", "", &defs, &format!("x = {init}")),
+                vec![format!("Foo <- {scope}P")],
+            )
+        }
+        2 => {
+            features.insert("exact_spelling");
+            if rng.below(2) == 0 {
+                // TLC looks a symbol up by SANY's canonical name and nothing else
+                let key = *rng.pick(&["\\leq", "<=", "=<"]);
+                let defs = "Le(a, b) == FALSE\nInv == x = FALSE\n";
+                (
+                    startup_root("EXTENDS Naturals\n", "", defs, "x = (1 \\leq 2)"),
+                    vec![format!("{key} <- Le")],
+                )
+            } else {
+                // `I! !!` names the copy, whose source body the scoped entry replaces
+                features.insert("named_symbol");
+                let n =
+                    "---- MODULE N ----\na !! b == a\nUse(a, b) == a !! b\n====\nI == INSTANCE N\n";
+                let scope = *rng.pick(&["[N] ", ""]);
+                let defs = "Right(a, b) == b\nInv == x = <<2, 2>>\n";
+                (
+                    startup_root(
+                        "EXTENDS Naturals\n",
+                        n,
+                        defs,
+                        "x = <<I! !!(1, 2), I!Use(1, 2)>>",
+                    ),
+                    vec![format!("!! <- {scope}Right")],
+                )
+            }
+        }
+        3 => {
+            features.insert("java_arity");
+            let by = *rng.pick(&["EmptyBag", "Len", "SubSeq", "STRING"]);
+            let z = "---- MODULE Z ----\nEXTENDS Naturals\nAdd(a, b) == a + b\n====\nINSTANCE Z\n";
+            let init = if rng.below(3) == 0 {
+                "x = 0"
+            } else {
+                "x = Add(PrintT(\"a\"), PrintT(\"b\"))"
+            };
+            (
+                startup_root(
+                    "EXTENDS Naturals, Bags, Sequences, TLC\n",
+                    z,
+                    "Inv == TRUE\n",
+                    init,
+                ),
+                vec![format!("+ <- [Z] {by}")],
+            )
+        }
+        4 => {
+            features.insert("chained_arity");
+            // TLC checks each replacement against the arity of the definition it reaches
+            let r = *rng.pick(&["R == 1", "R(a, b) == a"]);
+            let defs = format!("{r}\nG(a, b) == a\nF(a, b) == b\nInv == x = 0\n");
+            (
+                startup_root("", "", &defs, "x = 0"),
+                vec!["G <- R".to_owned(), format!("F <- [{MODULE}] G")],
+            )
+        }
+        5 => {
+            features.insert("definition_table");
+            // TLC applies the table where the definition is used, failing off its rows or on
+            // another number of arguments
+            let arg = rng.range(1, 3);
+            let (f, used) = match rng.below(4) {
+                0 => ("F == 0", "F".to_owned()),
+                1 => ("F(a, b) == 0", format!("F({arg}, {arg})")),
+                _ => ("F(a) == 0", format!("F({arg})")),
+            };
+            let defs = format!("{f}\nInv == x \\in {{0, 99}}\n");
+            (
+                startup_root("", "", &defs, &format!("x = {used}")),
+                vec!["F(1) = 99".to_owned()],
+            )
+        }
+        6 => {
+            features.insert("cfg_method_value");
+            // TLC holds a Java method as a value, so a cfg field it replaces at the root is
+            // that value rather than an operator to evaluate
+            let by = *rng.pick(&["EmptyBag", "Len", "STRING"]);
+            let scope = if rng.below(4) == 0 {
+                format!("[{MODULE}] ")
+            } else {
+                String::new()
+            };
+            (
+                startup_root("EXTENDS Bags, Sequences\n", "", "Inv == x = 0\n", "x = 0"),
+                vec![format!("Inv <- {scope}{by}")],
+            )
+        }
+        7 => {
+            features.insert("replaced_outside_root");
+            // TLC computes a replaced definition another module wrote at startup in that
+            // module's place too, so a printing replacement prints once more than for a
+            // replaced root definition
+            let p = *rng.pick(&["P == PrintT(\"p\")", "P == 2"]);
+            let (z, inner, init, scope) = *rng.pick(&[
+                (
+                    true,
+                    "---- MODULE N ----\nEXTENDS Z\nUse == Foo\n====\nINSTANCE N\n",
+                    "Use",
+                    "",
+                ),
+                (true, "INSTANCE Z\n", "Foo", ""),
+                (true, "INSTANCE Z\n", "1", "[Z] "),
+                (true, "I == INSTANCE Z\n", "I!Foo", "[Z] "),
+                // a replaced root definition, which TLC computes nothing for at startup
+                (false, "Foo == 1\n", "Foo", ""),
+            ]);
+            let z = if z {
+                "---- MODULE Z ----\nFoo == 1\n====\n"
+            } else {
+                ""
+            };
+            (
+                startup_root(
+                    "EXTENDS TLC\n",
+                    &format!("{z}{inner}"),
+                    &format!("{p}\nInv == TRUE\n"),
+                    &format!("x = {init}"),
+                ),
+                vec![format!("Foo <- {scope}P")],
+            )
+        }
+        8 => {
+            features.insert("spec_replaced_conjunct");
+            // TLC reads a SPECIFICATION conjunct a `<-` replaced by a Java method as the
+            // method value, which cannot be a spec, and one replaced by a definition as that
+            // definition's body, never as the value startup gave the conjunct's own definition
+            let by = *rng.pick(&["Nat", "STRING", "TLCFP", "Bar", "BarS"]);
+            let scope = if rng.below(2) == 0 {
+                format!("[{MODULE}] ")
+            } else {
+                String::new()
+            };
+            let init = *rng.pick(&["(x \\in {})", "Init"]);
+            return TextSpec {
+                module: format!(
+                    "---- MODULE {MODULE} ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\n\
+                     Foo == FALSE\nBar == 1\nBarS == x = 0\nInit == x = 0\nNext == UNCHANGED x\n\
+                     Spec == {init} /\\ Foo /\\ [][Next]_x\n====\n"
+                ),
+                cfg: format!("SPECIFICATION Spec\nCONSTANT Foo <- {scope}{by}\n"),
+                features,
+            };
+        }
+        9 => {
+            features.insert("java_min_level");
+            // a use bound to TLCGet reads the checker's state, whatever the use's own name
+            let (init, next) = *rng.pick(&[
+                ("Foo(\"level\") = 1", "UNCHANGED x"),
+                ("x = 0 /\\ Foo(\"level\") = 1", "UNCHANGED x"),
+                ("x = 0", "Foo(\"level\") = 1 /\\ UNCHANGED x"),
+            ]);
+            return TextSpec {
+                module: format!(
+                    "---- MODULE {MODULE} ----\nEXTENDS Naturals, TLC\nVARIABLE x\nFoo(a) == 7\n\
+                     Inv == TRUE\nInit == {init}\nNext == {next}\n====\n"
+                ),
+                cfg: startup_cfg(&["Foo <- TLCGet".to_owned()]),
+                features,
+            };
+        }
+        10 => {
+            features.insert("scoped_java_alias");
+            // a scoped `<-` on a Java method's body leaves the method in TLC's root table,
+            // which another `<-` naming it reads
+            let mut constants = vec!["TLCFP <- [TLCExt] MyFP".to_owned()];
+            if rng.below(4) != 0 {
+                constants.push("Other <- TLCFP".to_owned());
+            }
+            let defs = "MyFP(a) == 999\nOther(a) == 0\n\
+                        Inv == x = 0 /\\ TLCFP(1) = 999 /\\ Other(1) # 999\n";
+            (
+                startup_root("EXTENDS Integers, TLCExt\n", "", defs, "x = 0"),
+                constants,
+            )
+        }
+        11 => {
+            features.insert("value_then_table");
+            // TLC's cfg reader adds a row to an earlier value of the same name and fails on it,
+            // while a value after every row wins
+            let mut constants = vec!["F = 7".to_owned(), "F(1) = 99".to_owned()];
+            if rng.below(2) == 0 {
+                constants.reverse();
+            }
+            let defs = "F(a) == 0\nInv == x = 7\n";
+            (startup_root("", "", defs, "x = F(1)"), constants)
+        }
+        13 => {
+            features.insert("java_root_field");
+            // TLC's table holds a loaded Java method by its bare name over the value the cfg
+            // gave that name, which a cfg field naming it finds, while a use reads the value
+            let (import, name, arity) = *rng.pick(&[
+                ("Bags", "EmptyBag", 0),
+                ("TLCExt", "Trace", 0),
+                ("TLCExt", "TLCFP", 1),
+            ]);
+            let conjunct = if arity == 0 { name } else { "TRUE" };
+            let valued = if rng.below(2) == 0 {
+                format!("CONSTANT {name} = TRUE\n")
+            } else {
+                String::new()
+            };
+            return value_field(rng, import, "", name, conjunct, &valued, features);
+        }
+        14 => {
+            features.insert("table_field");
+            // TLC holds an operator table as a value, which a cfg field naming it, directly
+            // or through a `<-`, finds in place of a definition
+            let scoped = format!("CONSTANT H <- [{MODULE}] F\n");
+            let (name, bind) = *rng.pick(&[
+                ("F", ""),
+                ("H", "CONSTANT H <- F\n"),
+                ("H", scoped.as_str()),
+            ]);
+            let conjunct = if name == "H" { "H" } else { "TRUE" };
+            let entries = format!("CONSTANT F(1) = 99\n{bind}");
+            return value_field(
+                rng,
+                "TLC",
+                "F(a) == 0\nH == TRUE\n",
+                name,
+                conjunct,
+                &entries,
+                features,
+            );
+        }
+        15 => {
+            features.insert("root_table_name");
+            // TLC's root table holds no theorem but holds TRUE and the method a trace module
+            // binds a root definition's name to
+            let field = *rng.pick(&["INVARIANT", "PROPERTY", "CONSTRAINT"]);
+            let (defs, name, replaced) = *rng.pick(&[
+                ("THEOREM Thm == TRUE\nInv == TRUE\n", "Thm", false),
+                ("Thm == TRUE\nInv == TRUE\n", "Thm", false),
+                ("Inv == TRUE\n", "TRUE", false),
+                ("Inv == TRUE\n", "Nat", true),
+                ("Head == TRUE\nInv == TRUE\n", "Head", false),
+            ]);
+            let constants = if replaced {
+                vec!["Nat <- TRUE".to_owned()]
+            } else {
+                Vec::new()
+            };
+            return TextSpec {
+                module: startup_root("EXTENDS Naturals\n", "", defs, "x = 0"),
+                cfg: format!("{}{field} {name}\n", startup_cfg(&constants)),
+                features,
+            };
+        }
+        16 => {
+            features.insert("init_fold");
+            // TLC's startup folds a constant-level definition to a value an INIT or NEXT cannot
+            // name, but leaves a bare numeral, a `<-` replacement's written definition, one
+            // whose computation fails and one a module-scoped binding sits on as written, and
+            // reads INIT and NEXT only once startup has printed
+            let (defs, init, next, entry) = *rng.pick(&[
+                ("D == FALSE\n", "D", "Next", ""),
+                ("D == {}\n", "D", "Next", ""),
+                ("U == 1\n", "U", "Next", ""),
+                ("CONSTANT K\nD == FALSE\n", "K", "Next", "K <- D"),
+                ("CONSTANT K\nD == x = 0\n", "K", "Next", "K <- D"),
+                ("D == FALSE\n", "D", "Next", "D = [M] TRUE"),
+                ("Good == TRUE\nD == FALSE\n", "D", "Next", "D <- [M] Good"),
+                ("N == FALSE\n", "Start", "N", "N = [M] TRUE"),
+                ("D == 1 \\div 0\n", "D", "Next", ""),
+                ("N == 1 \\div 0\n", "Start", "N", ""),
+                ("P == PrintT(\"p\")\nD == TRUE\n", "D", "Next", ""),
+            ]);
+            if entry.contains("[M]") || defs.contains("div") || defs.contains("Print") {
+                features.insert("init_after_startup");
+            }
+            let mut cfg = format!("INIT {init}\nNEXT {next}\nINVARIANT Inv\n");
+            if !entry.is_empty() {
+                let entry = entry.replace("[M]", &format!("[{MODULE}]"));
+                cfg.push_str(&format!("CONSTANT {entry}\n"));
+            }
+            return TextSpec {
+                module: format!(
+                    "---- MODULE {MODULE} ----\nEXTENDS Integers, TLC\nVARIABLE x\n{defs}\
+                     Start == x = 0\nInv == TRUE\nNext == UNCHANGED x\n====\n"
+                ),
+                cfg,
+                features,
+            };
+        }
+        17 => {
+            features.insert("spec_builtin_conjunct");
+            // TLC's occurrence lookup finds a variable, a built-in value or a Java method for
+            // a conjunct, none of which can be a spec
+            let conjunct = *rng.pick(&["x", "BOOLEAN", "STRING", "x = 0"]);
+            let init = *rng.pick(&["x \\in {}", "x = 0"]);
+            return TextSpec {
+                module: format!(
+                    "---- MODULE {MODULE} ----\nVARIABLE x\nInit == {init}\nNext == x' = x\n\
+                     Spec == Init /\\ {conjunct} /\\ [][Next]_x\n====\n"
+                ),
+                cfg: "SPECIFICATION Spec\n".to_owned(),
+                features,
+            };
+        }
+        18 => {
+            features.insert("table_arity");
+            // TLC takes a table of any arity and fails only where another number of arguments
+            // is applied, while a value replaces each application whole
+            let (inv, binding) = *rng.pick(&[
+                ("TRUE", "F(1, 2) = 3"),
+                ("F(1) = 3", "F(1, 2) = 3"),
+                ("F(1) = 3", "F(1) = 3"),
+                ("F(1)", "F = TRUE"),
+                ("F(1)", "F <- TRUE"),
+            ]);
+            let defs = format!("CONSTANT F(_)\nInv == {inv}\n");
+            (
+                startup_root("", "", &defs, "x = 0"),
+                vec![binding.to_owned()],
+            )
+        }
+        19 => {
+            features.insert("constraint_scoped_binding");
+            // TLC's processing of a CONSTRAINT or ACTION_CONSTRAINT stores it on the named
+            // definition in the place of a scoped binding on its body, which another
+            // reference then misses; an INVARIANT or VIEW leaves the binding
+            let field = *rng.pick(&["CONSTRAINT", "ACTION_CONSTRAINT", "INVARIANT", "VIEW"]);
+            let k = *rng.pick(&["x = 0 /\\ P", "x = 0"]);
+            // a `_POSSIBLE` naming the definition reads the binding as another reference does
+            let possible = if rng.below(2) == 0 {
+                features.insert("constraint_possible");
+                "_POSSIBLE P\n"
+            } else {
+                ""
+            };
+            return TextSpec {
+                module: format!(
+                    "---- MODULE {MODULE} ----\nEXTENDS Naturals\nVARIABLE x\nP == x = 0\n\
+                     K == {k}\nNext == x' = (x + 1) % 3\n====\n"
+                ),
+                cfg: format!(
+                    "INIT K\nNEXT Next\nCONSTANT P <- [{MODULE}] FALSE\n{field} P\n{possible}"
+                ),
+                features,
+            };
+        }
+        20 => {
+            features.insert("java_name_constant");
+            // a declared constant named like a Java method TLC loads, by its trace modules or
+            // a LOCAL INSTANCE, takes its cfg value where the spec reads it, while a cfg field
+            // naming it reads the method in TLC's root table
+            let (decl, init, entry) = *rng.pick(&[
+                ("Head", "x = Head", "Head = 0"),
+                ("Head(_)", "x = Head(1)", "Head(1) = 0"),
+                ("Len", "x = Len", "Len = 0"),
+                ("Nat", "x \\in Nat", "Nat = {0}"),
+                ("Print", "x = Print", "Print = 0"),
+            ]);
+            let z = *rng.pick(&[
+                "",
+                "---- MODULE Z ----\nLOCAL INSTANCE Sequences\n====\nINSTANCE Z\n",
+            ]);
+            let inv = if decl == "Head" && rng.below(2) == 0 {
+                "Inv == Head = Head\n"
+            } else {
+                "Inv == x = 0\n"
+            };
+            let defs = format!("CONSTANT {decl}\n{inv}");
+            let module = startup_root("", z, &defs, init);
+            if inv.contains("Head = Head") {
+                // the root table's Head is the method, not the cfg's value
+                return TextSpec {
+                    module,
+                    cfg: "INIT Init\nNEXT Next\nINVARIANT Head\nCONSTANT Head = TRUE\n".to_owned(),
+                    features,
+                };
+            }
+            (module, vec![entry.to_owned()])
+        }
+        _ => {
+            features.insert("java_name_variable");
+            // TLC reads its table's Java method where the spec names a variable of that name
+            let (import, name, use_) = *rng.pick(&[
+                ("Naturals", "Nat", "0 \\in Nat"),
+                ("Sequences", "Len", "Len(<<1>>) = 1"),
+            ]);
+            let z = format!(
+                "---- MODULE Z ----\nLOCAL INSTANCE {import}\nInZ == {use_}\n====\nINSTANCE Z\n\
+                 VARIABLE {name}\n"
+            );
+            (
+                startup_root("", &z, "Inv == InZ\n", &format!("x = 0 /\\ {name} = {{}}")),
+                Vec::new(),
+            )
+        }
+    };
+    TextSpec {
+        module,
+        cfg: startup_cfg(&constants),
+        features,
+    }
+}
+
+/// A cfg field, or a conjunct of the SPECIFICATION, naming `name`, which the cfg's `entries`
+/// leave TLC's table holding as a value, in a spec importing `import` with `defs`, whose
+/// SPECIFICATION conjoins `conjunct`
+fn value_field(
+    rng: &mut Rng,
+    import: &str,
+    defs: &str,
+    name: &str,
+    conjunct: &str,
+    entries: &str,
+    features: BTreeSet<&'static str>,
+) -> TextSpec {
+    let init = *rng.pick(&["x = 0", "x \\in {}"]);
+    let field = *rng.pick(&[
+        "INVARIANT",
+        "PROPERTY",
+        "CONSTRAINT",
+        "ACTION_CONSTRAINT",
+        "INIT",
+        "NEXT",
+        "VIEW",
+        "_POSSIBLE",
+        "ALIAS",
+        "POSTCONDITION",
+        "SYMMETRY",
+        "SPECIFICATION",
+    ]);
+    let fields = match field {
+        "SPECIFICATION" if conjunct == name => "SPECIFICATION Spec\n".to_owned(),
+        "SPECIFICATION" => format!("SPECIFICATION {name}\n"),
+        "INIT" => format!("INIT {name}\nNEXT Next\n"),
+        "NEXT" => format!("INIT Init\nNEXT {name}\n"),
+        "ALIAS" => format!("INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS {name}\n"),
+        _ => format!("INIT Init\nNEXT Next\n{field} {name}\n"),
+    };
+    TextSpec {
+        module: format!(
+            "---- MODULE {MODULE} ----\nEXTENDS Naturals, {import}\nVARIABLE x\n{defs}\
+             Init == {init}\nNext == UNCHANGED x\nInv == x = 1\n\
+             Spec == Init /\\ {conjunct} /\\ [][Next]_x\n====\n"
+        ),
+        cfg: format!("{fields}{entries}"),
+        features,
+    }
+}
+
 /// A source wrapper and a Java fallback both have to see their configured helpers
 fn module_overrides_spec(rng: &mut Rng) -> TextSpec {
+    match rng.below(4) {
+        0 => return nested_overrides(rng),
+        1 => return startup_overrides(rng),
+        2 => return binding_classes(rng),
+        _ => {}
+    }
     let k = rng.range(1, 30);
     let arg = rng.range(1, 30);
     let op = if rng.below(2) == 0 { "+" } else { "*" };
@@ -3861,22 +4707,66 @@ Prop == {prop}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use warpspec_syntax::cfg::{self, Constant};
+    use warpspec_syntax::{Library, check_file};
 
-    /// The names a module defines or declares
-    fn defined(module: &str) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        for line in module.lines() {
-            if let Some(rest) = line
-                .strip_prefix("CONSTANTS ")
-                .or_else(|| line.strip_prefix("VARIABLES "))
+    /// The names the case's cfg reads that SANY's resolved scope of the root module does not
+    /// hold: each field's operator, each replacement's definition other than a built-in
+    /// constant and, with `values`, each unscoped value's declaration. A case SANY rejects
+    /// fails here
+    fn unresolved_cfg_names(c: &TextSpec, library: &Library, values: bool) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{MODULE}.tla"));
+        std::fs::write(&path, &c.module).unwrap();
+        let checked = check_file(&path, library);
+        assert!(
+            checked.accepted(),
+            "SANY rejects\n{}\n{:?}",
+            c.module,
+            checked.errors()
+        );
+        let spec = checked.spec().expect("an accepted spec resolves");
+        let root = spec.root();
+        let cfg = cfg::parse(&format!("{MODULE}.cfg"), &c.cfg).expect("the cfg parses");
+        let fields = [
+            &cfg.specification,
+            &cfg.init,
+            &cfg.next,
+            &cfg.symmetry,
+            &cfg.view,
+            &cfg.alias,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(&cfg.invariants)
+        .chain(&cfg.properties)
+        .chain(&cfg.constraints)
+        .chain(&cfg.action_constraints)
+        .chain(&cfg.postconditions)
+        .chain(&cfg.possible);
+        let constants = cfg.constants.iter().filter_map(|k| match k {
+            // a built-in constant names no symbol of the root's scope
+            Constant::Replace { by, .. }
+                if matches!(by.as_str(), "STRING" | "BOOLEAN" | "TRUE" | "FALSE") =>
             {
-                out.extend(rest.split(',').map(|n| n.trim().to_string()));
-            } else if let Some((head, _)) = line.split_once(" ==") {
-                let name = head.split('(').next().unwrap_or(head).trim();
-                out.insert(name.to_string());
+                None
             }
-        }
-        out
+            Constant::Replace { by, .. } => Some(by),
+            Constant::Value {
+                name, module: None, ..
+            }
+            | Constant::Point {
+                name, module: None, ..
+            } if values => Some(name),
+            Constant::Value { .. } | Constant::Point { .. } => None,
+        });
+        fields
+            // TLC's root table holds its built-in constants, which a cfg field may name
+            .filter(|n| !matches!(n.as_str(), "STRING" | "BOOLEAN" | "TRUE" | "FALSE"))
+            .chain(constants)
+            .filter(|n| root.symbol(n.as_str()).is_none())
+            .map(|n| n.as_str().to_owned())
+            .collect()
     }
 
     #[test]
@@ -3901,6 +4791,12 @@ mod tests {
 
     #[test]
     fn every_cfg_name_is_defined_in_its_module() {
+        let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/modules");
+        let library = Library::new(vec![
+            modules.join("CommunityModules"),
+            modules.join("tlapm"),
+            modules.join("tla2tools"),
+        ]);
         for t in Template::ADVERSARIAL
             .into_iter()
             .chain([Template::Community])
@@ -3913,44 +4809,16 @@ mod tests {
                     c.module
                 );
                 assert!(c.module.ends_with("====\n"), "{}", c.module);
-                let names = defined(&c.module);
-                for line in c.cfg.lines() {
-                    let (key, rest) = line.split_once(' ').expect("a cfg line has a value");
-                    let used: Vec<&str> = match key {
-                        "INVARIANT" | "CONSTRAINT" | "ACTION_CONSTRAINT" | "SYMMETRY" | "VIEW"
-                        | "POSTCONDITION" | "_POSSIBLE" | "ALIAS" | "INIT" | "NEXT"
-                        | "SPECIFICATION" | "PROPERTY" => {
-                            vec![rest]
-                        }
-                        // a substitution needs both its constant and its operator
-                        "CONSTANTS" if rest.contains(" <- ") => rest.split(" <- ").collect(),
-                        // `name = name` pairs: each model value is a declared constant, and a
-                        // constant may also take a boolean
-                        "CONSTANTS" => rest
-                            .split(" = ")
-                            .flat_map(|s| s.split(' '))
-                            .filter(|n| !matches!(*n, "TRUE" | "FALSE"))
-                            .collect(),
-                        "CONSTANT" if t == Template::ModuleOverrides => {
-                            match rest.split_once(" <- ") {
-                                Some(("RandomSetOfSubsets" | "SubSeqs", helper)) => vec![helper],
-                                _ if rest.starts_with("factorial = [Combinatorics] ") => vec![],
-                                _ => panic!("unexpected override {rest}"),
-                            }
-                        }
-                        "CHECK_DEADLOCK" => vec![],
-                        other => panic!("{}: unexpected cfg key {other}", t.label()),
-                    };
-                    for n in used {
-                        assert!(
-                            names.contains(n),
-                            "{} seed {seed}: {n} is not defined\n{}\n{}",
-                            t.label(),
-                            c.module,
-                            c.cfg
-                        );
-                    }
-                }
+                // the module override cases give values to names the root may lack on purpose
+                let values = t != Template::ModuleOverrides;
+                let missing = unresolved_cfg_names(&c, &library, values);
+                assert!(
+                    missing.is_empty(),
+                    "{} seed {seed}: {missing:?} undefined\n{}\n{}",
+                    t.label(),
+                    c.module,
+                    c.cfg
+                );
             }
         }
     }
@@ -3962,6 +4830,7 @@ mod tests {
             // the multiplicity cases pick one of many held or shared unions only one time in 8
             let seeds = match t {
                 Template::Override => 8192,
+                Template::ModuleOverrides => 2000,
                 Template::Temporal | Template::Multiplicity => 2048,
                 _ => 200,
             };
@@ -3975,7 +4844,59 @@ mod tests {
                 "scoped_function",
                 "callback_fallback",
                 "configured_draw",
-                "instance_operator"
+                "instance_operator",
+                "nested_module",
+                "inherited_extends",
+                "inherited_instance",
+                "formal_parameter",
+                "instance_parameter",
+                "implicit_substitution",
+                "explicit_substitution",
+                "shared_import",
+                "local_import",
+                "missing_root",
+                "visible_root",
+                "negative_membership",
+                "positive_membership",
+                "infix_symbol",
+                "scoped_symbol",
+                "unscoped_symbol",
+                "prefix_symbol",
+                "user_symbol",
+                "renamed_local",
+                "equal_bodies",
+                "java_helper",
+                "inherited_helper",
+                "independent_helper",
+                "inner_scope",
+                "direct_invocation",
+                "exact_spelling",
+                "named_symbol",
+                "java_arity",
+                "chained_arity",
+                "definition_table",
+                "cfg_method_value",
+                "replaced_outside_root",
+                "java_name_variable",
+                "spec_replaced_conjunct",
+                "java_root_field",
+                "table_field",
+                "java_min_level",
+                "scoped_java_alias",
+                "value_then_table",
+                "invariant_level",
+                "invariant_deferral",
+                "invariant_no_state",
+                "conflicting_folds",
+                "first_table_row",
+                "root_table_name",
+                "init_fold",
+                "spec_builtin_conjunct",
+                "table_arity",
+                "constraint_scoped_binding",
+                "init_after_startup",
+                "constraint_possible",
+                "java_name_constant",
             ])
         );
         let o = features(Template::Override);

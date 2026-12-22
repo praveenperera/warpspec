@@ -8,13 +8,11 @@
 //! looks up: the first entry for the arguments gives the value, and a call with arguments no
 //! entry names is an error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
 
 use warpspec_syntax::cfg::{self as syntax, Config, Constant, Name};
-use warpspec_syntax::lower::{Ast, Def, Module};
 
 pub use warpspec_syntax::cfg::Value;
 
@@ -27,6 +25,9 @@ pub enum CfgError {
     TooBig(String),
     /// A valid TLC `.cfg` construct that the lowering consumer does not support.
     Unsupported(String),
+    /// A row `F(a) = v` after a value `F = v` of the same name, where TLC's cfg reader stops
+    /// on a ClassCastException (exit 255) that no engine reproduces
+    TableRowAfterValue { name: String },
 }
 
 impl fmt::Display for CfgError {
@@ -34,6 +35,10 @@ impl fmt::Display for CfgError {
         match self {
             CfgError::Config(m) | CfgError::Unsupported(m) => f.write_str(m),
             CfgError::TooBig(n) => write!(f, "numeral {n} is outside TLC's 32-bit integers"),
+            CfgError::TableRowAfterValue { name } => write!(
+                f,
+                "CONSTANT {name}(..) = v after CONSTANT {name} = v, where TLC stops reading the cfg on a ClassCastException"
+            ),
         }
     }
 }
@@ -45,7 +50,16 @@ impl std::error::Error for CfgError {}
 pub struct ScopedValue {
     pub module: String,
     pub name: String,
-    pub value: Value,
+    pub value: ScopedAssignment,
+}
+
+/// The value installed on a module body
+#[derive(Debug, Clone)]
+pub enum ScopedAssignment {
+    /// One value for all uses
+    Scalar(Value),
+    /// One row per argument tuple
+    Table(Table),
 }
 
 /// The entries `F(a, b) = v` for one operator constant `F`, in order.
@@ -56,6 +70,29 @@ pub struct Table {
     pub arity: usize,
     /// Each entry's arguments and value.
     pub rows: Vec<(Vec<Value>, Value)>,
+}
+
+impl Table {
+    fn first(name: &Name, args: &[Value], value: &Value) -> Self {
+        Self {
+            name: name.as_str().to_owned(),
+            arity: args.len(),
+            rows: vec![(args.to_vec(), value.clone())],
+        }
+    }
+
+    fn append(&mut self, args: &[Value], value: &Value) -> Result<(), CfgError> {
+        if self.arity != args.len() {
+            return Err(CfgError::Config(format!(
+                "the cfg gives the operator {} {} and {} arguments",
+                self.name,
+                self.arity,
+                args.len()
+            )));
+        }
+        self.rows.push((args.to_vec(), value.clone()));
+        Ok(())
+    }
 }
 
 /// The cfg's sections normalized with TLC's last-entry-wins table rules, keeping scoped
@@ -145,8 +182,11 @@ pub struct Cfg {
 /// Whether `n` is a plain identifier, not a qualified name `I!D`, an operator symbol such as
 /// `++`, or a number.
 pub fn plain(n: &Name) -> bool {
-    n.as_str().chars().all(|c| c.is_alphanumeric() || c == '_')
-        && n.as_str().chars().any(|c| c.is_alphabetic())
+    identifier(n.as_str())
+}
+
+fn identifier(s: &str) -> bool {
+    s.chars().all(|c| c.is_alphanumeric() || c == '_') && s.chars().any(|c| c.is_alphabetic())
 }
 
 /// A cfg as TLC reads it before parsing the spec, its entries not yet checked against what
@@ -186,34 +226,36 @@ impl ParsedCfg {
     }
 }
 
-/// The unscoped `F(a, b) = v` entries, grouped by `F`.
+/// The unscoped `F(a, b) = v` entries, grouped by `F`. TLC's cfg reader adds a row to the
+/// value an earlier `F = v` gave `F` and fails on that value, which is no table, so a row
+/// after such a value is refused
 pub fn tables(c: &Config) -> Result<Vec<Table>, CfgError> {
     let mut tables: Vec<Table> = Vec::new();
+    let mut valued: HashSet<&str> = HashSet::new();
     for entry in &c.constants {
-        let Constant::Point {
-            name,
-            args,
-            module: None,
-            value,
-        } = entry
-        else {
-            continue;
-        };
-        let row = (args.clone(), value.clone());
-        match tables.iter_mut().find(|t| t.name == name.as_str()) {
-            Some(t) if t.arity != args.len() => {
-                return Err(CfgError::Config(format!(
-                    "the cfg gives the operator {name} {} and {} arguments",
-                    t.arity,
-                    args.len()
-                )));
+        let (name, args, value) = match entry {
+            Constant::Value {
+                name, module: None, ..
+            } => {
+                valued.insert(name.as_str());
+                continue;
             }
-            Some(t) => t.rows.push(row),
-            None => tables.push(Table {
+            Constant::Point {
+                name,
+                args,
+                module: None,
+                value,
+            } => (name, args, value),
+            Constant::Value { .. } | Constant::Point { .. } | Constant::Replace { .. } => continue,
+        };
+        if valued.contains(name.as_str()) {
+            return Err(CfgError::TableRowAfterValue {
                 name: name.as_str().to_string(),
-                arity: args.len(),
-                rows: vec![row],
-            }),
+            });
+        }
+        match tables.iter_mut().find(|t| t.name == name.as_str()) {
+            Some(t) => t.append(args, value)?,
+            None => tables.push(Table::first(name, args, value)),
         }
     }
     Ok(tables)
@@ -240,21 +282,9 @@ pub fn from_config(c: Config) -> Result<Cfg, CfgError> {
 }
 
 fn from_config_with_tables(c: Config, tbls: Vec<Table>) -> Result<Cfg, CfgError> {
-    if let Some(n) = &c.periodic {
-        return Err(CfgError::Unsupported(format!(
-            "_PERIODIC {n} is not supported"
-        )));
-    }
     for entry in &c.constants {
         let name = entry.name();
         match entry {
-            Constant::Point {
-                module: Some(m), ..
-            } => {
-                return Err(CfgError::Unsupported(format!(
-                    "CONSTANT {name}(..) = [{m}] v: a value of module {m}'s operator at given arguments is not supported"
-                )));
-            }
             Constant::Replace { by, .. } if !plain(by) && !by.is_operator_symbol() => {
                 return Err(CfgError::Unsupported(format!(
                     "CONSTANT {name} <- {by}: a replacement by {by}, which is not a plain name, is not supported"
@@ -263,7 +293,12 @@ fn from_config_with_tables(c: Config, tbls: Vec<Table>) -> Result<Cfg, CfgError>
             // `++ <- Plus`, `++ <- **` and `++ <-[M] Plus` replace the definition of the
             // operator `++`, which the lowered modules name by its symbol
             Constant::Replace { .. } if name.is_operator_symbol() => {}
-            _ if !plain(name) => {
+            // `\oplus = [M] v` sets the body of `M`'s `\oplus` with no check of the name,
+            // so a synonym such as `(+)` sets nothing
+            Constant::Value {
+                module: Some(_), ..
+            } if name.is_operator_symbol() => {}
+            _ if !name.as_str().split('!').all(identifier) => {
                 return Err(CfgError::Unsupported(format!(
                     "CONSTANT {name}: an entry for {name}, which is not a plain name, is not supported"
                 )));
@@ -273,6 +308,45 @@ fn from_config_with_tables(c: Config, tbls: Vec<Table>) -> Result<Cfg, CfgError>
     }
     let s = |n: &Name| n.as_str().to_string();
     let names = |v: &[Name]| v.iter().map(s).collect::<Vec<_>>();
+    let mut scoped_values: Vec<ScopedValue> = Vec::new();
+    for entry in &c.constants {
+        let (module, name, value) = match entry {
+            Constant::Value {
+                module: Some(m),
+                name,
+                value,
+            } => (s(m), s(name), ScopedAssignment::Scalar(value.clone())),
+            Constant::Point {
+                module: Some(m),
+                name,
+                args,
+                value,
+            } => {
+                if let Some(old) = scoped_values
+                    .iter_mut()
+                    .find(|v| v.module == m.as_str() && v.name == name.as_str())
+                {
+                    let ScopedAssignment::Table(table) = &mut old.value else {
+                        return Err(CfgError::TableRowAfterValue { name: s(name) });
+                    };
+                    table.append(args, value)?;
+                    continue;
+                }
+                (
+                    s(m),
+                    s(name),
+                    ScopedAssignment::Table(Table::first(name, args, value)),
+                )
+            }
+            _ => continue,
+        };
+        scoped_values.retain(|v| v.name != name || v.module != module);
+        scoped_values.push(ScopedValue {
+            module,
+            name,
+            value,
+        });
+    }
     Ok(Cfg {
         base: CfgBase {
             spec: c.specification.as_ref().map(s),
@@ -301,116 +375,8 @@ fn from_config_with_tables(c: Config, tbls: Vec<Table>) -> Result<Cfg, CfgError>
             rl_reward: c.rl_reward.as_ref().map(s),
             check_deadlock: c.check_deadlock(),
         },
-        scoped_values: last_by(
-            c.scoped_values().map(|(m, x, v)| ScopedValue {
-                module: s(m),
-                name: s(x),
-                value: v.clone(),
-            }),
-            |v| (v.module.clone(), v.name.clone()),
-        ),
+        scoped_values,
     })
-}
-
-/// The name the definition `X` of module `M` reads its cfg value under; no TLA+ name holds `[`.
-pub fn value_name(module: &str, name: &str) -> String {
-    format!("[{module}]{name}")
-}
-
-/// The prefix of [`def_value_name`], which no TLA+ name holds
-const DEF_VALUE: &str = "[=]";
-
-/// The name of the constant holding the value the cfg gives the definition `name`.
-pub fn def_value_name(name: &str) -> String {
-    format!("{DEF_VALUE}{name}")
-}
-
-/// Whether `n` names the constant holding the value the cfg gives a definition, which the
-/// definition's body then reads in place of the body the module wrote
-pub fn is_def_value_name(n: &str) -> bool {
-    n.starts_with(DEF_VALUE)
-}
-
-/// The name of the constant that holds the table of the operator `name`, as a function from
-/// the tuple of its arguments.
-pub fn table_name(name: &str) -> String {
-    format!("[cfg]{name}")
-}
-
-/// Defines `[cfg]F(p1, ..., pn) == [cfg]F[<<p1, ..., pn>>]` beside the declaration of the
-/// operator constant `F`, and gives its name, which replaces `F`. TLC refuses a table for a
-/// name the spec does not declare, and one whose arity is not the declared one.
-pub fn install_table(modules: &mut [Module], t: &Table) -> Result<String, CfgError> {
-    let Some(md) = modules.iter_mut().find(|m| m.constants.contains(&t.name)) else {
-        let defined = modules
-            .iter()
-            .any(|m| m.defs.iter().any(|d| d.name == t.name));
-        return Err(if defined {
-            CfgError::Unsupported(format!(
-                "CONSTANT {}(..) = v: a value of the definition {} at given arguments is not supported",
-                t.name, t.name
-            ))
-        } else {
-            CfgError::Config(format!(
-                "the cfg gives a value of {} at given arguments, but the spec declares no constant {}",
-                t.name, t.name
-            ))
-        });
-    };
-    let declared = md.constant_arity.get(&t.name).copied().unwrap_or(0);
-    if declared != t.arity {
-        return Err(CfgError::Config(format!(
-            "the cfg gives the operator {} {} arguments, but the spec declares it with {declared}",
-            t.name, t.arity
-        )));
-    }
-    let name = table_name(&t.name);
-    let params: Vec<String> = (1..=t.arity).map(|i| format!("p{i}")).collect();
-    let args = params.iter().cloned().map(Ast::Ident).collect();
-    md.defs.push(Arc::new(Def {
-        name: format!("{name}()"),
-        op_arity: vec![0; t.arity],
-        params,
-        body: Ast::App(Box::new(Ast::Ident(name.clone())), vec![Ast::Tuple(args)]),
-        in_recursive: false,
-        origin: None,
-        instance: Default::default(),
-    }));
-    Ok(format!("{name}()"))
-}
-
-/// The definition `x <- y` names when `y` is one of TLA+'s built-in constant operators, which
-/// TLC takes on the right of a substitution as it takes a definition: `[cfg]y == y`, beside
-/// the declaration or definition of `x`, else in the root module, and its name. `None` when
-/// `y` is no such operator or is already defined by a module.
-pub fn install_builtin_subst(modules: &mut [Module], x: &str, y: &str) -> Option<String> {
-    let body = match y {
-        "TRUE" => Ast::Bool(true),
-        "FALSE" => Ast::Bool(false),
-        "BOOLEAN" | "STRING" => Ast::Ident(y.to_string()),
-        _ => return None,
-    };
-    if modules.iter().any(|m| m.defs.iter().any(|d| d.name == y)) {
-        return None;
-    }
-    let at = modules
-        .iter()
-        .position(|m| m.constants.iter().any(|c| c == x) || m.defs.iter().any(|d| d.name == x))
-        .or(modules.len().checked_sub(1))?;
-    let md = &mut modules[at];
-    let name = table_name(y);
-    if !md.defs.iter().any(|d| d.name == name) {
-        md.defs.push(Arc::new(Def {
-            name: name.clone(),
-            op_arity: vec![],
-            params: vec![],
-            body,
-            in_recursive: false,
-            origin: None,
-            instance: Default::default(),
-        }));
-    }
-    Some(name)
 }
 
 /// The strings and model values of a parsed [`Config`], in the order TLC interns them before
@@ -452,10 +418,17 @@ pub fn cfg_models(cfg: &CfgBase, scoped: &[ScopedValue]) -> BTreeSet<String> {
     for (_, v) in &cfg.constants {
         walk(v, &mut out);
     }
-    for s in scoped {
-        walk(&s.value, &mut out);
-    }
-    for t in &cfg.tables {
+    let tables = scoped
+        .iter()
+        .filter_map(|s| match &s.value {
+            ScopedAssignment::Scalar(v) => {
+                walk(v, &mut out);
+                None
+            }
+            ScopedAssignment::Table(t) => Some(t),
+        })
+        .collect::<Vec<_>>();
+    for t in cfg.tables.iter().chain(tables) {
         for (args, v) in &t.rows {
             for a in args {
                 walk(a, &mut out);
@@ -498,5 +471,34 @@ mod tests {
         assert_eq!(cfg.base.tables[0].name, "F");
         assert_eq!(cfg.base.tables[0].arity, 1);
         assert_eq!(cfg.base.tables[0].rows.len(), 2);
+    }
+
+    /// TLC's cfg reader fails on a row for `F` after `F = v` (exit 255, ClassCastException),
+    /// and lets the value win where it follows every row
+    #[test]
+    fn a_table_row_after_a_scalar_value_of_the_same_name_is_refused() {
+        let refusal = Err(CfgError::TableRowAfterValue {
+            name: "F".to_string(),
+        });
+        for text in [
+            "CONSTANTS\n  F = 7\n  F(1) = 99\nINIT Init\n",
+            "CONSTANTS\n  F(1) = 99\n  F = 7\n  F(2) = 5\nINIT Init\n",
+        ] {
+            let parsed = syntax::parse("Main.cfg", text).unwrap();
+            assert_eq!(from_config(parsed).map(|_| ()), refusal, "{text}");
+        }
+        let parsed =
+            syntax::parse("Main.cfg", "CONSTANTS\n  F(1) = 99\n  F = 7\nINIT Init\n").unwrap();
+        let cfg = from_config(parsed).unwrap();
+        assert_eq!(cfg.base.constants, vec![("F".to_string(), Value::Int(7))]);
+        assert_eq!(cfg.base.tables.len(), 1);
+        assert_eq!(cfg.base.tables[0].rows.len(), 1);
+        // a scoped value names the body of another module's definition, apart from the table
+        let parsed = syntax::parse(
+            "Main.cfg",
+            "CONSTANTS\n  F = [M] 7\n  F(1) = 99\nINIT Init\n",
+        )
+        .unwrap();
+        assert_eq!(from_config(parsed).unwrap().base.tables.len(), 1);
     }
 }

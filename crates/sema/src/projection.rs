@@ -20,16 +20,9 @@ enum ViewRead {
 pub struct ViewProjection {
     reads: Vec<ViewRead>,
     uses_ctx: bool,
-    state_level: bool,
 }
 
 impl ViewProjection {
-    /// Whether the VIEW reads what the search keeps besides the state, so TLC gives it state
-    /// level whatever variables it names
-    pub fn reads_search_state(&self) -> bool {
-        self.state_level
-    }
-
     /// Whether the VIEW gives an orbit one value whichever of its images it reads, where
     /// `moved` marks the variables some permutation may change
     pub fn order_independent(&self, moved: &[bool]) -> bool {
@@ -105,16 +98,15 @@ impl ViewProjection {
                     }
                 }
                 Primed(_) | Prime(_) | Unchanged(_) | Enabled(_) => out.uses_ctx = true,
-                Builtin(bi, _) => match bi {
-                    BuiltinId::TlcGet | BuiltinId::TlcSet | BuiltinId::Java(JavaNative::Trace) => {
-                        out.uses_ctx = true;
-                        out.state_level = true;
-                    }
-                    _ if bi.impure() || matches!(bi, BuiltinId::Java(JavaNative::TlcFp)) => {
-                        out.uses_ctx = true;
-                    }
-                    _ => {}
-                },
+                Builtin(bi, _) => {
+                    out.uses_ctx |= bi.impure()
+                        || matches!(
+                            bi,
+                            BuiltinId::TlcGet
+                                | BuiltinId::TlcSet
+                                | BuiltinId::Java(JavaNative::Trace | JavaNative::TlcFp)
+                        );
+                }
                 Lit(..) | Const(..) | EvalError(..) | Unsupported(..) | Local(..) | Fresh(..)
                 | CallLocal(..) | Lambda(..) | And(..) | Or(..) | Not(..) | Implies(..)
                 | Equiv(..) | Eq(..) | Neq(..) | In(..) | NotIn(..) | If(..) | Case(..)

@@ -577,6 +577,18 @@ fn execute(
         Err(error) => match lower_decline(error)? {
             // no state exists for a runner; let the original Init walk report its exact fault
             DeclineReason::InitialEvaluation => {
+                let stop_past_init = if plan.storage.checkpoint.active() {
+                    Some("checkpoint recovery requires a compiled CPU search".to_string())
+                } else {
+                    plan.interpreter(None)
+                        .err()
+                        .map(|stop| stop.message().into_owned())
+                };
+                if let Some(why) = stop_past_init {
+                    let (run, exit) = ready.initial_only(why)?;
+                    output.start(Path::Interpreter);
+                    return Ok(report::Completion::finished(run.finish(exit)?));
+                }
                 return interpret(ready, plan, None, output);
             }
             DeclineReason::Encoding { name, limit } => {
@@ -594,8 +606,12 @@ fn execute(
             DeclineReason::ResourceLimit { stop, .. } if !policy.permits_fallback() => {
                 return Err(Stop::Limit(stop.to_string()));
             }
-            d @ DeclineReason::UnsupportedEffect { .. } if !policy.permits_fallback() => {
-                let (run, exit) = ready.initial_before_refusal(d.to_string())?;
+            d @ (DeclineReason::UnsupportedEffect { .. }
+            | DeclineReason::UnsupportedFeature { .. })
+                if (!policy.permits_fallback() || plan.interpreter(None).is_err())
+                    && ready.checks_initial_registers() =>
+            {
+                let (run, exit) = ready.initial_only(d.to_string())?;
                 output.start(Path::Interpreter);
                 return Ok(report::Completion::finished(run.finish(exit)?));
             }

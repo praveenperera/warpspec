@@ -16,9 +16,7 @@ use warpspec_sema::actions::{
     ActionHost, Body, CallThrew, Callee, HostAction, HostError, Lookup, Overridden, Refusal,
     SplitError, Step, Stop, Thrown, Written, split,
 };
-use warpspec_sema::binding::{
-    BindingPlan, OverrideEntry, OverrideKind, ResolvedOverride, SanyTables, SpecProcessor,
-};
+use warpspec_sema::binding::{InitialBindings, LoadedModules, LookupSite, SpecProcessor};
 use warpspec_sema::cfg::{Value as CfgValue, from_config};
 use warpspec_sema::scopes::{Node, Scopes, SymKind};
 use warpspec_sema::shadow::is_standard_module;
@@ -33,7 +31,7 @@ struct Spec {
     user: HashMap<String, Result<Module, String>>,
     std: HashMap<String, (Module, bool)>,
     cfg: warpspec_sema::cfg::Cfg,
-    sany: SanyTables,
+    sany: LoadedModules,
 }
 
 fn load(root: &str, extra: &[(&'static str, &'static str)], cfg: &str) -> Spec {
@@ -49,9 +47,10 @@ fn load(root: &str, extra: &[(&'static str, &'static str)], cfg: &str) -> Spec {
         .iter()
         .fold(Library::default(), |l, &(n, s)| l.with_module(n, s));
     let checked = check_file(&path, &lib);
+    let loaded = warpspec_syntax::tlc_loaded_modules(&path, &lib, false);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(checked.accepted(), "{:?}", checked.errors());
-    let sany = SanyTables::of(&checked.spec().unwrap());
+    let sany = LoadedModules::of(&checked.spec().unwrap(), &loaded.unwrap()).unwrap();
     let user = checked
         .sources()
         .iter()
@@ -188,7 +187,7 @@ enum Global<'a> {
 struct Host<'a> {
     spec: &'a Spec,
     scopes: &'a Scopes<'a>,
-    plan: &'a BindingPlan,
+    plan: &'a InitialBindings,
     /// The constant definitions TLC computes at startup, which the split never unfolds
     held: HashSet<&'static str>,
     /// How many arguments the split evaluated
@@ -227,20 +226,15 @@ impl<'a> Host<'a> {
     }
 
     fn global(&self, m: &'a str, n: &'a str) -> Option<Global<'a>> {
-        let resolved = self.plan.resolve(self.scopes, m, n);
-        let over = Overridden::of(&resolved, |y| {
+        let resolved = self
+            .plan
+            .lookup(LookupSite::Occurrence { module: m, name: n });
+        // a `<-` of a valued name binds the value, so only a written definition reaches here
+        let over = Overridden::of(resolved, |w| {
+            let y = self.plan.written().get(w).name();
             let sym = self.scopes.resolve_symbol(self.root(), y)?;
-            (sym.kind == SymKind::Definition
-                && !sym.standard
-                && !self.held.contains(y)
-                && !matches!(
-                    self.plan.resolve(self.scopes, self.root(), y),
-                    ResolvedOverride::Cfg(OverrideEntry {
-                        kind: OverrideKind::Value(_),
-                        ..
-                    })
-                ))
-            .then(|| keep(y))
+            (sym.kind == SymKind::Definition && !sym.standard && !self.held.contains(y))
+                .then(|| keep(y))
         });
         if let Overridden::Replaced(y) = over {
             let target = self.scopes.resolve_symbol(self.root(), y)?;
@@ -408,8 +402,8 @@ impl<'a> Host<'a> {
         let most = |xs: Vec<Level>| xs.into_iter().max().unwrap_or(Level::Constant);
         match a {
             Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) => Level::Action,
-            Ast::Temporal("ENABLED", _) => Level::State,
-            Ast::Temporal("<<>>_", _) => Level::Action,
+            Ast::Temporal("ENABLED", _, _) => Level::State,
+            Ast::Temporal("<<>>_", _, _) => Level::Action,
             Ast::Temporal(..) => Level::Temporal,
             Ast::Ident(n) | Ast::Apply(n, _) => {
                 let args: &'a [Ast] = match a {
@@ -674,7 +668,7 @@ fn run_seed(
     let spec = load(root, extra, &format!("INIT Init\nNEXT Next\n{cfg}"));
     let scopes = Scopes::new(&spec.user, &spec.std, "Root");
     let plan =
-        SpecProcessor::plan(&scopes, &spec.sany, &spec.cfg.base, &spec.cfg.scoped_values).unwrap();
+        SpecProcessor::plan(spec.sany.clone(), &spec.cfg.base, &spec.cfg.scoped_values).unwrap();
     let mut host = Host {
         spec: &spec,
         scopes: &scopes,
@@ -1120,29 +1114,43 @@ fn an_unexpanded_let_instance_is_refused() {
 
 #[test]
 fn override_resolution_maps_onto_lookup() {
-    let entry = |kind| {
-        ResolvedOverride::Cfg(OverrideEntry {
-            module: None,
-            name: "X".into(),
-            kind,
+    let root = "---- MODULE Root ----\nEXTENDS Sequences\nVARIABLE x\nX == 1\nY == 2\nV == 3\n\
+                T(a) == a\nInit == x = 0\nNext == x' = x\n====\n";
+    let spec = load(
+        root,
+        &[],
+        "INIT Init\nNEXT Next\nCONSTANTS\nX <- Y\nV = 1\nT(1) = 2\n",
+    );
+    let plan = SpecProcessor::plan(spec.sany, &spec.cfg.base, &spec.cfg.scoped_values).unwrap();
+    let at = |name| {
+        plan.lookup(LookupSite::Occurrence {
+            module: "Root",
+            name,
         })
     };
-    let replaced = entry(OverrideKind::Replace("Y".into()));
+    let name = |w| Some(plan.written().get(w).name().to_owned());
+    // `X <- Y` binds Y's written body, which the split unfolds in X's place
     assert_eq!(
-        Overridden::of(&replaced, |y| Some(y.to_owned())),
+        Overridden::of(at("X"), name),
         Overridden::Replaced("Y".to_owned())
     );
-    let valued = entry(OverrideKind::Value(CfgValue::Int(1)));
-    assert_eq!(Overridden::of(&valued, |_| None::<()>), Overridden::Opaque);
-    let java = ResolvedOverride::JavaStandard {
-        module: "Sequences".into(),
-        name: "Len".into(),
-    };
-    assert_eq!(Overridden::of(&java, |_| None::<()>), Overridden::Opaque);
-    assert_eq!(
-        Overridden::of(&ResolvedOverride::SpecBody, |_| None::<()>),
-        Overridden::AsWritten
-    );
+    // a replacing definition the host cannot unfold is opaque
+    assert_eq!(Overridden::of(at("X"), |_| None::<()>), Overridden::Opaque);
+    // a value, a table and a Java method are never unfolded
+    for opaque in ["V", "T", "Len"] {
+        assert_eq!(
+            Overridden::of(at(opaque), name),
+            Overridden::Opaque,
+            "{opaque}"
+        );
+    }
+    for written in ["Y", "x"] {
+        assert_eq!(
+            Overridden::of(at(written), name),
+            Overridden::AsWritten,
+            "{written}"
+        );
+    }
     assert_eq!(
         Written::declared(SymKind::Definition, "X"),
         Written::Definition("X")

@@ -183,6 +183,7 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_bytes(StopKind::Usage.as_wire().as_bytes())
 .write_bytes(StopKind::Spec.as_wire().as_bytes())
 .write_bytes(StopKind::Config.as_wire().as_bytes())
+.write_bytes(StopKind::InvariantLevel.as_wire().as_bytes())
 .write_bytes(StopKind::Generation.as_wire().as_bytes())
 .write_bytes(StopKind::Build.as_wire().as_bytes())
 .write_bytes(StopKind::GpuUnavailable.as_wire().as_bytes())

@@ -69,7 +69,7 @@ impl Group {
     /// The group of `input`'s SYMMETRY, none where the cfg names none or its set resolves to no
     /// permutation besides the identity, under which TLC checks every state as it stands
     pub fn parse(input: &CompilerInput<'_>) -> Result<Option<Group>, DeclineReason> {
-        if input.plan.symmetry.is_none() || input.permutations.is_empty() {
+        if input.permutations.is_empty() {
             return Ok(None);
         }
         let mut atoms = Vec::new();

@@ -1,17 +1,16 @@
 //! The cfg bound to a spec in TLC's order (`SpecProcessor.processSpec`), with the error TLC
 //! reports for each misbinding, checked against TLC 2026.11 on the same spec and cfg
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use warpspec_sema::binding::{
-    Binding, BindingPlan, BodySource, DeclKind, OverrideKind, PlanError, PlanValue, SanyTables,
+    Binding, BodySource, BuiltinConstant, DeclKind, DeclSource, DeclarationBinding,
+    InitialBindings, LoadedModules, LookupSite, PlanError, PlanRefusal, PlanValue, Source,
     SpecProcessor,
 };
 use warpspec_sema::cfg::{Value, from_config};
-use warpspec_sema::scopes::Scopes;
-use warpspec_sema::shadow::{JAVA_STANDARD, is_standard_module};
-use warpspec_syntax::{Library, cfg as syntax_cfg, check_file, lower};
+use warpspec_sema::overrides::JavaOverride;
+use warpspec_syntax::{Library, cfg as syntax_cfg, check_file, tlc_loaded_modules};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -48,7 +47,7 @@ Next == x' = x
 ";
 
 /// Binds `cfg` (its CONSTANTS section) to the spec rooted at `R`
-fn plan(m: &str, r: &str, constants: &str) -> Result<BindingPlan, PlanError> {
+fn plan(m: &str, r: &str, constants: &str) -> Result<InitialBindings, PlanError> {
     let dir = std::env::temp_dir().join(format!(
         "warpspec-sema-binding-{}-{}",
         std::process::id(),
@@ -58,26 +57,23 @@ fn plan(m: &str, r: &str, constants: &str) -> Result<BindingPlan, PlanError> {
     let path = dir.join("R.tla");
     std::fs::write(&path, r).unwrap();
     std::fs::write(dir.join("M.tla"), m).unwrap();
-    let checked = check_file(&path, &Library::default());
+    let library = Library::default();
+    let checked = check_file(&path, &library);
+    let loaded = tlc_loaded_modules(&path, &library, false);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(checked.accepted(), "{:?}", checked.errors());
-    let mut user = HashMap::new();
-    let mut std = HashMap::new();
-    for f in checked.sources() {
-        let lowered = lower::lower(&f.module).map_err(|e| e.to_string());
-        if is_standard_module(&f.name) {
-            if let Ok(l) = lowered {
-                std.insert(f.name.to_string(), (l, JAVA_STANDARD.contains(&&*f.name)));
-            }
-        } else {
-            user.insert(f.name.to_string(), lowered);
-        }
-    }
-    let scopes = Scopes::new(&user, &std, "R");
-    let sany = SanyTables::of(&checked.spec().unwrap());
+    let sany = LoadedModules::of(&checked.spec().unwrap(), &loaded.unwrap()).unwrap();
     let text = format!("INIT Init\nNEXT Next\nCONSTANTS\n{constants}\n");
     let cfg = from_config(syntax_cfg::parse("R.cfg", &text).unwrap()).unwrap();
-    SpecProcessor::plan(&scopes, &sany, &cfg.base, &cfg.scoped_values)
+    SpecProcessor::plan(sany, &cfg.base, &cfg.scoped_values)
+}
+
+/// The binding the cfg set on the root declaration TLC's root table holds for `name`
+fn declared<'p>(p: &'p InitialBindings, name: &str) -> &'p DeclarationBinding {
+    match p.lookup(LookupSite::Root(name)).source {
+        Source::Declaration(id) => p.declarations().at(id),
+        other => panic!("{name} is bound by {other:?}, not a root declaration"),
+    }
 }
 
 fn config_error(m: &str, r: &str, constants: &str) -> String {
@@ -157,10 +153,10 @@ fn tlc_reports_each_misbinding_with_its_own_message() {
         ),
         "The configuration file substitutes for F with the undefined identifier Unknown."
     );
-    // a constant takes its replacement's arity once every table checked out
+    // the owning module checks a declared constant's arity during startup
     assert_eq!(
-        config_error(M_UNARY, R_UNARY, "C <- H"),
-        "The configuration file substitutes for C with H of different number of arguments."
+        declared(&plan(M_UNARY, R_UNARY, "C <- H").unwrap(), "C").arity(),
+        0
     );
     assert_eq!(
         config_error(M_UNARY, R_UNARY, "F <-[M] H"),
@@ -168,24 +164,34 @@ fn tlc_reports_each_misbinding_with_its_own_message() {
     );
 }
 
+/// The bodies the cfg's module-scoped entries set, as (module, name, source)
+fn scoped(p: &InitialBindings) -> Vec<(String, String, BodySource)> {
+    p.bodies()
+        .iter()
+        .filter(|(_, b)| b.source() != BodySource::Java)
+        .map(|(_, b)| (b.module().to_string(), b.name().to_string(), b.source()))
+        .collect()
+}
+
 #[test]
 fn values_scoped_to_unknown_names_or_modules_bind_nothing() {
     let p = plan(M_STATE, R_STATE, "Bad = [Bad] 8\nBad = [M] 8").unwrap();
-    assert!(p.scoped_winners().is_empty());
+    assert!(scoped(&p).is_empty());
     assert_eq!(p.declarations().iter().count(), 0);
 }
 
 #[test]
 fn the_last_module_in_sanys_order_wins_a_shared_body() {
     let p = plan(M_STATE, R_STATE, "F <-[M] TRUE\nF <-[R] H").unwrap();
-    let winners = p.scoped_winners();
-    assert_eq!(winners.len(), 1);
-    let (body, entry) = &winners[0];
-    assert_eq!(body.at.origin_module(), "M");
-    assert_eq!(entry.module.as_deref(), Some("R"));
-    assert_eq!(entry.kind, OverrideKind::Replace("H".into()));
-    let b = p.bodies().get(body).unwrap();
-    assert_eq!(b.source(), BodySource::ScopedReplacement);
+    assert_eq!(
+        scoped(&p),
+        [("R".into(), "F".into(), BodySource::ScopedReplacement)]
+    );
+    let (_, b) = p
+        .bodies()
+        .iter()
+        .find(|(_, b)| b.source() != BodySource::Java)
+        .unwrap();
     let Binding::Definition(w) = b.binding() else {
         panic!("{b:?}")
     };
@@ -195,7 +201,7 @@ fn the_last_module_in_sanys_order_wins_a_shared_body() {
 #[test]
 fn a_root_declaration_is_bound_apart_from_the_standard_body() {
     let p = plan(M_STATE, R_STATE, "Len <- Unary").unwrap();
-    let d = p.declarations().named("Len").unwrap();
+    let d = declared(&p, "Len");
     assert_eq!(d.kind(), DeclKind::Definition);
     let Binding::Definition(w) = d.binding() else {
         panic!("{d:?}")
@@ -213,22 +219,25 @@ fn a_root_declaration_is_bound_apart_from_the_standard_body() {
 #[test]
 fn a_scoped_value_on_a_java_method_loses_to_the_method() {
     let p = plan(M_STATE, R_STATE, "Len = [Sequences] 8").unwrap();
-    assert!(p.scoped_winners().is_empty());
+    assert!(scoped(&p).is_empty());
 
     // bundled modules with Java overrides (`Bags`, `SequencesExt`, ...) are also overwritten by
     // `processModuleOverrides`, while a module-scoped `<-` still runs after Java overrides
     let r_bags = "---- MODULE R ----\nEXTENDS Bags\nVARIABLE x\nOverride(e, b) == TRUE\nInit == x = 1\nNext == x' = x\n====\n";
     let p = plan(M_STATE, r_bags, "BagIn = [Bags] TRUE").unwrap();
-    assert!(p.scoped_winners().is_empty());
+    assert!(scoped(&p).is_empty());
     let p = plan(M_STATE, r_bags, "BagIn <-[Bags] Override").unwrap();
-    assert_eq!(p.scoped_winners().len(), 1);
+    assert_eq!(
+        scoped(&p),
+        [("Bags".into(), "BagIn".into(), BodySource::ScopedReplacement)]
+    );
 }
 
 #[test]
 fn a_replacement_by_a_definition_whose_body_is_replaced_runs_only_at_state_level() {
     // TLC evaluates F's replacement H through H's written body: 7 for F, 6 for H
     let p = plan(M_STATE, R_STATE, "F <- H\nH <-[R] U").unwrap();
-    let f = p.declarations().named("F").unwrap();
+    let f = declared(&p, "F");
     let Binding::Definition(w) = f.binding() else {
         panic!("{f:?}")
     };
@@ -236,21 +245,118 @@ fn a_replacement_by_a_definition_whose_body_is_replaced_runs_only_at_state_level
     // at constant level TLC's startup casts the stored value and fails
     let refused = plan(M_STATE, R_STATE, "F <- K\nK <-[R] G");
     assert!(matches!(refused, Err(PlanError::Refusal(_))), "{refused:?}");
-    let refused = plan(M_UNARY, R_UNARY, "C = 1\nF <- H\nH <-[R] U");
-    assert!(matches!(refused, Err(PlanError::Refusal(_))), "{refused:?}");
+    let p = plan(M_UNARY, R_UNARY, "C = 1\nF <- H\nH <-[R] U").unwrap();
+    assert_eq!(declared(&p, "F").arity(), 1);
 }
 
 #[test]
 fn lookup_reads_the_declaration_before_the_body() {
     let m = "---- MODULE M ----\nVARIABLE x\nF == 4\n====\n";
     let p = plan(m, R_STATE, "F <-[M] H\nF = 3").unwrap();
-    let root = p.declarations().named("F").unwrap();
+    let root = declared(&p, "F");
     let Binding::Value(c) = root.binding() else {
         panic!("{root:?}")
     };
     assert_eq!(p.value(c), &PlanValue::Cfg(Value::Int(3)));
-    assert!(matches!(
-        p.startup().iter().find(|(n, _)| *n == "F"),
-        Some((_, Binding::Value(_)))
-    ));
+}
+
+/// TLC holds `STRING` as the Java method `Strings.STRING()`, not as a value, so a `<-` of it
+/// binds that method, on a root declaration and on a module's body alike (TLC 2026.11: a
+/// replaced `F(a)` applied to an argument evaluates it, then fails, exit 75)
+#[test]
+fn string_on_the_right_of_a_replacement_is_a_java_method() {
+    let p = plan(M_UNARY, R_UNARY, "C = 1\nU <- STRING\nF <-[M] STRING").unwrap();
+    let u = declared(&p, "U");
+    assert_eq!(u.binding(), Binding::Native(JavaOverride::Strings));
+    assert_eq!(u.source(), DeclSource::Replacement);
+    let f = p
+        .bodies()
+        .iter()
+        .find(|(_, b)| b.module() == "M" && b.name() == "F")
+        .map(|(_, b)| (b.source(), b.binding()));
+    assert_eq!(
+        f,
+        Some((
+            BodySource::ScopedReplacement,
+            Binding::Native(JavaOverride::Strings)
+        ))
+    );
+    // TRUE, FALSE and BOOLEAN stay values
+    let p = plan(M_UNARY, R_UNARY, "C = 1\nG <- BOOLEAN").unwrap();
+    let Binding::Value(c) = declared(&p, "G").binding() else {
+        panic!("BOOLEAN binds a value")
+    };
+    assert_eq!(p.value(c), &PlanValue::Builtin(BuiltinConstant::Boolean));
+}
+
+/// TLC sets a table `F(a) = v` on a root definition as on a constant (TLC 2026.11:
+/// `CONSTANT F(1) = 99` on `F(a) == 0` makes `F(1)` 99)
+#[test]
+fn a_table_binds_a_root_definition() {
+    let p = plan(M_UNARY, R_UNARY, "C = 1\nH(1) = 99").unwrap();
+    let h = declared(&p, "H");
+    assert_eq!(h.kind(), DeclKind::Definition);
+    let Binding::Table(t) = h.binding() else {
+        panic!("{h:?}")
+    };
+    let table = p.table(t);
+    assert_eq!((table.name.as_str(), table.arity), ("H", 1));
+    assert_eq!(table.rows, vec![(vec![Value::Int(1)], Value::Int(99))]);
+    // a value on the same name outranks the table, as it does on a constant
+    let p = plan(M_UNARY, R_UNARY, "C = 1\nH(1) = 99\nH = 5").unwrap();
+    assert!(matches!(declared(&p, "H").binding(), Binding::Value(_)));
+}
+
+/// TLC's table holds a loaded Java method by its bare name, which a variable of that name
+/// then reads in its place: with `LOCAL INSTANCE Naturals` in `M` and `VARIABLE Nat` in `R`,
+/// TLC 2026.11 fails in Init ("the identifier Nat is either undefined or not an operator",
+/// exit 75), so the plan refuses the spec
+#[test]
+fn a_variable_named_like_a_loaded_java_method_is_refused() {
+    let m = "---- MODULE M ----\nLOCAL INSTANCE Naturals\nInM == 0 \\in Nat\n====\n";
+    let r = "---- MODULE R ----\nEXTENDS M\nVARIABLE Nat\nInit == Nat = 0\nNext == UNCHANGED Nat\n====\n";
+    let refused = plan(m, r, "U = [Nowhere] 9").unwrap_err();
+    assert_eq!(
+        refused,
+        PlanError::Refusal(PlanRefusal::VariableNamedLikeMethod {
+            variable: "Nat".into(),
+            module: "Naturals",
+            method: "Nat",
+        })
+    );
+    assert_eq!(
+        refused.to_string(),
+        "the variable Nat, whose name TLC's table holds for the Java method Naturals!Nat, which TLC reads in the variable's place"
+    );
+    let other = r.replace("Nat", "Count");
+    assert!(plan(m, &other, "U = [Nowhere] 9").is_ok());
+}
+
+/// TLC computes a replaced definition of no arguments that a module other than the root
+/// wrote at startup in that module's place, so the plan lists each such replacement,
+/// however the cfg scopes it, and no replaced root definition or operator
+#[test]
+fn replacements_outside_the_root_are_listed_with_their_module() {
+    let m = "---- MODULE M ----\nFoo == 1\nBar(t) == t\n====\n";
+    let r = "---- MODULE R ----\nEXTENDS M\nVARIABLE x\nP == 2\nP1(t) == t\nG == 9\n\
+             Init == x = 0\nNext == x' = x\n====\n";
+    let outside = |constants: &str| -> Vec<(String, String, String)> {
+        let p = plan(m, r, constants).unwrap();
+        p.replaced_outside_root()
+            .map(|(n, module, w)| {
+                (
+                    n.to_string(),
+                    module.to_string(),
+                    p.written().get(w).name().to_string(),
+                )
+            })
+            .collect()
+    };
+    let foo = vec![("Foo".to_string(), "M".to_string(), "P".to_string())];
+    for entry in ["Foo <- P", "Foo <- [M] P", "Foo <- [R] P"] {
+        assert_eq!(outside(entry), foo, "{entry}");
+    }
+    for entry in ["G <- P", "Bar <- P1", "Foo = 3"] {
+        assert_eq!(outside(entry), Vec::new(), "{entry}");
+    }
 }

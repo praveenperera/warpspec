@@ -24,7 +24,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use warpspec_syntax::lower::{Ast, Def};
+use warpspec_syntax::lower::{Ast, Def, Name};
 
 pub use warpspec_syntax::resolved::Level;
 
@@ -112,6 +112,13 @@ impl JavaOp {
     pub fn in_module(module: &str, name: &str) -> Option<Self> {
         java_min_level_in(module, name)?;
         Self::named(name)
+    }
+
+    /// The operator the built-in `bi` computes, by its own module and name rather than the
+    /// name of a use a cfg binding gave it
+    pub fn of_builtin(bi: crate::hir::BuiltinId) -> Option<Self> {
+        let op = bi.effect_source()?.operator();
+        Self::in_module(op.module, op.name)
     }
 
     /// The level TLC gives a call whatever its arguments, its `minLevel`
@@ -479,7 +486,7 @@ pub trait AstLevelContext<'a> {
     /// What `name`, applied to `args` (none for a bare name), stands for in `env` under `sem`
     fn resolve(
         &self,
-        name: &'a str,
+        name: &'a Name,
         args: &'a [Ast],
         env: &Self::Env,
         sem: LevelSemantics,
@@ -495,7 +502,7 @@ impl<'a, C: AstLevelContext<'a>> AstLevelContext<'a> for &C {
 
     fn resolve(
         &self,
-        name: &'a str,
+        name: &'a Name,
         args: &'a [Ast],
         env: &Self::Env,
         sem: LevelSemantics,
@@ -675,8 +682,8 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
             Ast::Prime(x) | Ast::Unchanged(x) => Form::Action(vec![kid(x)]),
             Ast::BoxAction(a, v) => Form::Action(vec![kid(a), kid(v)]),
             Ast::Bin("\\cdot", a, b) => Form::Action(vec![kid(a), kid(b)]),
-            Ast::Temporal("ENABLED", xs) => Form::Enabled(xs.iter().map(kid).collect()),
-            Ast::Temporal("<<>>_", xs) => Form::Action(xs.iter().map(kid).collect()),
+            Ast::Temporal("ENABLED", xs, _) => Form::Enabled(xs.iter().map(kid).collect()),
+            Ast::Temporal("<<>>_", xs, _) => Form::Action(xs.iter().map(kid).collect()),
             Ast::Temporal(..) | Ast::Bin("-+->", ..) => Form::Temporal,
             Ast::LetInstance(_, body) => Form::Other(vec![kid(body)]),
             Ast::Let(defs, body) => match sem {
@@ -943,8 +950,8 @@ impl<'a> Global<'a> {
 /// What an engine tells the shared walker about a module's names, for formulas read at the
 /// top of the module
 pub trait ModuleNames<'a> {
-    /// What the name `n` stands for at the top of the module
-    fn global(&self, n: &str) -> Global<'a>;
+    /// What the occurrence `n` stands for at the top of the module
+    fn global(&self, n: &Name) -> Global<'a>;
 }
 
 /// The level context of a module whose names `N` resolves, for formulas read at its top
@@ -956,7 +963,7 @@ impl<'a, N: ModuleNames<'a>> AstLevelContext<'a> for ModuleLevels<N> {
 
     fn resolve(
         &self,
-        n: &'a str,
+        n: &'a Name,
         args: &'a [Ast],
         env: &Self::Env,
         sem: LevelSemantics,
@@ -995,14 +1002,14 @@ mod tests {
     }
 
     impl ModuleNames<'static> for &Module {
-        fn global(&self, n: &str) -> Global<'static> {
-            if self.vars.contains(n) {
+        fn global(&self, n: &Name) -> Global<'static> {
+            if self.vars.contains(n.as_str()) {
                 return Global::Variable;
             }
             if let Some(op) = JavaOp::named(n) {
                 return Global::Java(op);
             }
-            match self.defs.get(n) {
+            match self.defs.get(n.as_str()) {
                 Some(d) => {
                     let d: &'static Arc<Def> = leak(Arc::clone(d));
                     Global::Def(d)
@@ -1081,8 +1088,9 @@ mod tests {
         let m = module();
         let x = || id("x");
         let px = || Ast::Prime(Box::new(x()));
-        let enabled = |e: Ast| Ast::Temporal("ENABLED", vec![e]);
-        let always = |e: Ast| Ast::Temporal("[]", vec![e]);
+        let enabled =
+            |e: Ast| Ast::Temporal("ENABLED", vec![e], warpspec_syntax::lower::Site::fresh());
+        let always = |e: Ast| Ast::Temporal("[]", vec![e], warpspec_syntax::lower::Site::fresh());
         let let_in = |defs: Vec<Arc<Def>>, body: Ast| Ast::Let(defs, Box::new(body));
         let cases: Vec<(&str, Ast, Level, Level)> = vec![
             ("a numeral", Ast::Num(1), Constant, Constant),
@@ -1103,7 +1111,11 @@ mod tests {
             ),
             (
                 "<<A>>_v",
-                Ast::Temporal("<<>>_", vec![eq(px(), Ast::Num(1)), x()]),
+                Ast::Temporal(
+                    "<<>>_",
+                    vec![eq(px(), Ast::Num(1)), x()],
+                    warpspec_syntax::lower::Site::fresh(),
+                ),
                 Action,
                 Action,
             ),
@@ -1134,22 +1146,35 @@ mod tests {
                 Action,
             ),
             ("[]", always(Ast::Bool(true)), Temporal, Temporal),
-            ("<>", Ast::Temporal("<>", vec![x()]), Temporal, Temporal),
+            (
+                "<>",
+                Ast::Temporal("<>", vec![x()], warpspec_syntax::lower::Site::fresh()),
+                Temporal,
+                Temporal,
+            ),
             (
                 "~>",
-                Ast::Temporal("~>", vec![x(), x()]),
+                Ast::Temporal("~>", vec![x(), x()], warpspec_syntax::lower::Site::fresh()),
                 Temporal,
                 Temporal,
             ),
             (
                 "WF",
-                Ast::Temporal("WF", vec![x(), eq(px(), Ast::Num(1))]),
+                Ast::Temporal(
+                    "WF",
+                    vec![x(), eq(px(), Ast::Num(1))],
+                    warpspec_syntax::lower::Site::fresh(),
+                ),
                 Temporal,
                 Temporal,
             ),
             (
                 "SF",
-                Ast::Temporal("SF", vec![x(), eq(px(), Ast::Num(1))]),
+                Ast::Temporal(
+                    "SF",
+                    vec![x(), eq(px(), Ast::Num(1))],
+                    warpspec_syntax::lower::Site::fresh(),
+                ),
                 Temporal,
                 Temporal,
             ),

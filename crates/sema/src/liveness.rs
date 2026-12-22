@@ -107,7 +107,7 @@ pub struct Square<'a> {
 }
 
 fn outer(a: &Ast) -> Form<&Ast, Square<'_>> {
-    if let Ast::Temporal("[]", xs) = a
+    if let Ast::Temporal("[]", xs, _) = a
         && let [p] = xs.as_slice()
     {
         return match p {
@@ -173,9 +173,9 @@ pub enum Fairness {
 /// Recognize direct fairness leaves after resolving the specification's scope
 pub fn fairness(a: &Ast) -> Option<Fairness> {
     match a {
-        Ast::Temporal("WF", xs) if xs.len() == 2 => Some(Fairness::Weak),
-        Ast::Temporal("SF", xs) if xs.len() == 2 => Some(Fairness::Strong),
-        Ast::Temporal("<>", xs) if matches!(xs.as_slice(), [p] if matches!(outer(p), Form::Square(_))) => {
+        Ast::Temporal("WF", xs, _) if xs.len() == 2 => Some(Fairness::Weak),
+        Ast::Temporal("SF", xs, _) if xs.len() == 2 => Some(Fairness::Strong),
+        Ast::Temporal("<>", xs, _) if matches!(xs.as_slice(), [p] if matches!(outer(p), Form::Square(_))) => {
             Some(Fairness::EventuallyAlways)
         }
         _ => None,
@@ -236,7 +236,11 @@ mod tests {
     #[test]
     fn an_action_bound_does_not_make_a_named_operand_a_literal_step() {
         let alias = Ast::Ident("Step".into());
-        let boxed = Ast::Temporal("[]", vec![alias.clone()]);
+        let boxed = Ast::Temporal(
+            "[]",
+            vec![alias.clone()],
+            warpspec_syntax::lower::Site::fresh(),
+        );
         assert_eq!(
             property(&boxed, |_| Level::Action),
             Property::Temporal(&boxed)

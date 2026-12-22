@@ -364,11 +364,9 @@ fn the_scoped_override_of_the_reading_module_wins() {
     }
 }
 
-/// TLC reads the right side of `<-` as written, past its own scoped override (`Len` stays
-/// the Sequences one, exit 12), or takes its cfg value in its place (`K(<<x>>)` is 8, exit
-/// 12); a scoped `K <-[Helper] K0` leaves `F <- K` reading the 0 Helper wrote, so `Inv`
-/// fails evaluating (exit 75). The generator keeps one body per definition, so it refuses
-/// each (exit 1)
+/// The replacement keeps the Sequences method despite either override of Len. Sharing
+/// the startup value of a nullary definition with a scoped replacement instead reaches
+/// a Java cast failure, so only that case stops without an answer
 #[test]
 fn a_substitution_of_an_overridden_definition_is_refused() {
     let len = |cfg: &str| {
@@ -379,12 +377,28 @@ fn a_substitution_of_an_overridden_definition_is_refused() {
     };
     let (over, over_cfg) = len("CONSTANT Len <-[Sequences] A\n");
     let (valued, valued_cfg) = len("CONSTANT Len = 8\n");
-    assert_stops(&over, &over_cfg, &[], 1);
-    assert_stops(&valued, &valued_cfg, &[], 1);
+    for (tla, cfg) in [(over, over_cfg), (valued, valued_cfg)] {
+        crate::startup_checks::assert_tlc_or_stop(
+            "replacement by Len",
+            &tla,
+            &cfg,
+            &[],
+            crate::startup_checks::Answer::Violated {
+                exit: 12,
+                property: "Inv",
+                trace: &["0"],
+            },
+        );
+    }
     let helper = "---- MODULE Helper ----\nK == 0\n====\n";
     let tla = "---- MODULE M ----\nEXTENDS Naturals, Helper\nVARIABLE x\nInit == x = 0\nNext == x' = x\nK0 == 3\nF == 98\nInv == x = 0 /\\ F = 3\n====\n";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT K <-[Helper] K0\nCONSTANT F <- K\n";
-    assert_stops(tla, cfg, &[("Helper", helper)], 1);
+    crate::startup_checks::assert_refused_everywhere(
+        "shared body",
+        tla,
+        cfg,
+        &[("Helper", helper)],
+    );
 }
 
 /// TLC checks the cfg's INVARIANT, POSTCONDITION and the like by the definition's written

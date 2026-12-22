@@ -1,15 +1,12 @@
 use std::collections::HashSet;
 
-use warpspec_sema::cfg::Value;
 use warpspec_sema::overrides::{
     ConfigBinding, JavaOverride as Java, OverrideClasses, OverrideEffect as Effect,
     OverrideRefusal as Refusal,
     OverrideResolution::{self, Native, Refused, ReplacedByCfg, SourceDefinition},
     OverrideSupport, Unsupported, resolve_override,
 };
-use warpspec_sema::{
-    DeclId, JAVA_STANDARD, JvmProfile, JvmProperties, Node, OverrideEntry, OverrideKind,
-};
+use warpspec_sema::{DeclId, JAVA_STANDARD, JvmProfile, JvmProperties, Node};
 use warpspec_syntax::lower::{parse_module, spelling};
 use warpspec_syntax::standard_source;
 
@@ -58,7 +55,11 @@ fn bundled_declarations_match_catalog_signatures() {
     for module in modules {
         let Some(source) = warpspec_modules::source(module).or_else(|| standard_source(module))
         else {
-            assert!(matches!(module, "AnySet" | "TransitiveClosure"), "{module}");
+            // TLC's Strings class has no module, as SANY builds `STRING` in
+            assert!(
+                matches!(module, "AnySet" | "TransitiveClosure" | "Strings"),
+                "{module}"
+            );
             continue;
         };
         let ops = Java::ALL
@@ -102,13 +103,16 @@ fn bundled_declarations_match_catalog_signatures() {
 
 #[test]
 fn scoped_factorial_value_survives_the_unary_java_method() {
-    let entry = OverrideEntry {
-        module: Some("Combinatorics".into()),
-        name: "factorial".into(),
-        kind: OverrideKind::Value(Value::Int(7)),
-    };
+    // `factorial = [Combinatorics] 7` sets the body before TLC installs the Java methods
     let target = declaration("Combinatorics", "factorial");
-    let apply = |arity| resolve_override(&target, arity, (&entry).into(), OverrideClasses::BuiltIn);
+    let apply = |arity| {
+        resolve_override(
+            &target,
+            arity,
+            ConfigBinding::ScopedValue,
+            OverrideClasses::BuiltIn,
+        )
+    };
     assert_eq!(apply(0), ReplacedByCfg);
     assert_eq!(apply(1), Native(Java::Factorial));
 }
@@ -161,22 +165,14 @@ fn source_wrappers_do_not_hide_replacements_of_their_helpers() {
 #[test]
 fn config_replacements_win_but_java_overwrites_scoped_values() {
     let target = declaration("CSV", "CSVWrite");
-    let mut entry = OverrideEntry {
-        module: None,
-        name: target.name.clone(),
-        kind: OverrideKind::Replace("Other".into()),
-    };
-    let apply = |entry: &OverrideEntry, arity| {
-        resolve_override(&target, arity, entry.into(), OverrideClasses::BuiltIn)
-    };
-    assert_eq!(apply(&entry, 3), ReplacedByCfg);
-    entry.module = Some("CSV".into());
-    assert_eq!(apply(&entry, 3), ReplacedByCfg);
-    entry.kind = OverrideKind::Value(Value::Bool(false));
-    assert_eq!(apply(&entry, 3), Native(Java::CsvWrite));
-    assert_eq!(apply(&entry, 2), ReplacedByCfg);
-    entry.module = None;
-    assert_eq!(apply(&entry, 3), ReplacedByCfg);
+    let apply = |config, arity| resolve_override(&target, arity, config, OverrideClasses::BuiltIn);
+    // `CSVWrite <- Other`, `CSVWrite <-[CSV] Other` and `CSVWrite = FALSE` bind the declaration
+    // after the Java methods are installed
+    assert_eq!(apply(ConfigBinding::Direct, 3), ReplacedByCfg);
+    // `CSVWrite = [CSV] FALSE` sets the body before the Java method overwrites it
+    assert_eq!(apply(ConfigBinding::ScopedValue, 3), Native(Java::CsvWrite));
+    // a declaration of another arity than the method keeps the scoped value
+    assert_eq!(apply(ConfigBinding::ScopedValue, 2), ReplacedByCfg);
     assert_eq!(
         resolve_override(
             &declaration("TLCExt", "TLCEvalDefinition"),

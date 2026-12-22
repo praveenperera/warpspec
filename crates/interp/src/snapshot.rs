@@ -68,7 +68,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree
 
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
-use crate::eval::{Draws, Fold, Machine, Queue, Register};
+use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value, value_holds_opaque};
 use crate::startup::{FrozenChecks, Started, program_nodes};
@@ -132,11 +132,12 @@ impl std::fmt::Display for CompileDecline {
     }
 }
 
-/// Where a shared unbuilt union sits in the store: a kept value, or one bound of a kept
-/// recursive function's domain
+/// Where a shared unbuilt union sits in the store: a kept value, a root table entry of its own,
+/// or one bound of a kept recursive function's domain
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CupRoot {
     Memo(usize),
+    Entry(usize),
     RecDom { op: usize, bound: usize },
 }
 
@@ -145,6 +146,15 @@ enum CupRoot {
 struct SharedCups {
     root: CupRoot,
     hits: Vec<(usize, String)>,
+}
+
+/// A root table entry frozen: the declaration's own value where the two are one, so the store
+/// holds it once and a thawed machine shares it again
+enum FrozenRoot {
+    Definition,
+    Declared,
+    Value(Range<usize>),
+    Function,
 }
 
 /// Everything startup left in one machine that a machine of the same run starts from, encoded
@@ -157,6 +167,10 @@ pub(crate) struct FrozenSemanticStore {
     cfg: Vec<Range<usize>>,
     /// Each operator's kept value, by its id's index
     memos: Vec<Fold<Range<usize>>>,
+    /// Whether startup stored each operator's value on its declaration, by its id's index
+    declared: Vec<bool>,
+    /// Each operator's entry in TLC's root table, by its id's index
+    roots: Vec<FrozenRoot>,
     /// Each recursive function's kept domain, a set per bound, by its id's index
     rec_doms: Vec<Fold<Vec<Range<usize>>>>,
     shared_cups: Vec<SharedCups>,
@@ -213,6 +227,7 @@ impl FrozenSemanticStore {
             .collect::<Result<_, _>>()?;
         let mut shared_cups = Vec::new();
         let mut memos = Vec::with_capacity(prog.caches.len());
+        let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
             memos.push(op.memo.borrow().try_map(|v| {
@@ -225,6 +240,29 @@ impl FrozenSemanticStore {
                 }
                 encode(&mut buf, v)
             })?);
+            roots.push(match &*op.root.borrow() {
+                RootEntry::Definition => FrozenRoot::Definition,
+                RootEntry::Function => FrozenRoot::Function,
+                RootEntry::Value(v) => {
+                    let range = encode(&mut buf, v)?;
+                    match memos.last() {
+                        Some(Fold::Folded(memo)) if buf[memo.clone()] == buf[range.clone()] => {
+                            buf.truncate(range.start);
+                            FrozenRoot::Declared
+                        }
+                        _ => {
+                            let hits = shared_in(v);
+                            if !hits.is_empty() {
+                                shared_cups.push(SharedCups {
+                                    root: CupRoot::Entry(idx),
+                                    hits,
+                                });
+                            }
+                            FrozenRoot::Value(range)
+                        }
+                    }
+                }
+            });
             rec_doms.push(op.rec_dom.borrow().try_map(|sets| {
                 let mut ranges = Vec::with_capacity(sets.len());
                 for (bound, v) in sets.iter().enumerate() {
@@ -271,6 +309,8 @@ impl FrozenSemanticStore {
             buf,
             cfg,
             memos,
+            declared: prog.caches.iter().map(|op| op.declared.get()).collect(),
+            roots,
             rec_doms,
             shared_cups,
             registers,
@@ -322,8 +362,26 @@ impl FrozenSemanticStore {
             value::clear_inline_sources(&v);
             Ok(v)
         };
+        for (op, declared) in prog.caches.iter().zip(&self.declared) {
+            op.declared.set(*declared);
+        }
         for (op, range) in prog.caches.iter().zip(&self.memos) {
             *op.memo.borrow_mut() = range.try_map(decode)?;
+        }
+        for (op, root) in prog.caches.iter().zip(&self.roots) {
+            *op.root.borrow_mut() = match root {
+                FrozenRoot::Definition => RootEntry::Definition,
+                FrozenRoot::Function => RootEntry::Function,
+                FrozenRoot::Value(range) => RootEntry::Value(decode(range)?),
+                FrozenRoot::Declared => match op.memo.borrow().value() {
+                    Some(v) => RootEntry::Value(v.clone()),
+                    None => {
+                        return Err(Fault::unsupported(
+                            "a root table entry startup kept beside no value of its declaration",
+                        ));
+                    }
+                },
+            };
         }
         for (op, ranges) in prog.caches.iter().zip(&self.rec_doms) {
             *op.rec_dom.borrow_mut() =
@@ -345,6 +403,10 @@ impl FrozenSemanticStore {
             };
             let shared = match *root {
                 CupRoot::Memo(idx) => prog.caches[idx].memo.borrow().value().is_some_and(share),
+                CupRoot::Entry(idx) => match &*prog.caches[idx].root.borrow() {
+                    RootEntry::Value(v) => share(v),
+                    RootEntry::Definition | RootEntry::Function => false,
+                },
                 CupRoot::RecDom { op, bound } => prog.caches[op]
                     .rec_dom
                     .borrow()
@@ -441,10 +503,13 @@ pub struct StartupSnapshot {
 }
 
 /// The model names a group member moves, by rank in the frozen store
-struct FrozenPermutation(Vec<(usize, usize)>);
+pub(crate) struct FrozenPermutation(Vec<(usize, usize)>);
 
 impl FrozenPermutation {
-    fn freeze(moves: &HashMap<Atom, Value>, names: &[String]) -> Result<Self, CompileDecline> {
+    pub(crate) fn freeze(
+        moves: &HashMap<Atom, Value>,
+        names: &[String],
+    ) -> Result<Self, CompileDecline> {
         let rank = |a: &Atom| {
             if names.get(a.rank()).map(String::as_str) != Some(a.as_str()) {
                 return Err(CompileDecline::InternOrder);
@@ -462,6 +527,14 @@ impl FrozenPermutation {
         }
         pairs.sort_unstable();
         Ok(Self(pairs))
+    }
+
+    /// The moves over `atoms`, a thawed machine's atoms by their rank in the frozen store
+    pub(crate) fn thaw(&self, atoms: &[Atom]) -> HashMap<Atom, Value> {
+        self.0
+            .iter()
+            .map(|&(from, to)| (atoms[from].clone(), Value::Model(atoms[to].clone())))
+            .collect()
     }
 
     fn project(&self, tree: &Tree, names: &[String]) -> Result<Permutation, CompileDecline> {
@@ -585,7 +658,7 @@ unsafe impl StartupSource for StartupSnapshot {
         }
         let (exprs, let_groups) = program_nodes(&self.program);
         let (startup, thawed) = self.store.canonicalize(self.program.integers, |admit| {
-            self.checks.thaw(&exprs, admit)
+            self.checks.thaw(&self.program, &exprs, admit)
         });
         let (checks, actions, temporal) = thawed?;
         let permutations = self
@@ -610,5 +683,93 @@ unsafe impl StartupSource for StartupSnapshot {
             let_groups,
             request,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::FrozenSemanticStore;
+    use crate::eval::{Machine, RootEntry, stack_for};
+    use crate::load::{LoadMode, Options, Program, load};
+    use crate::startup::run_startup;
+    use crate::value::Cutoff;
+    use crate::{Recorded, capability};
+
+    /// What a machine holds of definition `name`: the declaration's own value, the root table's
+    /// and whether startup stored one on the declaration
+    fn held(m: &Machine<'_>, name: &str) -> (Option<String>, String, bool) {
+        let at = |op: &warpspec_sema::hir::OpDef| op.name == name;
+        let i = m
+            .prog
+            .hir
+            .ops
+            .as_slice()
+            .iter()
+            .position(at)
+            .expect("a definition");
+        let cache = &m.prog.caches[i];
+        let root = match &*cache.root.borrow() {
+            RootEntry::Definition => "definition".into(),
+            RootEntry::Value(v) => v.to_string(),
+            RootEntry::Function => "function".into(),
+        };
+        let memo = cache.memo.borrow().value().map(ToString::to_string);
+        (memo, root, cache.declared.get())
+    }
+
+    /// Under seed 1 TLC draws 731 for `Z`'s place, which the root table keeps, then 411 for
+    /// the constant `D` replaces. The others print, so startup computes each in its place
+    #[test]
+    fn a_thawed_machine_keeps_the_root_table_apart_from_the_declarations() {
+        let dir = std::env::temp_dir().join(format!("warpspec-root-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a spec directory");
+        let write = |f: &str, text: &str| std::fs::write(dir.join(f), text).expect("write a file");
+        write(
+            "Z.tla",
+            "---- MODULE Z ----\nEXTENDS TLC, Naturals\nD == RandomElement(1..1000)\n====\n",
+        );
+        write(
+            "M.tla",
+            "---- MODULE M ----\nEXTENDS Z\nCONSTANT C\nVARIABLE x\nOnce == CHOOSE s \\in {{3, 5}} : PrintT(s)\n\
+             R[n \\in CHOOSE s \\in {{0, 1}} : PrintT(s)] == IF n = 0 THEN 0 ELSE R[n - 1]\n\
+             Init == x = 0\nNext == UNCHANGED x\n====\n",
+        );
+        write("M.cfg", "CONSTANT C <- D\nINIT Init\nNEXT Next\n");
+        let opts = Options {
+            seed: Some(1),
+            ..Options::default()
+        };
+        let prog = load(
+            &dir.join("M.tla"),
+            &dir.join("M.cfg"),
+            &opts,
+            LoadMode::Finalized,
+        )
+        .expect("the spec loads");
+        std::fs::remove_dir_all(&dir).expect("remove the spec directory");
+        let machine = |prog| {
+            Machine::with_limits(
+                prog,
+                capability::grant(Recorded::default()),
+                Cutoff::default(),
+                Default::default(),
+                stack_for(None),
+            )
+        };
+        let m = machine(&prog);
+        run_startup(&m, &mut Vec::new()).expect("startup");
+        let store = FrozenSemanticStore::freeze(&m).expect("a snapshot");
+        let thawed = Program::instance(Arc::clone(prog.frozen()), &store).expect("a program");
+        let t = machine(&thawed);
+        store.thaw(&t).expect("a thawed machine");
+        for m in [&m, &t] {
+            assert_eq!(held(m, "D"), (Some("411".into()), "731".into(), true));
+            let once = "{3, 5}".to_string();
+            assert_eq!(held(m, "Once"), (Some(once.clone()), once, true));
+            assert_eq!(held(m, "R"), (None, "function".into(), true));
+            assert_eq!(held(m, "Init"), (None, "definition".into(), false));
+        }
     }
 }

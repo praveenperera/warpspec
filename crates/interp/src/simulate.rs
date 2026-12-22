@@ -24,6 +24,7 @@ use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind,
     Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
+use crate::constraints::Asked;
 use crate::diag::sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
@@ -153,9 +154,6 @@ fn rows(path: &[(Vec<Value>, Option<Label>)]) -> Vec<List<Value>> {
 
 pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begun<'p>, Stop> {
     let prog = m.prog;
-    if prog.possible {
-        return Err(Stop::Unsupported("the cfg's _POSSIBLE".into()));
-    }
     m.messages.borrow_mut().modules.clone_from(&prog.modules);
     let settled = |e: StartupFail| {
         Ok(Begun::Settled {
@@ -163,10 +161,13 @@ pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begu
             under_symmetry: None,
         })
     };
-    let Prepared { init, props } = match prepare(m) {
+    let Prepared { init, props, perms } = match prepare(m) {
         Ok(p) => p,
         Err(e) => return settled(e),
     };
+    if prog.possible {
+        return Err(Stop::Unsupported("the cfg's _POSSIBLE".into()));
+    }
     notes.extend(props.notes.iter().cloned());
     let plan = match Plan::build(m, &props.temporal) {
         Ok(plan) => plan,
@@ -181,14 +182,21 @@ pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begu
             under_symmetry: None,
         });
     }
-    let exec = crate::uses::ExecutionPlan::new(prog, &props);
+    let Some(init) = init.filter(|_| !prog.hir.vars.is_empty()) else {
+        // the exhaustive search passes with zero states, but TLC's simulator stops here (exit 255)
+        return Err(Stop::Unsupported(
+            "a spec with no variables has no initial state, so a random walk has no behavior"
+                .into(),
+        ));
+    };
+    let exec = crate::uses::ExecutionPlan::new(m, &props);
     Ok(Begun::Searching(Box::new(Started {
         init,
         props,
         plan,
         exec,
         under_symmetry: None,
-        perms: Vec::new(),
+        perms,
     })))
 }
 
@@ -200,9 +208,6 @@ pub(crate) fn run<'p>(
     limits: Limits,
     stack: usize,
 ) -> Result<SimReport, Stop> {
-    if prog.possible {
-        return Err(Stop::Unsupported("the cfg's _POSSIBLE".into()));
-    }
     let start = Instant::now();
     let cutoff = crate::value::Cutoff {
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
@@ -210,19 +215,26 @@ pub(crate) fn run<'p>(
     };
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let r = run_inner(&m, prog, sim, start);
-    if let Some(why) = m.memory.stopped()
-        && r.is_ok()
-    {
-        return Err(Stop::Memory(why));
-    }
-    r.map_err(|e| {
-        let e = crate::check::settle_limits(&m, &limits, e);
-        if m.stage.get() == Stage::Startup {
-            e
-        } else {
-            crate::check::after_startup(&m, e)
-        }
+    let found = crate::check::settle_result(&m, &limits, r)?;
+    Ok(SimReport {
+        verdict: found.verdict,
+        stats: found.stats,
+        trace: found.trace,
+        startup_prints: m.startup_prints(),
+        prints: m.prints.take(),
+        notes: found.notes,
+        changed_world: m.changed_world.get(),
+        draws: m.draws.get(),
+        replay_inputs: m.take_replay_inputs(),
     })
+}
+
+// leave output with the machine until the resource checks can no longer stop the run
+struct SimResult {
+    verdict: Verdict,
+    stats: SimStats,
+    trace: Option<Trace>,
+    notes: Vec<String>,
 }
 
 fn run_inner<'a>(
@@ -230,7 +242,7 @@ fn run_inner<'a>(
     prog: &'a Program,
     sim: &SimOptions,
     start: Instant,
-) -> Result<SimReport, Stop> {
+) -> Result<SimResult, Stop> {
     let mut notes = prog.notes.clone();
     let (verdict, stats, trace) = match begin(m, &mut notes)? {
         Begun::Settled { verdict, .. } => (verdict, SimStats::default(), None),
@@ -252,16 +264,11 @@ fn run_inner<'a>(
             (found.verdict, found.stats, found.trace)
         }
     };
-    Ok(SimReport {
+    Ok(SimResult {
         verdict,
         stats,
         trace,
-        startup_prints: m.startup_prints(),
-        prints: m.prints.take(),
         notes,
-        changed_world: m.changed_world.get(),
-        draws: m.draws.get(),
-        replay_inputs: m.take_replay_inputs(),
     })
 }
 
@@ -388,7 +395,6 @@ fn walk<'a>(
     for st_vals in raw_init.drain(..) {
         let mut checks = SimInit {
             m,
-            prog,
             props: &props,
             state: &st_vals,
         };
@@ -408,11 +414,7 @@ fn walk<'a>(
                     fail,
                     SimFail::Invariant(_, SimBreach::False)
                         | SimFail::InitialProperty(_, crate::check::Breach::False)
-                ) && prog
-                    .plan
-                    .constraints
-                    .iter()
-                    .all(|c| prog.uses.expr(c).is_pure())
+                ) && m.state_constraints().all(|c| prog.uses.expr(c).is_pure())
                     && matches!(checks.constraint(), Ok(false));
                 let (verdict, mut trace) = match fail {
                     SimFail::Constraint(_, f) => (
@@ -572,13 +574,15 @@ fn walk<'a>(
 
     let action_count = m.actions.get().expect("startup split").len();
     let multi_action = action_count > 1;
-    let pure_constraints = prog
-        .plan
-        .constraints
-        .iter()
-        .chain(&prog.plan.action_constraints)
+    let pure_constraints = m
+        .state_constraints()
+        .chain(m.action_constraints(Asked::All))
         .all(|c| prog.uses.expr(c).is_pure());
-    let next_uses = prog.uses.expr(&prog.plan.next);
+    let next_uses = prog
+        .plan
+        .next
+        .as_ref()
+        .map_or(crate::uses::Uses::NONE, |e| prog.uses.expr(e));
     if generate && (!pure_constraints || (multi_action && next_uses.observable())) {
         return Err(generation_effects());
     }
@@ -679,7 +683,6 @@ fn walk<'a>(
                         // (`CheckMode::Simulate`), and stops at the first that fails
                         let mut checks = SimStep {
                             m,
-                            prog,
                             props: &props,
                             cur: &cur,
                             next: &next_vals,
@@ -963,7 +966,7 @@ fn walk<'a>(
         }
 
         if let Some(plan) = temporal.take() {
-            let counters = crate::uses::ExecutionPlan::new(prog, &props).counters;
+            let counters = crate::uses::ExecutionPlan::new(m, &props).counters;
             let mut graph = Recorder::new(plan, false, counters);
             if exec.temporal.observable() {
                 return Err(Stop::Unsupported("simulated liveness with effects".into()));
@@ -1120,9 +1123,9 @@ fn generate_one(
             emitted += 1;
             let state: Vec<_> = t.iter().cloned().collect();
             // only effect-free constraints classify draws; the selected check owns any error
-            let eligible = check_constraint(m, m.prog, &state, level + 1).and_then(|ok| {
+            let eligible = check_constraint(m, &state, level + 1).and_then(|ok| {
                 if ok {
-                    check_action_constraint(m, m.prog, cur, &state, level)
+                    check_action_constraint(m, cur, &state, level)
                 } else {
                     Ok(false)
                 }
@@ -1143,7 +1146,13 @@ fn generate_one(
             other.push(Err((e, cursor)));
         }
     }
-    if emitted > 1 && m.prog.uses.expr(&m.prog.plan.next).observable() {
+    if emitted > 1
+        && m.prog
+            .plan
+            .next
+            .as_ref()
+            .is_some_and(|e| m.prog.uses.expr(e).observable())
+    {
         return Err(generation_effects());
     }
     if draw.refuse && kept.len() + other.len() > 1 {
@@ -1208,7 +1217,6 @@ impl SimFail {
 /// An initial state's checks, which [`walk_init`] runs in the simulator's order
 struct SimInit<'a, 'm> {
     m: &'a Machine<'m>,
-    prog: &'m Program,
     props: &'a crate::live::ResolvedProps<'m>,
     state: &'a [Value],
 }
@@ -1217,8 +1225,7 @@ impl InitChecks for SimInit<'_, '_> {
     type Fail = SimFail;
 
     fn constraint(&mut self) -> Result<bool, SimFail> {
-        check_constraint(self.m, self.prog, self.state, 1)
-            .map_err(|(by, f)| SimFail::constraint(by, f))
+        check_constraint(self.m, self.state, 1).map_err(|(by, f)| SimFail::constraint(by, f))
     }
 
     fn seen(&mut self) -> Result<bool, SimFail> {
@@ -1250,7 +1257,6 @@ impl InitChecks for SimInit<'_, '_> {
 /// the level of the state `cur` the step leaves
 struct SimStep<'a, 'm> {
     m: &'a Machine<'m>,
-    prog: &'m Program,
     props: &'a crate::live::ResolvedProps<'m>,
     cur: &'a [Value],
     next: &'a [Value],
@@ -1261,12 +1267,12 @@ impl SuccChecks for SimStep<'_, '_> {
     type Fail = SimFail;
 
     fn constraint(&mut self) -> Result<bool, SimFail> {
-        check_constraint(self.m, self.prog, self.next, self.level + 1)
+        check_constraint(self.m, self.next, self.level + 1)
             .map_err(|(by, f)| SimFail::constraint(by, f))
     }
 
     fn action_constraint(&mut self) -> Result<bool, SimFail> {
-        check_action_constraint(self.m, self.prog, self.cur, self.next, self.level)
+        check_action_constraint(self.m, self.cur, self.next, self.level)
             .map_err(|(by, f)| SimFail::constraint(by, f))
     }
 
@@ -1421,14 +1427,9 @@ fn action_property_error(
 }
 
 /// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
-fn check_constraint<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    next: &[Value],
-    level: u64,
-) -> Result<bool, (Pruner, Fault)> {
+fn check_constraint(m: &Machine<'_>, next: &[Value], level: u64) -> Result<bool, (Pruner, Fault)> {
     m.level.set(level);
-    for c in &prog.plan.constraints {
+    for c in m.state_constraints() {
         match m.eval(c, &None, &Ctx::succ(None, St::Full(next))) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(false),
@@ -1446,16 +1447,15 @@ fn check_constraint<'a>(
 
 /// Whether the ACTION_CONSTRAINT keeps the step `cur -> next`, read at the level `level` of
 /// the state the step leaves
-fn check_action_constraint<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
+fn check_action_constraint(
+    m: &Machine<'_>,
     cur: &[Value],
     next: &[Value],
     level: u64,
 ) -> Result<bool, (Pruner, Fault)> {
     m.level.set(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
-    for c in &prog.plan.action_constraints {
+    for c in m.action_constraints(Asked::All) {
         match m.eval(c, &None, &cx) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(false),

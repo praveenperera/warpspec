@@ -386,6 +386,7 @@ impl JavaOverride {
             | Self::ToTrace
             | Self::TlcNoOp
             | Self::EmptyBag
+            | Self::Strings
             | Self::IsABag
             | Self::BagCardinality
             | Self::BagIn

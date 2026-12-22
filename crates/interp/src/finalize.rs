@@ -29,7 +29,7 @@ use warpspec_value::TlcException;
 use warpspec_abi::check_order::CheckMode;
 
 use crate::action::Label;
-use crate::check::{CheckError, Ending, Stats, Stop, Verdict, after_startup, stop};
+use crate::check::{CheckError, Ending, Stats, Stop, Verdict, stop};
 use crate::diag::TraceDump;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
@@ -293,30 +293,11 @@ impl Recorder {
     }
 }
 
-/// What TLC's startup made of a definition, which alone decides whether a cfg name stands
-/// for a value TLC refuses there (`SpecProcessor.processConstantDefns`)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FoldOutcome {
-    /// Startup replaced the definition by the value it computed, which no finalizer reads:
-    /// TLC refuses the name
-    Folded,
-    /// Startup tried and its evaluation raised, so the definition stays one
-    FoldFailed,
-    /// Startup keeps no value of it: it takes arguments, reads the state or the run, or is a
-    /// statement
-    NotConstantLevel,
-}
-
 mod fold {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-
     use warpspec_abi::finalization::ResolutionFailure;
     use warpspec_sema::hir::OpId;
     use warpspec_sema::plan::{CfgOp, CfgTarget};
 
-    use super::FoldOutcome;
-    use crate::error::{Fault, R};
     use crate::eval::Machine;
 
     /// Proof that TLC's startup replaced a definition by the value it folded to, which only
@@ -356,54 +337,17 @@ mod fold {
         }
     }
 
-    /// Each definition's [`FoldOutcome`], computed once
-    #[derive(Default)]
-    pub(crate) struct Folds(RefCell<HashMap<OpId, FoldOutcome>>);
-
-    impl Folds {
-        /// What startup made of `id`. A definition startup computes at a step of its own kept
-        /// a value only where it folded; any other it keeps holds no effect, so computing it
-        /// now gives what TLC's startup computed
-        pub(crate) fn outcome(&self, m: &Machine<'_>, id: OpId) -> R<FoldOutcome> {
-            if let Some(f) = self.0.borrow().get(&id).copied() {
-                return Ok(f);
+    /// Read the committed root entry, never a memo made while evaluating another name
+    pub(crate) fn resolve(m: &Machine<'_>, cfg: &CfgOp) -> FinalizerDef {
+        match cfg.target {
+            CfgTarget::Definition(id) if m.root_written(id) => {
+                FinalizerDef::Folded(FoldEvidence(()))
             }
-            let outcome = fold(m, id)?;
-            self.0.borrow_mut().insert(id, outcome);
-            Ok(outcome)
+            CfgTarget::Definition(id) => FinalizerDef::Definition(id),
+            CfgTarget::Undefined => FinalizerDef::Failure(ResolutionFailure::Undefined),
+            CfgTarget::Parameterized => FinalizerDef::Failure(ResolutionFailure::Arity),
+            CfgTarget::Constant => FinalizerDef::Failure(ResolutionFailure::Constant),
         }
-
-        /// What `cfg` stands for as TLC looks it up at a use (`Spec.getPostConditionSpecs`,
-        /// `Spec.getAliasSpec`)
-        pub(crate) fn resolve(&self, m: &Machine<'_>, cfg: &CfgOp) -> R<FinalizerDef> {
-            match cfg.target {
-                CfgTarget::Definition(id) => Ok(match self.outcome(m, id)? {
-                    FoldOutcome::Folded => FinalizerDef::Folded(FoldEvidence(())),
-                    FoldOutcome::FoldFailed | FoldOutcome::NotConstantLevel => {
-                        FinalizerDef::Definition(id)
-                    }
-                }),
-                CfgTarget::Assigned => Ok(FinalizerDef::Failure(ResolutionFailure::Constant)),
-                CfgTarget::Undefined => Ok(FinalizerDef::Failure(ResolutionFailure::Undefined)),
-                CfgTarget::Parameterized => Ok(FinalizerDef::Failure(ResolutionFailure::Arity)),
-                CfgTarget::Unclassified => Err(Fault::unsupported(format!(
-                    "the cfg finalizer {}, which names a target TLC \
-                     looks up in a way the loader does not model",
-                    cfg.name
-                ))),
-            }
-        }
-    }
-
-    /// What TLC's startup made of `id`, computed afresh
-    fn fold(m: &Machine<'_>, id: OpId) -> R<FoldOutcome> {
-        if !m.prog.hir.ops[id].startup.keeps_value() {
-            return Ok(FoldOutcome::NotConstantLevel);
-        }
-        Ok(match m.folded(id)? {
-            Some(_) => FoldOutcome::Folded,
-            None => FoldOutcome::FoldFailed,
-        })
     }
 }
 
@@ -418,7 +362,6 @@ pub(crate) struct Finalizers {
     /// Whether the command names a trace dump ([`Program::trace_dumps`])
     dumps: bool,
     postconditions: Vec<CfgOp>,
-    folds: fold::Folds,
     output: RefCell<Recorder>,
 }
 
@@ -460,7 +403,6 @@ impl Finalizers {
             // TLC's depth-first checker runs no POSTCONDITION
             dumps: !prog.trace_dumps.is_empty() && prog.dfid.is_none(),
             postconditions: prog.plan.postconditions.clone(),
-            folds: fold::Folds::default(),
             output: RefCell::default(),
         }
     }
@@ -512,7 +454,7 @@ impl Finalizers {
                 format!("{before}{}{after}", cfg.name),
             )))
         };
-        let op = match self.folds.resolve(m, cfg)? {
+        let op = match fold::resolve(m, cfg) {
             FinalizerDef::Definition(op) => op,
             def @ (FinalizerDef::Folded(_) | FinalizerDef::Failure(_)) => {
                 let f = def
@@ -589,7 +531,7 @@ impl Finalizers {
         let mut ops = Vec::with_capacity(count);
         let resolve = |k: usize| -> R<Option<ResolutionFailure>> {
             let cfg = &self.postconditions[k];
-            let def = self.folds.resolve(m, cfg)?;
+            let def = fold::resolve(m, cfg);
             if let FinalizerDef::Definition(op) = def {
                 let at = m.prog.postcondition_locations[k].clone().ok_or_else(|| {
                     Fault::unsupported(format!(
@@ -685,7 +627,7 @@ impl Finalizers {
                 held,
             };
             let context = Context::Postcondition(last.clone());
-            let r = m.in_context(context, || m.call_global(op, args, &None, &Ctx::CONSTANT));
+            let r = m.in_context(context, || m.call_written_global(op, args, &Ctx::CONSTANT));
             let held = match r {
                 Ok(Value::Bool(true)) => {
                     out.push(outcome(PostconditionHeld::True));
@@ -868,7 +810,7 @@ fn alias_on(
     };
     let (r, lookup_raised) = m.with_levels(level, Some(successor), || {
         m.in_context(Context::Alias(frame), || {
-            let r = m.call_global(op, &[], &None, &cx);
+            let r = m.call_written_global(op, &[], &cx);
             let raised = matches!(&*m.context(), Context::Alias(f) if f.lookup_raised.get());
             (r, raised)
         })
@@ -1464,15 +1406,6 @@ impl<'f, 'p> Printer<'f, 'p> {
 /// search's totals. A failure's finalizers already ran where its trace was printed, and a
 /// refusal of any of them keeps what startup printed
 pub(crate) fn finish_search(
-    m: &Machine<'_>,
-    verdict: &Verdict,
-    stats: &Stats,
-    ending: Ending,
-) -> Result<Finalized, Stop> {
-    finalize_ending(m, verdict, stats, ending).map_err(|e| after_startup(m, e))
-}
-
-fn finalize_ending(
     m: &Machine<'_>,
     verdict: &Verdict,
     stats: &Stats,

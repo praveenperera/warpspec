@@ -3938,8 +3938,16 @@ V == PrintT(1)
         Limits::default(),
     );
     match r {
-        Err(Stop::Unsupported(m)) => assert!(m.contains("the VIEW V, a constant"), "{m}"),
-        other => panic!("expected the constant VIEW refused, got {other:?}"),
+        Err(Stop::Startup { stop, prints, .. }) => {
+            assert!(
+                matches!(&*stop, Stop::Config(m) if m.contains("view function V cannot be a constant")),
+                "{stop:?}"
+            );
+            assert_eq!(prints, vec![vec!["1".to_owned()]]);
+        }
+        other => {
+            panic!("expected the constant VIEW config error with startup print, got {other:?}")
+        }
     }
 
     // TLC checks a view reading TLCGet("level"): 3 generated, 3 distinct, depth 3
@@ -4154,7 +4162,14 @@ ASSUME TLCGet("spec").invariants = {}
         &Options::default(),
         Limits::default(),
     );
-    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
+    assert!(
+        matches!(
+            &r,
+            Err(Stop::Startup { stop, warned, .. })
+                if matches!(&**stop, Stop::Unsupported(_)) && warned == &["Always"]
+        ),
+        "{r:?}"
+    );
 
     let spec_constraint = r#"---- MODULE SpecConstraint ----
 EXTENDS TLC
@@ -5658,7 +5673,7 @@ fn simulation_output_distinguishes_denial_from_write_failure() {
     .unwrap();
     let printed = run("/dev/null/SimWrite".into(), effects::startup());
     assert!(
-        matches!(&printed, Err(Stop::FaultAfterStartup { startup, .. }) if *startup == [["17"]]),
+        matches!(&printed, Err(Stop::Startup { stop, prints, .. }) if matches!(&**stop, Stop::Fault(_)) && *prints == [["17"]]),
         "{printed:?}"
     );
     std::fs::remove_dir_all(dir).unwrap();

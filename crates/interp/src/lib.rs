@@ -38,6 +38,7 @@ mod cbor;
 mod check;
 mod config;
 mod conform;
+mod constraints;
 mod diag;
 mod diagnostic;
 mod early;

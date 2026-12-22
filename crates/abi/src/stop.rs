@@ -13,6 +13,8 @@ pub enum StopKind {
     Spec,
     /// The cfg is missing, does not parse, or names undefined identifiers (TLC exit 151).
     Config,
+    /// An invariant is not a state predicate
+    InvariantLevel,
     /// The generator refused the spec.
     Generation,
     /// Compiling the runner or GPU kernels failed.
@@ -36,6 +38,7 @@ impl StopKind {
         match self {
             Self::Spec => 150,
             Self::Config => 151,
+            Self::InvariantLevel => 76,
             Self::Usage
             | Self::Generation
             | Self::Build
@@ -53,6 +56,7 @@ impl StopKind {
             Self::Usage => "usage",
             Self::Spec => "spec",
             Self::Config => "config",
+            Self::InvariantLevel => "invariant_level",
             Self::Generation => "generation",
             Self::Build => "build",
             Self::GpuUnavailable => "gpu_unavailable",
@@ -68,6 +72,7 @@ impl StopKind {
             "usage" => Some(Self::Usage),
             "spec" => Some(Self::Spec),
             "config" => Some(Self::Config),
+            "invariant_level" => Some(Self::InvariantLevel),
             "generation" => Some(Self::Generation),
             "build" => Some(Self::Build),
             "gpu_unavailable" => Some(Self::GpuUnavailable),

@@ -118,6 +118,48 @@ fn run_real_tlc(cwd: &Path, args: &[&str]) -> Option<Output> {
     cmd.output().ok()
 }
 
+/// TLC's simulator exits 255 with "There is no state satisfying the initial state predicate."
+/// where its exhaustive and depth-first searches pass with zero states
+#[test]
+fn walks_of_a_spec_without_variables_stop_without_an_answer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "M.tla",
+        "---- MODULE M ----\nEXTENDS TLC\nASSUME PrintT(\"A\")\nT == TRUE\n====\n",
+    );
+    for cfg in ["", "INVARIANT T\n", "PROPERTY T\n"] {
+        write_file(dir.path(), "M.cfg", cfg);
+        for backend in [AUTO_COLD, "jit", "rustc", "interp"] {
+            let check = |mode: &[&str]| {
+                let mut args = vec!["M.tla", "M.cfg", "--json"];
+                args.extend_from_slice(mode);
+                let out = check_on(backend, dir.path(), &args);
+                let v = json(&out);
+                let what = format!("{cfg:?} {backend} {mode:?}: {v}");
+                assert_eq!(v["prints"], serde_json::json!(["\"A\""]), "{what}");
+                (out.status.code(), v, what)
+            };
+            for mode in ["--simulate", "--generate"] {
+                let (code, v, what) = check(&[mode, "--num-traces", "1"]);
+                assert_eq!(code, Some(1), "{what}");
+                assert_eq!(v["result"], "stopped", "{what}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{what}");
+                for part in ["stats", "simulation", "violation", "trace"] {
+                    assert!(v[part].is_null(), "{part}: {what}");
+                }
+            }
+            for mode in [&[][..], &["--dfid", "3"]] {
+                let (code, v, what) = check(mode);
+                assert_eq!(code, Some(0), "{what}");
+                assert_eq!(v["result"], "ok", "{what}");
+                assert_eq!(v["stats"]["generated"], 0, "{what}");
+                assert_eq!(v["stats"]["distinct"], 0, "{what}");
+            }
+        }
+    }
+}
+
 #[test]
 fn generate_counts_one_successor_per_step_vs_simulate_and_matches_tlc() {
     let dir = tempfile::tempdir().expect("tempdir");

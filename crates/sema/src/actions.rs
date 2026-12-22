@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use warpspec_syntax::lower::{Ast, Bound, Def, UNBOUNDED};
 
-use crate::binding::{OverrideKind, ResolvedOverride};
+use crate::binding::{Meaning, Resolution, WrittenOpId};
 use crate::level::{Level, MAX_SPLIT_DEPTH};
 use crate::scopes::SymKind;
 
@@ -217,18 +217,14 @@ pub enum Overridden<D> {
 }
 
 impl<D> Overridden<D> {
-    /// Resolve a replacement through TLC's installed root table. Return Some for a
-    /// definition and None for a value or Java method
-    pub fn of(r: &ResolvedOverride, definition: impl FnOnce(&str) -> Option<D>) -> Self {
-        match r {
-            ResolvedOverride::Cfg(e) => match &e.kind {
-                OverrideKind::Value(_) => Overridden::Opaque,
-                OverrideKind::Replace(y) => {
-                    definition(y).map_or(Overridden::Opaque, Overridden::Replaced)
-                }
-            },
-            ResolvedOverride::JavaStandard { .. } => Overridden::Opaque,
-            ResolvedOverride::SpecBody => Overridden::AsWritten,
+    /// What the plan's resolution `r` of a name makes it to the split: a `<-` by a definition
+    /// is that definition, found by `definition`; a value, a table or a Java method is
+    /// opaque; anything else is the declaration as written
+    pub fn of(r: Resolution, definition: impl FnOnce(WrittenOpId) -> Option<D>) -> Self {
+        match r.meaning {
+            Meaning::Written(w) => definition(w).map_or(Overridden::Opaque, Overridden::Replaced),
+            Meaning::Value(_) | Meaning::Native(_) | Meaning::Table(_) => Overridden::Opaque,
+            Meaning::Own(_) | Meaning::Variable(_) | Meaning::Absent => Overridden::AsWritten,
         }
     }
 }

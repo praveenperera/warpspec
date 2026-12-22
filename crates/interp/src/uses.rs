@@ -15,9 +15,8 @@ use std::rc::Rc;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, Names, OpDef, OpId};
 use warpspec_sema::overrides::OverrideEffect;
 
-use crate::eval::{Binding, Closure, Env, Frame, NAMED_PREFIX};
+use crate::eval::{Binding, Closure, Env, Frame, Machine, NAMED_PREFIX};
 use crate::live::ResolvedProps;
-use crate::load::Program;
 
 /// What evaluating something may do beyond computing a value, as a set of kinds of effect and
 /// dependency
@@ -467,8 +466,10 @@ impl std::fmt::Display for PlanRefusal {
 }
 
 impl ExecutionPlan {
-    /// The plan of `prog` once startup resolved its PROPERTIES to `props`
-    pub(crate) fn new(prog: &Program, props: &ResolvedProps<'_>) -> Self {
+    /// The plan of the check on `m` once startup decided its constraints and resolved its
+    /// PROPERTIES to `props`
+    pub(crate) fn new(m: &Machine<'_>, props: &ResolvedProps<'_>) -> Self {
+        let prog = m.prog;
         let a = &prog.uses;
         let plan = &prog.plan;
         let successor_checks = || props.invariants.iter().chain(&props.action_props);
@@ -482,7 +483,7 @@ impl ExecutionPlan {
                 .iter()
                 .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
         );
-        let successors = all(&mut plan.successor_reads())
+        let successors = all(&mut m.successor_reads())
             .with(successor_checks().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))));
         let temporal = props
             .temporal
@@ -490,9 +491,9 @@ impl ExecutionPlan {
             .fold(all(&mut plan.fairness.iter()), |u, t| {
                 u.with(a.scoped(t.expr, &t.env))
             });
-        let recovery = all(&mut plan.recovery_reads());
+        let recovery = all(&mut m.recovery_reads());
         // Init can seed a counter but never runs inside a successor or revisit row
-        let unscoped = plan
+        let unscoped = m
             .successor_reads()
             .chain(&plan.fairness)
             .fold(Registers::default(), |r, e| r.join(a.registers(e)));

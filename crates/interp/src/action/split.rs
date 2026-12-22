@@ -307,9 +307,12 @@ impl<'p> Machine<'p> {
         for (d, op) in src.defs.iter().zip(self.prog.hir.ops.defs()) {
             sites.index(&d.body, &op.body);
         }
-        let (root, name) = match (&src.spec, &self.prog.plan.next.kind) {
+        let Some(next) = &self.prog.plan.next else {
+            return Ok(self.actions.get_or_init(Vec::new));
+        };
+        let (root, name) = match (&src.spec, &next.kind) {
             (Some(a), _) => {
-                sites.index(a, &self.prog.plan.next);
+                sites.index(a, next);
                 (Body::Plain(a), None)
             }
             (None, ExprKind::Call(id, _)) => {

@@ -15156,3 +15156,104 @@ Inv == Len(Pick) = 0 \\/ Pick[Len(Pick)].v # 3 \\/ Len(Pick) # 12
         );
     }
 }
+
+/// TLC drops a CONSTRAINT or ACTION_CONSTRAINT its startup folded to TRUE, so no engine asks its
+/// body again, which here would prune the violation or print on every state. Constraints after
+/// it still prune, in a search and in a random walk
+#[test]
+fn a_constraint_startup_folded_to_true_reaches_no_engine() {
+    let folded = "---- MODULE Folded ----
+EXTENDS TLC, TLCExt, Naturals
+VARIABLE x
+C == TLCGetOrDefault(1, TRUE)
+ASSUME TLCSet(1, FALSE)
+Below == x < 2
+BelowStep == x' < 2
+Init == x = 0
+Next == x' = 1 - x
+Climb == x' = x + 1
+Safe == x = 0
+====
+";
+    let printing = "---- MODULE Printing ----
+EXTENDS TLC, Naturals
+VARIABLE x
+C == PrintT(\"c\") /\\ TRUE
+Init == x = 0
+Next == x < 2 /\\ x' = x + 1
+====
+";
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // each expected answer is TLC's (2026.11.28, one worker): exit, result, (distinct,
+    // generated, depth), the trace's x values and what it printed
+    type Expected<'a> = (i32, &'a str, (u64, u64, u64), &'a [i64], &'a [&'a str]);
+    let mut cases: Vec<(&str, &str, String, Expected<'_>)> = Vec::new();
+    for field in ["CONSTRAINT", "ACTION_CONSTRAINT"] {
+        cases.push((
+            "Folded",
+            folded,
+            format!("INIT Init\nNEXT Next\n{field} C\nINVARIANT Safe\n"),
+            (12, "violation", (2, 2, 2), &[0, 1], &[]),
+        ));
+        cases.push((
+            "Printing",
+            printing,
+            format!("INIT Init\nNEXT Next\n{field} C\n"),
+            (11, "deadlock", (3, 3, 3), &[0, 1, 2], &["\"c\""]),
+        ));
+    }
+    for kept in ["CONSTRAINTS C Below", "ACTION_CONSTRAINTS C BelowStep"] {
+        cases.push((
+            "Folded",
+            folded,
+            format!("INIT Init\nNEXT Climb\n{kept}\nCHECK_DEADLOCK FALSE\n"),
+            (0, "ok", (2, 3, 2), &[], &[]),
+        ));
+    }
+    for backend in ["interp", AUTO_COLD, "auto", "jit", "rustc"] {
+        for (name, tla, cfg, (exit, result, stats, xs, prints)) in &cases {
+            let what = format!("{backend}: {cfg}");
+            let (code, v) = check_text(dir.path(), name, tla, cfg, backend);
+            assert_eq!(code, Some(*exit), "{what}: {v}");
+            assert_eq!(v["result"], *result, "{what}: {v}");
+            assert_eq!(counts(&v), *stats, "{what}: {v}");
+            assert_eq!(trace_xs(&v), *xs, "{what}: {v}");
+            assert_eq!(printed(&v), *prints, "{what}: {v}");
+        }
+    }
+    // a random walk along the one behavior each cfg allows
+    for backend in ["interp", "jit", "rustc"] {
+        for mode in ["--simulate", "--generate"] {
+            for (name, _, cfg, (exit, result, _, xs, prints)) in &cases[..4] {
+                let what = format!("{backend} {mode}: {cfg}");
+                let (tla, config) = (format!("{name}.tla"), format!("{name}.cfg"));
+                std::fs::write(dir.path().join(&config), cfg).unwrap();
+                let out = warpspec(&["check", &tla, &config, mode])
+                    .args(["--num-traces", "1", "--depth", "5", "--seed", "1"])
+                    .args(["--cpu", "--cpu-backend", backend, "--json"])
+                    .current_dir(dir.path())
+                    .output()
+                    .expect("run warpspec");
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(*exit), "{what}: {v}");
+                assert_eq!(v["result"], *result, "{what}: {v}");
+                assert_eq!(trace_xs(&v), *xs, "{what}: {v}");
+                assert_eq!(printed(&v), *prints, "{what}: {v}");
+            }
+        }
+    }
+}
+
+/// The value of x in each state of a report's trace, none without a trace
+fn trace_xs(v: &Value) -> Vec<i64> {
+    (v["trace"].as_array().into_iter().flatten())
+        .map(|s| s["vars"]["x"].as_i64().expect("x"))
+        .collect()
+}
+
+/// The lines a report says the spec printed
+fn printed(v: &Value) -> Vec<&str> {
+    (v["prints"].as_array().into_iter().flatten())
+        .map(|p| p.as_str().expect("a line"))
+        .collect()
+}

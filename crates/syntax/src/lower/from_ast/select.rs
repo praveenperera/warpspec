@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crate::ast::{self, DefKind, Expr, ExprKind, GeneralId, Ident, LetItem, OpOrExpr, PathKind};
 
-use super::{Ast, Def, Lowerer, R, name, op_param_name};
+use super::{Ast, Def, Lowerer, Name, R, name, op_param_name};
 
 /// One `!`-separated element of a selector after the definition it starts from
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -642,13 +642,13 @@ impl Lowerer<'_> {
                     let n = name(&def.name.name);
                     match &def.kind {
                         DefKind::Op { params, .. } if !params.is_empty() => Ast::Apply(
-                            n,
+                            Name::new(n),
                             params
                                 .iter()
-                                .map(|p| Ast::Ident(op_param_name(p)))
+                                .map(|p| Ast::Ident(Name::new(op_param_name(p))))
                                 .collect(),
                         ),
-                        _ => Ast::Ident(n),
+                        _ => Ast::Ident(Name::new(n)),
                     }
                 }
             };
@@ -677,7 +677,7 @@ impl Lowerer<'_> {
             Node::Tuple(es) => Ast::Tuple(self.all(es)?),
             Node::Field(f) => Ast::Str(f.name.to_string()),
             // the function a definition `f[x \in S] == e` defines is `f` itself
-            Node::Fcn(def, ..) => Ast::Ident(name(&def.name.name)),
+            Node::Fcn(def, ..) => Ast::Ident(Name::new(name(&def.name.name))),
             Node::Selector(e) => self.expr(e)?,
             Node::Lambda(_) | Node::Op => return Ok(None),
         }))

@@ -216,16 +216,13 @@ impl<'s> CompilerInput<'s> {
         std::ptr::eq(self.output, output)
     }
 
-    /// Names of the cfg's state and action constraints in plan order, `None` for any
-    /// synthetic constraint that does not name a single operator
+    /// Names of the active state and action constraints in the order they are asked, `None`
+    /// for one that tracks a `_POSSIBLE` predicate
     pub fn constraint_names(&self) -> (Vec<Option<&str>>, Vec<Option<&str>>) {
-        let name = |expr: &Expr| match expr.kind {
-            crate::hir::ExprKind::Call(id, _) => self.program.ops.get(id).map(|o| o.name.as_str()),
-            _ => None,
-        };
+        let names = |cs: &[ActiveConstraint<'s>]| cs.iter().map(|c| c.name).collect();
         (
-            self.plan.constraints.iter().map(name).collect(),
-            self.plan.action_constraints.iter().map(name).collect(),
+            names(&self.checks.constraints),
+            names(&self.checks.action_constraints),
         )
     }
 }
@@ -417,6 +414,15 @@ pub struct ActiveCheck<'s> {
     pub scope: CapturedScope,
 }
 
+/// One constraint startup left as a definition. TLC drops one its startup replaced with TRUE
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveConstraint<'s> {
+    /// The cfg's name for it, none for one that tracks a `_POSSIBLE` predicate
+    pub name: Option<&'s str>,
+    /// The predicate to ask
+    pub expr: &'s Expr,
+}
+
 /// The checks startup made active, each set in TLC's order (`SpecProcessor.processConfigProps`):
 /// a check's place in its set is its order
 #[derive(Clone, Debug, Default)]
@@ -429,6 +435,10 @@ pub struct ActiveChecks<'s> {
     pub action: Vec<ActiveCheck<'s>>,
     /// PROPERTY conjuncts the liveness pass checks
     pub temporal: Vec<ActiveCheck<'s>>,
+    /// State constraints asked of every state, the cfg's before those that track `_POSSIBLE`
+    pub constraints: Vec<ActiveConstraint<'s>>,
+    /// Action constraints asked of every step, in the same order
+    pub action_constraints: Vec<ActiveConstraint<'s>>,
 }
 
 impl<'s> ActiveChecks<'s> {

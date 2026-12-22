@@ -815,7 +815,11 @@ impl SuiteStop {
                 CorpusPolicy::LegacyBaseline => true,
             },
             StopTag::Kind(
-                StopKind::Spec | StopKind::Config | StopKind::Build | StopKind::GpuUnavailable,
+                StopKind::Spec
+                | StopKind::Config
+                | StopKind::InvariantLevel
+                | StopKind::Build
+                | StopKind::GpuUnavailable,
             )
             | StopTag::Reason(StopDisposition::Fault) => false,
         };
@@ -838,6 +842,7 @@ impl SuiteStop {
                 StopKind::Usage
                 | StopKind::Spec
                 | StopKind::Config
+                | StopKind::InvariantLevel
                 | StopKind::Build
                 | StopKind::GpuUnavailable
                 | StopKind::Capacity
@@ -4454,6 +4459,7 @@ mod tests {
             ("usage", false, false, true),
             ("spec", false, false, false),
             ("config", false, false, false),
+            ("invariant_level", false, false, false),
             ("generation", true, true, true),
             ("build", false, false, false),
             ("gpu_unavailable", false, false, false),

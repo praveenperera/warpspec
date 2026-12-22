@@ -59,7 +59,7 @@ fn the_cfg_never_names_another_modules_local_definition() {
         "LocalCfg",
         &[],
         &Expect::everywhere(Tlc::Config(
-            "the INVARIANT Hidden named in the cfg is not defined in the spec",
+            "The invariant Hidden specified in the configuration file\nis not defined in the specification.",
         )),
     );
 }

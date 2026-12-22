@@ -191,6 +191,17 @@ impl<'a> Scopes<'a> {
         }
     }
 
+    /// Resolve a reference to its lowered operator spelling and lexical declaration
+    pub fn resolve_name(&self, module: &str, name: &str) -> Option<(String, Sym)> {
+        if name.contains('!')
+            && let Some(found) = self.resolve_qualified(module, name)
+        {
+            return Some(found);
+        }
+        let scope = self.scope(module)?;
+        entry(&scope, name).map(|(n, s)| (n.clone(), s.clone()))
+    }
+
     /// Resolves a qualified operator name (`I!Op` or nested `I!J!Op`, including operator symbols
     /// like `I!\leq` or `I!!!`) in module `m`'s scope, built in exact SANY declaration order
     /// from `EXTENDS` and top-level `Decl::Instance` units (never hoisted `LET` instances, never

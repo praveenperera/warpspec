@@ -11,6 +11,8 @@ enum Compilation {
     Incomplete,
     /// Matching refuses the model before any engine is chosen, on every backend
     Refused,
+    /// Startup failed before matching could check engine support
+    Config(&'static str),
 }
 
 fn check(
@@ -87,7 +89,7 @@ fn check_with(
         .collect::<Vec<_>>());
         let report = json(&output);
         let (engine, code) = match (backend, compilation) {
-            (_, Compilation::Refused) => (None, 1),
+            (_, Compilation::Refused | Compilation::Config(_)) => (None, 1),
             ("interp", _) => (Some("interp"), exit),
             (AUTO_COLD, Compilation::Complete) => (Some("jit"), exit),
             (AUTO_COLD, _) => (Some("interp"), exit),
@@ -108,7 +110,12 @@ fn check_with(
         );
         if code == 1 {
             assert_eq!(report["verdict"], "error", "{report}");
-            assert_eq!(report["error"]["kind"], "generation", "{report}");
+            if let Compilation::Config(message) = compilation {
+                assert_eq!(report["error"]["kind"], "config", "{report}");
+                assert_eq!(report["error"]["message"], message, "{report}");
+            } else {
+                assert_eq!(report["error"]["kind"], "generation", "{report}");
+            }
             for key in [
                 "matched",
                 "observations",
@@ -464,26 +471,30 @@ fn a_spec_reading_its_trace_stops_rather_than_seeing_one_state() {
 fn constructs_matching_cannot_answer_are_refused_even_where_unreached() {
     // a compiled engine that never evaluates the construct must still refuse what the
     // interpreter refuses, rather than answer the log
-    for (body, config, log) in [
+    for (body, config, log, expected) in [
         (
             "VARIABLE x\nInit == x = 0\nNext == FALSE /\\ x' = 0\nSeen == x = 1",
             "_POSSIBLE Seen",
             json!([{"x":0}]),
+            Compilation::Refused,
         ),
         (
             "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nBound == FALSE\nSeen == x = 1",
             "CONSTRAINT Bound\n_POSSIBLE Seen",
             json!([{"x":0}]),
+            Compilation::Config("The constraint of Bound is equal to FALSE"),
         ),
         (
             "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == IF FALSE THEN PickSuccessor(TRUE) ELSE TRUE",
             "ACTION_CONSTRAINT Keep",
             json!([{"x":0},{"x":1}]),
+            Compilation::Refused,
         ),
         (
             "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == IF FALSE THEN Len(Trace) <= 1 ELSE TRUE",
             "INVARIANT Inv",
             json!([{"x":0},{"x":1}]),
+            Compilation::Refused,
         ),
     ] {
         check_with(
@@ -494,7 +505,7 @@ fn constructs_matching_cannot_answer_are_refused_even_where_unreached() {
             body,
             config,
             log,
-            Compilation::Refused,
+            expected,
             1,
             |_| unreachable!(),
         );

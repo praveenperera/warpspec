@@ -402,7 +402,8 @@ Inv == s \subseteq [a : {1}, b : {"bad"}]"#;
     assert!(initial_error(&reference_verdict(body, &Options::default())));
     match fixture(body, "INVARIANT Inv").compile(CompileRequest::verdict(CPU), Default::default()) {
         // a walk in written order would find a false first and return violation code 1;
-        // following TLC's name order reaches b's comparison error first and raises INV_EVAL_ERROR
+        // following TLC's name order reaches b's comparison error first and either raises
+        // INV_EVAL_ERROR or declines because Inv always raises an evaluation error
         Ok(p) => {
             let m = p.lir().unwrap();
             assert_eq!(
@@ -412,6 +413,9 @@ Inv == s \subseteq [a : {1}, b : {"bad"}]"#;
                 warpspec_abi::INV_EVAL_ERROR | 1
             );
         }
+        Err(pipeline::CompileError::Compile(LowerError::Declined(
+            DeclineReason::UnsupportedFeature { why },
+        ))) if why.contains("always raises an evaluation error") => {}
         Err(pipeline::CompileError::Compile(LowerError::Declined(
             DeclineReason::IdentitySensitive { .. },
         ))) => {}

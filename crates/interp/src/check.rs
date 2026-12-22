@@ -27,6 +27,7 @@ use warpspec_abi::{search_counts::ClosingTotals, wire::claim};
 use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named, generation_result};
+use crate::constraints::Asked;
 use crate::diagnostic::{DiagnosticPass, Thrown};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R, TlcError};
@@ -45,7 +46,7 @@ use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use crate::{DiagnosticStack, EvaluationDiagnostic, ShownState, SpecLoc};
-use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::hir::{Expr, OpDef};
 use warpspec_tlc_value::RuntimeClass;
 use warpspec_value::TlcException;
 
@@ -170,10 +171,7 @@ impl CheckError {
     }
 
     fn predicate(prog: &Program, expr: &Expr, fallback: &str) -> Self {
-        let location = match &expr.kind {
-            ExprKind::Call(id, _) => prog.check_locations.get(id),
-            _ => None,
-        };
+        let location = prog.check_locations.get(&expr.id());
         Self::non_boolean(location.map_or(fallback, String::as_str))
     }
 
@@ -987,19 +985,8 @@ pub enum Stop {
     Unsupported(String),
     /// A compiler, engine, evidence or output failure, never a fallback request
     Fault(String),
-    /// A fault after startup printed one or more lines, before any answer was committed
-    FaultAfterStartup {
-        why: String,
-        startup: Vec<Vec<String>>,
-    },
-    /// The search, its finalizers or their writes need what the interpreter does not
-    /// evaluate, for `why`, once startup printed `startup`, which the stop keeps as TLC
-    /// printed it and which is never empty: a refusal after a silent startup is
-    /// [`Stop::Unsupported`]
-    UnsupportedAfterStartup {
-        why: String,
-        startup: Vec<Vec<String>>,
-    },
+    /// An invariant is above state level (TLC exit 76)
+    InvariantLevel { name: String, message: String },
     /// SANY rejects the spec, with its messages
     Spec(String),
     /// TLC rejects an oversized numeral before startup
@@ -1048,9 +1035,7 @@ impl Stop {
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
             | Stop::Memory(m) => m.as_str().into(),
-            Stop::UnsupportedAfterStartup { why, .. } | Stop::FaultAfterStartup { why, .. } => {
-                why.as_str().into()
-            }
+            Stop::InvariantLevel { message, .. } => message.as_str().into(),
             Stop::TableFull(_) => "table full".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
@@ -1067,13 +1052,12 @@ impl Stop {
                 prints: Vec::new(),
                 warned,
             },
-            Stop::FaultAfterStartup { why, .. } => Stop::Fault(why),
-            Stop::UnsupportedAfterStartup { why, .. } => Stop::Unsupported(why),
             Stop::TableFull(_) => Stop::TableFull(Printed::default()),
             Stop::Limit(_)
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
             | Stop::Fault(_)
+            | Stop::InvariantLevel { .. }
             | Stop::Spec(_)
             | Stop::NumberTooBig { .. }
             | Stop::Config(_)
@@ -1248,6 +1232,8 @@ const FAN_CHUNK: u128 = 1024;
 struct InitFan<'a, 'm, 'p> {
     m: &'m Machine<'p>,
     prog: &'p Program,
+    /// The SYMMETRY's permutations, for the pool this may leave to Next
+    perms: Vec<HashMap<Atom, Value>>,
     limits: Limits,
     /// Whether the workers may evaluate the invariants: they read no `TLCGet("level")`
     check_invs: bool,
@@ -1274,7 +1260,13 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
             return false;
         }
         if self.pool.is_none() {
-            *self.pool = ParPool::new(self.m, self.prog, &self.limits, self.m.deadline());
+            *self.pool = ParPool::new(
+                self.m,
+                self.prog,
+                &self.perms,
+                &self.limits,
+                self.m.deadline(),
+            );
             self.no_pool = self.pool.is_none();
         }
         self.pool.is_some()
@@ -1348,9 +1340,7 @@ impl Lookups {
         let SeenInput::Supplied(states) = &self.seen else {
             return Ok(());
         };
-        if props.invariants.is_empty()
-            || par::inv_uses_level(m.prog)
-            || par::search_uses_impure(m.prog)
+        if props.invariants.is_empty() || par::inv_uses_level(m.prog) || par::search_uses_impure(m)
         {
             return Ok(());
         }
@@ -2581,13 +2571,8 @@ pub(crate) fn conclude<T>(
     notes: Vec<String>,
     r: Result<(Found, T), Stop>,
 ) -> Result<(Report, T), Stop> {
-    if let Some(why) = m.memory.stopped()
-        && r.is_ok()
-    {
-        return Err(Stop::Memory(why));
-    }
     let ((verdict, stats, trace, under_symmetry, coverage, dump), after) =
-        r.map_err(|e| settle(m, limits, e))?;
+        settle_result(m, limits, r)?;
     // the finalizers' writes follow the trace TLC printed, once each
     let searched = m
         .pending_writes
@@ -2638,56 +2623,44 @@ pub(crate) fn conclude<T>(
     Ok((report, after))
 }
 
-/// Keep only startup's prints on a later refusal or fault
+/// Keep only the committed startup prefix. Capacity stops with a full table own their output
 pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
-    let count = m.startup_prints();
-    if count == 0 {
+    let n = m.startup_prints();
+    let messages = m.messages.borrow();
+    if (n == 0 && messages.constant_invariants.is_empty())
+        || matches!(e, Stop::TableFull(_) | Stop::Startup { .. })
+        || matches!(m.authority, crate::capability::Authority::NoEffects(_))
+    {
         return e;
     }
-    let startup = || m.prints.borrow()[..count].to_vec();
-    match e {
-        Stop::Unsupported(why) => Stop::UnsupportedAfterStartup {
-            why,
-            startup: startup(),
-        },
-        Stop::Fault(why) => Stop::FaultAfterStartup {
-            why,
-            startup: startup(),
-        },
-        e => e,
+    Stop::Startup {
+        stop: Box::new(e),
+        prints: m.prints.borrow()[..n].to_vec(),
+        warned: messages.constant_invariants.clone(),
     }
 }
 
-/// The stop a check on `m` under `limits` reports for `e`, whatever caught it
-pub(crate) fn settle(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
-    // an unseeded draw can steer the compiled pipeline onto another branch, so
-    // do not record a cross-backend dispute for this evaluation
-    match settle_limits(m, limits, e) {
-        Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
-        e => e,
-    }
-}
-
-/// Apply search and simulation limits without disguising faults as resource stops
-pub(crate) fn settle_limits(m: &Machine<'_>, limits: &Limits, e: Stop) -> Stop {
-    // evaluation that stopped short of the memory it may hold stopped for it, whatever it
-    // was evaluating and whatever caught the fault on the way out
+/// Normalize resource failures before attaching any output, for every execution mode
+pub(crate) fn settle_result<T>(
+    m: &Machine<'_>,
+    limits: &Limits,
+    result: Result<T, Stop>,
+) -> Result<T, Stop> {
     if let Some(why) = m.memory.stopped()
-        && !matches!(
-            e,
-            Stop::TableFull(_) | Stop::Fault(_) | Stop::FaultAfterStartup { .. }
-        )
+        && !matches!(result, Err(Stop::TableFull(_) | Stop::Fault(_)))
     {
-        return Stop::Memory(why);
+        return Err(after_startup(m, Stop::Memory(why)));
     }
-    match e {
-        Stop::Unsupported(_) | Stop::MaybeEval(_) | Stop::UnsupportedAfterStartup { .. }
-            if m.expired() =>
-        {
-            Stop::Limit(limits.passed())
-        }
-        e => e,
-    }
+    result.map_err(|e| {
+        let reason = match e {
+            Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => {
+                Stop::Limit(limits.passed())
+            }
+            Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
+            e => e,
+        };
+        after_startup(m, reason)
+    })
 }
 
 /// `_POSSIBLE`'s register as `m`'s search left it, and as Init's states did, which a search
@@ -2809,8 +2782,7 @@ fn run_with<'a, F: FnMut(Progress)>(
             finalizing,
             input: SearchInput::Full,
         },
-    )
-    .map_err(|e| after_startup(m, e))?;
+    )?;
     let finalized = ending
         .map(|ending| finish_search(m, &found.0, &found.1, ending))
         .transpose()?;
@@ -3155,13 +3127,6 @@ fn unreduced_liveness<'p>(
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
-/// The SYMMETRY's permutations, each a map of model values; none for a set TLC warns "contains
-/// less than two elements" and checks without symmetry, though its members may be permutations
-/// other than the identity
-pub(crate) fn permutations_of<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
-    permutations(m, e)
-}
-
 /// Result of canonicalizing a state under `SYMMETRY`
 #[derive(Debug, PartialEq)]
 pub(crate) struct Orbit {
@@ -3478,25 +3443,6 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
-/// The arguments of the operator the SYMMETRY's definition applies outermost. TLC compares
-/// their number with the set's (`Tool.getSymmetryPerms`), and reduces nothing where the set has
-/// no more members than that, so a set whose members are listed one by one never reduces
-fn written_operands(m: &Machine<'_>, e: &Expr) -> usize {
-    let ExprKind::Call(op, _) = &e.kind else {
-        return 0;
-    };
-    match &m.prog.hir.ops[*op].body.kind {
-        ExprKind::SetEnum(xs) | ExprKind::Builtin(_, xs) | ExprKind::Call(_, xs) => xs.len(),
-        ExprKind::If(..) => 3,
-        ExprKind::Case(arms, other) => arms.len() + usize::from(other.is_some()),
-        // the function and its argument, or the record and its field
-        ExprKind::App(..) | ExprKind::Field(..) => 2,
-        // the bounds of a set constructor are no arguments of it
-        ExprKind::SetMap(..) | ExprKind::SetFilter(..) | ExprKind::Choose(..) => 1,
-        _ => 0,
-    }
-}
-
 /// The functions a SYMMETRY lists. TLC checks Java classes before it compares the set's size with
 /// its written operands (`Tool.getSymmetryPerms`) and stops where one is wrong, so a set it would
 /// go on to ignore is refused too. It takes only a set enumeration of `FcnRcdValue`s, never a lazy
@@ -3517,11 +3463,28 @@ fn symmetry_members(m: &Machine<'_>, set: &Value) -> R<Items<Value>> {
     Ok(members)
 }
 
-pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
-    let set = m.eval(e, &None, &Ctx::CONSTANT)?;
+/// The permutations of the SYMMETRY that `op` defines, each a map of model values; none for a set
+/// TLC warns "contains less than two elements" and checks without symmetry, though its members
+/// may be permutations other than the identity. That is one of no more members than `op` is
+/// written with operands, so a set whose members are listed one by one never reduces
+pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Vec<HashMap<Atom, Value>>> {
+    let set = m.eval(&op.body, &None, &Ctx::CONSTANT)?;
     let members = symmetry_members(m, &set)?;
-    if members.len() < 2 || members.len() <= written_operands(m, e) {
-        return Ok(Vec::new());
+    match op.written_operands {
+        // TLC crashes casting such a body to an operator application (exit 255)
+        None => {
+            return Err(Fault::unsupported(
+                "a SYMMETRY whose definition is not an operator application, such as a LET",
+            ));
+        }
+        Some(operands) if operands > 0 && members.len() <= operands => return Ok(Vec::new()),
+        // with no operand to set the set aside by, TLC crashes sizing the group (exit 255)
+        Some(_) if members.len() < 2 => {
+            return Err(Fault::unsupported(
+                "a SYMMETRY of fewer than two functions written without operands, such as {}",
+            ));
+        }
+        Some(_) => {}
     }
     let mut out = Vec::new();
     for p in members.iter() {
@@ -4056,7 +4019,8 @@ impl<'p> Machine<'p> {
         match &known.decided {
             Some(Decided::False) => return Ok(InModel::Pruned),
             Some(Decided::NotBoolean(_)) => {
-                let expr = self.prog.conjuncts[known.held].at.expr(self.prog);
+                let decided = &self.constraints().conjuncts(Asked::All)[known.held];
+                let expr = decided.at.expr(self.prog);
                 return Ok(InModel::NotBoolean(
                     Pruner::Constraint,
                     CheckError::predicate(self.prog, expr, "CONSTRAINT"),
@@ -4066,15 +4030,14 @@ impl<'p> Machine<'p> {
             None => {}
         }
         // the unreduced symmetry liveness pass checks only real pruners, never `_Possible!_Track`
-        let temporal = checks == Checks::Temporal;
-        let conjuncts_end = if temporal {
-            self.prog.user_conjuncts
-        } else {
-            self.prog.conjuncts.len()
+        let asked = match checks {
+            Checks::Temporal => Asked::Cfg,
+            Checks::All => Asked::All,
         };
+        let conjuncts = self.constraints().conjuncts(asked);
         self.level.set(level);
         let cx = Ctx::succ(None, t);
-        for c in &self.prog.conjuncts[known.held.min(conjuncts_end)..conjuncts_end] {
+        for c in &conjuncts[known.held.min(conjuncts.len())..] {
             match early::holds(self, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
                 Ok(true) => {}
                 Ok(false) => return Ok(InModel::Pruned),
@@ -4097,12 +4060,7 @@ impl<'p> Machine<'p> {
             self.level.set(level.saturating_sub(1));
             let cx = Ctx::succ(Some(s), t);
             let mut out = None;
-            let act_end = if temporal {
-                self.prog.user_action_constraints
-            } else {
-                self.prog.plan.action_constraints.len()
-            };
-            for c in &self.prog.plan.action_constraints[..act_end] {
+            for c in self.action_constraints(asked) {
                 match holds(c, &cx, Pruner::ActionConstraint) {
                     Ok(Some(res)) => {
                         out = Some(Ok(res));
@@ -4359,10 +4317,11 @@ impl<'m, 'p> Search<'m, 'p> {
             && self.perms.is_empty()
             && self.graph.is_none()
             && self.cont.is_none()
-            && par::can_parallelize(self.prog, &self.limits, self.live.as_ref()))
+            && par::can_parallelize(self.m, &self.limits, self.live.as_ref()))
         .then(|| InitFan {
             m,
             prog,
+            perms: self.perms.clone(),
             limits: self.limits.clone(),
             check_invs: !par::inv_uses_level(prog),
             started: None,
@@ -4659,7 +4618,7 @@ impl<'m, 'p> Search<'m, 'p> {
             && self.checks == Checks::All
             && self.graph.is_none()
             && self.cont.is_none()
-            && par::can_parallelize(self.prog, &self.limits, self.live.as_ref());
+            && par::can_parallelize(self.m, &self.limits, self.live.as_ref());
         let check_invs_on_kept = self.prog.plan.view.is_none()
             && self.perms.is_empty()
             && !par::inv_uses_level(self.prog);
@@ -4674,7 +4633,13 @@ impl<'m, 'p> Search<'m, 'p> {
 
             let use_par = par_eligible && level.len() >= par::PAR_THRESHOLD;
             if use_par && pool.is_none() {
-                pool = ParPool::new(self.m, self.prog, &self.limits, self.m.deadline());
+                pool = ParPool::new(
+                    self.m,
+                    self.prog,
+                    &self.perms,
+                    &self.limits,
+                    self.m.deadline(),
+                );
                 if pool.is_none() {
                     par_eligible = false;
                 }
@@ -7928,8 +7893,8 @@ impl<'m, 'p> Search<'m, 'p> {
             features: tr::SpecFeatures {
                 symmetry: !self.perms.is_empty(),
                 view: self.prog.plan.view.is_some(),
-                constraint: self.prog.user_conjuncts != 0,
-                action_constraint: self.prog.user_action_constraints != 0,
+                constraint: self.m.constraints().prunes_states(),
+                action_constraint: self.m.constraints().prunes_steps(),
             },
             failure,
             display: tr::TraceDisplayPolicy::Full,
@@ -9017,8 +8982,8 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
     fn initial(&self, node: u32) -> R<u32> {
         let search = self.search;
         let kept = &search.nodes[node as usize].state;
-        // with no user CONSTRAINT Init's first state in a view is the one the search kept for it
-        if search.prog.user_conjuncts == 0 {
+        // with no active CONSTRAINT Init's first state in a view is the one the search kept for it
+        if !search.m.constraints().prunes_states() {
             return self.number(kept);
         }
         if let Some(&hit) = self.initial.borrow().get(&node) {
