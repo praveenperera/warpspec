@@ -868,7 +868,7 @@ pub(crate) fn sim_behavior_file(
     Ok(crate::HeldWrite {
         path,
         data: out.into_bytes(),
-        append: false,
+        update: crate::HeldUpdate::Replace,
         create_parents: true,
     })
 }

@@ -1,22 +1,20 @@
 //! A state dump beside its destination until the check's answer stands
 //!
-//! The search writes a sibling file, which a rename puts in place at once, so a check that
-//! stops, faults or is killed leaves the destination as it was. A destination that is no
-//! regular file, such as a pipe or `/dev/stdout`, takes the finished dump's bytes instead
+//! The search writes an [`AtomicFile`], so a check that stops, faults or is killed leaves the
+//! destination as it was
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io;
+use std::path::Path;
 
-use tempfile::{Builder, NamedTempFile};
 use warpspec_interp::DumpFormat;
 
+use crate::atomic::AtomicFile;
 use crate::request::dumps::StateDump;
 
 pub(crate) struct Staged {
     pub(crate) dump: StateDump,
-    file: NamedTempFile,
-    target: Target,
+    file: AtomicFile,
 }
 
 /// Turns a write past the file size limit into an error the check reports, where SIGXFSZ
@@ -47,53 +45,12 @@ impl Drop for LimitErrors {
     }
 }
 
-enum Target {
-    /// Renamed over this file, a symbolic link's own target
-    Rename(PathBuf),
-    /// Copied into what is there
-    Copy,
-}
-
 impl Staged {
     /// A stage for `dump`, refused where its destination could not take the finished file
     pub(crate) fn new(dump: StateDump) -> io::Result<Self> {
-        let open = || {
-            let mut builder = Builder::new();
-            builder.prefix(".warpspec-dump-").suffix(".part");
-            // the staged file's own path would only hide which directory is missing
-            fs::metadata(parent(&dump.path))?;
-            match fs::metadata(&dump.path) {
-                Ok(m) if m.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
-                Ok(m) if m.is_file() => {
-                    // a file this user may not write stays as it is
-                    OpenOptions::new().write(true).open(&dump.path)?;
-                    let real = fs::canonicalize(&dump.path)?;
-                    let file = builder
-                        .permissions(m.permissions())
-                        .tempfile_in(parent(&real))?;
-                    Ok((file, Target::Rename(real)))
-                }
-                Ok(_) => Ok((builder.tempfile()?, Target::Copy)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    // a link that leads nowhere would be replaced, not followed
-                    let real = match fs::read_link(&dump.path) {
-                        Ok(to) => parent(&dump.path).join(to),
-                        Err(_) => dump.path.clone(),
-                    };
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        builder.permissions(fs::Permissions::from_mode(0o666));
-                    }
-                    let file = builder.tempfile_in(parent(&real))?;
-                    Ok((file, Target::Rename(real)))
-                }
-                Err(e) => Err(e),
-            }
-        };
-        let (file, target) = open()
+        let file = AtomicFile::new(&dump.path)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dump.path.display())))?;
-        Ok(Self { dump, file, target })
+        Ok(Self { dump, file })
     }
 
     /// Where the search writes
@@ -116,58 +73,8 @@ impl Staged {
                 format!("cannot write the state dump: {}: {e}", path.display()),
             )
         };
-        match self.target {
-            Target::Rename(real) => {
-                let backup = if real.try_exists().map_err(failed)? {
-                    let dir = tempfile::tempdir_in(parent(&real)).map_err(failed)?;
-                    let previous = dir.path().join("previous");
-                    back_up(&real, &previous, |real, previous| {
-                        fs::hard_link(real, previous)
-                    })
-                    .map_err(failed)?;
-                    Some(dir)
-                } else {
-                    None
-                };
-                self.file.persist(&real).map_err(|e| failed(e.error))?;
-                if let Err(error) = finish() {
-                    match backup {
-                        Some(dir) => fs::rename(dir.path().join("previous"), &real),
-                        None => fs::remove_file(&real),
-                    }
-                    .map_err(|e| {
-                        io::Error::other(format!("{error}; cannot restore {}: {e}", real.display()))
-                    })?;
-                    return Err(error);
-                }
-                Ok(())
-            }
-            Target::Copy => {
-                let mut out = OpenOptions::new().write(true).open(&path).map_err(failed)?;
-                io::copy(&mut File::open(self.file.path()).map_err(failed)?, &mut out)
-                    .map_err(failed)?;
-                out.flush().map_err(failed)?;
-                finish()
-            }
-        }
-    }
-}
-
-/// Keeps the file at `real` as `previous` too, by `link`, or as a copy on a file system
-/// without hard links
-fn back_up(
-    real: &Path,
-    previous: &Path,
-    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    link(real, previous).or_else(|_| fs::copy(real, previous).map(drop))
-}
-
-/// The directory `path` is in
-fn parent(path: &Path) -> &Path {
-    match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
+        let installed = self.file.install().map_err(failed)?;
+        finish().map_err(|error| installed.undo(error))
     }
 }
 
@@ -181,6 +88,8 @@ pub(super) fn field(format: DumpFormat) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn dump(path: PathBuf) -> StateDump {
@@ -216,18 +125,6 @@ mod tests {
             (fs::read_to_string(&path).unwrap().as_str(), entries()),
             ("after", 1)
         );
-    }
-
-    #[test]
-    fn a_file_system_without_hard_links_keeps_a_copy() {
-        let dir = tempfile::tempdir().unwrap();
-        let (real, previous) = (dir.path().join("real"), dir.path().join("previous"));
-        let no_links = |_: &Path, _: &Path| Err(io::ErrorKind::Unsupported.into());
-        assert!(back_up(&real, &previous, no_links).is_err());
-        fs::write(&real, "before").unwrap();
-        back_up(&real, &previous, no_links).unwrap();
-        fs::write(&real, "after").unwrap();
-        assert_eq!(fs::read_to_string(&previous).unwrap(), "before");
     }
 
     #[test]

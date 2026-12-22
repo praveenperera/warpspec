@@ -1350,6 +1350,16 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// Runs `write` and makes every write it holds a trace dump's
+    pub(super) fn holding_trace_dump<T>(&self, write: impl FnOnce() -> R<T>) -> R<T> {
+        let first = self.pending_writes.borrow().len();
+        let written = write()?;
+        for w in &mut self.pending_writes.borrow_mut()[first..] {
+            w.by = HeldBy::TraceDump;
+        }
+        Ok(written)
+    }
+
     /// Checks the destinations while the search memory budget still applies
     pub(crate) fn prepare_writes(&self) -> R<PendingWrites> {
         let writes = self.pending_writes.take();
@@ -3389,12 +3399,28 @@ impl PendingWrites {
     /// The writes in evaluation order, ready to commit before printing the answer
     pub fn into_writes(self) -> impl Iterator<Item = HeldWrite> {
         self.0.into_iter().map(|w| HeldWrite {
-            append: w.appends(),
+            update: match (w.by, w.mode) {
+                (_, WriteMode::Append) => HeldUpdate::Append,
+                (HeldBy::TraceDump, WriteMode::Replace) => HeldUpdate::ReplaceWhole,
+                (HeldBy::Search | HeldBy::Finalizer, WriteMode::Replace) => HeldUpdate::Replace,
+            },
             create_parents: w.create_parents,
             path: w.path,
             data: w.data,
         })
     }
+}
+
+/// How a held write changes its file once the check's answer stands
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldUpdate {
+    /// Adds to the end of the file, as the spec's own writers do
+    Append,
+    /// Writes over the file in place, as the spec's own writers do
+    Replace,
+    /// Replaces the file at once with an output of the command, which a failure of this write
+    /// or of a later one leaves as it was
+    ReplaceWhole,
 }
 
 /// One pending write with its destination and creation policy
@@ -3404,8 +3430,8 @@ pub struct HeldWrite {
     pub path: PathBuf,
     /// The bytes it writes
     pub data: Vec<u8>,
-    /// Whether it adds to the file rather than replacing it
-    pub append: bool,
+    /// How it changes the file
+    pub update: HeldUpdate,
     /// Whether it creates the file's missing directories first
     pub create_parents: bool,
 }

@@ -1,4 +1,5 @@
 //! Check a specification from a single interpreter startup
+mod atomic;
 mod cache;
 mod commands;
 mod conform;

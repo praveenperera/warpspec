@@ -1357,6 +1357,106 @@ fn a_failed_file_commit_restores_the_state_dump() {
     assert_eq!(fs::read(dir.path().join("trace.json")).unwrap(), b"before");
 }
 
+/// A trace file is there whole or not at all: one that passes the file size limit, or that a
+/// later write fails after, leaves the path as it was and nothing beside it
+#[cfg(unix)]
+#[test]
+fn a_failed_trace_write_leaves_no_partial_file() {
+    const LAST: u64 = 40;
+    let dir = model();
+    let at = |name: &str| dir.path().join(name);
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    fs::write(at("Ring.cfg"), cfg).unwrap();
+    // `Post` reads the finished search, as a constant definition would write at startup
+    let spec = |last: u64| {
+        let text = format!(
+            "---- MODULE Ring ----\nEXTENDS Naturals, Json, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < {last}\nPost == TLCGet(\"distinct\") > 0 /\\ JsonSerialize(\"post.json\", [i \\in 1..2000 |-> i])\n====\n"
+        );
+        fs::write(at("Ring.tla"), text).unwrap();
+    };
+    let capped = |blocks: &str, cpu: &str, flag: &str, name: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir.path())
+            .args(["-c", "ulimit -f \"$1\"; shift; exec \"$@\"", "sh", blocks])
+            .arg(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["check", "Ring.tla", "--json", "--no-cache"])
+            .args(["--cpu-backend", cpu, flag, name]);
+        cmd
+    };
+    let refused = |cmd: &mut Command, context: &str| {
+        let r = run(cmd, 1);
+        assert_eq!(r["result"], "stopped", "{context}: {r}");
+        assert_eq!(r["error"]["reason"], "fault", "{context}: {r}");
+        let message = r["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("cannot commit the check's writes: File too large"),
+            "{context}: {message}"
+        );
+        for key in ["stats", "trace", "violation", "trace_dumps"] {
+            assert!(r[key].is_null(), "{context}: {r}");
+        }
+    };
+
+    spec(LAST);
+    for (flag, name) in [
+        ("--dump-trace-json", "trace.json"),
+        ("--dump-trace-tla", "Trace.tla"),
+    ] {
+        for cpu in ["interp", "jit"] {
+            let context = format!("{flag} on {cpu}");
+            refused(&mut capped("1", cpu, flag, name), &context);
+            assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla"], "{context}");
+
+            fs::write(at(name), "before").unwrap();
+            refused(&mut capped("1", cpu, flag, name), &context);
+            assert_eq!(fs::read_to_string(at(name)).unwrap(), "before");
+            assert_eq!(files(&dir).len(), 3, "{context}: {:?}", files(&dir));
+
+            // the same check with room for the file replaces it whole
+            let r = run(&mut capped("unlimited", cpu, flag, name), 12);
+            assert_eq!(r["trace_dumps"][0]["path"], name, "{r}");
+            assert_eq!(files(&dir).len(), 3, "{context}: {:?}", files(&dir));
+            let text = fs::read_to_string(at(name)).unwrap();
+            if name == "trace.json" {
+                let state = |x: u64| json!([x + 1, {"x": x}]);
+                let next = json!({"name":"Next","location":{"beginLine":5,"beginColumn":9,"endLine":5,"endColumn":18,"module":"Ring"}});
+                let steps = (0..LAST).map(|x| json!([state(x), next, state(x + 1)]));
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap(),
+                    json!({
+                        "counterexample": {
+                            "action": steps.collect::<Vec<_>>(),
+                            "state": (0..=LAST).map(state).collect::<Vec<_>>(),
+                        },
+                        "vars": ["x"],
+                    })
+                );
+            } else {
+                assert!(text.starts_with("---- MODULE Trace ----\n"), "{text}");
+                assert!(text.ends_with("\n\n===="), "{text}");
+            }
+            fs::remove_file(at(name)).unwrap();
+        }
+    }
+
+    // the trace fits, and the POSTCONDITION's own file after it does not
+    spec(1);
+    fs::write(at("Ring.cfg"), format!("{cfg}POSTCONDITION Post\n")).unwrap();
+    let post = ["Ring.cfg", "Ring.tla", "post.json"];
+    for before in [None, Some("before")] {
+        if let Some(text) = before {
+            fs::write(at("trace.json"), text).unwrap();
+        }
+        refused(
+            &mut capped("1", "interp", "--dump-trace-json", "trace.json"),
+            "a later write",
+        );
+        assert_eq!(fs::read_to_string(at("trace.json")).ok().as_deref(), before);
+        let expected = post.into_iter().chain(before.map(|_| "trace.json"));
+        assert_eq!(files(&dir), expected.collect::<Vec<_>>());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn trace_permissions_are_checked_in_the_postcondition() {

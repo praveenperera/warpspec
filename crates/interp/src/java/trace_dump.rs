@@ -75,8 +75,10 @@ impl Machine<'_> {
                     let why = FileWriter::Json.unopened(&dump.path, Unopened::NotDirectory);
                     return Err(Fault::eval(why));
                 }
-                self.write_file(JavaNative::JsonSerialize, &path, text.into_bytes())
-                    .map_err(|f| unwritten(&dump.path, f))?;
+                self.holding_trace_dump(|| {
+                    self.write_file(JavaNative::JsonSerialize, &path, text.into_bytes())
+                })
+                .map_err(|f| unwritten(&dump.path, f))?;
                 true
             }
             TraceFormat::Tla { module } => {
@@ -84,7 +86,7 @@ impl Machine<'_> {
                     "---- MODULE {module} ----\nLOCAL INSTANCE TLC\n\nCounterExample == \n\t{}\n\n====",
                     trace.to_tla_string(budget)?
                 );
-                self.serialize_module(&dump.path, &text)?
+                self.holding_trace_dump(|| self.serialize_module(&dump.path, &text))?
             }
         };
         if !written {
