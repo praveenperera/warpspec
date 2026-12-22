@@ -446,6 +446,89 @@ Alias == [p |-> G]"#;
     refusal(model.check(Recorded::default()));
 }
 
+/// TLC computes a constant definition nothing uses, and the strings it makes there rank before
+/// the search's own. CHOOSE then takes the earlier of two strings, which decides the verdict
+#[test]
+fn a_string_an_unused_constant_makes_is_ranked_at_startup() {
+    let sized = "algo |-> \"Sugiyama\", view_width |-> 1000, node_width |-> 96, node_height |-> 96";
+    let layout =
+        |opts: &str| format!("NodesOfDirectedMultiGraph({{1, 2}}, {{<<1, 2>>}}, [{sized}{opts}])");
+    let dot = |graph: &str| format!("DotDiGraph([{graph}], LAMBDA v : v, LAMBDA e : e)");
+    // the module, the unused definition, how the step spells the string, and the string where
+    // the definition makes it
+    let prefix = "LongestCommonPrefix({\"reviewprefix1\", \"reviewprefix2\"})".to_owned();
+    let cut = "SubSeq(\"reviewprefix1\", 1, 12)";
+    let height = r#""view_" \o "height""#;
+    let layering = r#""layer" \o "ing""#;
+    let tall = ", view_height |-> 1800";
+    let full = ", view_height |-> 1800, layering |-> \"LONGEST_PATH\"";
+    let cases = [
+        ("SequencesExt", prefix, cut, Some("reviewprefix")),
+        ("SequencesExt", "TRUE".to_owned(), cut, None),
+        // an option the layout looks up and does not find
+        ("SVG", layout(""), height, Some("view_height")),
+        ("SVG", layout(tall), layering, Some("layering")),
+        ("SVG", layout(full), r#""layer" \o "s""#, None),
+        // a field the graph lacks
+        (
+            "GraphViz",
+            dot("a |-> {1}"),
+            r#""no" \o "de""#,
+            Some("node"),
+        ),
+        (
+            "GraphViz",
+            dot("node |-> {1}"),
+            r#""ed" \o "ge""#,
+            Some("edge"),
+        ),
+        ("GraphViz", "TRUE".to_owned(), r#""ed" \o "ge""#, None),
+    ];
+    let model = Model::new("Ranked", "", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    for (module, unused, spelled, made) in cases {
+        model.write(&format!(
+            "EXTENDS {module}, Sequences, Naturals\nVARIABLE x\nUnused == {unused}\nInit == x = \"\"\n\
+             Next == x' = CHOOSE s \\in {{\"z\" \\o \"z\", {spelled}}} : TRUE\n\
+             Inv == x = \"\" \\/ Len(x) = 2"
+        ));
+        let plain = (150, "Cannot find source file for module");
+        let r = model.check(Recorded::default());
+        let Some(made) = made else {
+            model.compare_tlc(plain, (0, "3 states generated, 2 distinct states found"));
+            let r = r.unwrap();
+            assert_eq!(r.verdict, Verdict::Passed, "{unused}");
+            assert_eq!((r.stats.generated, r.stats.distinct), (3, 2), "{unused}");
+            continue;
+        };
+        let last = format!("x = \"{made}\"");
+        model.compare_tlc(plain, (12, &last));
+        model.compare_tlc(plain, (12, "2 states generated, 2 distinct states found"));
+        // the layout itself is Java's, so its refusal must come before any answer
+        if module == "SVG" {
+            assert!(refusal(r).contains("Java graph layout"), "{unused}");
+            continue;
+        }
+        let r = r.unwrap();
+        let violated = Verdict::Violated {
+            invariant: "Inv".into(),
+        };
+        assert_eq!(r.verdict, violated, "{unused}");
+        assert_eq!((r.stats.generated, r.stats.distinct), (2, 2), "{unused}");
+        assert!(r.trace.expect("a trace").text.contains(&last), "{unused}");
+    }
+
+    model.write(
+        "EXTENDS SequencesExt\nVARIABLE x\n\
+         Prefix == LongestCommonPrefix({\"reviewprefix1\", \"reviewprefix2\"})\n\
+         Init == x = Prefix\nNext == UNCHANGED x\nInv == x = SubSeq(\"reviewprefix1\", 1, 12)",
+    );
+    let plain = (150, "Cannot find source file for module");
+    model.compare_tlc(plain, (0, "2 states generated, 1 distinct states found"));
+    let r = model.check(Recorded::default()).unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 1));
+}
+
 #[test]
 fn a_failed_nonconstant_substitution_is_a_configuration_error() {
     let model = Model::new(

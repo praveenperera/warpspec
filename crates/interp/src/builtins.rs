@@ -1529,22 +1529,25 @@ impl<'p> Machine<'p> {
                 "DotDiGraph: first argument {g} is not a graph record"
             )));
         };
+        // the Java interns each name as it looks the field up, the edges' after the nodes' labels
         let field = |n: &str| {
-            let a = i.get(n)?;
-            fs.iter().find(|(k, _)| *k == a).map(|(_, v)| v)
+            let a = i.atom(n);
+            fs.iter()
+                .find(|(k, _)| *k == a)
+                .map(|(_, v)| v)
+                .ok_or_else(|| {
+                    Fault::eval(format!(
+                        "DotDiGraph: graph record {g} must have 'node' and 'edge' fields"
+                    ))
+                })
         };
-        let (Some(nodes_val), Some(edges_val)) = (field("node"), field("edge")) else {
-            return Err(Fault::eval(format!(
-                "DotDiGraph: graph record {g} must have 'node' and 'edge' fields"
-            )));
-        };
+        let nodes_val = field("node")?;
         if self.prog.fp.is_none() {
             self.record_choice(crate::eval::Draws::Other);
         }
         let fp64 =
             warpspec_tlc_value::tlc_ext::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)))?;
         let nodes = nodes_val.members(budget)?;
-        let edges = edges_val.members(budget)?;
         let mut out = String::from("digraph MyGraph {");
         for n in nodes.iter() {
             budget.tick()?;
@@ -1554,6 +1557,7 @@ impl<'p> Machine<'p> {
             budget.reserve_str(&mut out, piece.len())?;
             out.push_str(&piece);
         }
+        let edges = field("edge")?.members(budget)?;
         for e in edges.iter() {
             budget.tick()?;
             let Some(pair) = self.to_tuple(e)? else {

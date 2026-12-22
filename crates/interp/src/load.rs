@@ -2092,8 +2092,8 @@ impl<'a> Loader<'a> {
         seeded: bool,
     ) -> L<StartupPlan> {
         let effects = op_effects(ops);
-        let repeat_shows = op_repeat_shows(ops, assumes, seeded);
-        let makes_strings = op_makes_strings(ops);
+        let makes_strings = op_makes_strings(ops, &self.interner);
+        let repeat_shows = op_repeat_shows(ops, assumes, seeded, &makes_strings);
         let shows = |id: OpId| effects[id.index()] || makes_strings[id.index()];
         // a definition that draws is computed in its place too, as the search refuses a draw
         let draws = ops_reaching(ops, is_draw_bi);
@@ -2258,7 +2258,7 @@ impl<'a> Loader<'a> {
         let shows = |e: &Expr| {
             matches!(e.kind, ExprKind::Unsupported(_))
                 || matches!(&e.kind, ExprKind::Builtin(bi, _)
-                    if is_effect_bi(bi) || is_draw_bi(bi) || makes_strings_bi(bi))
+                    if is_effect_bi(bi) || is_draw_bi(bi) || makes_strings_bi(bi, &self.interner))
         };
         // a name two definitions share is compiled as the kept one, and counted as the dropped
         // one by its spelling, since a use may mean either
@@ -2974,7 +2974,7 @@ impl<'a> Loader<'a> {
         let sany_levels = crate::level::op_levels(&ops, LevelSemantics::SanyLexical);
         let volatile = op_volatile(&ops);
         let effectful = op_effectful(&ops);
-        let makes_strings = op_makes_strings(&ops);
+        let makes_strings = op_makes_strings(&ops, &self.interner);
         let read_vars = op_read_vars(&ops);
         let total_vars = self.var_names.len();
         let mut cache_plan: Vec<CachePlan> = vec![CachePlan::default(); ops.len()];
@@ -5148,7 +5148,12 @@ fn op_effects(ops: &[OpDef]) -> Vec<bool> {
 /// the spec may write a file or start a process. TLC evaluates nothing but what its
 /// definitions without parameters and the `assumes` reach, and the definitions the cfg names
 /// are among them
-fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> Vec<bool> {
+fn op_repeat_shows(
+    ops: &[OpDef],
+    assumes: &[(String, Expr)],
+    seeded: bool,
+    makes_strings: &[bool],
+) -> Vec<bool> {
     let changes = ops_reaching(
         ops,
         |bi| matches!(bi, BuiltinId::Java(j) if j.id().changes_files()),
@@ -5175,8 +5180,7 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
     });
     if !seeded {
         let draws = ops_reaching(ops, |bi| matches!(bi, BuiltinId::RandomElement));
-        let strings = op_makes_strings(ops);
-        for ((s, &d), &st) in shows.iter_mut().zip(&draws).zip(&strings) {
+        for ((s, &d), &st) in shows.iter_mut().zip(&draws).zip(makes_strings) {
             *s |= d && st;
         }
     }
@@ -5351,22 +5355,17 @@ fn op_read_vars(ops: &[OpDef]) -> Vec<BTreeSet<VarId>> {
     }
 }
 
-/// Which operators may make a string when evaluated (`\o`, `Tail`, `SubSeq`, `ToString`),
-/// which TLC interns, ranking it, as it makes it: TLC makes the strings of a constant
+/// Which operators may make a string when evaluated, as `\o` and `ToString` do, beyond those
+/// `interner` holds from the parsed spec, which TLC interns, ranking it, as it makes it: TLC makes the strings of a constant
 /// definition as it computes every one at startup, in their order, so a definition that
 /// makes one is evaluated at startup too
-fn op_makes_strings(ops: &[OpDef]) -> Vec<bool> {
-    ops_reaching(ops, makes_strings_bi)
+fn op_makes_strings(ops: &[OpDef], interner: &Interner) -> Vec<bool> {
+    ops_reaching(ops, |bi| makes_strings_bi(bi, interner))
 }
 
 /// Whether `bi` may make a string ([`op_makes_strings`])
-fn makes_strings_bi(bi: &BuiltinId) -> bool {
-    // a pure Java operation that creates no names can fold at first use.
-    // its arguments are still walked for effects and new names
-    matches!(
-        bi,
-        BuiltinId::Concat | BuiltinId::Tail | BuiltinId::SubSeq | BuiltinId::ToString
-    ) || matches!(bi, BuiltinId::Java(op) if !op.same_everywhere())
+fn makes_strings_bi(bi: &BuiltinId, interner: &Interner) -> bool {
+    bi.may_make_string(|name| interner.get(name).is_some())
 }
 
 /// Whether `bi` draws at random

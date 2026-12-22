@@ -83,7 +83,7 @@ Use `I!Foo = 2` or `I!Foo <- Two` to select a named instance's definition. Use `
 
 If a constant replacement reads an unassigned state variable during startup, the configuration fails with exit code 151. A failed constant-level expression is evaluated again when the model uses it.
 
-The interpreter uses the definitions in a local `TransitiveClosure` module when no Java method replaces them. It can search a model whose `ALIAS` alone uses `SVG!NodesOfDirectedMultiGraph`. If a trace needs the layout coordinates, the interpreter stops without a verdict.
+The interpreter uses the definitions in a local `TransitiveClosure` module when no Java method replaces them. It can search a model whose `ALIAS` alone uses `SVG!NodesOfDirectedMultiGraph`. It stops without a verdict if a trace needs the layout coordinates, or if the spec never mentions an option name the layout reads, such as `view_height`.
 
 Module-scoped config values apply when the Java operator has a different parameter count and TLC keeps the source definition. For example, `CONSTANT factorial = [Combinatorics] 7` assigns the function value itself. The `SequencesExt` replacement operators use Java string rules for strings and the module definitions for other sequences.
 
