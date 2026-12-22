@@ -40,7 +40,7 @@ pub(crate) enum Unproven {
 /// conversion: an interval becomes a normalized enumeration, and anything else is unchanged
 pub(crate) fn converted(f: &SetFacts) -> SetFacts {
     match f.class {
-        SetClass::Interval => SetFacts {
+        SetClass::Interval | SetClass::Reducible => SetFacts {
             class: SetClass::Enumerated,
             ..*f
         },
@@ -101,7 +101,7 @@ pub(crate) fn require(
             }
             match (f.class, f.keys) {
                 // `SetEnumValue.toSetEnum` is the set itself, and `IntervalValue`'s preallocates
-                (SetClass::Enumerated | SetClass::Interval, _) => Ok(()),
+                (SetClass::Enumerated | SetClass::Interval | SetClass::Reducible, _) => Ok(()),
                 (SetClass::Lazy(_), _) => Err(Unproven::Form(
                     "TLCEval of a set TLC keeps lazily, which it lists and may cache in place",
                 )),

@@ -12,6 +12,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::JavaOperator;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
+use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
 use warpspec_value::canon::{CanonValue, OpError, ops, to_tlc_string};
@@ -29,7 +30,7 @@ use crate::pipeline::core_ir::{
     Bound as PlanBound, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
-use crate::pipeline::schema::repr::project;
+use crate::pipeline::schema::repr::{Maps, project};
 use crate::pipeline::types::{DeclineReason, EffectGrant};
 
 /// A resolved binary operator with its lexical frame, not the caller's
@@ -58,6 +59,9 @@ impl<'a> Spec<'a> {
         // higher-order Java calls require an operand proof, not eager value arguments
         if let Some(proof) = self.applications.folds.get(&e.id()) {
             return self.fold(proof, args, env, st, e.id());
+        }
+        if let (B::BagMethod(check), [operand, body]) = (b, args) {
+            return self.bag_method(check, operand, body, env, st, id);
         }
         let Some(arity) = arity(b) else {
             return unsupported(format!("the operator {b:?}"));
@@ -278,6 +282,38 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// `SetToBag(S)` and `BagToSet(B)`: TLC converts the operand in Java, failing on a value
+    /// of another kind, and the source body gives the result
+    fn bag_method(
+        &mut self,
+        check: BagCheck,
+        operand: &'a Expr,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let sort = sorts::of(&self.value(operand, env, st)?);
+        let (converts, what) = match check {
+            BagCheck::Set => (matches!(sort, Sort::Set(_)), "a finite set"),
+            BagCheck::Function => (sort.is_function(), "a function with a finite domain"),
+            BagCheck::Image | BagCheck::Difference | BagCheck::Subset | BagCheck::Union => {
+                return unsupported("a Bags operator without a proven operand plan");
+            }
+        };
+        if converts {
+            return self.value(body, env, st);
+        }
+        if matches!(sort, Sort::Bottom | Sort::Dynamic) {
+            return unsupported("a Bags operator on a value whose shape varies across states");
+        }
+        self.fail(
+            FaultCause::ModuleError,
+            format!("A Bags operator was applied to a value that is not {what}"),
+            id,
+        )
+    }
+
     /// Bind the Java operands exactly once, including arguments the body never reads
     fn fold(
         &mut self,
@@ -410,7 +446,10 @@ impl<'a> Spec<'a> {
             }
             return Ok(acc);
         }
-        let sort = sorts::join(&sorts::of(seed), &project(cover, self.tree).0);
+        let sort = sorts::join(
+            &sorts::of(seed),
+            &project(cover, self.tree, Maps::Interned).0,
+        );
         let elem_sort = sorts::elem(&sorts::of(&domain));
         let elem = self.b.fresh_temp(elem_sort.clone());
         let plan = FoldSource::Members(IterPlan {

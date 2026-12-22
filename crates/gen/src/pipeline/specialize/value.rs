@@ -158,7 +158,7 @@ impl<'a> Spec<'a> {
             ExprKind::Call(..)
             | ExprKind::CallLocal(..)
             | ExprKind::App(..)
-            | ExprKind::Builtin(..) => match self.applications.get(e.id(), Entry::Value)? {
+            | ExprKind::Builtin(..) => match self.application(e, st)? {
                 Application::Kept(v) => CoreVal::Static((*v).clone()),
                 Application::Selected(selection) => {
                     let (body, inner) = self.selected(e, selection, env, st)?;
@@ -302,6 +302,22 @@ impl<'a> Spec<'a> {
             }
         };
         self.demand(v, d, id)
+    }
+
+    /// What applying `e` does, as the analysis proved it. A later invariant is never evaluated
+    /// where the analysis saw one before it certainly fail, though a run that goes on past a
+    /// violation does, so only an action or constraint tells an unreached application apart
+    fn application(&self, e: &Expr, st: &St) -> R<&'a Application<'a>> {
+        match st.mode {
+            Mode::Init | Mode::Next | Mode::Candidate | Mode::Step | Mode::Primed
+                if !self.applications.demanded(e.id()) =>
+            {
+                Err(Halt::Unreached(e.id()))
+            }
+            Mode::Init | Mode::Next | Mode::Candidate | Mode::Step | Mode::Primed | Mode::State => {
+                Ok(self.applications.get(e.id(), Entry::Value)?)
+            }
+        }
     }
 
     /// `v` as demand `d` asks for it
@@ -624,6 +640,17 @@ impl<'a> Spec<'a> {
         match r {
             Ok(v) => Ok(Arm::Yields(stmts, v)),
             Err(Halt::Fails(fails)) => Ok(Arm::Fails(Failing { stmts, fails })),
+            Err(Halt::Unreached(at)) => {
+                let site = self.site(
+                    FaultCause::EncodingLimit,
+                    "an arm the analysis found no state to take".into(),
+                    Some(at),
+                );
+                Ok(Arm::Fails(Failing {
+                    stmts,
+                    fails: Fails::Raise(site),
+                }))
+            }
             Err(h @ Halt::Decline(_)) => Err(h),
         }
     }
@@ -652,6 +679,32 @@ impl<'a> Spec<'a> {
                 self.select(c, vx, vy)
             }
             (x, y) => {
+                // the one value the arms leave the conditional with, where it is known: it
+                // needs no temporary, only the arms' checks and effects
+                let known = match (&x, &y) {
+                    (Arm::Yields(_, v @ CoreVal::Static(_)), Arm::Fails(_))
+                    | (Arm::Fails(_), Arm::Yields(_, v @ CoreVal::Static(_))) => Some(v.clone()),
+                    (Arm::Yields(_, v @ CoreVal::Static(_)), Arm::Yields(_, w)) if v == w => {
+                        Some(v.clone())
+                    }
+                    (Arm::Yields(..) | Arm::Fails(_), Arm::Yields(..) | Arm::Fails(_)) => None,
+                };
+                if let Some(v) = known {
+                    let join = self.b.fresh_temp(Sort::Bool);
+                    let done = |arm: Arm| match arm {
+                        Arm::Yields(stmts, _) => Arm::Yields(stmts, self.bool(true)),
+                        failing @ Arm::Fails(_) => failing,
+                    };
+                    let (then, els) = (done(x).block(), done(y).block());
+                    self.b.push(Stmt::If {
+                        cond: c,
+                        join,
+                        sort: Sort::Bool,
+                        then,
+                        els,
+                    });
+                    return Ok(v);
+                }
                 let sort = sorts::join(&x.sort(), &y.sort());
                 if sorts::has_dynamic(&sort) {
                     return unsupported("a conditional whose arms have values of different shapes");
@@ -1356,9 +1409,14 @@ impl<'a> Spec<'a> {
                 );
                 Ok(self.b.bind(CoreExpr::MakeRecord(fields), sort))
             }
-            FunctionParts::Graph(_) => unsupported(
-                "a function constructor with run-time values over keys that are neither 1..n nor strings",
-            ),
+            FunctionParts::Graph(graph) => {
+                let dom = sorts::join_all(graph.iter().map(|(key, _)| sorts::of_value(key)));
+                let mut f = self.make_seq(Vec::new(), id)?;
+                for (key, v) in graph {
+                    f = self.insert(f, key, v, &dom)?;
+                }
+                Ok(f)
+            }
         }
     }
 
@@ -1511,7 +1569,7 @@ impl<'a> Spec<'a> {
             Ok(_) | Err(Halt::Fails(_)) => {
                 unsupported("a filter that can fail over a set TLC keeps lazily")
             }
-            Err(h @ Halt::Decline(_)) => Err(h),
+            Err(h @ (Halt::Unreached(_) | Halt::Decline(_))) => Err(h),
         }
     }
 
@@ -1589,7 +1647,12 @@ impl<'a> Spec<'a> {
         }
         let sets = self.bind_sets(binds, env, st, id)?;
         let Some(statics) = all_static(&sets) else {
-            return unsupported("a function constructor over a domain known only at run time");
+            let ([_], [domain]) = (binds, sets.as_slice()) else {
+                return unsupported(
+                    "a function constructor of several bounds over a domain known only at run time",
+                );
+            };
+            return self.varying_cons(binds, domain.clone(), body, env, st, e.id());
         };
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
         for ctx in self.contexts(&statics)? {
@@ -1604,6 +1667,104 @@ impl<'a> Spec<'a> {
             keyed.push((key, v));
         }
         self.make_function(keyed, id)
+    }
+
+    /// `[x \in S |-> e]` over a set known only at run time, unrolled over every key the
+    /// analysis saw the constructor give, in the order TLC sorts and builds them: the body runs
+    /// only at the keys the set holds, and a set holding another key stops the run
+    fn varying_cons(
+        &mut self,
+        binds: &'a [Bind],
+        domain: CoreVal,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        at: ExprId,
+    ) -> R<CoreVal> {
+        let id = Some(at);
+        let Some(keys) = self.applications.constructor_keys.get(&at) else {
+            return unsupported("a function constructor the analysis never evaluated");
+        };
+        let mut sort = sorts::elem(&sorts::of(&domain));
+        for key in keys {
+            sort = sorts::join(&sort, &sorts::of_value(key));
+        }
+        if sorts::has_dynamic(&sort) || !comparable(&sort, &sort, self.typed_models) {
+            return Err(Halt::Decline(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: id,
+                why: "a function on keys TLC may compare by receiver".into(),
+            }));
+        }
+        self.charge(keys.len())?;
+        let keys = self.op(
+            self.tree.set(keys.iter().cloned().collect()),
+            FaultCause::EvalError,
+            id,
+        )?;
+        let keys = self.set_members(&keys, id)?.to_vec();
+        let (zero, one) = (self.tree.int(0), self.tree.int(1));
+        let mut held = CoreVal::Static(zero.clone());
+        let mut present = Vec::with_capacity(keys.len());
+        for key in &keys {
+            let has = self.contains(CoreVal::Static(key.clone()), domain.clone(), id)?;
+            let n = self.select(
+                has.clone(),
+                CoreVal::Static(one.clone()),
+                CoreVal::Static(zero.clone()),
+            )?;
+            held = self
+                .b
+                .bind(CoreExpr::Binary(CoreBinOp::Add, held, n), Sort::Int);
+            present.push(has);
+        }
+        let size = self
+            .b
+            .bind(CoreExpr::Unary(CoreUnOp::Card, domain), Sort::Int);
+        let listed = self.eq(size, held, id)?;
+        self.check(
+            listed,
+            FaultCause::EncodingLimit,
+            "a function's domain holds a key the analysis never saw".into(),
+            id,
+        )?;
+        let mut acc = self.make_seq(Vec::new(), id)?;
+        for (key, has) in keys.into_iter().zip(present) {
+            let keep = acc.clone();
+            acc = self.cond(
+                has,
+                |s| {
+                    let frames = s.bind_frames(binds, std::slice::from_ref(&key), id)?;
+                    let v = s.value(body, &push_frames(env, frames), st)?;
+                    s.insert(acc, key, v, &sort)
+                },
+                |_| Ok(keep),
+            )?;
+        }
+        Ok(acc)
+    }
+
+    /// `f` with `v` at `key`, whose keys all have the sort `dom`
+    fn insert(&mut self, f: CoreVal, key: CanonValue, v: CoreVal, dom: &Sort) -> R<CoreVal> {
+        let entry = Sort::Function {
+            dom: Box::new(dom.clone()),
+            range: Box::new(sorts::of(&v)),
+        };
+        if self.input.request.target().is_gpu() {
+            return unsupported("a GPU target: a function built a key at a time");
+        }
+        let sort = sorts::join(&sorts::of(&f), &entry);
+        if sorts::has_dynamic(&sort) {
+            return unsupported("a function whose values have different shapes");
+        }
+        Ok(self.b.bind(
+            CoreExpr::Insert {
+                base: f,
+                key,
+                value: v,
+            },
+            sort,
+        ))
     }
 
     /// A set of functions, records or tuples, its parts evaluated once in order and listed

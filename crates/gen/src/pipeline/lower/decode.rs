@@ -19,12 +19,12 @@ use warpspec_lir::ir::{HostFn, Int, Pass, PrunedTrace, Ty, VisitOp};
 use warpspec_sema::startup::ActionArgs;
 use warpspec_trace::{
     Layout, Val,
-    layout::{Lay, Map, Pos, Ty as Packed, Var},
+    layout::{Dom, Lay, Map, Pos, Ty as Packed, Var},
 };
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::text::is_name;
 
-use super::rep::{Kind, Rep, index};
+use super::rep::{Keys, Kind, Rep, index};
 use super::state::Field;
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, Role, u64v};
@@ -234,7 +234,7 @@ impl Decoder<'_, '_> {
                     |(i, key)| matches!(key.node(), Node::Int(n) if usize::try_from(n) == Ok(i + 1)),
                 ) {
                     Map::Seq(xs)
-                } else if *k == Kind::Str
+                } else if *k == Keys::Scalar(Kind::Str)
                     && !keys.is_empty()
                     && keys.iter().all(|key| is_name(&atom_text(key)))
                 {
@@ -248,6 +248,41 @@ impl Decoder<'_, '_> {
                     )
                 };
                 Ok(Lay::Map(map))
+            }
+            (
+                Field::Map {
+                    present,
+                    universe,
+                    range,
+                },
+                Rep::Fun(_, r),
+            ) => {
+                let mut val = None;
+                let mut vals = Vec::with_capacity(range.len());
+                for x in range {
+                    let Lay::Leaf { at, ty } = self.field(x, r)? else {
+                        return bug("a map whose values take more than one leaf");
+                    };
+                    if val.get_or_insert_with(|| ty.clone()) != &ty {
+                        return bug("a map whose values are packed in different forms");
+                    }
+                    vals.push(at);
+                }
+                let Some(val) = val else {
+                    return bug("a map over no key");
+                };
+                Ok(Lay::Dom {
+                    dom: Dom {
+                        univ: self.universe(universe.iter()),
+                        names: universe
+                            .iter()
+                            .map(|k| Kind::of_value(k) == Some(Kind::Str) && is_name(&atom_text(k)))
+                            .collect(),
+                        val,
+                    },
+                    chunks: vec![pos(*present)?],
+                    vals,
+                })
             }
             (Field::Seq { len, elems }, Rep::Seq(r, _)) => Ok(Lay::Sequence {
                 len: pos(*len)?,
@@ -331,6 +366,9 @@ pub fn pruned_trace(
     }
     for r in l.var_reps {
         field_names(r, &mut strings)?;
+    }
+    for key in l.u.compound_keys() {
+        constant_names(key, &mut strings)?;
     }
     let mut out = ModuleBuilder::with_budget(*budget);
     out.meta_mut().words = words;
@@ -417,6 +455,23 @@ fn field_names(r: &Rep, out: &mut Strings) -> LR<()> {
     }
 }
 
+/// Collects the strings and field names visiting the constant `v` names
+fn constant_names(v: &CanonValue, out: &mut Strings) -> LR<()> {
+    match v.node() {
+        Node::Bool(_) | Node::Int(_) => Ok(()),
+        Node::Str(_) | Node::Model(_) => out.add(atom_text(v)),
+        Node::Set(xs) | Node::Seq(xs) => xs.iter().try_for_each(|x| constant_names(x, out)),
+        Node::Rec(fs) => fs.iter().try_for_each(|(n, x)| {
+            out.add(n.as_str().to_owned())?;
+            constant_names(x, out)
+        }),
+        Node::Fun(kv) => kv.iter().try_for_each(|(k, x)| {
+            constant_names(k, out)?;
+            constant_names(x, out)
+        }),
+    }
+}
+
 /// The visitor calls that decode `v`, as TLC prints it
 fn constant_ops(v: Val, out: &mut Vec<VisitOp>) {
     let list = |kind, xs: Vec<Val>, out: &mut Vec<VisitOp>| {
@@ -491,6 +546,30 @@ impl Visit<'_> {
             }
             _ => bug("a universe member of another kind"),
         }
+    }
+
+    /// The function key `v`, known at compile time
+    fn key(&self, b: &mut BlockBuilder<'_, '_>, v: &CanonValue) -> LR<()> {
+        let mut ops = Vec::new();
+        constant_ops(constant(v), &mut ops);
+        for op in ops {
+            match op {
+                VisitOp::Open(kind) => Self::open(b, kind)?,
+                VisitOp::Close => Self::close(b)?,
+                VisitOp::Bool(x) => Self::host(b, HostFn::VisitBool, vec![StagedVal::bool(x)])?,
+                VisitOp::Int(i) => Self::host(b, HostFn::VisitInt, vec![StagedVal::i64(i)])?,
+                VisitOp::String(s) => {
+                    Self::host(b, HostFn::VisitString, vec![self.strings.get(&s)?])?;
+                }
+                VisitOp::ModelValue(s) => {
+                    Self::host(b, HostFn::VisitModelValue, vec![self.strings.get(&s)?])?;
+                }
+                VisitOp::Field(s) => {
+                    Self::host(b, HostFn::VisitField, vec![self.strings.get(&s)?])?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether bit `j` of `mask` is set
@@ -617,21 +696,21 @@ impl Visit<'_> {
         }
     }
 
-    /// Visits the function `x` on keys of kind `k` as TLC prints it: a sequence when its
+    /// Visits the function `x` on the keys `k` as TLC prints it: a sequence when its
     /// domain is `1..n` (the empty function too), a record when it is a nonempty set of
     /// strings, and a function otherwise
-    fn function(&self, b: &mut BlockBuilder<'_, '_>, x: StagedVal, k: Kind, r: &Rep) -> LR<()> {
+    fn function(&self, b: &mut BlockBuilder<'_, '_>, x: StagedVal, k: Keys, r: &Rep) -> LR<()> {
         let u = self.l.u;
-        let keys = u.values(k);
+        let keys = u.keys(k);
         let mask = b.let_val("keys", x.clone().field(0)?)?;
         let range = b.let_val("range", x.field(1)?)?;
         let elem = |j: usize| -> LR<StagedVal> { Ok(range.get().index(u64v(j as u64))?) };
         // the universe positions of 1, 2, ... while each is in the universe
         let ones: Vec<usize> = match k {
-            Kind::Int => (1i32..)
-                .map_while(|i| u.index(&self.l.tree.int(i)))
+            Keys::Scalar(Kind::Int) => (1i32..)
+                .map_while(|i| u.key_index(k, &self.l.tree.int(i)))
                 .collect(),
-            Kind::Bool | Kind::Str | Kind::Model => Vec::new(),
+            Keys::Scalar(Kind::Bool | Kind::Str | Kind::Model) | Keys::Compound(_) => Vec::new(),
         };
         let mut seq = mask.get().eq(u64v(0))?;
         let mut prefix = 0u64;
@@ -666,7 +745,7 @@ impl Visit<'_> {
                             let name = held.hold(self.strings.get(&atom_text(key)))?;
                             b.host_stmt(HostFn::VisitField, vec![name])?;
                         } else {
-                            held.hold(self.member(b, k, j))?;
+                            held.hold(self.key(b, key))?;
                         }
                         held.hold(self.rep(b, v, r))
                     })
@@ -674,7 +753,8 @@ impl Visit<'_> {
             }
             Self::close(b)
         };
-        let non_name_mask: u64 = if k == Kind::Str {
+        let named = k == Keys::Scalar(Kind::Str);
+        let non_name_mask: u64 = if named {
             keys.iter()
                 .enumerate()
                 .filter(|(_, key)| !is_name(&atom_text(key)))
@@ -683,7 +763,7 @@ impl Visit<'_> {
             0
         };
         let as_keyed = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
-            if k != Kind::Str {
+            if !named {
                 emit_keyed(b, false)
             } else if non_name_mask == 0 {
                 emit_keyed(b, true)

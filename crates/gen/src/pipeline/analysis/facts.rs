@@ -123,6 +123,9 @@ pub(crate) enum SetClass {
     Enumerated,
     /// An `IntervalValue`
     Interval,
+    /// Either of the two, TLC's `Reducible`: the domain of a function TLC built, which is an
+    /// interval where its keys are one
+    Reducible,
     /// A set TLC keeps lazily
     Lazy(LazyForm),
     /// Two classes on different evaluations, or a value nothing is known of
@@ -159,14 +162,20 @@ impl SetClass {
     /// `Reducible`), keeps it lazily, or may do either
     pub fn reduces(self) -> Option<bool> {
         match self {
-            SetClass::Enumerated | SetClass::Interval => Some(true),
+            SetClass::Enumerated | SetClass::Interval | SetClass::Reducible => Some(true),
             SetClass::Lazy(_) => Some(false),
             SetClass::Unknown => None,
         }
     }
 
     fn join(self, o: SetClass) -> SetClass {
-        if self == o { self } else { SetClass::Unknown }
+        if self == o {
+            self
+        } else if self.reduces() == Some(true) && o.reduces() == Some(true) {
+            SetClass::Reducible
+        } else {
+            SetClass::Unknown
+        }
     }
 }
 
@@ -657,8 +666,10 @@ impl SetFacts {
         let keys = match bound {
             Some(s) => match (s.class, s.stored) {
                 (SetClass::Interval, _) => Keys::BUILT,
-                (SetClass::Enumerated, Count::AtMost(n)) if n == s.least => Keys::BUILT,
-                (SetClass::Enumerated, Count::AtMost(_) | Count::Unknown)
+                (SetClass::Enumerated | SetClass::Reducible, Count::AtMost(n)) if n == s.least => {
+                    Keys::BUILT
+                }
+                (SetClass::Enumerated | SetClass::Reducible, Count::AtMost(_) | Count::Unknown)
                 | (SetClass::Lazy(_) | SetClass::Unknown, _) => Keys::Unknown,
             },
             None => Keys::Unknown,
@@ -697,7 +708,7 @@ impl SetFacts {
         // a member TLC holds lazily grows a vector to the entries it enumerates whenever
         // something lists it, which taking it out does not do once for all
         let construction = match self.members.class {
-            SetClass::Enumerated | SetClass::Interval => Count::ZERO,
+            SetClass::Enumerated | SetClass::Interval | SetClass::Reducible => Count::ZERO,
             SetClass::Lazy(_) | SetClass::Unknown => self.members.enumerated,
         };
         SetFacts {
@@ -756,7 +767,7 @@ impl SetFacts {
             Keys::Listed { record_fields } => {
                 let distinct = size(v);
                 SetFacts {
-                    class: SetClass::Unknown,
+                    class: SetClass::Reducible,
                     listing: Listing::Canonical,
                     distinct,
                     least: floor(v),
@@ -1217,9 +1228,8 @@ impl SetFacts {
             (SetClass::Enumerated, SetClass::Enumerated) => eager,
             (SetClass::Lazy(_) | SetClass::Interval, _)
             | (SetClass::Enumerated, SetClass::Interval | SetClass::Lazy(_)) => lazy,
-            (SetClass::Enumerated, SetClass::Unknown) | (SetClass::Unknown, _) => {
-                eager.either(&lazy, sorts)
-            }
+            (SetClass::Enumerated, SetClass::Reducible | SetClass::Unknown)
+            | (SetClass::Reducible | SetClass::Unknown, _) => eager.either(&lazy, sorts),
         }
     }
 
@@ -1377,7 +1387,7 @@ impl SetFacts {
     /// Whether TLC may hold the set lazily, and so test membership through other sets
     fn may_be_lazy(&self) -> bool {
         match self.class {
-            SetClass::Enumerated | SetClass::Interval => false,
+            SetClass::Enumerated | SetClass::Interval | SetClass::Reducible => false,
             SetClass::Lazy(_) | SetClass::Unknown => true,
         }
     }
@@ -1488,11 +1498,12 @@ struct Plain {
 impl Plain {
     /// The plain value `f` describes, none where what it reads depends on TLC's history
     fn of(f: &SetFacts) -> Option<Plain> {
-        let set = matches!(f.class, SetClass::Enumerated | SetClass::Interval)
-            && f.listing == Listing::Canonical;
+        let set = f.class.reduces() == Some(true) && f.listing == Listing::Canonical;
         let built = f.class == SetClass::Unknown && matches!(f.keys, Keys::Listed { .. });
         let members = match f.members.class {
-            SetClass::Enumerated | SetClass::Interval | SetClass::Unknown => true,
+            SetClass::Enumerated | SetClass::Interval | SetClass::Reducible | SetClass::Unknown => {
+                true
+            }
             SetClass::Lazy(_) => false,
         };
         ((set || built) && members && !f.deep_unordered).then(|| Plain {
@@ -2041,6 +2052,49 @@ mod tests {
         assert_eq!(set.class, SetClass::Enumerated);
         assert_eq!(set.listing, Listing::Canonical);
         assert_eq!((set.stored, set.least), (Count::AtMost(3), 3));
+    }
+
+    /// A bag that gains and loses keys: each step builds a function over the domain of the one
+    /// a state holds, whether or not TLC has built or fingerprinted that one, and TLC keeps
+    /// listing every domain at once with each key in it once
+    #[test]
+    fn a_domain_built_from_a_domain_still_lists_each_key_once() {
+        let tree = Tree::new(NameTable::new([]));
+        let key = SetFacts::listed(tree.sorts(), 1, &[], &ints(&tree, &[7]));
+        let one = ints(&tree, &[7]);
+        // [k \in {7} |-> 0], and what a later state reads of it
+        let built = SetFacts::lambda(tree.sorts(), Some(&key), &[key], &[]);
+        assert_eq!(built.keys, Keys::BUILT);
+        let g = ops::function::<_, OpError>(&tree, vec![(tree.int(7), tree.int(0))]).unwrap();
+        let held = state(&built, &Val::Canon(g));
+        let domain = held.domain(&one);
+        assert_eq!(domain.class, SetClass::Reducible);
+        assert_eq!((domain.stored, domain.least), (Count::AtMost(1), 1));
+
+        // DOMAIN f \cup {9} and DOMAIN f \ {7}
+        let nine = SetFacts::listed(tree.sorts(), 1, &[], &ints(&tree, &[9]));
+        let two = ints(&tree, &[7, 9]);
+        let grown = SetFacts::union(tree.sorts(), &domain, &nine, None, &two).settle(&two);
+        assert_eq!(grown.class, SetClass::Enumerated);
+        let none = ints(&tree, &[]);
+        let shrunk = SetFacts::difference(tree.sorts(), &domain, &key, None, &none).settle(&none);
+        for bound in [grown, shrunk] {
+            let f = SetFacts::lambda(tree.sorts(), Some(&bound), &[bound], &[]);
+            assert_eq!(f.keys, Keys::BUILT);
+        }
+
+        // facts joined over both evaluations no longer say so
+        let joined = grown.join(&shrunk, tree.sorts());
+        assert_eq!(
+            SetFacts::lambda(tree.sorts(), Some(&joined), &[joined], &[]).keys,
+            Keys::Unknown
+        );
+        // nor does a bound set that may list a key twice, {7, 7}
+        let twice = SetFacts::listed(tree.sorts(), 2, &[], &one);
+        assert_eq!(
+            SetFacts::lambda(tree.sorts(), Some(&twice), &[twice], &[]).keys,
+            Keys::Unknown
+        );
     }
 
     /// Members record one level: a part of a member, or a member of a member, is a value

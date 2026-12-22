@@ -1,0 +1,348 @@
+//! The packed form of functions whose domain changes between states, and what declines them
+#[path = "../../../tests/support/pipeline.rs"]
+mod pipeline;
+
+use pipeline::{CompileError, Fixture};
+use warpspec_cranelift::{CompiledModel, StateBuf};
+use warpspec_gen::pipeline::{
+    CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    lower::LowerError,
+    types::{DeclineReason, VarRepr},
+};
+use warpspec_trace::{Val, layout::DecodeError};
+
+const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
+
+fn compile(
+    body: &str,
+    cfg: &str,
+    request: CompileRequest,
+) -> Result<CompiledPackage, CompileError> {
+    Fixture::load(
+        "Maps",
+        &format!("---- MODULE Maps ----\nEXTENDS Integers, Bags, TLC\n{body}\n====\n"),
+        &format!("{cfg}INIT Init\nNEXT Next\n"),
+    )
+    .unwrap()
+    .compile(request, Default::default())
+}
+
+fn declined(body: &str, cfg: &str, request: CompileRequest) -> DeclineReason {
+    match compile(body, cfg, request) {
+        Err(CompileError::Compile(LowerError::Declined(reason))) => reason,
+        Err(other) => panic!("{body}: {other}"),
+        Ok(_) => panic!("{body}: compiled"),
+    }
+}
+
+/// Each packed slot of a variable: its word, offset and width
+fn slots(p: &CompiledPackage, var: usize) -> Vec<(u64, u32, u32)> {
+    let placement = p.plan().schema.vars[var].placement();
+    (0..)
+        .map_while(|i| placement.get(i))
+        .map(|pos| (pos.word(), pos.offset(), pos.width().bits()))
+        .collect()
+}
+
+fn shown(keys: &[warpspec_value::canon::CanonValue]) -> Vec<String> {
+    keys.iter().map(ToString::to_string).collect()
+}
+
+/// Two nodes' bags of tuples, each holding up to two copies
+const NET: &str = r#"VARIABLE net
+BagAdd(B, x) == IF x \in DOMAIN B THEN [B EXCEPT ![x] = @ + 1]
+                ELSE [y \in DOMAIN B \union {x} |-> IF y = x THEN 1 ELSE B[y]]
+Init == net = [n \in {4, 7} |-> EmptyBag]
+Next == \E n \in {4, 7}, i \in 1..2 :
+          LET x == <<i, "a">>
+          IN  /\ (x \in DOMAIN net[n] => net[n][x] < 2)
+              /\ net' = [net EXCEPT ![n] = BagAdd(@, x)]"#;
+
+#[test]
+fn a_function_of_bags_packs_presence_bits_then_values() {
+    let p = compile(NET, "", CPU).unwrap();
+    let VarRepr::Function { keys, range } = &p.plan().schema.vars[0].repr else {
+        panic!("{:?}", p.plan().schema.vars[0].repr);
+    };
+    assert_eq!(shown(keys), ["4", "7"]);
+    let VarRepr::Map { universe, range } = &**range else {
+        panic!("{range:?}");
+    };
+    // TLC's order, which compares the tuples element by element
+    assert_eq!(shown(universe), ["<<1, \"a\">>", "<<2, \"a\">>"]);
+    let VarRepr::Int { bits, .. } = &**range else {
+        panic!("{range:?}");
+    };
+    let w = bits.bits();
+    assert_eq!(
+        slots(&p, 0),
+        [
+            (0, 0, 2),
+            (0, 2, w),
+            (0, 2 + w, w),
+            (0, 2 + 2 * w, 2),
+            (0, 4 + 2 * w, w),
+            (0, 4 + 3 * w, w),
+        ]
+    );
+    // every bag is empty, so every slot is zero
+    assert_eq!(p.lir().unwrap().meta.init, [0]);
+}
+
+/// Adding and removing a key gives back the very words of the state before, and a word that
+/// keeps a removed key's value is no state
+#[test]
+fn a_removed_key_leaves_no_trace_in_the_words() {
+    let p = compile(
+        r"VARIABLE f
+Init == f = [y \in {5} |-> 3]
+Next == \/ 9 \notin DOMAIN f /\ f' = [y \in DOMAIN f \union {9} |-> 3]
+        \/ 9 \in DOMAIN f /\ f' = [y \in DOMAIN f \ {9} |-> f[y]]
+        \/ DOMAIN f = {5, 9} /\ f' = [f EXCEPT ![9] = 2]",
+        "",
+        CPU,
+    )
+    .unwrap();
+    let m = p.lir().unwrap();
+    let layout = p.layout();
+    let jit = CompiledModel::compile(m).unwrap();
+    let step = |from: &[u64]| {
+        let mut out = StateBuf::new(layout.words());
+        jit.successors(from, &mut out);
+        out.states().map(<[u64]>::to_vec).collect::<Vec<_>>()
+    };
+    let init = m.meta.init.clone();
+    let grown = step(&init);
+    assert_eq!(grown.len(), 1);
+    assert_eq!(
+        layout.try_decode_var(&grown[0], 0),
+        Ok(Val::Fun(vec![
+            (Val::Int(5), Val::Int(3)),
+            (Val::Int(9), Val::Int(3)),
+        ]))
+    );
+    let shrunk = step(&grown[0]);
+    assert_eq!(shrunk[0], init);
+    assert_eq!(step(&shrunk[1])[0], init, "whatever value the key had");
+
+    // the presence bit of key 9, with the value it stored left behind
+    let slots = slots(&p, 0);
+    assert_eq!(slots[0], (0, 0, 2));
+    assert_eq!(slots.len(), 3);
+    let stale = vec![grown[0][0] & !0b10];
+    assert_ne!(stale, init);
+    assert_eq!(
+        layout.try_decode_var(&stale, 0),
+        Err(DecodeError::NonzeroTail)
+    );
+}
+
+/// A function whose domain never changes keeps its layout: its values alone, in key order
+#[test]
+fn a_fixed_domain_stores_only_its_values() {
+    let p = compile(
+        r"VARIABLE f
+Init == f = [k \in {3, 8, 20} |-> k % 2]
+Next == f' = [f EXCEPT ![8] = 1 - @]",
+        "",
+        CPU,
+    )
+    .unwrap();
+    let VarRepr::Function { keys, .. } = &p.plan().schema.vars[0].repr else {
+        panic!("{:?}", p.plan().schema.vars[0].repr);
+    };
+    assert_eq!(shown(keys), ["3", "8", "20"]);
+    assert_eq!(slots(&p, 0), [(0, 0, 1), (0, 1, 1), (0, 2, 1)]);
+    assert_eq!(p.lir().unwrap().meta.init, [0b001]);
+}
+
+/// Values that are not all functions of keys that change keep the forms they had
+#[test]
+fn records_and_sequences_of_varying_shape_are_no_map() {
+    let repr = |body: &str| {
+        compile(body, "", CPU).unwrap().plan().schema.vars[0]
+            .repr
+            .clone()
+    };
+    let sequence = repr(
+        r"VARIABLE q
+Init == q = <<>>
+Next == q' = IF q = <<>> THEN <<1>> ELSE <<>>",
+    );
+    assert!(
+        matches!(sequence, VarRepr::Seq { max_len: 1, .. }),
+        "{sequence:?}"
+    );
+    let record = repr(
+        r#"VARIABLE r
+Init == r = [a |-> 1]
+Next == r' = IF r = [a |-> 1] THEN [b |-> 2, c |-> 3] ELSE [a |-> 1]"#,
+    );
+    assert!(!matches!(record, VarRepr::Map { .. }), "{record:?}");
+}
+
+#[test]
+fn a_gpu_target_declines_a_map() {
+    assert!(matches!(
+        declined(NET, "", GPU),
+        DeclineReason::InternedHandle { variable: Some((_, name)) } if name == "net"
+    ));
+    // a map no variable holds, beside an application of one that needs no function built
+    let sets = |inv: &str| {
+        format!(
+            r"VARIABLE x
+Init == x = {{}}
+Next == \E n \in 1..3 : n \notin x /\ x' = x \cup {{n}}
+Inv == {inv}"
+        )
+    };
+    let built = sets(r"DOMAIN [i \in x |-> 1] = x");
+    assert_eq!(
+        declined(&built, "INVARIANT Inv\n", GPU),
+        DeclineReason::UnsupportedFeature {
+            why: "a GPU target: a function built a key at a time".into()
+        }
+    );
+    compile(&built, "INVARIANT Inv\n", CPU).unwrap();
+    let applied = sets(r"\A n \in x : [i \in x |-> i + 1][n] = n + 1");
+    compile(&applied, "INVARIANT Inv\n", GPU).unwrap();
+    // a fixed domain compiles there on integers and only on a CPU on tuples
+    let fixed = |key: &str, other: &str| {
+        format!(
+            r"VARIABLE f
+Init == f = [k \in {{{key}, {other}}} |-> 0]
+Next == f' = [f EXCEPT ![{key}] = 1 - @]"
+        )
+    };
+    compile(&fixed("4", "7"), "", GPU).unwrap();
+    let pairs = fixed("<<1, 2>>", "<<2, 1>>");
+    compile(&pairs, "", CPU).unwrap();
+    assert!(matches!(
+        declined(&pairs, "", GPU),
+        DeclineReason::UnsupportedFeature { why } if why.starts_with("a function on values of sort")
+    ));
+}
+
+#[test]
+fn a_view_of_a_map_declines() {
+    let view = |v: &str| {
+        format!(
+            r"VARIABLES f, x
+Init == f = [i \in {{5}} |-> 0] /\ x = 0
+Next == /\ x' = 1 - x
+        /\ \/ DOMAIN f = {{5}} /\ f' = [i \in {{5, 7}} |-> 0]
+           \/ DOMAIN f = {{5, 7}} /\ f' = [i \in {{5}} |-> 0]
+V == {v}"
+        )
+    };
+    for held in ["f", "<<x, f>>", "[at |-> f]"] {
+        assert_eq!(
+            declined(&view(held), "VIEW V\n", CPU),
+            DeclineReason::UnsupportedFeature {
+                why: "a VIEW of a function whose domain changes".into()
+            },
+            "{held}"
+        );
+    }
+    compile(&view("<<x, DOMAIN f>>"), "VIEW V\n", CPU).unwrap();
+}
+
+/// Under SYMMETRY a varying-domain map is interned behind a handle (permuted by the arena on CPU
+/// and declined on GPU), while a fixed-domain function on compound keys holding model values
+/// declines in symmetry lowering
+#[test]
+fn symmetry_interns_a_map_and_declines_model_compound_keys() {
+    let non_model_body = r"CONSTANT P
+VARIABLE f
+Init == f = [i \in {5} |-> 0]
+Next == \/ DOMAIN f = {5} /\ f' = [i \in {5, 7} |-> 0]
+        \/ DOMAIN f = {5, 7} /\ f' = [i \in {5} |-> 0]
+Sym == Permutations(P)";
+    let non_model_cfg = "CONSTANT P = {p1, p2}\nSYMMETRY Sym\n";
+    let non_model = compile(non_model_body, non_model_cfg, CPU).unwrap();
+    assert!(
+        matches!(non_model.plan().schema.vars[0].repr, VarRepr::Interned),
+        "{:?}",
+        non_model.plan().schema.vars[0].repr
+    );
+    assert!(non_model.lir().unwrap().meta.symmetry);
+    assert!(non_model.lir().unwrap().intern.is_some());
+    assert!(matches!(
+        declined(non_model_body, non_model_cfg, GPU),
+        DeclineReason::InternedHandle { variable: Some((_, name)) } if name == "f"
+    ));
+
+    let model_keys = compile(
+        r"CONSTANTS p1, p2
+P == {p1, p2}
+VARIABLE f
+Init == f = [p \in {p1} |-> 0]
+Next == \/ DOMAIN f = {p1} /\ f' = [p \in {p1, p2} |-> 0]
+        \/ DOMAIN f = {p1, p2} /\ f' = [p \in {p1} |-> 0]
+Sym == Permutations(P)",
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\n",
+        CPU,
+    )
+    .unwrap();
+    assert!(
+        matches!(model_keys.plan().schema.vars[0].repr, VarRepr::Interned),
+        "{:?}",
+        model_keys.plan().schema.vars[0].repr
+    );
+    assert!(model_keys.lir().unwrap().meta.symmetry);
+    assert!(model_keys.lir().unwrap().intern.is_some());
+
+    assert_eq!(
+        declined(
+            r"CONSTANTS p1, p2
+P == {p1, p2}
+VARIABLE f
+Init == f = [k \in {<<p1, 1>>, <<p2, 1>>} |-> 0]
+Next == \E p \in P : f' = [f EXCEPT ![<<p, 1>>] = 1 - @]
+Sym == Permutations(P)",
+            "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\n",
+            CPU,
+        ),
+        DeclineReason::UnsupportedFeature {
+            why: "a function on compound keys holding model values under SYMMETRY".into()
+        }
+    );
+}
+
+/// Each Bags operator TLC runs in Java on operands the compiler has no proven plan for, and
+/// the recursive `SubBag`, declines by name
+#[test]
+fn bag_operators_without_a_plan_decline_by_name() {
+    let next = |e: &str| {
+        format!(
+            "VARIABLES b, n\nId(x) == x\nInit == b = SetToBag({{1}}) /\\ n = 0\n\
+             Next == n < 1 /\\ n' = 1 /\\ b' = {e}"
+        )
+    };
+    for (e, op) in [
+        ("BagUnion({b})", "Bags!BagUnion"),
+        ("BagOfAll(Id, b)", "Bags!BagOfAll"),
+        (r"(IF b \sqsubseteq b THEN b ELSE b)", r"Bags!\sqsubseteq"),
+        (
+            "(IF BagCardinality(b) = 1 THEN b ELSE b)",
+            "Bags!BagCardinality",
+        ),
+        ("(b (+) b)", r"Bags!\oplus"),
+        ("(b (-) b)", r"Bags!\ominus"),
+        ("(IF BagIn(1, b) THEN b ELSE b)", "Bags!BagIn"),
+        ("(IF CopiesIn(1, b) = 1 THEN b ELSE b)", "Bags!CopiesIn"),
+    ] {
+        match declined(&next(e), "", CPU) {
+            DeclineReason::UnsupportedFeature { why } => assert!(why.contains(op), "{e}: {why}"),
+            other => panic!("{e}: {other:?}"),
+        }
+    }
+    match declined(&next("(IF SubBag(b) # {} THEN b ELSE b)"), "", CPU) {
+        DeclineReason::UnboundedRecursion { why, .. } => {
+            assert!(why.contains("SubBag"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    compile(&next("(IF BagToSet(b) = {1} THEN b ELSE b)"), "", CPU).unwrap();
+}

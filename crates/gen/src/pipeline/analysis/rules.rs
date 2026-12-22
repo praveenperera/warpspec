@@ -28,6 +28,7 @@ use warpspec_sema::evaluation::{Entry, FunctionTarget, JavaOperator};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
 };
+use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node, Sorts, Store};
@@ -1801,13 +1802,17 @@ impl<'p> Rules<'p> {
                 Control::Domain => return gap(at, "a domain used as a function"),
             };
             let lazy = !domain.builds_entries();
-            (domain.map(|set| vec![set]), lazy)
+            let domain = domain.map_with(|set, facts| {
+                let facts = facts.settle(&set);
+                (vec![set], Some(facts))
+            });
+            (domain, lazy)
         } else if self.control != Control::Value {
             return gap(at, "a target constructor with multiple bounds");
         } else {
-            (self.bind_sets(binds, cx)?, true)
+            (self.bind_sets(binds, cx)?.map(|sets| (sets, None)), true)
         };
-        sets.bind(|sets, c| {
+        sets.bind(|(sets, own), c| {
             if sets.iter().any(matches_lazy) {
                 return identity(
                     at,
@@ -1833,6 +1838,11 @@ impl<'p> Rules<'p> {
                         parts => self.kit.key(at, parts.to_vec()),
                     })
                     .collect::<R<Vec<_>>>()?;
+                self.applications
+                    .constructor_keys
+                    .entry(at.id())
+                    .or_default()
+                    .extend(keys.iter().cloned());
                 let mut parts = Vec::new();
                 for combo in &all {
                     let envs = self.frames(at, binds, combo, c.clone())?;
@@ -1840,11 +1850,13 @@ impl<'p> Rules<'p> {
                         self.without_target(|this| this.eval(body, c.with_env(env)))
                     })?);
                 }
-                // TLC's domain of the unbuilt function is its one bound set itself
+                // TLC's domain of the unbuilt function is its one bound set itself, held as
+                // this evaluation made it: facts joined over every evaluation no longer say
+                // that each listed its members once
                 let body: Vec<SetFacts> = parts.iter().flat_map(Flow::elements).collect();
                 let bounds = self.bound_facts(binds);
                 let bound = match binds {
-                    [b] if b.n == 1 && !b.tuple => bounds.first(),
+                    [b] if b.n == 1 && !b.tuple => own.as_ref(),
                     _ => None,
                 };
                 let facts = SetFacts::lambda(self.sorts(), bound, &bounds, &body);
@@ -2022,7 +2034,7 @@ impl<'p> Rules<'p> {
             }
             BuiltinId::Any => return identity(at, "TLC's Any compares by its Java class"),
             BuiltinId::Real => return gap(at, "the reals"),
-            BuiltinId::BagMethod(_) => return gap(at, "a Bags operator TLC computes in Java"),
+            BuiltinId::BagMethod(check) => return self.bag_method(at, check, args, cx),
             BuiltinId::Permutations | BuiltinId::SortSeq | BuiltinId::RandomElement => {
                 return gap(at, "a TLC module operator the analysis does not follow");
             }
@@ -2083,6 +2095,25 @@ impl<'p> Rules<'p> {
             let out = self.prim(at, &prim, &vals, &facts, c)?;
             Ok(self.built(&prim, &vals, &facts, out))
         })
+    }
+
+    /// A Bags operator TLC converts the operand of in Java before the source body gives the
+    /// result: `SetToBag` a set it lists, `BagToSet` a function
+    fn bag_method(
+        &mut self,
+        at: &'p Expr,
+        check: BagCheck,
+        args: &'p [Expr],
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let [operand, body] = args else {
+            return gap(at, "a Bags operator of several operands");
+        };
+        self.eval(operand, cx)?
+            .bind(|v, c| match self.kit.bag_operand(at, check, &v)? {
+                true => self.eval(body, c),
+                false => Ok(self.kit.failed(at, c)),
+            })
     }
 
     /// TLC's comparisons of operands' members a record product decides: `\cap` tests one

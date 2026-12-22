@@ -476,6 +476,16 @@ impl Compiled {
         }
     }
 
+    /// The engines agree, and Cranelift's search gives `end` and `counts`
+    #[track_caller]
+    pub fn checks(&self, end: End, counts: Counts) {
+        self.agree(&Reference {
+            end,
+            counts: Some(counts),
+            prints: Vec::new(),
+        });
+    }
+
     /// The engines agree, and Cranelift's search gives the reference's counts and verdict
     #[track_caller]
     fn agree(&self, reference: &Reference) {

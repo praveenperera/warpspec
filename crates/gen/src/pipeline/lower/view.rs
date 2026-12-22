@@ -119,33 +119,14 @@ impl Lowering<'_> {
                 }
                 Ok(finish(b, FUN, h)?)
             }
-            Rep::Set(k) | Rep::Fun(k, _) => {
-                let (tag, mask) = match rep {
-                    Rep::Fun(..) => (FUN, x.clone().field(0)?),
-                    _ => (SET, x.clone()),
-                };
-                let n = TypedVal::<u64>::from_val(mask.clone())?
-                    .count_ones()
-                    .cast::<u64>()
-                    .into_val();
-                let h = start(b, LIST, n)?;
-                for (i, key) in self.u.values(*k).iter().enumerate() {
-                    let member = mask.clone().bit_and(u64v(1 << i))?.ne(u64v(0))?;
-                    carry(|held| {
-                        b.if_then(member, |b| {
-                            let key = held.hold(scalar(b, key))?;
-                            let item = if let Rep::Fun(_, r) = rep {
-                                let value = x.clone().field(1)?.index(u64v(i as u64))?;
-                                let value = held.hold(self.view_hash(b, value, r))?;
-                                pair(b, key, value)?
-                            } else {
-                                key
-                            };
-                            add(b, &h, item)
-                        })
-                    })?;
-                }
-                Ok(finish(b, tag, h)?)
+            Rep::Set(k) => {
+                let h = self.view_masked(b, x, self.u.values(*k), None)?;
+                Ok(finish(b, SET, h)?)
+            }
+            Rep::Fun(k, r) => {
+                let values = x.clone().field(1)?;
+                let h = self.view_masked(b, x.field(0)?, self.u.keys(*k), Some((&values, &**r)))?;
+                Ok(finish(b, FUN, h)?)
             }
             Rep::Variants(rows) => {
                 let h = b.let_val("variant", u64v(0))?;
@@ -163,6 +144,40 @@ impl Lowering<'_> {
             }
             Rep::Handle => self.no("a VIEW handle without a proven structural key"),
         }
+    }
+
+    /// Hash the values of `universe` whose bit of `mask` is set, in TLC order, each paired with
+    /// what `values` holds at its position where the mask is a function's domain
+    fn view_masked(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        mask: V,
+        universe: &[CanonValue],
+        values: Option<(&V, &Rep)>,
+    ) -> LR<StagedLocal> {
+        let n = TypedVal::<u64>::from_val(mask.clone())?
+            .count_ones()
+            .cast::<u64>()
+            .into_val();
+        let h = start(b, LIST, n)?;
+        for (i, key) in universe.iter().enumerate() {
+            let member = mask.clone().bit_and(u64v(1 << i))?.ne(u64v(0))?;
+            carry(|held| {
+                b.if_then(member, |b| {
+                    let key = held.hold(constant(b, key))?;
+                    let item = match values {
+                        Some((values, r)) => {
+                            let value = values.clone().index(u64v(i as u64))?;
+                            let value = held.hold(self.view_hash(b, value, r))?;
+                            pair(b, key, value)?
+                        }
+                        None => key,
+                    };
+                    add(b, &h, item)
+                })
+            })?;
+        }
+        Ok(h)
     }
 }
 

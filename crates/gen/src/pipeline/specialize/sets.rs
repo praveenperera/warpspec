@@ -476,7 +476,10 @@ impl<'a> Spec<'a> {
             return Ok(true);
         }
         match facts.class {
-            SetClass::Enumerated | SetClass::Interval | SetClass::Lazy(LazyForm::Subset) => {
+            SetClass::Enumerated
+            | SetClass::Interval
+            | SetClass::Reducible
+            | SetClass::Lazy(LazyForm::Subset) => {
                 return Ok(true);
             }
             // TLC walks each field set, factor or range as it enumerates, repeats included
@@ -591,7 +594,7 @@ impl<'a> Spec<'a> {
                 Err(Halt::Fails(_)) => {
                     return unsupported("a lazy set whose member test fails as it enumerates");
                 }
-                Err(h @ Halt::Decline(_)) => return Err(h),
+                Err(h @ (Halt::Unreached(_) | Halt::Decline(_))) => return Err(h),
             }
         }
         Ok(Stream::Static(out))
@@ -895,6 +898,7 @@ impl<'a> Spec<'a> {
             SetClass::Lazy(LazyForm::Subset) | SetClass::Unknown => true,
             SetClass::Enumerated
             | SetClass::Interval
+            | SetClass::Reducible
             | SetClass::Lazy(
                 LazyForm::Union
                 | LazyForm::Intersect

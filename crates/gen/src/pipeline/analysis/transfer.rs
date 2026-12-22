@@ -28,6 +28,7 @@ use warpspec_sema::evaluation::{
     AfterAssigned, Constructor, Entry, FunctionTarget, JavaOperator, Walk,
 };
 use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId};
+use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{
     CanonValue, CheckError, Decline, FcnClass, Lockstep, Name, Node, OpError, RankedFields, Sort,
@@ -2846,6 +2847,34 @@ impl<'a> Kit<'a> {
         }
     }
 
+    /// Whether TLC converts `v`, the operand of a Bags operator, before its source body runs:
+    /// `SetToBag` takes a set and `BagToSet` a function, a sequence and a record included
+    pub fn bag_operand(&self, at: &Expr, check: BagCheck, v: &Val) -> R<bool> {
+        let (set, function) = match v {
+            Val::Canon(c) => match c.node() {
+                Node::Set(_) => (true, false),
+                Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => (false, true),
+                Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => (false, false),
+            },
+            Val::Set { .. } => (true, false),
+            Val::Seq { .. } => (false, true),
+            Val::Int(_) => (false, false),
+            Val::Lazy(_) => return gap(at, "a Bags operator on a set TLC holds unconverted"),
+        };
+        match check {
+            BagCheck::Set => Ok(set),
+            BagCheck::Function => Ok(function),
+            BagCheck::Image | BagCheck::Difference | BagCheck::Subset | BagCheck::Union => {
+                gap(at, "a Bags operator without a proven operand plan")
+            }
+        }
+    }
+
+    /// TLC's error at `at`
+    pub fn failed<'p>(&self, at: &Expr, cx: Cx<'p>) -> Flow<'p, Val> {
+        Flow::fault(at, &cx)
+    }
+
     /// `IsFiniteSet(s)`: true of every set the analysis holds by value or size; false of
     /// `Nat` and `Int`; a gap for any other set TLC holds unconverted, whose own test may fail
     pub fn is_finite<'p>(&self, at: &Expr, a: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
@@ -3429,9 +3458,14 @@ impl<'a> Kit<'a> {
         match ops::mem::<_, OpError>(self.tree, k, &dom) {
             // TLC skips a key outside the domain only where its Java class compares the key
             // with the domain; an interval domain, a tuple or a record fails a key of another
-            // kind, which the canonical form no longer tells apart
+            // kind, which the canonical form no longer tells apart. With no keys TLC may hold
+            // a tuple or a function, and an integer is skipped in both; only an empty record,
+            // which no operator analyzed here builds, would fail it
             Ok(false) => match dom.node() {
-                Node::Set(ms) if !ms.is_empty() && ms.iter().all(|m| kind_of(m) == kind_of(k)) => {
+                Node::Set(ms)
+                    if ms.iter().all(|m| kind_of(m) == kind_of(k))
+                        && (!ms.is_empty() || kind_of(k) == ValueKind::Int) =>
+                {
                     Ok(Flow::ret(None, cx))
                 }
                 Node::Set(_)

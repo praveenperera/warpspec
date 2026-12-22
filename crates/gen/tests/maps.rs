@@ -1,13 +1,16 @@
 //! Functions, records and maps on the pipeline: constructors, `DOMAIN`, `EXCEPT`, `@@`, bags
 //! and values that are functions themselves
 //!
-//! The state layout has no form for a function whose domain changes from state to state, so a
-//! check holding one is declined with a typed reason and the interpreter gives TLC's answer
+//! The state layout stores a function whose domain changes from state to state by the keys it
+//! may have, so a check whose keys are not all known, or that builds one with an operator the
+//! compiler does not read, is declined with a typed reason and the interpreter gives TLC's
+//! answer
 
 #[path = "support/parity.rs"]
 mod parity;
 
 use parity::{Case, Decline, End, invariant_error, rustc_agrees, violated};
+use warpspec_gen::pipeline::types::VarRepr;
 
 const CHECKED: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
@@ -38,7 +41,7 @@ Inv == DOMAIN net[0] = {} /\ DOMAIN net[1] = {}",
 #[test]
 fn bags_take_keys_from_next() {
     Case::regress("MapBag", "MapBag").declines(End::Pass, (85, 277, 7), Decline::Feature);
-    Case::regress("MapBagArith", "MapBagArith").declines(End::Pass, (36, 85, 9), Decline::Feature);
+    Case::regress("MapBagArith", "MapBagArith").compiles(End::Pass, (36, 85, 9));
 }
 
 #[test]
@@ -52,7 +55,7 @@ Next == d' = d
 Inv == (CHOOSE g \in {[x \in d |-> k] : k \in d} : TRUE) /= <<>>",
         CHECKED,
     )
-    .declines(End::Pass, (2, 4, 1), Decline::Feature);
+    .compiles(End::Pass, (2, 4, 1));
 }
 
 #[test]
@@ -77,13 +80,15 @@ Sym == Permutations({a, b})",
 #[test]
 fn quantifier_errors_follow_the_member_taken_first() {
     Case::regress("MapQuant", "MapQuantAll").declines(End::Pass, (2, 4, 1), Decline::Identity);
-    Case::regress("MapQuant", "MapQuantSome").declines(End::Pass, (2, 4, 1), Decline::Feature);
-    Case::regress("MapQuant", "MapQuantOrder").declines(
-        invariant_error("Order"),
-        (2, 2, 1),
-        Decline::Feature,
-    );
-    Case::regress("MapQuant", "MapQuantErr").refused(Decline::Feature);
+    Case::regress("MapQuant", "MapQuantSome").compiles(End::Pass, (2, 4, 1));
+    Case::regress("MapQuant", "MapQuantOrder").compiles(invariant_error("Order"), (2, 2, 1));
+    // bfs::search counts both initial states before checking Err on the first
+    let err = Case::regress("MapQuant", "MapQuantErr").run();
+    assert_eq!(err.reference.end, End::Refused);
+    err.compiled
+        .expect("MapQuantErr snapshot")
+        .expect("MapQuantErr compiles")
+        .checks(invariant_error("Err"), (1, 2, 1));
 }
 
 /// TLC tests a lazy union's parts as written: a part that holds `(0 :> 4)` decides it before
@@ -335,7 +340,7 @@ Next == \/ f' = Map(LAMBDA n : (n + 1) % 3, f)
 Inv == DOMAIN f = 0..2 /\ \A i \in DOMAIN f : f[i] \in 0..2",
         CHECKED,
     )
-    .declines(End::Pass, (12, 37, 6), Decline::Identity);
+    .compiles(End::Pass, (12, 37, 6));
 }
 
 #[test]
@@ -438,4 +443,88 @@ TypeOK == a \subseteq Nodes /\ b \subseteq Nodes",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
     )
     .compiles(End::Pass, (16, 52, 1));
+}
+
+/// Varying-domain maps compile under SYMMETRY behind interned handles, while a fixed-domain
+/// function on compound keys holding model values declines
+#[test]
+fn varying_maps_under_symmetry() {
+    let non_model = Case::new(
+        "SymMapNonModelKeys",
+        r"EXTENDS Integers, TLC
+CONSTANT P
+VARIABLE f
+Init == f = [i \in {5} |-> 0]
+Next == \/ DOMAIN f = {5} /\ f' = [i \in {5, 7} |-> 0]
+        \/ DOMAIN f = {5, 7} /\ f' = [i \in {5} |-> 0]
+Sym == Permutations(P)",
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
+    )
+    .compiles(End::Pass, (2, 3, 2));
+    let model_keys = Case::new(
+        "SymMapModelKeys",
+        r"EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3, n
+P == {p1, p2, p3}
+VARIABLE f
+Sym == Permutations(P)
+Init == f = [p \in {p1} |-> 0]
+Next == \E p \in P :
+          \/ p \notin DOMAIN f /\ f' = [k \in DOMAIN f \cup {p} |-> IF k = p THEN 1 ELSE f[k]]
+          \/ p \in DOMAIN f /\ DOMAIN f # {p} /\ f' = [k \in DOMAIN f \ {p} |-> f[k]]
+          \/ p \in DOMAIN f /\ f[p] < 2 /\ f' = [f EXCEPT ![p] = @ + 1]",
+        "CONSTANTS p1 = p1 p2 = p2 p3 = p3 n = n\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+    )
+    .compiles(End::Pass, (15, 63, 7));
+    let model_vals = Case::new(
+        "SymMapModelKeysAndVals",
+        r"EXTENDS Integers, TLC
+CONSTANTS p1, p2, n
+P == {p1, p2}
+VARIABLE f
+Sym == Permutations(P)
+Init == f = [p \in {p1} |-> n]
+Next == \E p, q \in P :
+          \/ p \notin DOMAIN f /\ f' = [k \in DOMAIN f \cup {p} |-> IF k = p THEN q ELSE f[k]]
+          \/ p \in DOMAIN f /\ DOMAIN f # {p} /\ f' = [k \in DOMAIN f \ {p} |-> f[k]]
+          \/ p \in DOMAIN f /\ f' = [f EXCEPT ![p] = q]",
+        "CONSTANTS p1 = p1 p2 = p2 n = n\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+    )
+    .compiles(End::Pass, (8, 53, 3));
+    let compound_varying = Case::new(
+        "SymMapCompoundModelKeys",
+        r"EXTENDS Integers, TLC
+CONSTANTS p1, p2
+P == {p1, p2}
+VARIABLE f
+Init == f = [k \in {<<p1, 1>>} |-> 0]
+Next == \E p \in P :
+          \/ <<p, 1>> \notin DOMAIN f /\ f' = [k \in DOMAIN f \cup {<<p, 1>>} |-> 0]
+          \/ <<p, 1>> \in DOMAIN f /\ DOMAIN f # {<<p, 1>>} /\ f' = [k \in DOMAIN f \ {<<p, 1>>} |-> f[k]]
+Sym == Permutations(P)",
+        "CONSTANTS p1 = p1 p2 = p2\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+    )
+    .compiles(End::Pass, (2, 4, 2));
+    for m in [&non_model, &model_keys, &model_vals, &compound_varying] {
+        assert!(
+            matches!(m.package.plan().schema.vars[0].repr, VarRepr::Interned),
+            "{:?}",
+            m.package.plan().schema.vars[0].repr
+        );
+        assert!(m.lir().meta.symmetry);
+        assert!(m.lir().intern.is_some());
+    }
+
+    Case::new(
+        "SymFixedCompoundModelKeys",
+        r"EXTENDS Integers, TLC
+CONSTANTS p1, p2
+P == {p1, p2}
+VARIABLE f
+Init == f = [k \in {<<p1, 1>>, <<p2, 1>>} |-> 0]
+Next == \E p \in P : f' = [f EXCEPT ![<<p, 1>>] = 1 - @]
+Sym == Permutations(P)",
+        "CONSTANTS p1 = p1 p2 = p2\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+    )
+    .declines(End::Pass, (3, 7, 3), Decline::Feature);
 }

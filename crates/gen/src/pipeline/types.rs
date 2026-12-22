@@ -469,6 +469,13 @@ pub enum Bounds {
     Tuple(Vec<Bounds>),
     /// Fixed-field record bounds
     Record(BTreeMap<String, Bounds>),
+    /// Functions whose domains differ: every key one of them has, once each in TLC's order,
+    /// and the bounds of the values at them. A function whose domain never changes is a
+    /// [`Bounds::Tuple`] of its keys and range instead
+    Map {
+        universe: Vec<CanonValue>,
+        range: Box<Bounds>,
+    },
     /// Bounded-cardinality set bounds
     SetCap { max_len: u32, elem: Box<Bounds> },
     /// Unbounded or heterogeneous shape requiring interned handles
@@ -505,6 +512,14 @@ pub enum VarRepr {
     Record(Vec<(String, VarRepr)>),
     Function {
         keys: Vec<CanonValue>,
+        range: Box<VarRepr>,
+    },
+    /// A function whose domain changes between states: one presence bit per key of `universe`,
+    /// in TLC's order, then one slot per key, all zero bits where the key is absent, so equal
+    /// functions pack to equal words. The empty function, a sequence and a record are such
+    /// functions too
+    Map {
+        universe: Vec<CanonValue>,
         range: Box<VarRepr>,
     },
     /// Handle into the canonical `warpspec-intern` arena (CPU-only)
@@ -675,6 +690,13 @@ pub enum CoreExpr {
     Except {
         base: CoreVal,
         key: CoreVal,
+        value: CoreVal,
+    },
+    /// `base` with `value` at the constant `key`, whether or not `base` has the key: how a
+    /// function on a domain known only at run time is built, one listed key at a time
+    Insert {
+        base: CoreVal,
+        key: CanonValue,
         value: CoreVal,
     },
     InternOp {

@@ -263,8 +263,25 @@ pub(crate) fn judge_prefix(stmts: Vec<Stmt>, j: Judge) -> Judge {
 pub(crate) enum Halt {
     /// Every path from here fails: the regions that raise, which close the enclosing one
     Fails(Fails),
+    /// An action or constraint reached this expression, which the analysis evaluated on no
+    /// state the search explores. The arm of a condition known only at run time that holds it
+    /// is one no run takes, so it stops a run that would; anywhere else the check is declined
+    Unreached(ExprId),
     /// The whole check is declined
     Decline(DeclineReason),
+}
+
+impl Halt {
+    /// The regions that raise, or why the check is declined
+    fn fails(self) -> Result<Fails, DeclineReason> {
+        match self {
+            Halt::Fails(f) => Ok(f),
+            Halt::Unreached(at) => Err(DeclineReason::UnsupportedFeature {
+                why: format!("the analysis evaluated {at:?} on no state"),
+            }),
+            Halt::Decline(d) => Err(d),
+        }
+    }
 }
 
 impl From<DeclineReason> for Halt {
@@ -491,11 +508,10 @@ impl<'a> Spec<'a> {
                 stmts,
                 end: End::Yield(v),
             }),
-            Err(Halt::Fails(f)) => Ok(Block {
+            Err(h) => h.fails().map(|f| Block {
                 stmts,
                 end: f.end(),
             }),
-            Err(Halt::Decline(d)) => Err(d),
         }
     }
 

@@ -203,6 +203,11 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
     let view = match solved.view() {
         // the VIEW's value occupies one slot past the state's variables
         Some(v) => {
+            if repr::holds_map(&repr::project(v, tree, repr::Maps::Stored).1) {
+                return Err(DeclineReason::UnsupportedFeature {
+                    why: "a VIEW of a function whose domain changes".into(),
+                });
+            }
             let slot = VarId::from_index(input.program.vars.len());
             let mut end = Width::ZERO;
             let slot = Slot {
@@ -240,7 +245,7 @@ pub(super) fn unpacked(solved: &Solved<'_, '_>) -> Vec<DeclineReason> {
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
-            let (sort, bounds) = repr::project(c.as_ref()?, tree);
+            let (sort, bounds) = repr::project(c.as_ref()?, tree, repr::Maps::of(input));
             let var = Some(VarId::from_index(i));
             match repr::repr_of(&sort, &bounds, solved.options(), input, tree, var) {
                 Err(reason @ DeclineReason::InternedHandle { .. }) => Some(reason),
@@ -274,7 +279,7 @@ fn layout(
     end: &mut Width,
 ) -> Result<VarLayout, DeclineReason> {
     let Slot { var, name, kept } = slot;
-    let (sort, bounds) = repr::project(c, tree);
+    let (sort, bounds) = repr::project(c, tree, repr::Maps::of(input));
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
     repr::admit(name, &bounds, &repr, kept, opts, input.config.integers)?;
     let bit_offset = *end;

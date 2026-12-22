@@ -19,9 +19,9 @@ use warpspec_lir::build::{
     BlockBuilder, BuildResult, ConstRef, ModuleBuilder, StagedArg, StagedLocal, StagedVal as V,
 };
 use warpspec_lir::ir::{ArenaFn, Int, Pass};
-use warpspec_value::canon::{CanonValue, Tree};
+use warpspec_value::canon::{CanonValue, Node, Tree};
 
-use super::rep::{Kind, Rep, index};
+use super::rep::{Keys, Kind, Rep, Universes, index};
 use super::state::eq;
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, u64v};
@@ -60,6 +60,7 @@ fn closed(r: &VarRepr, group: &Group, tree: &Tree) -> LR<bool> {
         VarRepr::SparseSet { elem, .. } | VarRepr::Seq { elem, .. } => closed(elem, group, tree),
         VarRepr::Tuple(parts) => every(parts.iter(), group, tree),
         VarRepr::Record(fields) => every(fields.iter().map(|(_, f)| f), group, tree),
+        VarRepr::Map { universe, range } => Ok(all(universe)? && closed(range, group, tree)?),
     }
 }
 
@@ -72,16 +73,33 @@ fn every<'r>(parts: impl Iterator<Item = &'r VarRepr>, group: &Group, tree: &Tre
     Ok(true)
 }
 
+/// Whether `v` holds any model value
+fn value_holds_model(v: &CanonValue) -> bool {
+    match v.node() {
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) => false,
+        Node::Model(_) => true,
+        Node::Set(xs) | Node::Seq(xs) => xs.iter().any(value_holds_model),
+        Node::Rec(fs) => fs.iter().any(|(_, x)| value_holds_model(x)),
+        Node::Fun(kv) => kv
+            .iter()
+            .any(|(k, x)| value_holds_model(k) || value_holds_model(x)),
+    }
+}
+
 /// Whether a value of this form can hold a model value
-fn holds_model(rep: &Rep) -> bool {
+fn holds_model(rep: &Rep, u: &Universes) -> bool {
     match rep {
-        Rep::Handle | Rep::Atom(Kind::Model) | Rep::Set(Kind::Model) | Rep::Fun(Kind::Model, _) => {
-            true
+        Rep::Handle
+        | Rep::Atom(Kind::Model)
+        | Rep::Set(Kind::Model)
+        | Rep::Fun(Keys::Scalar(Kind::Model), _) => true,
+        Rep::Fun(Keys::Compound(c), e) => {
+            u.keys(Keys::Compound(*c)).iter().any(value_holds_model) || holds_model(e, u)
         }
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => false,
-        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_model(e),
-        Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(holds_model),
-        Rep::Record(fs) => fs.iter().any(|(_, x)| holds_model(x)),
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_model(e, u),
+        Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(|x| holds_model(x, u)),
+        Rep::Record(fs) => fs.iter().any(|(_, x)| holds_model(x, u)),
     }
 }
 
@@ -94,7 +112,7 @@ pub(super) fn canon(
     words: u64,
 ) -> LR<()> {
     let moving: Vec<usize> = (0..l.var_reps.len())
-        .filter(|&i| holds_model(&l.var_reps[i]))
+        .filter(|&i| holds_model(&l.var_reps[i], l.u))
         .collect();
     let images = if moving.is_empty() {
         None
@@ -205,10 +223,10 @@ impl Images<'_> {
 
     /// The image of `x` under member `k`, in the same register form
     fn image(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, x: &V, k: &V) -> LR<V> {
-        if !holds_model(rep) {
+        let u = self.l.u;
+        if !holds_model(rep, u) {
             return Ok(x.clone());
         }
-        let u = self.l.u;
         match rep {
             Rep::Handle => Ok(V::arena(
                 ArenaFn::Permute,
@@ -227,15 +245,22 @@ impl Images<'_> {
                 Ok(to.get())
             }
             Rep::Fun(kind, r) => {
+                if let Keys::Compound(c) = *kind
+                    && u.keys(Keys::Compound(c)).iter().any(value_holds_model)
+                {
+                    return self
+                        .l
+                        .no("a function on compound keys holding model values under SYMMETRY");
+                }
                 let from = b.let_val("function", x.clone())?;
                 let to = b.let_val("moved", rep.zero(u)?)?;
-                let keys = u64v(u.values(*kind).len() as u64);
+                let keys = u64v(u.keys(*kind).len() as u64);
                 carry(|held| {
                     b.for_range_val("key", u64v(0), keys, |b, i| {
                         b.if_then(has(&from.get().field(0)?, &i)?, |b| {
                             let value = from.get().field(1)?.index(i.clone())?;
                             let value = held.hold(self.image(b, r, &value, k))?;
-                            let j = if *kind == Kind::Model {
+                            let j = if *kind == Keys::Scalar(Kind::Model) {
                                 self.atom(k, i)?.cast(Int::U64)?
                             } else {
                                 i

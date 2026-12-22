@@ -25,7 +25,7 @@
 mod arena;
 mod decode;
 pub mod init;
-mod rep;
+pub(crate) mod rep;
 mod state;
 mod stop;
 mod symmetry;
@@ -48,7 +48,7 @@ use warpspec_lir::{verify, verify_probe};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
 
-use self::rep::{Rep, Universes};
+use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
 use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, ViewShape, one, write_text};
@@ -231,6 +231,10 @@ fn prepare_layout(
         &input.startup.tree,
         sequence_room,
         input.names,
+        match input.request.target().is_gpu() {
+            true => CompoundKeys::Refused,
+            false => CompoundKeys::Indexed,
+        },
         symmetry,
     )?;
     if let Some(group) = symmetry {
@@ -490,7 +494,7 @@ fn ranked(r: &VarRepr, tree: &Tree) -> Result<(), LowerError> {
             }
             ranked(x, tree)
         }),
-        VarRepr::Function { range, .. } => ranked(range, tree),
+        VarRepr::Function { range, .. } | VarRepr::Map { range, .. } => ranked(range, tree),
         VarRepr::Seq { elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
     }
 }
