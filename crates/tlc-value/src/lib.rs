@@ -44,7 +44,7 @@ pub mod tlc_ext;
 pub mod val;
 
 pub use function::{
-    DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy,
+    DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy, SelectMiss,
     layout_sort_stops, tlc_order,
 };
 pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};

@@ -2073,6 +2073,10 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         ),
         ("R == [a |-> 1]", r#"R[{1, "a"}] = 1"#),
         ("T == <<1>>", r#"T[{1, "a"}] = 1"#),
+        ("", r#"<<1>>[{1, "a"}] = 1"#),
+        ("", r#"[a |-> 1][{1, "a"}] = 1"#),
+        ("", r#"<<1>>[SUBSET {1, "a"}] = 1"#),
+        ("", r#"[a |-> 1][SUBSET {1, "a"}] = 1"#),
         (r#"R == [a |-> {1, "a"}]"#, r#"R["b"] = 1"#),
         (r#"T == <<{1, "a"}>>"#, "T[2] = 1"),
         // TLC raises the error of printing the receiver, not of the missing key, though the
@@ -2129,6 +2133,79 @@ fn placed_failure(spec: &str, stack: &str, totals: (u64, u64, u64)) {
         ("queue", queued),
     ] {
         assert_eq!(report["stats"][field], count, "{field}: {report}");
+    }
+}
+
+/// A wrong-kind key formats only the key in TLC (`TupleValue.apply` and `RecordValue.apply`),
+/// never the receiver, so an unprintable member in the receiver does not prevent placing the
+/// error for either a built or an unsourced receiver, and valid accesses that leave the mixed
+/// set unused pass
+#[test]
+fn wrong_type_keys_do_not_format_the_receiver() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    for (definitions, expr) in [
+        ("", r#"<<{1, "a"}>>["a"] = 1"#),
+        ("", r#"[a |-> {1, "a"}][1] = 1"#),
+        (r#"T == <<{1, "a"}>>"#, r#"T["a"] = 1"#),
+        (r#"R == [a |-> {1, "a"}]"#, "R[1] = 1"),
+        ("", r#"<<{1, "a"}>>[<<1>>] = 1"#),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        placed_failure(&spec, "2147:1", (2, 1, 1));
+    }
+    for (definitions, expr) in [
+        ("T == <<SUBSET (1..30)>>", r#"T["a"] = 1"#),
+        ("R == [a |-> SUBSET (1..30)]", "R[1] = 1"),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        placed_failure(&spec, "2103:1", (1, 1, 1));
+    }
+    for view in [
+        r#"IF x.a = 0 THEN <<{1, "a"}>>["a"] ELSE x"#,
+        r#"IF x.a = 0 THEN [a |-> {1, "a"}][1] ELSE x"#,
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!(
+                "VARIABLE x\nInit == x \\in {{[a |-> 0], [a |-> 1]}}\nNext == UNCHANGED x\nV == {view}"
+            ),
+            "INIT Init NEXT Next VIEW V",
+        );
+        placed_failure(&spec, "2103:1", (1, 0, 0));
+    }
+    for (definitions, expr) in [
+        ("", r#"<<1, {1, "a"}>>[1] = 1"#),
+        ("", r#"[a |-> 1, b |-> {1, "a"}]["a"] = 1"#),
+        (r#"T == <<1, {1, "a"}>>"#, "T[1] = 1"),
+        (r#"R == [a |-> 1, b |-> {1, "a"}]"#, r#"R["a"] = 1"#),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{definitions} {expr}: {text}");
+        assert_totals(&text, 4, 2, 0, 1);
+        let report = json_check(&spec, 0);
+        assert_eq!(report["result"], "ok", "{definitions} {expr}: {report}");
+        assert_eq!(
+            (
+                &report["stats"]["generated"],
+                &report["stats"]["distinct"],
+                &report["stats"]["queue"],
+            ),
+            (&4.into(), &2.into(), &0.into()),
+            "{definitions} {expr}: {report}"
+        );
+        if jar.is_file() {
+            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+                .output()
+                .unwrap();
+            let expected = String::from_utf8(oracle.stdout).unwrap();
+            assert_eq!(oracle.status.code(), Some(0), "{expected}");
+            assert_totals(&expected, 4, 2, 0, 1);
+        }
     }
 }
 
