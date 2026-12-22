@@ -250,7 +250,7 @@ fn adapter_gives_tlc_verdicts() {
     assert_eq!(refused.exit_code(), adapter::EXIT_REFUSED);
     assert!(!refused.render().contains("states found"));
 
-    // the interpreter can check a sequence outside the packed subset
+    // every backend packs this sequence, whose successor is built through a 102-element one
     let encoding = check("specs", "Encoding");
     assert_eq!(
         encoding,
@@ -259,29 +259,39 @@ fn adapter_gives_tlc_verdicts() {
             distinct: 1
         }
     );
-    // an explicit compiler request must refuse rather than quietly interpret
-    let scratch = tempfile::tempdir().unwrap();
-    let module = scratch.path().join("Encoding.tla");
-    std::fs::copy(fixtures().join("specs/Encoding.tla"), &module).unwrap();
-    std::fs::copy(
-        fixtures().join("specs/Encoding.cfg"),
-        module.with_extension("cfg"),
-    )
-    .unwrap();
-    let out = Command::new(warpspec())
-        .arg("check")
-        .arg(&module)
-        .args(["--json", "--cpu", "--cpu-backend", "jit"])
-        .output()
-        .unwrap();
-    let stopped = Outcome::from_report(&String::from_utf8_lossy(&out.stdout), out.status.code());
+    let forced = |name: &str| {
+        let scratch = tempfile::tempdir().unwrap();
+        let module = scratch.path().join(format!("{name}.tla"));
+        let fixture = fixtures().join("specs").join(name);
+        std::fs::copy(fixture.with_extension("tla"), &module).unwrap();
+        std::fs::copy(fixture.with_extension("cfg"), module.with_extension("cfg")).unwrap();
+        let out = Command::new(warpspec())
+            .arg("check")
+            .arg(&module)
+            .args(["--json", "--cpu", "--cpu-backend", "jit"])
+            .output()
+            .unwrap();
+        Outcome::from_report(&String::from_utf8_lossy(&out.stdout), out.status.code())
+    };
+    assert_eq!(forced("Encoding"), encoding);
+
+    // the compiled search checks no action property. Automatic selection answers with the
+    // interpreter, but an explicit compiler request must refuse rather than quietly interpret
+    assert_eq!(
+        check("specs", "Forced"),
+        Outcome::Passed {
+            generated: 4,
+            distinct: 4
+        }
+    );
+    let stopped = forced("Forced");
     assert!(
         matches!(
             stopped,
             Outcome::Refused {
                 reason: Refusal::Unsupported,
-                ..
-            }
+                ref message
+            } if message.contains("action property Rises")
         ),
         "{stopped:?}"
     );

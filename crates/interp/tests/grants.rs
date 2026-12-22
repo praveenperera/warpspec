@@ -68,6 +68,7 @@ fn dumped<C: RunGrant + Send>(dir: &Dir, grant: C) -> Result<warpspec_interp::Re
     let options = Options {
         dump: Some(DumpOption {
             path: dir.dump(),
+            shown: "states.dump".into(),
             format: DumpFormat::States,
         }),
         ..Options::default()

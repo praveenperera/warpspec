@@ -66,6 +66,9 @@ pub(crate) enum HeldBy {
     /// An ALIAS in one of TLC's passes over a counterexample, or a POSTCONDITION, which TLC
     /// evaluates once each, in the order the check made them
     Finalizer,
+    /// A counterexample file the command line asked for, a POSTCONDITION of TLC's own, which
+    /// is published whole or not at all
+    TraceDump,
 }
 
 /// A machine's authority over effects, as one of the [`Capability`] types grants it

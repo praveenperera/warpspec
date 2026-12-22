@@ -163,7 +163,7 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewInfinite",
-            Answer::Refused(Decline::Feature),
+            Answer::Declines(End::InitError, (0, 1, 1), Decline::Feature),
             "VIEW NatPair",
         ),
         (
@@ -173,7 +173,7 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewLaterFailure",
-            Answer::Declines(End::InitError, (1, 3, 1), Decline::Feature),
+            Answer::Compiles(End::InitError, (1, 3, 1)),
             "VIEW Picky",
         ),
         (
@@ -356,7 +356,7 @@ fn an_error_in_init_keeps_the_states_before_it() {
     for (name, answer, init, check) in [
         (
             "InitViewFault",
-            Answer::Declines(End::InitError, (1, 2, 1), Decline::Feature),
+            Answer::Compiles(End::InitError, (1, 2, 1)),
             "x = 0",
             "VIEW Key",
         ),
@@ -747,7 +747,7 @@ Sym == Permutations({A,B})
 OK == x = A",
         "CONSTANTS A = A B = B\nSYMMETRY Sym\nINVARIANT OK",
     )
-    .declines(End::Pass, (1, 4, 1), Decline::Feature);
+    .compiles(End::Pass, (1, 4, 1));
     case(
         "SymmetryFactored",
         r"EXTENDS TLC
@@ -760,7 +760,7 @@ Next == UNCHANGED <<x,y>>
 Sym == Permutations(P) \cup Permutations(R)",
         "CONSTANTS a=a b=b c=c d=d e=e f=f g=g h=h\nSYMMETRY Sym",
     )
-    .declines(End::Pass, (1, 17, 1), Decline::Startup);
+    .compiles(End::Pass, (1, 17, 1));
     case(
         "SymmetryInternedTie",
         r"EXTENDS TLC
@@ -783,7 +783,7 @@ Init == x \in {s1, s2} /\ y = 0
 Next == y < 2 /\ x' \in {s1, s2} /\ y' = y + 1",
         "CONSTANTS s1 = s1 s2 = s2\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE",
     )
-    .declines(End::Pass, (3, 6, 3), Decline::Feature);
+    .compiles(End::Pass, (3, 6, 3));
     // the view leaves out the variable whose value TLC cannot fingerprint
     case(
         "SymmetryViewOmitted",
@@ -800,7 +800,7 @@ Next == x' = 1 /\ s' = {1, TRUE}",
     for (spec, answer, cfg) in [
         (
             "SymBounds",
-            Answer::Declines(End::Pass, (3, 7, 1), Decline::Startup),
+            Answer::Compiles(End::Pass, (3, 7, 1)),
             "SymBounds",
         ),
         (
@@ -810,7 +810,7 @@ Next == x' = 1 /\ s' = {1, TRUE}",
         ),
         (
             "SymWalk",
-            Answer::Declines(End::NextError, (1, 2, 1), Decline::Feature),
+            Answer::Declines(End::NextError, (1, 2, 1), Decline::Identity),
             "SymWalk",
         ),
         (
@@ -829,7 +829,7 @@ Next == x' = 1 /\ s' = {1, TRUE}",
         ),
         (
             "SymFactorCoupled",
-            Answer::Declines(End::Pass, (43, 159, 13), Decline::Startup),
+            Answer::Compiles(End::Pass, (43, 159, 13)),
             "SymFactorCoupled",
         ),
     ] {
@@ -865,18 +865,18 @@ Next == UNCHANGED x"
         ),
         &format!("CONSTANTS b_1 = b_1 u = u\n{three}"),
     )
-    .refused(Decline::Feature);
-    case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).refused(Decline::Feature);
-    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).refused(Decline::Feature);
+    .refused(Decline::Identity);
+    case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).refused(Decline::Identity);
+    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).refused(Decline::Identity);
     for (name, answer, values) in [
         (
             "SymFunctionSizes",
-            Answer::Declines(End::Pass, (1, 4, 1), Decline::Feature),
+            Answer::Compiles(End::Pass, (1, 4, 1)),
             ["(FALSE :> 1)", "(0 :> 1 @@ 1 :> 1)", "(-1 :> 1 @@ 2 :> 1)"],
         ),
         (
             "SymTupleSizes",
-            Answer::Declines(End::Pass, (1, 4, 1), Decline::Feature),
+            Answer::Compiles(End::Pass, (1, 4, 1)),
             ["<<FALSE>>", "<<0, 1>>", "<<-1, 2>>"],
         ),
     ] {
@@ -904,7 +904,7 @@ Next == Grow \/ Prune
 TypeOK == q \in Seq(Seq({F}))",
         &format!("{two}INVARIANT TypeOK"),
     )
-    .declines(End::InitError, (0, 1, 1), Decline::Feature);
+    .declines(End::InitError, (0, 1, 1), Decline::Identity);
 }
 
 /// A temporal PROPERTY is no compiled check yet, so the interpreter gives the answer

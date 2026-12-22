@@ -39,7 +39,7 @@ use warpspec_value::integer::Division;
 use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Lazy, Val};
 use super::facts::{Behind, Delegates, Listing, Powersets, SetFacts, Shown, is_set};
 use super::proof::{Operation, Unproven};
-use crate::pipeline::types::EffectSummary;
+use crate::pipeline::types::{DeclineReason, EffectSummary};
 
 /// Members a set the analysis builds one by one may have; a larger interval is kept as a set
 /// known by its size, and any other larger set is a [`Halt::Gap`]
@@ -63,6 +63,8 @@ pub(crate) enum Halt {
     /// Nothing proves TLC does an operation here within `-maxSetSize`, or in the form the
     /// compiled value assumes ([`super::proof::require`])
     Unproven { expr: ExprId, why: Unproven },
+    /// What the SYMMETRY's images of a state's values have no compiled form for
+    Symmetry(DeclineReason),
 }
 
 /// A step of the analysis, or why it stops

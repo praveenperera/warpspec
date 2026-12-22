@@ -538,6 +538,7 @@ pub struct StateSchema {
 pub struct LayoutPlan {
     pub schema: StateSchema,
     pub view: Option<StateSchema>,
+    /// Whether TLC reduces by the cfg's SYMMETRY, which one that moves no value leaves unset
     pub has_symmetry: bool,
     pub has_constraints: bool,
     pub has_action_constraints: bool,

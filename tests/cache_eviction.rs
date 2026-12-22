@@ -324,7 +324,9 @@ fn age_size_and_scope_preserve_unmanaged_files() {
     for file in [&old, &new, &foreign] {
         fs::write(file, "1234").unwrap()
     }
-    fs::File::open(&old)
+    fs::File::options()
+        .write(true)
+        .open(&old)
         .unwrap()
         .set_modified(SystemTime::now() - Duration::from_secs(172800))
         .unwrap();

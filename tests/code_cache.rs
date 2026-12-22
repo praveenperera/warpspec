@@ -117,7 +117,9 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
     assert!(run("128M", "128M", &["--cache-max", "0"]).is_null());
     assert_eq!(run("128M", "128M", &[])["hit"], true);
     assert_eq!(modified(), before);
-    fs::File::open(&path)
+    fs::File::options()
+        .write(true)
+        .open(&path)
         .unwrap()
         .set_modified(std::time::SystemTime::UNIX_EPOCH)
         .unwrap();

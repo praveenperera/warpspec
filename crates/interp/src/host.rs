@@ -164,8 +164,20 @@ impl HostServices {
 
     /// Whether this user may not open file `p` to write, which Java fails on
     pub(crate) fn write_denied(&self, p: &Path) -> bool {
-        self.probe_write(p)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        use std::io::ErrorKind;
+        if self.reads().is_special(p) {
+            return false;
+        }
+        match self.probe_write(p) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                warpspec_tlc_value::file::creation_denied(p)
+            }
+            Err(e) => matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ),
+            Ok(()) => false,
+        }
     }
 
     /// Whether `p` may be opened to write, without creating, truncating or keeping it

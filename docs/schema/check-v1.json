@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/praveenperera/warpspec/blob/master/docs/schema/check-v1.json",
   "title": "warpspec check --json, schema version 1",
-  "description": "The one JSON object `warpspec check --json` prints on stdout. Every key below `required` is always present, null when it does not apply; `alias`, `violations`, `coverage`, `coverage_constraint_pruned` and `dump_dot` appear only when the cfg or flags ask for them, and `symmetry_liveness` only when the liveness pass checks temporal PROPERTIES under the cfg's SYMMETRY. A field added without bumping `schema_version` is a compatible change, so objects may carry keys this schema does not list and readers should ignore them; a field removed, renamed or retyped bumps it.",
+  "description": "The one JSON object `warpspec check --json` prints on stdout. Every key below `required` is always present, null when it does not apply; `alias`, `violations`, `coverage`, `coverage_constraint_pruned`, `dump_dot`, `dump_states` and `trace_dumps` appear only when the cfg or flags ask for them, and `symmetry_liveness` only when the liveness pass checks temporal PROPERTIES under the cfg's SYMMETRY. A field added without bumping `schema_version` is a compatible change, so objects may carry keys this schema does not list and readers should ignore them; a field removed, renamed or retyped bumps it.",
   "type": "object",
   "required": [
     "tool", "schema_version", "version", "result", "exit_code", "mode", "spec", "cfg",
@@ -230,6 +230,27 @@
         "path": { "type": "string" },
         "nodes": { "$ref": "#/$defs/count" },
         "edges": { "$ref": "#/$defs/count" }
+      }
+    },
+    "dump_states": {
+      "type": "object",
+      "required": ["path", "states"],
+      "properties": {
+        "path": { "type": "string" },
+        "states": { "$ref": "#/$defs/count" }
+      }
+    },
+    "trace_dumps": {
+      "description": "The counterexample files written, in order; absent when the check found no counterexample",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["format", "path"],
+        "properties": {
+          "format": { "enum": ["json", "tla"] },
+          "path": { "type": "string" }
+        }
       }
     },
     "auto_widen": {

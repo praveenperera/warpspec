@@ -87,6 +87,16 @@ impl Iterations {
         self.walk.level_start()
     }
 
+    /// The counts so far, as a progress report shows them
+    pub(crate) fn progress(&self) -> crate::progress::Snapshot {
+        crate::progress::Snapshot::Dfid {
+            depth: self.walk.iteration() + 1,
+            generated: self.counts.generated,
+            distinct: self.counts.distinct,
+            init: self.initial.inserted,
+        }
+    }
+
     pub(crate) fn expanded(&mut self, parent: usize, row: &warpspec_abi::wire::claim::Expansion) -> Result<()> {
         use warpspec_abi::wire::claim::Admission;
         let before = self.walk.discoveries();

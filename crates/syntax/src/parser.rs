@@ -662,13 +662,14 @@ impl<'a> Parser<'a> {
             while self.eat(Tk::Comma).is_some() {
                 bounds.push(self.quant_bound()?);
             }
-            self.expect(Tk::RSb, "]")?;
+            let close = self.expect(Tk::RSb, "]")?.range();
             self.expect(Tk::Def, "==")?;
             self.belch_def();
             let body = self.expression()?;
             return Ok(Def {
                 local: local.is_some(),
                 range: span(start, body.range),
+                head: span(name.range, close),
                 name,
                 kind: DefKind::Fcn { bounds, body },
             });
@@ -684,7 +685,8 @@ impl<'a> Parser<'a> {
         {
             let param = self.identifier()?;
             let name = self.op_symbol();
-            return self.finish_op_def(local.is_some(), start, name, vec![decl_of(param)]);
+            let head = span(param.range, name.range);
+            return self.finish_op_def(local.is_some(), start, head, name, vec![decl_of(param)]);
         }
         if first.kind == Tk::Ident
             && matches!(
@@ -698,9 +700,11 @@ impl<'a> Parser<'a> {
             let left = self.identifier()?;
             let name = self.op_symbol();
             let right = self.identifier()?;
+            let head = span(left.range, right.range);
             return self.finish_op_def(
                 local.is_some(),
                 start,
+                head,
                 name,
                 vec![decl_of(left), decl_of(right)],
             );
@@ -708,12 +712,13 @@ impl<'a> Parser<'a> {
         if first.kind == Tk::Ident && matches!(next, Tk::LParen | Tk::Def) {
             let name = self.identifier()?;
             let mut params = Vec::new();
+            let mut head = name.range;
             if self.eat(Tk::LParen).is_some() {
                 params.push(self.param_decl()?);
                 while self.eat(Tk::Comma).is_some() {
                     params.push(self.param_decl()?);
                 }
-                self.expect(Tk::RParen, ")")?;
+                head = span(head, self.expect(Tk::RParen, ")")?.range());
             }
             self.expect(Tk::Def, "==")?;
             self.belch_def();
@@ -722,6 +727,7 @@ impl<'a> Parser<'a> {
                 return Ok(Def {
                     local: local.is_some(),
                     range: span(start, instance.range),
+                    head,
                     name,
                     kind: DefKind::Instance { params, instance },
                 });
@@ -730,6 +736,7 @@ impl<'a> Parser<'a> {
             return Ok(Def {
                 local: local.is_some(),
                 range: span(start, body.range),
+                head,
                 name,
                 kind: DefKind::Op { params, body },
             });
@@ -742,7 +749,8 @@ impl<'a> Parser<'a> {
             } => {
                 let name = self.op_symbol();
                 let param = self.identifier()?;
-                self.finish_op_def(local.is_some(), start, name, vec![decl_of(param)])
+                let head = span(name.range, param.range);
+                self.finish_op_def(local.is_some(), start, head, name, vec![decl_of(param)])
             }
             _ => self.unexpected("a definition's left-hand side"),
         }
@@ -752,6 +760,7 @@ impl<'a> Parser<'a> {
         &mut self,
         local: bool,
         start: Range,
+        head: Range,
         name: Ident,
         params: Vec<Decl>,
     ) -> PResult<Def> {
@@ -760,6 +769,7 @@ impl<'a> Parser<'a> {
         let body = self.expression()?;
         Ok(Def {
             local,
+            head,
             range: span(start, body.range),
             name,
             kind: DefKind::Op { params, body },

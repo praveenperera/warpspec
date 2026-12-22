@@ -482,9 +482,16 @@ impl Compiled {
         self.engines_agree();
         let name = &self.name;
         for m in self.modules() {
-            let (found, _) = with_runtime(m, |hosts| {
-                bfs::search(&CompiledModel::compile_in(m, hosts).expect("Cranelift compiles"))
+            let ((found, stopped_init), _) = with_runtime(m, |hosts| {
+                let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles");
+                (bfs::search(&jit), init_view_stop(m, &jit))
             });
+            // the search walks only the states Init kept, so it cannot see that Init stopped
+            if let Some(counts) = stopped_init {
+                assert_eq!(End::InitError, reference.end, "{name}");
+                assert_eq!(Some(counts), reference.counts, "{name}");
+                continue;
+            }
             let end = match found.stop {
                 None => End::Pass,
                 Some(FirstStop::Deadlock) => End::Deadlock,
@@ -530,6 +537,25 @@ impl Compiled {
                     .collect()
             })
             .collect()
+    }
+
+    /// Each initial state Init lists, repeats and all, with the pair of fingerprints that keys it
+    pub fn keyed_initial_states(&self) -> Vec<(Vec<u64>, (u64, u64))> {
+        let m = self.lir();
+        with_runtime(m, |hosts| {
+            let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles the module");
+            m.meta
+                .init
+                .chunks_exact(m.meta.words as usize)
+                .map(|s| {
+                    let hi = jit
+                        .fingerprint_hi(s)
+                        .expect("a verdict module keys states twice");
+                    (s.to_vec(), (jit.fingerprint(s), hi))
+                })
+                .collect()
+        })
+        .0
     }
 
     /// States reached, states that fail an invariant and successors that leave the encoding or
@@ -680,6 +706,27 @@ fn walk(m: &VerifiedModule, engine: Engine) -> Walk {
         }
     });
     Walk { steps, prints }
+}
+
+/// The counts of a check that ends where a VIEW fails on an initial state, unless a state kept
+/// before it already fails a check
+fn init_view_stop(m: &VerifiedModule, jit: &CompiledModel) -> Option<Counts> {
+    let kept = || m.meta.init.chunks_exact(m.meta.words as usize);
+    if !m.meta.view_init_error()
+        || !m.meta.init_pruned.is_empty()
+        || kept().any(|s| jit.invariants_hold(s) != 0)
+    {
+        return None;
+    }
+    let keys: HashSet<_> = kept()
+        .map(|s| {
+            let hi = jit
+                .fingerprint_hi(s)
+                .expect("a verdict module keys states twice");
+            (jit.fingerprint(s), hi)
+        })
+        .collect();
+    Some((keys.len() as u64, m.meta.init_generated, 1))
 }
 
 fn expand(m: &VerifiedModule, mut step: impl FnMut(&[u64]) -> Step) -> Vec<Step> {

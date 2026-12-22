@@ -39,6 +39,19 @@ For the test counts, copy `soundness_audit` from a complete run or combine
 the `soundness_audit.shards` arrays from separate machines with `total_shards`
 set to 18. Record the required GitHub workflow runs separately.
 
+Before tagging, capture the corpus comparison on the clean release commit, so a
+regression shows before the tag exists. It writes `corpus.json` only if every run passes.
+
+```bash
+cargo xtask release-evidence "$inputs" --run corpus
+```
+
+Reuse the capture when you assemble the evidence. It must come from the same Git
+repository and host, with the same candidate and previous release commits, Examples
+revision, models, `rustc -vV` output, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`.
+Otherwise the collector refuses it. Capture it again, or leave out `--reuse-corpus` to
+run the comparison during assembly.
+
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
 
@@ -56,7 +69,7 @@ SHA-256 and queue job ID in `$inputs/cargo_less_smoke.json`. Assemble the
 evidence on the clean candidate checkout with the other queued results.
 
 ```bash
-cargo xtask release-evidence "$inputs" > evidence.json
+cargo xtask release-evidence "$inputs" --reuse-corpus "$inputs/corpus.json" > evidence.json
 cargo xtask verify release-record generate --version "${tag#v}" --commit "$sha" \
   --previous-commit "$previous_sha" --evidence evidence.json --archives-dir dist --out release-record.json
 cargo xtask verify release-record verify release-record.json --version "${tag#v}" \

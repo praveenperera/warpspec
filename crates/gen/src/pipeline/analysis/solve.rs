@@ -29,6 +29,14 @@
 //! assignment to its variables held them, joined. A walk that widens those facts after it
 //! read a state through narrower ones walks again from scratch, and past [`SORT_ROUNDS`] walks
 //! a sort of hidden members that still grows proves nothing
+//!
+//! Under a SYMMETRY TLC explores each state it meets first as it was generated, so the walk
+//! follows the states themselves, a superset of the ones TLC keeps. It normalizes a state's
+//! values before it evaluates a VIEW, so a state under both is read as one without a VIEW is,
+//! and it evaluates the VIEW on the state's least image: on that image itself while the walk is
+//! exact, and past that on every state the kept covers allow, which are closed over the
+//! group's images. The generated covers a layout sizes are closed too, as the search stores
+//! images of the states in the same layout
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -41,6 +49,7 @@ use super::facts::{SetFacts, StateFacts};
 use super::rules::Rules;
 use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
 use super::{Applications, Capture, SearchPlan};
+use crate::pipeline::symmetry::Group;
 
 /// States the walk visits one by one before it keeps covers instead
 const STATE_LIMIT: usize = 20_000;
@@ -59,8 +68,8 @@ const SORT_ROUNDS: u32 = 4;
 
 /// What the solve proved
 pub(crate) struct Reach<'p> {
-    /// Every value each variable takes in a generated state, none where no state is
-    /// generated
+    /// Every value each variable takes in a generated state or one of its images under the
+    /// SYMMETRY, none where no state is generated
     pub generated: Vec<Option<Cover>>,
     /// Every value the VIEW takes in a kept state, where the check has one
     pub view: Option<Cover>,
@@ -108,6 +117,7 @@ struct Solver<'s, 'p> {
     rules: Rules<'p>,
     input: &'p CompilerInput<'p>,
     search: &'s SearchPlan<'p>,
+    symmetry: Option<&'s Group>,
     nvars: usize,
     generated: Vec<Option<Cover>>,
     view: Option<Cover>,
@@ -130,7 +140,11 @@ struct Solver<'s, 'p> {
 }
 
 /// The reachable states of `input`'s check and the proofs made evaluating them
-pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -> R<Reach<'p>> {
+pub(super) fn solve<'p>(
+    input: &'p CompilerInput<'p>,
+    search: &SearchPlan<'p>,
+    symmetry: Option<&Group>,
+) -> R<Reach<'p>> {
     let nvars = input.program.vars.len();
     let mut held = vec![None; nvars];
     let mut explored = vec![None; nvars];
@@ -139,6 +153,7 @@ pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -
             rules: Rules::new(input),
             input,
             search,
+            symmetry,
             nvars,
             generated: vec![None; nvars],
             view: None,
@@ -157,10 +172,11 @@ pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -
             explored = s.explored;
             continue;
         }
+        let generated = close(symmetry, &s.generated, input)?;
         let (proofs, mut applications) = s.rules.into_proofs();
         applications.kept_sets = s.kept_sets;
         return Ok(Reach {
-            generated: s.generated,
+            generated,
             view: s.view,
             proofs,
             applications,
@@ -170,6 +186,26 @@ pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -
         &input.plan.next,
         format!("how the state's values are held does not settle within {FACT_ROUNDS} walks"),
     )
+}
+
+/// `covers` with every image of each value they hold under the SYMMETRY's `group`
+fn close(
+    group: Option<&Group>,
+    covers: &[Option<Cover>],
+    input: &CompilerInput<'_>,
+) -> R<Vec<Option<Cover>>> {
+    let Some(group) = group else {
+        return Ok(covers.to_vec());
+    };
+    covers
+        .iter()
+        .map(|c| {
+            c.as_ref()
+                .map(|c| c.closed(group, &input.startup.tree))
+                .transpose()
+                .map_err(Halt::Symmetry)
+        })
+        .collect()
 }
 
 /// A fresh frame for each evaluation keeps LET memos local to that state
@@ -221,20 +257,32 @@ impl<'p> Solver<'_, 'p> {
         }
     }
 
+    /// Whether TLC explores a state as its step assigned it: where it fingerprints the VIEW
+    /// alone. Under a SYMMETRY it normalizes the state's values first
+    fn keeps_assigned(&self) -> bool {
+        self.input.plan.view.is_some() && self.symmetry.is_none()
+    }
+
     /// The state `m` as the search reads it once it explores it: each value as every
     /// assignment to its variable says it reads whatever TLC did to it since, or as assigned
     /// where a VIEW is fingerprinted instead
     fn explored(&mut self, m: &Made) -> Vec<(Val, SetFacts)> {
-        if self.input.plan.view.is_some() {
+        if self.keeps_assigned() {
             return self.as_assigned(m);
         }
+        self.normalized(m.values.clone())
+    }
+
+    /// The values a state TLC has fingerprinted holds, each as every assignment to its
+    /// variable says it reads whatever TLC did to it since
+    fn normalized(&mut self, values: Vec<Val>) -> Vec<(Val, SetFacts)> {
         self.read_explored = true;
-        m.values
-            .iter()
+        values
+            .into_iter()
             .zip(&self.explored)
             .map(|(v, explored)| {
-                let facts = explored.map_or(SetFacts::UNKNOWN, |e| e.explored(v));
-                (v.clone(), facts)
+                let facts = explored.map_or(SetFacts::UNKNOWN, |e| e.explored(&v));
+                (v, facts)
             })
             .collect()
     }
@@ -374,7 +422,7 @@ impl<'p> Solver<'_, 'p> {
         let Some(view) = &self.input.plan.view else {
             return Ok(());
         };
-        let held = self.as_assigned(st);
+        let held = self.viewed(st)?;
         let f = self.rules.root().eval(view, Cx::state(held))?;
         // the table can recompute either fingerprint, including during growth and recovery
         if f.summary().effects.any() {
@@ -391,6 +439,27 @@ impl<'p> Solver<'_, 'p> {
             });
         }
         Ok(())
+    }
+
+    /// The state TLC evaluates the VIEW on to fingerprint `st`: `st` as assigned, or under a
+    /// SYMMETRY its least image. TLC normalizes that image first, and a set it permuted is an
+    /// enumeration of the images of its members, so what holds of a normalized state's values
+    /// holds of the image's
+    fn viewed(&mut self, st: &Made) -> R<Vec<(Val, SetFacts)>> {
+        let Some(group) = self.symmetry else {
+            return Ok(self.as_assigned(st));
+        };
+        // an abstract state is one of the closed covers, so its images are others of them
+        let values = match exact(&st.values) {
+            Some(values) => group
+                .least(&values, &self.input.startup.tree)
+                .map_err(Halt::Symmetry)?
+                .into_iter()
+                .map(Val::Canon)
+                .collect(),
+            None => st.values.clone(),
+        };
+        Ok(self.normalized(values))
     }
 
     /// How TLC holds a generated state where it checks its invariants: as the search explores
@@ -529,9 +598,9 @@ impl<'p> Solver<'_, 'p> {
     /// TLC keeps each state as its step assigned it, and the first way the search meets a
     /// state is not proven to be TLC's, so each way it holds equal values is explored
     fn kept_key(&self, key: &[CanonValue], st: &Made) -> Checked {
-        let facts = match self.input.plan.view {
-            Some(_) => st.facts.clone(),
-            None => Vec::new(),
+        let facts = match self.keeps_assigned() {
+            true => st.facts.clone(),
+            false => Vec::new(),
         };
         (key.to_vec(), facts)
     }
@@ -541,11 +610,20 @@ impl<'p> Solver<'_, 'p> {
         self.generated.iter().flatten().all(Cover::is_exact)
     }
 
+    /// `kept` with the images of its values wherever TLC evaluates a VIEW on those
+    fn viewable(&self, kept: Vec<Option<Cover>>) -> R<Vec<Option<Cover>>> {
+        match self.input.plan.view {
+            Some(_) => close(self.symmetry, &kept, self.input),
+            None => Ok(kept),
+        }
+    }
+
     /// Rounds over the kept covers until they settle, then what TLC evaluates on the states
     /// they allow and on every successor of those the constraints discard
     fn rounds(&mut self, kept: Vec<Option<Cover>>) -> R<()> {
         let next = &self.input.plan.next;
         // no kept state: the search explores nothing
+        let kept = self.viewable(kept)?;
         let Some(mut kept) = kept.into_iter().collect::<Option<Vec<Cover>>>() else {
             return Ok(());
         };
@@ -567,6 +645,7 @@ impl<'p> Solver<'_, 'p> {
                     }
                 }
             }
+            let grown = self.viewable(grown)?;
             let mut changed = false;
             for (old, new) in kept.iter_mut().zip(grown) {
                 let Some(new) = new else { continue };

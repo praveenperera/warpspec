@@ -1,9 +1,9 @@
 //! Decide which search can run before it can produce any effects
 use crate::{
-    report,
+    progress, report,
     request::{Backend, Cpu, Features, Mode, Request, Table},
     runner::{
-        dfid,
+        TakeLine, dfid,
         jit::{JitError, JitRun},
         rustc,
         storage::{self, Memory, Storage, Table as Keys},
@@ -46,18 +46,19 @@ impl Refusal {
             Self::Storage(why) => return Stop::Unsupported(why),
             Self::Feature(f) => f,
         };
-        let flag = if tlc {
-            match flag {
-                "--checkpoint-interval" => "-checkpoint",
-                "--dump-dot" | "--dump-states" => "-dump",
-                "--dump-trace-json" | "--dump-trace-tla" => "-dumpTrace",
-                "--diff-trace" => "-difftrace",
-                _ => flag.strip_prefix('-').unwrap_or(flag),
-            }
-        } else {
-            flag
-        };
+        let flag = if tlc { tlc_flag(flag) } else { flag };
         Stop::Unsupported(format!("option {flag} is not supported"))
+    }
+}
+
+/// How `warpspec tlc` spells `check`'s option `flag`
+fn tlc_flag(flag: &'static str) -> &'static str {
+    match flag {
+        "--checkpoint-interval" => "-checkpoint",
+        "--dump-dot" | "--dump-states" => "-dump",
+        "--dump-trace-json" | "--dump-trace-tla" => "-dumpTrace",
+        "--diff-trace" => "-difftrace",
+        _ => flag.strip_prefix('-').unwrap_or(flag),
     }
 }
 
@@ -68,12 +69,16 @@ struct Plan {
     live_spill_ram: Option<u64>,
     /// Every option given that only a CPU search has
     cpu_only: Vec<CpuOnly>,
+    /// The option that reads the whole state graph
+    graph: Option<&'static str>,
 }
 
 /// An option only a CPU search has, which keeps a check off the GPU
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CpuOnly {
     Continue,
+    /// The dump or coverage flag that reads the whole state graph
+    Graph(&'static str),
     Dfid,
     AutoRam,
     Spill,
@@ -89,6 +94,7 @@ impl CpuOnly {
     fn flag(self) -> &'static str {
         match self {
             Self::Continue => "--continue",
+            Self::Graph(flag) => flag,
             Self::Dfid => "--dfid",
             Self::AutoRam => "--auto-ram",
             Self::Spill => "--spill",
@@ -120,6 +126,12 @@ impl Plan {
 }
 
 fn preflight(r: &Request) -> Result<Plan, Refusal> {
+    // these searches print and record their own traces
+    if matches!(r.mode, Mode::Continue | Mode::Walk(_))
+        && let Some(flag) = r.dumps.trace_flag()
+    {
+        return Err(Refusal::Feature(flag));
+    }
     let depth = match &r.mode {
         Mode::Bfs => None,
         Mode::Continue => None,
@@ -142,12 +154,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         checkpoint_interval,
         recover,
         trace_limit,
-        dump_dot,
-        dump_states,
-        coverage,
-        diff_trace,
-        dump_trace_json,
-        dump_trace_tla,
         build_only,
         gpu_report: _,
     } = &r.features;
@@ -159,12 +165,6 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             trace_limit.is_some() && !matches!(r.mode, Mode::Continue),
             "--trace-limit",
         ),
-        (dump_dot.is_some(), "--dump-dot"),
-        (dump_states.is_some(), "--dump-states"),
-        (*coverage, "--coverage"),
-        (*diff_trace, "--diff-trace"),
-        (dump_trace_json.is_some(), "--dump-trace-json"),
-        (dump_trace_tla.is_some(), "--dump-trace-tla"),
     ] {
         if requested {
             return Err(Refusal::Feature(flag));
@@ -201,23 +201,22 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
     } else {
         r.options.workers
     };
+    let graph = r.dumps.graph_flag();
     let cpu_only = [
-        (matches!(r.mode, Mode::Continue), CpuOnly::Continue),
-        (depth.is_some(), CpuOnly::Dfid),
-        (matches!(memory, Memory::AutoRam(_)), CpuOnly::AutoRam),
-        (matches!(memory, Memory::Spill { .. }), CpuOnly::Spill),
-        (matches!(table, Keys::Compact(_)), CpuOnly::Compact),
-        (matches!(table, Keys::Wide), CpuOnly::Fp128),
-        (matches!(table, Keys::Exact), CpuOnly::NoDenseBitmap),
-        (frontier.is_some(), CpuOnly::Frontier),
-        (
-            slots.is_some() && !matches!(table, Keys::Compact(_)),
-            CpuOnly::Slots,
-        ),
-        (workers > 1, CpuOnly::Threads),
+        matches!(r.mode, Mode::Continue).then_some(CpuOnly::Continue),
+        graph.map(CpuOnly::Graph),
+        depth.is_some().then_some(CpuOnly::Dfid),
+        matches!(memory, Memory::AutoRam(_)).then_some(CpuOnly::AutoRam),
+        matches!(memory, Memory::Spill { .. }).then_some(CpuOnly::Spill),
+        matches!(table, Keys::Compact(_)).then_some(CpuOnly::Compact),
+        matches!(table, Keys::Wide).then_some(CpuOnly::Fp128),
+        matches!(table, Keys::Exact).then_some(CpuOnly::NoDenseBitmap),
+        frontier.is_some().then_some(CpuOnly::Frontier),
+        (slots.is_some() && !matches!(table, Keys::Compact(_))).then_some(CpuOnly::Slots),
+        (workers > 1).then_some(CpuOnly::Threads),
     ]
     .into_iter()
-    .filter_map(|(given, option)| given.then_some(option))
+    .flatten()
     .collect();
     let checkpoint = warpspec_host::CheckpointArgs {
         checkpoint: checkpoint.clone(),
@@ -245,6 +244,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             workers: NonZeroUsize::new(workers as usize),
             spill: None,
             checkpoint,
+            graph: graph.is_some(),
         },
         memory,
     )
@@ -254,6 +254,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         depth,
         live_spill_ram: r.storage.live_spill_ram,
         cpu_only,
+        graph,
     })
 }
 
@@ -283,10 +284,33 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     if r.features.gpu_report {
         return gpu_report::run(r, &plan, output);
     }
-    if let Some(tlc) = output.tlc.as_mut()
-        && let Err(code) = tlc.create_user_files()
-    {
-        return code;
+    // nothing shares the printer before its search starts
+    if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
+        match tlc.create_user_files() {
+            Ok(crate::tlc::tool::UserOutput::Console) => {}
+            // live progress writes startup's prints to it during the search
+            Ok(crate::tlc::tool::UserOutput::File) => output.report_size_limit(),
+            Err(code) => return code,
+        }
+    }
+    let dumps = std::mem::take(&mut r.dumps);
+    r.options.coverage = dumps.coverage;
+    r.options.trace_dumps = dumps.traces;
+    output.diff_trace = dumps.diff_trace;
+    if let Some(dump) = dumps.state {
+        match report::Staged::new(dump) {
+            Ok(staged) => {
+                r.options.dump = Some(interp::DumpOption {
+                    path: staged.path().to_path_buf(),
+                    shown: staged.dump.path.clone(),
+                    format: staged.dump.format,
+                });
+                output.stage(staged);
+            }
+            Err(e) => {
+                return output.stop(Stop::Fault(format!("cannot write the state dump: {e}")));
+            }
+        }
     }
     r.options.slots = plan.storage.slots.map(NonZeroU64::get);
     r.options.dfid = plan.depth;
@@ -344,6 +368,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             }
             StartupOutcome::Ready(ready) => {
                 startup_prints = ready.startup_prints();
+                output.report_progress(&ready);
                 output.dfid = plan.depth.map(|bound| report::Dfid {
                     bound,
                     deadlock: ready.checks_deadlock(),
@@ -436,7 +461,10 @@ fn interpret(
     }
     plan.interpreter(why.as_deref())?;
     output.start(why.map_or(Path::Interpreter, Path::Fallback));
-    let (run, exit) = ready.search()?;
+    let mut counts = progress::Interpreter::start(output.tlc.as_ref().map(|t| t.framed()));
+    let searched = ready.search_with(|c| counts.record(&c));
+    drop(counts);
+    let (run, exit) = searched?;
     Ok(report::Completion::finished(run.finish(exit)?))
 }
 
@@ -489,7 +517,10 @@ fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
             "search capacity exhausted: {}",
             limit.as_wire()
         ))),
-        ClaimStop::Encoding { .. } => Ok(Retry::Limit(why)),
+        ClaimStop::Encoding { .. } => Ok(Retry::Limit(format!(
+            "a value left the {} runner's encoding",
+            engine.name()
+        ))),
     }
 }
 
@@ -503,6 +534,19 @@ fn execute(
 ) -> Result<report::Completion, Stop> {
     let policy = match cpu {
         Cpu::Interp => return interpret(ready, plan, None, output),
+        // a compiled search hands its whole graph over once it ends, which costs memory for
+        // every step, where the interpreter writes each step as it takes it
+        Cpu::Auto if plan.graph.is_some() && plan.interpreter(None).is_ok() => {
+            let why = plan.graph.map(|flag| {
+                let flag = if output.tlc.is_some() {
+                    tlc_flag(flag)
+                } else {
+                    flag
+                };
+                format!("{flag} follows each step of the search")
+            });
+            return interpret(ready, plan, why, output);
+        }
         Cpu::Auto => Policy::PreferJit,
         Cpu::Jit => Policy::Require(Engine::Jit),
         Cpu::Rustc => Policy::Require(Engine::Rustc),
@@ -746,21 +790,29 @@ fn run(
             };
             let jit = JitRun::with_image(package, request, image).map_err(Run::from)?;
             output.start(Path::Compiled(engine));
+            let drivers = progress::drivers();
             let exit = jit
                 .search_with(storage)
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))?;
+            drop(drivers);
             output.cached(used);
             Ok(exit)
         }
         Engine::Rustc => {
             let source = rustc::prepare(package, request).map_err(Run::from)?;
             output.start(Path::Compiled(engine));
+            let take = progress::active().then_some(progress::runner_line as TakeLine);
+            let run = |runner: &rustc::Runner, cwd: &std::path::Path| {
+                let exit = runner.run_watched(cwd, storage, take);
+                progress::pause();
+                exit
+            };
             let failed =
                 |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));
             let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
             if let Some(keyed) = keyed.filter(|k| k.keeps_runners()) {
                 let held = keyed.runner(&source).map_err(failed)?;
-                let exit = held.runner.run_with(&cwd, storage).map_err(failed)?;
+                let exit = run(&held.runner, &cwd).map_err(failed)?;
                 output.cached(Some(held.code.clone()));
                 return Ok(exit);
             }
@@ -777,7 +829,7 @@ fn run(
                     Ok(exe)
                 })
                 .map_err(failed)?;
-            runner.run_with(&cwd, storage).map_err(failed)
+            run(&runner, &cwd).map_err(failed)
         }
     }
 }

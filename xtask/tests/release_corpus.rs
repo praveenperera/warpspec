@@ -56,9 +56,17 @@ test "$*" = "build --locked --release -p warpspec --target-dir $7"
 mkdir -p "$7/release"
 cp "$ROOT/bin/check" "$7/release/warpspec""#,
     );
+    // a build uses whatever compiler PATH names, so a test can change it
+    script(
+        &bin,
+        "rustc",
+        r#"
+test "$*" = -vV
+echo 'rustc 1.90.0 (stub)'"#,
+    );
     fs::write(root.join("oracle.tsv"), ORACLE).unwrap();
     // a stub that names each configuration's backend and gives TLC's totals where the
-    // Examples oracle has them
+    // Examples oracle has them. `$ROOT/broken` lists what goes wrong with the candidate
     script(
         &bin,
         "check",
@@ -77,6 +85,19 @@ esac
 echo "$config $cfg" >> "$ROOT/runs"
 counts=$(awk -F'\t' -v c="$cfg" 'NR > 1 && substr(c, length(c) - length($1)) == "/" $1 && $6 == "success" { print "\"distinct\":" $2 ",\"generated\":" $3 ",\"depth\":" $4 }' "$ROOT/oracle.tsv")
 test -n "$counts" || counts='"distinct":3,"generated":5,"depth":2'
+broken=
+case "$0" in
+    */candidate/*) test ! -f "$ROOT/broken" || broken=$(awk -v c="$config ${cfg#*corpus/examples/}" '$1 " " $2 == c { print $3 }' "$ROOT/broken") ;;
+esac
+case "$broken" in
+    '') ;;
+    counts) counts='"distinct":1,"generated":1,"depth":1' ;;
+    silent) exit 0 ;;
+    fault)
+        echo '{"tool":"warpspec","version":"0.5.0","exit_code":1,"result":"stopped","backend":"cpu","cpu_backend":"'"$engine"'","prints":[],"stats":null,"violation":null,"trace":null,"lasso_trace":null,"error":{"kind":"runner","reason":"fault"}}'
+        exit 1 ;;
+    *) exit 1 ;;
+esac
 echo '{"tool":"warpspec","version":"0.5.0","exit_code":0,"result":"ok","backend":"cpu","cpu_backend":"'"$engine"'","prints":["\"x\""],"stats":{'"$counts"'},"violation":null,"trace":null,"lasso_trace":null,"error":null}'"#,
     );
     script(
@@ -120,6 +141,10 @@ esac"#,
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    run_with(root, args, &[])
+}
+
+fn run_with(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut paths = vec![root.join("bin")];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -129,6 +154,9 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .env("CANDIDATE", CANDIDATE)
         .env("PREVIOUS", release::PREVIOUS)
         .env("EXAMPLES", EXAMPLES.trim())
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .envs(envs.iter().copied())
         .args(["--root", ".", "release-evidence", "inputs"])
         .args(args)
         .output()
@@ -211,6 +239,26 @@ fn release_record_reuses_only_complete_unchanged_captures() {
     );
     assert_eq!(assembled.stdout, fresh.stdout);
 
+    // the same bytes no longer describe what this host would build
+    let changed = |envs: &[(&str, &str)]| {
+        let out = run_with(&root, &["--reuse-corpus", "inputs/corpus.json"], envs);
+        assert_eq!(out.status.code(), Some(1), "{envs:?}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("rustc, RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS differs"),
+            "{envs:?}: {out:?}"
+        );
+    };
+    changed(&[("RUSTFLAGS", "-Ctarget-cpu=native")]);
+    changed(&[("RUSTFLAGS", "")]);
+    changed(&[("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-cpu=native")]);
+    let rustc = fs::read(root.join("bin/rustc")).unwrap();
+    script(&root.join("bin"), "rustc", "echo 'rustc 1.91.0 (stub)'");
+    changed(&[]);
+    fs::write(root.join("bin/rustc"), rustc).unwrap();
+    assert_eq!(reuse().status.code(), Some(0));
+
     let reject = |data: &[u8], reason: &str| {
         fs::write(&path, data).unwrap();
         let out = reuse();
@@ -258,6 +306,16 @@ fn release_record_reuses_only_complete_unchanged_captures() {
             "platform or hardware differs",
         );
     }
+    let mut old = saved.clone();
+    old["execution"]
+        .as_object_mut()
+        .unwrap()
+        .remove("toolchain")
+        .unwrap();
+    reject(
+        &serde_json::to_vec(&old).unwrap(),
+        "the capture does not record its toolchain, so capture the corpus again",
+    );
     let mut bad = saved.clone();
     bad["checks"]["cpu_jit"]["rows"][cfg]["candidate"]["answer"]["backend"] = json!("interp");
     reject(
@@ -325,5 +383,70 @@ fn release_record_reuses_only_complete_unchanged_captures() {
             .lines()
             .count(),
         models.len() * CONFIGS.len() * 2
+    );
+}
+
+#[test]
+fn a_wrong_examples_pin_is_refused_before_any_model_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    setup(&root);
+    // neither a capture nor a comparison made while assembling may start
+    let args: [&[&str]; 2] = [&["--run", "corpus"], &[]];
+    for args in args {
+        let out = run_with(&root, args, &[("EXAMPLES", &"a".repeat(40))]);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("corpus_rev differs from the pinned Examples checkout"),
+            "{args:?}: {out:?}"
+        );
+        assert!(!root.join("runs").exists(), "{args:?} ran a model");
+        assert!(!root.join("inputs/corpus.json").exists());
+    }
+}
+
+#[test]
+fn a_failed_comparison_names_every_regression_and_saves_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    setup(&root);
+    let passing = "specifications/transaction_commit/PaxosCommit.cfg";
+    // the comparison runs only the models TLC searches exhaustively
+    let models: Vec<_> = MODELS
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split('\t').skip(1);
+            let (cfg, mode) = (fields.next()?, fields.next()?);
+            (mode == "exhaustive search" && cfg != passing).then_some(cfg)
+        })
+        .collect();
+    assert_eq!(models.len(), 190);
+    let (first, last) = (models[0], models[models.len() - 1]);
+    fs::write(
+        root.join("broken"),
+        format!("default {first} fault\ncpu_jit {last} silent\njit {passing} counts\n"),
+    )
+    .unwrap();
+    let out = run(&root, &["--run", "corpus"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for reason in [
+        format!("default candidate run of {first}: invalid corpus stop runner:fault"),
+        format!("cpu_jit candidate run of {last}: no report"),
+        format!("jit corpus answer for {passing}: the answer disagrees with TLC"),
+    ] {
+        assert!(stderr.contains(&reason), "{reason}: {stderr}");
+    }
+    assert!(!root.join("inputs/corpus.json").exists());
+    // the first failure did not cut the comparison short
+    assert_eq!(
+        fs::read_to_string(root.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        (models.len() + 1) * CONFIGS.len() * 2
     );
 }

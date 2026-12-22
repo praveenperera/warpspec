@@ -244,3 +244,40 @@ fn a_gpu_target_refuses_what_it_cannot_run_rather_than_dropping_it() {
         "{err}"
     );
 }
+
+/// SYMMETRY needs no arena when the state is packed, so every dialect takes it: the least
+/// image of each state is read from a table of permuted model values in the module
+#[test]
+fn a_packed_symmetry_emits_every_dialect() {
+    let tla = "---- MODULE Swap ----
+EXTENDS Naturals, FiniteSets, Sequences, TLC
+CONSTANTS p1, p2, p3, none
+P == {p1, p2, p3}
+VARIABLES leader, seen, order
+Sym == Permutations(P)
+Init == leader = none /\\ seen = {} /\\ order = <<>>
+Next == \\E p \\in P \\ seen :
+          leader' = p /\\ seen' = seen \\cup {p} /\\ order' = Append(order, p)
+Inv == Len(order) = Cardinality(seen)
+Whole == <<seen, leader, order>>
+====
+";
+    let cfg = "CONSTANTS p1 = p1 p2 = p2 p3 = p3 none = none\n\
+               INIT Init\nNEXT Next\nSYMMETRY Sym\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for (cfg, view) in [
+        (cfg.to_string(), false),
+        (format!("{cfg}VIEW Whole\n"), true),
+    ] {
+        let pkg = package("Swap", tla, &cfg, GPU);
+        let meta = &pkg.lir().unwrap().meta;
+        assert!(meta.symmetry && !meta.runtime, "view: {view}");
+        assert_eq!(meta.view, view);
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            let run = emitted(&pkg, "Swap", dialect);
+            assert!(run.meta().symmetry, "{dialect:?}, view: {view}");
+        }
+        for sm in [80, 89, 120] {
+            ptx(&pkg, sm);
+        }
+    }
+}

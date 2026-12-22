@@ -1433,6 +1433,7 @@ fn recorded_discoveries(outcome: &warpspec_abi::wire::claim::SearchExit) -> Opti
         SearchExit::Bfs(BfsExit::TemporalNext(e)) => parts(&e.history),
         SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => parts(&e.history),
         SearchExit::Bfs(BfsExit::Lasso(e)) => parts(&e.history),
+        SearchExit::Bfs(BfsExit::Recorded(h)) => parts(h),
         SearchExit::Continue(ContinueExit::Finished {
             counts: FinishedCounts::Recorded(h) | FinishedCounts::Unavailable(h), ..
         }) => parts(h),

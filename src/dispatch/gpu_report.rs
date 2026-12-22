@@ -477,6 +477,10 @@ fn flag(option: CpuOnly) -> Blocker {
             "searches on the CPU; the GPU searches stop at the first violation",
             "to stop at the first violation on the GPU",
         ),
+        CpuOnly::Graph(_) => (
+            "follows every step of the search in order, which the GPU searches do not keep",
+            "to search on the GPU",
+        ),
         CpuOnly::Dfid => (
             "deepens a depth-first search on the CPU; the GPU searches are breadth-first",
             "to search breadth-first on the GPU",

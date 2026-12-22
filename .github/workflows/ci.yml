@@ -534,10 +534,10 @@ jobs:
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           if [ "$PART" = "core" ]; then
-            cargo test --locked -p warpspec-gen
-            cargo test --locked -p warpspec-cachefile
+            cargo test --locked -p warpspec-gen --no-fail-fast
+            cargo test --locked -p warpspec-cachefile --no-fail-fast
             # shellcheck disable=SC2086 # the lists are words
-            cargo test --locked -p warpspec --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW
+            cargo test --locked -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW
           elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             python3 scripts/ci_tests.py run windows-tlc-smoke
           else
