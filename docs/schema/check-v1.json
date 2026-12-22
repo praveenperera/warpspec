@@ -29,7 +29,10 @@
     "mode": { "enum": ["exhaustive", "dfid", "simulate"] },
     "spec": { "type": ["string", "null"], "description": "The spec, absolute once it resolved" },
     "cfg": { "type": ["string", "null"] },
-    "backend": { "enum": ["cpu", "gpu", "metal", null] },
+    "backend": {
+      "enum": ["cpu", "gpu", "metal", null],
+      "description": "What ran the check; `gpu` is CUDA, which `gpu_ineligible.backend` names `cuda`"
+    },
     "cpu_backend": {
       "enum": ["jit", "interp", "c", "rustc", null],
       "description": "What ran a CPU check: a compiled model, or the tier-0 interpreter (interp)"

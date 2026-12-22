@@ -40,10 +40,11 @@ pub use result::{
 #[allow(unused_imports)]
 pub use sim::{WalkDecline, WalkMismatch, WalkRequest, settle_walks};
 
-/// Single owner of the GPU-to-CPU fallback blocker with the standard `--cpu` hint
+/// A blocker only another engine removes: nothing in the spec or the flags lets the model run on
+/// the GPU, so its hint is empty and a front end that can name the CPU does
 #[allow(dead_code)]
 pub fn cpu_blocker(kind: warpspec_lir::gpu::Kind, why: impl ToString) -> warpspec_lir::Blocker {
-    warpspec_lir::Blocker::new(kind, why.to_string(), "run with --cpu")
+    warpspec_lir::Blocker::new(kind, why.to_string(), "")
 }
 
 /// The GPU backend a run uses
@@ -250,6 +251,11 @@ impl Runs {
     }
 }
 
+/// Most states an ordered trace walk keeps to find the failure TLC meets first, as many as
+/// the CPU runner's trace search keeps by default. The walk holds every build it checks, so
+/// without a bound a late failure in a large model could take all of the host's memory
+const TRACE_LIMIT: NonZeroU64 = NonZeroU64::new(warpspec_trace::search::DEFAULT_LIMIT).unwrap();
+
 /// A GPU run bound to the supervisor's request and to the model it was admitted for
 #[derive(Debug)]
 pub struct DeviceRequest<'m> {
@@ -401,7 +407,7 @@ impl<'m> DeviceRequest<'m> {
             Admitted::Runnable(gpu),
             gpu.meta().live(),
             ConstraintNames::default(),
-            NonZeroU64::MAX,
+            TRACE_LIMIT,
             Runs::Walks,
         )
     }
@@ -504,6 +510,88 @@ fn named(names: &[NonEmpty], index: usize, missing: Evidence) -> Result<Check, D
     })
 }
 
+/// The verified artifact a package supplies for one backend, lowered before any device is read
+enum Artifacts {
+    /// MSL, which the Metal runner compiles
+    Metal(RunnableGpu),
+    /// The sealed module direct PTX emits from
+    Ptx(warpspec_cuda::Model),
+    /// CUDA C++ for NVRTC, and the model sealed from it
+    Nvrtc(RunnableGpu, warpspec_cuda::Model),
+}
+
+impl Artifacts {
+    fn lower(target: Backend, package: &CompiledPackage) -> Result<Self, DeviceStop> {
+        let runnable = |dialect| {
+            package
+                .runnable_gpu(dialect)
+                .map_err(|b| DeviceStop::Lowering(Box::new(b)))
+        };
+        Ok(match target {
+            Backend::Metal => Self::Metal(runnable(Dialect::Msl)?),
+            Backend::Cuda(CudaCompiler::DirectPtx) => Self::Ptx(cuda::model(package)?),
+            Backend::Cuda(CudaCompiler::Nvrtc) => {
+                let gpu = runnable(Dialect::Cuda)?;
+                let model = warpspec_cuda::Model::from_runnable(&gpu)
+                    .map_err(|_| DeviceStop::Request(Mismatch::Model))?;
+                Self::Nvrtc(gpu, model)
+            }
+        })
+    }
+
+    /// The search or walks `claim` asks `target` for, admitted for this artifact of `package`
+    fn admit(
+        &self,
+        target: Backend,
+        package: &CompiledPackage,
+        claim: Request,
+        constraints: ConstraintNames,
+    ) -> Result<Run<'_>, DeviceStop> {
+        let runs = Runs::of(&claim.search)
+            .ok_or_else(|| DeviceStop::Request(Mismatch::Search(claim.search.clone())))?;
+        if !package.matches_request(&claim) {
+            return Err(DeviceStop::Request(Mismatch::Model));
+        }
+        let admitted = match self {
+            Self::Metal(gpu) | Self::Nvrtc(gpu, _) => Admitted::Runnable(gpu),
+            Self::Ptx(model) => Admitted::Module(cuda::sealed(model)?),
+        };
+        let request = DeviceRequest::admit(
+            target,
+            claim,
+            admitted,
+            package.checks_liveness(),
+            constraints,
+            // preflight refuses --trace-limit until device search wires a user cap
+            TRACE_LIMIT,
+            runs,
+        )?;
+        Ok(match runs {
+            Runs::Search => Run::Search(request),
+            Runs::Walks => Run::Walks(WalkRequest::admit(request)?),
+        })
+    }
+}
+
+/// A run admitted for the artifact it runs
+enum Run<'m> {
+    Search(DeviceRequest<'m>),
+    Walks(WalkRequest<'m>),
+}
+
+/// Whether `target` would run `claim` on the package's artifact, as [`run_package`] decides it
+/// before it reads any device
+pub fn admit_package(
+    target: Backend,
+    package: &CompiledPackage,
+    claim: Request,
+    constraints: ConstraintNames,
+) -> Result<(), DeviceStop> {
+    Artifacts::lower(target, package)?
+        .admit(target, package, claim, constraints)
+        .map(drop)
+}
+
 /// Run only the verified artifact the package supplies for this target
 pub fn run_package(
     target: Backend,
@@ -512,101 +600,48 @@ pub fn run_package(
     constraints: ConstraintNames,
     cache: Option<impl cuda::KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
-    let checks_liveness = package.checks_liveness();
-    let runs = Runs::of(&claim.search)
-        .ok_or_else(|| DeviceStop::Request(Mismatch::Search(claim.search.clone())))?;
-    // preflight refuses --trace-limit until device search wires a user cap
-    let limit = NonZeroU64::MAX;
-    if !package.matches_request(&claim) {
-        return Err(DeviceStop::Request(Mismatch::Model));
-    }
-    match target {
-        Backend::Metal => {
-            let gpu = package
-                .runnable_gpu(Dialect::Msl)
-                .map_err(|b| DeviceStop::Lowering(Box::new(b)))?;
-            let request = DeviceRequest::admit(
-                target,
-                claim,
-                Admitted::Runnable(&gpu),
-                checks_liveness,
-                constraints,
-                limit,
-                runs,
-            )?;
-            #[cfg(all(target_os = "macos", feature = "metal"))]
-            {
-                let model = warpspec_metal::Model::from_runnable(&gpu)
-                    .map_err(|_| DeviceStop::Request(Mismatch::Model))?;
-                let mut options =
-                    metal::Options::fixed(warpspec_metal::bfs::MIN_SLOTS_LOG2, 1 << 16);
-                options.max_slots_log2 = warpspec_metal::bfs::MAX_SLOTS_LOG2;
-                // as CUDA's, the frontiers grow while the device has memory for them
-                options.max_frontier = warpspec_metal::bfs::MAX_FRONTIER;
-                match runs {
-                    Runs::Search => metal::run(&request, &model, &options),
-                    Runs::Walks => metal::walk(&WalkRequest::admit(request)?, &model),
-                }
-            }
-            #[cfg(not(all(target_os = "macos", feature = "metal")))]
-            match runs {
-                Runs::Search => metal::run(&request, Some(&gpu)),
-                Runs::Walks => metal::walk(&WalkRequest::admit(request)?, Some(&gpu)),
+    let artifacts = Artifacts::lower(target, package)?;
+    let run = artifacts.admit(target, package, claim, constraints)?;
+    match &artifacts {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        Artifacts::Metal(gpu) => {
+            let model = warpspec_metal::Model::from_runnable(gpu)
+                .map_err(|_| DeviceStop::Request(Mismatch::Model))?;
+            let mut options = metal::Options::fixed(warpspec_metal::bfs::MIN_SLOTS_LOG2, 1 << 16);
+            options.max_slots_log2 = warpspec_metal::bfs::MAX_SLOTS_LOG2;
+            // as CUDA's, the frontiers grow while the device has memory for them
+            options.max_frontier = warpspec_metal::bfs::MAX_FRONTIER;
+            match &run {
+                Run::Search(request) => metal::run(request, &model, &options),
+                Run::Walks(request) => metal::walk(request, &model),
             }
         }
-        Backend::Cuda(compiler) => {
-            let opts = warpspec_cuda::search::Options {
-                device: 0,
-                slots: 1 << 18,
-                max_slots: 1 << 32,
-                frontier: 1 << 16,
-                max_frontier: u32::MAX.into(),
-                batch: 1,
-                deadlock: claim.deadlock,
-                fit_frontier: true,
-                compact: None,
-                spill: None,
-                threads: 1,
-                levels: false,
-                progress: None,
-                dense: false,
-            };
-            let model;
-            let gpu;
-            let request = match compiler {
-                CudaCompiler::DirectPtx => {
-                    model = cuda::model(package)?;
-                    DeviceRequest::admit(
-                        target,
-                        claim,
-                        Admitted::Module(cuda::sealed(&model)?),
-                        checks_liveness,
-                        constraints,
-                        limit,
-                        runs,
-                    )
-                }
-                CudaCompiler::Nvrtc => {
-                    gpu = package
-                        .runnable_gpu(Dialect::Cuda)
-                        .map_err(|b| DeviceStop::Lowering(Box::new(b)))?;
-                    model = warpspec_cuda::Model::from_runnable(&gpu)
-                        .map_err(|_| DeviceStop::Request(Mismatch::Model))?;
-                    DeviceRequest::admit(
-                        target,
-                        claim,
-                        Admitted::Runnable(&gpu),
-                        checks_liveness,
-                        constraints,
-                        limit,
-                        runs,
-                    )
-                }
-            }?;
-            match runs {
-                Runs::Search => cuda::run(&request, &model, &opts, cache),
-                Runs::Walks => cuda::walk(&WalkRequest::admit(request)?, &model, cache),
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        Artifacts::Metal(gpu) => match &run {
+            Run::Search(request) => metal::run(request, Some(gpu)),
+            Run::Walks(request) => metal::walk(request, Some(gpu)),
+        },
+        Artifacts::Ptx(model) | Artifacts::Nvrtc(_, model) => match &run {
+            Run::Search(request) => {
+                let opts = warpspec_cuda::search::Options {
+                    device: 0,
+                    slots: 1 << 18,
+                    max_slots: 1 << 32,
+                    frontier: 1 << 16,
+                    max_frontier: u32::MAX.into(),
+                    batch: 1,
+                    deadlock: request.claim().deadlock,
+                    fit_frontier: true,
+                    compact: None,
+                    spill: None,
+                    threads: 1,
+                    levels: false,
+                    progress: None,
+                    dense: false,
+                };
+                cuda::run(request, model, &opts, cache)
             }
-        }
+            Run::Walks(request) => cuda::walk(request, model, cache),
+        },
     }
 }

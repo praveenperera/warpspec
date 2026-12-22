@@ -171,7 +171,6 @@ fn unsupported_requests_stop_without_search_results() {
         &["--dump-dot", "x.dot"][..],
         &["--dump-trace-tla", "Trace.tla"],
         &["--coverage"],
-        &["--gpu-report"],
         &["--build-only"],
     ] {
         let r = run(check(&dir).args(flags), 1);
@@ -605,6 +604,11 @@ Next == PrintT("search") /\ x' = (x + 1) % 3
         .env_remove("WARPSPEC_CUDA_BACKEND");
     let settled_gpu = run(&mut settled, 1);
     assert_eq!(settled_gpu["result"], "stopped");
+    let message = settled_gpu["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("startup settled the check before the GPU search: Assumption line 3"),
+        "{message}"
+    );
     assert_eq!(settled_gpu["prints"], json!(["\"startup\""]));
 }
 

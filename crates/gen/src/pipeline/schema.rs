@@ -213,6 +213,26 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
     Ok(Layout { solved, plan })
 }
 
+/// Every state variable of a GPU target's check whose values no packed type holds, where
+/// [`infer_schema`] stops at the first
+pub(super) fn unpacked(solved: &Solved<'_, '_>) -> Vec<DeclineReason> {
+    let input = solved.input();
+    let tree = &input.startup.tree;
+    solved
+        .generated()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let (sort, bounds) = repr::project(c.as_ref()?, tree);
+            let var = Some(VarId::from_index(i));
+            match repr::repr_of(&sort, &bounds, solved.options(), input, tree, var) {
+                Err(reason @ DeclineReason::InternedHandle { .. }) => Some(reason),
+                Err(_) | Ok(_) => None,
+            }
+        })
+        .collect()
+}
+
 /// Whether the SPECIFICATION conjoins fairness, which TLC checks as liveness
 fn has_fairness(plan: &CheckPlan) -> bool {
     !plan.fairness.is_empty()

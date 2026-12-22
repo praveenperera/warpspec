@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use warpspec_gpu::trace::{OrderedRecords, TraceCounts, TraceDevice, Tracer as SharedTracer};
 use warpspec_trace::twopass::{Emitted, Offsets, OrderedOffsets};
-use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
+use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
 
 pub use warpspec_gpu::trace::MAX_RUN;
 
@@ -84,7 +84,7 @@ impl TraceDevice for CudaTraceDev {
         o: &OrderedOffsets,
         w: usize,
         cw: usize,
-    ) -> R<Vec<Build>> {
+    ) -> R<Vec<Row>> {
         let (n, total) = (o.ends().len(), o.total());
         let starts = self.upload(&o.starts())?;
         let (slot, copy, outcome, code) = (
@@ -131,7 +131,7 @@ impl TraceDevice for CudaTraceDev {
             key: key.download_prefix(total).map_err(drv_err)?,
             inv: read_u32s(&inv, total)?,
         };
-        records.builds(w, cw).map_err(SearchError::OrderedRecord)
+        records.rows(o, w, cw).map_err(SearchError::OrderedRecord)
     }
 
     fn eval(&mut self, states: &[u64], n: usize) -> R<(Vec<u64>, Vec<u32>)> {

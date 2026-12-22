@@ -22,7 +22,8 @@ pub use warpspec_gpu::abi::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
 };
 pub use warpspec_gpu::bfs::{
-    BATCH, MAX_SLOTS, Next, first_fit, front_at, grow_at, grown_frontier, grown_slots, growth_sizes,
+    BATCH, MAX_SLOTS, Next, check_frontier, first_fit, front_at, grow_at, grown_frontier,
+    grown_slots, growth_sizes,
 };
 pub use warpspec_gpu::{Progress, SearchError, Totals};
 
@@ -1301,15 +1302,12 @@ pub fn verdict(kernels: &Kernels, opts: &Options) -> R<PlainOutcome> {
 fn prepare(kernels: &Kernels, opts: &Options) -> R<(Gpu, u64, Instant)> {
     let model = kernels.model();
     if opts.slots == 0 || opts.max_slots < opts.slots || opts.max_slots > MAX_SLOTS {
-        return Err(SearchError::Stopped(
-            "--slots takes 1..=2^32 slots".to_string(),
-        ));
+        return Err(SearchError::Capacity(format!(
+            "the CUDA visited set needs 1 to {MAX_SLOTS} slots, not {} to {}",
+            opts.slots, opts.max_slots
+        )));
     }
-    if opts.frontier == 0 || opts.max_frontier < opts.frontier {
-        return Err(SearchError::Stopped(
-            "the frontier holds at least one state".to_string(),
-        ));
-    }
+    check_frontier("CUDA", (opts.frontier, opts.max_frontier), None)?;
     if kernels.program() != crate::Program::Search {
         return Err(SearchError::Load(
             "the search needs the search kernels, not the simulation's".into(),

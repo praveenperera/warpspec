@@ -166,21 +166,25 @@ On Unix, SIGTERM during an interpreter search prints the last complete set of pa
 `warpspec check Spec.tla --gpu-report` says whether the spec can be checked on this build's GPU backend (Metal on macOS, CUDA elsewhere), without checking it:
 
 ```text
-$ warpspec check RuntimePrint.tla --gpu-report
+$ warpspec check tests/specs/GpuReportBlocked.tla --gpu-report
 GPU eligible: no (CUDA): 2 blockers
-  - `PrintT` is a CPU-only runtime builtin: it prints as states are explored, which the CUDA kernels do not (RuntimePrint.tla:7:12)
+  - variable `q` holds handles into the interned-value arena (GpuReportBlocked.tla:7:10)
+    to run on the GPU: bound `q`'s shape: give it values of one kind in every state, with the same fields in each record and the same domain in each function, so it packs into the state
+  - `PrintT` is a CPU-only runtime builtin: it prints as states are explored, which the CUDA kernels do not (GpuReportBlocked.tla:11:12)
     to run on the GPU: remove the PrintT calls
-  - `Print` is a CPU-only runtime builtin: it prints as states are explored, which the CUDA kernels do not (RuntimePrint.tla:10:12)
-    to run on the GPU: remove the Print calls
 device: none usable: no NVIDIA GPU found (the CUDA driver sees none)
   to use a GPU here: check that CUDA_VISIBLE_DEVICES leaves a GPU visible and `nvidia-smi` lists it
 ```
 
-The report lists every reason the GPU cannot check the spec, each with its place in the spec where it has one and what to change, and then whether this machine has a GPU the backend can use. The two are separate: a spec can be GPU-eligible on a machine with no GPU, so a CI runner can check that a spec stays GPU-eligible. The flags that shape a check count too: `--gpu-report --continue` reports that `--continue` searches on the CPU, as `--fp128` does for its 128-bit keys and `--simulate` does for CPU-only random walks, and `--skip-liveness`, `--compact` and the generator's flags are taken into account as a check takes them. On NVIDIA the report is for the default direct PTX kernels. Blockers come in stages: what the model's metadata shows once the spec's own blockers are gone appears only after those are fixed, and flag combinations a check refuses only partway through its run are not refused by the report. The report stops where a check would start compiling kernels, so a model the GPU compiler itself refuses (such as a liveness tableau larger than the PTX kernels unroll) or a search that outgrows the GPU's memory reports as eligible, and a check of it goes to the CPU with that reason.
+The report lists every reason the GPU cannot check the spec, each with its place in the spec where it has one and what to change, and then whether this machine has a GPU the backend can use. The two are separate: a spec can be GPU-eligible on a machine with no GPU, so a CI runner can check that a spec stays GPU-eligible. Blockers from the flags and settings come first, then those from the cfg, then those from the spec.
 
-If the code size limit alone forces a set into the CPU arena, the report gives the limit that admits the packed model. For example, use `--max-code-mb 20` if the report recommends 20 MB. Other GPU blockers can still apply. A variable that needs CPU storage because of its type gets a hint about its bounds.
+The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or `--threads`, is a blocker of its own. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise.
 
-The report never prints what the spec's `Print` calls print, writes its files or starts its processes. A spec whose `ASSUME`s or constants need a process's output to be generated cannot be judged without running it, so the report stops with a usage error (exit 1) instead. A spec or cfg that stops a check, such as a parse error, stops the report with the same message and exit code; otherwise the report exits 0, whatever it finds. `--json` prints it as one object ([schema](schema/gpu-report-v1.json)): `eligible`, the `blockers` in the same form as a check's `gpu_ineligible`, and `device` with `usable`, `name` and, when none is usable, its `blocker`.
+Some blockers appear only after others are fixed, because the model cannot be prepared for the GPU until then. The report stops where a check would start compiling kernels. A model that the GPU compiler refuses, or a search that outgrows the GPU's memory, is therefore reported as eligible, and a check of it goes to the CPU with that reason.
+
+If a model is over a size limit you can raise, the hint gives the value that admits it, such as `raise --max-code-mb to 20`. Other GPU blockers can still apply. A variable whose values have no fixed layout gets a hint about its bounds.
+
+The report never prints what the spec's `Print` calls print, writes its files or starts its processes. A spec whose `ASSUME`s or constants run a process or write a file cannot be judged without doing so, so the report stops with a usage error (exit 1) instead. A spec or cfg that stops a check, such as a parse error, stops the report with the same message and exit code; otherwise the report exits 0, whatever it finds. `--json` prints it as one object ([schema](schema/gpu-report-v1.json)): `eligible`, the `blockers` in the same form as a check's `gpu_ineligible`, and `device` with `usable`, `name` and, when none is usable, its `blocker`.
 
 `--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
 

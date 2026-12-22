@@ -31,6 +31,7 @@ use warpspec_interp::{
 };
 
 mod effects;
+mod gpu_report;
 mod simulate;
 pub(crate) use effects::CheckEffects;
 
@@ -65,7 +66,40 @@ struct Plan {
     storage: Storage,
     depth: Option<NonZeroU32>,
     live_spill_ram: Option<u64>,
-    cpu_option: Option<&'static str>,
+    /// Every option given that only a CPU search has
+    cpu_only: Vec<CpuOnly>,
+}
+
+/// An option only a CPU search has, which keeps a check off the GPU
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuOnly {
+    Continue,
+    Dfid,
+    AutoRam,
+    Spill,
+    Compact,
+    Fp128,
+    NoDenseBitmap,
+    Frontier,
+    Slots,
+    Threads,
+}
+
+impl CpuOnly {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Continue => "--continue",
+            Self::Dfid => "--dfid",
+            Self::AutoRam => "--auto-ram",
+            Self::Spill => "--spill",
+            Self::Compact => "--compact",
+            Self::Fp128 => "--fp128",
+            Self::NoDenseBitmap => "--no-dense-bitmap",
+            Self::Frontier => "--frontier",
+            Self::Slots => "--slots",
+            Self::Threads => "--threads",
+        }
+    }
 }
 
 impl Plan {
@@ -115,10 +149,9 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         dump_trace_json,
         dump_trace_tla,
         build_only,
-        gpu_report,
+        gpu_report: _,
     } = &r.features;
     for (requested, flag) in [
-        (*gpu_report, "--gpu-report"),
         (*build_only, "--build-only"),
         (*install_nvrtc, "--install-nvrtc"),
         (gpu_device.is_some(), "--gpu-device"),
@@ -168,25 +201,24 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
     } else {
         r.options.workers
     };
-    let cpu_option = if matches!(r.mode, Mode::Continue) {
-        Some("--continue")
-    } else if depth.is_some() {
-        Some("--dfid")
-    } else if matches!(memory, Memory::AutoRam(_)) {
-        Some("--auto-ram")
-    } else if matches!(memory, Memory::Spill { .. }) {
-        Some("--spill")
-    } else {
-        match table {
-            Keys::Compact(_) => Some("--compact"),
-            Keys::Wide => Some("--fp128"),
-            Keys::Exact => Some("--no-dense-bitmap"),
-            Keys::Automatic if frontier.is_some() => Some("--frontier"),
-            Keys::Automatic if slots.is_some() => Some("--slots"),
-            Keys::Automatic if workers > 1 => Some("--threads"),
-            Keys::Automatic => None,
-        }
-    };
+    let cpu_only = [
+        (matches!(r.mode, Mode::Continue), CpuOnly::Continue),
+        (depth.is_some(), CpuOnly::Dfid),
+        (matches!(memory, Memory::AutoRam(_)), CpuOnly::AutoRam),
+        (matches!(memory, Memory::Spill { .. }), CpuOnly::Spill),
+        (matches!(table, Keys::Compact(_)), CpuOnly::Compact),
+        (matches!(table, Keys::Wide), CpuOnly::Fp128),
+        (matches!(table, Keys::Exact), CpuOnly::NoDenseBitmap),
+        (frontier.is_some(), CpuOnly::Frontier),
+        (
+            slots.is_some() && !matches!(table, Keys::Compact(_)),
+            CpuOnly::Slots,
+        ),
+        (workers > 1, CpuOnly::Threads),
+    ]
+    .into_iter()
+    .filter_map(|(given, option)| given.then_some(option))
+    .collect();
     let checkpoint = warpspec_host::CheckpointArgs {
         checkpoint: checkpoint.clone(),
         recover: recover.clone(),
@@ -221,7 +253,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         storage,
         depth,
         live_spill_ram: r.storage.live_spill_ram,
-        cpu_option,
+        cpu_only,
     })
 }
 
@@ -248,6 +280,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             return output.stop(stop);
         }
     };
+    if r.features.gpu_report {
+        return gpu_report::run(r, &plan, output);
+    }
     if let Some(tlc) = output.tlc.as_mut()
         && let Err(code) = tlc.create_user_files()
     {
@@ -275,7 +310,13 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Err(e) => return output.stop(Stop::Fault(format!("the check's effects: {e}"))),
     };
     if matches!(r.mode, Mode::Walk(_)) {
-        return simulate::check(r, plan.cpu_option, output, &effects, cache.as_ref());
+        return simulate::check(
+            r,
+            plan.cpu_only.first().copied(),
+            output,
+            &effects,
+            cache.as_ref(),
+        );
     }
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
@@ -290,10 +331,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         |outcome| match outcome {
             StartupOutcome::Settled(done) => {
                 if let Backend::Gpu { cuda } = r.backend {
+                    let found = output.settled_message(&done);
                     startup_prints = done.prints;
                     Err(eligibility::mode(
                         cuda,
-                        "startup settled the check before GPU search",
+                        &format!("startup settled the check before the GPU search: {found}"),
                         &mut output,
                     ))
                 } else {

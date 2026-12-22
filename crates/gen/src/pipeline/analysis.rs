@@ -48,6 +48,7 @@ use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpId, VarId,
 };
+use warpspec_sema::overrides::JavaOverride;
 use warpspec_sema::startup::{
     ActiveCheck, CapturedBinding, CapturedScope, CompilerInput, DeferredBinding, StartupAction,
 };
@@ -58,6 +59,7 @@ pub(crate) use self::domain::{Cover, Iv};
 pub(crate) use self::facts::{Count, LazyForm, Listing, SetClass, SetFacts};
 pub(crate) use self::proof::{Unproven, constructed};
 use self::transfer::{Halt, Summary};
+use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::types::{
     Analysis, CheckKind, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ExprClass,
     ModelPurpose, OpFacts, RecursionKind, Sort,
@@ -717,9 +719,6 @@ struct PreparedPlan<'a> {
 
 impl<'a> PreparedPlan<'a> {
     fn prepare(input: &'a CompilerInput<'_>) -> Result<Self, DeclineReason> {
-        if input.request.purpose() == ModelPurpose::VerdictReady {
-            uncompiled_checks(input)?;
-        }
         let Some(init) = &input.plan.init else {
             return Err(DeclineReason::UnsupportedFeature {
                 why: "the specification states no initial predicate".into(),
@@ -1019,6 +1018,118 @@ pub fn analyze<'i, 's>(
     input: &'i CompilerInput<'s>,
     opts: CompileOptions,
 ) -> Result<Solved<'i, 's>, DeclineReason> {
+    if input.request.purpose() == ModelPurpose::VerdictReady {
+        uncompiled_checks(input)?;
+    }
+    let (solved, reached) = solve_check(input, opts).map_err(|e| match e {
+        Unsolved::Declined(reason) => reason,
+        Unsolved::Halted(h) => halted(input, h),
+    })?;
+    effects(input, &solved.analysis.op_facts, reached)?;
+    Ok(solved)
+}
+
+/// Why a check has no solve
+enum Unsolved {
+    /// A check before the solve declined
+    Declined(DeclineReason),
+    /// The solve halted at one expression
+    Halted(Halt),
+}
+
+impl From<DeclineReason> for Unsolved {
+    fn from(reason: DeclineReason) -> Self {
+        Self::Declined(reason)
+    }
+}
+
+/// A GPU target's solved check with every reason its effects give the target to refuse it,
+/// where [`analyze`] stops at the first. It leaves the checks no pass compiles
+/// ([`uncompiled`]) to the caller, whose package may hold none of them
+pub(super) fn survey<'i, 's>(
+    input: &'i CompilerInput<'s>,
+    opts: CompileOptions,
+) -> Result<(Solved<'i, 's>, Vec<GpuRefusal>), GpuRefusal> {
+    let (solved, reached) = solve_check(input, opts).map_err(|e| match e {
+        Unsolved::Declined(reason) => reason.into(),
+        Unsolved::Halted(h) => {
+            let runtime = match &h {
+                Halt::Effect { expr, why: _ } => runtime_at(input, *expr),
+                Halt::Expansion(_)
+                | Halt::IntegerWidth
+                | Halt::Gap { .. }
+                | Halt::Identity { .. }
+                | Halt::Resource { .. }
+                | Halt::Unproven { .. } => None,
+            };
+            runtime.unwrap_or_else(|| halted(input, h).into())
+        }
+    })?;
+    let mut refusals = runtime_operators(input, &solved);
+    if let Err(reason) = effects(input, &solved.analysis.op_facts, reached)
+        && (refusals.is_empty() || !input.plan.fairness.is_empty())
+        && input.checks.temporal.is_empty()
+    {
+        refusals.push(reason.into());
+    }
+    Ok((solved, refusals))
+}
+
+/// Each TLC runtime operator the solve reached performing an effect, once with every
+/// definition that calls it
+fn runtime_operators(input: &CompilerInput<'_>, solved: &Solved<'_, '_>) -> Vec<GpuRefusal> {
+    let mut found: Vec<(JavaOverride, Vec<OpId>)> = Vec::new();
+    let mut visit = |within: OpId, e: &Expr| {
+        let ExprKind::Builtin(b, _) = &e.kind else {
+            return;
+        };
+        let performed =
+            matches!(solved.proof(e.id()), Proof::Proven { effects, .. } if effects.any());
+        let Some(source) = b.effect_source().filter(|id| performed && !id.pure()) else {
+            return;
+        };
+        match found.iter_mut().find(|(id, _)| *id == source) {
+            Some((_, ops)) if ops.contains(&within) => {}
+            Some((_, ops)) => ops.push(within),
+            None => found.push((source, vec![within])),
+        }
+    };
+    for (id, op) in input.program.ops.iter() {
+        each_nested(&op.body, &mut |e| visit(id, e));
+    }
+    found
+        .into_iter()
+        .map(|(operator, within)| GpuRefusal::Runtime { operator, within })
+        .collect()
+}
+
+/// The TLC runtime operator applied at `id`, none where another construct performs the effect
+fn runtime_at(input: &CompilerInput<'_>, id: ExprId) -> Option<GpuRefusal> {
+    let within = owner(input, id)?;
+    let mut operator = None;
+    each_nested(&input.program.ops[within].body, &mut |e| {
+        if e.id() == id
+            && let ExprKind::Builtin(b, _) = &e.kind
+        {
+            operator = b.effect_source();
+        }
+    });
+    Some(GpuRefusal::Runtime {
+        operator: operator?,
+        within: vec![within],
+    })
+}
+
+fn each_nested(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    e.each_child(&mut |c| each_nested(c, f));
+}
+
+/// The solve of `input` before its target judges the effects it reached, with those effects
+fn solve_check<'i, 's>(
+    input: &'i CompilerInput<'s>,
+    opts: CompileOptions,
+) -> Result<(Solved<'i, 's>, EffectSummary), Unsolved> {
     let plan = input.plan;
     let prepared = PreparedPlan::prepare(input)?;
     let graph = CallGraph::new(input, prepared.roots(input));
@@ -1053,11 +1164,12 @@ pub fn analyze<'i, 's>(
                 names.join(", ")
             ),
             scc,
-        });
+        }
+        .into());
     }
     recursive_lets(input, &graph, &search)?;
 
-    let reach = solve::solve(input, &search).map_err(|h| halted(input, h))?;
+    let reach = solve::solve(input, &search).map_err(Unsolved::Halted)?;
 
     let class_of = |s: Summary| match (s.effects.any(), s.may_fault) {
         (true, _) => ExprClass::Effectful,
@@ -1095,8 +1207,7 @@ pub fn analyze<'i, 's>(
         .iter()
         .filter_map(|e| reach.proofs.get(&e.id()))
         .fold(unfollowed, |acc, s| acc.join(s.effects));
-    effects(input, &op_facts, reached)?;
-    Ok(Solved {
+    let solved = Solved {
         input,
         search,
         opts,
@@ -1114,7 +1225,8 @@ pub fn analyze<'i, 's>(
         fixture: None,
         generated: reach.generated,
         view: reach.view,
-    })
+    };
+    Ok((solved, reached))
 }
 
 /// The decline a halted solve stands for, naming the operator whose body holds the site
@@ -1355,15 +1467,17 @@ fn effects(
 
 /// Only state invariants have a compiled evaluator
 pub(super) fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), DeclineReason> {
-    if let Some((kind, check)) = input
+    uncompiled(input).next().map_or(Ok(()), Err)
+}
+
+/// Every check [`uncompiled_checks`] declines, in the order the check lists them
+pub(super) fn uncompiled(input: &CompilerInput<'_>) -> impl Iterator<Item = DeclineReason> {
+    input
         .checks
         .all()
-        .find(|(kind, _)| *kind != CheckKind::Invariant)
-    {
-        return Err(DeclineReason::UncompiledCheck {
+        .filter(|(kind, _)| *kind != CheckKind::Invariant)
+        .map(|(kind, check)| DeclineReason::UncompiledCheck {
             kind,
             name: check.source.name.clone(),
-        });
-    }
-    Ok(())
+        })
 }

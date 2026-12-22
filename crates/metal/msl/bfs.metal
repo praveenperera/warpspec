@@ -218,8 +218,8 @@ struct DevSink {
     void emit(thread const State& s) {
         gen_in += 1;
         // stop probing a full table because each probe scans the whole window
-        // keep checking new states past a full frontier, but the host gives
-        // capacity errors priority while the level is incomplete
+        // keep checking new states past a full frontier. The level is then incomplete, so
+        // the host acts on the full buffer first and reports no failure found beside it
         if ((err & ERR_TABLE_FULL) != 0) {
             return;
         }
