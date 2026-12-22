@@ -293,7 +293,8 @@ pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
     if let Some(stop) = check_init(m, &mut seen, &mut cur) {
         return counts(&seen, generated, 1, Some(stop));
     }
-    let mut depth = u64::from(!cur.is_empty());
+    // TLC reports depth 1 once Init generated any state, even when CONSTRAINT pruned all of them
+    let mut depth = u64::from(!cur.is_empty() || generated > 0);
     while !cur.is_empty() {
         next.clear();
         for s in cur.chunks_exact(w) {
@@ -383,6 +384,40 @@ mod tests {
             init_at: vec![1, 2, 0],
         };
         assert_eq!(search(&m).stop, Some(Stop::Pruned(2)));
+
+        // all initial states pruned with no check failure reports depth 1 as TLC does
+        let m = MockInit {
+            init: Vec::new(),
+            codes: Vec::new(),
+            pruned: vec![0, 0, 0],
+            init_at: Vec::new(),
+        };
+        assert_eq!(
+            search(&m),
+            Counts {
+                distinct: 0,
+                generated: 3,
+                depth: 1,
+                stop: None,
+            }
+        );
+
+        // no initial states generated reports depth 0
+        let m = MockInit {
+            init: Vec::new(),
+            codes: Vec::new(),
+            pruned: Vec::new(),
+            init_at: Vec::new(),
+        };
+        assert_eq!(
+            search(&m),
+            Counts {
+                distinct: 0,
+                generated: 0,
+                depth: 0,
+                stop: None,
+            }
+        );
     }
 
     struct StepCase {

@@ -178,12 +178,12 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewAlwaysFails",
-            Answer::RefusedAtStartup,
+            Answer::Compiles(End::InitError, (0, 1, 1)),
             "VIEW DivZero\nCONSTRAINT Low",
         ),
         (
             "ViewNoStateKept",
-            Answer::RefusedAtStartup,
+            Answer::Compiles(End::Pass, (0, 3, 1)),
             "VIEW DivZero\nCONSTRAINT None",
         ),
         (
@@ -1410,10 +1410,6 @@ fn regression_specs() {
             "SanyFront",
             Answer::Declines(End::Pass, (20, 36, 8), Decline::Feature),
         ),
-        (
-            "ParamAssume",
-            Answer::Declines(End::Pass, (0, 0, 0), Decline::Feature),
-        ),
         ("InvBoundLt", Answer::Compiles(violated("Inv"), (3, 3, 3))),
         ("InvBoundIn", Answer::Compiles(violated("Inv"), (3, 3, 3))),
         ("InvBoundLe", Answer::Compiles(violated("Inv"), (3, 4, 2))),
@@ -1440,6 +1436,7 @@ fn regression_specs() {
     ] {
         Case::regress("InvBoundCon", cfg).gives(answer);
     }
+    Case::regress("ParamAssume", "ParamAssume").settles(End::Pass);
     Case::regress("ParamAssume", "ParamAssumeFalse").settles(End::AssumeFailed);
 }
 
