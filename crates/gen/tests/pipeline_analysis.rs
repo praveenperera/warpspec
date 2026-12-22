@@ -3204,3 +3204,80 @@ V == s"
         });
     }
 }
+
+/// With no VIEW a variable is read through what every step hid in it, joined: a candidate is
+/// proven against the join of their sorts, whichever step comes first, and two sorts with no
+/// join prove nothing
+#[test]
+fn hidden_members_of_joinable_sorts_prove_a_candidate_together() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    let ints = r"{1} \X {1}";
+    let pair = r"<<1, 1>> \notin y";
+    let string = r#"<<"a", 1>> \notin y"#;
+    let cases = [
+        (r"{1} \X {}", ints, pair, true),
+        (r"{1} \X {m}", ints, pair, true),
+        (r"{1} \X {1} \X {1}", ints, pair, true),
+        (r"{} \X {1}", r"{1} \X {}", pair, true),
+        // the join keeps what each side constrains
+        (r"{1} \X {}", ints, string, false),
+        (r"{1} \X {m}", ints, string, false),
+        (r"{1} \X {1} \X {1}", ints, string, false),
+        (r"{} \X {1}", r"{1} \X {}", string, false),
+        (r#"{"a"} \X {1}"#, ints, pair, false),
+        (r#"{"a"} \X {1}"#, ints, string, false),
+    ];
+    for (a, b, test, compiles) in cases {
+        for (first, second) in [(a, b), (b, a)] {
+            let tla = module(
+                "Joined",
+                &format!(
+                    r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {{p \in {first} : FALSE}}
+Next == x = 0 /\ x' = 1 /\ y' = {{p \in {second} : FALSE}}
+Inv == {test}"
+                ),
+            );
+            let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+            with_input(&tla, cfg, |input| {
+                match (pipeline::compile(input, probe()), compiles) {
+                    (Ok(_), true) => {}
+                    (
+                        Err(LowerError::Declined(DeclineReason::IdentitySensitive {
+                            op: Some(id),
+                            ..
+                        })),
+                        false,
+                    ) if id == op(input, "Inv") => {}
+                    (got, _) => panic!("{first}, {second}, {test}: {:?}", got.err()),
+                }
+            });
+        }
+    }
+}
+
+/// Each step hides members built from what the last one hid, a sort that nests deeper on every
+/// walk: the solve gives up on the sort, not on the spec
+#[test]
+fn a_hidden_sort_that_keeps_growing_settles() {
+    for next in [r"{p \in y \X y : FALSE}", r"{s \in SUBSET y : FALSE}"] {
+        let tla = module(
+            "Growing",
+            &format!(
+                r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = {{}}
+Next == x' = 1 - x /\ y' = {next}
+Inv == x \in {{0, 1}}"
+            ),
+        );
+        with_input(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", |input| {
+            let (a, plan) = compile(input, &probe());
+            assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
+            assert_eq!(var(&plan, "x").bounds, closed(0, 1), "{next}");
+        });
+    }
+}

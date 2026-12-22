@@ -31,7 +31,7 @@ use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId}
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{
     CanonValue, CheckError, Decline, FcnClass, Lockstep, Name, Node, OpError, RankedFields, Sort,
-    SortId, Store, Tree, WalkEnd, ops,
+    SortId, Sorts, Store, Tree, WalkEnd, ops,
 };
 use warpspec_value::error::ResourceStop;
 use warpspec_value::integer::Division;
@@ -628,14 +628,14 @@ impl<'p> Flow<'p, Val> {
     }
 
     /// How every successful path holds its set, joined, none where no path returns a set
-    pub fn set_facts(&self) -> Option<SetFacts> {
+    pub fn set_facts(&self, sorts: &Sorts) -> Option<SetFacts> {
         self.0
             .iter()
             .filter_map(|o| match o {
                 Outcome::Return(v, _, facts) if super::facts::is_set(v) => Some(facts.settle(v)),
                 Outcome::Return(..) | Outcome::Fault(..) | Outcome::Prune(_) => None,
             })
-            .reduce(|a, b| a.join(&b))
+            .reduce(|a, b| a.join(&b, sorts))
     }
 
     /// Whether some successful path's value is or holds a set TLC lists in an order of its own

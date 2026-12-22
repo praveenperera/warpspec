@@ -903,3 +903,88 @@ Inv == IF x = 0 THEN TRUE ELSE {test}"
         }
     }
 }
+
+/// A variable's steps may hide members of different sorts. Where the sorts join, a candidate
+/// comparable with all of them has TLC's answer on every backend in every storage mode; where
+/// they do not, or the candidate meets a hidden member TLC cannot compare it with, no compiled
+/// backend answers. The exits are TLC 2026.11.28's, every one with its two states generated
+/// and distinct
+#[test]
+fn steps_hiding_joinable_members_answer_as_tlc_or_stop() {
+    let ints = r"{1} \X {1}";
+    let empty = r"{1} \X {}";
+    let model = r"{1} \X {m}";
+    let triple = r"{1} \X {1} \X {1}";
+    let strings = r#"{"a"} \X {1}"#;
+    let pair = r"<<1, 1>> \notin y";
+    let string = r#"<<"a", 1>> \notin y"#;
+    // TLC's exit, then whether the compiled backends answer
+    for (first, second, test, view, tlc_exit, compiles) in [
+        (empty, ints, pair, false, 0, true),
+        (ints, empty, pair, false, 0, true),
+        (model, ints, pair, false, 0, true),
+        (ints, model, pair, false, 0, true),
+        (triple, ints, pair, false, 0, true),
+        (ints, triple, pair, false, 0, true),
+        // fingerprinting lists the filter, so TLC answers from the listing alone
+        (ints, strings, pair, false, 0, false),
+        (strings, ints, pair, false, 0, false),
+        (empty, ints, string, false, 0, false),
+        (ints, empty, string, false, 0, false),
+        // a VIEW that leaves the filter unlisted has TLC compare with the hidden members
+        (empty, ints, string, true, 76, false),
+        (ints, empty, string, true, 76, false),
+        (model, ints, string, true, 76, false),
+        (ints, strings, pair, true, 76, false),
+    ] {
+        let guard = if view { "IF x = 0 THEN TRUE ELSE " } else { "" };
+        let module = format!(
+            r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {{p \in {first} : FALSE}}
+Next == x = 0 /\ x' = 1 /\ y' = {{p \in {second} : FALSE}}
+Inv == {guard}{test}
+V == x"
+        );
+        let view = if view { "\nVIEW V" } else { "" };
+        let cfg = format!("INVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m{view}");
+        std::thread::scope(|scope| {
+            for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+                let (module, cfg) = (&module, &cfg);
+                scope.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let spill = dir.path().join("spill");
+                    let modes = [
+                        &[][..],
+                        &["--compact", "1024"],
+                        &["--spill", spill.to_str().unwrap(), "--spill-ram", "0"],
+                    ];
+                    // compact and spill require a compiled search, including under auto
+                    let used = if backend == "interp" { 1 } else { 3 };
+                    for extra in &modes[..used] {
+                        let exit = match (backend, extra.is_empty()) {
+                            _ if compiles => tlc_exit,
+                            // the interpreter stops on a stored filter whose answer turns on
+                            // whether TLC has listed it
+                            (AUTO_COLD | "interp", true) if tlc_exit == 0 => 0,
+                            _ => 1,
+                        };
+                        let report = check_module(backend, module, cfg, exit, extra);
+                        if exit == 1 {
+                            assert_eq!(report["result"], "stopped");
+                            assert_eq!(report["error"]["reason"], "unsupported");
+                            assert!(report["stats"].is_null() && report["trace"].is_null());
+                        } else {
+                            assert_eq!(
+                                counts(&report),
+                                (2, 2, 2),
+                                "{backend} {extra:?}: {module}: {report}"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+}

@@ -27,13 +27,14 @@
 //! view's value instead, so a state is read as assigned throughout. Each state the walk
 //! meets one by one carries how its step assigned it; one the covers allow is read as every
 //! assignment to its variables held them, joined. A walk that widens those facts after it
-//! read a state through narrower ones walks again from scratch
+//! read a state through narrower ones walks again from scratch, and past [`SORT_ROUNDS`] walks
+//! a sort of hidden members that still grows proves nothing
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::CompilerInput;
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::{CanonValue, Node, Store};
 
 use super::domain::{Cover, Lost, Val};
 use super::facts::{SetFacts, StateFacts};
@@ -52,6 +53,9 @@ const MAX_ROUNDS: u32 = 64;
 
 /// Walks of the state graph before the facts the variables are held as must have settled
 const FACT_ROUNDS: u32 = 16;
+
+/// Walks before the sort of a variable's hidden members that is still growing is given up on
+const SORT_ROUNDS: u32 = 4;
 
 /// What the solve proved
 pub(crate) struct Reach<'p> {
@@ -121,6 +125,8 @@ struct Solver<'s, 'p> {
     /// Whether `held` widened after a read through it, so a proof may rest on facts
     /// narrower than the variables'
     widened: bool,
+    /// Whether the walks before this one left a hidden sort growing long enough to give up on
+    settling: bool,
 }
 
 /// The reachable states of `input`'s check and the proofs made evaluating them
@@ -128,7 +134,7 @@ pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -
     let nvars = input.program.vars.len();
     let mut held = vec![None; nvars];
     let mut explored = vec![None; nvars];
-    for _ in 0..FACT_ROUNDS {
+    for round in 0..FACT_ROUNDS {
         let mut s = Solver {
             rules: Rules::new(input),
             input,
@@ -142,6 +148,7 @@ pub(super) fn solve<'p>(input: &'p CompilerInput<'p>, search: &SearchPlan<'p>) -
             read_explored: false,
             read_joined: false,
             widened: false,
+            settling: round >= SORT_ROUNDS,
         };
         let first = s.initial()?;
         s.walk(first)?;
@@ -189,8 +196,13 @@ fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
 impl<'p> Solver<'_, 'p> {
     /// Joins how a step's assignments held each value `values` into each variable's facts
     fn assigned(&mut self, values: &[Val], facts: &[SetFacts]) {
+        let sorts = self.input.startup.tree.sorts();
+        let settling = self.settling;
         for (slot, f) in self.held.iter_mut().zip(facts) {
-            let next = slot.map_or(*f, |s| s.join(f));
+            let next = slot.map_or(*f, |s| match settling {
+                true => s.widen(f, sorts),
+                false => s.join(f, sorts),
+            });
             if *slot != Some(next) {
                 self.widened |= self.read_joined;
                 *slot = Some(next);
@@ -198,7 +210,10 @@ impl<'p> Solver<'_, 'p> {
         }
         for ((slot, f), v) in self.explored.iter_mut().zip(facts).zip(values) {
             let one = StateFacts::assigned(&f.settle(v));
-            let next = slot.map_or(one, |s| s.join(one));
+            let next = slot.map_or(one, |s| match settling {
+                true => s.widen(one, sorts),
+                false => s.join(one, sorts),
+            });
             if *slot != Some(next) {
                 self.widened |= self.read_explored;
                 *slot = Some(next);
