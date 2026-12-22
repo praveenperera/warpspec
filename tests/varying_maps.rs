@@ -183,7 +183,7 @@ fn states_of(text: &str) -> Vec<String> {
         if line.starts_with("State ") && line.contains(": <") {
             states.push(String::new());
             inside = true;
-        } else if line.is_empty() {
+        } else if line.is_empty() || line.contains(" states generated, ") {
             inside = false;
         } else if let (true, Some(state)) = (inside, states.last_mut()) {
             if !state.is_empty() {
@@ -441,7 +441,7 @@ Next == \E n \in Node, i \in 1..2 :
           IN  /\ (x \in DOMAIN net[n] => net[n][x] < 2)
               /\ net' = [net EXCEPT ![n] = BagAdd(@, x)]
 Inv == \A n \in Node : \A y \in BagToSet(net[n]) : y[1] \in 1..2 /\ y[2] = "a""#,
-        &format!("CONSTANT Node = {{n1, n2}}\n{CHECKED}"),
+        &format!("CONSTANT Node = {{n1, n2}}\n{CHECKED}CHECK_DEADLOCK FALSE\n"),
     )
     .compiles(&Answer::pass((81, 217, 9)));
 }
@@ -575,9 +575,67 @@ V == f"
     .declines(&Answer::pass((2, 5, 2)));
 }
 
+/// A GPU search and GPU walks refuse a map before they look for a device, whether a variable
+/// holds it or only an invariant builds it, and automatic selection answers on the CPU
+#[test]
+fn a_gpu_refuses_a_map_before_any_device_work() {
+    let built = Model::new(
+        "Built",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = {}
+Next == \E n \in 1..3 : n \notin x /\ x' = x \cup {n}
+Inv == DOMAIN [i \in x |-> 1] = x",
+        &format!("{CHECKED}CHECK_DEADLOCK FALSE\n"),
+    );
+    let walk = ["--simulate", "--traces", "5", "--depth", "4", "--seed", "7"];
+    for (model, kind, distinct) in [
+        (Model::regress("MapBagArith"), "interned_handle", 36),
+        (Model::regress("MapEmptyBag"), "interned_handle", 16),
+        (built, "unsupported_construct", 8),
+    ] {
+        for mode in [&[][..], &walk[..]] {
+            let run = |gpu: &[&str]| {
+                let out = warpspec(&["check"])
+                    .arg(&model.tla)
+                    .arg(&model.cfg)
+                    .args(mode)
+                    .args(gpu)
+                    .arg("--json")
+                    .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
+                    .env("WARPSPEC_NO_GPU", "1")
+                    .env_remove("WARPSPEC_CPU_BACKEND")
+                    .output()
+                    .expect("run warpspec");
+                (out.status.code(), json(&out))
+            };
+            let at = format!("{} {mode:?}", model.tla.display());
+            let (exit, v) = run(&["--gpu"]);
+            assert_eq!(exit, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{at}: {v}");
+            assert_eq!(
+                v["gpu_ineligible"]["blockers"][0]["kind"], kind,
+                "{at}: {v}"
+            );
+            for key in ["stats", "simulation", "trace", "violation"] {
+                assert!(v[key].is_null(), "{at} {key}: {v}");
+            }
+            let (exit, v) = run(&[]);
+            assert_eq!(exit, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(v["backend"], "cpu", "{at}: {v}");
+            if mode.is_empty() {
+                assert_eq!(counts(&v).0, distinct, "{at}: {v}");
+            } else {
+                assert_eq!(v["simulation"]["traces_completed"], 5, "{at}: {v}");
+            }
+        }
+    }
+}
+
 /// Random walks explore states TLC never fingerprints, so nothing may rest on it having built
-/// their functions: one seed walks as many states on
-/// every engine
+/// their functions: one seed walks as many states on every engine
 #[test]
 fn simulation_walks_the_same_maps_on_every_engine() {
     let model = Model::regress("MapBagArith");

@@ -188,6 +188,25 @@ fn a_gpu_target_declines_a_map() {
         declined(NET, "", GPU),
         DeclineReason::InternedHandle { variable: Some((_, name)) } if name == "net"
     ));
+    // a map no variable holds, beside an application of one that needs no function built
+    let sets = |inv: &str| {
+        format!(
+            r"VARIABLE x
+Init == x = {{}}
+Next == \E n \in 1..3 : n \notin x /\ x' = x \cup {{n}}
+Inv == {inv}"
+        )
+    };
+    let built = sets(r"DOMAIN [i \in x |-> 1] = x");
+    assert_eq!(
+        declined(&built, "INVARIANT Inv\n", GPU),
+        DeclineReason::UnsupportedFeature {
+            why: "a GPU target: a function built a key at a time".into()
+        }
+    );
+    compile(&built, "INVARIANT Inv\n", CPU).unwrap();
+    let applied = sets(r"\A n \in x : [i \in x |-> i + 1][n] = n + 1");
+    compile(&applied, "INVARIANT Inv\n", GPU).unwrap();
 }
 
 #[test]

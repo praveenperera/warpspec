@@ -1750,6 +1750,9 @@ impl<'a> Spec<'a> {
             dom: Box::new(dom.clone()),
             range: Box::new(sorts::of(&v)),
         };
+        if self.input.request.target().is_gpu() {
+            return unsupported("a GPU target: a function built a key at a time");
+        }
         let sort = sorts::join(&sorts::of(&f), &entry);
         if sorts::has_dynamic(&sort) {
             return unsupported("a function whose values have different shapes");

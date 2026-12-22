@@ -529,7 +529,7 @@ A constructor over a domain known only at run time, such as `[y \in DOMAIN B \cu
 `SetToBag` and `BagToSet` check their operand as TLC's Java methods do and then evaluate the definition in `Bags`. The other Bags operators TLC computes in Java decline by name: their operands' checks have an order the compiler does not prove. These uses decline as well:
 
 - A map under `SYMMETRY` or in a `VIEW`, which the compiled pipeline does not cover.
-- A map on a GPU target, which falls back to an interned handle and so to the CPU.
+- A map on a GPU target, for a search or random walks. A variable holding one falls back to an interned handle, and an expression building one is refused by name, both before any device work. Automatic selection then runs the CPU.
 - An operand of another kind passed to `SetToBag` or `BagToSet`, where TLC raises an error.
 - An invariant that fails to evaluate on a successor, as for any other function.
 
