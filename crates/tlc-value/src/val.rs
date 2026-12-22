@@ -241,6 +241,17 @@ impl<'a> Budget<'a> {
         }
     }
 
+    // read-only comparison budget that never mutates caches/order or evaluates opaque closures
+    fn pure_check(self) -> Self {
+        Self {
+            comparison: Comparison::Storage,
+            order_log: None,
+            immutable_order: true,
+            eval: None,
+            ..self
+        }
+    }
+
     /// For a caller that holds each listed set sorted by `Ord` rather than in TLC's order:
     /// every set comparison first sorts both sets as TLC's `SetEnumValue.normalize` does,
     /// which may stop where two members do not compare
@@ -4498,6 +4509,69 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
     }
 }
 
+/// Whether TLC's `Value.toString()` (with `swallow = true` and `TLCGlobals.expand = true`) is
+/// known to print `v` without raising an error. Normalizes set enumerations and lists unions
+/// using `compareTo` without fingerprinting members, mutating caches/orders, or evaluating
+/// opaque closures
+pub fn tlc_prints(v: &Value, budget: Budget<'_>) -> bool {
+    if budget.tick().is_err() {
+        return false;
+    }
+    let all = |xs: &[&Value]| xs.iter().all(|x| tlc_prints(x, budget));
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        // `FcnLambdaValue.toString` catches any failure in `toFcnRcd().toString()` and falls
+        // back to `params.toString()`, which prints each domain set
+        Value::LazyFun(id) => budget
+            .lazy_eval()
+            .and_then(|eval| eval.fun_domain(*id))
+            .is_ok_and(|domain| tlc_prints(&domain, budget)),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(|x| tlc_prints(x, budget)),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| tlc_prints(x, budget)),
+        Value::Fun(kv, _) => kv.iter().all(|(k, x)| all(&[k, x])),
+        Value::Lazy(l) => match &**l {
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
+            // TLC prints one of these as written where it is too large to list or infinite
+            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => tlc_prints(s, budget),
+            Lazy::FunSet(s, t) => all(&[s, t]),
+            Lazy::RecSet(fs) => fs.iter().all(|(_, s)| tlc_prints(s, budget)),
+            Lazy::Product(sets) => sets.iter().all(|s| tlc_prints(s, budget)),
+            Lazy::Held(xs, _) => xs.iter().all(|x| tlc_prints(x, budget)),
+            // where listing one of these fails, TLC catches Throwable (swallow = true) and
+            // prints what it was built from
+            Lazy::Cup(s, t, _)
+            | Lazy::Cap(s, t)
+            | Lazy::Diff(s, t)
+            | Lazy::Unreduced(_, _, Origin::Cap(s, t) | Origin::Diff(s, t)) => all(&[s, t]),
+            Lazy::FailedFilter(s, ..) | Lazy::Unreduced(_, _, Origin::Filter(s, _)) => {
+                tlc_prints(s, budget)
+            }
+            // `SetPredValue.toString` catches any failure in `toSetEnum().toString()` and falls
+            // back to printing `inVal`
+            Lazy::Filter(id) => budget
+                .lazy_eval()
+                .and_then(|eval| eval.filter_base(*id))
+                .is_ok_and(|base| tlc_prints(&base, budget)),
+            // `SetEnumValue.toString` normalizes via `ValueVec.sort(true)` (comparing members
+            // with `compareTo` without fingerprinting; zero comparisons for at most one member),
+            // then prints each resulting member
+            Lazy::Unreduced(xs, _, Origin::Enum) => l
+                .normalize_literal(xs, budget.pure_check())
+                .is_ok_and(|sorted| sorted.iter().all(|x| tlc_prints(x, budget))),
+            // `UnionValue.toString` has no try/catch around `toSetEnum().toString()`: it lists
+            // into a `SetEnumValue` (without fingerprinting), normalizes with `compareTo`, and
+            // prints each resulting member
+            Lazy::Union(_) => materialize(l, budget.pure_check())
+                .ok()
+                .and_then(|v| match v {
+                    Value::Set(xs) => Some(xs),
+                    _ => None,
+                })
+                .is_some_and(|xs| xs.iter().all(|x| tlc_prints(x, budget))),
+        },
+    }
+}
+
 /// Whether `v` holds a literal that TLC has yet to sort ([`Origin::Enum`])
 pub fn holds_unsorted(v: &Value) -> bool {
     match v {
@@ -6402,6 +6476,59 @@ mod tests {
             let tuple = Value::tuple(B.items(vec![value]).unwrap());
             assert!(Value::module_fault(&tuple, "sequence").is_refusal());
         }
+    }
+
+    #[test]
+    fn tlc_prints_normalizes_without_fingerprinting() {
+        let lazy = |l| Value::Lazy(LazySet::new(l));
+        let set_enum = |xs| Value::enumeration(xs, B).unwrap();
+        let nat = lazy(Lazy::Nat);
+        let int = lazy(Lazy::Int);
+        let strings = lazy(Lazy::Strings);
+        let bad_pair = set_enum(vec![Value::Int(1), Value::Bool(true)]);
+
+        assert!(tlc_prints(&set_enum(vec![nat.clone()]), B));
+        assert!(tlc_prints(&set_enum(vec![nat.clone(), int.clone()]), B));
+        assert!(tlc_prints(
+            &set_enum(vec![
+                set_enum(vec![nat.clone()]),
+                set_enum(vec![int.clone()])
+            ]),
+            B
+        ));
+        assert!(tlc_prints(
+            &lazy(Lazy::Union(lazy(Lazy::Subset(set_enum(vec![nat.clone()]))))),
+            B
+        ));
+        assert!(tlc_prints(
+            &lazy(Lazy::Union(lazy(Lazy::Subset(set_enum(vec![
+                nat.clone(),
+                int.clone(),
+            ]))))),
+            B
+        ));
+
+        // normalizing compares incomparable members or fails printing nested members
+        assert!(!tlc_prints(&set_enum(vec![nat.clone(), Value::Int(1)]), B));
+        assert!(!tlc_prints(&set_enum(vec![nat.clone(), strings]), B));
+        assert!(!tlc_prints(&set_enum(vec![bad_pair.clone()]), B));
+        assert!(!tlc_prints(
+            &lazy(Lazy::Union(lazy(Lazy::Subset(set_enum(vec![bad_pair]))))),
+            B
+        ));
+        assert!(!tlc_prints(
+            &lazy(Lazy::Union(set_enum(vec![nat.clone()]))),
+            B
+        ));
+
+        // checking `tlc_prints` must not mutate the set enumeration's cached sort state
+        let nat_int = set_enum(vec![int, nat]);
+        let Value::Lazy(l) = &nat_int else {
+            panic!("non-concrete enumeration stays unreduced");
+        };
+        assert!(l.sorted_literal().is_none());
+        assert!(tlc_prints(&nat_int, B));
+        assert!(l.sorted_literal().is_none());
     }
 
     #[test]
