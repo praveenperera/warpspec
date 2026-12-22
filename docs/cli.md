@@ -73,7 +73,7 @@ With TLC integers, the bag operators `\sqsubseteq` and `\ominus` subtract counts
 
 `Cardinality` and `SetToBag` exit 75 if TLC cannot compare two members of the selected set, including members of nested sets. An error that displays an invalid argument can also exit 75 if TLC must enumerate an infinite union to display it.
 
-Without `--cpu` or `--gpu`, a cold check first runs on the CPU on the built-in interpreter ([below](#the-interpreter-and-the-cpu-backends)), which answers a small model itself. A check the interpreter promotes, or a model already in the cache, runs on the GPU when there is one and the model can run there, and on the CPU's Cranelift JIT otherwise, with a note listing what kept it off the GPU. `--gpu` goes straight to the GPU, skipping the interpreter.
+Without `--cpu` or `--gpu`, a check runs on the GPU when there is one and the model can run there, and on the CPU's Cranelift JIT otherwise, with a note listing what kept it off the GPU. A cold check on the CPU also starts the built-in interpreter ([below](#the-interpreter-and-the-cpu-backends)), which can answer a small model before the compiled one is ready. `--gpu` starts no interpreter probe.
 
 If a `CONSTRAINT` removes an initial state, the GPU can lack the state values needed to check the initial states in order. Automatic mode then runs the check on the CPU. With `--gpu`, the check stops with exit code 1 and reason `unsupported`. Contradictory device counts or corrupt trace records stop both modes with reason `fault`. Neither stop gives an answer. Metal accepts positive threadgroup sizes (default 256) and positive frontier capacities. It reserves depth 4,294,967,295 for a capacity stop.
 
@@ -95,6 +95,20 @@ Simulation runs on the GPU or the CPU. Automatic selection tries the GPU, then t
 On Linux, the generator checks the process address-space limit before it expands a set into action branches. If there is not enough space, it stops generation rather than return a partial set of successors.
 
 The automatic CPU backend tries the JIT and can use the interpreter when the model cannot be compiled. `--cpu-backend jit` and `--cpu-backend rustc` require the selected compiler. The interpreter compares whole states. It accepts `--slots`, `--fp128` and `--no-dense-bitmap`. A compact index, a fixed frontier or a spill budget needs a compiled CPU search. If a register read prevents compilation, the interpreter can still report an initial invariant failure before any successor search. Otherwise, if no compatible engine can run, the check stops without an answer.
+
+A check with `--cpu-backend auto` (the default) also starts the interpreter as a probe in `warpspec`'s own process, beside the compiled pipeline. The interpreter checks in TLC's search order. The probe has no effects: a print, a register write (`TLCSet`), a read of the host, a random draw, a file write or a process gives up its answer, and the check then answers on its own, so each line prints once.
+
+- A cold check (no native model in the cache, or `--no-cache`) takes the probe's answer if the probe finishes within `WARPSPEC_TIER0_MAX_MS` milliseconds (default 25) or before the compiled search starts. Otherwise the compiled model checks the spec.
+- A warm check, whose cache holds the native model, gives the probe up and searches compiled at once.
+- If the compiled pipeline declines the spec, such as for a variable over `Nat` or `Seq(S)`, the check waits for the probe. If the probe gave no answer, the check runs the interpreter itself.
+
+Only a plain breadth-first check starts a probe. `--continue`, `--dfid`, `--simulate`, `--generate`, checkpoints, `--coverage`, `--dump-dot`, `--dump-states`, trace dumps, `--compact`, `--spill`, `--frontier`, `--cpu-backend jit` or `rustc`, and `--gpu` do not. `WARPSPEC_TIER0=off` turns the probe off.
+
+With `--cpu` the probe has no state or time limit. Without it, where a GPU may take the check, the probe stops past `WARPSPEC_TIER0_MAX_STATES` distinct states (default 25,000) or `WARPSPEC_TIER0_MAX_MS` milliseconds, and the check gives it up as the GPU search starts. Setting either limit, or `WARPSPEC_TIER0_RACE=off`, bounds a `--cpu` probe the same way. `WARPSPEC_TIER0_RACE=on` keeps it unbounded with a limit set.
+
+The check takes the probe's answer only if the spec, the cfg and every module they reach still hold what they held as the check began. If the probe meets an evaluation error that TLC may raise later or not at all, the check stops (kind `runner`, reason `unsettled`, exit 1) rather than accept a compiled pass. The probe stops short of half the memory available as it starts, and the check's own interpreter short of three quarters of it, both under the process's address-space limit (`ulimit -v`). `--cpu-backend interp` then stops with what it held (kind `capacity`, exit 1).
+
+`--json` names the engine in `cpu_backend`, and sets `speculative` to `tier0` when the check took the probe's answer. See [the interpreter's design](architecture.md#tier-0-the-interpreter).
 
 `--coverage`, `--dump-dot`, `--dump-states`, `--dfid`, CPU storage settings and multiple CPU workers exclude GPU execution before the device probe. Automatic selection keeps the requested settings on the CPU. With `--gpu` the report gives the reason for refusal in `gpu_ineligible`. A full table or frontier stops the search with a capacity error. A spill file error is a runner fault. Neither error starts a new search with default settings.
 

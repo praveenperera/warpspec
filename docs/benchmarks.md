@@ -224,7 +224,7 @@ The very first check, which compiles every dependency into an empty cache, took 
 
 ### Cold checks on the interpreter
 
-A cold `warpspec check --cpu --no-cache` first runs the spec on the built-in interpreter in `warpspec`'s own process, and hands it to the compiled pipeline only past 25,000 distinct states or 25 ms by default (`WARPSPEC_TIER0_MAX_STATES`, `WARPSPEC_TIER0_MAX_MS`), or when it holds a construct the interpreter does not evaluate. The table was measured with the earlier limits of 50,000 distinct states and 100 ms, before the interpreter checked liveness: `DiningPhilosophers` and `Prisoners`, declined there for their liveness `PROPERTIES`, now finish on the interpreter. It gives medians of five cold runs on an Apple M-series Mac, each into an empty cache, with peak RSS taken over the whole process tree, before the interpreter and with it. Distinct counts match in every row.
+A cold `warpspec check --cpu --no-cache` runs the spec on the built-in interpreter in `warpspec`'s own process beside the compiled pipeline, and takes the interpreter's answer if it finishes within 25 ms by default (`WARPSPEC_TIER0_MAX_MS`) or before the compiled search starts. The table was measured when the interpreter ran first, with limits of 50,000 distinct states and 100 ms, before the interpreter checked liveness: `DiningPhilosophers` and `Prisoners`, declined there for their liveness `PROPERTIES`, now finish on the interpreter. It gives medians of five cold runs on an Apple M-series Mac, each into an empty cache, with peak RSS taken over the whole process tree, before the interpreter and with it. Distinct counts match in every row.
 
 | Spec | Before (JIT) | With the interpreter | Interpreter |
 | --- | --- | --- | --- |

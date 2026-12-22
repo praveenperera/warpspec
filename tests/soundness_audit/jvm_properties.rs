@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use crate::harness::{cache_dir, counts, cpu_backend, json, run};
+use crate::harness::{SelectCpu, cache_dir, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// TLC run with `-Dtlc2.tool.impl.Tool.cdot=true` passes both ASSUMEs: 5 generated, 3
@@ -75,7 +75,7 @@ fn java_with(dir: &Path, backend: &str, jvm: &[&str], spec: &str, env: &[(&str, 
         .args(["-cp", "tla2tools.jar", "tlc2.TLC", "-workers", "1", spec])
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", cpu_backend(backend))
+        .cpu_backend_env(backend)
         .env_remove("JAVA_TOOL_OPTIONS")
         .env_remove("JDK_JAVA_OPTIONS")
         .env_remove("_JAVA_OPTIONS")
@@ -219,7 +219,7 @@ fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
             ])
             .env("WARPSPEC_CACHE_DIR", &shared_cache)
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", cpu_backend(backend))
+            .cpu_backend_env(backend)
             .env_remove("JAVA_TOOL_OPTIONS")
             .env_remove("JDK_JAVA_OPTIONS")
             .env_remove("_JAVA_OPTIONS")
@@ -231,15 +231,8 @@ fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
     for backend in BACKENDS {
         // native `warpspec check` uses the native profile (`cdot=true` -> exit 0)
         let native = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .args([
-                "check",
-                arg(&tla),
-                arg(&cfg),
-                "--cpu",
-                "--cpu-backend",
-                cpu_backend(backend),
-                "--json",
-            ])
+            .args(["check", arg(&tla), arg(&cfg), "--cpu", "--json"])
+            .cpu_backend_arg(backend)
             .env("WARPSPEC_CACHE_DIR", &shared_cache)
             .env("WARPSPEC_NO_GPU", "1")
             .output()

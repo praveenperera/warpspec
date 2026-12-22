@@ -30,18 +30,68 @@ use crate::overrides::{BagCheck, JavaOverride, OverrideEffect};
 pub struct ExprId(NonZeroU64);
 
 impl ExprId {
-    /// A new id no node has had
+    /// A new id no node has had, from the [`IdSpace`] this thread numbers its nodes in
     fn fresh() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        // a 64-bit counter cannot wrap in any process's lifetime; the check keeps the id a
-        // sentinel-free nonzero value even so
+        static CHECK: AtomicU64 = AtomicU64::new(1);
+        static SPECULATIVE: AtomicU64 = AtomicU64::new(1);
+        let n = match IdSpace::current() {
+            IdSpace::Check => CHECK.fetch_add(1, Ordering::Relaxed),
+            IdSpace::Speculative => SPECULATIVE.fetch_add(1, Ordering::Relaxed),
+        };
+        // a 63-bit counter cannot fill in any process's lifetime; the check keeps the spaces
+        // apart and the id a sentinel-free nonzero value even so
+        assert!(n < IdSpace::SPECULATIVE_BIT, "expression ids exhausted");
+        let n = match IdSpace::current() {
+            IdSpace::Check => n,
+            IdSpace::Speculative => n | IdSpace::SPECULATIVE_BIT,
+        };
         ExprId(NonZeroU64::new(n).expect("expression ids exhausted"))
     }
 
     /// The id as a number, for display and stable sorting
     pub fn get(self) -> u64 {
         self.0.get()
+    }
+}
+
+/// Which numbering a thread's new [`ExprId`]s come from. The two never share an id, so ids stay
+/// unique in the process. A check's own programs number their nodes in [`IdSpace::Check`] in
+/// the order the process loads and compiles them, and the compiled model and the code cache
+/// key it carries read those numbers, so a speculative run loading the same spec beside the
+/// check numbers its nodes apart and never shifts the check's
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdSpace {
+    /// The check's own programs
+    #[default]
+    Check,
+    /// A speculative run's, beside the check's
+    Speculative,
+}
+
+thread_local! {
+    static ID_SPACE: std::cell::Cell<IdSpace> = const { std::cell::Cell::new(IdSpace::Check) };
+}
+
+impl IdSpace {
+    /// The bit every speculative id holds and no check's id does
+    const SPECULATIVE_BIT: u64 = 1 << 63;
+
+    /// The numbering this thread's new nodes take
+    pub fn current() -> Self {
+        ID_SPACE.with(std::cell::Cell::get)
+    }
+
+    /// Runs `f` with this thread's new nodes numbered in `self`, as a thread a run spawns
+    /// takes the numbering of the thread that spawned it
+    pub fn enter<T>(self, f: impl FnOnce() -> T) -> T {
+        struct Restore(IdSpace);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ID_SPACE.with(|space| space.set(self.0));
+            }
+        }
+        let _restore = Restore(ID_SPACE.with(|space| space.replace(self)));
+        f()
     }
 }
 
@@ -1172,6 +1222,28 @@ mod tests {
         let id = boxed.id();
         let moved = *boxed;
         assert_eq!(moved.id(), id, "moving a node keeps its identity");
+    }
+
+    #[test]
+    fn a_speculative_run_numbers_its_nodes_apart_from_the_checks() {
+        let before = Expr::bool(true).id().get();
+        let (speculative, nested) = IdSpace::Speculative.enter(|| {
+            let id = Expr::bool(true).id().get();
+            // a thread the run spawns takes its numbering
+            let space = IdSpace::current();
+            let nested = std::thread::spawn(move || space.enter(|| Expr::bool(true).id().get()))
+                .join()
+                .unwrap();
+            (id, nested)
+        });
+        let after = Expr::bool(true).id().get();
+        assert_eq!(IdSpace::current(), IdSpace::Check);
+        for id in [speculative, nested] {
+            assert!(id >= IdSpace::SPECULATIVE_BIT, "{id:#x}");
+        }
+        assert_ne!(speculative, nested);
+        assert!(before < IdSpace::SPECULATIVE_BIT && after < IdSpace::SPECULATIVE_BIT);
+        assert!(after > before, "{before} then {after}");
     }
 
     #[test]

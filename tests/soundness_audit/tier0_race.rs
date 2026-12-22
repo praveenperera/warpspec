@@ -1,6 +1,7 @@
-//! Past its cold limits, tier 0 races the CPU's generation: a generator that ran for minutes
-//! or took gigabytes on a spec the interpreter checks in seconds once held the default check
-//! up. Whichever side answers, the verdict, counts and prints are TLC's
+//! Past its head start, tier 0's probe races the CPU's native build: a build that ran for
+//! minutes or took gigabytes on a spec the interpreter checks in seconds once held the default
+//! check up. Whichever side answers, the verdict, counts and prints are TLC's, and a probe
+//! that would print leaves the prints to the compiled check
 
 use serde_json::{Value, json};
 
@@ -9,9 +10,15 @@ use crate::support::{arg, write_spec};
 
 /// A cold default check of `spec` and `cfg`, promoted after one state, with the race on
 fn raced(spec: &str, cfg: &str) -> (Option<i32>, Value) {
+    raced_with(spec, cfg, &[])
+}
+
+/// [`raced`] with the extra environment variables `env`
+fn raced_with(spec: &str, cfg: &str, env: &[(&str, &str)]) -> (Option<i32>, Value) {
     let out = tier0(&["check", spec, cfg, "--cpu", "--no-cache", "--json"])
         .env("WARPSPEC_TIER0_MAX_STATES", "1")
         .env("WARPSPEC_TIER0_RACE", "on")
+        .envs(env.iter().copied())
         .output()
         .expect("run warpspec");
     (out.status.code(), json(&out))
@@ -20,15 +27,23 @@ fn raced(spec: &str, cfg: &str) -> (Option<i32>, Value) {
 #[test]
 fn tier0_answers_the_race_when_the_generator_refuses_the_spec() {
     // Seq(Int) and Nat, which the generator refuses: TLC finds 6 distinct states, 7
-    // generated, depth 6, and tier 0 answers from the race rather than as a fallback
-    let (code, v) = raced(
+    // generated, depth 6, and the check waits for the probe and adopts its answer
+    let (spec, cfg) = (
         "tests/specs/tier0/Unbounded.tla",
         "tests/specs/tier0/Unbounded.cfg",
     );
+    let (code, v) = raced(spec, cfg);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(counts(&v), (6, 7, 6), "{v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
-    assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
+    assert_eq!(v["speculative"], "tier0", "{v}");
+    assert_eq!(v["prints"], json!([]), "{v}");
+    // with no probe the check's own interpreter answers the same, and says so
+    let (code, v) = raced_with(spec, cfg, &[("WARPSPEC_TIER0", "off")]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(counts(&v), (6, 7, 6), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert!(v.get("speculative").is_none(), "{v}");
 }
 
 /// Startup and Next each print once, across the cold limit. TLC finds 51 distinct
@@ -51,6 +66,10 @@ fn tier0_reports_a_print_from_the_race_once() {
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(counts(&v), (51, 52, 51), "{v}");
     assert_eq!(v["prints"], json!(["\"startup\"", "\"thirty\""]), "{v}");
+    // the probe refused the startup print and the compiled pipeline declines the print in
+    // Next, so the check's own interpreter printed both lines
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert!(v.get("speculative").is_none(), "{v}");
 }
 
 /// A 500 by 500 grid either counter steps around: TLC finds 250,000 distinct states,
@@ -77,11 +96,16 @@ fn either_side_of_the_race_gives_tlcs_counts() {
     let (code, v) = raced(arg(&s), arg(&c));
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(counts(&v), (250_000, 500_001, 999), "{v}");
-    // tier 0 answers as a cold check does, or hands the spec on once the generation is ready
-    let answered = (v["tier0"]["outcome"].clone(), v["cpu_backend"].clone());
+    // the probe answers if it finishes before the native code is built, else the JIT does
     assert!(
-        answered == (json!("checked"), json!("interp"))
-            || answered == (json!("promoted"), json!("jit")),
+        v["cpu_backend"] == "interp" || v["cpu_backend"] == "jit",
         "{v}"
     );
+    // only the probe's answer is the interpreter's here, as nothing declines the spec
+    assert_eq!(
+        v.get("speculative").and_then(Value::as_str),
+        (v["cpu_backend"] == "interp").then_some("tier0"),
+        "{v}"
+    );
+    assert!(v["trace"].is_null(), "{v}");
 }

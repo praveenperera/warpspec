@@ -63,6 +63,11 @@ impl Sources {
         Ok(Self(hash))
     }
 
+    /// The digest of every source read, which two reads of the same input share
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.0.clone().finalize().into()
+    }
+
     pub(crate) fn key(
         &self,
         input: &CompilerInput<'_>,

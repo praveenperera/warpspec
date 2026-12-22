@@ -355,6 +355,7 @@ fn walks<'run, 's>(
         request,
         ConstraintNames::default(),
         cache,
+        || {},
         output,
     ) {
         Ok(claim) => Attempt::Claim(Walked {
@@ -366,16 +367,19 @@ fn walks<'run, 's>(
     }
 }
 
-/// Runs `request` on the device and gives the claim of an answer, naming the device in the report
+/// Runs `request` on the device and gives the claim of an answer, naming the device in the
+/// report; `starts` runs once the device is found, right before its search
 fn on_device<T>(
     target: Backend,
     package: &CompiledPackage,
     request: Request,
     constraints: ConstraintNames,
     cache: Option<&crate::cache::Store>,
+    starts: impl FnOnce(),
     output: &mut report::Output,
 ) -> Result<ExitClaim, Attempt<T>> {
     probe_device(target.into()).map_err(Attempt::Declined)?;
+    starts();
     let started = Instant::now();
     let session = match target {
         Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
@@ -447,11 +451,11 @@ pub(super) fn dispatch(
     selection: Selection,
     plan: &Plan,
     opts: CompileOptions,
-    cache: Option<&crate::cache::Store>,
+    mut engines: super::Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     let (cuda, forced) = match Route::of(selection) {
-        Route::Cpu(cpu) => return execute(ready, cpu, plan, opts, cache, output),
+        Route::Cpu(cpu) => return execute(ready, cpu, plan, opts, engines, output),
         Route::Device { cuda, forced } => (cuda, forced),
     };
     let backend = platform(cuda);
@@ -461,7 +465,7 @@ pub(super) fn dispatch(
         Attempt::Declined(live_spill())
     } else {
         match target(cuda) {
-            Ok(target) => attempt(&ready, target, opts, cache, output),
+            Ok(target) => attempt(&ready, target, opts, &mut engines, output),
             Err(why) => Attempt::Declined(why),
         }
     };
@@ -475,7 +479,7 @@ pub(super) fn dispatch(
             let (run, verified) = ready.accept_claim(claim)?;
             Ok(report::Completion::finished(run.finish(verified)?))
         },
-        |ready, output| execute(ready, Cpu::Auto, plan, opts, cache, output),
+        |ready, output| execute(ready, Cpu::Auto, plan, opts, engines, output),
     )
 }
 
@@ -587,7 +591,7 @@ fn attempt<'a>(
     ready: &ReadyRun<'a, LiveEffects>,
     target: Backend,
     opts: CompileOptions,
-    cache: Option<&crate::cache::Store>,
+    engines: &mut super::Engines<'_>,
     output: &mut report::Output,
 ) -> Attempt<BoundClaim<'a>> {
     let snapshot = match ready.snapshot() {
@@ -630,7 +634,18 @@ fn attempt<'a>(
         Ok(req) => req,
         Err(e) => return Attempt::Damaged(e.message().into_owned()),
     };
-    let claim = match on_device(target, &package, request, constraints, cache, output) {
+    // the GPU takes the check from here, so tier 0's probe stops searching beside it
+    let starts = || engines.tier0.give_up();
+    let cache = engines.cache;
+    let claim = match on_device(
+        target,
+        &package,
+        request,
+        constraints,
+        cache,
+        starts,
+        output,
+    ) {
         Ok(claim) => claim,
         Err(attempt) => return attempt,
     };
@@ -926,6 +941,11 @@ mod tests {
                         let StartupOutcome::Ready(ready) = run else {
                             panic!("expected a search")
                         };
+                        let mut race = crate::dispatch::tier0::Race::without_probe(&effects);
+                        let engines = crate::dispatch::Engines {
+                            cache: None,
+                            tier0: &mut race,
+                        };
                         settle_attempt(
                             classify_device_stop::<()>(DeviceStop::Evidence(
                                 Evidence::OrderedRecord(OrderedRecordError::PrunedInit),
@@ -941,7 +961,7 @@ mod tests {
                                     Cpu::Auto,
                                     &Plan::default(),
                                     CompileOptions::default(),
-                                    None,
+                                    engines,
                                     output,
                                 )
                             },

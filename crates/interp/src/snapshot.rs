@@ -181,6 +181,9 @@ pub(crate) struct FrozenSemanticStore {
     enumerable: EnumerableRandom,
     environment_loaded: bool,
     draws: Draws,
+    /// Whether startup printed, held a write, left a register set, changed the world, loaded
+    /// IOUtils' environment or drew a random value, which a fresh evaluator cannot repeat
+    /// silently
     had_effects: bool,
 }
 
@@ -302,7 +305,7 @@ impl FrozenSemanticStore {
             || !regs.is_empty()
             || m.changed_world.get()
             || m.io_utils_initialized()
-            || !m.authority.draw_position().is_zero()
+            || !m.draw_position().is_zero()
             || !matches!(m.draws.get(), Draws::None);
         Ok(FrozenSemanticStore {
             names,
@@ -598,7 +601,7 @@ impl StartupSnapshot {
             },
             output,
             inputs: m.authority.captured_inputs(),
-            draw_position: m.authority.draw_position(),
+            draw_position: m.draw_position(),
             runtime_grant: m.authority.runtime_grant(),
             permutations,
             under_symmetry: started.under_symmetry.clone(),

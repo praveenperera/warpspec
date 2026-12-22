@@ -130,6 +130,10 @@
         "seconds": { "$ref": "#/$defs/seconds" }
       }
     },
+    "speculative": {
+      "const": "tier0",
+      "description": "The speculative run whose answer the check took: tier0, the effect-free interpreter probe that ran beside the compiled pipeline. Absent when the check answered on its own"
+    },
     "runner": {
       "type": ["object", "null"],
       "description": "The runner summary for debugging. A stopped check sets this field to null. The summary format can change."

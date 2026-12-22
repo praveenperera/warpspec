@@ -63,7 +63,9 @@ pub struct CanonStartup {
     pub rec_doms: Vec<Option<Vec<Result<CanonValue, AdmissionError>>>>,
     /// Registers left set by startup, in deterministic key order
     pub registers: StartupRegisters,
-    /// Whether startup printed, wrote files, set registers, or drew random values
+    /// Whether startup printed, held a write, left a register set, changed the world, loaded
+    /// IOUtils' environment or drew a random value, which a fresh evaluator cannot repeat
+    /// silently
     pub had_effects: bool,
 }
 

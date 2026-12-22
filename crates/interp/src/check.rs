@@ -4224,6 +4224,21 @@ impl<'m, 'p> Search<'m, 'p> {
             && cause != NextCause::Incomplete
     }
 
+    /// Stops the search past its time limit or once its caller gave it up
+    fn within_time(&mut self) -> R<()> {
+        if !self.out_of_time() {
+            return Ok(());
+        }
+        let why = self.limits.passed();
+        self.limit = Some(why.clone());
+        Err(Fault::Unsupported(why))
+    }
+
+    /// Whether a limit or the memory gate stopped the search, so no count it reached is TLC's
+    fn stopped_short(&self) -> bool {
+        self.limit.is_some() || self.m.memory.stopped().is_some()
+    }
+
     /// Stops the search past its limits
     fn within_limits(&mut self) -> R<()> {
         let why = match self.limits.max_distinct {
@@ -6437,11 +6452,9 @@ impl<'m, 'p> Search<'m, 'p> {
                             return Ok(false);
                         }
                         *n += 1;
-                        let late = this.out_of_time();
-                        if late {
-                            *pass2_past = None;
-                        }
-                        return Ok(!late);
+                        // a count cut short by a limit is not TLC's, so the limit stops the check
+                        this.within_time()?;
+                        return Ok(true);
                     }
                     let t = t.to_list();
                     if !batch {
@@ -6643,6 +6656,11 @@ impl<'m, 'p> Search<'m, 'p> {
             m.keep_frozen_pushes(d);
         }
         let caught = m.finish_diagnostic();
+        // a limit or the memory gate stopped the second pass, whose counts are then not TLC's
+        let res = match res {
+            Err(f) if self.stopped_short() => return Err(f.fault),
+            res => res,
+        };
         if unknown_source {
             // TLC goes past the error, counting every initial state after it, only when the
             // pass built the value it applied to, so its totals are known only where Init

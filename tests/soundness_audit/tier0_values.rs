@@ -14,6 +14,7 @@
 
 use serde_json::json;
 
+use crate::harness::AUTO_COLD;
 use crate::support::{Expect, Tlc, assert_every_run, assert_tlc};
 
 #[test]
@@ -68,36 +69,36 @@ fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
 
 #[test]
 fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
-    // `0 \notin {1, TRUE}` is TLC's error (exit 75), as TLC compares 0 with 1 and then TRUE:
-    // tier 0 hands it to the compiled tier, which now raises it too, so the two agree
+    // `0 \notin {1, TRUE}` is TLC's error (exit 75), as TLC compares 0 with 1 and then TRUE,
+    // which tier 0 and the compiled tier both raise
     let v = assert_tlc("TypedSetTail", "interp", &Tlc::Evaluation);
-    assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
-    let v = assert_tlc("TypedSetTail", "auto", &Tlc::Evaluation);
-    assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    let v = assert_tlc("TypedSetTail", AUTO_COLD, &Tlc::Evaluation);
     assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
     // TLC's IsFiniteSet answers for the set enumeration {x, s} without sorting it, and so
     // does tier 0, which holds it unsorted: Inv fails on the initial state on both backends
     let init = [json!({ "x": 0, "s": "a" })];
-    for backend in ["interp", "auto"] {
+    for backend in ["interp", AUTO_COLD] {
         assert_tlc("FiniteUnsorted", backend, &Tlc::Violated("Inv", &init));
     }
-    // when the compiled tier produces a counterexample trace that disagrees with what tier 0
-    // met, the agreement stop drops the rejected trace and lasso trace too. Tier 0 lists the
-    // intersection TLC keeps lazy for IsFiniteSet and meets comparing "a" with 1, while the
-    // compiled tier reports the violation TLC reports (exit 12), so a cold check stops on
-    // the dispute
-    assert_tlc("FiniteDisagrees", "interp", &Tlc::Refused);
-    let v = assert_tlc("FiniteDisagrees", "auto", &Tlc::Stopped("runner"));
-    assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
-    assert!(v["violation"].is_null(), "{v}");
-    assert!(v["trace"].is_null(), "rejected trace leaked: {v}");
-    assert!(v["lasso_trace"].is_null(), "{v}");
+    // Tier 0 lists the intersection TLC keeps lazy for IsFiniteSet and meets comparing "a"
+    // with 1, an error TLC may raise later or not at all, while the compiled tier reports the
+    // violation TLC reports (exit 12): a cold check stops on the dispute, with no verdict,
+    // trace or lasso trace, rather than take the compiled tier's answer
+    for backend in ["interp", AUTO_COLD] {
+        let v = assert_tlc("FiniteDisagrees", backend, &Tlc::Stopped("runner"));
+        assert_eq!(v["error"]["reason"], "unsettled", "{backend}: {v}");
+        assert!(v["violation"].is_null(), "{backend}: {v}");
+        assert!(
+            v["trace"].is_null(),
+            "{backend}: rejected trace leaked: {v}"
+        );
+        assert!(v["lasso_trace"].is_null(), "{backend}: {v}");
+    }
     // ToString of a set TLC cannot list is TLC's error, which both tiers raise
-    let v = assert_tlc("TlcEvalUnlisted", "interp", &Tlc::Evaluation);
-    assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
-    let (code, v) = crate::support::check_fixture("TlcEvalUnlisted", "auto");
-    assert_eq!(code, Some(75), "{v}");
-    assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
+    for backend in ["interp", AUTO_COLD] {
+        assert_tlc("TlcEvalUnlisted", backend, &Tlc::Evaluation);
+    }
 }
 
 #[test]

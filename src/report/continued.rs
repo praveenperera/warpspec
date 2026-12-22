@@ -149,7 +149,10 @@ pub(super) fn json(
             .collect();
         out["invariants_before_stop"] = json!(names);
         if let Some(t) = totals {
-            let key = if matches!(output.path, Some((super::Path::Compiled(_), _))) {
+            let key = if matches!(
+                output.path.as_ref().map(|s| &s.path),
+                Some(super::Path::Compiled(_))
+            ) {
                 "compiled_bfs"
             } else {
                 "stopped_bfs"

@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::{AUTO_COLD, cpu_backend};
+use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, check, tlc, write_spec};
 
 /// TLC (2026.11.28) `-dump result` exits 75 on P's Assert at x = 0 and leaves a 0-byte
@@ -85,7 +85,7 @@ fn an_init_possible_error_stops_the_check() {
         "INIT Init\nNEXT Next\n_POSSIBLE P\n",
     );
     for b in BACKENDS.iter().copied().chain(["interp"]) {
-        let (code, v) = check(&tla, &cfg, cpu_backend(b), &[]);
+        let (code, v) = check(&tla, &cfg, b, &[]);
         if b != AUTO_COLD && b != "interp" && declined(code, &v, &json!([])) {
             continue;
         }
@@ -109,7 +109,7 @@ fn an_unwitnessed_possible_is_tlcs_violation() {
         "INIT Init\nNEXT Next\n_POSSIBLE P\n_POSSIBLE Q\n",
     );
     for b in BACKENDS.iter().copied().chain(["interp"]) {
-        let (code, v) = check(&tla, &cfg, cpu_backend(b), &[]);
+        let (code, v) = check(&tla, &cfg, b, &[]);
         if b != AUTO_COLD && b != "interp" && declined(code, &v, &json!([])) {
             continue;
         }
@@ -160,7 +160,7 @@ fn possible_prints_land_between_startup_and_the_alias() {
         .chain(alias)
         .collect();
     for b in BACKENDS.iter().copied().chain(["interp"]) {
-        let (code, v) = check(&tla, &cfg, cpu_backend(b), &[]);
+        let (code, v) = check(&tla, &cfg, b, &[]);
         if b != AUTO_COLD && b != "interp" && declined(code, &v, &json!(["\"post\""])) {
             continue;
         }
