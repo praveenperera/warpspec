@@ -533,6 +533,25 @@ impl Compiled {
             .collect()
     }
 
+    /// Each initial state Init lists, repeats and all, with the pair of fingerprints that keys it
+    pub fn keyed_initial_states(&self) -> Vec<(Vec<u64>, (u64, u64))> {
+        let m = self.lir();
+        with_runtime(m, |hosts| {
+            let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles the module");
+            m.meta
+                .init
+                .chunks_exact(m.meta.words as usize)
+                .map(|s| {
+                    let hi = jit
+                        .fingerprint_hi(s)
+                        .expect("a verdict module keys states twice");
+                    (s.to_vec(), (jit.fingerprint(s), hi))
+                })
+                .collect()
+        })
+        .0
+    }
+
     /// States reached, states that fail an invariant and successors that leave the encoding or
     /// raise an error, over every state the model reaches
     pub fn failures(&self) -> (usize, usize, u64) {

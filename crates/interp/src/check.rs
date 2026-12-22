@@ -3407,43 +3407,55 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
-/// The permutations of the SYMMETRY that `op` defines, each a map of model values; none
-/// for a set of fewer than two, which TLC warns "contains less than two elements" and checks
-/// without symmetry, though its one member may be a permutation other than the identity
-pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Vec<HashMap<Atom, Value>>> {
-    let set = m.eval(&op.body, &None, &Ctx::CONSTANT)?;
-    // TLC takes only a set it holds listed, of functions it holds built, and stops (exit 255)
-    // on a set such as `[S -> S]` and on records and tuples, whatever their graphs
+/// The functions a SYMMETRY lists. TLC checks Java classes before it compares the set's size with
+/// its written operands (`Tool.getSymmetryPerms`) and stops where one is wrong, so a set it would
+/// go on to ignore is refused too. It takes only a set enumeration of `FcnRcdValue`s, never a lazy
+/// set such as `[S -> S]`, nor a tuple or a record
+fn symmetry_members(m: &Machine<'_>, set: &Value) -> R<Items<Value>> {
     if set.runtime_class() != RuntimeClass::SetEnum {
         return Err(Fault::unsupported(
-            "a SYMMETRY that is not a listed set of functions, such as [S -> S]",
+            "a SYMMETRY that is not an enumerated set of functions",
         ));
     }
     let members = set.members(m.budget())?;
-    if members
-        .iter()
-        .any(|p| p.runtime_class() != RuntimeClass::FcnRcd)
-    {
+    let function = |p: &Value| p.runtime_class() == RuntimeClass::FcnRcd;
+    if !members.iter().all(function) {
         return Err(Fault::unsupported(
-            "a SYMMETRY whose members are not explicit functions, such as records or tuples",
+            "a SYMMETRY whose members are not functions",
         ));
     }
-    if members.len() < 2 {
-        // TLC sets such a set aside by the operands of its expression, and crashes sizing the
-        // group (exit 255) where there are none, as in `{}`
-        if op.operandless_body {
+    Ok(members)
+}
+
+/// The permutations of the SYMMETRY that `op` defines, each a map of model values; none for a set
+/// TLC warns "contains less than two elements" and checks without symmetry, though its members
+/// may be permutations other than the identity. That is one of no more members than `op` is
+/// written with operands, so a set whose members are listed one by one never reduces
+pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Vec<HashMap<Atom, Value>>> {
+    let set = m.eval(&op.body, &None, &Ctx::CONSTANT)?;
+    let members = symmetry_members(m, &set)?;
+    match op.written_operands {
+        // TLC crashes casting such a body to an operator application (exit 255)
+        None => {
+            return Err(Fault::unsupported(
+                "a SYMMETRY whose definition is not an operator application, such as a LET",
+            ));
+        }
+        Some(operands) if operands > 0 && members.len() <= operands => return Ok(Vec::new()),
+        // with no operand to set the set aside by, TLC crashes sizing the group (exit 255)
+        Some(_) if members.len() < 2 => {
             return Err(Fault::unsupported(
                 "a SYMMETRY of fewer than two functions written without operands, such as {}",
             ));
         }
-        return Ok(Vec::new());
+        Some(_) => {}
     }
     let mut out = Vec::new();
     for p in members.iter() {
         let mut map = HashMap::new();
         let graph = p
             .graph(m.budget())?
-            .ok_or_else(|| Fault::unsupported("a SYMMETRY whose members are not functions"))?;
+            .expect("a SYMMETRY member is a function");
         for (k, v) in graph.iter() {
             match (k, v) {
                 (Value::Model(a), Value::Model(_)) => {

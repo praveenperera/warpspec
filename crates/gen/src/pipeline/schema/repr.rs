@@ -342,7 +342,6 @@ pub(crate) fn repr_of(
     };
     match (sort, bounds) {
         (_, Bounds::Dynamic) => interned(),
-        _ if !input.permutations.is_empty() && sort.permuted_sequence() => interned(),
         (Sort::Bottom, _) => Ok((
             VarRepr::Enum {
                 values: Vec::new(),

@@ -453,7 +453,7 @@ mod tests {
         OpDef {
             name: name.into(),
             literal_body: false,
-            operandless_body: false,
+            written_operands: Some(0),
             params: Vec::new(),
             body: Expr::bool(true),
             constant: true,

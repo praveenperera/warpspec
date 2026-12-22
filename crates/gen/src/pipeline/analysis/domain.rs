@@ -11,7 +11,10 @@
 
 use std::rc::Rc;
 
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::{CanonValue, Node, Tree};
+
+use crate::pipeline::symmetry::Group;
+use crate::pipeline::types::DeclineReason;
 
 /// TLC's least integer
 pub(crate) const INT_MIN: i64 = i32::MIN as i64;
@@ -297,6 +300,82 @@ impl Cover {
             },
             (_, j) => j,
         })
+    }
+
+    /// The least cover holding every image under `group` of each value this one holds, with
+    /// exact values past [`EXACT_LIMIT`] generalized
+    pub fn closed(&self, group: &Group, tree: &Tree) -> Result<Cover, DeclineReason> {
+        let elem = |e: &Option<Box<Cover>>| {
+            e.as_ref()
+                .map(|e| e.closed(group, tree).map(Box::new))
+                .transpose()
+        };
+        Ok(match self {
+            Cover::Exact(vs) => {
+                let all = group.close(vs.clone(), EXACT_LIMIT, tree)?;
+                if all.len() <= EXACT_LIMIT {
+                    Cover::Exact(all)
+                } else {
+                    // the shape holds exact values only below it, so this descends
+                    generalize(&all)
+                        .map_err(|l| DeclineReason::UnsupportedFeature {
+                            why: format!("the values a SYMMETRY permutes: {}", l.0),
+                        })?
+                        .closed(group, tree)?
+                }
+            }
+            // a permutation moves no integer
+            Cover::Int(iv) => Cover::Int(*iv),
+            Cover::Seq { len, elem: e } => Cover::Seq {
+                len: *len,
+                elem: elem(e)?,
+            },
+            Cover::Set { card, elem: e } => Cover::Set {
+                card: *card,
+                elem: elem(e)?,
+            },
+        })
+    }
+
+    /// Whether some member of `group` gives a value of the cover another value
+    pub fn moved(&self, group: &Group, tree: &Tree) -> Result<bool, DeclineReason> {
+        match self {
+            Cover::Exact(vs) => {
+                for v in vs {
+                    if group.moves(v, tree)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Cover::Int(_) => Ok(false),
+            Cover::Seq { elem, .. } | Cover::Set { elem, .. } => match elem {
+                Some(e) => e.moved(group, tree),
+                None => Ok(false),
+            },
+        }
+    }
+
+    /// Whether TLC orders every two images of each value of the cover against each other
+    pub fn ordered(&self, group: &Group, tree: &Tree) -> Result<bool, DeclineReason> {
+        match self {
+            Cover::Exact(vs) => group.orders(vs, tree),
+            Cover::Int(_) => Ok(true),
+            // two images of a sequence compare position by position
+            Cover::Seq { elem, .. } => match elem {
+                Some(e) => e.ordered(group, tree),
+                None => Ok(true),
+            },
+            // and of a set, any member with any other
+            Cover::Set { elem, .. } => match elem.as_deref() {
+                Some(Cover::Exact(vs)) => Ok(vs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, x)| vs[..i].iter().all(|y| tree.cmp(x, y).is_ok()))),
+                Some(Cover::Int(_)) | None => Ok(true),
+                Some(Cover::Seq { .. } | Cover::Set { .. }) => Ok(false),
+            },
+        }
     }
 
     /// The cover with every exact part generalized to its shape, for a pre-state product too

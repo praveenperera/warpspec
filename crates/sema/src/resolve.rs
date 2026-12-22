@@ -11,7 +11,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use warpspec_syntax::lower::{Ast, Bound, Def, Name, PathEl as LPathEl, QualifiedName, SiteId};
+use warpspec_syntax::lower::{
+    Ast, Bound, Def, InstanceRole, Name, PathEl as LPathEl, QualifiedName, SiteId,
+};
 
 use crate::binding::{Meaning, TableId};
 use crate::hir::{
@@ -1499,16 +1501,42 @@ pub fn unqualified(name: &str) -> &str {
     QualifiedName::parse(name).terminal()
 }
 
-/// Whether `body` applies its outer operator to no operands as SANY reads it: a name alone, a
-/// literal, or `{}`. A cfg value replaces a whole application, so only the source tells `P(1)`
-/// from `P` after resolution
-pub fn written_without_operands(body: &Ast) -> bool {
-    match body {
-        Ast::Ident(_) | Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) => true,
-        Ast::Apply(_, args) | Ast::Intrinsic(_, args) | Ast::SetEnum(args) => args.is_empty(),
-        Ast::Label(e) => written_without_operands(e),
-        _ => false,
+/// How many operands SANY gives the outer operator the definition `d` is written with, or none
+/// where its body is no operator application: a LET, a labeled expression, or a body an INSTANCE
+/// substitutes in. TLC sizes a SYMMETRY by these (`Tool.getSymmetryPerms`), casting the body to an
+/// application. A cfg value replaces a whole application, so only the source tells `P(1)` from
+/// `P` after resolution
+pub fn written_operands(d: &Def) -> Option<usize> {
+    if d.instance == InstanceRole::SubstitutedCopy {
+        return None;
     }
+    Some(match &d.body {
+        Ast::Let(..) | Ast::LetInstance(..) | Ast::Label(_) | Ast::Lambda(..) => return None,
+        Ast::Num(_) | Ast::Str(_) => return None,
+        Ast::Ident(_) | Ast::Bool(_) | Ast::At => 0,
+        Ast::Apply(_, xs)
+        | Ast::Intrinsic(_, xs)
+        | Ast::SetEnum(xs)
+        | Ast::Tuple(xs)
+        | Ast::Product(xs)
+        | Ast::And(xs)
+        | Ast::Or(xs)
+        | Ast::Temporal(_, xs, _) => xs.len(),
+        Ast::Record(fields) | Ast::RecordSet(fields) => fields.len(),
+        Ast::Prime(_) | Ast::Unchanged(_) | Ast::Not(_) | Ast::Neg(_) | Ast::Prefix(..) => 1,
+        // a bound is no operand of the constructor or quantifier it binds for
+        Ast::Quant(..)
+        | Ast::Choose(..)
+        | Ast::SetFilter(..)
+        | Ast::SetMap(..)
+        | Ast::FuncCons(..) => 1,
+        // an application's operands are the function and its argument, a field's the record
+        // and the name
+        Ast::Bin(..) | Ast::FuncSet(..) | Ast::App(..) | Ast::Field(..) | Ast::BoxAction(..) => 2,
+        Ast::If(..) => 3,
+        Ast::Case(arms, other) => arms.len() + usize::from(other.is_some()),
+        Ast::Except(_, updates) => 1 + updates.len(),
+    })
 }
 
 /// For each of a definition's parameters, of the arities `params`, whether evaluating its
@@ -1679,16 +1707,35 @@ mod tests {
     fn written_operands_are_those_of_the_outer_operator() {
         let m = parse_module(
             "M",
-            "---- MODULE M ----\nP(v) == {}\nQ == {}\nA == P(1)\nB == Q\nC == {}\nD == {1}\nE == Q \\cup Q\n====\n",
+            "---- MODULE M ----\nEXTENDS Integers\nP(v) == {}\nQ == {}\nA == P(1)\nB == Q\nC == {1, 2}\n\
+             D == Q \\cup Q\nE == IF TRUE THEN Q ELSE Q\nF == CASE TRUE -> Q [] OTHER -> Q\n\
+             G == {v \\in Q : TRUE}\nH == {v + w : v \\in Q, w \\in Q}\nI == [f |-> Q].f\n\
+             J == LET z == 1 IN P(z)\nK == l :: Q\n====\n",
         )
         .expect("a module");
-        let bare: Vec<_> = m
+        let written: Vec<_> = m
             .defs
             .iter()
-            .filter(|d| super::written_without_operands(&d.body))
-            .map(|d| d.name.as_str())
+            .map(|d| (d.name.as_str(), super::written_operands(d)))
             .collect();
-        assert_eq!(bare, ["P", "Q", "B", "C"]);
+        assert_eq!(
+            written,
+            [
+                ("P", Some(0)),
+                ("Q", Some(0)),
+                ("A", Some(1)),
+                ("B", Some(0)),
+                ("C", Some(2)),
+                ("D", Some(2)),
+                ("E", Some(3)),
+                ("F", Some(2)),
+                ("G", Some(1)),
+                ("H", Some(1)),
+                ("I", Some(2)),
+                ("J", None),
+                ("K", None),
+            ]
+        );
     }
 
     /// Every occurrence of `name` in `a`

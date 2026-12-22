@@ -976,9 +976,10 @@ pub struct OpDef {
     pub name: String,
     /// TLC resolves this definition to a literal when passed as an operator
     pub literal_body: bool,
-    /// Whether the body as written applies its outer operator to no operands, whatever a cfg
-    /// value leaves of the resolved expression. TLC reads the operands of a SYMMETRY there
-    pub operandless_body: bool,
+    /// How many operands the outer operator of the body has as written, whatever a cfg value
+    /// leaves of the resolved expression, or none where the body is no operator application
+    /// ([`crate::resolve::written_operands`]). TLC sizes a SYMMETRY by them
+    pub written_operands: Option<usize>,
     /// The arity of each parameter, 0 for a value
     pub params: Vec<u32>,
     pub body: Expr,
@@ -1030,6 +1031,11 @@ impl Ops {
     /// The operator `id`, to change while the program is built
     pub fn get_mut(&mut self, id: OpId) -> Option<&mut OpDef> {
         self.0.get_mut(id.index())
+    }
+
+    /// Every operator, in table order
+    pub fn as_slice(&self) -> &[OpDef] {
+        &self.0
     }
 
     /// The number of operators
@@ -1106,7 +1112,7 @@ mod tests {
         let def = |name: &str| OpDef {
             name: name.into(),
             literal_body: false,
-            operandless_body: false,
+            written_operands: Some(0),
             params: vec![],
             body: Expr::bool(false),
             constant: true,
