@@ -2908,6 +2908,55 @@ fn zero_state_success_keeps_startup_prints_and_closing_frames() {
 }
 
 #[test]
+fn a_walk_without_variables_is_no_pass_but_a_search_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("M");
+    fs::write(
+        spec.with_extension("tla"),
+        "---- MODULE M ----\nEXTENDS TLC\nASSUME PrintT(\"A\")\nT == TRUE\n====",
+    )
+    .unwrap();
+    let arg = spec.to_str().unwrap();
+    for cfg in ["", "INVARIANT T", "PROPERTY T"] {
+        fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        for backend in ["auto", "interp"] {
+            for tool in [&[][..], &["-tool"]] {
+                let launch = |mode: &[&str]| {
+                    let out = command()
+                        .env("WARPSPEC_CPU_BACKEND", backend)
+                        .arg("tlc")
+                        .args(tool)
+                        .args(mode)
+                        .arg(arg)
+                        .output()
+                        .unwrap();
+                    let text = String::from_utf8(out.stdout).unwrap();
+                    let what = format!("{cfg} {backend} {tool:?} {mode:?}: {text}");
+                    assert_eq!(text.lines().filter(|l| *l == "\"A\"").count(), 1, "{what}");
+                    (out.status.code(), text, what)
+                };
+                // TLC exits 255: "There is no state satisfying the initial state predicate."
+                for mode in ["-simulate", "-generate"] {
+                    let (code, text, what) = launch(&[mode, "num=1"]);
+                    assert_eq!(code, Some(1), "{what}");
+                    for pass in ["Model checking completed", "No error", "states generated"] {
+                        assert!(!text.contains(pass), "{what}");
+                    }
+                }
+                for mode in [&[][..], &["-dfid", "3"]] {
+                    let (code, text, what) = launch(mode);
+                    assert_eq!(code, Some(0), "{what}");
+                    assert!(
+                        text.contains("0 states generated, 0 distinct states found"),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn cfg_prints_run_at_startup_and_at_each_direct_use() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("PrintBody");

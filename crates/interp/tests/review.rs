@@ -4257,7 +4257,9 @@ fn ordered_startup_validates_symmetry_before_assumptions() {
     let opts = Options::default();
     assert_eq!(
         run_text("singleton", m, cfg, &opts).unwrap_err(),
-        Stop::Unsupported("a SYMMETRY whose members are not functions".into())
+        Stop::Unsupported(
+            "a SYMMETRY whose members are not explicit functions, such as records or tuples".into()
+        )
     );
     let r = run_text("twice", &m.replace("{1}", "Print(\"sym\", {})"), cfg, &opts).unwrap();
     assert_eq!(
@@ -4478,6 +4480,7 @@ fn singleton_symmetry_requires_a_function_but_no_model_value_permutation() {
 EXTENDS TLC
 CONSTANTS a, b, Proc
 VARIABLE x
+Single == Permutations({{a}})
 Sy == {sy}
 Init == x \in {{1,2}}
 Next == UNCHANGED x
@@ -4493,15 +4496,33 @@ Prop == []<>(x \in {{1,2}})
         r#"Permutations({"p"})"#,
         r"{[i \in {a} |-> 1]}",
         r"{[i \in {a} |-> b]}",
-        "{[a |-> 1]}",
-        "{[a |-> b]}",
+        // TLC sets aside an empty set whose expression has operands
+        r"{f \in Permutations(Proc) : FALSE}",
     ] {
         for prop in ["", "PROPERTY Prop"] {
             assert_eq!(counts(run(sy, prop)), (2, 4), "{sy} {prop}");
         }
     }
-    for sy in ["{3}", "Permutations({1,2})"] {
-        assert!(matches!(run(sy, ""), Err(Stop::Unsupported(_))), "{sy}");
+    // TLC exits 255 on each, though most have fewer than two members
+    for sy in [
+        "{3}",
+        "Permutations({1,2})",
+        "{}",
+        "Single",
+        "{[a |-> 1]}",
+        "{[a |-> b]}",
+        "{[a |-> 1], [a |-> 2]}",
+        "{<<1>>}",
+        r"{[i \in SUBSET {a} |-> 1]}",
+        "[{a} -> {a}]",
+        r"{f \in [{a} -> {a}] : TRUE}",
+    ] {
+        let stop = run(sy, "").expect_err(sy);
+        let stop = match stop {
+            Stop::Startup { stop, .. } => *stop,
+            stop => stop,
+        };
+        assert!(matches!(stop, Stop::Unsupported(_)), "{sy}: {stop:?}");
     }
 }
 

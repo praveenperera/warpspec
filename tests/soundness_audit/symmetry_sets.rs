@@ -45,3 +45,11 @@ fn a_symmetry_member_that_is_not_a_permutation_is_refused() {
         }
     }
 }
+
+#[test]
+fn a_symmetry_set_tlc_rejects_is_no_pass_though_it_would_reduce_nothing() {
+    // TLC exits 255 on both: a record is no function record, and `{}` crashes sizing the group
+    for name in ["SymRecordMember", "SymEmptySet"] {
+        assert_every_run(name, &[], &Expect::everywhere(Tlc::Refused));
+    }
+}

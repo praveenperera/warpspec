@@ -182,10 +182,11 @@ pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begu
         });
     }
     let Some(init) = init.filter(|_| !prog.hir.vars.is_empty()) else {
-        return Ok(Begun::Settled {
-            verdict: Verdict::Passed,
-            under_symmetry: None,
-        });
+        // the exhaustive search passes with zero states, but TLC's simulator stops here (exit 255)
+        return Err(Stop::Unsupported(
+            "a spec with no variables has no initial state, so a random walk has no behavior"
+                .into(),
+        ));
     };
     let exec = crate::uses::ExecutionPlan::new(prog, &props);
     Ok(Begun::Searching(Box::new(Started {
