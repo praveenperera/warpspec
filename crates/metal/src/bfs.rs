@@ -969,7 +969,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     }
 
     #[test]
-    fn depth_limit_stops_indirect_dispatch_without_wrapping() {
+    fn metal_depth_limit_stops_indirect_dispatch_without_wrapping() {
         let gpu = Gpu::new().unwrap();
         let lib = gpu.compile(&stepper().source()).unwrap();
         let step = gpu.kernel(&lib, "ws_step").unwrap();
