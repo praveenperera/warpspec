@@ -1,4 +1,4 @@
-//! Random-walk simulation on Apple silicon (`--simulate`): thin Metal `SimDevice` adapter
+//! Random-walk simulation on Apple silicon (`--simulate`, `--generate`): thin Metal `SimDevice` adapter
 //! delegating the chunk loop, adaptive synchronization, and walk reduction to
 //! `warpspec-gpu::sim`.
 
@@ -6,55 +6,27 @@ use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
+use warpspec_gpu::SearchError;
 use warpspec_gpu::abi::WALK_RUNNING;
-use warpspec_gpu::mix;
 use warpspec_gpu::sim::{
-    SEG, SimDevice, SimOptions, StepResult, Walk as SharedWalk, next_per_sync, run as run_sim,
-    walkable,
+    SEG, SimDevice, StepResult, Walker, next_per_sync, run as run_sim, walkable,
 };
 use warpspec_lir::meta::ViewMode;
 
 pub use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
-pub use warpspec_gpu::sim::{CHUNK, Failed, Totals};
+pub use warpspec_gpu::sim::{
+    CHUNK, Failed, SimOptions as Options, SimOutcome as Outcome, Totals, Walk,
+};
 
-use crate::Model;
-use crate::bfs::bytes_of;
+use crate::bfs::{bytes_of, search_error};
 use crate::runtime::{ArchiveUse, Arg, Batch, Buffer, Gpu, Kernel};
-
-/// What to walk
-#[derive(Clone, Copy, Debug)]
-pub struct Options {
-    pub traces: u64,
-    /// The most steps a behavior takes after its initial state
-    pub depth: u64,
-    pub seed: u64,
-    /// Whether a state with no successor the CONSTRAINT keeps fails the behavior
-    pub deadlock: bool,
-    /// Behaviors walked at once
-    pub chunk: u64,
-    /// Threads per threadgroup
-    pub group: NonZeroUsize,
-}
-
-/// A finished run
-#[derive(Clone, Debug)]
-pub struct Outcome {
-    pub totals: Totals,
-    pub failed: Option<Failed>,
-    pub device: String,
-    /// The walks, from the first dispatch to the last chunk's sums
-    pub seconds: f64,
-    /// GPU time over every command buffer
-    pub gpu_s: f64,
-    pub chunks: u64,
-    pub command_buffers: u64,
-}
+use crate::{Model, StepRule};
 
 /// msl/sim.metal's `SimArgs`
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SimArgs {
-    seed_mix: u64,
+    seed: u64,
     base: u64,
     n: u64,
     depth: u64,
@@ -68,8 +40,10 @@ struct SimArgs {
 /// msl/sim.metal's `Walk`
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Walk {
+struct Row {
     pub rng: u64,
+    /// The generator `--generate` draws its retries from
+    pub retries: u64,
     pub generated: u64,
     pub steps: u64,
     pub status: u32,
@@ -78,10 +52,11 @@ pub struct Walk {
     pub pad: u32,
 }
 
-impl From<Walk> for SharedWalk {
-    fn from(w: Walk) -> Self {
+impl From<Row> for Walk {
+    fn from(w: Row) -> Self {
         Self {
             rng: w.rng,
+            retries: w.retries,
             generated: w.generated,
             steps: w.steps,
             status: w.status,
@@ -151,7 +126,7 @@ impl SimDevice for MetalSim<'_> {
             walks: self
                 .sim
                 .gpu
-                .buffer(usize::try_from(chunk)? * size_of::<Walk>(), "the walks")?,
+                .buffer(usize::try_from(chunk)? * size_of::<Row>(), "the walks")?,
             stop: self.sim.gpu.buffer(4, "the lowest failing walk")?,
             alive: self
                 .sim
@@ -159,7 +134,7 @@ impl SimDevice for MetalSim<'_> {
                 .buffer(max_per_sync as usize * 4, "running walks")?,
             pending: None,
             args: SimArgs {
-                seed_mix: 0,
+                seed: 0,
                 base: 0,
                 n: 0,
                 depth: 0,
@@ -175,7 +150,7 @@ impl SimDevice for MetalSim<'_> {
     fn start_chunk(
         &self,
         state: &mut MetalSimState,
-        seed_mix: u64,
+        seed: u64,
         base: u64,
         n: u64,
         depth: u64,
@@ -183,7 +158,7 @@ impl SimDevice for MetalSim<'_> {
         deadlock: bool,
     ) -> Result<()> {
         state.args = SimArgs {
-            seed_mix,
+            seed,
             base,
             n,
             depth,
@@ -262,7 +237,7 @@ impl SimDevice for MetalSim<'_> {
         // SAFETY: nothing is queued; reduce directly over unified memory without copying.
         let (rows, low) = unsafe {
             (
-                state.walks.slice::<Walk>(n as usize),
+                state.walks.slice::<Row>(n as usize),
                 state.stop.slice::<u32>(1)[0],
             )
         };
@@ -271,7 +246,7 @@ impl SimDevice for MetalSim<'_> {
             base,
             n,
             low_opt,
-            |i| SharedWalk::from(rows[i]),
+            |i| Walk::from(rows[i]),
             totals,
             |m| eyre!("{m}"),
         )
@@ -279,15 +254,16 @@ impl SimDevice for MetalSim<'_> {
 }
 
 impl Simulator {
-    /// Compiles `model` with the simulation kernels
-    pub fn new(model: &Model) -> Result<Self> {
+    /// Compiles `model` with the simulation kernels, which take steps by `rule`
+    pub fn new(model: &Model, rule: StepRule) -> Result<Self> {
         let meta = model.meta();
         warpspec_gpu::checks_pruned(meta).map_err(|e| eyre!("{e}"))?;
         meta.refuse_under_view(ViewMode::Simulate)
             .map_err(|why| eyre!(why))?;
         let gpu = Gpu::new()?;
         let t = Instant::now();
-        let lib = gpu.compile_cached(&model.sim_source(), model.pipeline_cache())?;
+        let source = model.sim_source(rule).map_err(|b| eyre!("{b}"))?;
+        let lib = gpu.compile_cached(&source, model.pipeline_cache())?;
         let start = gpu.kernel(&lib, "ws_sim_start")?;
         let walk = gpu.kernel(&lib, "ws_sim_walk")?;
         let replay = gpu.kernel(&lib, "ws_sim_replay")?;
@@ -314,6 +290,11 @@ impl Simulator {
         })
     }
 
+    /// `new`, its failure typed as the device boundary settles it
+    pub fn open(model: &Model, rule: StepRule) -> Result<Self, SearchError> {
+        Self::new(model, rule).map_err(search_error)
+    }
+
     /// The GPU's name
     pub fn device(&self) -> String {
         self.gpu.name()
@@ -321,7 +302,7 @@ impl Simulator {
 
     fn args(&self, o: &Options, base: u64, n: u64) -> SimArgs {
         SimArgs {
-            seed_mix: mix(o.seed),
+            seed: o.seed,
             base,
             n,
             depth: o.depth,
@@ -338,7 +319,7 @@ impl Simulator {
         let n = usize::try_from(self.n_init)?;
         let codes = self.gpu.buffer(n * 4, "Init's invariant codes")?;
         let args = SimArgs {
-            seed_mix: 0,
+            seed: 0,
             base: 0,
             n: 0,
             depth: 0,
@@ -369,28 +350,10 @@ impl Simulator {
     /// Walks the behaviors `o` asks for: the totals of every behavior before the first that
     /// failed, and that failure
     pub fn run(&self, o: &Options) -> Result<Outcome> {
-        let group = o
-            .group
+        let group = crate::DEFAULT_GROUP
             .min(self.start.max_threads())
             .min(self.walk.max_threads());
-        let adapter = MetalSim { sim: self, group };
-        let sim_opts = SimOptions {
-            traces: o.traces,
-            depth: o.depth,
-            seed: o.seed,
-            deadlock: o.deadlock,
-            chunk: o.chunk,
-        };
-        let out = run_sim(&adapter, &sim_opts, 0.0)?;
-        Ok(Outcome {
-            totals: out.totals,
-            failed: out.failed,
-            device: out.device,
-            seconds: out.seconds,
-            gpu_s: out.gpu_s,
-            chunks: out.chunks,
-            command_buffers: out.command_buffers,
-        })
+        run_sim(&MetalSim { sim: self, group }, o, self.compile_s)
     }
 
     /// Walks behavior `id` alone for at most `depth` steps: its states from the initial one to
@@ -408,7 +371,7 @@ impl Simulator {
         let cur = self
             .gpu
             .buffer(crate::bfs::state_bytes(1, w)?, "the replayed state")?;
-        let rec = self.gpu.buffer(size_of::<Walk>(), "the replayed walk")?;
+        let rec = self.gpu.buffer(size_of::<Row>(), "the replayed walk")?;
         let args = SimArgs {
             depth,
             ..self.args(o, id, 1)
@@ -451,7 +414,7 @@ impl Simulator {
             let done = b.finish()?;
             sent += u64::from(count);
             // SAFETY: the command buffer finished
-            let walk = unsafe { rec.slice::<Walk>(1)[0] };
+            let walk = unsafe { rec.slice::<Row>(1)[0] };
             if walk.status != WALK_RUNNING {
                 break walk;
             }
@@ -463,6 +426,30 @@ impl Simulator {
         let states = (walk.steps + 1) as usize;
         // SAFETY: the dispatches finished, and wrote the states the walk reached
         let words = unsafe { path.slice::<u64>(states * w) };
-        Ok((words.chunks(w).map(<[u64]>::to_vec).collect(), walk))
+        Ok((words.chunks(w).map(<[u64]>::to_vec).collect(), walk.into()))
+    }
+}
+
+/// The kernels as the host settles them, their failures typed as the search's are
+impl Walker for Simulator {
+    fn device_name(&self) -> String {
+        self.device()
+    }
+
+    fn init_codes(&mut self) -> Result<Vec<u32>, SearchError> {
+        Self::init_codes(self).map_err(search_error)
+    }
+
+    fn walk(&mut self, o: &Options) -> Result<Outcome, SearchError> {
+        self.run(o).map_err(search_error)
+    }
+
+    fn replay(
+        &mut self,
+        o: &Options,
+        id: u64,
+        depth: u64,
+    ) -> Result<(Vec<Vec<u64>>, Walk), SearchError> {
+        Self::replay(self, o, id, depth).map_err(search_error)
     }
 }

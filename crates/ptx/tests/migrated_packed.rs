@@ -3,6 +3,7 @@
 #[path = "support/packed.rs"]
 mod packed;
 
+use warpspec_abi::walk::StepRule;
 use warpspec_lir::GpuModule;
 use warpspec_ptx::{Target, emit, emit_simulation};
 
@@ -15,7 +16,7 @@ fn packed_walk_emits_search_and_simulation_kernels() {
     let gpu = GpuModule::try_from(m).unwrap();
     let target = Target::new(89).unwrap();
     let search = emit(&gpu, target).unwrap();
-    let simulation = emit_simulation(&gpu, target).unwrap();
+    let simulation = emit_simulation(&gpu, StepRule::Successor, target).unwrap();
     assert!(search.contains(".target sm_89\n"));
     for entry in [
         "ws_seed",

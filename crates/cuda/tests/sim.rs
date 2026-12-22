@@ -1,6 +1,6 @@
 //! `--simulate` on an NVIDIA GPU: NVRTC compiles cu/sim.cuh around the generator's CUDA
 //! lowering of checked-in models, and its walks must be the CPU's from the same seed, so their
-//! counts are host/src/simulate.rs `seeded_counts_are_fixed`'s, whatever the chunk size.
+//! counts are those `warpspec check --simulate` gives on the CPU, whatever the chunk size.
 //! Skipped with a note where no NVRTC is installed or no device runs the kernels;
 //! lir/tests/cuda_host.rs checks the same walks built for the host everywhere
 
@@ -10,7 +10,7 @@ use warpspec_cuda::compile::{compile_program, options};
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
 use warpspec_cuda::search::SearchError;
 use warpspec_cuda::sim::{CHUNK, ERR_DEADLOCK, ERR_INVARIANT, Options, Simulator};
-use warpspec_cuda::{Model, Program};
+use warpspec_cuda::{Model, Program, StepRule};
 use warpspec_lir::Dialect;
 
 fn nvrtc() -> Option<Nvrtc> {
@@ -72,15 +72,10 @@ fn lowered(name: &str) -> Model {
             &root.join("crates/gen/fixtures/examples/DieHard.tla"),
             &root.join("crates/gen/fixtures/examples/DieHard.cfg"),
         ),
-        "ewd998_n3" => compile_file(
+        "trace_widedead" => compile_file(
             name,
-            &root.join("specs/ewd998/EWD998.tla"),
-            &root.join("specs/ewd998/EWD998_N3_safety.cfg"),
-        ),
-        "trace_deadlock" => compile_file(
-            name,
-            &root.join("specs/regress/TraceDeadlock.tla"),
-            &root.join("specs/regress/TraceDeadlock.cfg"),
+            &root.join("specs/regress/WideThenDead.tla"),
+            &root.join("specs/regress/WideThenDead.cfg"),
         ),
         _ => panic!("unknown simulation model: {name}"),
     }
@@ -98,31 +93,39 @@ fn nvrtc_compiles_the_simulation_program() {
     let Some(nvrtc) = nvrtc() else { return };
     let model = lowered("trace_diehard");
     let arch = target(&nvrtc).replace("sm_", "compute_");
-    let out = nvrtc
-        .compile(
-            &model.program_source(Program::Simulate).unwrap(),
-            "diehard.cu",
-            &options(&arch),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-    let ptx = out.ptx.expect("PTX for a virtual target");
-    for k in [
-        "ws_sim_start",
-        "ws_sim_walk",
-        "ws_sim_replay",
-        "ws_sim_init",
-    ] {
-        assert!(ptx.contains(&format!(".entry {k}(")), "{k}");
+    for rule in [by_action(&model), StepRule::Successor] {
+        let out = nvrtc
+            .compile(
+                &model.program_source(Program::Simulate(rule)).unwrap(),
+                "diehard.cu",
+                &options(&arch),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        let ptx = out.ptx.expect("PTX for a virtual target");
+        for k in [
+            "ws_sim_start",
+            "ws_sim_walk",
+            "ws_sim_replay",
+            "ws_sim_init",
+        ] {
+            assert!(ptx.contains(&format!(".entry {k}(")), "{k}");
+        }
+    }
+    // a rule its tables have no room for is refused before any compile
+    let none = StepRule::Action { actions: 0 };
+    assert!(model.program_source(Program::Simulate(none)).is_err());
+}
+
+/// The rule `--simulate` steps the model by
+fn by_action(model: &Model) -> StepRule {
+    let actions = model.meta().tlc_action_ids.iter().max();
+    StepRule::Action {
+        actions: actions.map_or(1, |a| a + 1),
     }
 }
 
-/// The model's simulation kernels on device 0, or None with a note when there is none
-fn simulator(nvrtc: &Nvrtc, name: &str) -> Option<(Model, Simulator)> {
-    simulator_of(nvrtc, lowered(name))
-}
-
 /// `model`'s simulation kernels on device 0, or None with a note when there is none
-fn simulator_of(nvrtc: &Nvrtc, model: Model) -> Option<(Model, Simulator)> {
+fn simulator_of(nvrtc: &Nvrtc, model: &Model, rule: StepRule) -> Option<Simulator> {
     let arch = match warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0)) {
         Ok(dev) => dev.arch(),
         Err(e) => {
@@ -130,10 +133,10 @@ fn simulator_of(nvrtc: &Nvrtc, model: Model) -> Option<(Model, Simulator)> {
             return None;
         }
     };
-    let kernels = compile_program(nvrtc, &model, Program::Simulate, &arch, None)
+    let kernels = compile_program(nvrtc, model, Program::Simulate(rule), &arch, None)
         .unwrap_or_else(|e| panic!("{e}"));
     match Simulator::open(&kernels, 0) {
-        Ok(s) => Some((model, s)),
+        Ok(s) => Some(s),
         Err(SearchError::Device(e)) => {
             eprintln!("skipped: {e}");
             None
@@ -144,6 +147,7 @@ fn simulator_of(nvrtc: &Nvrtc, model: Model) -> Option<(Model, Simulator)> {
 
 fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
     Options {
+        first: 0,
         traces,
         depth,
         seed,
@@ -155,40 +159,59 @@ fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
 #[test]
 fn walks_the_cpu_s_behaviors_on_the_gpu() {
     let Some(nvrtc) = nvrtc() else { return };
-    let Some((model, sim)) = simulator(&nvrtc, "trace_diehard") else {
-        return;
-    };
-    let o = opts(&model, 2000, 30, 7);
-    let out = sim.run(&o).expect("the walks run");
-    let failed = out.failed.expect("the jugs reach 4 gallons");
-    assert_eq!((failed.id, failed.err), (141, ERR_INVARIANT));
-    assert_eq!(out.totals.completed, 141);
-    assert_eq!(out.totals.generated + model.meta().init_generated, 25537);
-    for chunk in [7, 64, 141, 142] {
-        let again = sim.run(&Options { chunk, ..o }).expect("the walks run");
+    let model = lowered("trace_diehard");
+    // the lowest failing behavior and the states the CPU counts up to it
+    for (rule, behavior, states) in [
+        (by_action(&model), 265, 7976),
+        (StepRule::Successor, 230, 6909),
+    ] {
+        let Some(sim) = simulator_of(&nvrtc, &model, rule) else {
+            return;
+        };
+        let o = opts(&model, 2000, 30, 7);
+        let out = sim.run(&o).expect("the walks run");
+        let failed = out.failed.expect("the jugs reach 4 gallons");
+        assert_eq!((failed.id, failed.err), (behavior, ERR_INVARIANT));
+        assert_eq!(out.totals.completed, behavior);
         assert_eq!(
-            (again.totals, again.failed),
-            (out.totals, out.failed),
-            "chunk {chunk}"
+            out.totals.generated + model.meta().init_generated,
+            states,
+            "{rule:?}"
         );
+        for chunk in [7, 64, behavior, behavior + 1] {
+            let again = sim.run(&Options { chunk, ..o }).expect("the walks run");
+            assert_eq!(
+                (again.totals, again.failed),
+                (out.totals, out.failed),
+                "chunk {chunk}"
+            );
+        }
+        // the failing behavior alone, as --replay selects it
+        let alone = Options {
+            first: behavior,
+            traces: 1,
+            ..o
+        };
+        assert_eq!(sim.run(&alone).unwrap().failed, out.failed);
+        let (path, walk) = sim.replay(&o, failed.id, failed.steps + 1).unwrap();
+        assert_eq!((walk.steps, walk.code), (failed.steps, failed.code));
+        assert_eq!(path.len() as u64, failed.steps + 1);
+
+        let safe = sim.run(&opts(&model, 200, 30, 7)).unwrap();
+        assert_eq!(safe.failed, None);
+        assert_eq!(
+            (
+                safe.totals.completed,
+                safe.totals.steps,
+                safe.totals.max_depth
+            ),
+            (200, 6000, 30)
+        );
+        assert_eq!(safe.totals.generated, 6000);
     }
-    let (states, walk) = sim.replay(&o, failed.id, failed.steps + 1).unwrap();
-    assert_eq!((walk.steps, walk.code), (failed.steps, failed.code));
-    // the walk's states, and the CPU's trace adds the successor that failed
-    assert_eq!(states.len() + 1, 27);
 
-    let Some((model, sim)) = simulator(&nvrtc, "ewd998_n3") else {
-        return;
-    };
-    let out = sim.run(&opts(&model, 500, 100, 1)).unwrap();
-    assert_eq!(out.failed, None);
-    assert_eq!(out.totals.generated + model.meta().init_generated, 146148);
-    assert_eq!(
-        (out.totals.completed, out.totals.steps, out.totals.max_depth),
-        (500, 23548, 100)
-    );
-
-    let Some((model, sim)) = simulator(&nvrtc, "trace_deadlock") else {
+    let model = lowered("trace_widedead");
+    let Some(sim) = simulator_of(&nvrtc, &model, by_action(&model)) else {
         return;
     };
     let out = sim.run(&opts(&model, 50, 100, 1)).unwrap();
@@ -209,7 +232,7 @@ fn no_initial_state_walks_nothing() {
         .expect("CUDA lower")
         .into_runnable();
     let model = Model::from_runnable(&runnable).expect("sealed model");
-    let Some((model, sim)) = simulator_of(&nvrtc, model) else {
+    let Some(sim) = simulator_of(&nvrtc, &model, StepRule::Successor) else {
         return;
     };
     let o = opts(&model, 10, 5, 1);

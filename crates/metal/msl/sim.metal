@@ -1,23 +1,32 @@
-// The simulation kernels (`--simulate`), compiled after the prelude and the model. The model
-// provides what bfs.metal reads (`successors`, `invariants_hold`); fingerprints go unused, as
-// a walk keeps no visited set
+// The simulation kernels (`--simulate`, `--generate`), compiled after the prelude, the model
+// and the step rule. The model provides `traced_ordered`, the ordered walk that hands every
+// enabled build of a state over in generation order, and `invariants_hold`; the step rule
+// provides WS_SIM_GENERATE, WS_SIM_ACTIONS, WS_SIM_RETRIES and each slot's TLC action,
+// WS_SIM_ACTION. Fingerprints go unused, as a walk keeps no visited set
 //
 // One thread walks one behavior, a chunk of behaviors at a time. Behavior `id` draws from
-// SplitMix64 seeded by `(seed, id)` alone, as host/src/simulate.rs does, and picks each step's
-// successor as a reservoir of one picks from a stream: the j-th successor the CONSTRAINT keeps
-// (from 0) replaces the pick with chance 1 / (j + 1), the first with no draw. A step needs no
-// room for its successors, and the CPU walks the same behaviors from the same seed
+// SplitMix64 streams seeded by `(seed, id)` alone, as abi/src/walk.rs does, so the CPU and
+// CUDA walk the same behaviors from the same seed. Under --simulate a step shuffles the
+// top-level actions, visits them in that order and moves along the first one that keeps a
+// successor, picked as a reservoir of one picks from a stream: the j-th kept successor (from
+// 0) replaces the pick with chance 1 / (j + 1), the first with no draw. The builds arrive in
+// the model's order rather than the shuffled one, so the step keeps the earliest-visited
+// action that settles it and restarts the stream whenever an earlier one turns up. Under
+// --generate a step draws one successor at a time, those the CONSTRAINT prunes included, until
+// it draws a kept one
 //
-// A walk checks the invariants of every successor it keeps and the checks TLC still makes on
-// the ones the CONSTRAINT prunes (sink.pruned), an overflow computing one, and
-// deadlock at a state with no successor kept, before it picks; the lowest invariant code
-// wins, as across a level. A chunk's walks advance `seg` steps a dispatch, keeping their
-// state between dispatches, so a deep walk never holds one command buffer for long. A failing
-// walk lowers `stop` to its index in the chunk, and walks above it give up, as they no longer
-// count; walks below it run to their end, so the lowest failing behavior and the counts before
-// it do not depend on scheduling
+// Only a successor the rule tries is checked and counted: its invariants, and the checks TLC
+// still makes on a pruned one. A step that keeps nothing is a deadlock. A build the walk cannot
+// judge, one that raised or overflowed, sets the encoding error, which the host resolves from
+// the state's full record. A chunk's walks advance `seg` steps a dispatch, keeping their state
+// between dispatches, so a deep walk never holds one command buffer for long. A failing walk
+// lowers `stop` to its index in the chunk, and walks above it give up; walks below it run to
+// their end, so the lowest failing behavior and the counts before it do not depend on
+// scheduling
 
 constant ulong WS_GAMMA = 0x9E3779B97F4A7C15ul;
+/// What separates the retries' seed from the kept-state stream's
+constant ulong WS_RETRY_SEED = 0xA5A55A5A5A5A5A5Aul;
 
 constant uint SIM_RUNNING = 0;
 constant uint SIM_DONE = 1;
@@ -57,7 +66,7 @@ inline ulong ws_below(thread ulong& r, ulong n) {
 
 /// A dispatch's scalar arguments
 struct SimArgs {
-    ulong seed_mix;  // ws_mix(seed)
+    ulong seed;      // the run's seed
     ulong base;      // the behavior thread 0 walks
     ulong n;         // behaviors in the chunk
     ulong depth;     // the most steps a behavior takes
@@ -68,75 +77,60 @@ struct SimArgs {
     uint pad;
 };
 
-/// One behavior between dispatches
+/// One behavior between dispatches, six words
 struct Walk {
     ulong rng;
-    ulong generated;  // successors Next generated over the steps taken
-    ulong steps;  // steps taken
+    ulong retries;    // the generator --generate draws its retries from
+    ulong generated;  // successors tried over the steps taken
+    ulong steps;      // steps taken
     uint status;
-    uint err;     // the error bits it failed with
-    uint code;    // the lowest invariant code it failed with, or 0
+    uint err;        // the error bits it failed with
+    uint code;       // the invariant code it failed with, or 0
     uint pad;
 };
 
-/// One step's expansion: the successor picked, and what the step found
+/// The error bit of a pruned successor's failed check `c`: only an invariant is an answer the
+/// device can give, so a sequence cut short or a PROPERTY goes to the host
+inline uint ws_sim_pruned_err(uint c) {
+    if ((PRUNED_TRUNCATED != 0u && c == PRUNED_TRUNCATED) || (c & PRUNED_PROPERTY) != 0u) {
+        return SIM_ERR_ENCODING;
+    }
+    return SIM_ERR_INVARIANT;
+}
+
+#if WS_SIM_GENERATE
+
+/// One step's builds under --generate: a reservoir of the kept, and the others' failing codes
 struct SimSink {
     State pick;
     ulong rng;
-    uint kept;
-    uint gen;
-    uint stop_gen;
-    uint code;
-    bool ovf;
-    // set while the pruned calls since the failing one are the rest of its branch's copies
-    bool tail;
+    ulong kept;
+    ulong other;
+    uint codes[WS_SIM_RETRIES];
+    bool failing;  // some other build fails a check
+    bool lost;     // a build the step cannot judge
 
-    void generated() {
-        gen += 1;
-        tail = false;
-    }
-
-    void overflow() {
-        tail = false;
-        if (!ovf && code == 0) {
-            ovf = true;
-            stop_gen = gen;
+    template <size_t N>
+    bool trace_build(uint k, uint j, uint o, uint c, ulong at_site, thread const array<ulong, N>& from,
+                     thread const State& t) {
+        // a drawn copy alone cannot name the emissions of its build before it
+        if ((o != TRACED_KEPT && o != TRACED_PRUNED) || j != 1u) {
+            lost = true;
+            return true;
         }
-    }
-
-    // TLC's simulator checks the successors the CONSTRAINT prunes too, in generation order; a
-    // sequence cut short there holds no value to check, which stops the walk as an overflow.
-    // A branch of `m` copies calls generated() `m` times before its `m` pruned() calls, so
-    // each pruned() after the failing one moves the stop back to an earlier copy
-    void pruned(uint c) {
-        if (tail) {
-            stop_gen -= 1;
-        } else if (!ovf && code == 0) {
-            if (PRUNED_TRUNCATED != 0u && c == PRUNED_TRUNCATED) {
-                ovf = true;
-                stop_gen = gen;
-                tail = true;
-            } else if ((c & PRUNED_PROPERTY) == 0u && c != 0) {
-                code = c;
-                stop_gen = gen;
-                tail = true;
+        if (o == TRACED_KEPT) {
+            kept += 1;
+            if (kept == 1 || ws_below(rng, kept) == 0) {
+                pick = t;
             }
+            return false;
         }
-    }
-
-    void emit(thread const State& t) {
-        tail = false;
-        if (!ovf && code == 0) {
-            uint c = invariants_hold(t);
-            if (c != 0) {
-                code = c;
-                stop_gen = gen;
-            }
+        if (other < WS_SIM_RETRIES) {
+            codes[other] = c;
         }
-        kept += 1;
-        if (kept == 1 || ws_below(rng, ulong(kept)) == 0) {
-            pick = t;
-        }
+        failing = failing || c != 0;
+        other += 1;
+        return false;
     }
 };
 
@@ -145,52 +139,181 @@ inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     SimSink k;
     k.rng = w.rng;
     k.kept = 0;
-    k.gen = 0;
-    k.stop_gen = 0;
-    k.code = 0;
-    k.ovf = false;
-    k.tail = false;
-    uint n = successors(s, k);
+    k.other = 0;
+    k.failing = false;
+    k.lost = false;
+    uint n = traced_ordered(s, k);
     w.rng = k.rng;
-    uint code = k.code;
-    w.generated += ulong((k.ovf || code != 0) ? k.stop_gen : k.gen);
-    uint err = 0;
-    if (k.ovf) {
-        err |= SIM_ERR_ENCODING;
-    }
-    if (code != 0) {
-        err |= SIM_ERR_INVARIANT;
-    }
-    // a successor that failed to evaluate leaves the expansion unknown, so no successor kept
-    // is no deadlock then; TLC's simulator reports one where the CONSTRAINT prunes them all,
-    // unless a pruned one failed a check first
-    if ((n == 0 || k.kept == 0) && !k.ovf && code == 0 && deadlock) {
-        err |= SIM_ERR_DEADLOCK;
-    }
-    if (err != 0) {
-        w.err = err;
-        w.code = code;
+    if (k.lost || n == 0xffffffffu || (k.failing && k.other > WS_SIM_RETRIES)) {
+        w.err = SIM_ERR_ENCODING;
         return SIM_FAILED;
     }
+    while (k.other != 0) {
+        if (k.kept != 0 && ws_below(w.retries, k.kept + k.other) < k.kept) {
+            break;
+        }
+        ulong i = k.other == 1 ? 0ul : ws_below(w.retries, k.other);
+        k.other -= 1;
+        w.generated += 1;
+        if (k.failing) {
+            uint c = k.codes[i];
+            if (c != 0) {
+                w.err = ws_sim_pruned_err(c);
+                w.code = c;
+                return SIM_FAILED;
+            }
+            k.codes[i] = k.codes[k.other];
+        }
+    }
     if (k.kept == 0) {
-        return SIM_DONE;
+        w.err = deadlock ? SIM_ERR_DEADLOCK : 0u;
+        return deadlock ? SIM_FAILED : SIM_DONE;
+    }
+    w.generated += 1;
+    uint c = invariants_hold(k.pick);
+    if (c != 0) {
+        w.err = SIM_ERR_INVARIANT;
+        w.code = c;
+        return SIM_FAILED;
     }
     s = k.pick;
     w.steps += 1;
     return SIM_RUNNING;
 }
 
-/// The generator of behavior `id`, and its initial state, drawn from Init's
-inline Walk ws_sim_begin(device const ulong* init, constant SimArgs& a, ulong id, thread State& s) {
+#else
+
+/// One step's builds under --simulate, each judged by the turn its action takes in the
+/// shuffled order. An action settles the step by keeping a successor or failing a check, and
+/// `best` is the earliest turn of one that did
+struct SimSink {
+    State pick;
+    ulong start;  // the generator once the order is drawn
+    ulong rng;
+    ulong kept;
+    ulong count[WS_SIM_ACTIONS];  // successors tried, by turn
+    uint turn[WS_SIM_ACTIONS];   // the turn of each action
+    uint best;
+    uint err;
+    uint code;
+    bool lost;  // a build the step cannot judge
+
+    template <size_t N>
+    bool trace_build(uint k, uint j, uint o, uint c, ulong at_site, thread const array<ulong, N>& from,
+                     thread const State& t) {
+        // the walk stops at a build that raised, so what other actions hold is unknown
+        if (o != TRACED_KEPT && o != TRACED_PRUNED) {
+            lost = true;
+            return true;
+        }
+        uint r = turn[WS_SIM_ACTION[k]];
+        if (r > best || (r == best && err != 0)) {
+            return false;
+        }
+        if (o != TRACED_KEPT && c == 0) {
+            count[r] += j;
+            return false;
+        }
+        if (r < best) {
+            best = r;
+            kept = 0;
+            err = 0;
+            code = 0;
+            rng = start;
+        }
+        if (o == TRACED_KEPT) {
+            code = invariants_hold(t);
+            err = code != 0 ? SIM_ERR_INVARIANT : 0u;
+        } else {
+            code = c;
+            err = ws_sim_pruned_err(c);
+        }
+        if (err != 0) {
+            // the first copy fails
+            count[r] += 1;
+            // no other action can come before a lone one's failure
+            return WS_SIM_ACTIONS == 1u;
+        }
+        for (uint i = 0; i < j; i++) {
+            kept += 1;
+            if (kept == 1 || ws_below(rng, kept) == 0) {
+                pick = t;
+            }
+        }
+        count[r] += j;
+        return false;
+    }
+};
+
+/// Takes one step of `w` from `s`: SIM_RUNNING once it moved on, else what ended it
+inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
+    SimSink k;
+    uint order[WS_SIM_ACTIONS];
+    for (uint i = 0; i < WS_SIM_ACTIONS; i++) {
+        order[i] = i;
+        k.count[i] = 0;
+    }
+    for (uint i = WS_SIM_ACTIONS - 1u; i > 0; i--) {
+        uint j = uint(ws_below(w.rng, ulong(i) + 1));
+        uint a = order[i];
+        order[i] = order[j];
+        order[j] = a;
+    }
+    for (uint i = 0; i < WS_SIM_ACTIONS; i++) {
+        k.turn[order[i]] = i;
+    }
+    k.start = w.rng;
+    k.rng = w.rng;
+    k.kept = 0;
+    k.best = WS_SIM_ACTIONS;
+    k.err = 0;
+    k.code = 0;
+    k.lost = false;
+    uint n = traced_ordered(s, k);
+    // a lone action's earlier failure stands, since the walk stopped there
+    if (k.lost || (n == 0xffffffffu && k.err == 0)) {
+        w.err = SIM_ERR_ENCODING;
+        return SIM_FAILED;
+    }
+    for (uint i = 0; i < WS_SIM_ACTIONS && i <= k.best; i++) {
+        w.generated += k.count[i];
+    }
+    w.rng = k.rng;
+    if (k.err != 0) {
+        w.err = k.err;
+        w.code = k.code;
+        return SIM_FAILED;
+    }
+    if (k.best == WS_SIM_ACTIONS) {
+        w.err = deadlock ? SIM_ERR_DEADLOCK : 0u;
+        return deadlock ? SIM_FAILED : SIM_DONE;
+    }
+    s = k.pick;
+    w.steps += 1;
+    return SIM_RUNNING;
+}
+
+#endif
+
+/// Behavior `id`'s walk of a run from `seed`, its generators started and no state drawn yet
+inline Walk ws_sim_seed(ulong seed, ulong id) {
     Walk w;
-    w.rng = a.seed_mix ^ ws_mix(id + WS_GAMMA);
-    s = ws_load(init + ws_below(w.rng, a.n_init) * WS_W);
+    ulong behavior = ws_mix(id + WS_GAMMA);
+    w.rng = ws_mix(seed) ^ behavior;
+    w.retries = ws_mix(ws_mix(seed ^ WS_RETRY_SEED)) ^ behavior;
     w.generated = 0;
     w.steps = 0;
     w.status = SIM_RUNNING;
     w.err = 0;
     w.code = 0;
     w.pad = 0;
+    return w;
+}
+
+/// Behavior `id`'s walk at its initial state, drawn from Init's
+inline Walk ws_sim_begin(device const ulong* init, constant SimArgs& a, ulong id, thread State& s) {
+    Walk w = ws_sim_seed(a.seed, id);
+    s = ws_load(init + ws_below(w.rng, a.n_init) * WS_W);
     return w;
 }
 

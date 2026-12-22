@@ -1,13 +1,14 @@
 //! The one request and outcome boundary every GPU backend shares with the dispatcher
 //!
 //! Metal, CUDA through direct PTX and CUDA through NVRTC each run the plain breadth-first
-//! search of `warpspec_gpu::bfs` and, when it stops at a check, the ordered trace walk of
-//! `warpspec_trace`. A [`DeviceRequest`] binds a run to the supervisor's claim request and to
-//! the verified artifact before any kernel runs: a lowered kernel's dialect, code and metadata
-//! for Metal and NVRTC, the verified module and its host tables for direct PTX. The backend
-//! follows from that artifact, so a run never settles against a model, compiler or options it
-//! was not admitted for. [`settle`] is the single owner that turns what the device reported
-//! into the canonical [`ExitClaim`] or a typed [`DeviceStop`]
+//! search of `warpspec_gpu::bfs` or the random walks of `warpspec_gpu::sim` and, when one stops
+//! at a check, the ordered trace walk of `warpspec_trace`. A [`DeviceRequest`] binds a run to
+//! the supervisor's claim request and to the verified artifact before any kernel runs: a lowered
+//! kernel's dialect, code and metadata for Metal and NVRTC, the verified module and its host
+//! tables for direct PTX. The backend follows from that artifact, so a run never settles against
+//! a model, compiler or options it was not admitted for. [`settle`] is the single owner that
+//! turns what a search reported into the canonical [`ExitClaim`] or a typed [`DeviceStop`], and
+//! [`settle_walks`] the one for walks
 //!
 //! [`ExitClaim`]: warpspec_abi::wire::claim::ExitClaim
 
@@ -29,10 +30,15 @@ pub mod cuda;
 pub mod metal;
 #[path = "device/result.rs"]
 mod result;
+#[path = "device/sim.rs"]
+mod sim;
 
 pub use result::{
     DeviceExit, DeviceStop, Disagreement, Evidence, LevelProgress, settle, settle_with,
 };
+
+#[allow(unused_imports)]
+pub use sim::{WalkDecline, WalkMismatch, WalkRequest, settle_walks};
 
 /// Single owner of the GPU-to-CPU fallback blocker with the standard `--cpu` hint
 #[allow(dead_code)]
@@ -128,7 +134,7 @@ impl fmt::Display for Metadata {
 /// How the supervisor's request differs from the model the device runs
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mismatch {
-    /// The device runs only the plain breadth-first search
+    /// The runner does not answer this kind of search
     Search(Search),
     /// The request's state width is not the model's
     Words { request: u64, model: usize },
@@ -152,7 +158,7 @@ pub enum Mismatch {
 impl fmt::Display for Mismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Search(s) => write!(f, "the GPU runs a breadth-first search, not {s:?}"),
+            Self::Search(s) => write!(f, "this GPU run does not answer {s:?}"),
             Self::Words { request, model } => write!(
                 f,
                 "the request has {request} words per state and the model {model}"
@@ -224,6 +230,26 @@ impl<'a> Artifact<'a> {
     }
 }
 
+/// What a GPU run of an admitted artifact does
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Runs {
+    /// The plain breadth-first search
+    Search,
+    /// Random walks
+    Walks,
+}
+
+impl Runs {
+    /// The run that answers `search`, None where the GPU has none
+    fn of(search: &Search) -> Option<Self> {
+        match search {
+            Search::Bfs => Some(Self::Search),
+            Search::Simulate(_) | Search::Generate(_) => Some(Self::Walks),
+            Search::Dfid { .. } | Search::Continue => None,
+        }
+    }
+}
+
 /// A GPU run bound to the supervisor's request and to the model it was admitted for
 #[derive(Debug)]
 pub struct DeviceRequest<'m> {
@@ -254,6 +280,7 @@ impl<'m> DeviceRequest<'m> {
             live,
             constraints,
             trace_limit,
+            Runs::Search,
         )
     }
 
@@ -274,6 +301,7 @@ impl<'m> DeviceRequest<'m> {
             live,
             constraints,
             trace_limit,
+            Runs::Search,
         )
     }
 
@@ -297,6 +325,7 @@ impl<'m> DeviceRequest<'m> {
             meta.live(),
             constraints,
             trace_limit,
+            Runs::Search,
         )
     }
 
@@ -309,15 +338,11 @@ impl<'m> DeviceRequest<'m> {
         checks_liveness: bool,
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
+        runs: Runs,
     ) -> Result<Self, DeviceStop> {
         use warpspec_abi::wire::claim::Encoding;
         let meta = admitted.meta();
-        let executable = match admitted {
-            Admitted::Meta(_) => None,
-            Admitted::Runnable(gpu) => Some(gpu.module()),
-            Admitted::Module(m) => Some(m.module),
-        };
-        if let Some(module) = executable {
+        if let Some(module) = admitted.module() {
             let Encoding::Packed { artifact } = claim.encoding else {
                 return Err(DeviceStop::Request(Mismatch::Model));
             };
@@ -339,27 +364,22 @@ impl<'m> DeviceRequest<'m> {
                     .map_err(|_| DeviceStop::Metadata(Metadata::UnnamedInvariant(i)))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mismatch = match &claim.search {
-            Search::Bfs => None,
-            other @ (Search::Dfid { .. }
-            | Search::Continue
-            | Search::Simulate(_)
-            | Search::Generate(_)) => Some(Mismatch::Search(other.clone())),
-        }
-        .or_else(|| (claim.model.as_str() != meta.name).then_some(Mismatch::Model))
-        .or_else(|| {
-            (claim.words.get() != meta.words as u64).then_some(Mismatch::Words {
-                request: claim.words.get(),
-                model: meta.words,
+        let mismatch = (Runs::of(&claim.search) != Some(runs))
+            .then(|| Mismatch::Search(claim.search.clone()))
+            .or_else(|| (claim.model.as_str() != meta.name).then_some(Mismatch::Model))
+            .or_else(|| {
+                (claim.words.get() != meta.words as u64).then_some(Mismatch::Words {
+                    request: claim.words.get(),
+                    model: meta.words,
+                })
             })
-        })
-        .or_else(|| {
-            (claim.deadlock != meta.check_deadlock).then_some(Mismatch::Deadlock {
-                request: claim.deadlock,
-                model: meta.check_deadlock,
+            .or_else(|| {
+                (claim.deadlock != meta.check_deadlock).then_some(Mismatch::Deadlock {
+                    request: claim.deadlock,
+                    model: meta.check_deadlock,
+                })
             })
-        })
-        .or_else(|| (claim.liveness || checks_liveness).then_some(Mismatch::Liveness));
+            .or_else(|| (claim.liveness || checks_liveness).then_some(Mismatch::Liveness));
         if let Some(m) = mismatch {
             return Err(DeviceStop::Request(m));
         }
@@ -371,6 +391,23 @@ impl<'m> DeviceRequest<'m> {
             constraints,
             trace_limit,
         })
+    }
+
+    // walks on a lowered artifact, whose failures name no constraint
+    fn for_walks(claim: Request, gpu: &'m RunnableGpu) -> Result<Self, DeviceStop> {
+        Self::admit(
+            Backend::of_dialect(gpu.dialect()),
+            claim,
+            Admitted::Runnable(gpu),
+            gpu.meta().live(),
+            ConstraintNames::default(),
+            NonZeroU64::MAX,
+            Runs::Walks,
+        )
+    }
+
+    fn module(&self) -> Option<&'m GpuModule<VerdictReady>> {
+        self.admitted.module()
     }
 
     /// The backend the run uses
@@ -440,6 +477,15 @@ impl<'m> DeviceRequest<'m> {
 }
 
 impl<'m> Admitted<'m> {
+    /// The verified module a runner runs, None for metadata alone
+    fn module(self) -> Option<&'m GpuModule<VerdictReady>> {
+        match self {
+            Self::Meta(_) => None,
+            Self::Runnable(gpu) => Some(gpu.module()),
+            Self::Module(m) => Some(m.module),
+        }
+    }
+
     fn meta(self) -> &'m ModelMeta {
         match self {
             Self::Meta(meta) => meta,
@@ -467,6 +513,8 @@ pub fn run_package(
     cache: Option<impl cuda::KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
     let checks_liveness = package.checks_liveness();
+    let runs = Runs::of(&claim.search)
+        .ok_or_else(|| DeviceStop::Request(Mismatch::Search(claim.search.clone())))?;
     // preflight refuses --trace-limit until device search wires a user cap
     let limit = NonZeroU64::MAX;
     if !package.matches_request(&claim) {
@@ -484,6 +532,7 @@ pub fn run_package(
                 checks_liveness,
                 constraints,
                 limit,
+                runs,
             )?;
             #[cfg(all(target_os = "macos", feature = "metal"))]
             {
@@ -494,10 +543,16 @@ pub fn run_package(
                 options.max_slots_log2 = warpspec_metal::bfs::MAX_SLOTS_LOG2;
                 // as CUDA's, the frontiers grow while the device has memory for them
                 options.max_frontier = warpspec_metal::bfs::MAX_FRONTIER;
-                metal::run(&request, &model, &options)
+                match runs {
+                    Runs::Search => metal::run(&request, &model, &options),
+                    Runs::Walks => metal::walk(&WalkRequest::admit(request)?, &model),
+                }
             }
             #[cfg(not(all(target_os = "macos", feature = "metal")))]
-            metal::run(&request, Some(&gpu))
+            match runs {
+                Runs::Search => metal::run(&request, Some(&gpu)),
+                Runs::Walks => metal::walk(&WalkRequest::admit(request)?, Some(&gpu)),
+            }
         }
         Backend::Cuda(compiler) => {
             let opts = warpspec_cuda::search::Options {
@@ -528,6 +583,7 @@ pub fn run_package(
                         checks_liveness,
                         constraints,
                         limit,
+                        runs,
                     )
                 }
                 CudaCompiler::Nvrtc => {
@@ -543,10 +599,14 @@ pub fn run_package(
                         checks_liveness,
                         constraints,
                         limit,
+                        runs,
                     )
                 }
             }?;
-            cuda::run(&request, &model, &opts, cache)
+            match runs {
+                Runs::Search => cuda::run(&request, &model, &opts, cache),
+                Runs::Walks => cuda::walk(&WalkRequest::admit(request)?, &model, cache),
+            }
         }
     }
 }

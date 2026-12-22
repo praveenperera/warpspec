@@ -6,6 +6,7 @@
 use super::*;
 use crate::trace::{NO_SITE, TRUNCATED_SITE};
 use warpspec_abi::trace_recovery::TraceSlots;
+use warpspec_abi::walk::{MAX_DEVICE_RETRIES, Rng, StepRule, visiting_order};
 use warpspec_abi::{BuildOutcome, TracedBuild, pack_build};
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
 use warpspec_lir::{VerifiedModule, VerifyError};
@@ -1044,34 +1045,12 @@ fn trace_kernels_name_an_error_on_a_generated_successor() {
 
 // ---- the simulation kernels
 
-const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const SEG: u64 = 32;
+/// u64s of a walk record
+const WALK: u64 = 6;
 
-fn mix(z: u64) -> u64 {
-    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-fn below(r: &mut u64, n: u64) -> u64 {
-    let mut next = || {
-        *r = r.wrapping_add(GAMMA);
-        mix(*r)
-    };
-    let mut x = next();
-    let mut lo = x.wrapping_mul(n);
-    if lo < n {
-        let t = n.wrapping_neg() % n;
-        while lo < t {
-            x = next();
-            lo = x.wrapping_mul(n);
-        }
-    }
-    ((u128::from(x) * u128::from(n)) >> 64) as u64
-}
-
-/// How a walk ended, as the kernels' five words give it: status, steps, generated, error
-/// bits and code
+/// How a walk ended, as the kernels' words give it: status, steps, generated, error bits
+/// and code
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ended {
     status: u32,
@@ -1081,125 +1060,146 @@ struct Ended {
     code: u32,
 }
 
-/// Behavior `id` on the interpreter, cu/sim.cuh's walk written apart from the kernels: its
-/// end and its states
+/// The rule `--simulate` steps `m` by
+fn by_action(m: &Module) -> StepRule {
+    let actions = m.meta.tlc_action_ids.iter().max().map_or(1, |a| a + 1);
+    StepRule::Action { actions }
+}
+
+/// Where one step of a behavior goes, or the error bits and code it ends with, no bits for a
+/// state the walk may stop at
+enum Stepped {
+    To(Vec<u64>),
+    Ends(u64, u32),
+}
+
+/// One step from `s` on the interpreter, by the CPU walk's visiting order over the ordered
+/// builds, and the successors it counts
+fn interp_step(
+    m: &Module,
+    it: &Interp,
+    rule: StepRule,
+    s: &[u64],
+    (rng, retries): (&mut Rng, &mut Rng),
+    deadlock: bool,
+) -> (Stepped, u64) {
+    let encoding = Stepped::Ends(ERR_ENCODING, 0);
+    let (_, builds) = interp_builds(it, s).expect("no panic");
+    let judge =
+        |t: &[u64]| scalar(&interp_call(it, "invariants_hold", t, None).expect("no panic")) as u32;
+    // each copy as (action, kept, error bits, code, successor)
+    let mut copies = Vec::new();
+    let mut failing = false;
+    for (slot, n, outcome, _, t) in builds.0 {
+        let (kept, code) = match outcome {
+            Outcome::Kept => (true, judge(&t)),
+            Outcome::Pruned { code } => (false, code),
+            Outcome::Failed { .. } | Outcome::Fork => {
+                // a lone action stops at its first failure, before this build
+                if rule == (StepRule::Action { actions: 1 }) && failing {
+                    break;
+                }
+                return (encoding, 0);
+            }
+        };
+        if rule == StepRule::Successor && n != 1 {
+            return (encoding, 0);
+        }
+        let unanswered = (m.meta.pruned_truncated != 0 && code == m.meta.pruned_truncated)
+            || code & m.meta.pruned_property != 0;
+        let err = match code {
+            0 => 0,
+            _ if !kept && unanswered => ERR_ENCODING,
+            _ => ERR_INVARIANT,
+        };
+        failing |= err != 0;
+        let action = m.meta.tlc_action_ids[slot as usize];
+        copies.extend((0..n).map(|_| (action, kept, err, code, t.clone())));
+    }
+    let others = copies.iter().filter(|c| !c.1);
+    if rule == StepRule::Successor
+        && others.clone().count() > MAX_DEVICE_RETRIES as usize
+        && others.clone().any(|c| c.2 != 0)
+    {
+        return (encoding, 0);
+    }
+    let groups = visiting_order(rule, copies, |c| c.0, |c| c.1, rng, retries).expect("actions");
+    let mut generated = 0;
+    for group in groups {
+        let mut to = Vec::new();
+        for (_, kept, err, code, t) in group {
+            generated += 1;
+            if err != 0 {
+                return (Stepped::Ends(err, code), generated);
+            }
+            if kept {
+                to.push(t);
+            }
+        }
+        if !to.is_empty() {
+            let pick = match rule {
+                StepRule::Action { .. } => rng.pick(to.len()),
+                StepRule::Successor => 0,
+            };
+            return (Stepped::To(to.swap_remove(pick)), generated);
+        }
+    }
+    let err = if deadlock { ERR_DEADLOCK } else { 0 };
+    (Stepped::Ends(err, 0), generated)
+}
+
+/// Behavior `id` on the interpreter: its end and its states
 fn interp_walk(
     m: &Module,
     it: &Interp,
-    seed_mix: u64,
+    rule: StepRule,
+    seed: u64,
     id: u64,
     depth: u64,
     deadlock: bool,
 ) -> (Ended, Vec<Vec<u64>>) {
-    let w = m.meta.words as usize;
-    let init: Vec<&[u64]> = m.meta.init.chunks(w).collect();
-    let mut rng = seed_mix ^ mix(id.wrapping_add(GAMMA));
-    let mut s = init[below(&mut rng, init.len() as u64) as usize].to_vec();
-    let mut path = vec![s.clone()];
+    let init: Vec<&[u64]> = m.meta.init.chunks(m.meta.words as usize).collect();
+    let (mut rng, mut retries) = (Rng::for_trace(seed, id), Rng::retries(seed, id));
+    let mut path = vec![init[rng.below(init.len() as u64) as usize].to_vec()];
     let mut e = Ended {
-        status: 0,
+        status: 1,
         steps: 0,
         generated: 0,
         err: 0,
         code: 0,
     };
-    let (trunc, prop) = (m.meta.pruned_truncated, m.meta.pruned_property);
     while e.steps < depth {
-        let mut rec = Rec::default();
-        let n = interp_call(it, "successors", &s, Some(&mut rec)).expect("no panic");
-        let (mut code, mut kept, mut pick) = (0, 0u64, None);
-        let mut ovf = false;
-        let mut stop_gen = 0u64;
-        // a branch of `m` copies records its `m` pruned events at one `at_gen`, so each one
-        // after the failing one moves the stop back to an earlier copy
-        let mut tail: Option<u64> = None;
-        for &ev in &rec.events {
-            let at = match ev {
-                RecEvent::Overflow { at_gen }
-                | RecEvent::Pruned { at_gen, .. }
-                | RecEvent::Emit { at_gen, .. } => at_gen,
-            };
-            if tail.is_some_and(|g| g != at || !matches!(ev, RecEvent::Pruned { .. })) {
-                tail = None;
-            }
-            match ev {
-                RecEvent::Overflow { at_gen } => {
-                    if !ovf && code == 0 {
-                        ovf = true;
-                        stop_gen = at_gen;
-                    }
-                }
-                RecEvent::Pruned { code: c, at_gen } => {
-                    if tail.is_some() {
-                        stop_gen -= 1;
-                    } else if !ovf && code == 0 {
-                        if trunc != 0 && c == trunc {
-                            ovf = true;
-                            stop_gen = at_gen;
-                            tail = Some(at_gen);
-                        } else if c & prop == 0 && c != 0 {
-                            code = c;
-                            stop_gen = at_gen;
-                            tail = Some(at_gen);
-                        }
-                    }
-                }
-                RecEvent::Emit { idx, at_gen } => {
-                    let t = &rec.emitted[idx];
-                    if !ovf && code == 0 {
-                        let c =
-                            scalar(&interp_call(it, "invariants_hold", t, None).expect("no panic"))
-                                as u32;
-                        if c != 0 {
-                            code = c;
-                            stop_gen = at_gen;
-                        }
-                    }
-                    kept += 1;
-                    if kept == 1 || below(&mut rng, kept) == 0 {
-                        pick = Some(t.clone());
-                    }
-                }
+        let s = path.last().expect("a state").clone();
+        let (step, generated) = interp_step(m, it, rule, &s, (&mut rng, &mut retries), deadlock);
+        e.generated += generated;
+        match step {
+            Stepped::To(t) => path.push(t),
+            Stepped::Ends(err, code) => {
+                (e.err, e.code) = (err as u32, code);
+                e.status = if err == 0 { 1 } else { 2 };
+                return (e, path);
             }
         }
-        e.generated += if ovf || code != 0 {
-            stop_gen
-        } else {
-            rec.generated
-        };
-        let mut err = 0;
-        if ovf {
-            err |= ERR_ENCODING as u32;
-        }
-        if code != 0 {
-            err |= ERR_INVARIANT as u32;
-        }
-        if (scalar(&n) == 0 || kept == 0) && !ovf && code == 0 && deadlock {
-            err |= ERR_DEADLOCK as u32;
-        }
-        if err != 0 {
-            (e.status, e.err, e.code) = (2, err, code);
-            return (e, path);
-        }
-        let Some(t) = pick else {
-            e.status = 1;
-            return (e, path);
-        };
-        s = t;
         e.steps += 1;
-        path.push(s.clone());
     }
-    e.status = 1;
     (e, path)
 }
 
 /// A run's totals (completed, steps, generated, deepest) and its lowest failing behavior
 type Run = ((u64, u64, u64, u64), Option<(u64, Ended)>);
 
-fn interp_run(m: &Module, it: &Interp, traces: u64, depth: u64, seed: u64, dl: bool) -> Run {
+fn interp_run(
+    m: &Module,
+    it: &Interp,
+    rule: StepRule,
+    traces: u64,
+    depth: u64,
+    seed: u64,
+    dl: bool,
+) -> Run {
     let mut t = (0, 0, 0, 0);
     for id in 0..traces {
-        let (e, _) = interp_walk(m, it, mix(seed), id, depth, dl);
+        let (e, _) = interp_walk(m, it, rule, seed, id, depth, dl);
         if e.status == 2 {
             t.2 += e.generated;
             return (t, Some((id, e)));
@@ -1211,11 +1211,11 @@ fn interp_run(m: &Module, it: &Interp, traces: u64, depth: u64, seed: u64, dl: b
 
 fn walk_of(w: &[u64]) -> Ended {
     Ended {
-        status: w[3] as u32,
-        steps: w[2],
-        generated: w[1],
-        err: (w[3] >> 32) as u32,
-        code: w[4] as u32,
+        status: w[4] as u32,
+        steps: w[3],
+        generated: w[2],
+        err: (w[4] >> 32) as u32,
+        code: w[5] as u32,
     }
 }
 
@@ -1228,14 +1228,14 @@ fn ptx_run(m: &Module, p: &Ptx, traces: u64, depth: u64, seed: u64, dl: bool, ch
     let init = mc.mem.buffer(m.meta.init.len() as u64);
     mc.mem.write_words(init, &m.meta.init);
     let cur = mc.mem.buffer(chunk * w);
-    let walks = mc.mem.buffer(chunk * 5);
+    let walks = mc.mem.buffer(chunk * WALK);
     let (stop, alive) = (mc.mem.buffer(1), mc.mem.buffer(1));
     let mut t = (0, 0, 0, 0);
     let mut base = 0;
     while base < traces {
         let n = chunk.min(traces - base);
         mc.mem.write_words(stop, &[u64::MAX]);
-        let args = [init, n_init, mix(seed), base, n, cur, walks];
+        let args = [init, n_init, seed, base, n, cur, walks];
         sim(mc.launch("ws_sim_start", &args, n)).expect("the start runs");
         for launch in 0.. {
             assert!(launch <= depth.div_ceil(SEG), "walks still running");
@@ -1246,14 +1246,18 @@ fn ptx_run(m: &Module, p: &Ptx, traces: u64, depth: u64, seed: u64, dl: bool, ch
                 break;
             }
         }
-        let rows = mc.mem.words(walks, n * 5);
+        let rows = mc.mem.words(walks, n * WALK);
         let low = mc.mem.words(stop, 1)[0];
-        for r in rows.chunks(5).take(low.min(n) as usize).map(walk_of) {
+        for r in rows
+            .chunks(WALK as usize)
+            .take(low.min(n) as usize)
+            .map(walk_of)
+        {
             assert_eq!(r.status, 1, "a walk below the lowest failing one");
             t = (t.0 + 1, t.1 + r.steps, t.2 + r.generated, t.3.max(r.steps));
         }
         if low != u64::MAX {
-            let r = walk_of(&rows[low as usize * 5..low as usize * 5 + 5]);
+            let r = walk_of(&rows[(low * WALK) as usize..]);
             t.2 += r.generated;
             return (t, Some((base + low, r)));
         }
@@ -1276,96 +1280,90 @@ fn ptx_replay(
     let init = mc.mem.buffer(m.meta.init.len() as u64);
     mc.mem.write_words(init, &m.meta.init);
     let n_init = m.meta.init.len() as u64 / w;
-    let (path, out) = (mc.mem.buffer((depth + 1) * w), mc.mem.buffer(5));
-    let args = [init, n_init, mix(seed), id, depth, u64::from(dl), path, out];
+    let (path, out) = (mc.mem.buffer((depth + 1) * w), mc.mem.buffer(WALK));
+    let args = [init, n_init, seed, id, depth, u64::from(dl), path, out];
     sim(mc.launch("ws_sim_replay", &args, 1)).expect("the replay runs");
-    let e = walk_of(&mc.mem.words(out, 5));
+    let e = walk_of(&mc.mem.words(out, WALK));
     let states = mc.mem.words(path, (e.steps + 1) * w);
     (e, states.chunks(w as usize).map(<[u64]>::to_vec).collect())
 }
 
-fn sim_ptx(m: &Module) -> Ptx {
+fn sim_ptx(m: &Module, rule: StepRule) -> Ptx {
     let o = warpspec_lir::opt::optimize(m);
-    crate::sim::module(&o, Target::new(89).expect("sm_89")).expect("the simulation kernels")
+    crate::sim::module(&o, rule, Target::new(89).expect("sm_89")).expect("the simulation kernels")
 }
 
-/// The walks of host/src/simulate.rs `seeded_counts_are_fixed` and cuda/tests/sim.rs, whatever
-/// the chunk, and the failing behavior's replay
+/// The CPU's seeded walks of DieHard under each rule, whatever the chunk, and the failing
+/// behavior's replay
 #[test]
 fn simulation_walks_the_cpu_s_behaviors() {
     let m = model("trace_diehard");
-    let p = sim_ptx(&m);
-    let dl = m.meta.check_deadlock;
-    let run = ptx_run(&m, &p, 2000, 30, 7, dl, 2000);
-    let ((completed, _, generated, _), failed) = run;
-    let (id, e) = failed.expect("the jugs reach 4 gallons");
-    assert_eq!((id, u64::from(e.err)), (141, ERR_INVARIANT));
-    assert_eq!(completed, 141);
-    assert_eq!(generated + m.meta.init_generated, 25537);
-    for chunk in [7, 64, 142] {
-        assert_eq!(
-            ptx_run(&m, &p, 2000, 30, 7, dl, chunk),
-            run,
-            "chunk {chunk}"
-        );
-    }
-    let (walk, states) = ptx_replay(&m, &p, 7, id, e.steps + 1, dl);
-    assert_eq!((walk.steps, walk.code), (e.steps, e.code));
-    // the walk's states, and the CPU's trace adds the successor that failed
-    assert_eq!(states.len() + 1, 27);
     let it = Interp::new(&m).expect("an interpreter");
-    assert_eq!(
-        interp_walk(&m, &it, mix(7), id, e.steps + 1, dl),
-        (walk, states)
-    );
+    let dl = m.meta.check_deadlock;
+    // `warpspec check DieHard --simulate num=2000 --depth 30 --seed 7`, and `--generate`
+    for (rule, behavior, states) in [(by_action(&m), 265, 7976), (StepRule::Successor, 230, 6909)] {
+        let p = sim_ptx(&m, rule);
+        let run = ptx_run(&m, &p, 300, 30, 7, dl, 300);
+        let ((completed, _, generated, _), failed) = run;
+        let (id, e) = failed.expect("the jugs reach 4 gallons");
+        assert_eq!((id, u64::from(e.err)), (behavior, ERR_INVARIANT));
+        assert_eq!(completed, behavior);
+        assert_eq!(generated + m.meta.init_generated, states);
+        for chunk in [64, behavior + 1] {
+            assert_eq!(ptx_run(&m, &p, 300, 30, 7, dl, chunk), run, "chunk {chunk}");
+        }
+        let replayed = ptx_replay(&m, &p, 7, id, e.steps + 1, dl);
+        assert_eq!(replayed.0, e);
+        assert_eq!(replayed.1.len() as u64, e.steps + 1);
+        assert_eq!(interp_walk(&m, &it, rule, 7, id, e.steps + 1, dl), replayed);
+    }
 
-    let m = model("trace_deadlock");
-    let p = sim_ptx(&m);
-    let (_, failed) = ptx_run(&m, &p, 50, 100, 1, m.meta.check_deadlock, 16);
-    assert_eq!(failed.map(|f| u64::from(f.1.err)), Some(ERR_DEADLOCK));
+    let m = model("trace_widedead");
+    for rule in [by_action(&m), StepRule::Successor] {
+        let p = sim_ptx(&m, rule);
+        let (_, failed) = ptx_run(&m, &p, 50, 100, 1, m.meta.check_deadlock, 16);
+        assert_eq!(failed.map(|f| u64::from(f.1.err)), Some(ERR_DEADLOCK));
+    }
 }
 
-/// The kernels walk the interpreter's behaviors, pruned failures included: trace_pruned stops
-/// on Inv at a pruned x = 4, with no deadlock where the CONSTRAINT prunes every successor
+/// The kernels walk the interpreter's behaviors under both rules, pruned failures and builds
+/// they cannot judge included
 #[test]
 fn simulation_matches_the_interpreter() {
     let mut runs = 0;
-    for (name, traces, depth, seed) in [
-        ("trace_pruned", 50, 10, 7),
-        ("pruned_seq_prop", 40, 20, 3),
-        ("pruned_kept_trace", 40, 20, 5),
-        ("trace_overflow", 50, 100, 3),
-        ("trace_twoinv", 50, 30, 2),
-        ("trace_missionaries", 40, 30, 1),
-        ("pruned_family", 40, 10, 4),
-        ("sim_pruned_copies", 4, 2, 1),
-        ("ewd998_n3", 20, 40, 1),
-    ] {
-        let m = model(name);
-        let it = Interp::new(&m).expect("an interpreter");
-        let p = sim_ptx(&m);
-        for dl in [false, true] {
-            let want = interp_run(&m, &it, traces, depth, seed, dl);
-            assert_eq!(
-                ptx_run(&m, &p, traces, depth, seed, dl, 16),
-                want,
-                "{name} {dl}"
-            );
-            if let Some((id, e)) = want.1 {
-                let (got, _) = ptx_replay(&m, &p, seed, id, depth, dl);
-                assert_eq!(got, e, "{name}: the replay of {id}");
+    let mut ends = std::collections::BTreeSet::new();
+    // few traces and steps keep the simulated launches short, over every compiled model
+    let (traces, depth, seed) = (30, 12, 3);
+    for (name, m, _) in packed::compiled_models() {
+        let it = Interp::new(m).expect("an interpreter");
+        for rule in [by_action(m), StepRule::Successor] {
+            let p = sim_ptx(m, rule);
+            for dl in [false, true] {
+                let want = interp_run(m, &it, rule, traces, depth, seed, dl);
+                assert_eq!(
+                    ptx_run(m, &p, traces, depth, seed, dl, 16),
+                    want,
+                    "{name} {rule:?} {dl}"
+                );
+                ends.insert(want.1.map_or(0, |(_, e)| u64::from(e.err)));
+                if let Some((id, e)) = want.1 {
+                    let (got, states) = ptx_replay(m, &p, seed, id, depth, dl);
+                    assert_eq!(got, e, "{name} {rule:?}: the replay of {id}");
+                    let path = interp_walk(m, &it, rule, seed, id, depth, dl).1;
+                    assert_eq!(states, path, "{name} {rule:?}: the path of {id}");
+                }
+                runs += 1;
             }
-            runs += 1;
-        }
-        if name == "trace_pruned" {
-            let (_, e) = want_failure(&interp_run(&m, &it, traces, depth, seed, true));
-            assert_eq!((u64::from(e.err), e.code), (ERR_INVARIANT, 1));
         }
     }
-    assert_eq!(runs, 18);
+    assert!(runs >= 80, "{runs} runs");
+    assert_eq!(
+        ends.into_iter().collect::<Vec<_>>(),
+        [0, ERR_INVARIANT, ERR_ENCODING, ERR_DEADLOCK]
+    );
 
     let m = model("trace_diehard");
-    let p = sim_ptx(&m);
+    let p = sim_ptx(&m, by_action(&m));
     let it = Interp::new(&m).expect("an interpreter");
     let init: Vec<u64> = m.meta.init.clone();
     let n = init.len() as u64 / m.meta.words;
@@ -1387,11 +1385,12 @@ fn simulation_matches_the_interpreter() {
 #[test]
 fn simulation_stops_on_a_pruned_branch_s_first_copy() {
     let m = model("sim_pruned_copies");
-    let p = sim_ptx(&m);
+    let rule = by_action(&m);
+    let p = sim_ptx(&m, rule);
     let it = Interp::new(&m).expect("an interpreter");
     for run in [
         ptx_run(&m, &p, 1, 2, 1, true, 1),
-        interp_run(&m, &it, 1, 2, 1, true),
+        interp_run(&m, &it, rule, 1, 2, 1, true),
     ] {
         let (id, e) = want_failure(&run);
         assert_eq!(

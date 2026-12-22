@@ -27,7 +27,10 @@ fn level_depth(raw: u32) -> Option<u64> {
     (raw != u32::MAX).then_some(u64::from(raw))
 }
 
+pub use warpspec_abi::walk::StepRule;
 pub use warpspec_cachefile::CacheDir;
+use warpspec_lir::Dialect;
+use warpspec_lir::gpu::{Blocker, step_rule_source};
 pub use warpspec_lir::meta::{Check, Fair, InvFailure, LiveMeta, Liveness, ModelMeta, Node, Stop};
 
 #[cfg(target_os = "macos")]
@@ -269,21 +272,24 @@ impl Model {
 
     /// The whole MSL program: defines, prelude, model, kernels
     pub fn source(&self) -> String {
-        self.program(KERNELS)
+        self.program("", KERNELS)
     }
 
     /// The program of the counterexample kernels, which need the generator's
     /// `traced_successors`
     pub fn trace_source(&self) -> String {
-        self.program(TRACE_KERNELS)
+        self.program("", TRACE_KERNELS)
     }
 
-    /// The program of the random-walk kernels, which need no visited set
-    pub fn sim_source(&self) -> String {
-        self.program(SIM_KERNELS)
+    /// The program of the random-walk kernels, which need no visited set, taking steps by
+    /// `rule` alone; refused where they have no room for it
+    pub fn sim_source(&self, rule: StepRule) -> Result<String, Blocker> {
+        let rule = step_rule_source(rule, &self.meta().tlc_action_ids, Dialect::Msl)?;
+        Ok(self.program(&rule, SIM_KERNELS))
     }
 
-    fn program(&self, kernels: &str) -> String {
+    /// `rule` holds what the kernels read after the model
+    fn program(&self, rule: &str, kernels: &str) -> String {
         let mut s = format!("#define WS_W {}\n", self.meta().words);
         if let ModelInner::GoldenEwd998 { n, .. } = &self.inner {
             s.push_str(&format!("#define EWD_N {n}\n"));
@@ -292,6 +298,7 @@ impl Model {
         s.push('\n');
         s.push_str(self.msl());
         s.push('\n');
+        s.push_str(rule);
         s.push_str(kernels);
         s
     }

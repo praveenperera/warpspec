@@ -33,19 +33,12 @@ int main() {
         printf("{\"%s\":%llu,\"code\":%u}\n", pruned ? "init_pruned" : "init_failure", at, code);
         return 0;
     }
-    unsigned long long seed_mix = ws_mix(WS_SIM_SEED);
+    unsigned long long seed = WS_SIM_SEED;
     unsigned long long completed = 0, steps = 0, generated = 0, max_depth = 0;
     for (unsigned long long id = 0; id < WS_SIM_TRACES; id++) {
         State s;
-        Walk w;
-        w.rng = seed_mix ^ ws_mix(id + WS_GAMMA);
+        Walk w = ws_sim_seed(seed, id);
         s = ws_load(init + ws_below(w.rng, n_init) * WS_W);
-        w.generated = 0;
-        w.steps = 0;
-        w.status = SIM_RUNNING;
-        w.err = 0;
-        w.code = 0;
-        w.pad = 0;
         while (w.status == SIM_RUNNING && w.steps < WS_SIM_DEPTH) {
             w.status = ws_sim_step(s, w, WS_SIM_DEADLOCK);
         }

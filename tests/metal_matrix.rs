@@ -413,7 +413,10 @@ Pos == <<x, y>>
         let (pkg, art, x) = fixture::all_pruned();
         assert_eq!(x, 1);
         let model = fixture::model(&art);
-        let codes = Simulator::new(&model).unwrap().init_codes().unwrap();
+        let codes = Simulator::new(&model, warpspec_metal::StepRule::Successor)
+            .unwrap()
+            .init_codes()
+            .unwrap();
         assert!(codes.is_empty());
         let initial = model
             .meta()
