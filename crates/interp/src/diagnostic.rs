@@ -128,7 +128,7 @@ pub(crate) struct CallStack {
 }
 
 /// Whether TLC can print the value without normalizing a set or materializing a lazy value
-fn formats_without_source(v: &Value) -> bool {
+pub(crate) fn formats_without_source(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(formats_without_source),
@@ -228,8 +228,17 @@ impl Machine<'_> {
     }
 
     /// `fault` as an evaluation outside the call-stack tool ([`Self::fingerprinting`]) raises
-    /// it: never through a value's source, which a pass over Init would go past
+    /// it: only a value already built by Init can carry a source into the VIEW
     pub(crate) fn unsourced(&self, fault: Fault) -> Fault {
+        if self
+            .calls
+            .failure
+            .borrow()
+            .as_ref()
+            .is_some_and(|f| matches!(f.diagnostic.stack, DiagnosticStack::State { .. }))
+        {
+            return fault;
+        }
         let fault = match fault {
             Fault::Sourced(why) => Fault::Eval(why),
             other => other,

@@ -457,6 +457,7 @@ mod tests {
             body: Expr::bool(true),
             constant: true,
             startup: crate::evaluation::Startup::PerUse,
+            startup_reads_state: false,
             least_level: 0,
             read_once: Vec::new(),
             uses_cfg_replace: false,

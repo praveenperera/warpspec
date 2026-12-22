@@ -343,7 +343,8 @@ impl From<Result<Report, Stop>> for Reference {
                 counts: totals(&r),
                 prints: r.prints,
             },
-            Err(Stop::Unsupported(_) | Stop::UnsupportedAfterStartup { .. }) => Self {
+            Err(Stop::Startup { stop, .. }) => Self::from(Err(*stop)),
+            Err(Stop::Unsupported(_)) => Self {
                 end: End::Refused,
                 counts: None,
                 prints: Vec::new(),

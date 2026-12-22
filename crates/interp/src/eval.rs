@@ -3735,6 +3735,9 @@ impl<'p> Machine<'p> {
                 return fv
                     .select_placing_miss(&k, self.budget(), |reason| {
                         match source {
+                            // formatting a nested value can fail before the receiver raises
+                            ValueSource::Built(_)
+                                if !crate::diagnostic::formats_without_source(&fv) => {}
                             ValueSource::Built(at) => self.freeze(
                                 crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
                                 Some(at),
