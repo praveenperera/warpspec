@@ -446,10 +446,13 @@ pub struct StartupSnapshot {
 }
 
 /// The model names a group member moves, by rank in the frozen store
-struct FrozenPermutation(Vec<(usize, usize)>);
+pub(crate) struct FrozenPermutation(Vec<(usize, usize)>);
 
 impl FrozenPermutation {
-    fn freeze(moves: &HashMap<Atom, Value>, names: &[String]) -> Result<Self, CompileDecline> {
+    pub(crate) fn freeze(
+        moves: &HashMap<Atom, Value>,
+        names: &[String],
+    ) -> Result<Self, CompileDecline> {
         let rank = |a: &Atom| {
             if names.get(a.rank()).map(String::as_str) != Some(a.as_str()) {
                 return Err(CompileDecline::InternOrder);
@@ -467,6 +470,14 @@ impl FrozenPermutation {
         }
         pairs.sort_unstable();
         Ok(Self(pairs))
+    }
+
+    /// The moves over `atoms`, a thawed machine's atoms by their rank in the frozen store
+    pub(crate) fn thaw(&self, atoms: &[Atom]) -> HashMap<Atom, Value> {
+        self.0
+            .iter()
+            .map(|&(from, to)| (atoms[from].clone(), Value::Model(atoms[to].clone())))
+            .collect()
     }
 
     fn project(&self, tree: &Tree, names: &[String]) -> Result<Permutation, CompileDecline> {

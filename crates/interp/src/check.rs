@@ -1206,6 +1206,8 @@ const FAN_CHUNK: u128 = 1024;
 struct InitFan<'a, 'm, 'p> {
     m: &'m Machine<'p>,
     prog: &'p Program,
+    /// The SYMMETRY's permutations, for the pool this may leave to Next
+    perms: Vec<HashMap<Atom, Value>>,
     limits: Limits,
     /// Whether the workers may evaluate the invariants: they read no `TLCGet("level")`
     check_invs: bool,
@@ -1232,7 +1234,13 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
             return false;
         }
         if self.pool.is_none() {
-            *self.pool = ParPool::new(self.m, self.prog, &self.limits, self.m.deadline());
+            *self.pool = ParPool::new(
+                self.m,
+                self.prog,
+                &self.perms,
+                &self.limits,
+                self.m.deadline(),
+            );
             self.no_pool = self.pool.is_none();
         }
         self.pool.is_some()
@@ -3083,13 +3091,6 @@ fn unreduced_liveness<'p>(
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
-/// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
-/// which TLC warns "contains less than two elements" and checks without symmetry, though its
-/// one member may be a permutation other than the identity
-pub(crate) fn permutations_of<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
-    permutations(m, e)
-}
-
 /// Result of canonicalizing a state under `SYMMETRY`
 #[derive(Debug, PartialEq)]
 pub(crate) struct Orbit {
@@ -3417,6 +3418,9 @@ fn written_without_operands(e: &Expr) -> bool {
     }
 }
 
+/// The permutations of the SYMMETRY whose defining body is `e`, each a map of model values; none
+/// for a set of fewer than two, which TLC warns "contains less than two elements" and checks
+/// without symmetry, though its one member may be a permutation other than the identity
 pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
     // TLC takes only a set it holds listed, of functions it holds built, and stops (exit 255)
@@ -4286,6 +4290,7 @@ impl<'m, 'p> Search<'m, 'p> {
         .then(|| InitFan {
             m,
             prog,
+            perms: self.perms.clone(),
             limits: self.limits.clone(),
             check_invs: !par::inv_uses_level(prog),
             started: None,
@@ -4610,7 +4615,13 @@ impl<'m, 'p> Search<'m, 'p> {
 
             let use_par = par_eligible && level.len() >= par::PAR_THRESHOLD;
             if use_par && pool.is_none() {
-                pool = ParPool::new(self.m, self.prog, &self.limits, self.m.deadline());
+                pool = ParPool::new(
+                    self.m,
+                    self.prog,
+                    &self.perms,
+                    &self.limits,
+                    self.m.deadline(),
+                );
                 if pool.is_none() {
                     par_eligible = false;
                 }

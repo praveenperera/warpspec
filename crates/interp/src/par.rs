@@ -25,7 +25,7 @@ use warpspec_tlc_value::RecordForm;
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
 };
-use crate::check::{Breach, CheckError, Limits, NextCause, Pruner, permutations_of};
+use crate::check::{Breach, CheckError, Limits, NextCause, Pruner};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
@@ -33,7 +33,7 @@ use crate::fingerprint::{self, State};
 use crate::list::List;
 use crate::live::Recorder;
 use crate::load::{FrozenProgram, Program};
-use crate::snapshot::FrozenSemanticStore;
+use crate::snapshot::{FrozenPermutation, FrozenSemanticStore};
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
 };
@@ -1412,6 +1412,8 @@ struct WorkerInit {
     /// values it kept, its model values and whether IOUtils read its environment, which each
     /// worker then holds through the interned names it starts from rather than reads again
     store: FrozenSemanticStore,
+    /// The group startup resolved from the SYMMETRY, which no worker evaluates again
+    permutations: Vec<FrozenPermutation>,
     limits: Limits,
     deadline: Option<Instant>,
 }
@@ -1535,6 +1537,7 @@ impl ParPool {
     pub(crate) fn new(
         m: &Machine<'_>,
         prog: &Program,
+        perms: &[HashMap<Atom, Value>],
         limits: &Limits,
         deadline: Option<Instant>,
     ) -> Option<Self> {
@@ -1551,6 +1554,11 @@ impl ParPool {
         // values holding a lazy closure live in the coordinator's arena and cannot move to a
         // worker
         let store = FrozenSemanticStore::freeze(m).ok()?;
+        let permutations = perms
+            .iter()
+            .map(|p| FrozenPermutation::freeze(p, store.names()))
+            .collect::<Result<_, _>>()
+            .ok()?;
         let base_atoms: Vec<Atom> = store
             .names()
             .iter()
@@ -1561,6 +1569,7 @@ impl ParPool {
         let init = Arc::new(WorkerInit {
             program: Arc::clone(prog.frozen()),
             store,
+            permutations,
             limits: limits.clone(),
             deadline,
         });
@@ -1812,17 +1821,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         guard.armed = false;
         return;
     }
-    let perms = match &prog.plan.symmetry {
-        Some(e) => match permutations_of(&m, e) {
-            Ok(p) => p,
-            Err(_) => {
-                mark_init(&shared, true);
-                guard.armed = false;
-                return;
-            }
-        },
-        None => Vec::new(),
-    };
+    let perms: Vec<_> = init.permutations.iter().map(|p| p.thaw(&atoms)).collect();
     let props = match crate::live::resolve_props(&m) {
         Ok(p) => p,
         Err(_) => {
@@ -2920,6 +2919,59 @@ mod tests {
                 .unwrap()
             );
         }
+    }
+
+    #[test]
+    fn the_pool_starts_under_every_symmetry_startup_accepts() {
+        use crate::load::{LoadMode, Options, load};
+        use crate::startup::{Begun, run_startup};
+
+        let dir =
+            std::env::temp_dir().join(format!("warpspec_pool_symmetry_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a spec directory");
+        let (spec, cfg) = (dir.join("M.tla"), dir.join("M.cfg"));
+        for (sy, extra, group) in [
+            ("Permutations({a})", "", 0),
+            (r"{[i \in {a} |-> 1]}", "", 0),
+            (r"{f \in Permutations({1}) : FALSE}", "", 0),
+            ("Permutations({a, b})", "", 1),
+            ("Permutations({a})", "Sy <- Pair", 1),
+        ] {
+            std::fs::write(
+                &spec,
+                format!(
+                    "---- MODULE M ----\nEXTENDS TLC\nCONSTANTS a, b\nVARIABLE x\n\
+                     Pair == Permutations({{a, b}})\nSy == {sy}\nInit == x = a\n\
+                     Next == UNCHANGED x\n====\n"
+                ),
+            )
+            .expect("write the spec");
+            std::fs::write(
+                &cfg,
+                format!("INIT Init NEXT Next SYMMETRY Sy CONSTANTS a = a b = b {extra}"),
+            )
+            .expect("write the cfg");
+            let opts = Options {
+                workers: 2,
+                ..Options::default()
+            };
+            let prog = load(&spec, &cfg, &opts, LoadMode::Bfs).expect("load the spec");
+            let m = Machine::with_limits(
+                &prog,
+                crate::capability::grant(crate::capability::Recorded::default()),
+                Cutoff::default(),
+                Default::default(),
+                crate::eval::stack_for(None),
+            );
+            let Begun::Searching(started) = run_startup(&m, &mut Vec::new()).expect("startup")
+            else {
+                panic!("{sy} {extra}: expected a search");
+            };
+            assert_eq!(started.perms.len(), group, "{sy} {extra}");
+            let pool = ParPool::new(&m, &prog, &started.perms, &Limits::default(), None);
+            assert_eq!(pool.map(|p| p.handles.len()), Some(2), "{sy} {extra}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the spec directory");
     }
 
     /// A worker that panics as it starts fails the pool, which joins every peer first

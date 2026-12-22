@@ -4527,6 +4527,48 @@ Prop == []<>(x \in {{1,2}})
 }
 
 #[test]
+fn parallel_workers_search_under_the_symmetry_startup_resolved() {
+    let run = |sy: &str, extra: &str, workers: u32| {
+        counts(run_text(
+            "parallel_symmetry",
+            &format!(
+                r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+CONSTANTS a, b, Proc
+VARIABLES x, p
+Pair == Permutations({{a, b}})
+Sy == {sy}
+Init == x \in 1..40 /\ p \in {{a, b}}
+Next == UNCHANGED <<x, p>>
+===="#
+            ),
+            &format!("INIT Init NEXT Next SYMMETRY Sy CONSTANTS a = a b = b Proc = {{1}} {extra}"),
+            &Options {
+                workers,
+                ..Options::default()
+            },
+        ))
+    };
+    // TLC's counts, on levels wide enough to start the workers
+    for (sy, extra, expected) in [
+        ("Permutations({a})", "", (80, 160)),
+        (r"{[i \in {a} |-> 1]}", "", (80, 160)),
+        (r"{f \in Permutations(Proc) : FALSE}", "", (80, 160)),
+        ("Permutations({a, b})", "", (40, 120)),
+        // the cfg's replacement is the SYMMETRY, not the definition it replaces
+        ("Permutations({a})", "Sy <- Pair", (40, 120)),
+    ] {
+        for workers in [1, 2] {
+            assert_eq!(
+                run(sy, extra, workers),
+                expected,
+                "{sy} {extra} workers={workers}"
+            );
+        }
+    }
+}
+
+#[test]
 fn instance_override_leaves_other_declarations_with_the_same_name_alone() {
     for (extends, sibling, other, expected) in [
         ("", "Foo == 5", "Foo", 5),
