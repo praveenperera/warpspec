@@ -48,10 +48,12 @@ use warpspec_sema::plan::{
     CfgOp, CfgTarget, CheckPlan, ResolvedProgram, StartupKind, StartupOrder, StartupStep,
     SubstituteFailure,
 };
+use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::{AstSite, DefScope, FreshScopes, Globals, Resolver, Scope};
 
 mod locals;
 mod locations;
+pub(crate) mod sites;
 
 /// Source location reported by `TLCGet("spec")` entries (`[beginLine, beginColumn, endLine,
 /// endColumn, module]`).
@@ -103,128 +105,6 @@ pub(crate) struct SpecInfo {
     pub(crate) variables: Option<Vec<SpecEntry>>,
     pub(crate) actionconstraints: Option<Vec<SpecEntry>>,
     pub(crate) constraints: Option<Vec<SpecEntry>>,
-}
-
-/// A derived read takes precedence even if another coordinate retains the variable
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ViewRead {
-    Omitted,
-    Direct,
-    Derived,
-}
-
-#[derive(Default)]
-pub(crate) struct ViewProjection {
-    reads: Vec<ViewRead>,
-    uses_ctx: bool,
-    state_level: bool,
-}
-
-impl ViewProjection {
-    pub(crate) fn order_independent(&self, moved: &[bool]) -> bool {
-        // fixed coordinates never break orbit ties. Moving coordinates must either
-        // be invisible or identify the entire orbit without observing its minimum
-        let mut visible = None;
-        for (i, &moves) in moved.iter().enumerate() {
-            if moves {
-                let read = self.reads[i];
-                if read == ViewRead::Derived || visible.is_some_and(|prev| prev != read) {
-                    return false;
-                }
-                visible = Some(read);
-            }
-        }
-        !self.uses_ctx
-    }
-
-    fn analyze(view: &Expr, ops: &[OpDef], vars: usize) -> Self {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Position {
-            Coordinate,
-            Expression,
-        }
-        #[derive(Clone, Copy, Default)]
-        enum Visit {
-            #[default]
-            New,
-            Active,
-            Done,
-        }
-        fn walk(
-            e: &Expr,
-            pos: Position,
-            ops: &[OpDef],
-            visits: &mut [[Visit; 2]],
-            out: &mut ViewProjection,
-        ) {
-            use ExprKind::*;
-            use Position::Expression;
-            let mut children = Expression;
-            match &e.kind {
-                Var(i) => {
-                    let read = &mut out.reads[i.index()];
-                    if pos == Expression {
-                        *read = ViewRead::Derived;
-                    } else if *read == ViewRead::Omitted {
-                        *read = ViewRead::Direct;
-                    }
-                }
-                // SANY rejects duplicate record fields before lowering
-                Tuple(_) | Record(_) | Label(_) => children = pos,
-                Call(id, _) | OpRef(id) => {
-                    let op = &ops[id.index()];
-                    let role = if matches!(&e.kind, Call(_, args) if args.is_empty())
-                        && op.params.is_empty()
-                        && !op.recursive
-                    {
-                        pos
-                    } else {
-                        Expression
-                    };
-                    // a shared definition may occur both as a coordinate and inside a test
-                    let slot = role as usize;
-                    match visits[id.index()][slot] {
-                        Visit::Active | Visit::Done => {}
-                        Visit::New => {
-                            visits[id.index()][slot] = Visit::Active;
-                            walk(&op.body, role, ops, visits, out);
-                            visits[id.index()][slot] = Visit::Done;
-                        }
-                    }
-                }
-                Primed(_) | Prime(_) | Unchanged(_) | Enabled(_) => out.uses_ctx = true,
-                Builtin(bi, _) => match bi {
-                    BuiltinId::TlcGet | BuiltinId::TlcSet | BuiltinId::Java(JavaNative::Trace) => {
-                        out.uses_ctx = true;
-                        out.state_level = true;
-                    }
-                    _ if bi.impure() || matches!(bi, BuiltinId::Java(JavaNative::TlcFp)) => {
-                        out.uses_ctx = true;
-                    }
-                    _ => {}
-                },
-                Lit(..) | Const(..) | EvalError(..) | Unsupported(..) | Local(..) | Fresh(..)
-                | CallLocal(..) | Lambda(..) | And(..) | Or(..) | Not(..) | Implies(..)
-                | Equiv(..) | Eq(..) | Neq(..) | In(..) | NotIn(..) | If(..) | Case(..)
-                | Let(..) | Quant(..) | Choose(..) | SetEnum(..) | SetFilter(..) | SetMap(..)
-                | FuncCons(..) | FuncSet(..) | RecordSet(..) | Except(..) | App(..) | Field(..)
-                | Product(..) | SquareAct(..) | AngleAct(..) | Compose(..) | Temporal(..) => {}
-            }
-            e.each_child(&mut |child| walk(child, children, ops, visits, out));
-        }
-        let mut out = Self {
-            reads: vec![ViewRead::Omitted; vars],
-            ..Self::default()
-        };
-        walk(
-            view,
-            Position::Coordinate,
-            ops,
-            &mut vec![[Visit::New; 2]; ops.len()],
-            &mut out,
-        );
-        out
-    }
 }
 
 /// A spec and its cfg, ready to check, as one machine reads it: the [`FrozenProgram`] every
@@ -385,6 +265,12 @@ pub struct FrozenProgram {
     pub(crate) coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub(crate) dump: Option<crate::diag::DumpOption>,
+    /// The counterexample files TLC writes among its POSTCONDITIONs (`--dump-trace-json`,
+    /// `--dump-trace-tla`)
+    pub(crate) trace_dumps: Vec<crate::diag::TraceDump>,
+    /// Where the spec writes its actions, kept for a run whose coverage or trace dumps name
+    /// them
+    pub(crate) sites: Option<sites::Sites>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub(crate) continue_search: Option<warpspec_abi::check_order::ContinueExitPolicy>,
     /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
@@ -651,6 +537,9 @@ pub struct Options {
     pub coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub dump: Option<crate::diag::DumpOption>,
+    /// Counterexample files to write, in the order TLC writes them (`--dump-trace-json`,
+    /// `--dump-trace-tla`)
+    pub trace_dumps: Vec<crate::diag::TraceDump>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub continue_search: bool,
     /// How to group continued failures and choose the exit code
@@ -688,6 +577,7 @@ impl Default for Options {
             workers: 1,
             coverage: false,
             dump: None,
+            trace_dumps: Vec::new(),
             continue_search: false,
             continue_policy: warpspec_abi::check_order::ContinueExitPolicy::RankedPrimary,
             simulate_mode: false,
@@ -3935,7 +3825,7 @@ impl<'a> Loader<'a> {
         // whereas constant-level builtins like PrintT still are.
         if let (Some(n), Some(e)) = (&cfg.view, &view)
             && level(e) == Level::Constant
-            && !view_projection.state_level
+            && !view_projection.reads_search_state()
             && !matches!(&e.kind, ExprKind::Call(id, _) if ops[id.index()].body.is_bare_literal())
         {
             return Err(unsupported(format!("the VIEW {n}, a constant")));
@@ -4103,6 +3993,14 @@ impl<'a> Loader<'a> {
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
         // each appended `_Track` call is a single unsplit conjunct
         let user_conjuncts = conjuncts.len() - (constraints.len() - user_constraints);
+        let sites = (opts.coverage || !opts.trace_dumps.is_empty())
+            .then(|| {
+                let init = spec_init_names.as_ref().and_then(|names| names.first());
+                let init = init.map(|n| self.replace.get(n).unwrap_or(n).clone());
+                let root = self.modules.last()?;
+                Some(sites::Sites::new(&root.name, &self.parsed, init))
+            })
+            .flatten();
         let spec_info = SpecInfo {
             inits: spec_init_names.and_then(|ns| {
                 ns.iter()
@@ -4263,8 +4161,8 @@ impl<'a> Loader<'a> {
             let walk = init.iter().chain([&next]).chain(&view).any(observed);
             // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION;
             // without any named finalizer or printing walk, nothing observes the witness walk
-            let finalizer =
-                (finalizes && named) || (mode != LoadMode::Finalized && opts.counterexample);
+            let finalizer = (finalizes && (named || !opts.trace_dumps.is_empty()))
+                || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
         let uses_trace = {
@@ -4388,6 +4286,8 @@ impl<'a> Loader<'a> {
             finalizes,
             coverage: opts.coverage,
             dump: opts.dump.clone(),
+            trace_dumps: opts.trace_dumps.clone(),
+            sites,
             continue_search: opts.continue_search.then_some(opts.continue_policy),
             simulate_mode: opts.simulate_mode,
             dfid: opts.dfid,

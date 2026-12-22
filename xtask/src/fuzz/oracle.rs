@@ -1754,7 +1754,7 @@ mod tests {
             Outcome::Unanswered(Unanswered::Encoding)
         );
 
-        let refused = r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","reason":"unsupported","message":"unsupported: RandomElement"}}"#;
+        let refused = r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"unsupported","message":"unsupported: RandomElement"}}"#;
         assert_eq!(
             parse_warpspec(refused, Some(1), rustc).outcome,
             Outcome::Unanswered(Unanswered::Backend)
@@ -1818,8 +1818,8 @@ mod tests {
                 "{fault}"
             );
         }
-        // every stop exits with its kind's code, 1 for a usage stop (`src/report/stop.rs`)
-        let lowering = r#"{"result":"stopped","exit_code":1,"error":{"kind":"usage","reason":"unsupported","message":"--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: SUBSET"}}"#;
+        // every stop exits with its kind's code, 1 for a runner stop (`src/report/stop.rs`)
+        let lowering = r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"unsupported","message":"--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: SUBSET"}}"#;
         assert_eq!(
             parse_warpspec(lowering, Some(1), CpuBackend::Jit).outcome,
             Outcome::Unanswered(Unanswered::Backend)

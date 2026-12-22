@@ -2449,6 +2449,8 @@ pub mod claim {
             /// Distinct initial states after constraints and deduplication
             roots: u64,
         },
+        /// Drained queue with the graph a dump or coverage reads, whose rows give the totals
+        Recorded(History),
         /// During Init
         InitFailure(InitExit),
         /// During a worker expansion
@@ -3728,6 +3730,11 @@ pub mod claim {
                             counts(totals.finished_with_roots(*roots, self.request.deadlock))?;
                             self.index.initial = *roots;
                             Ok(ClosingTotals::Bfs(*totals))
+                        }
+                        BfsExit::Recorded(h) => {
+                            let t = self.history(h, &[], None)?;
+                            counts(matches!(t, ClosingTotals::Bfs(b) if b.queue == 0))?;
+                            Ok(t)
                         }
                         BfsExit::Paused(p) => {
                             counts(p.frontier.reachable_with_deadlock(self.request.deadlock))?;

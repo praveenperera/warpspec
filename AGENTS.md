@@ -15,8 +15,8 @@ checks with both VIEW and SYMMETRY rather than checking cycles of orbits.
 Classify every TLC difference before changing code or test expectations:
 
 1. **Supported semantics and CLI behavior.** Implement one stable rule for the class.
-   Include configuration resolution, evaluation order, documented user-facing CLI limits
-   (such as `-maxSetSize`, `-depth`, and `-deadlock`), tool frames, exit codes and
+   Include configuration resolution, evaluation order, documented user-facing CLI options
+   and limits (such as `-maxSetSize`, `-depth`, and `-deadlock`), tool frames, exit codes and
    observable model effects.
 2. **Java implementation accidents.** Refuse the smallest affected operation and
    conditions, except where the bounded interpreter compatibility rule below applies. Do
@@ -26,7 +26,8 @@ Classify every TLC difference before changing code or test expectations:
    emulations already on `master` (such as OpenJDK `System.getenv()` order in
    `warpspec-sema`, Java TimSort in `warpspec-tlc-value` and `warpspec-interp`, SANY
    `Hashtable` symbol order in `warpspec-syntax`, lazy-set source/cache tracking in
-   `warpspec-tlc-value`, the recursive temporal operator stack overflow diagnostic and oversized cfg integer general-error exit 255 under `--tlc-ints`)
+   `warpspec-tlc-value`, the recursive temporal operator stack overflow diagnostic,
+   and the exit 255 for oversized positive configuration integers under `--tlc-ints`)
    are frozen. Refuse cyclic action subscripts and uncaught action casts of non-definitions
    rather than reporting JVM crashes as specification errors.
 3. **Known TLC soundness bugs and artificial implementation limits.** Compute the

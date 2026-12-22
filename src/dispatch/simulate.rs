@@ -1,6 +1,6 @@
 //! Bind each walk to one startup and publish only the verified result
-use super::{CheckEffects, Engine, Path, Retry, Run, eligibility, report};
-use crate::request::{Backend, Cpu, Depth, Mode, Request, Seed};
+use super::{CheckEffects, CpuOnly, Engine, Path, Retry, Run, eligibility, report};
+use crate::request::{Backend, Cpu, Depth, Mode, Request, Seed, Walk};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
@@ -10,13 +10,13 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, FinalReport, LiveEffects, ReadyRun, RunConfig, SimOptions, StartupOutcome,
-    Stop, WalkKind, WalkPlan,
+    self as interp, FinalReport, LiveEffects, Options, ReadyRun, RunConfig, SimOptions,
+    StartupOutcome, Stop, WalkKind, WalkPlan,
 };
 
 pub(super) fn check(
     r: Request,
-    cpu_option: Option<&'static str>,
+    cpu_option: Option<CpuOnly>,
     mut output: report::Output,
     effects: &std::sync::Arc<CheckEffects>,
     cache: Option<&crate::cache::Store>,
@@ -24,6 +24,58 @@ pub(super) fn check(
     let Mode::Walk(w) = r.mode else {
         unreachable!()
     };
+    let plan = match plan(w, &r.options, output.tlc.is_some()) {
+        Ok(plan) => plan,
+        Err(stop) => return output.stop(stop),
+    };
+    // nothing shares the printer before its search starts
+    if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
+        tlc.simulation_seed = Some(plan.options.startup_seed as i64);
+    }
+    let mut prints = Vec::new();
+    let config = RunConfig {
+        grant: effects.grant(),
+        limits: Default::default(),
+        options: r.options,
+    };
+    let result = interp::startup_walk(&r.spec, &r.cfg, config, plan, |started| match started {
+        StartupOutcome::Settled(done) => {
+            if let Backend::Gpu { cuda } = r.backend {
+                let found = output.settled_message(&done);
+                prints = done.prints;
+                Err(eligibility::mode(
+                    cuda,
+                    &format!("startup settled the check before the GPU walks: {found}"),
+                    &mut output,
+                ))
+            } else {
+                Ok(report::Completion::settled(done))
+            }
+        }
+        StartupOutcome::Ready(ready) => {
+            prints = ready.startup_prints();
+            // the TLC transcript has no message for a walk's live counts
+            if output.tlc.is_none() {
+                output.report_progress(&ready);
+            }
+            eligibility::dispatch_walks(
+                ready,
+                r.backend,
+                cpu_option,
+                r.compile,
+                cache,
+                &mut output,
+                |ready, cpu, output| {
+                    execute(ready, cpu, r.compile, cache, output).map(report::Completion::finished)
+                },
+            )
+        }
+    });
+    output.show(result, prints, effects)
+}
+
+/// The walks `w` asks for, drawing a seed where it fixes none
+pub(super) fn plan(w: Walk, options: &Options, tlc: bool) -> Result<WalkPlan, Stop> {
     let (seed, replay) = match w.seed {
         Seed::Random => (
             RandomState::new().build_hasher().finish() & ((1 << 53) - 1),
@@ -34,16 +86,13 @@ pub(super) fn check(
     if let Some(id) = replay
         && id >= w.traces
     {
-        return output.stop(Stop::Unsupported(format!(
+        return Err(Stop::Unsupported(format!(
             "--replay {id}: the run walks behaviors 0 to {}",
             w.traces - 1
         )));
     }
-    let workers = r.options.workers;
-    if let Some(tlc) = &mut output.tlc {
-        tlc.simulation_seed = Some(seed as i64);
-    }
-    let plan = WalkPlan {
+    let workers = options.workers;
+    Ok(WalkPlan {
         kind: if w.generate {
             WalkKind::Generate
         } else {
@@ -60,47 +109,12 @@ pub(super) fn check(
             seed: warpspec_abi::walk::behavior_seed(seed, w.aril),
             startup_seed: seed,
             replay,
-            refuse_draws: output.tlc.is_some() && r.options.seed.is_some(),
+            refuse_draws: tlc && options.seed.is_some(),
             file: w.file,
             workers,
             per_worker: Some(w.traces / u64::from(workers)),
         },
-    };
-    let mut prints = Vec::new();
-    let config = RunConfig {
-        grant: effects.grant(),
-        limits: Default::default(),
-        options: r.options,
-    };
-    let result = interp::startup_walk(&r.spec, &r.cfg, config, plan, |started| match started {
-        StartupOutcome::Settled(done) => {
-            if let Backend::Gpu { cuda } = r.backend {
-                prints = done.prints;
-                Err(eligibility::mode(
-                    cuda,
-                    "startup settled the check before the GPU walks",
-                    &mut output,
-                ))
-            } else {
-                Ok(report::Completion::settled(done))
-            }
-        }
-        StartupOutcome::Ready(ready) => {
-            prints = ready.startup_prints();
-            eligibility::dispatch_walks(
-                ready,
-                r.backend,
-                cpu_option,
-                r.compile,
-                cache,
-                &mut output,
-                |ready, cpu, output| {
-                    execute(ready, cpu, r.compile, cache, output).map(report::Completion::finished)
-                },
-            )
-        }
-    });
-    output.show(result, prints, effects)
+    })
 }
 
 fn execute(

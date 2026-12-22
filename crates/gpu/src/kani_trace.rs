@@ -75,7 +75,7 @@ fn ordered_record() {
     let mut r = OrderedRecords::zeroed(1, 1, 2);
     (r.outcome[0], r.code[0], r.site[0]) = outcome.operands();
     r.cursor[1] = site;
-    let row = r.builds(1, 2).unwrap();
+    let row = r.row(0..1, 1, 2).unwrap();
     assert!(row.len() == 1 && row[0].cursor[1] == site);
     match row[0].result {
         Candidate::Overflow { site: at, .. } => assert!(if kind == Kind::Overflow {

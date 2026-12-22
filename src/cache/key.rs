@@ -33,18 +33,23 @@ fn field(hash: &mut Sha256, value: impl AsRef<[u8]>) {
     hash.update(bytes);
 }
 
+/// Where a check run with `opts` looks for the modules its spec names
+pub(crate) fn library(opts: &Options) -> Library {
+    let dirs = opts
+        .lib_first
+        .iter()
+        .cloned()
+        .map(SearchDir::Dir)
+        .chain([SearchDir::RootDir])
+        .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
+        .collect();
+    Library::with_path(dirs)
+}
+
 impl Sources {
     pub(crate) fn read(spec: &Path, cfg: &Path, opts: &Options) -> Result<Self> {
         let mut hash = Sha256::new();
-        let dirs = opts
-            .lib_first
-            .iter()
-            .cloned()
-            .map(SearchDir::Dir)
-            .chain([SearchDir::RootDir])
-            .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
-            .collect();
-        let checked = check_file(spec, &Library::with_path(dirs));
+        let checked = check_file(spec, &library(opts));
         for source in checked.sources() {
             field(&mut hash, source.name.as_bytes());
             if let Some(path) = &source.path {

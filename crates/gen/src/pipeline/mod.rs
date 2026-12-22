@@ -21,6 +21,9 @@
 //! metadata leaves out a check TLC makes. A GPU package is then sealed for emission through
 //! [`CompiledPackage::gpu_module`] and [`CompiledPackage::runnable_gpu`], never by a probe or
 //! a fallback that drops checks.
+//!
+//! A SYMMETRY's permutations are parsed once, before the solve, into the group (`symmetry`) that
+//! the solve closes its covers over and lowering canonicalizes each state with.
 //! Nothing in this module imports `warpspec-tlc-value`, tracks TLC heap history, emits raw
 //! Rust text, or retries through a feedback side channel
 
@@ -29,8 +32,11 @@ pub mod core_ir;
 pub mod lower;
 pub mod schema;
 pub mod specialize;
+pub mod survey;
+mod symmetry;
 pub mod types;
 
+pub use survey::{GpuRefusal, Survey};
 pub use types::{
     Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant,
@@ -48,7 +54,11 @@ pub fn compile(
     input: &CompilerInput<'_>,
     options: CompileOptions,
 ) -> Result<CompiledPackage, LowerError> {
-    let solved = analysis::analyze(input, options)?;
+    package(analysis::analyze(input, options)?)
+}
+
+/// The passes after the analysis, whose first decline is the check's
+fn package(solved: analysis::Solved<'_, '_>) -> Result<CompiledPackage, LowerError> {
     if matches!(
         solved.proof(solved.search.init.id()),
         analysis::Proof::Proven {

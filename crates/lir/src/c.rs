@@ -43,8 +43,10 @@ pub enum Dialect {
 }
 
 impl Dialect {
-    /// Widest integer the platform compiler accepts
-    pub fn integer_limit(self) -> IntegerLimit {
+    /// Widest integer the dialect's compiler accepts on this platform, the one owner of that
+    /// limit for the lowering, the options NVRTC takes and what it is asked to compile. NVRTC
+    /// has `__int128` only where the host's C++ does, which MSVC on Windows does not
+    pub const fn integer_limit(self) -> IntegerLimit {
         match self {
             Self::Cuda if cfg!(windows) => IntegerLimit::Bits64,
             Self::Cuda | Self::Msl => IntegerLimit::Bits128,

@@ -27,6 +27,24 @@ pub const MIN_SYM_CANDS: u64 = 4096;
 /// Most slots a table holds: the slot of a key is `((fp >> 32) * slots) >> 32`.
 pub const MAX_SLOTS: u64 = 1 << 32;
 
+/// Refuses frontier sizes no search on `engine` can start with: `first` states, growing to
+/// at most `max`, where the engine's kernels count at most `limit`. An impossible size is a
+/// capacity the engine lacks, so it declines the same way on every engine
+pub fn check_frontier(
+    engine: &str,
+    (first, max): (u64, u64),
+    limit: Option<u64>,
+) -> Result<(), SearchError> {
+    let most = limit.unwrap_or(u64::MAX);
+    if (1..=max).contains(&first) && max <= most {
+        return Ok(());
+    }
+    let range = limit.map_or("at least 1 state".into(), |n| format!("1 to {n} states"));
+    Err(SearchError::Capacity(format!(
+        "the {engine} frontier holds {range}, so it cannot start at {first} and grow to {max}"
+    )))
+}
+
 /// The slots a growing table of `slots` moves to: fourfold while below `fourfold_below`,
 /// then twofold; never past `max`.
 pub fn grown_slots_with(slots: u64, max: u64, fourfold_below: u64) -> u64 {

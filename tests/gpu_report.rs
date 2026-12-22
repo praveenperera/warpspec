@@ -19,6 +19,9 @@ const BACKEND: &str = if cfg!(all(feature = "metal", target_os = "macos")) {
     "CUDA"
 };
 
+/// A spec the pipeline compiles for the GPU
+const ELIGIBLE: &str = "tests/specs/ContinueGrid.tla";
+
 /// The device lines of a machine whose GPU `WARPSPEC_NO_GPU` keeps off
 const NO_DEVICE: &str = "device: none usable: WARPSPEC_NO_GPU is set\n  to use a GPU here: unset WARPSPEC_NO_GPU (it keeps every check off the GPU)\n";
 
@@ -79,7 +82,7 @@ fn no_device() -> Value {
 
 #[test]
 fn an_eligible_spec_is_eligible_on_a_machine_without_a_gpu() {
-    let spec = "tests/specs/Coverage.tla";
+    let spec = ELIGIBLE;
     let out = report(spec, &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert_eq!(
@@ -95,7 +98,7 @@ fn an_eligible_spec_is_eligible_on_a_machine_without_a_gpu() {
     assert_eq!(v["device"], no_device(), "{v}");
     let abs = |p: &str| repo().join(p).to_string_lossy().into_owned();
     assert_eq!(v["spec"], abs(spec), "{v}");
-    assert_eq!(v["cfg"], abs("tests/specs/Coverage.cfg"), "{v}");
+    assert_eq!(v["cfg"], abs("tests/specs/ContinueGrid.cfg"), "{v}");
 
     // a flag the GPU searches lack keeps the same spec off them
     let v = report_json(spec, &["--continue"]);
@@ -210,12 +213,14 @@ fn a_spec_that_does_not_parse_keeps_the_checks_exit_code() {
     let spec = spec.to_str().expect("utf-8 path");
 
     let out = report(spec, &[]);
-    let text = stdout(&out);
+    let text = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(150), "{text}");
     assert!(
-        text.starts_with("warpspec: spec: parse error in module Bad at line 3"),
+        text.starts_with("spec: parse error in module Bad at line 3"),
         "{text}"
     );
+    let check = warpspec(&["check", spec]).output().expect("run warpspec");
+    assert_eq!(check, out);
 
     let out = report(spec, &["--json"]);
     let v = json(&out);
@@ -259,12 +264,125 @@ fn a_spec_whose_assume_runs_a_process_is_refused_without_running_it() {
     assert!(!dir.path().join("ran").exists(), "the report ran IOExec");
 }
 
+/// Runs `warpspec check ARGS` on a one-state spec with the line `startup` and the cfg line
+/// `checked`, with no GPU usable
+fn check_printing(startup: &str, checked: &str, args: &[&str]) -> Output {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("ReportPrint.tla"),
+        format!(
+            "---- MODULE ReportPrint ----\nEXTENDS TLC\nVARIABLE x\n{startup}\n\
+             Init == x = 0\nNext == x' = x\n====\n"
+        ),
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("ReportPrint.cfg"),
+        format!("INIT Init\nNEXT Next\n{checked}\n"),
+    )
+    .expect("write the cfg");
+    warpspec(&[&["check", "ReportPrint.tla"], args].concat())
+        .current_dir(dir.path())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .output()
+        .expect("run warpspec")
+}
+
+/// Both streams of `out`, stdout first
+fn streams(out: &Output) -> String {
+    stdout(out) + &String::from_utf8_lossy(&out.stderr)
+}
+
+/// A startup that prints and then ends the check ends the report with the check's error and
+/// exit code, but without the print, which only the check shows
+#[test]
+fn a_report_that_startup_ends_shows_no_print() {
+    for (startup, checked, code, message) in [
+        // startup settles the check
+        (
+            r#"ASSUME PrintT("startup") /\ FALSE"#,
+            "",
+            10,
+            "Assumption line 4, col 8 to line 4, col 33 of module ReportPrint is false",
+        ),
+        // startup stops the check
+        (
+            r#"Constant == PrintT("startup") /\ FALSE"#,
+            "INVARIANT Constant",
+            151,
+            "The invariant of Constant is equal to FALSE",
+        ),
+    ] {
+        for walk in [&[][..], &["--simulate"]] {
+            let run = |args: &[&str]| check_printing(startup, checked, &[args, walk].concat());
+
+            let out = run(&["--gpu-report"]);
+            let text = streams(&out);
+            assert_eq!(out.status.code(), Some(code), "{text}");
+            assert!(text.contains(message), "{text}");
+            assert!(!text.contains("startup"), "{text}");
+
+            let out = run(&["--gpu-report", "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(code), "{v}");
+            assert_eq!(v["exit_code"], code, "{v}");
+            assert_eq!(v["error"]["message"], message, "{v}");
+            assert_eq!(v["prints"], json!([]), "{v}");
+            assert!(!streams(&out).contains("startup"), "{v}");
+
+            let out = run(&[]);
+            let text = streams(&out);
+            assert_eq!(out.status.code(), Some(code), "{text}");
+            assert!(text.contains(message), "{text}");
+            assert_eq!(text.matches("\"startup\"\n").count(), 1, "{text}");
+
+            let out = run(&["--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(code), "{v}");
+            assert_eq!(v["error"]["message"], message, "{v}");
+            assert_eq!(v["prints"], json!(["\"startup\""]), "{v}");
+        }
+    }
+}
+
+/// A startup that prints and goes on to the search is reported on without the print
+#[test]
+fn a_report_on_a_spec_that_prints_at_startup_shows_no_print() {
+    let run = |args: &[&str]| check_printing(r#"ASSUME PrintT("startup")"#, "", args);
+
+    let out = run(&["--gpu-report"]);
+    assert_eq!(out.status.code(), Some(0), "{}", streams(&out));
+    assert_eq!(
+        streams(&out),
+        format!("GPU eligible: yes ({BACKEND})\n{NO_DEVICE}")
+    );
+
+    let out = run(&["--gpu-report", "--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["kind"], "gpu_report", "{v}");
+    assert_eq!(v["eligible"], true, "{v}");
+    assert!(!streams(&out).contains("startup"), "{v}");
+
+    let out = run(&[]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{}", streams(&out));
+    assert!(text.starts_with("\"startup\"\n"), "{text}");
+
+    let out = run(&["--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["prints"], json!(["\"startup\""]), "{v}");
+}
+
 /// The report checks nothing, so the flags that pick how a check runs or what it writes are
 /// refused beside it
 #[test]
 fn flags_for_running_a_check_are_refused_beside_the_report() {
     for flag in ["--cpu", "--gpu", "--build-only", "--coverage"] {
-        let out = report("tests/specs/Coverage.tla", &[flag]);
+        let out = report(ELIGIBLE, &[flag]);
         assert_eq!(out.status.code(), Some(1), "{flag}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -306,49 +424,41 @@ fn a_cfg_with_possible_predicates_is_blocked() {
     );
 }
 
-/// The GPU's simulation kernels check no PROPERTY on a behavior, so a check sends a
-/// simulation of a model with one to the CPU, and the report says so; without `--simulate` the
-/// liveness pass runs on the GPU
+/// No GPU search or walk checks a temporal PROPERTY, so the report names it with its place, and
+/// `--skip-liveness`, which leaves the safety checks, makes the spec eligible
 #[test]
-fn a_simulation_with_properties_is_blocked() {
+fn a_check_with_properties_is_blocked() {
     let spec = "tests/specs/tlc/Counter.tla";
     let cfg = "tests/specs/tlc/CounterLiveness.cfg";
-    let v = report_json(spec, &[cfg, "--simulate", "--seed", "1"]);
-    assert_eq!(v["eligible"], false, "{v}");
-    let blocked: Vec<(&str, &str, &str)> = v["blockers"]
-        .as_array()
-        .expect("blockers")
-        .iter()
-        .map(|b| {
-            (
-                b["kind"].as_str().expect("kind"),
-                b["subject"]["kind"].as_str().expect("subject kind"),
-                b["subject"]["name"].as_str().expect("subject"),
-            )
-        })
-        .collect();
-    assert_eq!(blocked, [("liveness", "property", "ReachesFive")], "{v}");
-    let v = report_json(spec, &[cfg]);
-    assert_eq!(v["eligible"], true, "{v}");
+    for walks in [&["--simulate", "--seed", "1"][..], &[]] {
+        let v = report_json(spec, &[&[cfg], walks].concat());
+        assert_eq!(v["eligible"], false, "{v}");
+        let [property] = &v["blockers"].as_array().expect("blockers")[..] else {
+            panic!("{v}");
+        };
+        assert_eq!(property["kind"], "liveness", "{v}");
+        assert_eq!(
+            property["subject"],
+            json!({ "kind": "property", "name": "ReachesFive" }),
+            "{v}"
+        );
+        assert_eq!(property["location"]["line"], 25, "{v}");
+        let v = report_json(spec, &[&[cfg, "--skip-liveness"], walks].concat());
+        assert_eq!(v["eligible"], true, "{v}");
+    }
 }
 
 /// `WARPSPEC_ARCH` builds for an arch without looking for a GPU, so the report names no device
 #[test]
 fn an_arch_override_names_no_device() {
-    if cfg!(all(feature = "metal", target_os = "macos")) {
-        return;
-    }
-    let out = warpspec(&[
-        "check",
-        "tests/specs/Coverage.tla",
-        "--gpu-report",
-        "--json",
-    ])
-    .env_remove("WARPSPEC_NO_GPU")
-    .env("CUDA_VISIBLE_DEVICES", "")
-    .env("WARPSPEC_ARCH", "sm_80")
-    .output()
-    .expect("run warpspec");
+    // a chosen CUDA compiler reports on CUDA on a Mac too
+    let out = warpspec(&["check", ELIGIBLE, "--gpu-report", "--json"])
+        .env_remove("WARPSPEC_NO_GPU")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("WARPSPEC_ARCH", "sm_80")
+        .env("WARPSPEC_CUDA_BACKEND", "ptx")
+        .output()
+        .expect("run warpspec");
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(
@@ -368,41 +478,46 @@ fn an_arch_override_names_no_device() {
     );
 }
 
-/// Flags a check refuses together stop the report with the check's usage error
+/// A flag or a pair of flags a check refuses stops the report with the check's usage error, and
+/// flags only a CPU search takes are each a blocker
 #[test]
-fn flags_a_check_refuses_together_stop_the_report() {
-    let out = report(
-        "tests/specs/Coverage.tla",
-        &["--continue", "--compact", "64"],
-    );
-    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+fn flags_a_check_refuses_stop_the_report() {
+    let out = report(ELIGIBLE, &["--compact", "64", "--fp128"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("cannot be used with"), "{text}");
+
+    let out = report(ELIGIBLE, &["--gpu-device", "0"]);
+    let text = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(
-        text.contains("--continue keeps the visited set in the fingerprint table"),
+        text.contains("option --gpu-device is not supported"),
         "{text}"
     );
+
+    let v = report_json(ELIGIBLE, &["--continue", "--compact", "64"]);
+    let flags: Vec<&Value> = v["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .map(|b| &b["subject"]["name"])
+        .collect();
+    assert_eq!(flags, ["--continue", "--compact"], "{v}");
 }
 
+/// The hint of a generation limit names the limit that admits the model
 #[test]
-fn a_code_limit_hint_names_the_limit_that_keeps_the_set_packed() {
-    let spec = "tests/specs/GpuReportCap.tla";
-    let args = ["--max-code-mb", "1"];
-    let v = report_json(spec, &args);
-    assert_eq!(v["blockers"][0]["kind"], "interned_handle", "{v}");
-    let hint = "raise --max-code-mb to 3 to keep `s` packed";
+fn a_limit_hint_names_the_limit_that_admits_the_model() {
+    let v = report_json(ELIGIBLE, &["--max-temps", "1"]);
+    assert_eq!(v["eligible"], false, "{v}");
+    assert_eq!(v["blockers"][0]["kind"], "capacity", "{v}");
+    let hint = v["blockers"][0]["hint"].as_str().expect("hint").to_owned();
+    let needed = hint
+        .strip_prefix("raise --max-temps to ")
+        .unwrap_or_else(|| panic!("{v}"));
+    let less = needed.parse::<u64>().expect("a count") - 1;
+    let v = report_json(ELIGIBLE, &["--max-temps", &less.to_string()]);
     assert_eq!(v["blockers"][0]["hint"], hint, "{v}");
-    assert!(stdout(&report(spec, &args)).contains(&format!("to run on the GPU: {hint}")));
-    let blocked = report_json(spec, &["--max-code-mb", "2"]);
-    assert_eq!(blocked["eligible"], false, "{blocked}");
-    assert_eq!(blocked["blockers"][0]["hint"], hint, "{blocked}");
-    let packed = report_json(spec, &["--max-code-mb", "3"]);
-    assert_eq!(packed["eligible"], true, "{packed}");
-    let shape = report_json("tests/specs/GpuReportBlocked.tla", &[]);
-    assert_eq!(shape["blockers"][0]["kind"], "interned_handle");
-    assert!(
-        !shape["blockers"][0]["hint"]
-            .as_str()
-            .unwrap()
-            .contains("--max-code-mb")
-    );
+    let v = report_json(ELIGIBLE, &["--max-temps", needed]);
+    assert_eq!(v["eligible"], true, "{v}");
 }

@@ -1,5 +1,6 @@
 //! Publish a result only after the interpreter finishes all checks
-use super::{Output, lines, stop};
+use super::diagnostics::{Diagnostics, WrittenDump};
+use super::{Output, Staged, lines, stop};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::check_order::CheckMode;
@@ -144,8 +145,40 @@ pub(crate) struct Resolved<'a> {
     pub(crate) message: String,
     pub(crate) stats: Option<Stats>,
     pub(crate) warnings: Vec<String>,
+    /// How far a trace prints only what each step changed, none for whole states
+    pub(crate) diff: Option<Diff>,
     result: AnswerKind,
     disposition: Publication<'a>,
+}
+
+/// Which states TLC's `-difftrace` prints with only the variables that changed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Diff {
+    /// Each one after the first
+    Rest,
+    /// Each one between the first and the last, which its breadth-first checker prints whole
+    Between,
+}
+
+impl Diff {
+    /// How TLC diffs the trace of `verdict`: its liveness printer and its depth-first checker
+    /// diff the last state too, and the depth-first checker prints a deadlock's or an error's
+    /// states whole
+    fn of(verdict: &Verdict, dfid: bool) -> Option<Self> {
+        let liveness = matches!(
+            verdict,
+            Verdict::LivenessViolated { .. }
+                | Verdict::PropertyViolated {
+                    kind: PropertyKind::SafetyTemporal,
+                    ..
+                }
+        );
+        match dfid {
+            true if matches!(verdict, Verdict::Deadlock | Verdict::NextError { .. }) => None,
+            false if !liveness => Some(Self::Between),
+            _ => Some(Self::Rest),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -577,8 +610,21 @@ fn resolution(name: &str, failure: warpspec_abi::finalization::ResolutionFailure
 
 fn check_name(kind: CheckKind) -> &'static str {
     match kind {
+        CheckKind::TraceDump => "trace_dump",
         CheckKind::Possible => "possible",
         CheckKind::Postcondition => "postcondition",
+    }
+}
+
+/// What a check that startup settled would report, for a run that has no answer of its own to give
+pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
+    match verdict {
+        Verdict::PropertyViolated { property, .. } | Verdict::LivenessViolated { property, .. } => {
+            format!("property {property} is violated")
+        }
+        _ => match outcome(verdict, mode, None) {
+            VerdictOutcome::Answered { message, .. } | VerdictOutcome::Stopped(message) => message,
+        },
     }
 }
 
@@ -659,6 +705,7 @@ impl Answer {
             disposition,
             stats,
             warnings: warnings(messages),
+            diff: None,
         })
     }
 
@@ -693,6 +740,7 @@ impl Answer {
         output: &Output,
         startup: Vec<Vec<String>>,
         effects: &super::CheckEffects,
+        state_dump: Option<Staged>,
     ) -> ExitCode {
         if let Self::Finished(report) = &mut self
             && let Err(error) = prepare_trace(report, output.json && !output.no_trace)
@@ -709,7 +757,26 @@ impl Answer {
                     .unwrap_or_default(),
             )),
         };
-        let resolved = match self.resolve(output) {
+        // TLC reports a counterexample file it cannot write as a failed POSTCONDITION, which
+        // only its own message stream shows
+        if output.tlc.is_none()
+            && let Some(file) = self
+                .checks()
+                .iter()
+                .find(|p| p.kind == CheckKind::TraceDump)
+        {
+            let why = match &file.held {
+                PostconditionHeld::Failed { message } => message.to_string(),
+                _ => "its TLA+ module could not be written".into(),
+            };
+            let why = why.lines().last().unwrap_or_default();
+            return stop::fault(
+                output,
+                format!("cannot write the counterexample: {why}"),
+                &startup,
+            );
+        }
+        let mut resolved = match self.resolve(output) {
             Ok(a) => a,
             Err(why) => {
                 return stop::show(
@@ -720,6 +787,9 @@ impl Answer {
                 );
             }
         };
+        if output.diff_trace {
+            resolved.diff = Diff::of(self.verdict(), output.dfid.is_some());
+        }
         let transcript = match output
             .tlc
             .as_ref()
@@ -743,35 +813,93 @@ impl Answer {
         } else {
             None
         };
-        if let Some((writes, files)) = writes
-            && let Err(error) = effects.commit(writes, files)
-        {
-            return stop::fault(
-                output,
-                format!("cannot commit the check's writes: {error}"),
-                &startup,
-            );
-        }
-        if let Some(emit) = transcript {
-            return emit();
+        let commit = || match writes {
+            Some((writes, files)) => effects.commit(writes, files).map_err(|e| {
+                std::io::Error::other(format!("cannot commit the check's writes: {e}"))
+            }),
+            None => Ok(()),
+        };
+        let finish = || match &transcript {
+            Some(t) => t.commit_user(commit),
+            None => commit(),
+        };
+        let dump = match self.commit_dump(state_dump, finish) {
+            Ok(dump) => dump,
+            Err(error) => return stop::fault(output, error.to_string(), &startup),
+        };
+        if let Some(transcript) = transcript {
+            return transcript.emit();
         }
         if !output.json
             && let Some(sim) = self.simulation()
         {
             super::simulate::text(output, sim, resolved.code);
         }
+        let diagnostics = Diagnostics {
+            coverage: self.coverage(),
+            dump,
+            traces: match &self {
+                Self::Settled(_) => &[],
+                Self::Finished(r) => &r.finalized.trace_dumps,
+            },
+        };
         if let Some(emit) = trace {
-            output.emit_fallback_note();
             for warning in self.alias_warnings() {
                 println!("Warning: {warning}");
             }
             emit();
+            diagnostics.text();
         } else if output.json {
-            println!("{}", resolved.json(output));
+            let mut out = resolved.json(output);
+            diagnostics.json(&mut out);
+            println!("{out}");
         } else {
             resolved.text(output);
+            diagnostics.text();
         }
         ExitCode::from(resolved.code)
+    }
+
+    /// Each action's counts, when the check was asked for them and searched
+    pub(crate) fn coverage(&self) -> Option<&warpspec_interp::CoverageReport> {
+        match self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => r.report.coverage.as_ref(),
+        }
+    }
+
+    /// Puts the finished state dump at its destination, empty where the check ended before
+    /// its search
+    fn commit_dump(
+        &self,
+        staged: Option<Staged>,
+        finish: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<Option<WrittenDump>> {
+        use warpspec_interp::{DumpFormat, DumpReport};
+        let Some(staged) = staged else {
+            finish()?;
+            return Ok(None);
+        };
+        let format = staged.dump.format;
+        let holds = match self {
+            Self::Finished(r) => r.report.dump.ok_or_else(|| {
+                std::io::Error::other("the search that answered the check wrote none")
+            })?,
+            Self::Settled(_) => {
+                staged.empty()?;
+                match format {
+                    DumpFormat::Dot { .. } => DumpReport::Dot { nodes: 0, edges: 0 },
+                    DumpFormat::States => DumpReport::States { states: 0 },
+                }
+            }
+        };
+        let path = staged.dump.path.clone();
+        staged.commit(finish)?;
+        Ok(Some(WrittenDump {
+            path,
+            format,
+            holds,
+        }))
     }
 }
 
@@ -870,7 +998,6 @@ impl Resolved<'_> {
 
     fn text(&self, output: &Output) {
         let a = self.answer;
-        output.emit_fallback_note();
         for p in a.prints() {
             println!("{}", warpspec_interp::print_text(p));
         }

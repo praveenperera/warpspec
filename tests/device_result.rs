@@ -36,7 +36,9 @@ use warpspec_lir::meta::{
     ChecksRefusal, InitCutoff, InitError, ModelMeta, Pruned, PrunedCodes, Stop, first_failure,
 };
 use warpspec_trace::twopass::{Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets};
-use warpspec_trace::{BeforeInsertion, Build, Candidate, Expand, Expansion as Expanded, States};
+use warpspec_trace::{
+    BeforeInsertion, Build, Candidate, Expand, Expansion as Expanded, Row, States,
+};
 
 type Next = fn(u64) -> Vec<Build>;
 
@@ -174,11 +176,11 @@ impl TraceDevice for Device {
         o: &OrderedOffsets,
         _: usize,
         _: usize,
-    ) -> Result<Vec<Build>, SearchError> {
+    ) -> Result<Vec<Row>, SearchError> {
         Ok(states
             .iter()
             .take(o.ends().len())
-            .flat_map(|&s| (self.next)(s))
+            .map(|&s| (self.next)(s))
             .collect())
     }
 }
@@ -1187,6 +1189,39 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         settle_with(&request(&m), Ok(drained), refused),
         Err(DeviceStop::Load(ref e)) if e == "the trace kernels would not load"
     ));
+}
+
+/// A failure past the states a trace walk may keep gives no answer, and the CPU can still
+/// find one, so the run is a capacity it lacks rather than damaged evidence
+#[test]
+fn a_failure_past_the_trace_limit_is_a_capacity_decline() {
+    let m = meta(vec![0], true);
+    let failed = outcome(
+        Totals {
+            init: 1,
+            gen_all: 41,
+            distinct: 41,
+            depth: 41,
+            ..Totals::default()
+        },
+        Some(Stop::invariant(1)),
+    );
+    let dev = Device {
+        stream: None,
+        next: |s| vec![kept(0, s + 1, u32::from(s == 39))],
+        inv: no_inv,
+    };
+    let mut tracer = Tracer::new(dev, &m, 4).unwrap();
+    // `admit` keeps at most 10 states, and the failure is the 41st
+    let Err(stop) = settle(&admit(&m).unwrap(), Ok(failed), &mut tracer) else {
+        panic!("a walk past its limit settled");
+    };
+    assert!(matches!(
+        stop,
+        DeviceStop::Evidence(Evidence::TraceLimit(10))
+    ));
+    let blocker = stop.decline_blocker().expect("the CPU can still answer");
+    assert_eq!(blocker.kind, warpspec_lir::gpu::Kind::Capacity);
 }
 
 /// A tracer whose device has no memory for the ordered walk's buffers

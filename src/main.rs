@@ -1,4 +1,5 @@
 //! Check a specification from a single interpreter startup
+mod atomic;
 mod cache;
 mod commands;
 mod conform;
@@ -12,6 +13,7 @@ mod java;
 mod jvm;
 mod pcal;
 mod proc;
+mod progress;
 mod report;
 mod request;
 pub mod runner;

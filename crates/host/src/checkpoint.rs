@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
+use warpspec_abi::wire::VisitedIndex;
 
 use crate::Totals;
 use crate::cset;
@@ -91,6 +92,14 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    fn of(index: VisitedIndex) -> Self {
+        match index {
+            VisitedIndex::Bitmap | VisitedIndex::Narrow | VisitedIndex::Wide => Mode::Plain,
+            VisitedIndex::Compact => Mode::Compact,
+            VisitedIndex::Spill { .. } => Mode::Spill,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Mode::Plain => "plain",
@@ -509,7 +518,9 @@ pub(crate) struct Session {
     pause_at: Option<u64>,
     saves: u64,
     save_s: f64,
-    mode: Mode,
+    /// How the run keeps its visited set; None for a claim search, whose saved history is the
+    /// same under any index and whose index can still move to disk ([`Session::claim_summary`])
+    mode: Option<Mode>,
     identity: Value,
     /// The model's own words per state
     words: usize,
@@ -830,7 +841,7 @@ impl Session {
     /// checkpoint `--recover` names and catches SIGINT and SIGTERM. `deadlock` is whether the
     /// run checks deadlock, which must match the run that saved the checkpoint
     pub(crate) fn open<P: Spec>(args: &CheckpointArgs, mode: Mode, deadlock: bool) -> Result<Option<Self>> {
-        Self::identified::<P>(args, mode, identity::<P>(deadlock))
+        Self::identified::<P>(args, Some(mode), identity::<P>(deadlock))
     }
 
     /// The packed artifact identifies both the code and its seed across CPU engines
@@ -850,10 +861,10 @@ impl Session {
             bail!("checkpoint recovery requires a CPU safety search without runtime effects");
         }
         let id = json!({"state_words":P::words(),"claim":request.encoding,"model":request.model,"check_deadlock":request.deadlock});
-        Self::identified::<P>(args, Mode::Plain, id)
+        Self::identified::<P>(args, None, id)
     }
 
-    fn identified<P: Spec>(args: &CheckpointArgs, mode: Mode, id: Value) -> Result<Option<Self>> {
+    fn identified<P: Spec>(args: &CheckpointArgs, mode: Option<Mode>, id: Value) -> Result<Option<Self>> {
         args.validate()?;
         let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
@@ -942,7 +953,7 @@ impl Session {
     /// Records that the run now keeps its visited set as `mode` says, as an auto-sized search
     /// does once it moves to the spill tier
     pub(crate) fn set_mode(&mut self, mode: Mode) {
-        self.mode = mode;
+        self.mode = Some(mode);
     }
 
     /// What the level boundary at `depth` does: pause when a signal or the testing hook asks,
@@ -1012,7 +1023,7 @@ impl Session {
         if let Some(h) = st.history { fr["history"] = h.to_json(); }
         let mut manifest = serde_json::to_value(CheckpointManifest {
             format: FORMAT.into(), version: version_of(&st.visited), seq: self.seq,
-            data: name.clone().try_into().expect("checkpoint directory"), mode: Some(self.mode.name().into()),
+            data: name.clone().try_into().expect("checkpoint directory"), mode: self.mode.map(|m| m.name().into()),
             identity: self.identity.clone(),
             totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
             visited: st.visited.iter().map(Segment::to_json).collect(),
@@ -1054,10 +1065,15 @@ impl Session {
         out
     }
 
-    pub(crate) fn summary(&self) -> warpspec_abi::wire::CheckpointReport {
+    /// The checkpointing report of a claim search that ended with its visited set in `index`
+    pub(crate) fn claim_summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
+        warpspec_abi::wire::CheckpointReport { mode: Some(Mode::of(index).name().into()), ..self.summary() }
+    }
+
+    fn summary(&self) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
-            depth: self.saved_depth, mode: Some(self.mode.name().into()),
+            depth: self.saved_depth, mode: self.mode.map(|m| m.name().into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
             seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
@@ -1292,6 +1308,59 @@ pub(crate) fn reported(ck: Option<Session>, out: Value, paused: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A claim search's report names the index it ended with, not the one it began with, and a
+    /// checkpoint saved under one index resumes under another
+    #[cfg(warpspec_repo_models)]
+    #[test]
+    fn claim_reports_name_the_index_the_search_ended_with() {
+        use crate::generated::{ClaimSearch, WithModel};
+        use crate::{Storage, StorageTable};
+        use warpspec_abi::wire::claim::{ArtifactId, Encoding, ExecutionId, Request, Search, StartupId};
+
+        type P = crate::generated::trace_diehard::Params;
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Packed { artifact: ArtifactId::from_hex(&"a5".repeat(32)).expect("digest") },
+            model: P::meta().name.to_owned().try_into().expect("model name"),
+            words: (P::words() as u64).try_into().expect("state width"),
+            deadlock: false,
+            liveness: false,
+            search: Search::Bfs,
+        };
+        let root = std::env::temp_dir().join(format!("warpspec-ck-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let spill = |ram| Some((root.join("runs"), ram));
+        let compact = StorageTable::Compact(crate::cset::MIN_NB.try_into().expect("bucket count"));
+        let run = |checkpoint: CheckpointArgs, table, spill| {
+            let storage = Storage { checkpoint, table, spill, ..Default::default() };
+            let exit = ClaimSearch { model: P::meta().name, request: &request, storage: &storage }.run::<P>().expect("search");
+            exit.checkpoint().expect("checkpointing report").clone()
+        };
+        for (name, table, spill, mode) in [
+            ("exact", StorageTable::Exact, None, "plain"),
+            ("wide", StorageTable::Wide, None, "plain"),
+            ("compact", compact, None, "compact"),
+            ("in-memory", StorageTable::Exact, spill(1 << 30), "plain"),
+            ("spilled", StorageTable::Exact, spill(32), "spill"),
+        ] {
+            let dir = root.join(name);
+            let saving = CheckpointArgs { checkpoint: Some(dir.clone()), checkpoint_interval: Some(0), recover: None };
+            let saved = run(saving, table, spill);
+            assert_eq!(saved.mode.as_deref(), Some(mode), "{name}");
+            assert!(saved.saves.is_some_and(|n| n > 1), "{name}: {saved:?}");
+            let manifest: Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST)).expect("manifest")).expect("json");
+            assert_eq!(manifest["mode"], Value::Null, "{name}");
+
+            let resumed = run(CheckpointArgs { recover: Some(dir), ..Default::default() }, compact, None);
+            assert_eq!(resumed.mode.as_deref(), Some("compact"), "{name}");
+            assert_eq!(resumed.recovered_depth, saved.depth, "{name}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[cfg(warpspec_repo_models)]
     #[test]

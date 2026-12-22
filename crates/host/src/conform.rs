@@ -281,7 +281,7 @@ impl Checks {
         // the model has liveness tables only when `live.on`, so no atom is read without them
         let props = !c.no_invariants && !skip_liveness && live.on;
         Self {
-            invariants: !c.no_invariants,
+            invariants: !c.no_invariants && !P::meta().invariant_names.is_empty(),
             state_atoms: props && (!live.init.is_empty() || live.state_atoms > 0),
             init: if props { live.init } else { &[] },
             action: if props { live.action } else { &[] },
@@ -1514,6 +1514,26 @@ fn walk<P: Spec>(raw: &RawLog, c: &MatchOptions, skip_liveness: bool) -> Result<
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+
+    /// A pruned successor cut short stops matching only while a check needs its value, so a
+    /// model without invariants or properties matches past it as `--no-invariants` does
+    #[cfg(warpspec_repo_models)]
+    #[test]
+    fn a_model_without_invariants_checks_none() {
+        use crate::generated::{trace_diehard, trace_overflow};
+        use warpspec_abi::PRUNED_TRUNCATED;
+
+        fn cut<P: Spec>(no_invariants: bool) -> (bool, bool) {
+            let c = MatchOptions { hidden: 0, no_stutter: true, no_invariants, max_frontier: 1, nearest: 1, behavior: false };
+            let checks = Checks::of::<P>(false, &c);
+            (checks.invariants, checks.pruned::<P>(PRUNED_TRUNCATED, checks.action).is_ok())
+        }
+        assert!(trace_overflow::INVARIANT_NAMES.is_empty());
+        assert_eq!(cut::<trace_overflow::Params>(false), (false, true));
+        assert_eq!(cut::<trace_overflow::Params>(true), (false, true));
+        assert_eq!(cut::<trace_diehard::Params>(false), (true, false));
+        assert_eq!(cut::<trace_diehard::Params>(true), (false, true));
+    }
 
     type Row = (u32, Vec<(u32, [u64; 1])>);
 

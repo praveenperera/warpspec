@@ -1702,7 +1702,8 @@ echo 'Finished in 00s'
             Status::Mismatch
         );
         for (kind, reason, expected) in [
-            ("generation", Some("unsupported"), Status::Refused),
+            // no stop warpspec writes pairs this reason with this kind
+            ("generation", Some("unsupported"), Status::Mismatch),
             ("runner", Some("unsupported"), Status::Refused),
             ("runner", Some("unsettled"), Status::Refused),
             ("encoding_overflow", None, Status::Refused),

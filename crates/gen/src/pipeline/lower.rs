@@ -12,7 +12,8 @@
 //! every other, every enumeration nonempty and without repeats, every record field ranked in
 //! the startup name table, which the lowering only reads. Values live in registers in the
 //! forms `rep` gives each sort, and state variables in the bits their layout gives
-//! (`state`). A VIEW keys each state the search keeps through its own packed key. Print,
+//! (`state`). A VIEW keys each state the search keeps through its own packed key, and a
+//! SYMMETRY keys each by its least image (`symmetry`), which a VIEW is evaluated on. Print,
 //! PrintT and integer registers call the checker's runtime: Next's effects where the walk
 //! meets them, each by the number Core gave it, so the runtime does it once per state
 //! expanded, and Init's again through `rt_start`, each at its place in Init's order. What
@@ -27,6 +28,7 @@ pub mod init;
 pub(crate) mod rep;
 mod state;
 mod stop;
+mod symmetry;
 mod view;
 mod walk;
 
@@ -190,15 +192,11 @@ fn prepare_layout(
 ) -> Result<Prepared, LowerError> {
     let input = core.layout().input();
     let program = core.program();
-    if (layout.has_symmetry || input.plan.symmetry.is_some())
-        && !(layout.has_symmetry
-            && input.plan.view.is_none()
-            && layout.view.is_none()
-            && layout.schema.vars.len() == 1
-            && layout.schema.vars[0].sort.permuted_sequence()
-            && layout.schema.uses_intern)
-    {
-        return Err(unsupported("SYMMETRY").into());
+    let symmetry = core.layout().solved().symmetry();
+    if layout.has_symmetry != symmetry.is_some() {
+        return Err(LowerError::Internal(
+            "a layout that disagrees with the check on its SYMMETRY".into(),
+        ));
     }
     if layout.has_liveness {
         return Err(unsupported("a liveness PROPERTY").into());
@@ -237,7 +235,11 @@ fn prepare_layout(
             true => CompoundKeys::Refused,
             false => CompoundKeys::Indexed,
         },
+        symmetry,
     )?;
+    if let Some(group) = symmetry {
+        symmetry::check_layout(layout, group, &input.startup.tree)?;
+    }
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
@@ -311,6 +313,7 @@ fn build_raw(
         sites: &program.sites,
         tree: &input.startup.tree,
         view,
+        symmetry: core.layout().solved().symmetry(),
     };
     if l.view.is_some() {
         initial_views(budget, &l, &mut init, words)?;
@@ -562,10 +565,14 @@ fn initial_views(
     words: u64,
 ) -> Result<(), LowerError> {
     let mut out = ModuleBuilder::with_budget(*budget);
+    if let Some(group) = l.symmetry {
+        symmetry::canon(&mut out, l, group, words)?;
+    }
     carry(|k| {
         out.func("view_fault", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
+            let s = l.keyed(&mut b, s)?;
             let mut cx = Ctx::new(l, Role::InitialView, s, None, None);
             k.hold(cx.view_fault(&mut b))?;
             b.ret(StagedVal::u32(0))
@@ -825,6 +832,9 @@ fn module(
         rt_start(&mut out, rt)?;
     }
 
+    if let Some(group) = l.symmetry {
+        symmetry::canon(&mut out, l, group, words)?;
+    }
     invariants_fn(&mut out, l, program, words)?;
     out.func("enabled", words_ty(masks), false, |f| {
         f.param("s", words_ty(words), Pass::Ref)?;
@@ -877,7 +887,7 @@ fn module(
         })?;
     }
     successors_fn(&mut out, l, &actions, words, checking, rt.is_some())?;
-    fingerprints(&mut out, l, words, layout, input.permutations.len())?;
+    fingerprints(&mut out, l, words, layout)?;
     if let Some(seed) = &l.u.seed {
         let mut spec = seed.borrow().descriptor();
         use warpspec_value::canon::{Node, Read, Reader};
@@ -1048,54 +1058,31 @@ fn successors_fn(
     })
 }
 
-/// The two fingerprint mixers the CPU model uses, over the packed state or its VIEW key
+/// The two fingerprint mixers the CPU model uses, over the packed state or its VIEW key,
+/// each of the state's least image where the cfg has a SYMMETRY
 fn fingerprints(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     words: u64,
     layout: &LayoutPlan,
-    permutations: usize,
 ) -> LR<()> {
     let (n, bits) = match (&l.view, &layout.view) {
         (Some(_), Some(schema)) => (schema.state_words, schema.total_bits.bits()),
         _ => (words, layout.schema.total_bits.bits()),
     };
-    if layout.has_symmetry {
-        out.func("canon", words_ty(words), false, |f| {
-            let s = f.param("s", words_ty(words), Pass::Ref)?;
-            let mut b = f.body();
-            use warpspec_lir::ir::ArenaFn;
-            let x = s.get().index(StagedVal::u64(0))?.cast(Int::U32)?;
-            let least = b.let_val("least", x.clone())?;
-            for i in 0..permutations {
-                let image = b.let_val(
-                    "image",
-                    StagedVal::arena(
-                        ArenaFn::Permute,
-                        vec![x.clone(), StagedVal::u32(rep::index(i)?)],
-                    )?,
-                )?;
-                let smaller = StagedVal::arena(ArenaFn::SymLess, vec![image.get(), least.get()])?;
-                b.if_then(smaller, |b| b.assign_local(&least, image.get()))?;
-            }
-
-            b.ret(StagedVal::fill(least.get().cast(Int::U64)?, 1))
-        })?;
-    }
     let one = n == 1 && bits < 64;
     for (name, high) in [("fingerprint", false), ("fingerprint_hi", true)] {
         carry(|held| {
             out.func(name, Ty::Int(Int::U64), false, |f| {
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let mut b = f.body();
+                let s = l.keyed(&mut b, s)?;
                 if !high && l.view.is_some() {
                     let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
                     held.hold(cx.view_hash(&mut b))?;
                     return Ok(());
                 }
-                let key = if layout.has_symmetry {
-                    b.let_val("key", b.call("canon", vec![StagedArg::local_ref(&s)])?)?
-                } else if l.view.is_some() {
+                let key = if l.view.is_some() {
                     let key = b.let_val("key", StagedVal::fill(StagedVal::u64(0), n))?;
                     let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
                     held.hold(cx.view_key(&mut b, &key))?;

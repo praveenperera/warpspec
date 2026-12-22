@@ -54,7 +54,7 @@ Next == d' = d
 Inv == (CHOOSE g \in {[x \in d |-> k] : k \in d} : TRUE) /= <<>>",
         CHECKED,
     )
-    .declines(End::Pass, (2, 4, 1), Decline::Feature);
+    .compiles(End::Pass, (2, 4, 1));
 }
 
 #[test]
@@ -79,13 +79,15 @@ Sym == Permutations({a, b})",
 #[test]
 fn quantifier_errors_follow_the_member_taken_first() {
     Case::regress("MapQuant", "MapQuantAll").declines(End::Pass, (2, 4, 1), Decline::Identity);
-    Case::regress("MapQuant", "MapQuantSome").declines(End::Pass, (2, 4, 1), Decline::Feature);
-    Case::regress("MapQuant", "MapQuantOrder").declines(
-        invariant_error("Order"),
-        (2, 2, 1),
-        Decline::Feature,
-    );
-    Case::regress("MapQuant", "MapQuantErr").refused(Decline::Feature);
+    Case::regress("MapQuant", "MapQuantSome").compiles(End::Pass, (2, 4, 1));
+    Case::regress("MapQuant", "MapQuantOrder").compiles(invariant_error("Order"), (2, 2, 1));
+    // bfs::search counts both initial states before checking Err on the first
+    let err = Case::regress("MapQuant", "MapQuantErr").run();
+    assert_eq!(err.reference.end, End::Refused);
+    err.compiled
+        .expect("MapQuantErr snapshot")
+        .expect("MapQuantErr compiles")
+        .checks(invariant_error("Err"), (1, 2, 1));
 }
 
 /// TLC tests a lazy union's parts as written: a part that holds `(0 :> 4)` decides it before

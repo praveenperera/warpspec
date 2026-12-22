@@ -567,27 +567,33 @@ impl ReportError {
     /// What the stop is, given the process's exit status. A stop exits with its kind's code
     /// so a stop line or report beside any other exit is a crash
     pub(crate) fn stopped(&self, exit: i32) -> Stopped {
-        use warpspec_abi::{StopKind, wire::StopDisposition};
-        let Some(kind) = StopKind::from_wire(&self.kind) else {
+        use warpspec_abi::{
+            StopKind,
+            wire::{StopDisposition, StopTag},
+        };
+        // a reason beside a kind it does not belong to is no stop warpspec writes
+        let Some(tag) = StopTag::from_error(&self.kind, self.reason.map(StopDisposition::as_wire))
+        else {
             return Stopped::Fault;
         };
-        if exit != i32::from(kind.exit_code()) {
+        if exit != i32::from(tag.kind().exit_code()) {
             return Stopped::Fault;
         }
-        match (kind, self.reason) {
-            (StopKind::EncodingOverflow, None) => Stopped::Encoding,
-            (_, Some(StopDisposition::Fault)) => Stopped::Fault,
-            (StopKind::Spec | StopKind::Config, None) => Stopped::Rejected,
-            (StopKind::Generation, Some(StopDisposition::InitEncoding)) => Stopped::InitEncoding,
-            (
-                StopKind::Generation | StopKind::Runner | StopKind::Usage,
-                Some(StopDisposition::Unsupported),
-            ) => Stopped::Unsupported,
-            (StopKind::Generation | StopKind::Runner, Some(StopDisposition::Unsettled)) => {
-                Stopped::Unsettled
-            }
-            (StopKind::Capacity | StopKind::RecountLimit, None) => Stopped::Capacity,
-            _ => Stopped::Fault,
+        match tag {
+            StopTag::Kind(StopKind::Spec | StopKind::Config) => Stopped::Rejected,
+            StopTag::Kind(StopKind::EncodingOverflow) => Stopped::Encoding,
+            StopTag::Kind(StopKind::Capacity | StopKind::RecountLimit) => Stopped::Capacity,
+            StopTag::Kind(
+                StopKind::Usage
+                | StopKind::Generation
+                | StopKind::Build
+                | StopKind::GpuUnavailable
+                | StopKind::Runner,
+            )
+            | StopTag::Reason(StopDisposition::Fault) => Stopped::Fault,
+            StopTag::Reason(StopDisposition::InitEncoding) => Stopped::InitEncoding,
+            StopTag::Reason(StopDisposition::Unsupported) => Stopped::Unsupported,
+            StopTag::Reason(StopDisposition::Unsettled) => Stopped::Unsettled,
         }
     }
 }
@@ -982,7 +988,7 @@ mod tests {
     #[test]
     fn refusals_round_trip_through_the_tag_line() {
         let o = Outcome::from_report(
-            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","reason":"unsupported","message":"unsupported:\n  RandomElement","hint":null}}"#,
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"unsupported","message":"unsupported:\n  RandomElement","hint":null}}"#,
             Some(1),
         );
         assert_eq!(o.exit_code(), EXIT_REFUSED);
@@ -1063,6 +1069,24 @@ mod tests {
             Some(1),
         );
         assert!(matches!(untyped,Outcome::Fault{kind,..} if kind=="runner"));
+    }
+
+    #[test]
+    fn a_reason_beside_another_kind_is_a_fault() {
+        for (kind, reason, expected) in [
+            ("runner", "unsupported", Stopped::Unsupported),
+            ("generation", "unsupported", Stopped::Fault),
+            ("usage", "unsupported", Stopped::Fault),
+            ("runner", "unsettled", Stopped::Unsettled),
+            ("generation", "unsettled", Stopped::Fault),
+            ("generation", "init_encoding", Stopped::InitEncoding),
+            ("runner", "init_encoding", Stopped::Fault),
+        ] {
+            let error: super::ReportError =
+                serde_json::from_value(serde_json::json!({"kind": kind, "reason": reason}))
+                    .unwrap();
+            assert_eq!(error.stopped(1), expected, "{kind}:{reason}");
+        }
     }
 
     #[test]

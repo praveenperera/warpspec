@@ -10,6 +10,10 @@
 //! state has at least one word. A layout past a checked width, or one the target cannot
 //! hold, is a [`DeclineReason::LayoutLimit`]
 //!
+//! Under a SYMMETRY the covers hold every image of the values the search generates, so a
+//! layout holds each image of a state it holds. A value of no fixed shape is a handle the
+//! arena compares, so TLC must order any two images of it
+//!
 //! Before any variable is laid out, [`state_shape`] says what the check's states hold. A check
 //! of no variables and a check whose Init generates no state both give no state to pack, and
 //! neither is laid out as a state of zero words: TLC generates no initial state from a spec of
@@ -157,6 +161,7 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         });
     }
     let tree = &input.startup.tree;
+    let symmetry = solved.symmetry();
     let mut vars = Vec::with_capacity(input.program.vars.len());
     let mut end = Width::ZERO;
     for (i, (name, c)) in input
@@ -180,6 +185,18 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
             kept: solved.applications.kept_sets.get(&var).copied(),
         };
         let placed = layout(slot, c, tree, &options, input, &mut end)?;
+        if let Some(group) = symmetry
+            && placed.repr.uses_intern()
+            && !c.ordered(group, tree)?
+        {
+            return Err(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: None,
+                why: format!(
+                    "a SYMMETRY under which TLC may not order two images of variable {name}"
+                ),
+            });
+        }
         vars.push(placed);
     }
     let schema = pack(vars, end);
@@ -209,13 +226,33 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
     let plan = LayoutPlan {
         schema,
         view,
-        has_symmetry: plan.symmetry.is_some(),
+        has_symmetry: symmetry.is_some(),
         has_constraints,
         has_action_constraints,
         has_pruned_checks: has_constraints || has_action_constraints,
         has_liveness: !input.checks.temporal.is_empty() || has_fairness(plan),
     };
     Ok(Layout { solved, plan })
+}
+
+/// Every state variable of a GPU target's check whose values no packed type holds, where
+/// [`infer_schema`] stops at the first
+pub(super) fn unpacked(solved: &Solved<'_, '_>) -> Vec<DeclineReason> {
+    let input = solved.input();
+    let tree = &input.startup.tree;
+    solved
+        .generated()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let (sort, bounds) = repr::project(c.as_ref()?, tree, repr::Maps::of(input));
+            let var = Some(VarId::from_index(i));
+            match repr::repr_of(&sort, &bounds, solved.options(), input, tree, var) {
+                Err(reason @ DeclineReason::InternedHandle { .. }) => Some(reason),
+                Err(_) | Ok(_) => None,
+            }
+        })
+        .collect()
 }
 
 /// Whether the SPECIFICATION conjoins fairness, which TLC checks as liveness

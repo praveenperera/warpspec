@@ -1,8 +1,6 @@
 ---- MODULE Encoding ----
-\* s's 101 elements of 10 bits fill the widest sequence carrier warpspec has, so
-\* Tail(Append(s, 0)) passes through a sequence no layout packs, however far the check
-\* widens: TLC passes with 1 distinct state, warpspec stops with encoding_overflow, which
-\* must never count as TLC's verdict
+\* s holds 101 elements and Tail(Append(s, 0)) passes through a sequence of 102:
+\* TLC and every warpspec CPU backend pass with 2 states generated and 1 distinct
 EXTENDS Naturals, Sequences
 VARIABLE s
 Init == s = [i \in 1..101 |-> 0]

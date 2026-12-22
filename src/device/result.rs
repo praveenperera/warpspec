@@ -144,10 +144,9 @@ impl TraceExpandError for SearchError {
 
     fn memory(&self) -> Option<String> {
         match self {
-            Self::Capacity(m) => Some(m.clone()),
+            Self::Capacity(m) | Self::CapacityLimit { message: m, .. } => Some(m.clone()),
             Self::Device(_)
             | Self::Load(_)
-            | Self::CapacityLimit { .. }
             | Self::Stopped(_)
             | Self::Init(_)
             | Self::Checks(_)
@@ -186,9 +185,11 @@ impl DeviceStop {
             .try_into()
             .map_err(|_| ClaimError::Evidence)?;
         let reason = match self {
-            Self::Device(_) | Self::Load(_) | Self::Memory(_) | Self::Driver(_) => {
-                ClaimStop::Internal { message: text }
-            }
+            Self::Device(_)
+            | Self::Load(_)
+            | Self::Memory(_)
+            | Self::Driver(_)
+            | Self::Evidence(Evidence::TraceLimit(_)) => ClaimStop::Internal { message: text },
             _ => match self.decline_blocker() {
                 Some(_) => ClaimStop::Refusal { reason: text },
                 None => ClaimStop::Internal { message: text },
@@ -214,6 +215,7 @@ impl DeviceStop {
             Self::Device(m) => Some(cpu_blocker(Kind::Device, m)),
             Self::Load(m) => Some(cpu_blocker(Kind::KernelCompile, m)),
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
+            Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(cpu_blocker(Kind::Capacity, e)),
             Self::Request(Mismatch::Liveness) => {
                 Some(cpu_blocker(Kind::Liveness, Mismatch::Liveness))
             }
@@ -236,7 +238,6 @@ impl DeviceStop {
                 Evidence::DisplayOnly
                 | Evidence::Ordered(_)
                 | Evidence::OrderedRecord(_)
-                | Evidence::TraceLimit(_)
                 | Evidence::Unreached(_)
                 | Evidence::Broken(_)
                 | Evidence::Trace(_)
@@ -305,7 +306,8 @@ pub enum Evidence {
     Ordered(&'static str),
     /// Decoding the device's ordered records failed with a typed reason
     OrderedRecord(OrderedRecordError),
-    /// The ordered walk needed more states than the trace limit
+    /// The ordered walk needed more states than it may keep, so which failure TLC meets
+    /// first is unknown, though the device's evidence is sound
     TraceLimit(u64),
     /// The ordered walk explored every reachable state without meeting the stop
     Unreached(u64),
@@ -347,7 +349,10 @@ impl fmt::Display for Evidence {
             Self::Ordered(m) => write!(f, "the ordered trace refused the device's evidence: {m}"),
             Self::OrderedRecord(e) => write!(f, "{e}"),
             Self::TraceLimit(n) => {
-                write!(f, "the trace search passed --trace-limit ({n} states)")
+                write!(
+                    f,
+                    "finding the failure TLC reports takes more than the {n} states a GPU trace search keeps"
+                )
             }
             Self::Unreached(n) => write!(
                 f,

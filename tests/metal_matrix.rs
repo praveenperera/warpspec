@@ -232,7 +232,7 @@ Pos == <<x, y>>
         );
         for check in [OrbitCheck::Lead, OrbitCheck::Low] {
             let art = fixture::orbit(check);
-            assert_eq!(shape(&art), (2, true, false, 1));
+            assert_eq!(shape(&art), (1, true, false, 1));
             assert_eq!(art.meta().invariant_names, [format!("{check:?}")]);
             assert_eq!(art.meta().tlc_action_ids, [0, 1]);
             assert!(!art.meta().check_deadlock);
@@ -561,9 +561,10 @@ Safe == d < 12
         );
         assert_eq!(
             first_failure(&model),
+            // two bits a counter, P1's lowest
             (
                 1,
-                vec![vec![0, 0], vec![1, 0], vec![2, 0], vec![2, 1], vec![2, 2]]
+                vec![vec![0], vec![1], vec![2], vec![0b0110], vec![0b1010]]
             )
         );
         for spill in [None, Some((dir.path(), 1))] {

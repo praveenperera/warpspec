@@ -55,7 +55,7 @@ const CALL_DEPTH: usize = 200;
 const STEP_LIMIT: u64 = 50_000_000;
 
 /// Paths one expression may end on before the analysis stops
-const FLOW_LIMIT: usize = 4096;
+const FLOW_LIMIT: usize = 1 << 14;
 
 /// A built-in operator the rules compute from its evaluated operands
 #[derive(Clone, Debug)]

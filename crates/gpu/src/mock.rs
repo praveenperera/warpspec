@@ -767,6 +767,28 @@ fn plain_bfs_view_init_error_stops_after_init_even_with_growth_trigger() {
 }
 
 #[test]
+fn an_impossible_frontier_is_a_capacity_every_engine_lacks() {
+    use crate::bfs::check_frontier;
+    let refused = |sizes, limit| match check_frontier("Test", sizes, limit) {
+        Err(SearchError::Capacity(why)) => why,
+        other => panic!("{sizes:?}: {other:?}"),
+    };
+    assert_eq!(
+        refused((0, 8), None),
+        "the Test frontier holds at least 1 state, so it cannot start at 0 and grow to 8"
+    );
+    assert_eq!(
+        refused((4, 32), Some(16)),
+        "the Test frontier holds 1 to 16 states, so it cannot start at 4 and grow to 32"
+    );
+    refused((8, 4), None);
+    refused((0, 0), Some(16));
+    for (sizes, limit) in [((1, 1), None), ((4, 16), Some(16)), ((1, u64::MAX), None)] {
+        assert!(check_frontier("Test", sizes, limit).is_ok(), "{sizes:?}");
+    }
+}
+
+#[test]
 fn bfs_growth_helpers_and_decision_table() {
     assert_eq!(grown_slots(1 << 22, MAX_SLOTS), 1 << 24);
     assert_eq!(grown_slots(1 << 26, MAX_SLOTS), 1 << 27);
@@ -3318,7 +3340,7 @@ impl TraceDevice for MockTrace {
         o: &warpspec_trace::twopass::OrderedOffsets,
         words: usize,
         cursor_words: usize,
-    ) -> Result<Vec<warpspec_trace::Build>, SearchError> {
+    ) -> Result<Vec<warpspec_trace::Row>, SearchError> {
         let mut r = crate::trace::OrderedRecords::zeroed(o.total(), words, cursor_words);
         let mut at = 0;
         for &s in &uploaded[..o.ends().len()] {
@@ -3332,7 +3354,7 @@ impl TraceDevice for MockTrace {
                 at += 1;
             }
         }
-        r.builds(words, cursor_words)
+        r.rows(o, words, cursor_words)
             .map_err(SearchError::OrderedRecord)
     }
 
@@ -3356,7 +3378,7 @@ impl TraceDevice for MockTrace {
                 kids,
                 generated,
                 over: vec![warpspec_trace::twopass::NO_SLOT; n],
-                site: vec![0; n],
+                site: vec![warpspec_abi::NO_SITE; n],
                 npruned: vec![0; n],
             },
         ))
@@ -3599,7 +3621,7 @@ impl crate::trace::TraceDevice for UntouchedTraceDev {
         _: &warpspec_trace::twopass::OrderedOffsets,
         _: usize,
         _: usize,
-    ) -> Result<Vec<warpspec_trace::Build>, Self::Error> {
+    ) -> Result<Vec<warpspec_trace::Row>, Self::Error> {
         panic!("emit_ordered must not run on an incomplete model")
     }
 

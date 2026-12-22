@@ -144,7 +144,7 @@ fn a_cut_ring_with_a_promoted_property_emits_every_dialect_with_its_pruned_check
             .map(|s| s.label.as_str())
             .collect::<Vec<_>>(),
         [
-            "Overflow: TLC's integers are 32-bit",
+            "integer exceeds the canonical width",
             "The second argument of % should be a positive number"
         ]
     );
@@ -227,8 +227,7 @@ fn a_gpu_target_refuses_what_it_cannot_run_rather_than_dropping_it() {
         .replace("Bound == n <= 5", "Bound == TRUE");
     let d = declined("Counter", &mixed, cfg, GPU);
     assert!(
-        matches!(&d, DeclineReason::LayoutLimit { why, .. }
-            if why == "a value with no packed shape needs the CPU's interned arena"),
+        matches!(&d, DeclineReason::InternedHandle { variable: Some((_, name)) } if name == "n"),
         "{d:?}"
     );
     // a probe may leave checks out, so it never yields a kernel a verdict reads
@@ -244,4 +243,41 @@ fn a_gpu_target_refuses_what_it_cannot_run_rather_than_dropping_it() {
         err.reason.contains("a probe package carries no verdict"),
         "{err}"
     );
+}
+
+/// SYMMETRY needs no arena when the state is packed, so every dialect takes it: the least
+/// image of each state is read from a table of permuted model values in the module
+#[test]
+fn a_packed_symmetry_emits_every_dialect() {
+    let tla = "---- MODULE Swap ----
+EXTENDS Naturals, FiniteSets, Sequences, TLC
+CONSTANTS p1, p2, p3, none
+P == {p1, p2, p3}
+VARIABLES leader, seen, order
+Sym == Permutations(P)
+Init == leader = none /\\ seen = {} /\\ order = <<>>
+Next == \\E p \\in P \\ seen :
+          leader' = p /\\ seen' = seen \\cup {p} /\\ order' = Append(order, p)
+Inv == Len(order) = Cardinality(seen)
+Whole == <<seen, leader, order>>
+====
+";
+    let cfg = "CONSTANTS p1 = p1 p2 = p2 p3 = p3 none = none\n\
+               INIT Init\nNEXT Next\nSYMMETRY Sym\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for (cfg, view) in [
+        (cfg.to_string(), false),
+        (format!("{cfg}VIEW Whole\n"), true),
+    ] {
+        let pkg = package("Swap", tla, &cfg, GPU);
+        let meta = &pkg.lir().unwrap().meta;
+        assert!(meta.symmetry && !meta.runtime, "view: {view}");
+        assert_eq!(meta.view, view);
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            let run = emitted(&pkg, "Swap", dialect);
+            assert!(run.meta().symmetry, "{dialect:?}, view: {view}");
+        }
+        for sm in [80, 89, 120] {
+            ptx(&pkg, sm);
+        }
+    }
 }

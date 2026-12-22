@@ -220,6 +220,15 @@ pub struct StartupReport {
     pub under_symmetry: Option<UnderSymmetry>,
 }
 
+impl StartupReport {
+    /// The same report without the lines the spec printed, for a caller that shows none of them
+    pub fn without_prints(mut self) -> Self {
+        self.prints.clear();
+        self.messages.before_assumptions = self.messages.before_assumptions.map(|_| 0);
+        self
+    }
+}
+
 /// A lookup TLC's finalizers may make of the finished search: [`Registers`] or [`SeenStates`]
 pub trait LookupKind: sealed::Kind {
     /// What the search hands on for this lookup, where a finalizer may make it
@@ -670,6 +679,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.startup_output().prints.clone()
     }
 
+    /// The facts startup found for TLC's messages before its search
+    pub fn startup_messages(&self) -> crate::CheckMessages {
+        self.m.messages.borrow().clone()
+    }
+
     /// Whether the configured search checks deadlocks
     pub fn checks_deadlock(&self) -> bool {
         self.prog.check_deadlock
@@ -763,12 +777,20 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// TLC's search from where startup ended, on the run's own machine
     pub fn search(self) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.search_with(|_| {})
+    }
+
+    /// [`Self::search`], giving `progress` the counts it has accepted as it goes on
+    pub fn search_with(
+        self,
+        progress: impl FnMut(crate::Progress),
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         match self.prog.dfid {
             Some(depth) => {
                 self.admit_dfid()?;
-                self.complete(SearchInput::Dfid(depth))
+                self.complete(SearchInput::Dfid(depth), progress)
             }
-            None => self.complete(SearchInput::Full),
+            None => self.complete(SearchInput::Full, progress),
         }
     }
 
@@ -809,12 +831,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         {
             return Err(Stop::Unsupported(why));
         }
-        self.complete(SearchInput::InitialOnly(why))
+        self.complete(SearchInput::InitialOnly(why), |_| {})
     }
 
     fn complete(
         self,
         evidence: SearchInput<BoundEvidence>,
+        progress: impl FnMut(crate::Progress),
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         let prog = self.prog;
         let unused_registers = self.prove_unused::<Registers>();
@@ -827,7 +850,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 started,
                 self.limits.clone(),
                 self.start,
-                |_, _| |_| {},
+                |_, _| progress,
                 TraceRequest { finalizing, input },
             )
         };
@@ -836,7 +859,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 mut stats,
                 initial,
                 lookups,
+                graph,
             }) => {
+                let (coverage, dump) = match graph {
+                    Some(graph) => graph.graph(&self.m),
+                    None if prog.coverage || prog.dump.is_some() => {
+                        Err(crate::error::Fault::Internal(
+                            "a compiled search that recorded no state graph".into(),
+                        ))
+                    }
+                    None => Ok((None, None)),
+                }
+                .map_err(|f| after_startup(&self.m, stop(f)))?;
                 self.m.init_end.set(Some(self.m.prints.borrow().len()));
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
@@ -856,14 +890,21 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                         stats,
                         None,
                         self.phase.started.under_symmetry,
-                        None,
-                        None,
+                        coverage,
+                        dump,
                     ),
                     finalizing.map(|_| Ending::NoTrace { initial }),
                 ))
             }
             SearchInput::Compiled(BoundEvidence::Witness(w)) => {
-                run(*self.phase.started, finalizing, SearchInput::Compiled(w))
+                let (coverage, dump) = w
+                    .graph(&self.m)
+                    .map_err(|f| after_startup(&self.m, stop(f)))?;
+                run(*self.phase.started, finalizing, SearchInput::Compiled(w)).map(
+                    |((verdict, stats, trace, symmetry, _, _), ending)| {
+                        ((verdict, stats, trace, symmetry, coverage, dump), ending)
+                    },
+                )
             }
             SearchInput::Dfid(depth) => {
                 run(*self.phase.started, finalizing, SearchInput::Dfid(depth))
@@ -957,10 +998,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             Some(_) => return Err(self.rejected()),
             None => (self.prog.hir.vars.len() as u64, claim::Encoding::Scalar),
         };
-        if input.input.request.purpose() != ModelPurpose::VerdictReady
-            || self.prog.dump.is_some()
-            || self.prog.coverage
-        {
+        if input.input.request.purpose() != ModelPurpose::VerdictReady {
             return Err(self.rejected());
         }
         Ok(claim::Request {
@@ -1098,7 +1136,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         exit: BoundClaim<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.complete(SearchInput::Compiled(exit.evidence))
+        self.complete(SearchInput::Compiled(exit.evidence), |_| {})
     }
 
     fn decoder(
