@@ -6840,7 +6840,8 @@ impl WithModel for ClaimSearch<'_> {
         if matches!(claim.outcome(), SearchExit::Stopped(_)) {
             return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {});
         }
-        let checkpoint = seen.checkpoint.as_ref().map(Session::summary);
+        // the search records the index it ended with wherever it opened a checkpoint
+        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.claim_summary(index));
         if matches!(claim.outcome(), SearchExit::Bfs(warpspec_abi::wire::claim::BfsExit::Paused(_))) {
             return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
                 .with_state(None, checkpoint));

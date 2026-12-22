@@ -1111,12 +1111,20 @@ fn dfid_identity_view_passes_while_colliding_view_refuses() {
     }
 
     let identity = std::fs::read_to_string(&spec).unwrap();
-    std::fs::write(&spec, identity.replace("V == x\n", "V == 0\n")).unwrap();
-    for cpu in ["auto", "interp", "jit", "rustc"] {
-        let (out, v) = check(cpu);
-        assert_eq!(out.status.code(), Some(1), "{cpu}: {v}");
-        assert_eq!(v["result"], "stopped", "{cpu}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{cpu}: {v}");
-        assert!(v["stats"].is_null() && v["trace"].is_null(), "{cpu}: {v}");
+    let constant = identity.replace("V == x\n", "V == 0\n");
+    // 0 and 2 share a view class, and only the third state meets it again
+    let parity = identity
+        .replace("% 2", "% 3")
+        .replace("x < 2", "x < 3")
+        .replace("V == x\n", "V == x % 2\n");
+    for text in [constant, parity] {
+        std::fs::write(&spec, &text).unwrap();
+        for cpu in ["auto", "interp", "jit", "rustc"] {
+            let (out, v) = check(cpu);
+            assert_eq!(out.status.code(), Some(1), "{cpu}: {v}");
+            assert_eq!(v["result"], "stopped", "{cpu}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{cpu}: {v}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{cpu}: {v}");
+        }
     }
 }

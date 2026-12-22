@@ -29,7 +29,19 @@ fn resolve(dir: Option<PathBuf>) -> Result<PathBuf> {
         .join("warpspec"))
 }
 
-pub(crate) fn lock(root: &Path, exclusive: bool) -> Result<std::fs::File> {
+/// A hold on the cache layout, released when dropped. Closing the file alone would leave the
+/// hold with any child forked meanwhile until it execs, and the trim that follows a shared
+/// hold would find the layout still locked and skip
+pub(crate) struct LayoutLock(std::fs::File);
+
+impl Drop for LayoutLock {
+    fn drop(&mut self) {
+        // closing the file releases the hold where unlocking fails
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock(root: &Path, exclusive: bool) -> Result<LayoutLock> {
     let layout = CacheDir::under(root, "v1");
     layout.ensure_dir()?;
     let lock = layout.open_or_create_lock("cache.lock")?;
@@ -38,7 +50,7 @@ pub(crate) fn lock(root: &Path, exclusive: bool) -> Result<std::fs::File> {
     } else {
         lock.lock_shared()?
     }
-    Ok(lock)
+    Ok(LayoutLock(lock))
 }
 
 pub(crate) fn read(root: &Path, key: &Key) -> Result<Vec<u8>> {
@@ -141,7 +153,7 @@ pub(crate) struct Limits {
 struct CudaSession<'a> {
     store: &'a Store,
     dir: CacheDir,
-    guard: std::fs::File,
+    guard: LayoutLock,
 }
 
 impl KernelCache for CudaSession<'_> {
@@ -367,7 +379,7 @@ pub(crate) struct HeldRunner<'s> {
     pub(crate) code: CodeUse,
     /// The store to trim once the runner is done, when this check wrote it
     written: Option<&'s Store>,
-    guard: Option<std::fs::File>,
+    guard: Option<LayoutLock>,
 }
 
 impl Drop for HeldRunner<'_> {
@@ -461,7 +473,7 @@ impl Limits {
 
 /// Keep cleanup out of a running build, or own its temporary directory until exit
 pub(crate) enum RunnerDir {
-    Managed { path: PathBuf, _lock: std::fs::File },
+    Managed { path: PathBuf, _lock: LayoutLock },
     Temporary(tempfile::TempDir),
 }
 
@@ -521,6 +533,18 @@ mod tests {
             );
         }
         assert!(!dir.path().join("v1").exists());
+    }
+
+    #[test]
+    fn a_dropped_lock_is_released_while_a_child_still_holds_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock(dir.path(), false).unwrap();
+        // a forked child shares the open file, as this duplicate does
+        let child = held.0.try_clone().unwrap();
+        assert!(lock(dir.path(), true).is_err());
+        drop(held);
+        let exclusive = lock(dir.path(), true).unwrap();
+        drop((exclusive, child));
     }
 
     #[test]
