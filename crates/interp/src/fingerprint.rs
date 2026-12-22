@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 
+use warpspec_sema::hir::Expr;
 use warpspec_tlc_value::order::{self, Settled};
 
 use crate::action::Succ;
@@ -114,9 +115,8 @@ pub(crate) fn state_key<'p>(
             order::settle(v.clone(), budget)?;
         }
         m.level.set(level);
-        let key = m.fingerprinting(|| m.eval(view, &None, &Ctx::succ(None, t.st())))?;
         return Ok(StateKey {
-            key: Some(fingerprint(key, budget)?),
+            key: Some(view_key(m, view, t.st())?),
             state: None,
         });
     }
@@ -157,9 +157,7 @@ pub(crate) fn state_key<'p>(
         } else {
             None
         };
-        let key = m
-            .fingerprinting(|| m.eval(view, &None, &Ctx::succ(None, St::Full(&orbit.state))))
-            .and_then(|v| fingerprint(v, budget));
+        let key = view_key(m, view, St::Full(&orbit.state));
         if let Some(prev) = saved_trace {
             *m.trace_prefix.borrow_mut() = prev;
         }
@@ -200,6 +198,14 @@ pub(crate) fn kept_tuple(state: &List<Value>, budget: Budget<'_>) -> R<Value> {
 /// aliased records
 pub(crate) fn settle_counterexample(rec: Value, budget: Budget<'_>) -> R<Value> {
     order::settle(rec, budget).map(Settled::into_value)
+}
+
+/// State `t`'s VIEW as TLC fingerprints it. `TLCStateMut.fingerPrint` always evaluates it
+/// with the plain tool, in a diagnostic pass too, so nothing the VIEW builds has a source and
+/// an error keeps the class its operation raised it with
+fn view_key<'p>(m: &Machine<'p>, view: &'p Expr, t: St<'_>) -> R<Settled> {
+    m.fingerprinting(|| fingerprint(m.eval(view, &None, &Ctx::succ(None, t))?, m.budget()))
+        .map_err(|f| m.unsourced(f))
 }
 
 /// The VIEW's value as TLC fingerprints it

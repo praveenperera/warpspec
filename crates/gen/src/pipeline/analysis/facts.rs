@@ -35,12 +35,17 @@
 //! (`SubsetValue.member`), however deep the powerset sits in the tested set. So the facts
 //! also record whether a set inside a value lists in an order of its own, and whether a test
 //! of membership in the value may enter a powerset
+//!
+//! Every other set TLC keeps lazily delegates a test too: a filter, `\cap`, `\`, product or
+//! function set compares the candidate with members of the sets it was built from, which its
+//! listing may hide, and a comparison with a hidden member may be TLC's error. So the facts
+//! record whether anything is hidden and, where it is known, one sort all of it has
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::fmt;
 
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::{CanonValue, Node, SortId, Sorts};
 
 use super::domain::{Lazy, Val};
 
@@ -186,6 +191,189 @@ impl Listing {
     }
 }
 
+/// Whether TLC still tests membership in some set by a powerset's own rule
+/// (`SubsetValue.member`), and how deep. Ordered by what it leaves unproven
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Powersets {
+    /// No powerset
+    None,
+    /// Powersets whose bases hold none
+    Flat,
+    /// A powerset whose base may hold another, so a member of a candidate may meet one too
+    Nested,
+}
+
+/// How much of the sets a membership test delegates to is visible in the members the tested
+/// set lists. Ordered by what it leaves unproven
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Shown {
+    /// Every member of every such set
+    All,
+    /// Only the members one lazy filter, `\cap` or `\` kept, at least one of them: the set
+    /// behind it holds members of their sort, and may hold more
+    Survivors,
+    /// Nothing proven: a set behind the listing may leave no trace in it, as the factors of an
+    /// empty product or a filter that kept nothing do
+    Hidden,
+}
+
+/// What is proven of the members of the sets behind a listing that does not show them all
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Behind {
+    /// Every one is listed
+    Listed,
+    /// Every one is a member of a set of this sort, so a candidate whose sort joins its
+    /// element sort is comparable with each
+    Sorted(SortId),
+    /// Nothing
+    Unproven,
+}
+
+impl Behind {
+    fn of(set: Option<SortId>) -> Behind {
+        set.map_or(Behind::Unproven, Behind::Sorted)
+    }
+
+    /// Either: a listed set constrains nothing, and two sorts prove their join where they have
+    /// one. A sort's join is the least one covering both, so a candidate whose sort joins it
+    /// joins each of them too, and is comparable with every member behind either set. Two
+    /// sorts with none prove nothing, whatever joins them later, so this only ever moves up
+    /// from `Listed` through wider sorts to `Unproven`. Sorts nest without end, so the solve
+    /// bounds that climb ([`Behind::widened`])
+    fn join(self, o: Behind, sorts: &Sorts) -> Behind {
+        match (self, o) {
+            (Behind::Listed, x) | (x, Behind::Listed) => x,
+            (Behind::Sorted(a), Behind::Sorted(b)) => Behind::of(sorts.join(a, b)),
+            (Behind::Unproven, Behind::Sorted(_) | Behind::Unproven)
+            | (Behind::Sorted(_), Behind::Unproven) => Behind::Unproven,
+        }
+    }
+
+    /// This join of `old` with newer facts, giving up on a sort still growing: `y' = {p \in
+    /// y \X y : FALSE}` hides pairs of whatever `y` hid, a wider sort on every walk
+    fn widened(self, old: Behind) -> Behind {
+        match (old, self) {
+            (Behind::Sorted(a), Behind::Sorted(b)) if a != b => Behind::Unproven,
+            (Behind::Listed | Behind::Sorted(_) | Behind::Unproven, _) => self,
+        }
+    }
+}
+
+/// What a membership test hands its candidate on to. TLC tests a set it keeps lazily through
+/// the sets it was built from, so its answer can turn on a set the listed members do not show
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Delegates {
+    pub powersets: Powersets,
+    pub shown: Shown,
+    /// Holds of every set these cover, however deep in the value it sits
+    pub behind: Behind,
+    /// Whether a test of the value itself may delegate, not only one of a set inside it. An
+    /// enumeration compares its candidate with the members it lists, whatever they hold
+    own: bool,
+}
+
+impl Delegates {
+    /// Nothing but the listed members
+    const NONE: Delegates = Delegates {
+        powersets: Powersets::None,
+        shown: Shown::All,
+        behind: Behind::Listed,
+        own: false,
+    };
+
+    /// Sets nothing is known of
+    const UNKNOWN: Delegates = Delegates {
+        powersets: Powersets::Nested,
+        shown: Shown::Hidden,
+        behind: Behind::Unproven,
+        own: true,
+    };
+
+    /// Either, on different evaluations or in different parts of one value
+    fn join(self, o: Delegates, sorts: &Sorts) -> Delegates {
+        Delegates {
+            powersets: self.powersets.max(o.powersets),
+            shown: self.shown.max(o.shown),
+            behind: self.behind.join(o.behind, sorts),
+            own: self.own || o.own,
+        }
+    }
+
+    /// [`Behind::widened`] of these, joined with `old`
+    fn widened(self, old: Delegates) -> Delegates {
+        Delegates {
+            behind: self.behind.widened(old.behind),
+            ..self
+        }
+    }
+
+    fn all(sorts: &Sorts, parts: impl IntoIterator<Item = Delegates>) -> Delegates {
+        parts
+            .into_iter()
+            .fold(Delegates::NONE, |a, b| a.join(b, sorts))
+    }
+
+    /// Of an enumeration of members holding sets that test membership by these
+    fn inside(self) -> Delegates {
+        Delegates { own: false, ..self }
+    }
+
+    /// Of a set these cover, with nothing known of whether a test of it delegates
+    fn deeper(self) -> Delegates {
+        Delegates { own: true, ..self }
+    }
+
+    /// Of a lazy set that shows its parts as `shown` says, every member a test of it compares
+    /// with belonging to a set of sort `tested`, where that is known
+    fn lazy(self, shown: Shown, tested: Option<SortId>) -> Delegates {
+        Delegates {
+            shown,
+            behind: match shown {
+                Shown::All => Behind::Listed,
+                Shown::Survivors | Shown::Hidden => Behind::of(tested),
+            },
+            own: true,
+            ..self
+        }
+    }
+
+    /// How a set listing the members of several sets together shows them. Once one of them
+    /// hides members, the listing no longer tells which of them its members came from
+    fn merged(self) -> Shown {
+        match self.shown {
+            Shown::All => Shown::All,
+            Shown::Survivors | Shown::Hidden => Shown::Hidden,
+        }
+    }
+
+    /// How a lazy set `v` keeping some of the members of these sets shows them
+    fn surviving(self, v: &Val) -> Shown {
+        match floor(v) {
+            0 => Shown::Hidden,
+            _ => self.shown.max(Shown::Survivors),
+        }
+    }
+
+    /// How a product `v` shows its parts, which an empty product does not
+    fn multiplied(self, v: &Val) -> Shown {
+        match floor(v) {
+            0 => Shown::Hidden,
+            _ => self.shown,
+        }
+    }
+
+    /// Of `SUBSET` of a set testing membership by these
+    fn subset(self, tested: Option<SortId>) -> Delegates {
+        Delegates {
+            powersets: match self.powersets {
+                Powersets::None => Powersets::Flat,
+                Powersets::Flat | Powersets::Nested => Powersets::Nested,
+            },
+            ..self.lazy(self.shown, tested)
+        }
+    }
+}
+
 /// What the analysis knows of the sets among a value's members: a set's members, or the
 /// fields, elements or values of a record, tuple, function or sequence
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -206,6 +394,8 @@ pub(crate) struct Members {
     pub repeats: Count,
     /// Membership in some member may walk a record product's fields
     pub record_fields: bool,
+    /// What testing membership in a member, or in a set anywhere inside one, delegates to
+    pub delegates: Delegates,
     /// What `DOMAIN` gives of every member that is a function, record or sequence
     pub keys: Keys,
 }
@@ -219,6 +409,7 @@ impl Members {
         stored: Count::Unknown,
         repeats: Count::Unknown,
         record_fields: true,
+        delegates: Delegates::UNKNOWN,
         keys: Keys::Unknown,
     };
 
@@ -230,6 +421,7 @@ impl Members {
         stored: Count::ZERO,
         repeats: Count::ZERO,
         record_fields: false,
+        delegates: Delegates::NONE,
         keys: Keys::Unknown,
     };
 
@@ -246,7 +438,7 @@ impl Members {
         ..Members::OPAQUE
     };
 
-    fn join(self, o: Members) -> Members {
+    fn join(self, o: Members, sorts: &Sorts) -> Members {
         Members {
             class: self.class.join(o.class),
             listing: self.listing.join(o.listing),
@@ -254,17 +446,18 @@ impl Members {
             stored: self.stored.join(o.stored),
             repeats: self.repeats.join(o.repeats),
             record_fields: self.record_fields || o.record_fields,
+            delegates: self.delegates.join(o.delegates, sorts),
             keys: self.keys.join(o.keys),
         }
     }
 
     /// Members of both, an enumeration of each, counted together
-    fn sum(self, o: Members) -> Members {
+    fn sum(self, o: Members, sorts: &Sorts) -> Members {
         Members {
             enumerated: self.enumerated.plus(o.enumerated),
             stored: self.stored.plus(o.stored),
             repeats: self.repeats.plus(o.repeats),
-            ..self.join(o)
+            ..self.join(o, sorts)
         }
     }
 }
@@ -333,8 +526,9 @@ pub(crate) struct SetFacts {
     pub deep_unordered: bool,
     /// Membership in the value, or a comparison with it, may enter a powerset
     /// (`SubsetValue.member`), which walks the candidate's members in the order TLC lists
-    /// them: the value is `SUBSET`, or holds or combines one anywhere
-    pub has_subset: bool,
+    /// them: the value is `SUBSET`, or holds or combines one anywhere. With it, whether the
+    /// listed members show every set a test delegates to, and what is known of the others
+    pub delegates: Delegates,
     pub members: Members,
     /// What `DOMAIN` gives of the value, where it is a function, record or sequence
     pub keys: Keys,
@@ -353,7 +547,7 @@ impl SetFacts {
         record_fields: true,
         deep_record_fields: true,
         deep_unordered: true,
-        has_subset: true,
+        delegates: Delegates::UNKNOWN,
         members: Members::UNKNOWN,
         keys: Keys::Unknown,
     };
@@ -370,7 +564,7 @@ impl SetFacts {
         record_fields: false,
         deep_record_fields: false,
         deep_unordered: false,
-        has_subset: false,
+        delegates: Delegates::NONE,
         members: Members::NONE,
         keys: Keys::Unknown,
     };
@@ -391,6 +585,7 @@ impl SetFacts {
             stored: self.stored,
             repeats: excess(self.stored, self.least),
             record_fields: self.record_fields,
+            delegates: self.delegates,
             keys: self.keys,
         }
     }
@@ -398,12 +593,12 @@ impl SetFacts {
     /// A record, tuple, function or sequence TLC built, holding the values `parts` (each as
     /// [`SetFacts::element`] gives it) and the parts of the sequences or functions `kept`.
     /// Selecting a field or element takes one part, so their counts join
-    fn holding(parts: &[SetFacts], kept: &[SetFacts], keys: Keys) -> SetFacts {
+    fn holding(sorts: &Sorts, parts: &[SetFacts], kept: &[SetFacts], keys: Keys) -> SetFacts {
         let members = parts
             .iter()
             .map(SetFacts::as_member)
             .chain(kept.iter().map(|k| k.members))
-            .reduce(Members::join)
+            .reduce(|a, b| a.join(b, sorts))
             .unwrap_or(Members::NONE);
         let deep = parts.iter().any(|p| p.compares_record_fields())
             || kept.iter().any(|k| k.deep_record_fields);
@@ -419,32 +614,32 @@ impl SetFacts {
             deep_record_fields: deep,
             deep_unordered: parts.iter().any(SetFacts::has_unordered)
                 || kept.iter().any(|k| k.deep_unordered),
-            has_subset: parts.iter().chain(kept).any(|p| p.has_subset),
+            delegates: Delegates::all(sorts, parts.iter().chain(kept).map(|p| p.delegates)),
             members,
             keys,
         }
     }
 
     /// A record or tuple of the values `parts`, each as [`SetFacts::element`] gives it
-    pub fn built(parts: &[SetFacts]) -> SetFacts {
-        Self::holding(parts, &[], Keys::BUILT)
+    pub fn built(sorts: &Sorts, parts: &[SetFacts]) -> SetFacts {
+        Self::holding(sorts, parts, &[], Keys::BUILT)
     }
 
     /// A sequence or function built from the parts of `kept` and the values `parts`: an
     /// append, a concatenation, `Tail`, `SubSeq`, `SelectSeq`, `:>` or `@@`
-    pub fn rebuilt(kept: &[SetFacts], parts: &[SetFacts]) -> SetFacts {
-        Self::holding(parts, kept, Keys::BUILT)
+    pub fn rebuilt(sorts: &Sorts, kept: &[SetFacts], parts: &[SetFacts]) -> SetFacts {
+        Self::holding(sorts, parts, kept, Keys::BUILT)
     }
 
     /// `k :> v`, a function of the one key `k` (as [`SetFacts::element`] gives it, none for
     /// a key that holds no set) to `v`
-    pub fn single(key: Option<&SetFacts>, value: &[SetFacts]) -> SetFacts {
-        let f = Self::holding(value, &[], Keys::BUILT);
+    pub fn single(sorts: &Sorts, key: Option<&SetFacts>, value: &[SetFacts]) -> SetFacts {
+        let f = Self::holding(sorts, value, &[], Keys::BUILT);
         SetFacts {
             deep_record_fields: f.deep_record_fields
                 || key.is_some_and(SetFacts::compares_record_fields),
             deep_unordered: f.deep_unordered || key.is_some_and(SetFacts::has_unordered),
-            has_subset: f.has_subset || key.is_some_and(|k| k.has_subset),
+            delegates: Delegates::all(sorts, key.map(|k| k.delegates)).join(f.delegates, sorts),
             ..f
         }
     }
@@ -453,7 +648,12 @@ impl SetFacts {
     /// (`FcnLambdaValue`) with its one bound set `bound` as its domain, or a product of its
     /// bound sets `bounds` where it binds several names. That domain lists each key once where
     /// `S` is an interval or an enumeration holding no repeat
-    pub fn lambda(bound: Option<&SetFacts>, bounds: &[SetFacts], body: &[SetFacts]) -> SetFacts {
+    pub fn lambda(
+        sorts: &Sorts,
+        bound: Option<&SetFacts>,
+        bounds: &[SetFacts],
+        body: &[SetFacts],
+    ) -> SetFacts {
         let keys = match bound {
             Some(s) => match (s.class, s.stored) {
                 (SetClass::Interval, _) => Keys::BUILT,
@@ -463,7 +663,7 @@ impl SetFacts {
             },
             None => Keys::Unknown,
         };
-        let f = Self::holding(body, &[], keys);
+        let f = Self::holding(sorts, body, &[], keys);
         // the keys are the bound sets' members, compared on every application, and DOMAIN
         // hands back the bound sets themselves
         let keyed = bounds.iter().any(SetFacts::compares_record_fields);
@@ -471,7 +671,8 @@ impl SetFacts {
             deep_record_fields: f.deep_record_fields || keyed,
             // the bound sets are its domain, listed as TLC holds them
             deep_unordered: f.deep_unordered || bounds.iter().any(SetFacts::has_unordered),
-            has_subset: f.has_subset || bounds.iter().any(|b| b.has_subset),
+            delegates: Delegates::all(sorts, bounds.iter().map(|b| b.delegates))
+                .join(f.delegates, sorts),
             ..f
         }
     }
@@ -479,17 +680,18 @@ impl SetFacts {
     /// A value EXCEPT builds from this one, `new` (as [`SetFacts::element`] gives it, none
     /// for a value that holds no set) put at a key: TLC keeps the receiver's class, and so
     /// its domain
-    pub fn excepted(&self, new: Option<&SetFacts>) -> SetFacts {
+    pub fn excepted(&self, sorts: &Sorts, new: Option<&SetFacts>) -> SetFacts {
         let new: &[SetFacts] = match new {
             Some(n) => std::slice::from_ref(n),
             None => &[],
         };
-        Self::holding(new, std::slice::from_ref(self), self.keys)
+        Self::holding(sorts, new, std::slice::from_ref(self), self.keys)
     }
 
     /// The facts of a value taken out of this one: a member it binds or chooses, or a field,
     /// an element or a function's value at a key, held as these facts' members say. Nothing
-    /// is known of the sets inside the part, so they fail closed
+    /// is known of the sets inside the part beyond what a test of any set inside a member may
+    /// delegate to, so they fail closed
     pub fn taken(&self) -> SetFacts {
         let record_fields = self.members.record_fields || self.deep_record_fields;
         // a member TLC holds lazily grows a vector to the entries it enumerates whenever
@@ -509,9 +711,12 @@ impl SetFacts {
             record_fields,
             deep_record_fields: self.deep_record_fields,
             deep_unordered: self.deep_unordered,
-            has_subset: self.has_subset,
+            // a member of `SUBSET S` is a fresh enumeration, whatever a test of the powerset
+            // delegates to
+            delegates: self.members.delegates,
             members: Members {
                 record_fields: self.deep_record_fields,
+                delegates: self.members.delegates.deeper(),
                 ..Members::UNKNOWN
             },
             keys: self.members.keys,
@@ -561,7 +766,7 @@ impl SetFacts {
                     record_fields,
                     deep_record_fields: self.deep_record_fields,
                     deep_unordered: self.deep_unordered,
-                    has_subset: self.has_subset,
+                    delegates: self.delegates.inside(),
                     members: Members {
                         class: SetClass::Unknown,
                         listing: Listing::Unordered,
@@ -569,12 +774,22 @@ impl SetFacts {
                         stored: Count::Unknown,
                         repeats: Count::Unknown,
                         record_fields: self.deep_record_fields,
+                        delegates: self.delegates.deeper(),
                         keys: Keys::Unknown,
                     },
                     keys: Keys::Unknown,
                 }
             }
-            Keys::Unknown => SetFacts::UNKNOWN.settle(v),
+            // the bound set is one of the sets inside the function
+            Keys::Unknown => SetFacts {
+                delegates: self.delegates.deeper(),
+                members: Members {
+                    delegates: self.delegates.deeper(),
+                    ..Members::UNKNOWN
+                },
+                ..SetFacts::UNKNOWN
+            }
+            .settle(v),
         }
     }
 
@@ -590,13 +805,13 @@ impl SetFacts {
 
     /// `{a, b, ...}` of `entries` operands, whose own facts are `elems`: a preallocated
     /// enumeration holding every operand until it normalizes
-    pub fn listed(entries: usize, elems: &[SetFacts], v: &Val) -> SetFacts {
+    pub fn listed(sorts: &Sorts, entries: usize, elems: &[SetFacts], v: &Val) -> SetFacts {
         let distinct = size(v);
         // summing every operand bounds the members an enumeration lists once each
         let members = elems
             .iter()
             .map(SetFacts::as_member)
-            .reduce(Members::sum)
+            .reduce(|a, b| a.sum(b, sorts))
             .unwrap_or(Members::NONE);
         SetFacts {
             class: SetClass::Enumerated,
@@ -609,7 +824,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: elems.iter().any(SetFacts::compares_record_fields),
             deep_unordered: elems.iter().any(SetFacts::has_unordered),
-            has_subset: elems.iter().any(|e| e.has_subset),
+            delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
         }
@@ -619,20 +834,25 @@ impl SetFacts {
     /// an unbuilt function or an order TLC has yet to normalize anywhere inside the value, so
     /// every set inside is a normalized `SetEnumValue` and every function, record and tuple
     /// is built, whatever its definition's form
-    pub fn admitted(c: &CanonValue) -> SetFacts {
+    pub fn admitted(sorts: &Sorts, c: &CanonValue) -> SetFacts {
         let parts = |xs: &mut dyn Iterator<Item = &CanonValue>| -> Vec<SetFacts> {
-            xs.filter_map(|x| SetFacts::admitted(x).element(&Val::Canon(x.clone())))
+            xs.filter_map(|x| SetFacts::admitted(sorts, x).element(&Val::Canon(x.clone())))
                 .collect()
         };
         match c.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => SetFacts::SCALAR,
-            Node::Set(xs) => {
-                SetFacts::listed(xs.len(), &parts(&mut xs.iter()), &Val::Canon(c.clone()))
-            }
-            Node::Seq(xs) => SetFacts::built(&parts(&mut xs.iter())),
-            Node::Rec(fs) => SetFacts::built(&parts(&mut fs.iter().map(|(_, x)| x))),
+            Node::Set(xs) => SetFacts::listed(
+                sorts,
+                xs.len(),
+                &parts(&mut xs.iter()),
+                &Val::Canon(c.clone()),
+            ),
+            Node::Seq(xs) => SetFacts::built(sorts, &parts(&mut xs.iter())),
+            Node::Rec(fs) => SetFacts::built(sorts, &parts(&mut fs.iter().map(|(_, x)| x))),
             // a key that is or holds a set is compared like a value, so it counts as a part
-            Node::Fun(kv) => SetFacts::built(&parts(&mut kv.iter().flat_map(|(k, x)| [k, x]))),
+            Node::Fun(kv) => {
+                SetFacts::built(sorts, &parts(&mut kv.iter().flat_map(|(k, x)| [k, x])))
+            }
         }
     }
 
@@ -650,7 +870,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: false,
             deep_unordered: false,
-            has_subset: false,
+            delegates: Delegates::NONE,
             members: Members {
                 class: SetClass::Unknown,
                 listing: Listing::Unordered,
@@ -675,7 +895,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: false,
             deep_unordered: false,
-            has_subset: false,
+            delegates: Delegates::NONE,
             members: Members {
                 enumerated: member_sizes(v),
                 stored: member_sizes(v),
@@ -686,8 +906,10 @@ impl SetFacts {
     }
 
     /// `SUBSET base`: kept lazily, its members fresh enumerations of `base`'s members,
-    /// listed into a preallocated vector
-    pub fn subset(base: &SetFacts, v: &Val) -> SetFacts {
+    /// listed into a preallocated vector. Here and below, `tested` is the sort of a set
+    /// holding every member a test of the lazy set compares its candidate with, where that is
+    /// known
+    pub fn subset(base: &SetFacts, tested: Option<SortId>, v: &Val) -> SetFacts {
         let n = size(v);
         SetFacts {
             class: SetClass::Lazy(LazyForm::Subset),
@@ -702,10 +924,11 @@ impl SetFacts {
             // its members are fresh enumerations, listed canonically, of the base's members as
             // the base holds them
             deep_unordered: base.deep_unordered,
-            has_subset: true,
+            delegates: base.delegates.subset(tested),
             members: Members {
                 enumerated: member_sizes(v),
                 stored: member_sizes(v),
+                delegates: base.members.delegates.inside(),
                 ..Members::NONE
             },
             keys: Keys::Unknown,
@@ -714,11 +937,16 @@ impl SetFacts {
 
     /// `{e : x \in S, ...}` over `domains`, whose values are `elems` (each as
     /// [`SetFacts::element`] gives it): one entry for every context, repeats included
-    pub fn map(domains: &[SetFacts], elems: &[SetFacts], v: &Val) -> SetFacts {
+    pub fn map(sorts: &Sorts, domains: &[SetFacts], elems: &[SetFacts], v: &Val) -> SetFacts {
         let contexts = domains
             .iter()
             .fold(Count::AtMost(1), |n, d| n.times(d.enumerated));
         let distinct = size(v);
+        let members = elems
+            .iter()
+            .map(SetFacts::as_member)
+            .reduce(|a, b| a.sum(b, sorts))
+            .unwrap_or(Members::NONE);
         SetFacts {
             class: SetClass::Enumerated,
             listing: Listing::Canonical,
@@ -730,22 +958,25 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: elems.iter().any(SetFacts::compares_record_fields),
             deep_unordered: elems.iter().any(SetFacts::has_unordered),
-            has_subset: elems.iter().any(|e| e.has_subset),
-            members: elems
-                .iter()
-                .map(SetFacts::as_member)
-                .reduce(Members::sum)
-                .unwrap_or(Members::NONE),
+            delegates: members.delegates.inside(),
+            members,
             keys: Keys::Unknown,
         }
     }
 
     /// `a \cup b`, as `Tool.OPCODE_cup` takes it
-    pub fn union(a: &SetFacts, b: &SetFacts, v: &Val) -> SetFacts {
+    pub fn union(
+        sorts: &Sorts,
+        a: &SetFacts,
+        b: &SetFacts,
+        tested: Option<SortId>,
+        v: &Val,
+    ) -> SetFacts {
         let distinct = size(v);
         // either way the union holds both operands' members, each enumeration counted
-        let members = a.members.sum(b.members);
+        let members = a.members.sum(b.members, sorts);
         let deep = a.deep_record_fields || b.deep_record_fields;
+        let delegates = a.delegates.join(b.delegates, sorts);
         let lazy = SetFacts {
             class: SetClass::Lazy(LazyForm::Union),
             listing: Listing::Unordered,
@@ -757,7 +988,7 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: delegates.lazy(delegates.merged(), tested),
             members,
             keys: Keys::Unknown,
         };
@@ -779,7 +1010,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
         };
@@ -787,18 +1018,24 @@ impl SetFacts {
         // entries and all
         let eager = match (a.distinct.is_zero(), a.least) {
             (true, _) => *b,
-            (false, 0) => eager.join(b),
+            (false, 0) => eager.join(b, sorts),
             (false, _) => eager,
         };
         match (a.class.reduces(), b.class.reduces()) {
             (Some(true), Some(true)) => eager,
             (Some(false), _) | (_, Some(false)) => lazy,
-            (None, Some(true) | None) | (Some(true), None) => eager.either(&lazy),
+            (None, Some(true) | None) | (Some(true), None) => eager.either(&lazy, sorts),
         }
     }
 
     /// `a \cap b`, as `Tool.OPCODE_cap` takes it
-    pub fn intersect(a: &SetFacts, b: &SetFacts, v: &Val) -> SetFacts {
+    pub fn intersect(
+        sorts: &Sorts,
+        a: &SetFacts,
+        b: &SetFacts,
+        tested: Option<SortId>,
+        v: &Val,
+    ) -> SetFacts {
         let distinct = size(v);
         let deep = a.deep_record_fields || b.deep_record_fields;
         let eager = |receiver: &SetFacts| SetFacts {
@@ -812,10 +1049,11 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: receiver.members.delegates.inside(),
             members: receiver.members,
             keys: Keys::Unknown,
         };
+        let delegates = a.delegates.join(b.delegates, sorts);
         let lazy = SetFacts {
             class: SetClass::Lazy(LazyForm::Intersect),
             listing: Listing::Unordered,
@@ -827,7 +1065,7 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: delegates.lazy(delegates.surviving(v), tested),
             members: a.members,
             keys: Keys::Unknown,
         };
@@ -835,15 +1073,21 @@ impl SetFacts {
             (Some(true), _) => eager(a),
             (Some(false), Some(true)) => eager(b),
             (Some(false), Some(false)) => lazy,
-            (None, Some(true)) => eager(a).either(&eager(b)),
+            (None, Some(true)) => eager(a).either(&eager(b), sorts),
             (None, Some(false) | None) | (Some(false), None) => {
-                eager(a).either(&eager(b)).either(&lazy)
+                eager(a).either(&eager(b), sorts).either(&lazy, sorts)
             }
         }
     }
 
     /// `a \ b`, which TLC computes only where `a` reduces
-    pub fn difference(a: &SetFacts, b: &SetFacts, v: &Val) -> SetFacts {
+    pub fn difference(
+        sorts: &Sorts,
+        a: &SetFacts,
+        b: &SetFacts,
+        tested: Option<SortId>,
+        v: &Val,
+    ) -> SetFacts {
         let distinct = size(v);
         let eager = SetFacts {
             class: SetClass::Enumerated,
@@ -856,10 +1100,11 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: a.deep_record_fields,
             deep_unordered: a.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: a.members.delegates.inside(),
             members: a.members,
             keys: Keys::Unknown,
         };
+        let delegates = a.delegates.join(b.delegates, sorts);
         let lazy = SetFacts {
             class: SetClass::Lazy(LazyForm::Difference),
             listing: Listing::Unordered,
@@ -871,19 +1116,19 @@ impl SetFacts {
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: a.deep_record_fields,
             deep_unordered: a.deep_unordered,
-            has_subset: a.has_subset || b.has_subset,
+            delegates: delegates.lazy(delegates.surviving(v), tested),
             members: a.members,
             keys: Keys::Unknown,
         };
         match a.class.reduces() {
             Some(true) => eager,
             Some(false) => lazy,
-            None => eager.either(&lazy),
+            None => eager.either(&lazy, sorts),
         }
     }
 
     /// `{x \in base : p}`, computed where `base` reduces and kept lazily elsewhere
-    pub fn filter(base: &SetFacts, v: &Val) -> SetFacts {
+    pub fn filter(sorts: &Sorts, base: &SetFacts, tested: Option<SortId>, v: &Val) -> SetFacts {
         let distinct = size(v);
         let eager = SetFacts {
             class: SetClass::Enumerated,
@@ -896,7 +1141,7 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: base.deep_record_fields,
             deep_unordered: base.deep_unordered,
-            has_subset: base.has_subset,
+            delegates: base.members.delegates.inside(),
             members: base.members,
             keys: Keys::Unknown,
         };
@@ -911,23 +1156,24 @@ impl SetFacts {
             record_fields: base.record_fields,
             deep_record_fields: base.deep_record_fields,
             deep_unordered: base.deep_unordered,
-            has_subset: base.has_subset,
+            delegates: base.delegates.lazy(base.delegates.surviving(v), tested),
             members: base.members,
             keys: Keys::Unknown,
         };
         match base.class.reduces() {
             Some(true) => eager,
             Some(false) => lazy,
-            None => eager.either(&lazy),
+            None => eager.either(&lazy, sorts),
         }
     }
 
     /// `UNION outer`, flattened at once only for an enumeration of enumerations
-    pub fn flatten(outer: &SetFacts, v: &Val) -> SetFacts {
+    pub fn flatten(sorts: &Sorts, outer: &SetFacts, v: &Val) -> SetFacts {
         let distinct = size(v);
         // the members are the members' members, which only the deep facts cover
         let members = Members {
             record_fields: outer.deep_record_fields,
+            delegates: outer.members.delegates.deeper(),
             ..Members::UNKNOWN
         };
         let eager = SetFacts {
@@ -941,10 +1187,11 @@ impl SetFacts {
             record_fields: false,
             deep_record_fields: outer.deep_record_fields,
             deep_unordered: outer.deep_unordered,
-            has_subset: outer.has_subset,
+            delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
         };
+        let tests = outer.members.delegates;
         let lazy = SetFacts {
             class: SetClass::Lazy(LazyForm::Flatten),
             listing: Listing::Unordered,
@@ -958,7 +1205,11 @@ impl SetFacts {
             record_fields: outer.members.record_fields,
             deep_record_fields: outer.deep_record_fields,
             deep_unordered: outer.deep_unordered,
-            has_subset: outer.has_subset,
+            // each member set lists its members here or is covered by what is known of it
+            delegates: Delegates {
+                shown: tests.merged(),
+                ..tests.deeper()
+            },
             members,
             keys: Keys::Unknown,
         };
@@ -967,22 +1218,36 @@ impl SetFacts {
             (SetClass::Lazy(_) | SetClass::Interval, _)
             | (SetClass::Enumerated, SetClass::Interval | SetClass::Lazy(_)) => lazy,
             (SetClass::Enumerated, SetClass::Unknown) | (SetClass::Unknown, _) => {
-                eager.either(&lazy)
+                eager.either(&lazy, sorts)
             }
         }
     }
 
     /// `[a : S, b : T, ...]` of the field sets `fields`
-    pub fn record_product(fields: &[SetFacts], v: &Val) -> SetFacts {
-        Self::lazy_product(LazyForm::RecordProduct, fields, true, v)
+    pub fn record_product(sorts: &Sorts, fields: &[SetFacts], v: &Val) -> SetFacts {
+        // a test of one walks its fields, which every compiled comparison declines
+        Self::lazy_product(sorts, LazyForm::RecordProduct, fields, true, None, v)
     }
 
     /// `S \X T \X ...` of `factors`
-    pub fn product(factors: &[SetFacts], v: &Val) -> SetFacts {
-        Self::lazy_product(LazyForm::Product, factors, false, v)
+    pub fn product(
+        sorts: &Sorts,
+        factors: &[SetFacts],
+        tested: Option<SortId>,
+        v: &Val,
+    ) -> SetFacts {
+        Self::lazy_product(sorts, LazyForm::Product, factors, false, tested, v)
     }
 
-    fn lazy_product(form: LazyForm, parts: &[SetFacts], fields: bool, v: &Val) -> SetFacts {
+    fn lazy_product(
+        sorts: &Sorts,
+        form: LazyForm,
+        parts: &[SetFacts],
+        fields: bool,
+        tested: Option<SortId>,
+        v: &Val,
+    ) -> SetFacts {
+        let delegates = Delegates::all(sorts, parts.iter().map(|p| p.delegates));
         let entries = parts
             .iter()
             .fold(Count::AtMost(1), |n, p| n.times(p.enumerated));
@@ -998,14 +1263,24 @@ impl SetFacts {
             deep_record_fields: parts.iter().any(|p| p.compares_record_fields()),
             // its members hold the parts' members, as the parts hold them
             deep_unordered: parts.iter().any(|p| p.deep_unordered),
-            has_subset: parts.iter().any(|p| p.has_subset),
-            members: Members::BUILT,
+            delegates: delegates.lazy(delegates.multiplied(v), tested),
+            members: Members {
+                delegates: Delegates::all(sorts, parts.iter().map(|p| p.members.delegates)),
+                ..Members::BUILT
+            },
             keys: Keys::Unknown,
         }
     }
 
     /// `[S -> T]`
-    pub fn function_set(domain: &SetFacts, range: &SetFacts, v: &Val) -> SetFacts {
+    pub fn function_set(
+        sorts: &Sorts,
+        domain: &SetFacts,
+        range: &SetFacts,
+        tested: Option<SortId>,
+        v: &Val,
+    ) -> SetFacts {
+        let delegates = domain.delegates.join(range.delegates, sorts);
         let entries = match (domain.distinct, range.enumerated) {
             (Count::AtMost(k), Count::AtMost(n)) => u32::try_from(k)
                 .ok()
@@ -1025,8 +1300,11 @@ impl SetFacts {
             deep_record_fields: [domain, range].iter().any(|p| p.compares_record_fields()),
             // each member's domain is the domain set itself, as TLC holds it
             deep_unordered: domain.has_unordered() || range.deep_unordered,
-            has_subset: domain.has_subset || range.has_subset,
-            members: Members::BUILT,
+            delegates: delegates.lazy(delegates.multiplied(v), tested),
+            members: Members {
+                delegates: domain.delegates.join(range.members.delegates, sorts),
+                ..Members::BUILT
+            },
             keys: Keys::Unknown,
         }
     }
@@ -1038,8 +1316,11 @@ impl SetFacts {
             record_fields: of.is_some_and(|s| s.record_fields),
             deep_record_fields: of.is_some_and(SetFacts::compares_record_fields),
             deep_unordered: of.is_some_and(SetFacts::has_unordered),
-            has_subset: of.is_some_and(|s| s.has_subset),
-            members: Members::OPAQUE,
+            delegates: of.map_or(Delegates::NONE, |s| s.delegates),
+            members: Members {
+                delegates: of.map_or(Delegates::NONE, |s| s.members.delegates),
+                ..Members::OPAQUE
+            },
             ..SetFacts::UNKNOWN
         }
     }
@@ -1078,7 +1359,40 @@ impl SetFacts {
     /// own, whose members `SubsetValue.member` walks in that order where canonical evaluation
     /// walks them sorted
     pub fn tests_unordered_in(&self, target: &SetFacts) -> bool {
-        target.has_subset && self.deep_unordered
+        target.has_subset() && self.deep_unordered
+    }
+
+    /// Whether testing membership in the value may enter a powerset
+    pub fn has_subset(&self) -> bool {
+        self.delegates.powersets != Powersets::None
+    }
+
+    /// What a membership test delegates to where its answer may differ from a comparison with
+    /// the listed members, even for a filter in the state key: a powerset, whose test has a
+    /// rule of its own, or a set with members the listing hides
+    pub fn delegated_test(&self) -> Option<Delegates> {
+        (self.may_be_lazy() && (self.has_subset() || self.hides())).then_some(self.delegates)
+    }
+
+    /// Whether TLC may hold the set lazily, and so test membership through other sets
+    fn may_be_lazy(&self) -> bool {
+        match self.class {
+            SetClass::Enumerated | SetClass::Interval => false,
+            SetClass::Lazy(_) | SetClass::Unknown => true,
+        }
+    }
+
+    /// Whether a test of the set may compare its candidate with members the listing hides
+    fn hides(&self) -> bool {
+        self.may_be_lazy() && self.delegates.own && self.delegates.shown != Shown::All
+    }
+
+    /// What is proven of the members a test of the set meets beside those it lists
+    pub fn behind(&self) -> Behind {
+        match self.hides() {
+            true => self.delegates.behind,
+            false => Behind::Listed,
+        }
     }
 
     /// These facts of the value `v`: a Boolean, integer, string or model value holds no set,
@@ -1095,15 +1409,15 @@ impl SetFacts {
     }
 
     /// Facts covering a value built either way: TLC's class depends on an operand's
-    pub fn either(&self, o: &SetFacts) -> SetFacts {
+    pub fn either(&self, o: &SetFacts, sorts: &Sorts) -> SetFacts {
         SetFacts {
             class: SetClass::Unknown,
-            ..self.join(o)
+            ..self.join(o, sorts)
         }
     }
 
     /// Facts covering both evaluations
-    pub fn join(&self, o: &SetFacts) -> SetFacts {
+    pub fn join(&self, o: &SetFacts, sorts: &Sorts) -> SetFacts {
         SetFacts {
             class: self.class.join(o.class),
             listing: self.listing.join(o.listing),
@@ -1115,9 +1429,22 @@ impl SetFacts {
             record_fields: self.record_fields || o.record_fields,
             deep_record_fields: self.deep_record_fields || o.deep_record_fields,
             deep_unordered: self.deep_unordered || o.deep_unordered,
-            has_subset: self.has_subset || o.has_subset,
-            members: self.members.join(o.members),
+            delegates: self.delegates.join(o.delegates, sorts),
+            members: self.members.join(o.members, sorts),
             keys: self.keys.join(o.keys),
+        }
+    }
+
+    /// [`Self::join`] with the sorts hidden sets have settled ([`StateFacts::widen`])
+    pub fn widen(&self, newer: &SetFacts, sorts: &Sorts) -> SetFacts {
+        let joined = self.join(newer, sorts);
+        SetFacts {
+            delegates: joined.delegates.widened(self.delegates),
+            members: Members {
+                delegates: joined.members.delegates.widened(self.members.delegates),
+                ..joined.members
+            },
+            ..joined
         }
     }
 }
@@ -1130,14 +1457,16 @@ impl SetFacts {
 /// that reads the same whatever TLC did to it ([`Plain`]); any other reads as a value nothing
 /// is known of, keeping only where membership may walk a record product's fields or enter a
 /// powerset, and an operation whose answer depends on how TLC holds it declines. A lattice
-/// of small height per variable, so the solve's fixed point over it settles in a few walks
+/// of small height per variable but for the sorts of hidden members, which the solve widens
+/// ([`StateFacts::widen`]), so its fixed point over it settles in a few walks
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct StateFacts {
     plain: Option<Plain>,
     record_fields: bool,
     deep_record_fields: bool,
-    has_subset: bool,
+    delegates: Delegates,
     members_record_fields: bool,
+    members_delegates: Delegates,
 }
 
 /// A value that reads the same whether or not TLC normalized it: a set built as an
@@ -1203,19 +1532,32 @@ impl StateFacts {
             plain: Plain::of(f),
             record_fields: f.record_fields,
             deep_record_fields: f.deep_record_fields,
-            has_subset: f.has_subset,
+            delegates: f.delegates,
             members_record_fields: f.members.record_fields,
+            members_delegates: f.members.delegates,
         }
     }
 
     /// Facts covering both
-    pub fn join(self, o: StateFacts) -> StateFacts {
+    pub fn join(self, o: StateFacts, sorts: &Sorts) -> StateFacts {
         StateFacts {
             plain: self.plain.zip(o.plain).map(|(a, b)| a.join(b)),
             record_fields: self.record_fields || o.record_fields,
             deep_record_fields: self.deep_record_fields || o.deep_record_fields,
-            has_subset: self.has_subset || o.has_subset,
+            delegates: self.delegates.join(o.delegates, sorts),
             members_record_fields: self.members_record_fields || o.members_record_fields,
+            members_delegates: self.members_delegates.join(o.members_delegates, sorts),
+        }
+    }
+
+    /// [`Self::join`] with the sorts hidden sets have settled: one `newer` still widens proves
+    /// nothing, so the solve's fixed point is reached
+    pub fn widen(self, newer: StateFacts, sorts: &Sorts) -> StateFacts {
+        let joined = self.join(newer, sorts);
+        StateFacts {
+            delegates: joined.delegates.widened(self.delegates),
+            members_delegates: joined.members_delegates.widened(self.members_delegates),
+            ..joined
         }
     }
 
@@ -1228,9 +1570,10 @@ impl StateFacts {
                 least: floor(v),
                 record_fields: self.record_fields,
                 deep_record_fields: self.deep_record_fields,
-                has_subset: self.has_subset,
+                delegates: self.delegates,
                 members: Members {
                     record_fields: self.members_record_fields,
+                    delegates: self.members_delegates,
                     ..Members::UNKNOWN
                 },
                 ..SetFacts::UNKNOWN
@@ -1249,7 +1592,7 @@ impl StateFacts {
             record_fields: self.record_fields,
             deep_record_fields: self.deep_record_fields,
             deep_unordered: false,
-            has_subset: self.has_subset,
+            delegates: self.delegates,
             members: Members {
                 class: p.members_class,
                 listing: Listing::Canonical,
@@ -1257,6 +1600,7 @@ impl StateFacts {
                 stored: member_sizes(v).plus(p.members_repeats),
                 repeats: p.members_repeats,
                 record_fields: self.members_record_fields,
+                delegates: self.members_delegates,
                 keys: p.members_keys,
             },
             keys: p.keys,
@@ -1345,7 +1689,7 @@ pub(crate) fn is_set(v: &Val) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warpspec_value::canon::{NameTable, OpError, Tree, ops};
+    use warpspec_value::canon::{NameTable, OpError, Store, Tree, ops};
 
     /// Whether every vector TLC grows building a set held as `f` says stays within 10
     fn builds_within_ten(f: &SetFacts) -> bool {
@@ -1370,10 +1714,14 @@ mod tests {
         // a set of unknown class TLC may keep lazily, whose union walks entries nothing bounds
         let interval = SetFacts::interval(&s8);
         assert!(builds_within_ten(&SetFacts::union(
-            &interval, &interval, &s8
+            tree.sorts(),
+            &interval,
+            &interval,
+            None,
+            &s8
         )));
         let unknown = state(&SetFacts::UNKNOWN, &s8);
-        let either = SetFacts::union(&unknown, &unknown, &s8);
+        let either = SetFacts::union(tree.sorts(), &unknown, &unknown, None, &s8);
         assert_eq!(either.class, SetClass::Unknown);
         assert_eq!(either.construction, Count::Unknown);
         assert!(!builds_within_ten(&either));
@@ -1381,30 +1729,50 @@ mod tests {
         // left of it charges 11, past max(10, 10), while {2} on the left charges 2
         let ten = SetFacts::normalized(&ints(&tree, &(1..=10).collect::<Vec<_>>()));
         let one = ints(&tree, &[1]);
-        let map = SetFacts::map(&[ten], &[], &one);
-        let two = SetFacts::listed(1, &[], &ints(&tree, &[2]));
+        let map = SetFacts::map(tree.sorts(), &[ten], &[], &one);
+        let two = SetFacts::listed(tree.sorts(), 1, &[], &ints(&tree, &[2]));
         let both = ints(&tree, &[1, 2]);
-        assert!(!builds_within_ten(&SetFacts::union(&map, &two, &both)));
-        assert!(builds_within_ten(&SetFacts::union(&two, &map, &both)));
+        assert!(!builds_within_ten(&SetFacts::union(
+            tree.sorts(),
+            &map,
+            &two,
+            None,
+            &both
+        )));
+        assert!(builds_within_ten(&SetFacts::union(
+            tree.sorts(),
+            &two,
+            &map,
+            None,
+            &both
+        )));
         // two lazy powersets of 8 members list 16 entries when something forces them
-        let p = SetFacts::subset(&interval, &s8);
-        let cup = SetFacts::union(&p, &p, &s8);
+        let p = SetFacts::subset(&interval, None, &s8);
+        let cup = SetFacts::union(tree.sorts(), &p, &p, None, &s8);
         assert_eq!(cup.class, SetClass::Lazy(LazyForm::Union));
         assert_eq!(cup.listing, Listing::Unordered);
         assert_eq!(cup.construction, Count::AtMost(16));
         assert!(!builds_within_ten(&cup));
         // keeping every entry of that union in a filter, `\cap` or `\` charges the same 16
-        assert_eq!(SetFacts::filter(&cup, &s8).construction, Count::AtMost(16));
         assert_eq!(
-            SetFacts::intersect(&cup, &p, &s8).construction,
+            SetFacts::filter(tree.sorts(), &cup, None, &s8).construction,
             Count::AtMost(16)
         );
         assert_eq!(
-            SetFacts::difference(&cup, &two, &s8).construction,
+            SetFacts::intersect(tree.sorts(), &cup, &p, None, &s8).construction,
+            Count::AtMost(16)
+        );
+        assert_eq!(
+            SetFacts::difference(tree.sorts(), &cup, &two, None, &s8).construction,
             Count::AtMost(16)
         );
         // the literal itself is preallocated
-        assert!(builds_within_ten(&SetFacts::listed(12, &[], &s8)));
+        assert!(builds_within_ten(&SetFacts::listed(
+            tree.sorts(),
+            12,
+            &[],
+            &s8
+        )));
     }
 
     #[test]
@@ -1413,40 +1781,63 @@ mod tests {
         let ten = SetFacts::normalized(&ints(&tree, &(1..=10).collect::<Vec<_>>()));
         let one = ints(&tree, &[1]);
         let both = ints(&tree, &[1, 2]);
-        let two = SetFacts::listed(1, &[], &ints(&tree, &[2]));
+        let two = SetFacts::listed(tree.sorts(), 1, &[], &ints(&tree, &[2]));
         // {1 : i \in 1..10} stores 10 entries of one member
-        let map = SetFacts::map(&[ten], &[], &one);
+        let map = SetFacts::map(tree.sorts(), &[ten], &[], &one);
         // an empty receiver of any class hands back the map itself, so \cup {2} adds an 11th
         let empty = state(&SetFacts::UNKNOWN, &ints(&tree, &[]));
-        let handed = SetFacts::union(&empty, &map, &one);
+        let handed = SetFacts::union(tree.sorts(), &empty, &map, None, &one);
         assert_eq!(handed.stored, Count::AtMost(10));
-        assert!(!builds_within_ten(&SetFacts::union(&handed, &two, &both)));
+        assert!(!builds_within_ten(&SetFacts::union(
+            tree.sorts(),
+            &handed,
+            &two,
+            None,
+            &both
+        )));
         // an eager \cap keeps every entry of its receiver it admits, repeats included
-        let cap = SetFacts::intersect(&map, &SetFacts::listed(1, &[], &one), &one);
+        let cap = SetFacts::intersect(
+            tree.sorts(),
+            &map,
+            &SetFacts::listed(tree.sorts(), 1, &[], &one),
+            None,
+            &one,
+        );
         assert_eq!(cap.stored, Count::AtMost(10));
-        assert!(!builds_within_ten(&SetFacts::union(&cap, &two, &both)));
+        assert!(!builds_within_ten(&SetFacts::union(
+            tree.sorts(),
+            &cap,
+            &two,
+            None,
+            &both
+        )));
         // a member of an enumeration is held as its operand was built: a lazy union of two
         // powersets enumerates its 16 entries, repeats included
         let s8 = ints(&tree, &(0..8).collect::<Vec<_>>());
-        let p = SetFacts::subset(&SetFacts::interval(&s8), &s8);
-        let cup = SetFacts::union(&p, &p, &s8);
+        let p = SetFacts::subset(&SetFacts::interval(&s8), None, &s8);
+        let cup = SetFacts::union(tree.sorts(), &p, &p, None, &s8);
         let Val::Canon(member) = &s8 else {
             panic!("a canonical set")
         };
         let outer = Val::Canon(ops::set::<_, OpError>(&tree, vec![member.clone()]).unwrap());
-        let taken = SetFacts::listed(1, &[cup], &outer).taken();
+        let taken = SetFacts::listed(tree.sorts(), 1, &[cup], &outer).taken();
         assert_eq!(taken.class, SetClass::Lazy(LazyForm::Union));
         assert_eq!(taken.listing, Listing::Unordered);
         assert_eq!(taken.enumerated, Count::AtMost(16));
         // held in a state, how that member lists depends on what TLC did to it since, so
         // nothing is known of its class, its listing or the entries walking it meets
-        let held = state(&SetFacts::listed(1, &[cup], &outer), &outer)
+        let held = state(&SetFacts::listed(tree.sorts(), 1, &[cup], &outer), &outer)
             .taken()
             .settle(&s8);
         assert_eq!(held.class, SetClass::Unknown);
         assert_eq!(held.listing, Listing::Unordered);
         assert_eq!(held.enumerated, Count::Unknown);
-        assert!(!builds_within_ten(&SetFacts::filter(&held, &s8)));
+        assert!(!builds_within_ten(&SetFacts::filter(
+            tree.sorts(),
+            &held,
+            None,
+            &s8
+        )));
         // of a value nothing is known of, nothing is known of its parts either
         let unknown = SetFacts::UNKNOWN.taken();
         assert_eq!(unknown.class, SetClass::Unknown);
@@ -1467,14 +1858,14 @@ mod tests {
         };
         let outer =
             Val::Canon(ops::set::<_, OpError>(&tree, vec![sc.clone(), tc.clone()]).unwrap());
-        let held = |v: &Val| state(&SetFacts::listed(2, &[], v), v);
-        let pair = SetFacts::listed(2, &[held(&s), held(&t)], &outer);
-        let flat = SetFacts::flatten(&pair, &ints(&tree, &[1, 2, 3]));
+        let held = |v: &Val| state(&SetFacts::listed(tree.sorts(), 2, &[], v), v);
+        let pair = SetFacts::listed(tree.sorts(), 2, &[held(&s), held(&t)], &outer);
+        let flat = SetFacts::flatten(tree.sorts(), &pair, &ints(&tree, &[1, 2, 3]));
         assert_eq!(flat.class, SetClass::Enumerated);
         let unknown = state(&SetFacts::UNKNOWN, &s);
-        let pair = SetFacts::listed(2, &[unknown, held(&t)], &outer);
+        let pair = SetFacts::listed(tree.sorts(), 2, &[unknown, held(&t)], &outer);
         assert_eq!(
-            SetFacts::flatten(&pair, &ints(&tree, &[1, 2, 3])).class,
+            SetFacts::flatten(tree.sorts(), &pair, &ints(&tree, &[1, 2, 3])).class,
             SetClass::Unknown
         );
     }
@@ -1492,13 +1883,17 @@ mod tests {
         let one =
             |c: &CanonValue| Val::Canon(ops::set::<_, OpError>(&tree, vec![c.clone()]).unwrap());
         let (oa, ob) = (one(a), one(b));
-        let left = SetFacts::listed(1, &[SetFacts::interval(&six)], &oa);
-        let right = SetFacts::listed(1, &[SetFacts::interval(&seven)], &ob);
+        let left = SetFacts::listed(tree.sorts(), 1, &[SetFacts::interval(&six)], &oa);
+        let right = SetFacts::listed(tree.sorts(), 1, &[SetFacts::interval(&seven)], &ob);
         let both = Val::Canon(ops::set::<_, OpError>(&tree, vec![a.clone(), b.clone()]).unwrap());
-        let cup = SetFacts::union(&left, &right, &both);
+        let cup = SetFacts::union(tree.sorts(), &left, &right, None, &both);
         assert_eq!(cup.class, SetClass::Enumerated);
         assert_eq!(cup.members.enumerated, Count::AtMost(12));
-        let flat = SetFacts::flatten(&cup, &ints(&tree, &(1..=7).collect::<Vec<_>>()));
+        let flat = SetFacts::flatten(
+            tree.sorts(),
+            &cup,
+            &ints(&tree, &(1..=7).collect::<Vec<_>>()),
+        );
         assert_eq!(flat.construction, Count::AtMost(12));
         assert!(!builds_within_ten(&flat));
     }
@@ -1509,11 +1904,15 @@ mod tests {
     fn record_products_walk_their_fields_however_deep() {
         let tree = Tree::new(NameTable::new([]));
         let empty = ints(&tree, &[]);
-        let product = SetFacts::record_product(&[SetFacts::listed(1, &[], &empty)], &empty);
+        let product = SetFacts::record_product(
+            tree.sorts(),
+            &[SetFacts::listed(tree.sorts(), 1, &[], &empty)],
+            &empty,
+        );
         let s = state(&product, &empty);
         assert!(s.record_fields);
         assert_eq!(s.class, SetClass::Unknown);
-        let r = SetFacts::built(&[product]);
+        let r = SetFacts::built(tree.sorts(), &[product]);
         assert!(r.deep_record_fields);
         let Val::Canon(e) = &empty else {
             panic!("a canonical set")
@@ -1538,19 +1937,19 @@ mod tests {
         let tree = Tree::new(NameTable::new([]));
         let both = ints(&tree, &[1, 2]);
         // {1, 1, 2} stores three entries of two members
-        let held = state(&SetFacts::listed(3, &[], &both), &both);
+        let held = state(&SetFacts::listed(tree.sorts(), 3, &[], &both), &both);
         assert_eq!(held.class, SetClass::Enumerated);
         assert_eq!(held.listing, Listing::Canonical);
         assert_eq!(held.stored, Count::AtMost(3));
         let nine = ints(&tree, &(3..=11).collect::<Vec<_>>());
-        let added = SetFacts::listed(9, &[], &nine);
+        let added = SetFacts::listed(tree.sorts(), 9, &[], &nine);
         let all = ints(&tree, &(1..=11).collect::<Vec<_>>());
         assert_eq!(
-            SetFacts::union(&held, &added, &all).construction,
+            SetFacts::union(tree.sorts(), &held, &added, None, &all).construction,
             Count::AtMost(12)
         );
         // the same set built with no repeat copies its two members
-        let plain = state(&SetFacts::listed(2, &[], &both), &both);
+        let plain = state(&SetFacts::listed(tree.sorts(), 2, &[], &both), &both);
         assert_eq!(plain.stored, Count::AtMost(2));
     }
 
@@ -1558,6 +1957,7 @@ mod tests {
     /// bounds, which may come from different members
     #[test]
     fn joined_members_keep_the_repeats_of_each() {
+        let sorts = Sorts::new();
         let repeating = Members {
             enumerated: Count::AtMost(1),
             stored: Count::AtMost(10),
@@ -1570,11 +1970,11 @@ mod tests {
             repeats: Count::ZERO,
             ..Members::NONE
         };
-        let joined = repeating.join(distinct);
+        let joined = repeating.join(distinct, &sorts);
         assert_eq!(joined.stored, Count::AtMost(10));
         assert_eq!(joined.enumerated, Count::AtMost(9));
         assert_eq!(joined.repeats, Count::AtMost(9));
-        assert_eq!(distinct.join(repeating).repeats, Count::AtMost(9));
+        assert_eq!(distinct.join(repeating, &sorts).repeats, Count::AtMost(9));
     }
 
     /// A member's repeats come from the entries it stores past the distinct members it surely
@@ -1589,23 +1989,28 @@ mod tests {
             card: super::super::domain::Iv::closed(1, 10),
             elem: None,
         };
-        let a = SetFacts::listed(10, &[], &xs);
+        let a = SetFacts::listed(tree.sorts(), 10, &[], &xs);
         assert_eq!(a.enumerated, Count::AtMost(10));
         assert_eq!(a.least, 1);
         let nine = ints(&tree, &(1..=9).collect::<Vec<_>>());
         let b = SetFacts::interval(&nine);
         // r == [a |-> {x, ..., x}, b |-> 1..9]
-        let r = SetFacts::built(&[a.element(&xs).unwrap(), b.element(&nine).unwrap()]);
+        let r = SetFacts::built(
+            tree.sorts(),
+            &[a.element(&xs).unwrap(), b.element(&nine).unwrap()],
+        );
         assert_eq!(r.members.stored, Count::AtMost(10));
         assert_eq!(r.members.repeats, Count::AtMost(9));
         // s == [c |-> r.a], whose field may be either of r's
         let field = r.taken();
-        let s = SetFacts::built(&[field.element(&xs).unwrap()]);
+        let s = SetFacts::built(tree.sorts(), &[field.element(&xs).unwrap()]);
         assert_eq!(s.members.stored, Count::AtMost(10));
         assert!(matches!(s.members.repeats, Count::AtMost(n) if n >= 9));
         assert!(!builds_within_ten(&SetFacts::union(
+            tree.sorts(),
             &s.taken(),
-            &SetFacts::listed(1, &[], &ints(&tree, &[11])),
+            &SetFacts::listed(tree.sorts(), 1, &[], &ints(&tree, &[11])),
+            None,
             &ints(&tree, &[1, 11])
         )));
     }
@@ -1620,7 +2025,7 @@ mod tests {
             panic!("a canonical set")
         };
         let rec = tree.seq(vec![c3.clone(), tree.int(7)]).unwrap();
-        let admitted = SetFacts::admitted(&rec);
+        let admitted = SetFacts::admitted(tree.sorts(), &rec);
         assert_eq!(admitted.keys, Keys::BUILT);
         let keys = ints(&tree, &[1, 2]);
         let domain = admitted.domain(&keys);
@@ -1632,7 +2037,7 @@ mod tests {
         assert_eq!(before.keys, Keys::Unknown);
         assert_eq!(before.domain(&keys).listing, Listing::Unordered);
         // a configured set lists canonically, each entry once
-        let set = SetFacts::admitted(c3);
+        let set = SetFacts::admitted(tree.sorts(), c3);
         assert_eq!(set.class, SetClass::Enumerated);
         assert_eq!(set.listing, Listing::Canonical);
         assert_eq!((set.stored, set.least), (Count::AtMost(3), 3));
@@ -1649,12 +2054,22 @@ mod tests {
         };
         let rec = tree.seq(vec![c3.clone()]).unwrap();
         let outer = Val::Canon(ops::set::<_, OpError>(&tree, vec![rec.clone()]).unwrap());
-        let r = SetFacts::built(&[SetFacts::interval(&s3)]);
-        let set = SetFacts::listed(1, &[r.element(&Val::Canon(rec)).unwrap()], &outer);
+        let r = SetFacts::built(tree.sorts(), &[SetFacts::interval(&s3)]);
+        let set = SetFacts::listed(
+            tree.sorts(),
+            1,
+            &[r.element(&Val::Canon(rec)).unwrap()],
+            &outer,
+        );
         let part = set.taken().taken();
         assert_eq!(part.class, SetClass::Unknown);
         assert_eq!(part.enumerated, Count::Unknown);
         assert_eq!(part.stored, Count::Unknown);
-        assert!(!builds_within_ten(&SetFacts::filter(&part, &s3)));
+        assert!(!builds_within_ten(&SetFacts::filter(
+            tree.sorts(),
+            &part,
+            None,
+            &s3
+        )));
     }
 }

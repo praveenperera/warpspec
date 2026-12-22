@@ -87,6 +87,7 @@ VARIABLE x
 Init == x = 0
 Next == x < 3 /\ x' = x + 1
 View == x
+Merge == x \div 2
 Seen == x = 1
 Post == TLCGet("config").seed >= 0
 Draw == x < RandomElement(3..5) /\ x' = x + 1
@@ -95,8 +96,9 @@ Draw == x < RandomElement(3..5) /\ x' = x + 1
     )
     .unwrap();
     for (next, option, flags, backend) in [
-        ("Next", "VIEW View", &["--continue"][..], CpuBackend::Jit),
-        ("Next", "VIEW View", &["--dfid", "2"], CpuBackend::Jit),
+        // a depth-first search stops once the view merges two states
+        ("Next", "VIEW Merge", &["--dfid", "2"][..], CpuBackend::Jit),
+        ("Next", "VIEW Merge", &["--dfid", "2"], CpuBackend::Interp),
         ("Next", "VIEW View", &["--simulate"], CpuBackend::Jit),
         ("Next", "POSTCONDITION Post", &[], CpuBackend::Jit),
         (

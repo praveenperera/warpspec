@@ -34,9 +34,9 @@ use warpspec_value::canon::{Reader, ops::as_int};
 const TARGETS: [CompileTarget; 2] = [CompileTarget::Cpu(EffectGrant::Denied), CompileTarget::Gpu];
 
 /// A spec, its cfg, and TLC's answer for it
-struct Case {
+struct Case<'a> {
     name: &'static str,
-    body: &'static str,
+    body: &'a str,
     cfg: &'static str,
 }
 
@@ -566,4 +566,51 @@ fn the_cli_gives_tlcs_answer_on_every_init_case() {
             }
         }
     }
+}
+
+/// Golden words from the interpreter's settled Value::hash64, not the packed encodings
+#[test]
+fn view_fingerprints_match_structural_values() {
+    for (expr, hash) in [
+        ("x", 0x492b_8d60_66c0_9227),
+        ("x = 0", 0xe4d9_7177_1b65_2c20),
+        ("{100000, x}", 0x70d1_2ef4_c026_e6e5),
+        ("<<x, TRUE>>", 0x91ed_327b_b816_3209),
+        (
+            r"IF x = 0 THEN [i \in {4, 5} |-> 1] ELSE [i \in {4, 5} |-> 2]",
+            0x4880_5aca_3c21_aa2a,
+        ),
+    ] {
+        let body = format!("VARIABLE x\nInit == x = 0\nNext == x' = 1\nV == {expr}");
+        let case = Case {
+            name: "Key",
+            body: &body,
+            cfg: "INIT Init\nNEXT Next\nVIEW V",
+        };
+        for target in TARGETS {
+            let pkg = package(&case, target).unwrap();
+            let meta = &pkg.lir().unwrap().meta;
+            assert!(meta.view);
+            assert_eq!(meta.dense_key_bits, 0);
+            assert_eq!(fingerprints(&pkg), [hash], "{expr} on {target:?}");
+        }
+    }
+    let handles = Case {
+        name: "HandleKeys",
+        body: r"VARIABLE x
+Init == x = 0 \/ x = TRUE
+Next == UNCHANGED x
+V == x",
+        cfg: "INIT Init\nNEXT Next\nVIEW V",
+    };
+    let pkg = package(&handles, TARGETS[0]).unwrap();
+    assert!(pkg.layout().uses_intern());
+    assert_eq!(
+        fingerprints(&pkg),
+        [0x492b_8d60_66c0_9227, 0xe4d9_7177_1b65_2c20]
+    );
+    assert!(matches!(
+        package(&handles, CompileTarget::Gpu),
+        Err(LowerError::Declined(DeclineReason::InternedHandle { .. }))
+    ));
 }

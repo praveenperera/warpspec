@@ -750,7 +750,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         match &e.kind {
             ExprKind::Call(id, args) if args.is_empty() => {
                 let op = &self.m.prog.hir.ops[*id];
-                if op.params.is_empty() && !self.m.kept(*id) {
+                if op.params.is_empty() && !self.m.kept(*id)? {
                     return self.resolve_alias(&op.body, None);
                 }
             }
@@ -765,7 +765,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                     Binding::Op(Closure::Global(id)) => {
                         let op = &self.m.prog.hir.ops[*id];
-                        if op.params.is_empty() && !self.m.kept(*id) {
+                        if op.params.is_empty() && !self.m.kept(*id)? {
                             return self.resolve_alias(&op.body, None);
                         }
                     }
@@ -1103,8 +1103,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         if entry.evaluates_value() {
             return self.guard(e, env, k, act);
         }
-        if let Some((result, inner)) = self.m.recursive_entry(e, env, &self.cx())? {
-            return self.go(result, &inner, k, act);
+        if let Some(entry) = self.m.recursive_entry(e, env, &self.cx())? {
+            return self.go(entry.body, &entry.env, k, act);
         }
         match &e.kind {
             ExprKind::And(xs) => match xs.split_first() {
@@ -1128,7 +1128,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             // TLC replaces a constant definition with the value it computed at startup, so
             // in an action it is that value, and what it prints is printed once
-            ExprKind::Call(id, args) if args.is_empty() && self.m.kept(*id) => {
+            ExprKind::Call(id, args) if args.is_empty() && self.m.kept(*id)? => {
                 self.guard(e, env, k, act)
             }
             ExprKind::Call(id, args) => self.call(*id, args, env, k, act),
@@ -1392,8 +1392,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     ) -> R<bool> {
         let op = &self.m.prog.hir.ops[id];
         if let Some(owner) = self.m.prog.hir.ops.saved_domain_owner(id) {
-            let (body, inner) = self.m.saved_entry(op, owner, args, env, &self.cx())?;
-            return self.go(body, &inner, k, act);
+            let entry = self.m.saved_entry(op, owner, args, env, &self.cx())?;
+            return self.go(entry.body, &entry.env, k, act);
         }
         if op.params.is_empty() {
             return self.go(&op.body, &None, k, act);

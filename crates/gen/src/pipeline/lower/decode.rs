@@ -334,6 +334,13 @@ pub fn pruned_trace(
     }
     let mut out = ModuleBuilder::with_budget(*budget);
     out.meta_mut().words = words;
+    // only a pruned successor is decoded, which TLC never fingerprints, so this module keys
+    // no state
+    let l = &Lowering {
+        view: None,
+        symmetry: None,
+        ..*l
+    };
     slot_fn(&mut out, l, slots, words, Role::Build, "pruned_build")?;
     let visit = Visit {
         l,

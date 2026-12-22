@@ -983,6 +983,11 @@ pub struct OpDef {
     pub constant: bool,
     /// What TLC retains after computing the definition at startup
     pub startup: Startup,
+    /// Whether TLC computes the definition at startup although it reads a state: TLC bounds its
+    /// level as constant, as it reads an operator argument that reads a variable as a constant.
+    /// Only there can the body give another answer at a use than at startup, so a use must know
+    /// what startup kept before it reads the body
+    pub startup_reads_state: bool,
     /// The least level of its body (0 constant, 1 state, 2 action, 3 temporal): SANY's for a
     /// zero-argument definition whose resolved body cannot show it, as one reaching an
     /// INSTANCE that is not expanded, else 0
@@ -1023,6 +1028,11 @@ impl Ops {
     /// The operator `id`, to change while the program is built
     pub fn get_mut(&mut self, id: OpId) -> Option<&mut OpDef> {
         self.0.get_mut(id.index())
+    }
+
+    /// Every operator, in table order
+    pub fn as_slice(&self) -> &[OpDef] {
+        &self.0
     }
 
     /// The number of operators
@@ -1103,6 +1113,7 @@ mod tests {
             body: Expr::bool(false),
             constant: true,
             startup: Startup::PerUse,
+            startup_reads_state: false,
             least_level: 0,
             read_once: vec![],
             uses_cfg_replace: false,

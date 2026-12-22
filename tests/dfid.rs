@@ -1092,8 +1092,8 @@ fn dfid_identity_view_passes_while_colliding_view_refuses() {
     .unwrap();
     std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n").unwrap();
 
-    for cpu in ["auto", "interp"] {
-        let (out, v) = dfid(
+    let check = |cpu: &str| {
+        dfid(
             &[
                 spec.to_str().unwrap(),
                 cfg.to_str().unwrap(),
@@ -1101,9 +1101,22 @@ fn dfid_identity_view_passes_while_colliding_view_refuses() {
                 cpu,
             ],
             3,
-        );
+        )
+    };
+    for cpu in ["auto", "interp", "jit", "rustc"] {
+        let (out, v) = check(cpu);
         assert_eq!(out.status.code(), Some(0), "{cpu}: {v}");
         assert_eq!(v["stats"]["generated"], 4, "{cpu}: {v}");
         assert_eq!(v["stats"]["distinct"], 2, "{cpu}: {v}");
+    }
+
+    let identity = std::fs::read_to_string(&spec).unwrap();
+    std::fs::write(&spec, identity.replace("V == x\n", "V == 0\n")).unwrap();
+    for cpu in ["auto", "interp", "jit", "rustc"] {
+        let (out, v) = check(cpu);
+        assert_eq!(out.status.code(), Some(1), "{cpu}: {v}");
+        assert_eq!(v["result"], "stopped", "{cpu}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{cpu}: {v}");
+        assert!(v["stats"].is_null() && v["trace"].is_null(), "{cpu}: {v}");
     }
 }

@@ -35,6 +35,7 @@ pub mod liveness;
 pub mod order;
 pub mod overrides;
 pub mod plan;
+pub mod projection;
 pub mod resolve;
 pub mod scoped;
 pub mod scopes;

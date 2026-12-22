@@ -690,7 +690,9 @@ impl<'a> Spec<'a> {
         Ok(None)
     }
 
-    /// Follow transparent wrappers before deciding how TLC enumerates a set
+    /// Follow transparent wrappers before deciding how TLC enumerates a set. A definition
+    /// startup kept is no wrapper: a walk meets the value startup admitted, normalized already,
+    /// not the one its body builds
     fn set_source(
         &mut self,
         e: &'a Expr,
@@ -718,7 +720,12 @@ impl<'a> Spec<'a> {
             },
             ExprKind::Call(op, args) if args.is_empty() => {
                 let def = &self.input.program.ops[*op];
-                if def.params.is_empty() && !def.rec_fn && self.op_has_effects(*op) == Some(false) {
+                let kept = matches!(self.input.startup.memos.get(op.index()), Some(Some(Ok(_))));
+                if !kept
+                    && def.params.is_empty()
+                    && !def.rec_fn
+                    && self.op_has_effects(*op) == Some(false)
+                {
                     self.set_source(&def.body, &None, next)
                 } else {
                     Ok(Some((e, env.clone())))
@@ -1057,7 +1064,7 @@ impl<'a> Spec<'a> {
             MemberShape::Union(parts) => parts.iter().any(|p| self.tests_subsets(p)),
             MemberShape::Functions(d, r) => self.tests_subsets(d) || self.tests_subsets(r),
             MemberShape::Subsets(_) => true,
-            MemberShape::Whole(e, _) => self.set_facts(e).has_subset,
+            MemberShape::Whole(e, _) => self.set_facts(e).has_subset(),
         }
     }
 

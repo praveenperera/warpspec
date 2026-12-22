@@ -68,7 +68,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree
 
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
-use crate::eval::{Draws, Machine, Queue, Register};
+use crate::eval::{Draws, Fold, Machine, Queue, Register};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value, value_holds_opaque};
 use crate::startup::{FrozenChecks, Started, program_nodes};
@@ -156,9 +156,9 @@ pub(crate) struct FrozenSemanticStore {
     /// The values the cfg gives constants, by [`warpspec_sema::hir::ConstId`]
     cfg: Vec<Range<usize>>,
     /// Each operator's kept value, by its id's index
-    memos: Vec<Option<Range<usize>>>,
+    memos: Vec<Fold<Range<usize>>>,
     /// Each recursive function's kept domain, a set per bound, by its id's index
-    rec_doms: Vec<Option<Vec<Range<usize>>>>,
+    rec_doms: Vec<Fold<Vec<Range<usize>>>>,
     shared_cups: Vec<SharedCups>,
     /// The registers, in key order so the store does not depend on hashing
     registers: Vec<(StartupRegister, Range<usize>)>,
@@ -215,36 +215,30 @@ impl FrozenSemanticStore {
         let mut memos = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
-            memos.push(match op.memo.borrow().as_ref() {
-                Some(v) => {
+            memos.push(op.memo.borrow().try_map(|v| {
+                let hits = shared_in(v);
+                if !hits.is_empty() {
+                    shared_cups.push(SharedCups {
+                        root: CupRoot::Memo(idx),
+                        hits,
+                    });
+                }
+                encode(&mut buf, v)
+            })?);
+            rec_doms.push(op.rec_dom.borrow().try_map(|sets| {
+                let mut ranges = Vec::with_capacity(sets.len());
+                for (bound, v) in sets.iter().enumerate() {
                     let hits = shared_in(v);
                     if !hits.is_empty() {
                         shared_cups.push(SharedCups {
-                            root: CupRoot::Memo(idx),
+                            root: CupRoot::RecDom { op: idx, bound },
                             hits,
                         });
                     }
-                    Some(encode(&mut buf, v)?)
+                    ranges.push(encode(&mut buf, v)?);
                 }
-                None => None,
-            });
-            rec_doms.push(match op.rec_dom.borrow().as_ref() {
-                Some(sets) => {
-                    let mut ranges = Vec::with_capacity(sets.len());
-                    for (bound, v) in sets.iter().enumerate() {
-                        let hits = shared_in(v);
-                        if !hits.is_empty() {
-                            shared_cups.push(SharedCups {
-                                root: CupRoot::RecDom { op: idx, bound },
-                                hits,
-                            });
-                        }
-                        ranges.push(encode(&mut buf, v)?);
-                    }
-                    Some(ranges)
-                }
-                None => None,
-            });
+                Ok(ranges)
+            })?);
         }
         let regs = m.regs.borrow();
         let mut keyed: Vec<(StartupRegister, &Value)> = regs
@@ -329,15 +323,11 @@ impl FrozenSemanticStore {
             Ok(v)
         };
         for (op, range) in prog.caches.iter().zip(&self.memos) {
-            if let Some(range) = range {
-                *op.memo.borrow_mut() = Some(decode(range)?);
-            }
+            *op.memo.borrow_mut() = range.try_map(decode)?;
         }
         for (op, ranges) in prog.caches.iter().zip(&self.rec_doms) {
-            if let Some(ranges) = ranges {
-                let sets = ranges.iter().map(decode).collect::<R<Vec<_>>>()?;
-                *op.rec_dom.borrow_mut() = Some(sets);
-            }
+            *op.rec_dom.borrow_mut() =
+                ranges.try_map(|ranges| ranges.iter().map(decode).collect::<R<Vec<_>>>())?;
         }
         for SharedCups { root, hits } in &self.shared_cups {
             let share = |v: &Value| {
@@ -354,11 +344,11 @@ impl FrozenSemanticStore {
                 next == hits.len()
             };
             let shared = match *root {
-                CupRoot::Memo(idx) => prog.caches[idx].memo.borrow().as_ref().is_some_and(share),
+                CupRoot::Memo(idx) => prog.caches[idx].memo.borrow().value().is_some_and(share),
                 CupRoot::RecDom { op, bound } => prog.caches[op]
                     .rec_dom
                     .borrow()
-                    .as_ref()
+                    .value()
                     .and_then(|sets| sets.get(bound))
                     .is_some_and(share),
             };
@@ -408,11 +398,11 @@ impl FrozenSemanticStore {
         };
         let admit = |range: &Range<usize>| admit_bytes(&self.buf[range.clone()]);
         let cfg = self.cfg.iter().map(admit).collect();
-        let memos = self.memos.iter().map(|r| r.as_ref().map(admit)).collect();
+        let memos = self.memos.iter().map(|r| r.value().map(admit)).collect();
         let rec_doms = self
             .rec_doms
             .iter()
-            .map(|rs| rs.as_ref().map(|sets| sets.iter().map(admit).collect()))
+            .map(|rs| rs.value().map(|sets| sets.iter().map(admit).collect()))
             .collect();
         let registers = self
             .registers

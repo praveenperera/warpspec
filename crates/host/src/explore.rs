@@ -2146,6 +2146,8 @@ enum Index {
 pub(crate) enum IndexStop {
     Full(CapacityKind),
     Error(Report),
+    /// A depth-first search met a VIEW class through two distinct states
+    MergedView,
 }
 
 impl From<Report> for IndexStop {

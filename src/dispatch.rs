@@ -565,11 +565,22 @@ fn execute(
         .ok_or_else(|| Stop::Fault("probe in verdict search".into()))?;
     let uses_intern = package.layout().uses_intern();
     if model.meta.view
-        || model.meta.init.is_empty()
-        || !model.meta.init_pruned.is_empty()
-        || model.meta.init_stop.is_some()
+        && ready
+            .prove_unused::<warpspec_interp::SeenStates>()
+            .is_none()
     {
-        return fallback(ready, "unsupported initial states or VIEW".into(), output);
+        return fallback(
+            ready,
+            "a finalizer that queries VIEW membership".into(),
+            output,
+        );
+    }
+    if model.meta.unkeyed_init.is_empty()
+        && (model.meta.init.is_empty()
+            || !model.meta.init_pruned.is_empty()
+            || model.meta.init_stop.is_some())
+    {
+        return fallback(ready, "unsupported initial states".into(), output);
     }
     let bound = ready
         .bind_input(&input)

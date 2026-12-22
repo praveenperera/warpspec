@@ -1,0 +1,344 @@
+//! `canon`: the least image of a state under the SYMMETRY's group, which every key of the
+//! state is taken from
+//!
+//! TLC's `TLCStateMut.fingerPrint` permutes the values one variable at a time and keeps an
+//! image whose first variable that differs from the least so far is smaller. `canon` does the
+//! same over the register forms of the variables a permutation can move, in the states'
+//! variable order and in TLC's order of values ([`Lowering::less`]), so an orbit has one least
+//! image whatever state of it the search met. Where TLC's own choice depends on the order of
+//! SANY's symbol table, the analysis has shown that the key does not
+//!
+//! The members run as one loop over a table of where each sends each model value, so the
+//! code does not grow with the group. An image is built in the canonical form of its register:
+//! a mask is remapped, a function is keyed by the images of its keys, a set held as its members
+//! is sorted again, and every slot past a length or count stays zero. A handle's image and
+//! order come from the interned-value arena, so a module without one calls no arena function
+//! and runs on a GPU
+
+use warpspec_lir::build::{
+    BlockBuilder, BuildResult, ConstRef, ModuleBuilder, StagedArg, StagedLocal, StagedVal as V,
+};
+use warpspec_lir::ir::{ArenaFn, Int, Pass};
+use warpspec_value::canon::{CanonValue, Tree};
+
+use super::rep::{Kind, Rep, index};
+use super::state::eq;
+use super::stop::{LR, bug, carry};
+use super::walk::{Lowering, u64v};
+use super::words_ty;
+use crate::pipeline::symmetry::Group;
+use crate::pipeline::types::{LayoutPlan, VarRepr};
+
+/// The function that gives a state's least image
+pub(super) const CANON: &str = "canon";
+
+/// The table of the position each member sends each model value to
+const IMAGES: &str = "SYMMETRY_IMAGES";
+
+/// Checks that the layout holds every image under `group` of each state it holds, which a
+/// layout sized from covers closed over the group does. An image outside its layout would be
+/// stored as another value
+pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> LR<()> {
+    for v in &layout.schema.vars {
+        if !closed(&v.repr, group, tree)? {
+            return bug(format!(
+                "the layout of {} holds a value and not its image under the SYMMETRY",
+                v.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn closed(r: &VarRepr, group: &Group, tree: &Tree) -> LR<bool> {
+    let all = |values: &[CanonValue]| Ok(group.preserves(values, tree)?);
+    match r {
+        VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Interned => Ok(true),
+        VarRepr::Enum { values, .. } => all(values),
+        VarRepr::BitSet { universe, .. } => all(universe),
+        VarRepr::Function { keys, range } => Ok(all(keys)? && closed(range, group, tree)?),
+        VarRepr::SparseSet { elem, .. } | VarRepr::Seq { elem, .. } => closed(elem, group, tree),
+        VarRepr::Tuple(parts) => every(parts.iter(), group, tree),
+        VarRepr::Record(fields) => every(fields.iter().map(|(_, f)| f), group, tree),
+    }
+}
+
+fn every<'r>(parts: impl Iterator<Item = &'r VarRepr>, group: &Group, tree: &Tree) -> LR<bool> {
+    for r in parts {
+        if !closed(r, group, tree)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a value of this form can hold a model value
+fn holds_model(rep: &Rep) -> bool {
+    match rep {
+        Rep::Handle | Rep::Atom(Kind::Model) | Rep::Set(Kind::Model) | Rep::Fun(Kind::Model, _) => {
+            true
+        }
+        Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => false,
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_model(e),
+        Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(holds_model),
+        Rep::Record(fs) => fs.iter().any(|(_, x)| holds_model(x)),
+    }
+}
+
+/// Emits [`CANON`], which every function that keys a state calls. Where no variable can hold a
+/// model value it gives each state itself
+pub(super) fn canon(
+    out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    group: &Group,
+    words: u64,
+) -> LR<()> {
+    let moving: Vec<usize> = (0..l.var_reps.len())
+        .filter(|&i| holds_model(&l.var_reps[i]))
+        .collect();
+    let images = if moving.is_empty() {
+        None
+    } else {
+        let models = l.u.values(Kind::Model);
+        let table = group.table(models)?;
+        Some(Images {
+            l,
+            table: out.add_u32_table(IMAGES, &table)?,
+            models: models.len() as u64,
+        })
+    };
+    let members = group.len() as u64;
+    carry(|held| {
+        out.func(CANON, words_ty(words), false, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let mut b = f.body();
+            let Some(images) = &images else {
+                return b.ret(s.get());
+            };
+            let mut vars = Vec::with_capacity(moving.len());
+            for &i in &moving {
+                let value = held.hold(l.fields[i].read(&mut b, &s.get(), &l.var_reps[i], l.u))?;
+                let own = b.let_val(&format!("own{i}"), value)?;
+                let least = b.let_val(&format!("least{i}"), own.get())?;
+                vars.push(Moving {
+                    var: i,
+                    rep: &l.var_reps[i],
+                    own,
+                    least,
+                });
+            }
+            b.for_range_val("member", u64v(0), u64v(members), |b, k| {
+                held.hold(images.keep_least(b, &vars, k))
+            })?;
+            let t = b.let_val("t", s.get())?;
+            for v in &vars {
+                held.hold(l.fields[v.var].store(&mut b, &t.place(), v.least.get(), v.rep, l.u))?;
+            }
+            b.ret(t.get())
+        })
+    })
+}
+
+/// The least image of the state at `s`, for a function emitted after [`canon`]
+pub(super) fn least(b: &mut BlockBuilder<'_, '_>, s: &StagedLocal) -> BuildResult<StagedLocal> {
+    let image = b.call(CANON, vec![StagedArg::local_ref(s)])?;
+    b.let_val("canonical", image)
+}
+
+/// A variable some member may move: its value in the state, and in the least image so far
+struct Moving<'a> {
+    var: usize,
+    rep: &'a Rep,
+    own: StagedLocal,
+    least: StagedLocal,
+}
+
+/// The images of register values under each member
+struct Images<'a> {
+    l: &'a Lowering<'a>,
+    table: ConstRef,
+    /// The model values each member's row of the table has
+    models: u64,
+}
+
+impl Images<'_> {
+    /// Takes the image under member `k` for the least where it is smaller, its first variable
+    /// that differs deciding. Once one is greater no later image is built
+    fn keep_least(&self, b: &mut BlockBuilder<'_, '_>, vars: &[Moving<'_>], k: V) -> LR<()> {
+        let tied = b.let_val("tied", V::bool(true))?;
+        let smaller = b.let_val("smaller", V::bool(false))?;
+        let mut images = Vec::with_capacity(vars.len());
+        for v in vars {
+            let image = b.let_val(&format!("image{}", v.var), v.own.get())?;
+            carry(|held| {
+                b.if_then(tied.get().or(smaller.get())?, |b| {
+                    let x = held.hold(self.image(b, v.rep, &v.own.get(), &k))?;
+                    b.assign_local(&image, x)?;
+                    b.if_then(tied.get(), |b| {
+                        let same = eq(b, v.rep, &image.get(), &v.least.get(), self.l.u)?;
+                        b.if_then(same.logical_not()?, |b| {
+                            let less =
+                                held.hold(self.l.less(b, v.rep, image.get(), v.least.get()))?;
+                            b.assign_local(&smaller, less)?;
+                            b.assign_local(&tied, V::bool(false))
+                        })
+                    })
+                })
+            })?;
+            images.push(image);
+        }
+        Ok(b.if_then(smaller.get(), |b| {
+            vars.iter()
+                .zip(&images)
+                .try_for_each(|(v, image)| b.assign_local(&v.least, image.get()))
+        })?)
+    }
+
+    /// Where member `k` sends the model value at position `at`
+    fn atom(&self, k: &V, at: V) -> BuildResult<V> {
+        self.table.val().index(
+            k.clone()
+                .wrapping_mul(u64v(self.models))?
+                .wrapping_add(at)?,
+        )
+    }
+
+    /// The image of `x` under member `k`, in the same register form
+    fn image(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, x: &V, k: &V) -> LR<V> {
+        if !holds_model(rep) {
+            return Ok(x.clone());
+        }
+        let u = self.l.u;
+        match rep {
+            Rep::Handle => Ok(V::arena(
+                ArenaFn::Permute,
+                vec![x.clone(), k.clone().cast(Int::U32)?],
+            )?),
+            Rep::Atom(_) => Ok(self.atom(k, x.clone().cast(Int::U64)?)?),
+            Rep::Set(_) => {
+                let from = b.let_val("members", x.clone())?;
+                let to = b.let_val("moved", u64v(0))?;
+                b.for_range_val("model", u64v(0), u64v(self.models), |b, i| {
+                    b.if_then(has(&from.get(), &i)?, |b| {
+                        let j = self.atom(k, i)?.cast(Int::U64)?;
+                        b.assign_local(&to, to.get().bit_or(u64v(1).shift_left(j)?)?)
+                    })
+                })?;
+                Ok(to.get())
+            }
+            Rep::Fun(kind, r) => {
+                let from = b.let_val("function", x.clone())?;
+                let to = b.let_val("moved", rep.zero(u)?)?;
+                let keys = u64v(u.values(*kind).len() as u64);
+                carry(|held| {
+                    b.for_range_val("key", u64v(0), keys, |b, i| {
+                        b.if_then(has(&from.get().field(0)?, &i)?, |b| {
+                            let value = from.get().field(1)?.index(i.clone())?;
+                            let value = held.hold(self.image(b, r, &value, k))?;
+                            let j = if *kind == Kind::Model {
+                                self.atom(k, i)?.cast(Int::U64)?
+                            } else {
+                                i
+                            };
+                            let j = b.let_val("to", j)?;
+                            let domain = to.get().field(0)?.bit_or(u64v(1).shift_left(j.get())?)?;
+                            b.assign(to.place().field(0)?, domain)?;
+                            b.assign(to.place().field(1)?.index(j.get())?, value)
+                        })
+                    })
+                })?;
+                Ok(to.get())
+            }
+            Rep::Seq(e, _) => {
+                let to = b.let_val("moved", x.clone())?;
+                carry(|held| {
+                    b.for_range_val("at", u64v(0), to.get().field(0)?, |b, i| {
+                        let value = to.get().field(1)?.index(i.clone())?;
+                        let value = held.hold(self.image(b, e, &value, k))?;
+                        b.assign(to.place().field(1)?.index(i)?, value)
+                    })
+                })?;
+                Ok(to.get())
+            }
+            Rep::Members(e, _) => self.members(b, rep, e, x, k),
+            Rep::Tuple(parts) => Ok(V::tuple(self.parts(b, parts.iter(), x, k)?)),
+            Rep::Record(fields) => {
+                let forms = fields.iter().map(|(_, r)| r);
+                Ok(V::tuple(self.parts(b, forms, x, k)?))
+            }
+            Rep::Variants(rows) => {
+                let to = b.let_val("moved", x.clone())?;
+                for (i, row) in rows.iter().enumerate() {
+                    // a permutation keeps a record's domain, and an inactive payload is zero
+                    let live = to.get().field(0)?.eq(V::u32(index(i)?))?;
+                    let at = index(i + 1)?;
+                    carry(|held| {
+                        b.if_then(live, |b| {
+                            let value = to.get().field(at)?;
+                            let value = held.hold(self.image(b, row, &value, k))?;
+                            b.assign(to.place().field(at)?, value)
+                        })
+                    })?;
+                }
+                Ok(to.get())
+            }
+            Rep::Bool | Rep::Int => Ok(x.clone()),
+        }
+    }
+
+    /// The images of a product's parts, each in its own form
+    fn parts<'r>(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        forms: impl Iterator<Item = &'r Rep>,
+        x: &V,
+        k: &V,
+    ) -> LR<Vec<V>> {
+        forms
+            .enumerate()
+            .map(|(i, r)| {
+                let part = x.clone().field(index(i)?)?;
+                let image = self.image(b, r, &part, k)?;
+                Ok(b.share("part", image)?)
+            })
+            .collect()
+    }
+
+    /// The images of a set's members in order. Distinct members have distinct images, so the
+    /// count stays and each goes in before the first greater one
+    fn members(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep, elem: &Rep, x: &V, k: &V) -> LR<V> {
+        let from = b.let_val("members", x.clone())?;
+        let to = b.let_val("moved", rep.zero(self.l.u)?)?;
+        carry(|held| {
+            b.for_range_val("at", u64v(0), from.get().field(0)?, |b, i| {
+                let value = from.get().field(1)?.index(i.clone())?;
+                let value = held.hold(self.image(b, elem, &value, k))?;
+                let value = b.let_val("member_image", value)?;
+                let j = b.let_val("slot", i.clone())?;
+                let open = b.let_val("open", j.get().gt(u64v(0))?)?;
+                b.while_loop(open.get(), |b| {
+                    let before = b.let_val("before", j.get().wrapping_sub(u64v(1))?)?;
+                    let other = b.let_val("other", to.get().field(1)?.index(before.get())?)?;
+                    let less = held.hold(self.l.less(b, elem, value.get(), other.get()))?;
+                    b.assign_local(&open, less)?;
+                    b.if_then(open.get(), |b| {
+                        b.assign(to.place().field(1)?.index(j.get())?, other.get())?;
+                        b.assign_local(&j, before.get())?;
+                        b.assign_local(&open, j.get().gt(u64v(0))?)
+                    })
+                })?;
+                b.assign(to.place().field(1)?.index(j.get())?, value.get())?;
+                b.assign(to.place().field(0)?, i.wrapping_add(u64v(1))?)
+            })
+        })?;
+        Ok(to.get())
+    }
+}
+
+/// Whether `mask` holds the universe position `i`
+fn has(mask: &V, i: &V) -> BuildResult<V> {
+    mask.clone()
+        .shift_right(i.clone())?
+        .bit_and(u64v(1))?
+        .ne(u64v(0))
+}

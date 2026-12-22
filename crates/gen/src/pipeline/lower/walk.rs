@@ -41,11 +41,13 @@ pub use effect::write_text;
 use super::rep::{Kind, Rep, Universes};
 use super::state::{Field, eq, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
+use super::symmetry;
 use crate::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite,
     FaultSiteId, FoldPlan, FoldSource, Generated, Judge, SetOp, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
+use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::DeclineReason;
 
 /// The packed result of a build that made one successor with `outcome`
@@ -64,17 +66,38 @@ pub struct Lowering<'m> {
     pub tree: &'m Tree,
     /// The cfg's VIEW, which keys each state the search keeps
     pub view: Option<ViewKey<'m>>,
+    /// The cfg's SYMMETRY, whose least image of a state stands for it in every key
+    pub symmetry: Option<&'m Group>,
 }
 
 /// The VIEW's block and the packed key its value is stored in
 pub struct ViewKey<'m> {
     pub body: &'m Block,
+    /// Absent if no kept state yields a value
+    pub shape: Option<ViewShape<'m>>,
+}
+
+/// Register and storage forms of a successful projection
+pub struct ViewShape<'m> {
+    /// Exhaustive canonical values for a projection containing arena handles
+    pub alternatives: Option<&'m [CanonValue]>,
     pub field: Field,
     pub rep: Rep,
-    pub words: u64,
 }
 
 impl Lowering<'_> {
+    /// The state the search keys `s` by: its least image where the cfg has a SYMMETRY
+    pub(super) fn keyed(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: StagedLocal,
+    ) -> BuildResult<StagedLocal> {
+        match self.symmetry {
+            Some(_) => symmetry::least(b, &s),
+            None => Ok(s),
+        }
+    }
+
     /// The positions of record `fs`'s fields (in name order) in TLC's field order. Every
     /// field name has a rank in the startup name table, which the layout check proves, so a
     /// name without one is a defect; the table is never extended here
@@ -107,6 +130,119 @@ impl Lowering<'_> {
             .collect()
     }
 
+    /// The strict order used by TLC to normalize a set, with composites compared
+    /// by size, domain and then values in the domain's order, never by the packed bits
+    pub(super) fn less(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        x: StagedVal,
+        y: StagedVal,
+    ) -> LR<StagedVal> {
+        let u = self.u;
+        match rep {
+            Rep::Handle if self.view.is_some() => self.no("an ambiguous handle order under VIEW"),
+            Rep::Handle => Ok(StagedVal::arena(
+                warpspec_lir::ir::ArenaFn::SymLess,
+                vec![x, y],
+            )?),
+            Rep::Int | Rep::Atom(_) => Ok(x.lt(y)?),
+            Rep::Bool => Ok(x.logical_not()?.and(y)?),
+            Rep::Set(_) => {
+                let a = TypedVal::<u64>::from_val(x.clone())?
+                    .count_ones()
+                    .into_val();
+                let c = TypedVal::<u64>::from_val(y.clone())?
+                    .count_ones()
+                    .into_val();
+                let diff = x.clone().bit_xor(y)?;
+                let first = diff.clone().bit_and(u64v(0).wrapping_sub(diff)?)?;
+                Ok(StagedVal::select(
+                    a.clone().eq(c.clone())?,
+                    x.bit_and(first)?.ne(u64v(0))?,
+                    a.lt(c)?,
+                )?)
+            }
+            Rep::Seq(e, cap) | Rep::Members(e, cap) => {
+                let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
+                let less = b.let_val("less", m.clone().lt(n.clone())?)?;
+                // a length never passes the capacity, and the walk never reads past it
+                let cap = u64v(u64::from(*cap));
+                let end = StagedVal::select(m.clone().le(cap.clone())?, m.clone(), cap)?;
+                carry(|held| {
+                    b.if_then(m.clone().eq(n)?, |b| {
+                        b.for_range_val("j", u64v(0), end, |b, j| {
+                            let a = x.field(1)?.index(j.clone())?;
+                            let c = y.field(1)?.index(j)?;
+                            let differ = eq(b, e, &a, &c, u)?.logical_not()?;
+                            b.if_then(differ, |b| {
+                                let cmp = held.hold(self.less(b, e, a, c))?;
+                                b.assign_local(&less, cmp)?;
+                                b.break_loop()
+                            })
+                        })
+                    })
+                })?;
+                Ok(less.get())
+            }
+            Rep::Variants(rows) => {
+                let (a, c) = (x.clone().field(0)?, y.clone().field(0)?);
+                let mut less = a.clone().lt(c.clone())?;
+                for (i, row) in rows.iter().enumerate() {
+                    let tag = StagedVal::u32(super::rep::index(i)?);
+                    let same = a.clone().eq(tag.clone())?.and(c.clone().eq(tag)?)?;
+                    let j = super::rep::index(i + 1)?;
+                    let cmp = self.less(b, row, x.clone().field(j)?, y.clone().field(j)?)?;
+                    less = StagedVal::select(same, cmp, less)?;
+                }
+                Ok(less)
+            }
+            Rep::Record(_) | Rep::Tuple(_) => {
+                let order: Vec<_> = if let Rep::Record(fs) = rep {
+                    self.record_order(fs)?
+                        .into_iter()
+                        .map(|j| (j, &fs[j].1))
+                        .collect()
+                } else if let Rep::Tuple(xs) = rep {
+                    xs.iter().enumerate().collect()
+                } else {
+                    return bug("non-composite member");
+                };
+                let mut result = StagedVal::bool(false);
+                for (j, r) in order.into_iter().rev() {
+                    let j = super::rep::index(j)?;
+                    let (a, c) = (x.clone().field(j)?, y.clone().field(j)?);
+                    let same = eq(b, r, &a, &c, u)?;
+                    result = StagedVal::select(same, result, self.less(b, r, a, c)?)?;
+                }
+                Ok(result)
+            }
+            Rep::Fun(k, r) => {
+                // a domain is a set, compared as one before any value is
+                let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
+                let domains = self.less(b, &Rep::Set(*k), m.clone(), n.clone())?;
+                let less = b.let_val("less", domains)?;
+                let keys = u64v(u.values(*k).len() as u64);
+                carry(|held| {
+                    b.if_then(m.eq(n)?, |b| {
+                        // an absent key holds the zero in both, so only live values differ
+                        b.for_range_val("key", u64v(0), keys, |b, i| {
+                            let a = x.field(1)?.index(i.clone())?;
+                            let c = y.field(1)?.index(i)?;
+                            let differ = eq(b, r, &a, &c, u)?.logical_not()?;
+                            b.if_then(differ, |b| {
+                                let cmp = held.hold(self.less(b, r, a, c))?;
+                                b.assign_local(&less, cmp)?;
+                                b.break_loop()
+                            })
+                        })
+                    })
+                })?;
+                Ok(less.get())
+            }
+        }
+    }
+
     /// Declines a construct the walk cannot lower
     pub fn no<T>(&self, why: impl Into<String>) -> LR<T> {
         Err(Stop::Decline(DeclineReason::UnsupportedFeature {
@@ -132,6 +268,8 @@ pub enum Role {
     Build,
     /// `fault`: a stop answers its fault code
     Fault,
+    /// The projection check on a kept initial state, before the runner owns an arena
+    InitialView,
     /// Invariant `code` of `invariants_hold`: a failing check answers its error code
     Invariant(u32),
     /// The VIEW key a fingerprint hashes: no check can fail there, as every state fingerprinted
@@ -607,7 +745,9 @@ impl<'m> Ctx<'m> {
                 })?;
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
             }
-            Role::Invariant(_) | Role::Fingerprint => bug("a successor outside a slot walk"),
+            Role::InitialView | Role::Invariant(_) | Role::Fingerprint => {
+                bug("a successor outside a slot walk")
+            }
         }
     }
 
@@ -634,25 +774,49 @@ impl<'m> Ctx<'m> {
             // the host reads an incomplete successor from its site, as an encoding check
             // whose error is TLC's
             Role::Fault => Ok(b.ret(StagedVal::u32(warpspec_abi::FAULT_OVERFLOW))?),
-            Role::Invariant(_) | Role::Fingerprint => bug("a successor outside a slot walk"),
+            Role::InitialView | Role::Invariant(_) | Role::Fingerprint => {
+                bug("a successor outside a slot walk")
+            }
         }
     }
 
     /// The VIEW's checks on the successor, and that its value fits the key
     fn view_checks(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        let (Some(view), Some(t)) = (&self.l.view, &self.t) else {
+        let (Some(_), Some(t)) = (&self.l.view, &self.t) else {
             return Ok(());
         };
         let mut cx = self.clone();
-        cx.s = t.clone();
         cx.generated = true;
         cx.temps.clear();
-        let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
-            let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
-            cx.guard_fail(b, ok, None)
+        carry(|k| {
+            b.block(|b| {
+                cx.s = self.l.keyed(b, t.clone())?;
+                k.hold(cx.view_fault(b))
+            })
+        })
+    }
+
+    /// The structural fingerprint of the projected value, never the concrete row
+    pub fn view_hash(&mut self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
+        let Some(view) = &self.l.view else {
+            return bug("missing VIEW projection");
         };
-        carry(|k| b.block(|b| k.hold(cx.block_then(b, view.body, &fits))))
+        self.block_then(b, view.body, &|cx, b, v| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
+            let x = cx.operand(v, &view.rep)?;
+            let h = match view.alternatives {
+                Some(values) => {
+                    let out = b.let_val("content_hash", u64v(0))?;
+                    view.match_value(b, &x, cx.u(), values, Some(&out))?;
+                    out.get()
+                }
+                None => cx.l.view_hash(b, x, &view.rep)?,
+            };
+            b.if_then(h.clone().eq(u64v(0))?, |b| b.ret(u64v(1)))?;
+            Ok(b.ret(h)?)
+        })
     }
 
     /// Writes the VIEW key of state `s` into `key`, whose checks the state passed already
@@ -661,6 +825,9 @@ impl<'m> Ctx<'m> {
             return bug("a VIEW key without a VIEW");
         };
         let store = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
             view.field
                 .store(b, &key.place(), x.get(), &view.rep, cx.u())
@@ -674,8 +841,14 @@ impl<'m> Ctx<'m> {
             return bug("a VIEW check without a VIEW");
         };
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
+            let Some(view) = &view.shape else {
+                return cx.fail(b, None);
+            };
             let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
-            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            let mut ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            if let Some(values) = view.alternatives {
+                ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
+            }
             cx.guard_fail(b, ok, None)
         };
         self.block_then(b, view.body, &fits)
@@ -744,7 +917,7 @@ impl<'m> Ctx<'m> {
                 b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
                 Ok(b.ret(StagedVal::u32(one(warpspec_abi::OVERFLOW)))?)
             }
-            Role::Fault => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
+            Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Invariant(code) => {
                 let flag = if kind.is_encoding_limit() {
@@ -764,6 +937,11 @@ impl<'m> Ctx<'m> {
         op: ArenaFn,
         args: Vec<StagedVal>,
     ) -> LR<StagedVal> {
+        if self.role == Role::InitialView {
+            return self
+                .l
+                .no("a VIEW computation that needs the runner's arena");
+        }
         let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
         self.guard_fail(b, result.get().field(1)?, None)?;
         Ok(result.get().field(0)?)
@@ -1164,97 +1342,6 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// The strict order used by TLC to normalize a set, with composites compared
-    /// by size, domain and then values, never by the packed bits
-    fn less(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        rep: &Rep,
-        x: StagedVal,
-        y: StagedVal,
-    ) -> LR<StagedVal> {
-        let u = self.u();
-        match rep {
-            Rep::Handle => Ok(StagedVal::arena(
-                warpspec_lir::ir::ArenaFn::SymLess,
-                vec![x, y],
-            )?),
-            Rep::Int | Rep::Atom(_) => Ok(x.lt(y)?),
-            Rep::Bool => Ok(x.logical_not()?.and(y)?),
-            Rep::Set(_) => {
-                let a = TypedVal::<u64>::from_val(x.clone())?
-                    .count_ones()
-                    .into_val();
-                let c = TypedVal::<u64>::from_val(y.clone())?
-                    .count_ones()
-                    .into_val();
-                let diff = x.clone().bit_xor(y)?;
-                let first = diff.clone().bit_and(u64v(0).wrapping_sub(diff)?)?;
-                Ok(StagedVal::select(
-                    a.clone().eq(c.clone())?,
-                    x.bit_and(first)?.ne(u64v(0))?,
-                    a.lt(c)?,
-                )?)
-            }
-            Rep::Seq(e, cap) | Rep::Members(e, cap) => {
-                let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
-                let less = b.let_val("less", m.clone().lt(n.clone())?)?;
-                // a length never passes the capacity, and the walk never reads past it
-                let cap = u64v(u64::from(*cap));
-                let end = StagedVal::select(m.clone().le(cap.clone())?, m.clone(), cap)?;
-                carry(|held| {
-                    b.if_then(m.clone().eq(n)?, |b| {
-                        b.for_range_val("j", u64v(0), end, |b, j| {
-                            let a = x.field(1)?.index(j.clone())?;
-                            let c = y.field(1)?.index(j)?;
-                            let differ = eq(b, e, &a, &c, u)?.logical_not()?;
-                            b.if_then(differ, |b| {
-                                let cmp = held.hold(self.less(b, e, a, c))?;
-                                b.assign_local(&less, cmp)?;
-                                b.break_loop()
-                            })
-                        })
-                    })
-                })?;
-                Ok(less.get())
-            }
-            Rep::Variants(rows) => {
-                let (a, c) = (x.clone().field(0)?, y.clone().field(0)?);
-                let mut less = a.clone().lt(c.clone())?;
-                for (i, row) in rows.iter().enumerate() {
-                    let tag = StagedVal::u32(super::rep::index(i)?);
-                    let same = a.clone().eq(tag.clone())?.and(c.clone().eq(tag)?)?;
-                    let j = super::rep::index(i + 1)?;
-                    let cmp = self.less(b, row, x.clone().field(j)?, y.clone().field(j)?)?;
-                    less = StagedVal::select(same, cmp, less)?;
-                }
-                Ok(less)
-            }
-            Rep::Record(_) | Rep::Tuple(_) => {
-                let order: Vec<_> = if let Rep::Record(fs) = rep {
-                    self.l
-                        .record_order(fs)?
-                        .into_iter()
-                        .map(|j| (j, &fs[j].1))
-                        .collect()
-                } else if let Rep::Tuple(xs) = rep {
-                    xs.iter().enumerate().collect()
-                } else {
-                    return bug("non-composite member");
-                };
-                let mut result = StagedVal::bool(false);
-                for (j, r) in order.into_iter().rev() {
-                    let j = super::rep::index(j)?;
-                    let (a, c) = (x.clone().field(j)?, y.clone().field(j)?);
-                    let same = eq(b, r, &a, &c, u)?;
-                    result = StagedVal::select(same, result, self.less(b, r, a, c)?)?;
-                }
-                Ok(result)
-            }
-            Rep::Fun(..) => self.l.no("ordering functions with varying domains"),
-        }
-    }
-
     fn contains(
         &self,
         b: &mut BlockBuilder<'_, '_>,
@@ -1297,7 +1384,7 @@ impl<'m> Ctx<'m> {
                     b.assign_local(&unique, StagedVal::bool(false))?;
                     b.break_loop()
                 })?;
-                let before = held.hold(self.less(b, e, x.get(), other))?;
+                let before = held.hold(self.l.less(b, e, x.get(), other))?;
                 b.if_then(before, |b| {
                     b.assign_local(&pos, j)?;
                     b.break_loop()

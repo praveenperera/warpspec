@@ -118,7 +118,7 @@ pub(crate) fn require(
 mod tests {
     use super::*;
     use crate::pipeline::analysis::domain::Val;
-    use warpspec_value::canon::{NameTable, OpError, Tree, ops};
+    use warpspec_value::canon::{NameTable, OpError, Store, Tree, ops};
 
     fn ints(tree: &Tree, xs: &[i32]) -> Val {
         Val::Canon(ops::set::<_, OpError>(tree, xs.iter().map(|&i| tree.int(i)).collect()).unwrap())
@@ -157,7 +157,7 @@ mod tests {
     fn tlceval_stands_only_for_values_it_leaves_unconverted() {
         let tree = Tree::new(NameTable::new([]));
         let s = ints(&tree, &[1, 2]);
-        let listed = SetFacts::listed(2, &[], &s);
+        let listed = SetFacts::listed(tree.sorts(), 2, &[], &s);
         assert_eq!(require(Operation::Convert, Some(&listed), 10), Ok(()));
         let interval = SetFacts::interval(&s);
         assert_eq!(require(Operation::Convert, Some(&interval), 10), Ok(()));
@@ -167,11 +167,18 @@ mod tests {
             Ok(())
         );
         // a powerset and a lazy union are listed, and TLC may cache the listing in place
-        let p = SetFacts::subset(&listed, &s);
+        let p = SetFacts::subset(&listed, None, &s);
         assert!(require(Operation::Convert, Some(&p), 10).is_err());
-        let cup = SetFacts::union(&p, &p, &s);
+        let cup = SetFacts::union(tree.sorts(), &p, &p, None, &s);
         assert!(require(Operation::Convert, Some(&cup), 10).is_err());
         // a record TLC rebuilds as a function
-        assert!(require(Operation::Convert, Some(&SetFacts::built(&[listed])), 10).is_err());
+        assert!(
+            require(
+                Operation::Convert,
+                Some(&SetFacts::built(tree.sorts(), &[listed])),
+                10
+            )
+            .is_err()
+        );
     }
 }

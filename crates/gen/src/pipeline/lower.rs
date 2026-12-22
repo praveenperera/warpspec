@@ -12,7 +12,8 @@
 //! every other, every enumeration nonempty and without repeats, every record field ranked in
 //! the startup name table, which the lowering only reads. Values live in registers in the
 //! forms `rep` gives each sort, and state variables in the bits their layout gives
-//! (`state`). A VIEW keys each state the search keeps through its own packed key. Print,
+//! (`state`). A VIEW keys each state the search keeps through its own packed key, and a
+//! SYMMETRY keys each by its least image (`symmetry`), which a VIEW is evaluated on. Print,
 //! PrintT and integer registers call the checker's runtime: Next's effects where the walk
 //! meets them, each by the number Core gave it, so the runtime does it once per state
 //! expanded, and Init's again through `rt_start`, each at its place in Init's order. What
@@ -27,6 +28,8 @@ pub mod init;
 mod rep;
 mod state;
 mod stop;
+mod symmetry;
+mod view;
 mod walk;
 
 pub use self::stop::LowerError;
@@ -48,7 +51,7 @@ use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
 use self::rep::{Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
-use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, one, write_text};
+use self::walk::{Ctx, Cursor, Lowering, Role, SinkWalk, ViewKey, ViewShape, one, write_text};
 use super::analysis::uncompiled_checks;
 use super::core_ir::{
     Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
@@ -189,14 +192,11 @@ fn prepare_layout(
 ) -> Result<Prepared, LowerError> {
     let input = core.layout().input();
     let program = core.program();
-    if (layout.has_symmetry || input.plan.symmetry.is_some())
-        && !(layout.has_symmetry
-            && layout.view.is_none()
-            && layout.schema.vars.len() == 1
-            && layout.schema.vars[0].sort.permuted_sequence()
-            && layout.schema.uses_intern)
-    {
-        return Err(unsupported("SYMMETRY").into());
+    let symmetry = core.layout().solved().symmetry();
+    if layout.has_symmetry != symmetry.is_some() {
+        return Err(LowerError::Internal(
+            "a layout that disagrees with the check on its SYMMETRY".into(),
+        ));
     }
     if layout.has_liveness {
         return Err(unsupported("a liveness PROPERTY").into());
@@ -231,7 +231,11 @@ fn prepare_layout(
         &input.startup.tree,
         sequence_room,
         input.names,
+        symmetry,
     )?;
+    if let Some(group) = symmetry {
+        symmetry::check_layout(layout, group, &input.startup.tree)?;
+    }
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
@@ -292,8 +296,24 @@ fn build_raw(
         var_reps,
         words,
     } = prepare(core)?;
-    let view = view_key(program, input, layout, &u)?;
-    let init = init::states(core.verified(), &fields, &u, words as usize)?;
+    let mut init = init::states(core.verified(), &fields, &u, words as usize)?;
+    let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
+        None
+    } else {
+        view_key(program, input, layout, &u, core.layout().solved().view())?
+    };
+    let l = Lowering {
+        u: &u,
+        fields: &fields,
+        var_reps: &var_reps,
+        sites: &program.sites,
+        tree: &input.startup.tree,
+        view,
+        symmetry: core.layout().solved().symmetry(),
+    };
+    if l.view.is_some() {
+        initial_views(budget, &l, &mut init, words)?;
+    }
     if let init::InitEnd::Fault(f) = &init.end {
         // no runner replays an Init that stops partway, so the interpreter checks it
         return Err(unsupported(format!(
@@ -311,20 +331,9 @@ fn build_raw(
         }
         .into());
     }
-    let rt = runtime_plan(program, input, &init, core.verified().effect_cuts())?;
     let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
     let unchecked = program.invariants.is_empty() || !any_pruned;
-    let l = Lowering {
-        u: &u,
-        fields: &fields,
-        var_reps: &var_reps,
-        sites: &program.sites,
-        tree: &input.startup.tree,
-        view,
-    };
-    if l.view.is_some() {
-        initial_views(budget, &l, &init, words)?;
-    }
+    let rt = runtime_plan(program, input, &init, core.verified().effect_cuts())?;
     let pruned = if unchecked {
         PrunedChecks::None
     } else if request.purpose() == ModelPurpose::VerdictReady {
@@ -342,7 +351,7 @@ fn build_raw(
     // the one-word fingerprint below is a bijection of the packed state itself
     let plan = core.layout().plan();
     if !request.target().is_gpu()
-        && l.view.is_none()
+        && !m.meta.view
         && !plan.has_symmetry
         && words == 1
         && plan.schema.total_bits.bits() < 64
@@ -493,10 +502,14 @@ fn view_key<'m>(
     input: &CompilerInput<'_>,
     layout: &LayoutPlan,
     u: &Universes,
+    cover: Option<&'m super::analysis::Cover>,
 ) -> Result<Option<ViewKey<'m>>, LowerError> {
     let (Some(body), Some(schema)) = (&program.view, &layout.view) else {
         return match (&program.view, &layout.view, &input.plan.view) {
             (None, None, None) => Ok(None),
+            (Some(body), None, Some(_)) if cover.is_none() => {
+                Ok(Some(ViewKey { body, shape: None }))
+            }
             _ => Err(unsupported("a VIEW the program and the layout do not both give").into()),
         };
     };
@@ -520,29 +533,43 @@ fn view_key<'m>(
         }
         .into());
     }
+    let alternatives = if schema.uses_intern {
+        let Some(super::analysis::Cover::Exact(values)) = cover else {
+            return Err(DeclineReason::InternedHandle { variable: None }.into());
+        };
+        Some(values.as_slice())
+    } else {
+        None
+    };
     Ok(Some(ViewKey {
         body,
-        field,
-        rep,
-        words: schema.state_words,
+        shape: Some(ViewShape {
+            alternatives,
+            field,
+            rep,
+        }),
     }))
 }
 
 /// Evaluates the VIEW of each initial state on the LIR interpreter, through the same lowering
-/// the search runs: TLC stops when one fails, which this module does not model, so that case
-/// is declined
+/// the search runs. Preserve the failed occurrence separately: earlier invariants take
+/// precedence and the row that raised must never be fingerprinted again by the runner
 fn initial_views(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
-    init: &init::InitStates,
+    init: &mut init::InitStates,
     words: u64,
 ) -> Result<(), LowerError> {
     let mut out = ModuleBuilder::with_budget(*budget);
+    if let Some(group) = l.symmetry {
+        symmetry::canon(&mut out, l, group, words)?;
+    }
     carry(|k| {
         out.func("view_fault", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            let mut cx = Ctx::new(l, Role::Fault, s, None, None);
+            let s = l.keyed(&mut b, s)?;
+            let mut cx = Ctx::new(l, Role::InitialView, s, None, None);
             k.hold(cx.view_fault(&mut b))?;
             b.ret(StagedVal::u32(0))
         })
@@ -550,12 +577,30 @@ fn initial_views(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the VIEW check", e))?;
-    for s in init.words.chunks_exact(words as usize) {
+    for (i, s) in init.words.chunks_exact(words as usize).enumerate() {
         let code = it
             .call("view_fault", &mut [packed(s)], None)
             .map_err(|e| ran("the VIEW check", e))?;
         if code.bits() != Some(0) {
-            return Err(unsupported("a VIEW that fails on an initial state").into());
+            let raised = code
+                .bits()
+                .and_then(|v| u32::try_from(v).ok())
+                .and_then(warpspec_abi::FaultKind::from_code)
+                .and_then(|f| f.raised())
+                .filter(|r| *r != warpspec_abi::RaisedKind::Unknown)
+                .ok_or_else(|| unsupported("an unclassified initial VIEW failure"))?;
+            let at = init.at[i];
+            init.end = init::InitEnd::View {
+                at,
+                state: s.to_vec(),
+                raised,
+            };
+            init.generated = u64::from(at) + 1;
+            init.at.truncate(i);
+            init.words.truncate(i * init.state_words);
+            init.pruned.retain(|p| p.at < at);
+            init.start.retain(|(e, _)| e.place() <= u64::from(at));
+            break;
         }
     }
     Ok(())
@@ -732,7 +777,28 @@ fn module(
                 .chain(failing.iter().map(|p| p.at))
                 .collect();
         }
-        meta.view = l.view.is_some();
+        meta.view = input.plan.view.is_some();
+        if meta.view {
+            use warpspec_abi::wire::claim::{Fault, UnkeyedInit};
+            for p in &init.pruned {
+                let state = p.words.clone().ok_or_else(|| {
+                    unsupported("a pruned initial row outside the VIEW model's layout")
+                })?;
+                meta.unkeyed_init
+                    .push(UnkeyedInit::Pruned { at: p.at, state });
+            }
+            if let init::InitEnd::View { at, state, raised } = &init.end {
+                meta.init_stop = Some(warpspec_lir::ir::InitStop::View);
+                meta.unkeyed_init.push(UnkeyedInit::View {
+                    at: *at,
+                    state: state.clone(),
+                    fault: Fault {
+                        site: 0,
+                        raised: *raised,
+                    },
+                });
+            }
+        }
         meta.symmetry = layout.has_symmetry;
         if let Some(rt) = rt {
             meta.runtime = true;
@@ -754,7 +820,7 @@ fn module(
     out.add_u64_const("FAM", 1)?;
     out.add_bool_const("CHECK_DEADLOCK", input.config.check_deadlock)?;
     out.add_bool_const("INV_ONE_CODE", false)?;
-    out.add_bool_const("VIEW", l.view.is_some())?;
+    out.add_bool_const("VIEW", input.plan.view.is_some())?;
     out.add_bool_const("HAS_PRUNED_CHECKS", pruned_checks)?;
     if let Some(rt) = rt {
         out.add_bool_const("RT_ONE_WORKER", rt.one_worker)?;
@@ -762,6 +828,9 @@ fn module(
         rt_start(&mut out, rt)?;
     }
 
+    if let Some(group) = l.symmetry {
+        symmetry::canon(&mut out, l, group, words)?;
+    }
     invariants_fn(&mut out, l, program, words)?;
     out.func("enabled", words_ty(masks), false, |f| {
         f.param("s", words_ty(words), Pass::Ref)?;
@@ -814,7 +883,7 @@ fn module(
         })?;
     }
     successors_fn(&mut out, l, &actions, words, checking, rt.is_some())?;
-    fingerprints(&mut out, l, words, layout, input.permutations.len())?;
+    fingerprints(&mut out, l, words, layout)?;
     if let Some(seed) = &l.u.seed {
         let mut spec = seed.borrow().descriptor();
         use warpspec_value::canon::{Node, Read, Reader};
@@ -985,49 +1054,31 @@ fn successors_fn(
     })
 }
 
-/// The two fingerprint mixers the CPU model uses, over the packed state or its VIEW key
+/// The two fingerprint mixers the CPU model uses, over the packed state or its VIEW key,
+/// each of the state's least image where the cfg has a SYMMETRY
 fn fingerprints(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     words: u64,
     layout: &LayoutPlan,
-    permutations: usize,
 ) -> LR<()> {
     let (n, bits) = match (&l.view, &layout.view) {
-        (Some(v), Some(schema)) => (v.words, schema.total_bits.bits()),
+        (Some(_), Some(schema)) => (schema.state_words, schema.total_bits.bits()),
         _ => (words, layout.schema.total_bits.bits()),
     };
-    if layout.has_symmetry {
-        out.func("canon", words_ty(words), false, |f| {
-            let s = f.param("s", words_ty(words), Pass::Ref)?;
-            let mut b = f.body();
-            use warpspec_lir::ir::ArenaFn;
-            let x = s.get().index(StagedVal::u64(0))?.cast(Int::U32)?;
-            let least = b.let_val("least", x.clone())?;
-            for i in 0..permutations {
-                let image = b.let_val(
-                    "image",
-                    StagedVal::arena(
-                        ArenaFn::Permute,
-                        vec![x.clone(), StagedVal::u32(rep::index(i)?)],
-                    )?,
-                )?;
-                let smaller = StagedVal::arena(ArenaFn::SymLess, vec![image.get(), least.get()])?;
-                b.if_then(smaller, |b| b.assign_local(&least, image.get()))?;
-            }
-
-            b.ret(StagedVal::fill(least.get().cast(Int::U64)?, 1))
-        })?;
-    }
     let one = n == 1 && bits < 64;
     for (name, high) in [("fingerprint", false), ("fingerprint_hi", true)] {
         carry(|held| {
             out.func(name, Ty::Int(Int::U64), false, |f| {
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let mut b = f.body();
-                let key = if layout.has_symmetry {
-                    b.let_val("key", b.call("canon", vec![StagedArg::local_ref(&s)])?)?
-                } else if l.view.is_some() {
+                let s = l.keyed(&mut b, s)?;
+                if !high && l.view.is_some() {
+                    let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
+                    held.hold(cx.view_hash(&mut b))?;
+                    return Ok(());
+                }
+                let key = if l.view.is_some() {
                     let key = b.let_val("key", StagedVal::fill(StagedVal::u64(0), n))?;
                     let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
                     held.hold(cx.view_key(&mut b, &key))?;
@@ -1051,7 +1102,7 @@ fn fingerprints(
                         } else {
                             0x243f_6a88_85a3_08d3
                         },
-                        [(30, 0xbf58_476d_1ce4_e5b9), (27, 0x94d0_49bb_1331_11eb)],
+                        view::STEPS,
                         31,
                     )
                 };

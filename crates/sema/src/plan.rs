@@ -164,7 +164,8 @@ pub struct StartupOrder {
     /// For each operator, the step of TLC's whole walk at which TLC keeps its value,
     /// `u32::MAX` where startup never does; numbered with the steps an engine skips too
     pub keeps_at: Vec<u32>,
-    /// Definitions evaluated in this walk, so a missing value afterwards means folding failed
+    /// Definitions computed in this walk because doing so shows: one that prints, sets a
+    /// register, draws or makes a string. An engine computes any other at its first use
     pub eager: Vec<bool>,
 }
 
@@ -230,6 +231,7 @@ mod tests {
             body: Expr::bool(true),
             constant: true,
             startup: crate::evaluation::Startup::PerUse,
+            startup_reads_state: false,
             least_level: 0,
             read_once: Vec::new(),
             uses_cfg_replace: false,

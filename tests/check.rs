@@ -6694,7 +6694,12 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             ]);
             let v = json(&o);
             assert_eq!(o.status.code(), Some(0), "{spec} {backend}: {v}");
-            assert_eq!(v["cpu_backend"], "interp", "{spec}: {v}");
+            // only the state with no width is one the compiled backends take
+            let ran = match (spec, backend) {
+                ("SymZeroWidth", "auto") => "jit",
+                _ => "interp",
+            };
+            assert_eq!(v["cpu_backend"], ran, "{spec} {backend}: {v}");
             assert_eq!(counts(&v), want, "{spec} {backend}");
         }
     }

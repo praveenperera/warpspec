@@ -46,6 +46,7 @@ use crate::startup::{Begun, Started, run_startup};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 use crate::{DiagnosticStack, EvaluationDiagnostic, ShownState, SpecLoc};
 use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_tlc_value::RuntimeClass;
 use warpspec_value::TlcException;
 
 pub use crate::memory::MemoryLimit;
@@ -1489,6 +1490,8 @@ pub(crate) struct WireReplay {
     continued: Option<ContinueCursor>,
     emitted: usize,
     cursor: Cursor,
+    /// Only set at the actual failed key computation, never at a failed constraint
+    view_failure: Option<RaisedKind>,
     verified: Cell<bool>,
 }
 
@@ -1624,6 +1627,7 @@ impl WireReplay {
             lookups: Cell::new(None),
             emitted: 0,
             cursor: Cursor::default(),
+            view_failure: None,
             verified: Cell::new(false),
         };
         let terminal = w.terminal()?;
@@ -1802,6 +1806,32 @@ impl WireReplay {
         Ok(Some((discovery, self.decode(&prior.state)?.into())))
     }
 
+    /// Whether successor `at` of the failing row repeats a discovery, for a diagnostic pass
+    /// over that row. The witness holds only its own path, so most repeats are known only to
+    /// the row's recorded admissions, which the search has already checked
+    fn repeats(&self, at: u64, t: &List<Value>) -> R<bool> {
+        let Terminal::Expansion(e) = self.terminal()? else {
+            return Err(mismatch());
+        };
+        let row = e.history.rows.last().ok_or_else(mismatch)?;
+        let Some(item) = usize::try_from(at)
+            .ok()
+            .filter(|&at| at < self.emitted)
+            .and_then(|at| row.emissions.get(at))
+        else {
+            return Err(recovery("a successor past the compiled search's evidence"));
+        };
+        if !self.same_words(t.iter(), &item.candidate.state)? {
+            return Err(recovery(
+                "a different successor during the call-stack replay",
+            ));
+        }
+        Ok(matches!(
+            item.candidate.admission,
+            claim::Admission::Seen { .. }
+        ))
+    }
+
     fn candidate(
         &mut self,
         state: State<'_>,
@@ -1843,6 +1873,33 @@ impl WireReplay {
             expected.admission == admission && self.same_words(state.values(), &expected.state)?,
         )?;
         self.emitted += 1;
+        Ok(())
+    }
+
+    fn failed_view(&mut self, state: State<'_>, split: Option<u64>, error: &Fault) -> R<()> {
+        let (fault, site) = match self.terminal()? {
+            Terminal::Init(i) => {
+                let claim::InitFault::Check(claim::InitialCheck::View { fault }) = &i.failure
+                else {
+                    return Err(mismatch());
+                };
+                (*fault, 0)
+            }
+            Terminal::Expansion(e) => {
+                let claim::ExpansionFault::Check(claim::SuccessorCheck::View { fault }) =
+                    &e.failure
+                else {
+                    return Err(mismatch());
+                };
+                (*fault, warpspec_abi::GENERATED_SITE)
+            }
+            _ => return Err(mismatch()),
+        };
+        require(
+            fault.site == site && Raised::of(error).and_then(Raised::kind) == Some(fault.raised),
+        )?;
+        self.candidate(state, split, claim::Admission::BeforeInsertion)?;
+        self.view_failure = Some(fault.raised);
         Ok(())
     }
 
@@ -1985,6 +2042,11 @@ impl WireReplay {
                     && b.successor.as_ref().is_some_and(|(values, _)| {
                         self.partial_matches(values, state).unwrap_or(false)
                     })
+            }
+            (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {
+                self.view_failure == Some(fault.raised)
+                    && b.successor.is_none()
+                    && b.raised() == fault.raised
             }
             (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
                 !b.cause.constraint()
@@ -3067,9 +3129,9 @@ fn unreduced_liveness<'p>(
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
-/// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
-/// which TLC warns "contains less than two elements" and checks without symmetry, though its
-/// one member may be a permutation other than the identity
+/// The SYMMETRY's permutations, each a map of model values; none for a set TLC warns "contains
+/// less than two elements" and checks without symmetry, though its members may be permutations
+/// other than the identity
 pub(crate) fn permutations_of<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     permutations(m, e)
 }
@@ -3390,10 +3452,49 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
+/// The arguments of the operator the SYMMETRY's definition applies outermost. TLC compares
+/// their number with the set's (`Tool.getSymmetryPerms`), and reduces nothing where the set has
+/// no more members than that, so a set whose members are listed one by one never reduces
+fn written_operands(m: &Machine<'_>, e: &Expr) -> usize {
+    let ExprKind::Call(op, _) = &e.kind else {
+        return 0;
+    };
+    match &m.prog.hir.ops[*op].body.kind {
+        ExprKind::SetEnum(xs) | ExprKind::Builtin(_, xs) | ExprKind::Call(_, xs) => xs.len(),
+        ExprKind::If(..) => 3,
+        ExprKind::Case(arms, other) => arms.len() + usize::from(other.is_some()),
+        // the function and its argument, or the record and its field
+        ExprKind::App(..) | ExprKind::Field(..) => 2,
+        // the bounds of a set constructor are no arguments of it
+        ExprKind::SetMap(..) | ExprKind::SetFilter(..) | ExprKind::Choose(..) => 1,
+        _ => 0,
+    }
+}
+
+/// The functions a SYMMETRY lists. TLC checks Java classes before it compares the set's size with
+/// its written operands (`Tool.getSymmetryPerms`) and stops where one is wrong, so a set it would
+/// go on to ignore is refused too. It takes only a set enumeration of `FcnRcdValue`s, never a lazy
+/// set such as `[S -> S]`, nor a tuple or a record
+fn symmetry_members(m: &Machine<'_>, set: &Value) -> R<Items<Value>> {
+    if set.runtime_class() != RuntimeClass::SetEnum {
+        return Err(Fault::unsupported(
+            "a SYMMETRY that is not an enumerated set of functions",
+        ));
+    }
+    let members = set.members(m.budget())?;
+    let function = |p: &Value| p.runtime_class() == RuntimeClass::FcnRcd;
+    if !members.iter().all(function) {
+        return Err(Fault::unsupported(
+            "a SYMMETRY whose members are not functions",
+        ));
+    }
+    Ok(members)
+}
+
 pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
-    let members = set.members(m.budget())?;
-    if members.len() < 2 {
+    let members = symmetry_members(m, &set)?;
+    if members.len() < 2 || members.len() <= written_operands(m, e) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -3401,7 +3502,7 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<At
         let mut map = HashMap::new();
         let graph = p
             .graph(m.budget())?
-            .ok_or_else(|| Fault::unsupported("a SYMMETRY whose members are not functions"))?;
+            .expect("a SYMMETRY member is a function");
         for (k, v) in graph.iter() {
             match (k, v) {
                 (Value::Model(a), Value::Model(_)) => {
@@ -4457,9 +4558,13 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Some((cause, claimed)) = replay_check {
             if let Some(a) = self.replay.as_deref() {
-                // a claim names an invariant or initial property that raised; no claim names
-                // which CONSTRAINT or VIEW an admission error came from
-                a.failure(self, &claimed.ok_or_else(mismatch)?)?;
+                if a.view_failure.is_some() {
+                    require(claimed.is_none())?;
+                    a.evidence(self)?;
+                    a.verified.set(true);
+                } else {
+                    a.failure(self, &claimed.ok_or_else(mismatch)?)?;
+                }
                 self.m.effects.set(Effects::Run);
             }
             let result = self.replay_init(cause, &mut level)?;
@@ -4722,7 +4827,9 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
-            if let Some(a) = self.replay.as_deref_mut() {
+            if let Some(a) = self.replay.as_deref_mut()
+                && a.view_failure.is_none()
+            {
                 a.generation(f.split)?;
             }
             let (message, cause) =
@@ -6011,7 +6118,14 @@ impl<'m, 'p> Search<'m, 'p> {
                     {
                         return Ok(Initial::Unprintable(f.to_string()));
                     }
-                    Err(f) => return Err(f),
+                    Err(f) => {
+                        if self.prog.plan.view.is_some()
+                            && let Some(a) = self.replay.as_deref_mut()
+                        {
+                            a.failed_view(State::Built(&t), None, &f)?;
+                        }
+                        return Err(f);
+                    }
                 }
             }
             InModel::Pruned => None,
@@ -6877,7 +6991,17 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut norm_t: Option<List<Value>> = None;
         let went = if kept {
             self.room(Some(next_level))?;
-            let derived = self.derived_key(State::Held(t), depth)?;
+            let derived = match self.derived_key(State::Held(t), depth) {
+                Ok(d) => d,
+                Err(f) => {
+                    if self.prog.plan.view.is_some()
+                        && let Some(a) = self.replay.as_deref_mut()
+                    {
+                        a.failed_view(State::Held(t), Some(act.split()), &f)?;
+                    }
+                    return Err(f);
+                }
+            };
             norm_t = derived.state.clone();
             // a repeat can name a discovery outside the witness. Check its original
             // representative with the same key policy as the running search
@@ -7203,7 +7327,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     });
                     // its checks read the values the walk built it from, with their sources
                     let stop = m.checking_built(sources, || {
-                        self.replayed(i, s, t, label, &Known::NONE, depth, &mut queued)
+                        self.replayed(i, step - 1, s, t, label, &Known::NONE, depth, &mut queued)
                     })?;
                     if let Some(r) = saved {
                         m.set_rng_state(r);
@@ -7240,6 +7364,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn replayed(
         &mut self,
         i: u32,
+        succ_seq: u64,
         s: &List<Value>,
         t: List<Value>,
         label: Label,
@@ -7294,17 +7419,25 @@ impl<'m, 'p> Search<'m, 'p> {
                 Err(f) => return admission_error(f),
             };
             let norm = derived.state.clone();
-            let admitted = self.admit(
-                State::Built(&t),
-                derived,
-                Some(i),
-                || Some(label.clone()),
-                depth + 1,
-            )?;
+            let repeated = match self.replay.as_deref() {
+                Some(w) => w.repeats(succ_seq, &t)?,
+                None => false,
+            };
+            let seen = repeated
+                || matches!(
+                    self.admit(
+                        State::Built(&t),
+                        derived,
+                        Some(i),
+                        || Some(label.clone()),
+                        depth + 1,
+                    )?,
+                    Admitted::Seen(_)
+                );
             if let Some(norm) = norm {
                 t = norm;
             }
-            tr::ReplayVisit::admitted(matches!(admitted, Admitted::Seen(_)))
+            tr::ReplayVisit::admitted(seen)
         };
         if let Some(check) = visit.invariant() {
             match self.invariants(St::Full(&t), depth + 1).map_err(placed)? {
