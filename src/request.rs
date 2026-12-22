@@ -1,4 +1,5 @@
 //! Resolve CLI and environment choices before loading a specification
+pub(crate) mod dumps;
 mod limits;
 use crate::{pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
@@ -311,7 +312,7 @@ pub(crate) struct Check {
     /// [default: 1000000]
     #[arg(long, value_name = "N", value_parser = parse_count)]
     max_set_size: Option<u64>,
-    /// Skip counterexample trace reconstruction
+    /// Hide counterexamples in the report and suppress trace files
     #[arg(long)]
     no_trace: bool,
     /// Keep checking past violations and report all shortest traces
@@ -334,6 +335,8 @@ pub(crate) struct Check {
     no_cache: bool,
     #[command(flatten)]
     features: Features,
+    #[command(flatten)]
+    dumps: dumps::DumpArgs,
 }
 
 fn parse_threads(s: &str) -> Result<NonZeroU32, String> {
@@ -617,6 +620,7 @@ pub(crate) struct Request {
     pub options: Options,
     pub compile: CompileOptions,
     pub features: Features,
+    pub dumps: dumps::Dumps,
 }
 
 impl Check {
@@ -683,6 +687,10 @@ impl Check {
         let live_spill_ram = live_spill_ram(&env).map_err(&err)?;
         let cache =
             Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(&err)?;
+        let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(&err)?;
+        if self.no_trace {
+            dumps.traces.clear();
+        }
         let g = self.generator;
         Ok(Request {
             cfg: self.cfg.unwrap_or_else(|| self.spec.with_extension("cfg")),
@@ -715,6 +723,7 @@ impl Check {
             },
             compile: g.limits.into(),
             features: self.features,
+            dumps,
         })
     }
 }
@@ -757,24 +766,6 @@ pub(crate) struct Features {
     /// Maximum states kept during trace reconstruction, e.g. 2^20
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub trace_limit: Option<u64>,
-    /// Write the explored state graph to PATH in Graphviz DOT format
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
-    pub dump_dot: Option<PathBuf>,
-    /// Write all distinct states to PATH in TLC dump format
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["dump_dot", "gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
-    pub dump_states: Option<PathBuf>,
-    /// Report generated and distinct state counts per action
-    #[arg(long, conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
-    pub coverage: bool,
-    /// Show only changed variables after the first state in traces
-    #[arg(long)]
-    pub diff_trace: bool,
-    /// Write the counterexample trace to PATH as JSON
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["continue_search", "dfid"])]
-    pub dump_trace_json: Option<PathBuf>,
-    /// Write the counterexample trace to PATH as a TLA+ module
-    #[arg(long, value_name = "PATH", value_parser = module_path, conflicts_with_all = ["continue_search", "dfid"])]
-    pub dump_trace_tla: Option<PathBuf>,
     /// Generate and compile the model into the cache without running it
     #[arg(long, conflicts_with = "no_cache")]
     pub build_only: bool,
@@ -1020,10 +1011,7 @@ mod tests {
         let auto_threads = request(&["--threads", "auto"]);
         assert!(auto_threads.options.workers >= 1);
         let trace_tla = request(&["--dump-trace-tla", "Trace_1.tla"]);
-        assert_eq!(
-            trace_tla.features.dump_trace_tla,
-            Some(PathBuf::from("Trace_1.tla"))
-        );
+        assert_eq!(trace_tla.dumps.traces[0].path, "Trace_1.tla");
         for bad in [
             &["--dump-trace-tla", "123.tla"][..],
             &["--simulate", "--generate"],

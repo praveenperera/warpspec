@@ -2,17 +2,21 @@
 mod answer;
 mod continued;
 mod dfid;
+mod diagnostics;
+mod dump;
 pub(crate) use dfid::Dfid;
+pub(crate) use dump::Staged;
 mod simulate;
 mod stop;
 use crate::dispatch::{CheckEffects, Engine, Path};
 
+use crate::progress::{self, Human, Reporter, Search};
 use crate::request::{Backend, Cpu, Mode, Request};
-pub(crate) use answer::{Answer, Resolved};
+pub(crate) use answer::{Answer, Diff, Resolved};
 use serde_json::{Value, json};
-use std::{process::ExitCode, time::Instant};
+use std::{process::ExitCode, sync::Arc, time::Instant};
 pub(crate) use stop::{OverflowPath, overflow, usage};
-use warpspec_interp::Stop;
+use warpspec_interp::{LiveEffects, ReadyRun, Stop};
 
 pub(crate) enum Completion {
     Paused,
@@ -36,7 +40,9 @@ struct Invocation {
 
 #[derive(Default)]
 pub(crate) struct Output {
-    pub(crate) tlc: Option<crate::tlc::tool::Printer>,
+    pub(crate) tlc: Option<Arc<crate::tlc::tool::Printer>>,
+    /// Shows the search's counts until the answer is ready
+    progress: Option<Reporter>,
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
     pub(crate) checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
     pub(crate) handles: bool,
@@ -50,6 +56,10 @@ pub(crate) struct Output {
     pub(crate) dfid: Option<Dfid>,
     pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
     pub(crate) hint: Option<&'static str>,
+    /// The state dump the search writes beside its destination
+    pub(crate) state_dump: Option<Staged>,
+    /// Print each trace state after the first with only the variables that changed
+    pub(crate) diff_trace: bool,
     quiet: bool,
     no_trace: bool,
     continued: Option<warpspec_abi::check_order::ContinueExitPolicy>,
@@ -63,8 +73,43 @@ impl Output {
     /// Starts the run that answers the check; a new path drops any cache entry an earlier
     /// path recorded, since that path's code answers nothing
     pub(crate) fn start_at(&mut self, path: Path, started: Instant) {
+        let (engine, reason) = match &path {
+            // a device reports its counts only once its search is done
+            Path::Device(..) => (None, None),
+            Path::Compiled(Engine::Jit) => (Some("Cranelift JIT"), None),
+            Path::Compiled(Engine::Rustc) => (Some("rustc runner"), None),
+            Path::Interpreter => (Some("interpreter"), None),
+            Path::Fallback(why) => (Some("interpreter"), Some(why.clone())),
+        };
+        if let Some(engine) = engine {
+            progress::search_starts(Search { engine, reason });
+        }
         self.path = Some((path, started));
         self.cache = None;
+    }
+
+    /// Shows the counts of the searches that follow startup, on stderr for `check` unless
+    /// `--json` or `--quiet`, and among TLC's messages for `tlc`
+    pub(crate) fn report_progress(&mut self, ready: &ReadyRun<'_, LiveEffects>) {
+        let (render, cadence) = match &self.tlc {
+            Some(tlc) => Arc::clone(tlc).live(ready.startup_prints(), ready.startup_messages()),
+            None if self.json || self.quiet => return,
+            None => Human::for_stderr(),
+        };
+        self.progress = Some(Reporter::start(render, cadence));
+    }
+
+    /// Ends the live reports, so nothing they show comes after the answer begins
+    fn end_progress(&mut self) {
+        let note = (!self.json && !self.quiet && self.tlc.is_none())
+            .then(|| self.decline.as_ref().filter(|d| d.is_fallback()))
+            .flatten()
+            .map(|d| d.note());
+        match (self.progress.take(), note) {
+            (Some(reporter), Some(note)) => reporter.note(note),
+            (None, Some(note)) => eprintln!("{note}"),
+            (_, None) => {}
+        }
     }
     /// Records the cache entry the compiled code came from, once its runner has exited
     pub(crate) fn cached(&mut self, code: Option<crate::cache::CodeUse>) {
@@ -98,6 +143,7 @@ impl Output {
         Self {
             decline: None,
             tlc: None,
+            progress: None,
             path: None,
             handles: false,
             checkpoint: None,
@@ -115,6 +161,8 @@ impl Output {
             dfid: None,
             index: None,
             hint: None,
+            state_dump: None,
+            diff_trace: false,
             quiet,
             no_trace: r.effects.no_trace,
             continued: matches!(r.mode, Mode::Continue).then_some(r.options.continue_policy),
@@ -129,11 +177,13 @@ impl Output {
 
     /// Only a resolved answer with a complete transcript can commit the check's writes
     pub(crate) fn show(
-        self,
+        mut self,
         run: Result<Completion, Stop>,
         startup: Vec<Vec<String>>,
         effects: &CheckEffects,
     ) -> ExitCode {
+        self.end_progress();
+        let state_dump = self.state_dump.take();
         match run {
             Ok(Completion::Paused) => {
                 let out = self.envelope("paused", 3, &startup);
@@ -145,20 +195,12 @@ impl Output {
                 ExitCode::from(3)
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
-            Ok(Completion::Answer(answer)) => answer.settle(&self, startup, effects),
+            Ok(Completion::Answer(answer)) => answer.settle(&self, startup, effects, state_dump),
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, startup),
             Ok(Completion::Encoding { name, limit }) => {
                 stop::encoding(&self, &startup, name, limit)
             }
             Err(stop) => stop::show(&self, stop, startup, None),
-        }
-    }
-
-    pub(super) fn emit_fallback_note(&self) {
-        if !self.quiet
-            && let Some(decline) = self.decline.as_ref().filter(|d| d.is_fallback())
-        {
-            eprintln!("{}", decline.note());
         }
     }
 

@@ -171,7 +171,6 @@ fn publish(
         }
         println!("{out}");
     } else {
-        output.emit_fallback_note();
         for p in prints {
             println!("{}", warpspec_interp::print_text(p));
         }
@@ -341,7 +340,8 @@ mod tests {
             for run in runs {
                 let output = Output {
                     json: format == "json",
-                    tlc: (format == "tlc").then(crate::tlc::tests::printer),
+                    tlc: (format == "tlc")
+                        .then(|| std::sync::Arc::new(crate::tlc::tests::printer())),
                     ..Default::default()
                 };
                 let effects = crate::dispatch::CheckEffects::new().unwrap();

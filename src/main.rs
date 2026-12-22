@@ -12,6 +12,7 @@ mod java;
 mod jvm;
 mod pcal;
 mod proc;
+mod progress;
 mod report;
 mod request;
 pub mod runner;

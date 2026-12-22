@@ -294,12 +294,22 @@ impl Runner {
 
     /// Run the compiled table with the requested host storage limits
     pub fn run_with(&self, cwd: &Path, storage: &super::storage::Storage) -> Result<HostExit> {
+        self.run_watched(cwd, storage, None)
+    }
+
+    /// [`Self::run_with`], asking the runner for its progress lines when `take` reads them
+    pub fn run_watched(
+        &self,
+        cwd: &Path,
+        storage: &super::storage::Storage,
+        take: Option<super::TakeLine>,
+    ) -> Result<HostExit> {
         let mut cmd = Command::new(&self.exe);
         storage.configure(&mut cmd);
         cmd.current_dir(cwd)
             .stdin(Stdio::null())
             .env(EXIT_MODEL_ENV, &self.model);
-        super::child_pausable(&self.request, &mut cmd, storage.checkpoint.active())
+        super::child_pausable(&self.request, &mut cmd, storage.checkpoint.active(), take)
     }
 }
 

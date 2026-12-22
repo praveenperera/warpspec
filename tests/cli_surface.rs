@@ -181,11 +181,11 @@ fn unsupported_requests_stop_without_search_results() {
             "--replay",
             "0",
         ],
-        &["--dump-dot", "x.dot"],
-        &["--dump-trace-tla", "Trace.tla"],
-        &["--coverage"],
+        &["--simulate", "--diff-trace"],
+        &["--simulate", "--dump-trace-json", "x.json"],
         &["--gpu-report"],
         &["--build-only"],
+        &["--trace-limit", "4", "--dump-dot", "x.dot"],
     ] {
         let r = run(check(&dir).args(flags), 1);
         assert_eq!(r["result"], "stopped", "{flags:?}");
@@ -195,7 +195,359 @@ fn unsupported_requests_stop_without_search_results() {
             assert_eq!(r.get(key), Some(&Value::Null), "{flags:?}: {r}");
         }
     }
-    assert!(!dir.path().join("x.dot").exists());
+    assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla"]);
+}
+
+/// The names in the model's directory, in order
+fn files(dir: &TempDir) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A model whose search meets a pruned successor, a repeated one and two calls of an action
+fn graph_model(invariant: &str) -> TempDir {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        "---- MODULE Ring ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\\ y \\in {0, 1}
+Add(k) == x < 3 /\\ x' = x + k /\\ y' = y
+Swap == y' = 1 - y /\\ x' = x
+Never == FALSE /\\ UNCHANGED <<x, y>>
+Next == (\\E k \\in {1, 2} : Add(k)) \\/ Swap \\/ Never
+Small == x < 4
+Two == x # 2
+Three == x # 3
+Stuck == x < 9
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        format!("INIT Init\\nNEXT Next\\nCONSTRAINT Small\\nINVARIANT {invariant}\\n")
+            .replace("\\n", "\n"),
+    )
+    .unwrap();
+    dir
+}
+
+/// Every engine gives the same files and counts, since one writer labels each step
+#[test]
+fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
+    for (invariant, code, rows, graph) in [
+        (
+            "Stuck",
+            0,
+            json!([
+                ["Init", 2, 2],
+                ["Add", 6, 10],
+                ["Swap", 0, 8],
+                ["Never", 0, 0]
+            ]),
+            (8, 18),
+        ),
+        // the first state that fails ends the graph, the counts and the totals
+        (
+            "Two",
+            12,
+            json!([
+                ["Init", 2, 2],
+                ["Add", 2, 2],
+                ["Swap", 0, 0],
+                ["Never", 0, 0]
+            ]),
+            (4, 2),
+        ),
+    ] {
+        let dir = graph_model(invariant);
+        let mut first: Option<Vec<Vec<u8>>> = None;
+        for cpu in ["interp", "auto", "jit", "rustc"] {
+            let mut written = vec![];
+            for (flag, key) in [("--dump-dot", "dump_dot"), ("--dump-states", "dump_states")] {
+                let r = run(
+                    check(&dir).args(["--cpu-backend", cpu, "--coverage", flag, "out"]),
+                    code,
+                );
+                let expected = if cpu == "auto" { "interp" } else { cpu };
+                assert_eq!(r["cpu_backend"], expected, "{r}");
+                let row = |a: &Value| json!([a["action"], a["distinct"], a["generated"]]);
+                let got: Vec<_> = r["coverage"].as_array().unwrap().iter().map(row).collect();
+                assert_eq!(json!(got), rows, "{cpu} {invariant}");
+                assert_eq!(
+                    r["coverage"][1]["location"],
+                    "line 5, col 1 to line 5, col 6 of module Ring"
+                );
+                let pruned = r["coverage_constraint_pruned"].as_u64().unwrap();
+                assert_eq!(pruned, if code == 0 { 2 } else { 0 }, "{cpu}: {r}");
+                let sum = |k: &str| {
+                    let rows = r["coverage"].as_array().unwrap().iter();
+                    rows.map(|a| a[k].as_u64().unwrap()).sum::<u64>()
+                };
+                assert_eq!(r["stats"]["distinct"], sum("distinct"), "{cpu}: {r}");
+                assert_eq!(r["stats"]["generated"], sum("generated") + pruned);
+                let holds = if key == "dump_dot" {
+                    json!({"path":"out","nodes":graph.0,"edges":graph.1})
+                } else {
+                    json!({"path":"out","states":graph.0})
+                };
+                assert_eq!(r[key], holds, "{cpu}: {r}");
+                written.push(fs::read(dir.path().join("out")).unwrap());
+            }
+            let first = first.get_or_insert_with(|| written.clone());
+            assert!(*first == written, "{cpu} {invariant} wrote other bytes");
+        }
+        let files = first.unwrap().into_iter().map(String::from_utf8);
+        let [dot, states] = files
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(dot.contains("[label=\"Add(1)\",color=\"black\",fontcolor=\"black\"];"));
+        assert!(states.starts_with("State 1:\n/\\ x = 0\n/\\ y = 0\n\nState 2:\n"));
+        assert!(states.contains(&format!("\nState {}:\n", graph.0)));
+        assert!(!states.contains(&format!("\nState {}:\n", graph.0 + 1)));
+    }
+}
+
+/// The compiled engines hold their graph through every storage policy that keeps one
+#[test]
+fn coverage_keeps_the_requested_storage() {
+    let dir = graph_model("Stuck");
+    let plain = run(check(&dir).args(["--cpu", "--coverage"]), 0);
+    for flags in [
+        &["--spill", "spill", "--spill-ram", "0"][..],
+        &["--fp128"],
+        &["--no-dense-bitmap"],
+        &["--frontier", "64"],
+        &["--threads", "2"],
+    ] {
+        let r = run(
+            check(&dir)
+                .args(["--cpu-backend", "jit", "--coverage"])
+                .args(flags),
+            0,
+        );
+        assert_eq!(r["coverage"], plain["coverage"], "{flags:?}");
+    }
+    // only a compiled search spills, so automatic selection keeps one
+    let r = run(
+        check(&dir).args(["--cpu", "--coverage", "--spill", "spill"]),
+        0,
+    );
+    assert_eq!(r["cpu_backend"], "jit");
+    assert_eq!(r["coverage"], plain["coverage"]);
+}
+
+#[test]
+fn graph_options_exclude_the_gpu_before_the_probe() {
+    let dir = model();
+    for flags in [
+        &["--dump-dot", "x"][..],
+        &["--dump-states", "x"],
+        &["--coverage"],
+    ] {
+        let r = run(check(&dir).args(flags).arg("--gpu"), 1);
+        assert_eq!(r["gpu_ineligible"]["outcome"], "refused", "{r}");
+        let blocker = &r["gpu_ineligible"]["blockers"][0];
+        assert_eq!(blocker["kind"], "mode");
+        assert_eq!(blocker["subject"], json!({"kind":"flag","name":flags[0]}));
+        assert!(r["coverage"].is_null() && r["stats"].is_null(), "{r}");
+        let r = run(check(&dir).args(flags), 0);
+        assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback", "{r}");
+        assert_eq!(
+            r["gpu_ineligible"]["blockers"][0]["subject"]["name"],
+            flags[0]
+        );
+    }
+}
+
+#[test]
+fn trace_files_follow_a_counterexample_and_nothing_else() {
+    let traces = ["--dump-trace-json", "t.json", "--dump-trace-tla", "T.tla"];
+    for cpu in ["interp", "jit", "rustc"] {
+        let dir = graph_model("Three");
+        let r = run(check(&dir).args(["--cpu-backend", cpu]).args(traces), 12);
+        assert_eq!(
+            r["trace_dumps"],
+            json!([{"format":"json","path":"t.json"},{"format":"tla","path":"T.tla"}])
+        );
+        // TLC's own POSTCONDITIONs write the files, which the report does not show as the spec's
+        assert!(
+            r.get("postcondition").is_none() && r["prints"] == json!([]),
+            "{r}"
+        );
+        let trace: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("t.json")).unwrap()).unwrap();
+        let step = |k: u64, line: Value| json!({"name":"Add","location":{"beginLine":5,"beginColumn":11,"endLine":5,"endColumn":39,"module":"Ring"},"context":{"k":k},"parameters":line});
+        assert_eq!(
+            trace,
+            json!({"counterexample":{
+                "action":[
+                    [[1,{"x":0,"y":0}],step(1, json!(["k"])),[2,{"x":1,"y":0}]],
+                    [[2,{"x":1,"y":0}],step(2, json!(["k"])),[3,{"x":3,"y":0}]]
+                ],
+                "state":[[1,{"x":0,"y":0}],[2,{"x":1,"y":0}],[3,{"x":3,"y":0}]]
+            },"vars":["x","y"]}),
+            "{cpu}"
+        );
+        let module = fs::read_to_string(dir.path().join("T.tla")).unwrap();
+        assert!(
+            module.starts_with("---- MODULE T ----\nLOCAL INSTANCE TLC\n\nCounterExample == \n\t")
+        );
+        assert!(module.ends_with("\n\n===="));
+
+        // a passing check has no counterexample
+        let dir = graph_model("Stuck");
+        let r = run(check(&dir).args(["--cpu-backend", cpu]).args(traces), 0);
+        assert!(r.get("trace_dumps").is_none(), "{r}");
+        assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla"]);
+    }
+    // TLC writes no file for an error evaluating the spec
+    let dir = graph_model("Bad");
+    let spec = fs::read_to_string(dir.path().join("Ring.tla")).unwrap();
+    let spec = spec.replace(
+        "Stuck ==",
+        "Bad == IF x < 2 THEN TRUE ELSE x = \"a\"\nStuck ==",
+    );
+    fs::write(dir.path().join("Ring.tla"), spec).unwrap();
+    let r = run(check(&dir).arg("--cpu").args(traces), 76);
+    assert!(r.get("trace_dumps").is_none(), "{r}");
+    assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla"]);
+}
+
+/// A check that gives no answer leaves the files it was asked for as they were
+#[test]
+fn a_check_that_stops_leaves_no_dump() {
+    let dir = model();
+    fs::write(dir.path().join("states"), "before").unwrap();
+    let before = files(&dir);
+    let args = [
+        "--dump-states",
+        "states",
+        "--dump-trace-json",
+        "t.json",
+        "--coverage",
+    ];
+    for stop in [
+        // a table too small for the search
+        &["--fp128", "--cpu-backend", "interp", "--spill", "s"][..],
+        &["--trace-limit", "9"],
+    ] {
+        let r = run(check(&dir).args(args).args(stop), 1);
+        assert_eq!(r["result"], "stopped");
+        for key in ["coverage", "dump_states", "trace_dumps", "stats"] {
+            assert!(r[key].is_null(), "{r}");
+        }
+    }
+    // a search that writes its dump and then stops, on a print of no fixed form
+    let spec = fs::read_to_string(dir.path().join("Ring.tla")).unwrap();
+    let spec = spec.replace(
+        "Inv ==",
+        "Inv == x < 2 \\/ Print(TLCGet(\"spec\").actions, TRUE)\nOld ==",
+    );
+    fs::write(dir.path().join("Ring.tla"), spec).unwrap();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let r = run(check(&dir).args(args).arg("--cpu"), 1);
+    assert_eq!(r["error"]["reason"], "unsupported", "{r}");
+    assert_eq!(files(&dir), before);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("states")).unwrap(),
+        "before"
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_written_is_a_fault() {
+    let dir = graph_model("Three");
+    fs::write(dir.path().join("plain"), "").unwrap();
+    for (args, what) in [
+        (["--dump-dot", "missing/x.dot"], "the state dump"),
+        (["--dump-states", "plain/x.dump"], "the state dump"),
+        (["--dump-trace-json", "plain/x.json"], "the counterexample"),
+        (["--dump-trace-tla", "missing/X.tla"], "the counterexample"),
+        #[cfg(target_os = "linux")]
+        (["--dump-states", "/dev/full"], "the state dump"),
+    ] {
+        for cpu in ["interp", "jit"] {
+            let r = run(check(&dir).args(["--cpu-backend", cpu]).args(args), 1);
+            assert_eq!(r["result"], "stopped", "{args:?}: {r}");
+            assert_eq!(r["error"]["kind"], "runner");
+            assert_eq!(r["error"]["reason"], "fault", "{args:?}: {r}");
+            let message = r["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with(&format!("cannot write {what}: ")),
+                "{message}"
+            );
+            for key in [
+                "stats",
+                "trace",
+                "violation",
+                "dump_dot",
+                "dump_states",
+                "trace_dumps",
+            ] {
+                assert!(r[key].is_null(), "{args:?}: {r}");
+            }
+        }
+    }
+    assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla", "plain"]);
+}
+
+/// A write past the file size limit is an error the check reports, not a signal that ends it
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dump_past_the_file_size_limit_stops_the_check_with_a_report() {
+    let dir = model();
+    let spec = fs::read_to_string(dir.path().join("Ring.tla")).unwrap();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        spec.replace("(x + 1) % 3", "(x + 1) % 5000"),
+    )
+    .unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(dir.path())
+        .args(["-c", "ulimit -f 40; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["check", "Ring.tla", "--json", "--cpu"]);
+    let r = run(cmd.args(["--dump-states", "x.dump"]), 1);
+    assert_eq!(r["error"]["reason"], "fault", "{r}");
+    let message = r["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("cannot write the state dump: x.dump: File too large"),
+        "{message}"
+    );
+    assert!(r["stats"].is_null() && r["dump_states"].is_null(), "{r}");
+    assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla"]);
+}
+
+/// `--diff-trace` prints the last state whole where TLC's breadth-first checker does, and
+/// leaves the JSON trace whole
+#[test]
+fn diff_trace_shows_what_each_step_changed() {
+    let dir = graph_model("Three");
+    let out = check_text(&dir)
+        .args(["--cpu", "--diff-trace"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("<Initial predicate>\n/\\ x = 0\n/\\ y = 0\n\nState 2: <Add(1)>\n/\\ x = 1\n\nState 3: <Add(2)>\n/\\ x = 3\n/\\ y = 0\n"),
+        "{text}"
+    );
+    let r = run(check(&dir).args(["--cpu", "--diff-trace"]), 12);
+    assert_eq!(r["trace"][1]["vars"], json!({"x":1,"y":0}));
 }
 
 #[test]
@@ -795,6 +1147,174 @@ fn continued_diagnostics_are_not_search_violations() {
             } else {
                 assert_eq!(report["trace"][1]["vars"]["x"], 1);
                 assert_eq!(report["violations"].as_array().unwrap().len(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_user_log_preserves_the_state_dump() {
+    let dir = model();
+    fs::write(dir.path().join("Ring.tla"), "---- MODULE Ring ----\nEXTENDS TLC\nVARIABLE x\nASSUME PrintT(\"startup\")\nInit == x = 0\nNext == x' = x\n====\n").unwrap();
+    let dump = dir.path().join("states.dump");
+    fs::write(&dump, "before").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir.path())
+        .args([
+            "tlc",
+            "--cpu-backend",
+            "interp",
+            "-dump",
+            "states",
+            "-userFile",
+            "/dev/full",
+            "Ring",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("No space left") && !text.contains("states generated"),
+        "{text}"
+    );
+    assert_eq!(fs::read(dump).unwrap(), b"before");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_file_commit_restores_the_state_dump() {
+    let dir = model();
+    let dump = dir.path().join("states.dump");
+    fs::write(&dump, "before").unwrap();
+    // the state dump fits in one block, but the trace exceeds the file size limit
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("Ring.tla"), "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 12\n====\n").unwrap();
+    let r = run(
+        Command::new("sh")
+            .current_dir(dir.path())
+            .args(["-c", "ulimit -f 1; exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "Ring.tla",
+                "--json",
+                "--cpu-backend",
+                "interp",
+                "--dump-states",
+                "states.dump",
+                "--dump-trace-json",
+                "trace.json",
+            ]),
+        1,
+    );
+    assert_eq!(r["error"]["reason"], "fault", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot commit the check's writes"),
+        "{r}"
+    );
+    assert!(r["stats"].is_null() && r["dump_states"].is_null());
+    assert_eq!(fs::read(dump).unwrap(), b"before");
+    fs::write(dir.path().join("trace.json"), "before").unwrap();
+    let r = run(
+        check(&dir).args([
+            "--cpu-backend",
+            "interp",
+            "--dump-states",
+            "/dev/full",
+            "--dump-trace-json",
+            "trace.json",
+        ]),
+        1,
+    );
+    assert_eq!(r["error"]["reason"], "fault", "{r}");
+    assert_eq!(fs::read(dir.path().join("trace.json")).unwrap(), b"before");
+}
+
+#[cfg(unix)]
+#[test]
+fn trace_permissions_are_checked_in_the_postcondition() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for (format, post, flag) in [
+        ("json", "_JsonTrace", "--dump-trace-json"),
+        ("tla", "_TLAPlusCounterExample", "--dump-trace-tla"),
+    ] {
+        let name = format!("Trace.{format}");
+        let path = dir.path().join(&name);
+        fs::write(&path, "before").unwrap();
+        for mode in [0o444, 0o644] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            // root can open a read-only file, as Java can under the same account
+            let denied = fs::OpenOptions::new().write(true).open(&path).is_err();
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .current_dir(dir.path())
+                .args([
+                    "tlc",
+                    "--cpu-backend",
+                    "interp",
+                    "-dumpTrace",
+                    format,
+                    &name,
+                    "Ring",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(12), "{out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                text.contains("3 states generated, 3 distinct states found")
+                    && text.contains("State 3:")
+                    && text.contains("x = 2"),
+                "{text}"
+            );
+            if denied {
+                assert!(
+                    text.contains(&format!("postcondition {post}"))
+                        || text.contains(&format!("Postcondition {post}")),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(if format == "json" {
+                        "Trace.json (Permission denied)"
+                    } else {
+                        "is false."
+                    }),
+                    "{text}"
+                );
+                let r = run(
+                    check(&dir).args(["--cpu-backend", "interp", flag, &name]),
+                    1,
+                );
+                assert_eq!(r["error"]["reason"], "fault", "{r}");
+                assert!(r["stats"].is_null());
+                assert_eq!(fs::read(&path).unwrap(), b"before");
+            } else {
+                assert!(text.contains("CounterExample written:"), "{text}");
+                let bytes = fs::read(&path).unwrap();
+                if format == "json" {
+                    let trace: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(trace["counterexample"]["state"][2], json!([3,{"x":2}]));
+                } else {
+                    assert!(
+                        String::from_utf8(bytes)
+                            .unwrap()
+                            .contains("CounterExample ==")
+                    );
+                }
             }
         }
     }

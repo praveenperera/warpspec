@@ -1614,7 +1614,7 @@ mod tests {
             for spill in [None, Some((PathBuf::from("spill files"), 0))] {
                 let storage = Storage {
                     checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
-                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()),
+                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: true,
                 };
                 let mut cmd = Command::new("runner");
                 storage.configure(&mut cmd);
@@ -2005,6 +2005,8 @@ pub struct Storage {
     pub workers: Option<std::num::NonZeroUsize>,
     /// Spill directory and resident index budget in bytes
     pub spill: Option<(PathBuf, u64)>,
+    /// Return the whole state graph with a finished search, for a state dump or action coverage
+    pub graph: bool,
 }
 
 impl Storage {
@@ -2031,6 +2033,7 @@ impl Storage {
         if let Some((dir, ram)) = &self.spill {
             cmd.arg("--spill").arg(dir).arg("--spill-ram").arg(ram.to_string());
         }
+        if self.graph { cmd.arg("--graph"); }
     }
 
     pub(crate) fn child(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self> {
@@ -2056,6 +2059,8 @@ impl Storage {
             spill: Option<PathBuf>,
             #[arg(long, requires = "spill")]
             spill_ram: Option<u64>,
+            #[arg(long)]
+            graph: bool,
         }
         let args = Args::try_parse_from(args)?;
         let table = if let Some(n) = args.compact { Table::Compact(n) }
@@ -2063,7 +2068,7 @@ impl Storage {
             else if args.no_dense_bitmap { Table::Exact }
             else { Table::Automatic };
         Ok(Self { checkpoint: args.checkpoint, table, slots: args.slots, frontier: args.frontier, workers: args.workers,
-            spill: args.spill.zip(args.spill_ram) })
+            spill: args.spill.zip(args.spill_ram), graph: args.graph })
     }
 }
 

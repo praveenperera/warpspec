@@ -6407,9 +6407,7 @@ fn usage_error_with_json_prints_one_object() {
     // CPU with its own visited set, which stops at the first violation, saves no checkpoint
     // and has no fixed table for --slots to size
     for flags in [
-        &["--dump-dot", "g.dot", "--gpu"][..],
-        &["--coverage", "--gpu"],
-        &["--coverage", "--compact", "2^10"],
+        &["--coverage", "--compact", "2^10"][..],
         &["--coverage", "--continue"],
         &["--dump-dot", "g.dot", "--continue"],
         &["--coverage", "--dfid", "3"],
@@ -10648,7 +10646,13 @@ fn dump_dot_labels_each_call_as_tlc_does_on_every_cpu_backend() {
     assert_eq!(tlc.edges.len(), 17);
 
     let dir = tempfile::tempdir().expect("temp dir");
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        // the compiled pipeline takes no assignment inside Done's `\A`, so the compiled
+        // backends check the same model with the assignment outside it
+        let spec = match backend {
+            "jit" | "rustc" => "tests/specs/DotLabelsSplit.tla",
+            _ => spec,
+        };
         let dot = dir.path().join(format!("{backend}.dot"));
         let dot_arg = dot.to_str().expect("utf-8 path");
         let out = run(&[
@@ -10897,7 +10901,8 @@ fn dump_dot_and_coverage_match_tlc() {
         }
     }
 
-    // a violating state Next generates three times is one edge, as the dump stops at it
+    // a violating state Next generates three times is one edge, as the dump and the counts
+    // stop at the first, where TLC's totals do
     let dot = dir.path().join("repeat.dot");
     let dot_arg = dot.to_str().expect("utf-8 path");
     let out = run(&[
@@ -10910,7 +10915,7 @@ fn dump_dot_and_coverage_match_tlc() {
     ]);
     assert_eq!(out.status.code(), Some(12));
     let v = json(&out);
-    assert_eq!(coverage_rows(&v)[1], ("Next".to_string(), 1, 3));
+    assert_eq!(coverage_rows(&v)[1], ("Next".to_string(), 1, 1));
     let g = parse_dot(&std::fs::read_to_string(&dot).expect("the dump"));
     assert_eq!(
         g.edges,
@@ -10981,8 +10986,8 @@ fn dump_dot_and_coverage_match_tlc() {
         assert_eq!((g.states, g.ranks), (vec![], vec![]), "{spec}");
     }
 
-    // an action PROPERTY's dump stops at the first step that fails it, as TLC's does, and
-    // its coverage counts the whole level, as the run's totals do
+    // an action PROPERTY's dump and coverage stop at the first step that fails it, where TLC's
+    // dump and totals do
     let act = dir.path().join("actfirst.dot");
     let act_arg = act.to_str().expect("utf-8 path");
     let out = run(&[
@@ -11005,7 +11010,7 @@ fn dump_dot_and_coverage_match_tlc() {
     );
     assert_eq!(
         coverage_rows(&v),
-        [("Init".to_string(), 1, 1), ("Next".to_string(), 2, 2)]
+        [("Init".to_string(), 1, 1), ("Next".to_string(), 1, 1)]
     );
 
     // and at the first step whose action PROPERTY fails to evaluate: A's step to x = 1, so
@@ -11038,12 +11043,11 @@ fn dump_dot_and_coverage_match_tlc() {
 
     // a run that ends in an error still reports what it explored: a step that fails to
     // evaluate stops LiveDiv's search before any state is new, and Prop's conjunct fails to
-    // evaluate on LiveAssert's first step, x = 0 to itself, where TLC's dump stops too while
-    // the counts take the whole level
+    // evaluate on LiveAssert's first step, x = 0 to itself, where TLC's dump stops too
     for (spec, extra, code, next, graph) in [
         // Next's division by zero, the Integers module's error, exits 255 as in TLC
         ("LiveDiv", &["--skip-liveness"][..], 255, (0, 0), (1, 0)),
-        ("LiveAssert", &[][..], 14, (1, 2), (1, 1)),
+        ("LiveAssert", &[][..], 14, (0, 1), (1, 1)),
     ] {
         let tla = format!("tests/specs/{spec}.tla");
         let mut args = vec![

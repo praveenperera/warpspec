@@ -13,6 +13,7 @@ use warpspec_abi::finalization::{Slots, Stat, Totals, TotalsUnavailable};
 
 use crate::action::Label;
 use crate::error::{Fault, R};
+use crate::finalize::ClosingStep;
 use crate::value::Value;
 
 /// Which finalizer phase is running, for diagnostics and worker-slot ownership
@@ -140,6 +141,7 @@ pub(crate) struct Behavior {
     states: Vec<Value>,
     steps: Vec<Option<Label>>,
     reported: bool,
+    close: Option<ClosingStep>,
 }
 
 impl Behavior {
@@ -158,7 +160,18 @@ impl Behavior {
             states,
             steps,
             reported,
+            close: None,
         })
+    }
+
+    /// The same behavior going on as `close` says, where it is a lasso
+    pub(crate) fn closing(self, close: Option<ClosingStep>) -> Self {
+        Self { close, ..self }
+    }
+
+    /// How a lasso goes on from its last state
+    pub(crate) fn close(&self) -> Option<&ClosingStep> {
+        self.close.as_ref()
     }
 
     /// Its states, the first first

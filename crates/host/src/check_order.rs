@@ -2797,6 +2797,9 @@ fn failed_build(fault: u32, site: u64, occurrence: warpspec_abi::wire::claim::Oc
     }
 }
 
+/// Rows an ordered search expands between two progress counts
+const PROGRESS_ROWS: usize = 256;
+
 pub(crate) fn original_search<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &warpspec_abi::wire::claim::Request,
@@ -3140,6 +3143,20 @@ fn search_indexed<P: Spec>(
                 })));
             }
         }
+        // a report shows each level as it starts, and a wide one as it goes on
+        if boundary || history.rows.len().is_multiple_of(PROGRESS_ROWS) {
+            crate::progress::publish(match &dfid {
+                Some(iterations) => iterations.progress(),
+                None => crate::progress::Snapshot::Bfs {
+                    depth: level,
+                    generated: totals.generated,
+                    distinct: totals.distinct,
+                    queue: totals.queue,
+                    init: Some(prefix.inserted),
+                    init_generated: Some(prefix.emitted),
+                },
+            });
+        }
         boundary = false;
         if let Visit::Iteration { depth, .. } = visit { level = depth.get(); }
         if meta.runtime.is_some() {
@@ -3405,9 +3422,10 @@ fn search_indexed<P: Spec>(
             counts: FinishedCounts::Recorded(history),
         })
     } else {
-        SearchExit::Bfs(BfsExit::Finished {
-            totals,
-            roots: prefix.inserted,
+        SearchExit::Bfs(if storage.graph {
+            BfsExit::Recorded(history)
+        } else {
+            BfsExit::Finished { totals, roots: prefix.inserted }
         })
     })
 }
