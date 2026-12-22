@@ -227,6 +227,21 @@ impl Machine<'_> {
         result
     }
 
+    /// `fault` as an evaluation outside the call-stack tool ([`Self::fingerprinting`]) raises
+    /// it: never through a value's source, which a pass over Init would go past
+    pub(crate) fn unsourced(&self, fault: Fault) -> Fault {
+        let fault = match fault {
+            Fault::Sourced(why) => Fault::Eval(why),
+            other => other,
+        };
+        if self.calls.pass.get() == Some(DiagnosticPass::Init)
+            && let Ok(raised) = CheckError::raised(fault.clone())
+        {
+            self.freeze(raised, None);
+        }
+        fault
+    }
+
     /// How TLC raises the failure the diagnostic evaluation holds, none when it holds none
     pub(crate) fn thrown(&self) -> Option<Thrown> {
         self.calls.failure.borrow().as_ref().map(|f| {

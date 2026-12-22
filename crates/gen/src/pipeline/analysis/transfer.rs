@@ -30,14 +30,14 @@ use warpspec_sema::evaluation::{
 use warpspec_sema::hir::{Expr, ExprId, Lambda, LetGroup, LocalSlot, OpId, VarId};
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_value::canon::{
-    CanonValue, CheckError, Decline, Lockstep, Name, Node, OpError, RankedFields, Tree, WalkEnd,
-    ops,
+    CanonValue, CheckError, Decline, FcnClass, Lockstep, Name, Node, OpError, RankedFields, Sort,
+    SortId, Sorts, Store, Tree, WalkEnd, ops,
 };
 use warpspec_value::error::ResourceStop;
 use warpspec_value::integer::Division;
 
 use super::domain::{Cover, INT_MAX, INT_MIN, Iv, Lazy, Val};
-use super::facts::{Listing, SetFacts, is_set};
+use super::facts::{Behind, Delegates, Listing, Powersets, SetFacts, Shown, is_set};
 use super::proof::{Operation, Unproven};
 use crate::pipeline::types::EffectSummary;
 
@@ -628,14 +628,14 @@ impl<'p> Flow<'p, Val> {
     }
 
     /// How every successful path holds its set, joined, none where no path returns a set
-    pub fn set_facts(&self) -> Option<SetFacts> {
+    pub fn set_facts(&self, sorts: &Sorts) -> Option<SetFacts> {
         self.0
             .iter()
             .filter_map(|o| match o {
                 Outcome::Return(v, _, facts) if super::facts::is_set(v) => Some(facts.settle(v)),
                 Outcome::Return(..) | Outcome::Fault(..) | Outcome::Prune(_) => None,
             })
-            .reduce(|a, b| a.join(&b))
+            .reduce(|a, b| a.join(&b, sorts))
     }
 
     /// Whether some successful path's value is or holds a set TLC lists in an order of its own
@@ -845,9 +845,8 @@ pub(crate) enum Tested {
     Functions(Box<Tested>, Box<Tested>),
     /// `SUBSET base`
     Subsets(Box<Tested>),
-    /// Any other set, and whether a test of membership in it may enter a powerset, as its
-    /// facts say
-    Whole { set: Val, has_subset: bool },
+    /// Any other set, and how TLC holds it
+    Whole { set: Val, facts: SetFacts },
 }
 
 impl Tested {
@@ -859,7 +858,7 @@ impl Tested {
             Tested::Union(parts) => parts.iter().any(Tested::has_subset),
             Tested::Functions(domain, range) => domain.has_subset() || range.has_subset(),
             Tested::Subsets(_) => true,
-            Tested::Whole { has_subset, .. } => *has_subset,
+            Tested::Whole { facts, .. } => facts.has_subset(),
         }
     }
 }
@@ -969,6 +968,135 @@ fn kind_of(v: &CanonValue) -> ValueKind {
         Node::Seq(_) => ValueKind::Seq,
         Node::Rec(_) => ValueKind::Rec,
         Node::Fun(_) => ValueKind::Fun,
+    }
+}
+
+/// Whether an untyped model value in `c` may reach a powerset where `c` is tested in a set
+/// listing `samples`. Only such a value is comparable with a set and yet no set, so no sort
+/// tells it from one: every other value meets a powerset only as a set. A powerset always
+/// lists the empty set, so one shows wherever its members are all listed. Where no powerset is
+/// behind the set, no test of such a value fails
+fn meets_powerset(c: &CanonValue, samples: &[&CanonValue], d: Delegates) -> bool {
+    /// The parts of the samples at one position of the candidate
+    fn parts<'v>(
+        samples: &[&'v CanonValue],
+        at: impl Fn(&'v CanonValue) -> Option<&'v CanonValue>,
+    ) -> Vec<&'v CanonValue> {
+        samples.iter().filter_map(|s| at(s)).collect()
+    }
+    if d.powersets == Powersets::None || !holds_untyped_model(c) {
+        return false;
+    }
+    match c.node() {
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) => false,
+        Node::Model(_) => {
+            d.shown != Shown::All || samples.iter().any(|s| matches!(s.node(), Node::Set(_)))
+        }
+        Node::Set(xs) => {
+            let base = set_parts(samples);
+            d.powersets == Powersets::Nested && xs.iter().any(|x| meets_powerset(x, &base, d))
+        }
+        Node::Seq(xs) => xs.iter().enumerate().any(|(i, x)| {
+            let at = parts(samples, |s| match s.node() {
+                Node::Seq(ys) if ys.len() == xs.len() => ys.get(i),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
+            });
+            meets_powerset(x, &at, d)
+        }),
+        Node::Rec(fs) => fs.iter().any(|(name, x)| {
+            let at = parts(samples, |s| match s.node() {
+                Node::Rec(gs) => gs.iter().find(|(n, _)| n == name).map(|(_, y)| y),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Fun(_) => None,
+            });
+            meets_powerset(x, &at, d)
+        }),
+        Node::Fun(kv) => kv.iter().any(|(key, x)| {
+            let at = parts(samples, |s| match s.node() {
+                Node::Fun(gs) => gs.iter().find(|(k, _)| k == key).map(|(_, y)| y),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_) => None,
+            });
+            meets_powerset(x, &at, d)
+        }),
+    }
+}
+
+/// [`meets_powerset`] for some value `c` covers
+fn cover_meets_powerset(c: &Cover, samples: &[&CanonValue], d: Delegates) -> bool {
+    if d.powersets == Powersets::None {
+        return false;
+    }
+    match c {
+        Cover::Exact(vs) => vs.iter().any(|v| meets_powerset(v, samples, d)),
+        Cover::Int(_) => false,
+        Cover::Seq { elem, .. } => elem.as_ref().is_some_and(|e| {
+            let elements: Vec<&CanonValue> = samples
+                .iter()
+                .flat_map(|s| match s.node() {
+                    Node::Seq(ys) => ys.iter(),
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Set(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => [].iter(),
+                })
+                .collect();
+            cover_meets_powerset(e, &elements, d)
+        }),
+        Cover::Set { elem, .. } => {
+            d.powersets == Powersets::Nested
+                && elem
+                    .as_ref()
+                    .is_some_and(|e| cover_meets_powerset(e, &set_parts(samples), d))
+        }
+    }
+}
+
+/// The members of every set among `samples`: the base of a powerset listing them
+fn set_parts<'v>(samples: &[&'v CanonValue]) -> Vec<&'v CanonValue> {
+    samples
+        .iter()
+        .flat_map(|s| match s.node() {
+            Node::Set(ys) => ys.iter(),
+            Node::Bool(_)
+            | Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => [].iter(),
+        })
+        .collect()
+}
+
+fn holds_untyped_model(c: &CanonValue) -> bool {
+    match c.node() {
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) => false,
+        Node::Model(m) => m.model_type().is_none(),
+        Node::Set(xs) | Node::Seq(xs) => xs.iter().any(holds_untyped_model),
+        Node::Rec(fs) => fs.iter().any(|(_, x)| holds_untyped_model(x)),
+        // a key is only compared
+        Node::Fun(kv) => kv.iter().any(|(_, x)| holds_untyped_model(x)),
     }
 }
 
@@ -1912,12 +2040,8 @@ impl<'a> Kit<'a> {
             }
             (Lazy::SeqOf(s), Node::Seq(xs)) => {
                 let mut all = true;
-                let element = Tested::Whole {
-                    set: (**s).clone(),
-                    has_subset: false,
-                };
                 for e in xs {
-                    match self.holds(at, e, &element)? {
+                    match self.holds_whole(at, e, s)? {
                         Some(true) => {}
                         Some(false) => {
                             all = false;
@@ -2185,20 +2309,12 @@ impl<'a> Kit<'a> {
         }
     }
 
-    /// Whether `x` is in `s` as TLC's classes test it, none where TLC stops with its error
-    fn holds(&self, at: &Expr, x: &CanonValue, s: &Tested) -> R<Option<bool>> {
-        match s {
-            Tested::Whole {
-                set: Val::Canon(set),
-                ..
-            } => match set.node() {
-                Node::Set(_) => match ops::mem::<_, OpError>(self.tree, x, set) {
-                    Ok(t) => Ok(Some(t)),
-                    Err(e) => match op_failed(at, e) {
-                        Failed::Fault => Ok(None),
-                        Failed::Halt(h) => Err(h),
-                    },
-                },
+    /// Whether `x` is among the members `set` lists, none where comparing them fails with
+    /// TLC's error
+    fn holds_whole(&self, at: &Expr, x: &CanonValue, set: &Val) -> R<Option<bool>> {
+        match set {
+            Val::Canon(set) => match set.node() {
+                Node::Set(_) => self.tested(at, ops::mem::<_, OpError>(self.tree, x, set)),
                 Node::Bool(_)
                 | Node::Int(_)
                 | Node::Str(_)
@@ -2207,13 +2323,289 @@ impl<'a> Kit<'a> {
                 | Node::Rec(_)
                 | Node::Fun(_) => Ok(None),
             },
-            Tested::Whole {
-                set: Val::Lazy(l), ..
-            } => self.lazy_holds(at, l, x),
-            Tested::Whole {
-                set: Val::Int(_) | Val::Seq { .. } | Val::Set { .. },
-                ..
-            } => gap(at, "a membership test in a set not held exactly"),
+            Val::Lazy(l) => self.lazy_holds(at, l, x),
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
+                gap(at, "a membership test in a set not held exactly")
+            }
+        }
+    }
+
+    /// The sort of a set holding every member a membership test in the set `v`, held as
+    /// `facts` say, compares its candidate with, none where nothing proves one
+    pub fn tested_sort(&self, v: &Val, facts: &SetFacts) -> Option<SortId> {
+        match v {
+            Val::Canon(set) => match set.node() {
+                Node::Set(_) => self.tested_beside(set.sort(), facts),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
+            },
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+        }
+    }
+
+    /// [`Self::tested_sort`] of a set of sort `listed`
+    fn tested_beside(&self, listed: SortId, facts: &SetFacts) -> Option<SortId> {
+        match facts.behind() {
+            Behind::Listed => Some(listed),
+            Behind::Sorted(behind) => self.tree.sorts().join(behind, listed),
+            Behind::Unproven => None,
+        }
+    }
+
+    /// [`Self::tested_sort`] of a set listing `members`
+    pub fn tested_members(&self, members: &[CanonValue], facts: &SetFacts) -> Option<SortId> {
+        let sorts = self.tree.sorts();
+        let listed = sorts.join_all(members.iter().map(CanonValue::sort))?;
+        self.tested_beside(sorts.set(listed), facts)
+    }
+
+    /// The sort covering both of two sets a test compares with
+    pub fn tested_either(&self, a: Option<SortId>, b: Option<SortId>) -> Option<SortId> {
+        self.tree.sorts().join(a?, b?)
+    }
+
+    /// [`Self::tested_sort`] of `SUBSET` of a set tested by `base`
+    pub fn tested_subsets(&self, base: Option<SortId>) -> Option<SortId> {
+        Some(self.tree.sorts().set(base?))
+    }
+
+    /// [`Self::tested_sort`] of the product of `factors`, each tested in its own position.
+    /// It names every factor, whether or not the product is empty
+    pub fn tested_product(&self, factors: &[(&Val, SetFacts)]) -> Option<SortId> {
+        let sorts = self.tree.sorts();
+        let row = factors
+            .iter()
+            .map(|(v, f)| sorts.elem(self.tested_sort(v, f)?))
+            .collect::<Option<Vec<_>>>()?;
+        Some(sorts.set(sorts.tuple(&row)))
+    }
+
+    /// [`Self::tested_sort`] of `[domain -> range]`: TLC compares the candidate's domain with
+    /// the members `domain` lists and tests each of its values in the range. None for a domain
+    /// holding a string, whose functions are records
+    pub fn tested_functions(&self, domain: &Val, range: &Val, held: &SetFacts) -> Option<SortId> {
+        let sorts = self.tree.sorts();
+        let Node::Set(keys) = Self::canonical(domain)?.node() else {
+            return None;
+        };
+        let value = sorts.elem(self.tested_sort(range, held)?)?;
+        let row = vec![value; keys.len()];
+        let counted = keys.iter().zip(1i64..).all(|(k, n)| match k.node() {
+            Node::Int(i) => i64::from(i) == n,
+            Node::Bool(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => false,
+        });
+        let member = match counted {
+            true => sorts.tuple(&row),
+            false if keys.iter().any(|k| matches!(k.node(), Node::Str(_))) => return None,
+            false => sorts.fun(sorts.join_all(keys.iter().map(CanonValue::sort))?, &row),
+        };
+        Some(sorts.set(member))
+    }
+
+    fn canonical(v: &Val) -> Option<&CanonValue> {
+        match v {
+            Val::Canon(c) => Some(c),
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+        }
+    }
+
+    /// Proves that testing `x` in the set `s`, held as `facts` say, answers as comparing it
+    /// with the members `s` lists does. A lazy filter, `\cap`, `\`, product or function set
+    /// compares `x` with members of the sets it was built from, and fails where one it does
+    /// not list is of another kind. A powerset TLC keeps (`SubsetValue.member`) fails for a
+    /// value it cannot enumerate, and tests each member of a set in its base, which fails
+    /// where a comparison of two sets would stop at their sizes
+    pub fn lazily_tested(&self, at: &Expr, x: &Val, s: &Val, facts: &SetFacts) -> R<()> {
+        let Some(d) = facts.delegated_test() else {
+            return Ok(());
+        };
+        let proven = match x {
+            Val::Canon(c) => self.tests_as_listed(c, s, d),
+            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => {
+                self.covers_test_as_listed(at, &Self::cover_of(at, x)?, s, d)
+            }
+            Val::Lazy(_) => false,
+        };
+        Self::delegated_rule(at, proven)
+    }
+
+    /// [`Self::lazily_tested`] of every member of `xs`, as `\subseteq`, `\cap` and `\` test
+    /// them
+    pub fn lazily_walked(&self, at: &Expr, xs: &Val, s: &Val, facts: &SetFacts) -> R<()> {
+        let Some(d) = facts.delegated_test() else {
+            return Ok(());
+        };
+        let proven = match self.set_shape(xs) {
+            Some((_, Some(members))) => self.covers_test_as_listed(at, &members, s, d),
+            Some((_, None)) => true,
+            None => false,
+        };
+        Self::delegated_rule(at, proven)
+    }
+
+    fn delegated_rule(at: &Expr, proven: bool) -> R<()> {
+        match proven {
+            true => Ok(()),
+            false => identity(
+                at,
+                "membership in a lazy set whose member test may differ from a comparison with \
+                 the listed members: it holds a powerset or hides members of the sets it was \
+                 built from",
+            ),
+        }
+    }
+
+    /// Whether TLC tests `c` in `s`, which delegates as `d` says, without an error and with
+    /// the answer its listed members give
+    fn tests_as_listed(&self, c: &CanonValue, s: &Val, d: Delegates) -> bool {
+        let set = match s {
+            Val::Canon(set) => set,
+            Val::Lazy(Lazy::SeqOf(of)) => {
+                return match c.node() {
+                    Node::Seq(xs) => xs.iter().all(|x| self.tests_as_listed(x, of, d)),
+                    // no other value reaches a test of the elements
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Set(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => true,
+                };
+            }
+            Val::Lazy(Lazy::Nat | Lazy::Int | Lazy::Strings) => return true,
+            // an abstract set shows only a cover of its members, which the test itself
+            // compares with, but no powerset
+            Val::Set { .. } => {
+                return d.powersets == Powersets::None && self.beside_hidden(c.sort(), None, d);
+            }
+            // a value that is no set tests nothing
+            Val::Int(_) | Val::Seq { .. } => return true,
+        };
+        let Node::Set(members) = set.node() else {
+            return true;
+        };
+        let sorts = self.tree.sorts();
+        let Some(listed) = sorts.elem(self.tree.sort(set)) else {
+            return false;
+        };
+        sorts.compatible(c.sort(), listed)
+            && self.beside_hidden(c.sort(), Some(listed), d)
+            && !meets_powerset(c, &members.iter().collect::<Vec<_>>(), d)
+    }
+
+    /// Whether a candidate of sort `c` is comparable with every member a test delegating as
+    /// `d` says meets beside the listed ones, whose sort is `listed` where they are known
+    fn beside_hidden(&self, c: SortId, listed: Option<SortId>, d: Delegates) -> bool {
+        let sorts = self.tree.sorts();
+        let behind = match d.behind {
+            Behind::Listed | Behind::Unproven => false,
+            Behind::Sorted(set) => sorts.elem(set).is_some_and(|e| sorts.compatible(c, e)),
+        };
+        match d.shown {
+            Shown::All => true,
+            // the set behind the survivors joins their sort, so a candidate whose sort they
+            // already have is comparable with the members it does not show too
+            Shown::Survivors => behind || listed.is_some_and(|l| sorts.join(c, l) == Some(l)),
+            Shown::Hidden => behind,
+        }
+    }
+
+    /// Whether every value `c` covers is comparable with every value of sort `s`
+    fn cover_compatible(&self, c: &Cover, s: SortId) -> bool {
+        let sorts = self.tree.sorts();
+        match c {
+            Cover::Exact(vs) => vs.iter().all(|v| sorts.compatible(v.sort(), s)),
+            Cover::Int(_) => sorts.compatible(SortId::INT, s),
+            Cover::Set { elem, .. } => {
+                s == SortId::NEVER
+                    || sorts
+                        .elem(s)
+                        .is_some_and(|e| elem.as_ref().is_none_or(|c| self.cover_compatible(c, e)))
+            }
+            Cover::Seq { elem, .. } => match sorts.get(s) {
+                Sort::Never => true,
+                Sort::Fcn(fs) => match fs.class {
+                    FcnClass::Empty => true,
+                    // a position is compared only with one of a tuple as long
+                    FcnClass::Tuples(rows) => elem.as_ref().is_none_or(|c| {
+                        rows.iter().all(|(n, row)| {
+                            (0..*n as usize).all(|i| self.cover_compatible(c, row.at(i)))
+                        })
+                    }),
+                    FcnClass::Records(_) | FcnClass::Funs(_) => false,
+                },
+                Sort::Bool | Sort::Int | Sort::Str | Sort::Model(_) | Sort::Set(_) => false,
+            },
+        }
+    }
+
+    /// [`Self::tests_as_listed`] for every value `c` covers
+    fn covers_test_as_listed(&self, at: &Expr, c: &Cover, s: &Val, d: Delegates) -> bool {
+        if let Cover::Exact(vs) = c {
+            return vs.iter().all(|v| self.tests_as_listed(v, s, d));
+        }
+        match s {
+            Val::Canon(set) => match set.node() {
+                Node::Set(members) => {
+                    self.cover_beside_hidden(c, d)
+                        && members
+                            .iter()
+                            .all(|m| self.comparable_with(at, c, m).is_ok())
+                        && !cover_meets_powerset(c, &members.iter().collect::<Vec<_>>(), d)
+                }
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => true,
+            },
+            Val::Lazy(Lazy::SeqOf(of)) => match c {
+                Cover::Seq { elem: Some(e), .. } => self.covers_test_as_listed(at, e, of, d),
+                Cover::Seq { elem: None, .. }
+                | Cover::Exact(_)
+                | Cover::Int(_)
+                | Cover::Set { .. } => true,
+            },
+            Val::Lazy(Lazy::Nat | Lazy::Int | Lazy::Strings) => true,
+            Val::Set { .. } => d.powersets == Powersets::None && self.cover_beside_hidden(c, d),
+            Val::Int(_) | Val::Seq { .. } => true,
+        }
+    }
+
+    /// [`Self::beside_hidden`] for every value `c` covers
+    fn cover_beside_hidden(&self, c: &Cover, d: Delegates) -> bool {
+        match (d.shown, d.behind) {
+            (Shown::All, _) => true,
+            (Shown::Survivors | Shown::Hidden, Behind::Sorted(set)) => self
+                .tree
+                .sorts()
+                .elem(set)
+                .is_some_and(|e| self.cover_compatible(c, e)),
+            (Shown::Survivors | Shown::Hidden, Behind::Listed | Behind::Unproven) => false,
+        }
+    }
+
+    /// Whether `x` is in `s` as TLC's classes test it, none where TLC stops with its error
+    fn holds(&self, at: &Expr, x: &CanonValue, s: &Tested) -> R<Option<bool>> {
+        match s {
+            Tested::Whole { set, facts } => {
+                self.lazily_tested(at, &Val::Canon(x.clone()), set, facts)?;
+                self.holds_whole(at, x, set)
+            }
             Tested::Records(product) => {
                 // TLC converts a function or tuple to a record before it walks the fields
                 let Node::Rec(fields) = x.node() else {

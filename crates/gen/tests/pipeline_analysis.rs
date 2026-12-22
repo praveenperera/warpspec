@@ -2855,3 +2855,429 @@ Next == x' = FoldFunctionOnSet(Step, 0, <<1, 2>>, {1, 3})
         assert!(matches!(**end, Action::Raise(_)));
     });
 }
+
+#[test]
+fn stored_powerset_tests_require_the_original_membership_rule() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    let power = "SUBSET {1}";
+    let union = r"(SUBSET {1}) \cup {{2}}";
+    let filter = r"{s \in SUBSET {1} : s # {}}";
+    let member = r"m \notin y";
+    for (set, view, test) in [
+        (power, "x", member),
+        (power, "<<x,y>>", member),
+        (power, "", member),
+        (union, "x", member),
+        (union, "", member),
+        (power, "", r#"{"a", 2} \notin y"#),
+        (power, "x", r"~({m} \subseteq y)"),
+        (power, "x", r"{m} \cap y = {}"),
+        (power, "x", r"{m} \ y = {m}"),
+        (power, "x", r"[i \in y |-> TRUE][m]"),
+        (power, "x", r"{m} \notin SUBSET y"),
+        (filter, "x", member),
+        ("{{}, {1}}", "x", member),
+        (filter, "<<x,y>>", member),
+    ] {
+        let projection = if view.is_empty() { "x" } else { view };
+        let tla = module(
+            "StoredSet",
+            &format!(
+                r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ y' = y
+Inv == IF x = 0 THEN TRUE ELSE {test}
+V == {projection}"
+            ),
+        );
+        let mut cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n"
+            .to_owned();
+        if !view.is_empty() {
+            cfg.push_str("VIEW V\n");
+        }
+        with_input(&tla, &cfg, |input| {
+            let result = pipeline::compile(input, probe());
+            if set == "{{}, {1}}" {
+                result.unwrap();
+            } else {
+                let err = result.expect_err("expected a membership decline");
+                assert!(
+                    matches!(&err, LowerError::Declined(DeclineReason::IdentitySensitive { op: Some(id), .. }) if *id == op(input, "Inv")),
+                    "{set}, {view}, {test}: {err:?}"
+                );
+            }
+        });
+    }
+}
+
+/// How each candidate meets a powerset TLC keeps lazily, beside whether the compiled test of
+/// the listed members is proven to answer as TLC's rule does
+#[test]
+fn a_powerset_test_compiles_where_its_candidate_is_proven() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    let filter = r"{Q \in SUBSET {1, 2} : Q = {}}";
+    let pairs = r"{1, 2} \X SUBSET {1, 2}";
+    let nested = "SUBSET (SUBSET {1})";
+    let cases = [
+        // a set's members are only tested in the base, where an untyped model value is absent
+        ("SUBSET {1}", r"{m} \notin y", true),
+        ("SUBSET {1}", r"{1} \in y", true),
+        ("SUBSET {1}", r"{} \in y", true),
+        ("SUBSET {1}", r"<<1>> \notin y", false),
+        ("SUBSET {1}", r#"{"a"} \notin y"#, false),
+        ("SUBSET {1}", r"[i \in y |-> TRUE][{1}]", true),
+        ("SUBSET {1}", r"{{1}} \subseteq y", true),
+        ("SUBSET {1}", r"Cardinality({{1}, {2}} \cap y) = 1", true),
+        ("SUBSET {m, 1}", r"{m} \in y", true),
+        // a base that is a powerset fails for a member that is no set
+        ("SUBSET {{1}, {2}}", r"{m} \notin y", true),
+        (nested, r"{m} \notin y", false),
+        (nested, r"{{m}} \notin y", true),
+        (nested, r"{{1}} \in y", true),
+        // each component is tested in its own factor
+        (pairs, r"<<1, {1}>> \in y", true),
+        (pairs, r"<<m, {1}>> \notin y", true),
+        (pairs, r"<<1, m>> \notin y", false),
+        (pairs, r#"<<1, {"a", 2}>> \notin y"#, false),
+        ("[{1} -> SUBSET {1}]", r"<<{1}>> \in y", true),
+        ("[{1} -> SUBSET {1}]", r"<<m>> \notin y", false),
+        // a filter shows only the members it kept
+        (filter, r"{} \in y", true),
+        (filter, r"{m} \notin y", true),
+        (filter, r#"{"a"} \notin y"#, false),
+        (r"{Q \in SUBSET {1, 2} : Q # {}}", r"{1} \in y", true),
+        (r"{Q \in SUBSET {1, 2} : Q # {}}", r"m \notin y", false),
+        (
+            r#"{Q \in SUBSET {m, "a"} : Q = {m}}"#,
+            r"{1} \notin y",
+            false,
+        ),
+        (
+            r"{Q \in SUBSET {{}, {1}} : Q = {{}}}",
+            r#"{{"a"}} \notin y"#,
+            false,
+        ),
+        // a set that lists nothing still tests its candidate in its parts
+        (r"(SUBSET {1}) \X {}", r"<<m, 1>> \notin y", false),
+        (
+            r"({1} \X SUBSET {1}) \cup ((SUBSET {1}) \X {})",
+            r"<<m, {1}>> \notin y",
+            false,
+        ),
+        (
+            r#"{Q \in SUBSET {"a"} : Q = {}} \cup SUBSET {1}"#,
+            r"{1} \in y",
+            false,
+        ),
+        (r"UNION {SUBSET {1}, {{2}}}", r"{1} \in y", true),
+        (r"UNION {SUBSET {1}, {{2}}}", r"m \notin y", false),
+        // what a member holds is no powerset
+        (
+            pairs,
+            r"\A p \in y : (p[1] \in p[2]) = ({p[1]} \subseteq p[2])",
+            true,
+        ),
+        ("SUBSET {1, 2}", r"\A s \in y : m \notin s", true),
+        ("{SUBSET {1}}", r"\A s \in y : m \notin s", false),
+        ("[a |-> SUBSET {1}]", r"m \notin y.a", false),
+        ("[a |-> SUBSET {1}]", r"{1} \in y.a", true),
+    ];
+    for (set, test, compiles) in cases {
+        let tla = module(
+            "Candidate",
+            &format!(
+                r"EXTENDS Integers, FiniteSets
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ y' = y
+Inv == IF x = 0 THEN TRUE ELSE {test}
+V == x"
+            ),
+        );
+        let cfg =
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\nVIEW V\n";
+        with_input(&tla, cfg, |input| {
+            match (pipeline::compile(input, probe()), compiles) {
+                (Ok(_), true) => {}
+                (
+                    Err(LowerError::Declined(DeclineReason::IdentitySensitive {
+                        op: Some(id),
+                        ..
+                    })),
+                    false,
+                ) if id == op(input, "Inv") => {}
+                (got, _) => panic!("{set}, {test}: {:?}", got.err()),
+            }
+        });
+    }
+}
+
+#[test]
+fn an_initial_constraint_tests_the_filter_before_the_view_lists_it() {
+    let tla = module(
+        "FilterConstraint",
+        r"CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {s \in SUBSET {1} : s # {}}
+Next == UNCHANGED <<x,y>>
+Keep == m \notin y
+V == <<x,y>>",
+    );
+    with_input(
+        &tla,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nVIEW V\nCONSTANT m = m\n",
+        |input| {
+            assert!(
+                matches!(analyze(input, probe()), Err(DeclineReason::IdentitySensitive { op: Some(id), .. }) if id == op(input, "Keep"))
+            );
+        },
+    );
+}
+
+/// How the compiled test of a set hiding members of the sets behind it is proven: by the sort
+/// those members share, or by survivors that already have the candidate's
+#[test]
+fn a_test_of_hidden_members_compiles_where_its_candidate_is_proven() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    let kept_model = r#"{p \in {m, "a"} \X {1} : p[1] = m}"#;
+    let no_edges = r"{e \in {1, 2} \X {1, 2} : FALSE}";
+    let same = "y' = y";
+    let cases = [
+        (kept_model, same, r"<<m, 1>> \in y", true),
+        (kept_model, same, r"<<1, 1>> \notin y", false),
+        (no_edges, same, r"<<1, 2>> \notin y", true),
+        (no_edges, same, r"<<m, 2>> \notin y", true),
+        (no_edges, same, r"<<1, 2, 3>> \notin y", true),
+        (no_edges, same, r#"<<"a", 2>> \notin y"#, false),
+        (no_edges, same, r"{<<1, 2>>} \cap y = {}", true),
+        (no_edges, same, r#"{<<1, "a">>} \cap y = {}"#, false),
+        // the sort passes through each operator built on the hiding set
+        (
+            r"{e \in {d \in {1, 2} \X {1, 2} : FALSE} : TRUE}",
+            same,
+            r#"<<"a", 2>> \notin y"#,
+            false,
+        ),
+        (
+            r"{e \in {1, 2} \X {1, 2} : FALSE} \cup ({1} \X {2})",
+            same,
+            r"<<1, 2>> \in y",
+            true,
+        ),
+        (
+            r"SUBSET {e \in {1, 2} \X {1, 2} : FALSE}",
+            same,
+            r"{<<1, 2>>} \notin y",
+            true,
+        ),
+        (
+            r"SUBSET {e \in {1, 2} \X {1, 2} : FALSE}",
+            same,
+            r#"{<<"a", 2>>} \notin y"#,
+            false,
+        ),
+        // each factor of an empty product keeps its own sort
+        ("{}", same, r"<<1, 2>> \notin y \X y", true),
+        // a product written at the test is tested factor by factor, so its error compiles, and
+        // one behind a definition is a value that lists nothing
+        ("{}", same, r#"<<"a", 1>> \notin {1} \X y"#, true),
+        (
+            "{}",
+            same,
+            r#"LET S == {1} \X y IN <<"a", 1>> \notin S"#,
+            false,
+        ),
+        (
+            r"[{2, 3} -> {}]",
+            same,
+            r"[i \in {2, 3} |-> 1] \notin y",
+            true,
+        ),
+        (r"[{1, 2} -> {}]", same, r"<<1, 2>> \notin y", true),
+        (
+            r"{f \in [{2, 3} -> {1}] : FALSE}",
+            same,
+            r#"[i \in {2, 3} |-> "a"] \notin y"#,
+            false,
+        ),
+        // an enumeration lists all it compares with, and a set taken out of one may not
+        (
+            r"{{e \in {1, 2} \X {1, 2} : FALSE}}",
+            same,
+            r"{} \in y",
+            true,
+        ),
+        (
+            r"{{e \in {1, 2} \X {1, 2} : FALSE}}",
+            same,
+            r#"\A s \in y : <<"a", 1>> \notin s"#,
+            false,
+        ),
+        (
+            r"{{{e \in {1, 2} \X {1, 2} : FALSE}}}",
+            same,
+            r#"\A t \in y : \A s \in t : <<"a", 1>> \notin s"#,
+            false,
+        ),
+        (
+            r"<<<<{e \in {1, 2} \X {1, 2} : FALSE}>>>>",
+            same,
+            r#"<<"a", 1>> \notin y[1][1]"#,
+            false,
+        ),
+        // two assignments hiding members of different sorts prove neither
+        (
+            r"{e \in {1} \X {1} : FALSE}",
+            r#"y' = {e \in {"a"} \X {1} : FALSE}"#,
+            r"<<1, 1>> \notin y",
+            false,
+        ),
+    ];
+    for (set, next, test, compiles) in cases {
+        let tla = module(
+            "Hidden",
+            &format!(
+                r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ {next}
+Inv == IF x = 0 THEN TRUE ELSE {test}
+V == x"
+            ),
+        );
+        let cfg =
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\nVIEW V\n";
+        with_input(&tla, cfg, |input| {
+            match (pipeline::compile(input, probe()), compiles) {
+                (Ok(_), true) => {}
+                (
+                    Err(LowerError::Declined(DeclineReason::IdentitySensitive {
+                        op: Some(id),
+                        ..
+                    })),
+                    false,
+                ) if id == op(input, "Inv") => {}
+                (got, _) => panic!("{set}, {next}, {test}: {:?}", got.err()),
+            }
+        });
+    }
+}
+
+/// A sequence variable with too many values to hold one by one is proven by the sort of its
+/// elements at each position of the tuples behind the filter
+#[test]
+fn a_sequence_known_by_its_elements_is_tested_beside_hidden_tuples() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    for (first, compiles) in [("{1, 2}", true), (r#"{"a"}"#, false)] {
+        let tla = module(
+            "HiddenTuples",
+            &format!(
+                r"EXTENDS Integers, Sequences
+VARIABLES s, y
+Init == s = <<>> /\ y = {{t \in {first} \X {{1, 2}} : FALSE}}
+Next == \E n \in 1..5 : Len(s) < 6 /\ s' = Append(s, n) /\ y' = y
+Inv == s \notin y
+V == s"
+            ),
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nVIEW V\n";
+        with_input(&tla, cfg, |input| {
+            match (pipeline::compile(input, probe()), compiles) {
+                (Ok(_), true) => {}
+                (
+                    Err(LowerError::Declined(DeclineReason::IdentitySensitive {
+                        op: Some(id),
+                        ..
+                    })),
+                    false,
+                ) if id == op(input, "Inv") => {}
+                (got, _) => panic!("{first}: {:?}", got.err()),
+            }
+        });
+    }
+}
+
+/// With no VIEW a variable is read through what every step hid in it, joined: a candidate is
+/// proven against the join of their sorts, whichever step comes first, and two sorts with no
+/// join prove nothing
+#[test]
+fn hidden_members_of_joinable_sorts_prove_a_candidate_together() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    let ints = r"{1} \X {1}";
+    let pair = r"<<1, 1>> \notin y";
+    let string = r#"<<"a", 1>> \notin y"#;
+    let cases = [
+        (r"{1} \X {}", ints, pair, true),
+        (r"{1} \X {m}", ints, pair, true),
+        (r"{1} \X {1} \X {1}", ints, pair, true),
+        (r"{} \X {1}", r"{1} \X {}", pair, true),
+        // the join keeps what each side constrains
+        (r"{1} \X {}", ints, string, false),
+        (r"{1} \X {m}", ints, string, false),
+        (r"{1} \X {1} \X {1}", ints, string, false),
+        (r"{} \X {1}", r"{1} \X {}", string, false),
+        (r#"{"a"} \X {1}"#, ints, pair, false),
+        (r#"{"a"} \X {1}"#, ints, string, false),
+    ];
+    for (a, b, test, compiles) in cases {
+        for (first, second) in [(a, b), (b, a)] {
+            let tla = module(
+                "Joined",
+                &format!(
+                    r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {{p \in {first} : FALSE}}
+Next == x = 0 /\ x' = 1 /\ y' = {{p \in {second} : FALSE}}
+Inv == {test}"
+                ),
+            );
+            let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+            with_input(&tla, cfg, |input| {
+                match (pipeline::compile(input, probe()), compiles) {
+                    (Ok(_), true) => {}
+                    (
+                        Err(LowerError::Declined(DeclineReason::IdentitySensitive {
+                            op: Some(id),
+                            ..
+                        })),
+                        false,
+                    ) if id == op(input, "Inv") => {}
+                    (got, _) => panic!("{first}, {second}, {test}: {:?}", got.err()),
+                }
+            });
+        }
+    }
+}
+
+/// Each step hides members built from what the last one hid, a sort that nests deeper on every
+/// walk: the solve gives up on the sort, not on the spec
+#[test]
+fn a_hidden_sort_that_keeps_growing_settles() {
+    for next in [r"{p \in y \X y : FALSE}", r"{s \in SUBSET y : FALSE}"] {
+        let tla = module(
+            "Growing",
+            &format!(
+                r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = {{}}
+Next == x' = 1 - x /\ y' = {next}
+Inv == x \in {{0, 1}}"
+            ),
+        );
+        with_input(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", |input| {
+            let (a, plan) = compile(input, &probe());
+            assert_eq!(op_facts(input, &a, "Next").0, Some(ExprClass::ValuePure));
+            assert_eq!(var(&plan, "x").bounds, closed(0, 1), "{next}");
+        });
+    }
+}

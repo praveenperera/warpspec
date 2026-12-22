@@ -133,9 +133,15 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
         layout.solved().generated(),
     );
     let init = s.init(search.init)?;
-    let next = s.next(search)?;
+    // with no possible projected key, Init can only prune every row or stop
+    let can_expand = input.plan.view.is_none() || plan.view.is_some();
+    let next = s.next(search, can_expand)?;
     let invariants = s.invariants(search)?;
-    let view = s.view()?;
+    let view = if !can_expand && super::core_ir::all_pruned(&init)? {
+        None
+    } else {
+        s.view()?
+    };
     let init_reads = s.init_reads;
     let program = s.b.finish(CoreParts {
         vars,
@@ -398,7 +404,11 @@ impl<'a> Spec<'a> {
         r
     }
 
-    fn next(&mut self, search: &SearchPlan<'a>) -> Result<Vec<Slot>, DeclineReason> {
+    fn next(
+        &mut self,
+        search: &SearchPlan<'a>,
+        can_expand: bool,
+    ) -> Result<Vec<Slot>, DeclineReason> {
         self.phase = EffectPhase::Successor;
         let mut slots = Vec::with_capacity(search.actions.len());
         for action in &search.actions {
@@ -419,7 +429,11 @@ impl<'a> Spec<'a> {
                 name: a.name.clone(),
                 args: a.args.clone(),
                 scope: a.scope.clone(),
-                body: self.action_root(a.expr, &env, st)?,
+                body: if can_expand {
+                    self.action_root(a.expr, &env, st)?
+                } else {
+                    Action::Disabled
+                },
             });
         }
         Ok(slots)
@@ -457,7 +471,14 @@ impl<'a> Spec<'a> {
             mode: Mode::State,
             primed: vec![None; self.vars()],
         };
-        self.block(|s| s.value(e, &None, &st)).map(Some)
+        let block = self.block(|s| s.value(e, &None, &st))?;
+        if super::core_ir::block_needs_runtime(&block) {
+            return Err(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "a VIEW key cannot use the checker's runtime".into(),
+            });
+        }
+        Ok(Some(block))
     }
 
     /// Runs `f` in a scope of its own, giving the block of what it wrote and how it ended

@@ -142,6 +142,8 @@ pub struct SlotShape {
     pub family: bool,
     /// Whether the model defines `fault` to tell failed build checks apart
     pub has_fault: bool,
+    /// The fault walk rebuilds the concrete row for a failed projection
+    pub view: bool,
     /// Whether the walk checks pruned successors (`pruned`)
     pub pruned: bool,
     /// The slots of a model that calls the checker's runtime, which builds every slot in order
@@ -297,6 +299,7 @@ impl SlotShape {
             famw,
             family,
             has_fault: m.func("fault").is_some(),
+            view: m.meta.view,
             pruned,
             every,
         })
@@ -633,12 +636,31 @@ impl W<'_> {
             ExprKind::Index(Box::new(self.get(l.t)), Box::new(u64_(0))),
             u64t,
         );
-        // a failed check names its fault and the site it left in the successor's first word
-        let failed = vec![
+        // save the site before the fault walk restores the concrete successor it replaced
+        let mut failed = vec![
             self.assign(l.o, outcome(TracedBuild::Failed)),
-            self.assign(l.code, fault),
             self.assign(l.site, first),
         ];
+        let fault = if self.shape.view && self.shape.has_fault {
+            failed.push(self.assign(l.t, self.get(l.s)));
+            let mut args = vec![
+                Arg::Place(place(l.s)),
+                Arg::Place(place(l.t)),
+                Arg::Value(self.get(l.k)),
+            ];
+            if self.shape.family {
+                let cursor = self.local("failed_cursor", u64_array(self.shape.famw));
+                failed.push(Stmt::Let {
+                    local: cursor,
+                    init: self.get(l.from),
+                });
+                args.push(Arg::Place(place(cursor)));
+            }
+            self.call("fault", args, u32t.clone())
+        } else {
+            fault
+        };
+        failed.push(self.assign(l.code, fault));
         // a count past MULT_MAX on a build no check of which failed is one copy at FORK_SITE
         let fork = vec![
             self.assign(l.o, outcome(TracedBuild::Fork)),

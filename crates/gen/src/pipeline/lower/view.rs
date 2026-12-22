@@ -1,0 +1,238 @@
+//! Structural keys for VIEW, independent of state offsets, field widths and padding
+//!
+//! The low word follows the interpreter's settled Value::hash64 and list::hash_part_hashes.
+//! The second word still mixes the canonical packed projection independently. Neither word
+//! replaces the concrete row passed to the search
+
+use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal as V, TypedVal};
+use warpspec_lir::ir::Int;
+use warpspec_value::canon::{CanonValue, Node};
+
+use super::mix;
+use super::rep::{Rep, index};
+use super::stop::{LR, bug, carry};
+use super::walk::{Lowering, u64v};
+
+const BOOL: u64 = 0x9e37_79b9_7f4a_7c15;
+const INT: u64 = 0x6a09_e667_f3bc_c908;
+const STR: u64 = 0xbb67_ae85_84ca_a73b;
+const MODEL: u64 = 0x3c6e_f372_fe94_f82b;
+const SET: u64 = 0xa54f_f53a_5f1d_36f1;
+const SEQ: u64 = 0x510e_527f_ade6_82d1;
+const FUN: u64 = 0x1f83_d9ab_fb41_bd6b;
+const LIST: u64 = 0x243f_6a88_85a3_08d3;
+
+pub(super) const STEPS: [(u32, u64); 2] =
+    [(30, 0xbf58_476d_1ce4_e5b9), (27, 0x94d0_49bb_1331_11eb)];
+
+fn add(b: &mut BlockBuilder<'_, '_>, h: &StagedLocal, v: V) -> BuildResult<()> {
+    mix(b, h, v, &STEPS, 31)
+}
+
+fn start(b: &mut BlockBuilder<'_, '_>, tag: u64, v: V) -> BuildResult<StagedLocal> {
+    let h = b.let_val("hash", u64v(tag))?;
+    add(b, &h, v)?;
+    Ok(h)
+}
+
+fn pair(b: &mut BlockBuilder<'_, '_>, key: V, value: V) -> BuildResult<V> {
+    let h = b.let_val("pair", key)?;
+    let rotated = value
+        .clone()
+        .shift_left(V::u32(32))?
+        .bit_or(value.shift_right(V::u32(32))?)?;
+    add(b, &h, rotated)?;
+    Ok(h.get())
+}
+
+fn nonzero(x: V) -> BuildResult<V> {
+    V::select(x.clone().eq(u64v(0))?, u64v(1), x)
+}
+
+fn finish(b: &mut BlockBuilder<'_, '_>, tag: u64, list: StagedLocal) -> BuildResult<V> {
+    Ok(start(b, tag, nonzero(list.get())?)?.get())
+}
+
+fn scalar(b: &mut BlockBuilder<'_, '_>, c: &CanonValue) -> LR<V> {
+    let (tag, bits) = match c.node() {
+        Node::Bool(v) => (BOOL, u64::from(v)),
+        Node::Int(i) => (INT, i64::from(i) as u64),
+        Node::Str(n) => (STR, u64::from(n.rank())),
+        Node::Model(n) => (MODEL, u64::from(n.rank())),
+        _ => return bug("a compound value in a scalar universe"),
+    };
+    Ok(start(b, tag, u64v(bits))?.get())
+}
+
+impl Lowering<'_> {
+    /// Hash exactly the active parts of a checked projection, in TLC order
+    pub(super) fn view_hash(&self, b: &mut BlockBuilder<'_, '_>, x: V, rep: &Rep) -> LR<V> {
+        let x = b.share("projected", x)?;
+        match rep {
+            Rep::Bool => Ok(start(b, BOOL, V::select(x, u64v(1), u64v(0))?)?.get()),
+            Rep::Int => Ok(start(b, INT, x.cast(Int::U64)?)?.get()),
+            Rep::Atom(k) => {
+                let hashes = self
+                    .u
+                    .values(*k)
+                    .iter()
+                    .map(|v| scalar(b, v))
+                    .collect::<LR<Vec<_>>>()?;
+                let table = V::array(warpspec_lir::ir::Ty::Int(Int::U64), hashes)?;
+                Ok(table.index(x.cast(Int::U64)?)?)
+            }
+            Rep::Members(elem, _) | Rep::Seq(elem, _) => {
+                let n = x.clone().field(0)?;
+                let h = start(b, LIST, n.clone())?;
+                carry(|held| {
+                    b.for_range_val("member", u64v(0), n, |b, i| {
+                        let child = held.hold(self.view_hash(b, x.field(1)?.index(i)?, elem))?;
+                        add(b, &h, child)
+                    })
+                })?;
+                let tag = if matches!(rep, Rep::Seq(..)) {
+                    SEQ
+                } else {
+                    SET
+                };
+                Ok(finish(b, tag, h)?)
+            }
+            Rep::Tuple(parts) => {
+                let h = start(b, LIST, u64v(parts.len() as u64))?;
+                for (i, r) in parts.iter().enumerate() {
+                    let child = self.view_hash(b, x.clone().field(index(i)?)?, r)?;
+                    add(b, &h, child)?;
+                }
+                Ok(finish(b, SEQ, h)?)
+            }
+            Rep::Record(fields) => {
+                let h = start(b, LIST, u64v(fields.len() as u64))?;
+                for i in self.record_order(fields)? {
+                    let (name, r) = &fields[i];
+                    let Some(name) = self.tree.names().get(name) else {
+                        return bug("unranked VIEW field");
+                    };
+                    let key = start(b, STR, u64v(u64::from(name.rank())))?.get();
+                    let child = self.view_hash(b, x.clone().field(index(i)?)?, r)?;
+                    let entry = pair(b, key, child)?;
+                    add(b, &h, entry)?;
+                }
+                Ok(finish(b, FUN, h)?)
+            }
+            Rep::Set(k) | Rep::Fun(k, _) => {
+                let (tag, mask) = match rep {
+                    Rep::Fun(..) => (FUN, x.clone().field(0)?),
+                    _ => (SET, x.clone()),
+                };
+                let n = TypedVal::<u64>::from_val(mask.clone())?
+                    .count_ones()
+                    .cast::<u64>()
+                    .into_val();
+                let h = start(b, LIST, n)?;
+                for (i, key) in self.u.values(*k).iter().enumerate() {
+                    let member = mask.clone().bit_and(u64v(1 << i))?.ne(u64v(0))?;
+                    carry(|held| {
+                        b.if_then(member, |b| {
+                            let key = held.hold(scalar(b, key))?;
+                            let item = if let Rep::Fun(_, r) = rep {
+                                let value = x.clone().field(1)?.index(u64v(i as u64))?;
+                                let value = held.hold(self.view_hash(b, value, r))?;
+                                pair(b, key, value)?
+                            } else {
+                                key
+                            };
+                            add(b, &h, item)
+                        })
+                    })?;
+                }
+                Ok(finish(b, tag, h)?)
+            }
+            Rep::Variants(rows) => {
+                let h = b.let_val("variant", u64v(0))?;
+                for (i, row) in rows.iter().enumerate() {
+                    let here = x.clone().field(0)?.eq(V::u32(index(i)?))?;
+                    carry(|held| {
+                        b.if_then(here, |b| {
+                            let v =
+                                held.hold(self.view_hash(b, x.clone().field(index(i + 1)?)?, row))?;
+                            b.assign_local(&h, v)
+                        })
+                    })?;
+                }
+                Ok(h.get())
+            }
+            Rep::Handle => self.no("a VIEW handle without a proven structural key"),
+        }
+    }
+}
+
+/// Hash a proven arena value by content. The id is only a selector into the seeded
+/// alternatives: it has no meaning outside the arena that constructed it
+fn constant(b: &mut BlockBuilder<'_, '_>, v: &CanonValue) -> LR<V> {
+    match v.node() {
+        Node::Set(xs) | Node::Seq(xs) => {
+            let tag = if matches!(v.node(), Node::Set(_)) {
+                SET
+            } else {
+                SEQ
+            };
+            let h = start(b, LIST, u64v(xs.len() as u64))?;
+            for x in xs {
+                let part = constant(b, x)?;
+                add(b, &h, part)?;
+            }
+            Ok(finish(b, tag, h)?)
+        }
+        Node::Rec(fs) => {
+            let h = start(b, LIST, u64v(fs.len() as u64))?;
+            for (name, value) in fs {
+                let key = start(b, STR, u64v(u64::from(name.rank())))?.get();
+                let value = constant(b, value)?;
+                let entry = pair(b, key, value)?;
+                add(b, &h, entry)?;
+            }
+            Ok(finish(b, FUN, h)?)
+        }
+        Node::Fun(graph) => {
+            let h = start(b, LIST, u64v(graph.len() as u64))?;
+            for (key, value) in graph {
+                let key = constant(b, key)?;
+                let value = constant(b, value)?;
+                let entry = pair(b, key, value)?;
+                add(b, &h, entry)?;
+            }
+            Ok(finish(b, FUN, h)?)
+        }
+        _ => scalar(b, v),
+    }
+}
+
+impl super::walk::ViewShape<'_> {
+    /// Select by canonical identity, not TLC's partial equality across different sorts
+    pub(super) fn match_value(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: &V,
+        u: &super::rep::Universes,
+        values: &[CanonValue],
+        hash: Option<&StagedLocal>,
+    ) -> LR<V> {
+        let found = b.let_val("known", V::bool(false))?;
+        for value in values {
+            let Some(key) = self.rep.konst(value, u)? else {
+                return Err(super::unsupported("an unrepresentable interned VIEW value").into());
+            };
+            let same = super::state::eq(b, &self.rep, x, &key, u)?;
+            carry(|held| {
+                b.if_then(same, |b| {
+                    if let Some(out) = hash {
+                        let h = held.hold(constant(b, value))?;
+                        b.assign_local(out, h)?;
+                    }
+                    b.assign_local(&found, V::bool(true))
+                })
+            })?;
+        }
+        Ok(found.get())
+    }
+}

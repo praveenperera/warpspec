@@ -204,6 +204,7 @@ impl JitRun {
     fn extras(&self) -> Extras {
         let live = self.model.live.as_ref();
         Extras {
+            unkeyed_init: self.model.unkeyed_init.clone(),
             init_error: self.tables.view_init_error,
             inv_one_code: self.tables.inv_one_code,
             dense_key_bits: self.tables.dense_key_bits,
@@ -226,6 +227,7 @@ struct JitModel {
     init: Vec<u64>,
     /// Where Init's evaluation stops after its states, as the module records it
     init_stop: Option<InitStop>,
+    unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     hosts: Hosts,
     /// The decoders of the states CONSTRAINT or ACTION_CONSTRAINT prunes, or why there are none
     pruned: Result<Decoder, String>,
@@ -279,6 +281,7 @@ impl JitModel {
             layout,
             init: meta.init.clone(),
             init_stop: m.meta.init_stop.clone(),
+            unkeyed_init: m.meta.unkeyed_init.clone(),
             hosts,
             pruned: Decoder::new(m.module()),
         })

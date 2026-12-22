@@ -379,6 +379,47 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
             "initial state counts disagree with their positions".into()
         ));
     }
+    if !m.meta.unkeyed_init.is_empty() {
+        use warpspec_abi::wire::claim::UnkeyedInit;
+        let mut places = m
+            .meta
+            .init_at
+            .iter()
+            .take(kept)
+            .copied()
+            .map(u64::from)
+            .collect::<Vec<_>>();
+        if places.is_empty() {
+            places.extend(0..kept as u64);
+        }
+        let mut stopped = false;
+        for row in &m.meta.unkeyed_init {
+            let (at, state) = match row {
+                UnkeyedInit::Pruned { at, state } => (u64::from(*at), state),
+                UnkeyedInit::View { at, state, fault } => {
+                    if u64::from(*at) + 1 != m.meta.init_generated
+                        || fault.site != 0
+                        || fault.raised == warpspec_abi::RaisedKind::Unknown
+                    {
+                        return Err(err("invalid initial VIEW fault".into()));
+                    }
+                    stopped = true;
+                    (u64::from(*at), state)
+                }
+            };
+            if state.len() as u64 != shape.words || at >= m.meta.init_generated {
+                return Err(err("invalid unkeyed initial state".into()));
+            }
+            places.push(at);
+        }
+        places.sort_unstable();
+        if !m.meta.view
+            || stopped != m.meta.view_init_error()
+            || places.into_iter().ne(0..m.meta.init_generated)
+        {
+            return Err(err("incomplete VIEW initial states".into()));
+        }
+    }
     if !m.meta.init_pruned.is_empty() {
         let positions = (!m.meta.init_at.is_empty()).then_some(m.meta.init_at.as_slice());
         crate::meta::InitEvidence::parse(
