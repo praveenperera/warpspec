@@ -4722,3 +4722,63 @@ Bound == x \in {{2, {expected}}} /\ I!Foo = 2 /\ {other} = {expected}
         assert_eq!(counts(r), (2, 4));
     }
 }
+
+fn seeded(seed: u64) -> Options {
+    Options {
+        seed: Some(seed),
+        ..Options::default()
+    }
+}
+
+/// `C <- D` computes `D` once more for `M`'s constant, whose value the spec's own uses of `D`
+/// then read, while the cfg reads the first draw, which `Z` put in the root table. TLC draws
+/// FALSE then TRUE under seed 4096 (exit 151) and TRUE then FALSE under seed 1 (exit 0), and
+/// a value for `C` leaves the first draw alone. A definition replaced by `D` computes it again
+/// without touching the root entry either: under seed 3 `D` draws TRUE, then FALSE (exit 0)
+#[test]
+fn a_second_draw_never_reaches_the_root_table() {
+    let check = |name: &str, seed: u64, text: &str, cfg: &str| {
+        let z = "---- MODULE Z ----\nEXTENDS TLC\nD == RandomElement({FALSE, TRUE})\n====\n";
+        match run_texts(name, text, &[("Z", z)], cfg, &seeded(seed)) {
+            Err(Stop::Startup { stop, .. }) => Err(*stop),
+            r => r.map(|r| (r.verdict, r.stats.distinct, r.stats.generated)),
+        }
+    };
+    let is_false = Err(Stop::ConstantCheck {
+        message: "The invariant of D is equal to FALSE".into(),
+    });
+    let extends = "---- MODULE M ----\nEXTENDS Z\nCONSTANT C\n====\n";
+    for cfg in ["CONSTANT C <- D INVARIANT D", "CONSTANT C = 1 INVARIANT D"] {
+        assert_eq!(check("root_draw", 4096, extends, cfg), is_false, "{cfg}");
+        let passed = Ok((Verdict::Passed, 0, 0));
+        assert_eq!(check("root_draw", 1, extends, cfg), passed, "{cfg}");
+    }
+    let replaced = "---- MODULE M ----\nEXTENDS TLC, Naturals\n\
+         D == CHOOSE b \\in {RandomElement(1..100) > 50} : PrintT(b)\nF == TRUE\n====\n";
+    let r = run_text(
+        "root_draw_twice",
+        replaced,
+        "CONSTANT F <- D INVARIANT D",
+        &seeded(3),
+    )
+    .expect("a pass");
+    assert_eq!(r.prints, [["TRUE"], ["FALSE"]]);
+    assert_eq!(r.verdict, Verdict::Passed);
+}
+
+/// TLC draws anew at each use of `C`, so `C` and `D` differ in one state (seed 1: 208 beside
+/// 411). The search draws nothing, so it gives no answer rather than one value for both
+#[test]
+fn a_constant_replaced_by_a_draw_is_refused_where_the_search_reads_it() {
+    let why = unsupported(run_text(
+        "constant_draw",
+        "---- MODULE M ----\nEXTENDS TLC, Naturals\nCONSTANT C\nVARIABLE x\n\
+         D == RandomElement(1..1000)\nInit == x = <<C, D>>\nNext == UNCHANGED x\n====\n",
+        "CONSTANT C <- D INIT Init NEXT Next",
+        &seeded(1),
+    ));
+    assert_eq!(
+        why,
+        "RandomElement, which TLC computes from the clock or randomness"
+    );
+}

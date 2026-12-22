@@ -27,7 +27,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use crate::action::LabelArgs;
 use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
-use crate::eval::{Binding, Ctx, Env, Machine};
+use crate::eval::{Binding, Ctx, Env, Machine, RootEntry};
 use crate::live::{Plan, PlanError, ResolvedProps};
 use crate::load::{FrozenProgram, PropPart, SpecConstant};
 use crate::par::{encode_value, value_holds_opaque};
@@ -85,17 +85,15 @@ impl StartupFail {
 
 /// Read a root-table entry, never a declaration memo or an estimate of what might fold
 fn predicate(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<bool, Stop> {
-    if !m.root_written(r.op) {
-        return Ok(true);
-    }
-    let shown = match m.root_value(r.op) {
-        Some(Value::Bool(true)) => return Ok(false),
-        Some(v) => {
+    let shown = match m.root_entry(r.op) {
+        RootEntry::Definition => return Ok(true),
+        RootEntry::Value(Value::Bool(true)) => return Ok(false),
+        RootEntry::Value(v) => {
             let mut shown = String::new();
             v.write_tla(&mut shown);
             shown
         }
-        None => "a function".to_owned(),
+        RootEntry::Function => "a function".to_owned(),
     };
     Err(Stop::ConstantCheck {
         message: format!("The {field} of {} is equal to {shown}", r.name),
@@ -180,10 +178,12 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
             }
             StartupStep::Behavior(selection) => match selection {
                 BehaviorSelection::Specification(r) => {
-                    if m.root_written(r.op) {
-                        let value = m
-                            .root_value(r.op)
-                            .map_or_else(|| "a function".to_owned(), |v| v.to_string());
+                    let value = match m.root_entry(r.op) {
+                        RootEntry::Definition => None,
+                        RootEntry::Value(v) => Some(v.to_string()),
+                        RootEntry::Function => Some("a function".to_owned()),
+                    };
+                    if let Some(value) = value {
                         return Err(Stop::Config(format!(
                             "The value of {} is equal to {value}",
                             r.name

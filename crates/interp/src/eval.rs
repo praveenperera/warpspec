@@ -499,8 +499,12 @@ impl<T> Fold<T> {
 pub(crate) struct OpCache {
     /// The value of a definition TLC computes at startup
     pub(crate) memo: RefCell<Fold<Value>>,
-    /// Where SpecProcessor actually installed a value, independent of evaluation memoization
-    pub(crate) installed: Cell<Installation>,
+    /// Whether SpecProcessor stored a value on the declaration, which a use folding the
+    /// definition into `memo` on its own does not
+    pub(crate) declared: Cell<bool>,
+    /// What TLC's root table holds of the definition, which a later value of the declaration
+    /// leaves in place
+    pub(crate) root: RefCell<RootEntry>,
     /// What an INSTANCE substitution's pure, state-level definition keeps between uses
     pub(crate) subst: Option<SubstMemo>,
     /// What a pure state-level 0-arg definition reading a subset of state variables keeps
@@ -510,22 +514,26 @@ pub(crate) struct OpCache {
     pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
 }
 
-/// A successful substitution writes only a declaration. A definition can also write the root
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Installation {
+/// A definition's entry in TLC's root table (`defns`), which the cfg's fields read by name. The
+/// spec's own uses read the declaration instead, so the two hold different values where a
+/// definition that draws is computed again for a constant the cfg replaces by it
+#[derive(Clone, Debug, Default)]
+pub(crate) enum RootEntry {
+    /// The definition itself, as SANY left it
     #[default]
-    Unwritten,
-    Declaration,
-    Root,
+    Definition,
+    /// The value startup first computed in its place
+    Value(Value),
+    /// The recursive function startup computed in its place, of which it kept the domain alone
+    Function,
 }
 
-impl Installation {
-    /// Add a write to `destination`. Each write goes to its own module's table, so a later
-    /// declaration write leaves an earlier root entry in place
-    fn record(self, destination: Destination) -> Self {
-        match (self, destination) {
-            (Self::Root, _) | (_, Destination::DeclarationAndRoot) => Self::Root,
-            (Self::Unwritten | Self::Declaration, Destination::Declaration) => Self::Declaration,
+impl RootEntry {
+    /// Puts what startup computed in the definition's place. SpecProcessor replaces only an
+    /// entry that still holds the definition, so the first value stays
+    fn install(&mut self, computed: Self) {
+        if let Self::Definition = self {
+            *self = computed;
         }
     }
 }
@@ -535,7 +543,8 @@ impl OpCache {
     pub(crate) fn of(plan: &CachePlan) -> Self {
         OpCache {
             memo: RefCell::default(),
-            installed: Cell::default(),
+            declared: Cell::default(),
+            root: RefCell::default(),
             subst: plan.subst.then(SubstMemo::default),
             state_memo: plan
                 .state_memo
@@ -3539,7 +3548,7 @@ impl<'p> Machine<'p> {
     ) -> R<()> {
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
-        if slot == DefinitionSlot::Own && cache.installed.get() != Installation::Unwritten {
+        if slot == DefinitionSlot::Own && cache.declared.get() {
             return Ok(());
         }
         if matches!(
@@ -3551,29 +3560,31 @@ impl<'p> Machine<'p> {
             *cache.memo.borrow_mut() = Fold::Unfolded;
             return Ok(());
         }
-        if op.rec_fn {
+        let computed = if op.rec_fn {
             let ExprKind::FuncCons(binds, _) = &op.body.kind else {
                 return Err(Fault::unsupported("recursive definition without a domain"));
             };
             self.fold_domain(id, binds)?;
+            RootEntry::Function
         } else {
-            self.fold_global(id)?;
+            RootEntry::Value(self.fold_global(id)?)
+        };
+        cache.declared.set(true);
+        match destination {
+            Destination::Declaration => {}
+            Destination::DeclarationAndRoot => cache.root.borrow_mut().install(computed),
         }
-        cache
-            .installed
-            .set(cache.installed.get().record(destination));
         Ok(())
     }
 
-    /// Read only an installed root result, without evaluating any operator again
-    pub(crate) fn root_value(&self, id: OpId) -> Option<Value> {
-        debug_assert!(self.root_written(id));
-        self.prog.cache(id).memo.borrow().value().cloned()
+    /// What TLC's root table holds of the definition, never the declaration's own value
+    pub(crate) fn root_entry(&self, id: OpId) -> RootEntry {
+        self.prog.cache(id).root.borrow().clone()
     }
 
     /// Whether startup replaced the definition in TLC's root table
     pub(crate) fn root_written(&self, id: OpId) -> bool {
-        self.prog.cache(id).installed.get() == Installation::Root
+        !matches!(*self.prog.cache(id).root.borrow(), RootEntry::Definition)
     }
 
     fn call_global_lazy(
