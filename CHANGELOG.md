@@ -6,6 +6,8 @@
 - With `VIEW`, a pass requires merged states that remain in a temporal check to preserve its predicates. A reported cycle can take several trips around the view graph to return to the same concrete state. If only the view repeats, the check stops without a verdict, even with `--no-trace`. Empty symmetry sets no longer block these checks.
 - Internal failures stop with `error.reason: "fault"` and exit 1 without retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged. The interpreter refused it before.
+- The interpreter evaluates a definition that passes a state-reading operator, such as a fold over a `LAMBDA`, at each use as TLC does instead of reporting a false evaluation error. An unused one no longer stops the check.
+- A recursive function that reads the state only through an operator argument, such as `f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]`, keeps no state, as in TLC. Its domain and any entry that needs no state answer, and an entry that reads the state is an evaluation error (exit 75) instead of a pass. The compiled backends decline a search that uses one.
 
 ## [0.5.0] - 2026-12-13
 

@@ -1,0 +1,441 @@
+//! Functions, records and maps on the pipeline: constructors, `DOMAIN`, `EXCEPT`, `@@`, bags
+//! and values that are functions themselves
+//!
+//! The state layout has no form for a function whose domain changes from state to state, so a
+//! check holding one is declined with a typed reason and the interpreter gives TLC's answer
+
+#[path = "support/parity.rs"]
+mod parity;
+
+use parity::{Case, Decline, End, invariant_error, rustc_agrees, violated};
+
+const CHECKED: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+#[test]
+fn functions_on_a_growing_interval() {
+    Case::regress("MapZSeq", "MapZSeq").declines(End::Pass, (547, 667, 5), Decline::Identity);
+    Case::regress("MapZSeq", "MapZSeqTrace").declines(
+        violated("Bad"),
+        (277, 280, 3),
+        Decline::Resource,
+    );
+}
+
+#[test]
+fn an_empty_bag_has_an_empty_domain() {
+    Case::new(
+        "EmptyBags",
+        r"EXTENDS Integers, Bags
+VARIABLE net
+Init == net = [i \in 0..1 |-> IF i = 0 THEN EmptyBag ELSE SetToBag(2..1)]
+Next == net' = net
+Inv == DOMAIN net[0] = {} /\ DOMAIN net[1] = {}",
+        CHECKED,
+    )
+    .declines(End::Pass, (1, 2, 1), Decline::Feature);
+}
+
+#[test]
+fn bags_take_keys_from_next() {
+    Case::regress("MapBag", "MapBag").declines(End::Pass, (85, 277, 7), Decline::Feature);
+    Case::regress("MapBagArith", "MapBagArith").declines(End::Pass, (36, 85, 9), Decline::Feature);
+}
+
+#[test]
+fn a_choice_among_functions_with_a_state_domain() {
+    Case::new(
+        "MapChoose",
+        r"EXTENDS Integers
+VARIABLE d
+Init == d \in {{0}, {0, 1}}
+Next == d' = d
+Inv == (CHOOSE g \in {[x \in d |-> k] : k \in d} : TRUE) /= <<>>",
+        CHECKED,
+    )
+    .declines(End::Pass, (2, 4, 1), Decline::Feature);
+}
+
+#[test]
+fn symmetry_over_functions_of_different_ranges() {
+    Case::new(
+        "SymVals",
+        r"EXTENDS Integers, TLC
+CONSTANTS a, b
+VARIABLE f
+P(x, y) == [k \in {a, b} |-> IF k = a THEN x ELSE y]
+Init == f \in {P([i \in {0} |-> 1], [i \in {0} |-> 2]), P([i \in {0} |-> 2], [i \in {0} |-> 1]),
+               P([i \in {0, 1} |-> 0], [i \in {0, 1} |-> 65]), P([i \in {1} |-> 64], [i \in {1} |-> 1])}
+Next == UNCHANGED f
+Sym == Permutations({a, b})",
+        "CONSTANTS a = a\n b = b\nINIT Init\nNEXT Next\nSYMMETRY Sym\n",
+    )
+    .declines(End::Pass, (3, 7, 1), Decline::Identity);
+}
+
+/// With d = {1, 2} one member of the set errors on g[99] and the other decides the
+/// quantifier, so the member TLC takes first gives the answer
+#[test]
+fn quantifier_errors_follow_the_member_taken_first() {
+    Case::regress("MapQuant", "MapQuantAll").declines(End::Pass, (2, 4, 1), Decline::Identity);
+    Case::regress("MapQuant", "MapQuantSome").declines(End::Pass, (2, 4, 1), Decline::Feature);
+    Case::regress("MapQuant", "MapQuantOrder").declines(
+        invariant_error("Order"),
+        (2, 2, 1),
+        Decline::Feature,
+    );
+    Case::regress("MapQuant", "MapQuantErr").refused(Decline::Feature);
+}
+
+/// TLC tests a lazy union's parts as written: a part that holds `(0 :> 4)` decides it before
+/// `Nat`, which TLC stops on, and `Nat` written first stops it
+#[test]
+fn errors_follow_the_part_tested_first() {
+    Case::regress("MapStop", "MapStopUnion").declines(End::Pass, (3, 6, 1), Decline::Identity);
+    Case::regress("MapStop", "MapStopUnionStop").declines(
+        invariant_error("UnionStop"),
+        (2, 3, 1),
+        Decline::Identity,
+    );
+    Case::regress("MapStop", "MapStopExceptEmpty").refused(Decline::Identity);
+    Case::regress("MapStop", "MapStopFieldOrder").declines(End::Pass, (3, 6, 1), Decline::Identity);
+    Case::regress("MapStop", "MapStopKeyOrder").declines(End::Pass, (3, 6, 1), Decline::Identity);
+}
+
+/// Comparisons and sorts that stop TLC only for the pair of keys it compares first
+#[test]
+fn comparisons_of_unlike_keys() {
+    Case::regress("MapTypedKeys", "MapTypedKeysOther").declines(
+        invariant_error("Other"),
+        (2, 2, 1),
+        Decline::Identity,
+    );
+    Case::regress("MapTupleModel", "MapTupleModelConst").refused(Decline::Identity);
+    Case::regress("MapTupleSource", "MapTupleSourceSet").declines(
+        End::Pass,
+        (2, 4, 1),
+        Decline::Identity,
+    );
+    Case::regress("MapSortInterval", "MapSortIntervalModel").declines(
+        End::NextError,
+        (2, 3, 1),
+        Decline::Identity,
+    );
+}
+
+/// 600 initial states over an unordered constant, a Boolean and an integer past one word
+fn merged(name: &str, invariant: &str) -> Case {
+    Case::new(
+        name,
+        &format!(
+            r"EXTENDS Integers, Sequences, TLC
+CONSTANT P
+VARIABLES s, m, k, n, b
+Init == s = <<>> /\ m = <<>> /\ k \in P /\ n \in 0..99 /\ b \in BOOLEAN
+Next == /\ s' = IF Len(s) < 2 THEN Append(s, 1) ELSE <<>>
+        /\ m' = (k :> 2) @@ m
+        /\ k' \in P
+        /\ n' = (n + 1) % 100
+        /\ b' = ~b
+Inv == {invariant}"
+        ),
+        "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+}
+
+/// The same initial states, which no step changes, so the layout holds every variable
+fn fixed(name: &str, invariant: &str) -> Case {
+    Case::new(
+        name,
+        &format!(
+            r"EXTENDS Integers, Sequences, TLC
+CONSTANT P
+VARIABLES s, k, n, b
+Init == s = <<>> /\ k \in P /\ n \in 0..99 /\ b \in BOOLEAN
+Next == UNCHANGED <<s, k, n, b>>
+Inv == {invariant}"
+        ),
+        "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+}
+
+const ONE_HOT: &str = r"/\ DOMAIN (k :> 4) = {k} /\ (k :> 4)[k] = 4
+       /\ DOMAIN (b :> 1) = {b} /\ (b :> 1)[b] = 1
+       /\ DOMAIN (n :> 4) = {n} /\ (n :> 4)[n] = 4";
+
+#[test]
+fn a_singleton_function_holds_its_key() {
+    fixed("OneHotFixed", ONE_HOT).declines(End::Pass, (600, 1200, 1), Decline::Feature);
+    merged("OneHot", ONE_HOT).declines(End::Pass, (13200, 40200, 6), Decline::Feature);
+}
+
+#[test]
+fn merges_compare_the_keys_tlc_compares() {
+    fixed("MergeIntsFixed", r"((n :> 1) @@ (7 :> 2))[7] \in {1, 2}").declines(
+        End::Pass,
+        (600, 1200, 1),
+        Decline::Feature,
+    );
+    merged("MergeInts", r"((n :> 1) @@ (7 :> 2))[7] \in {1, 2}").declines(
+        End::Pass,
+        (13200, 40200, 6),
+        Decline::Feature,
+    );
+    // TLC compares 7 with the Boolean key before the lookup
+    fixed("MergeMixedFixed", r"((b :> 1) @@ (7 :> 2))[7] \in {1, 2}").declines(
+        invariant_error("Inv"),
+        (1, 1, 1),
+        Decline::Identity,
+    );
+    merged("MergeMixed", r"((b :> 1) @@ (7 :> 2))[7] \in {1, 2}").declines(
+        invariant_error("Inv"),
+        (1, 1, 1),
+        Decline::Identity,
+    );
+    fixed(
+        "EmptyMergeFixed",
+        r"Len(<<>> @@ s) = Len(s) /\ Len(s @@ <<>>) = Len(s)",
+    )
+    .declines(End::Pass, (600, 1200, 1), Decline::Feature);
+    merged(
+        "EmptyMerge",
+        r"DOMAIN (<<>> @@ m) = DOMAIN m /\ DOMAIN (m @@ <<>>) = DOMAIN m",
+    )
+    .declines(End::Pass, (13200, 40200, 6), Decline::Feature);
+}
+
+/// A check over records and functions of fixed keys, which the layout packs
+fn packed(name: &str, body: &str) -> Case {
+    Case::new(
+        name,
+        &format!("EXTENDS Integers, Sequences\n{body}"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+}
+
+#[test]
+fn records_and_functions_update_by_key() {
+    let models = [
+        packed(
+            "RecordExcept",
+            r"VARIABLE r
+Init == r = [a |-> 0, b |-> [c |-> FALSE, d |-> 5]]
+Next == \/ r.a < 2 /\ r' = [r EXCEPT !.a = @ + 1, !.b.c = ~@]
+        \/ r.b.d > 3 /\ r' = [r EXCEPT !.b = [@ EXCEPT !.d = @ - 1]]
+Inv == r.b.c = (r.a = 1) /\ r.b.d \in 3..5",
+        )
+        .compiles(End::Pass, (9, 13, 5)),
+        packed(
+            "FunctionExcept",
+            r"VARIABLE f
+Init == f = [i \in 1..3 |-> i]
+Next == \E i \in 1..3 : f[i] < 4 /\ f' = [f EXCEPT ![i] = @ + 1]
+Inv == \A i \in 1..3 : f[i] >= i",
+        )
+        .compiles(End::Pass, (24, 47, 7)),
+        packed(
+            "NestedExcept",
+            r"VARIABLE f
+Init == f = [i \in 1..2 |-> [n |-> i, on |-> FALSE]]
+Next == \E i \in 1..2 : f' = [f EXCEPT ![i].n = f[3 - i].n, ![i].on = ~@]
+Inv == \E i \in 1..2 : f[i].n \in 1..2",
+        )
+        .compiles(End::Pass, (9, 19, 4)),
+        packed(
+            "SparseKeys",
+            r"VARIABLE f
+Init == f = [i \in {-1, 5} |-> 0]
+Next == f[5] < 3 /\ f' = [f EXCEPT ![5] = @ + 1, ![-1] = @ - 1]
+Inv == f[-1] + f[5] = 0",
+        )
+        .compiles(End::Pass, (4, 4, 4)),
+    ];
+    rustc_agrees(&models.iter().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_domain_is_the_set_of_keys() {
+    packed(
+        "FunctionDomain",
+        r"VARIABLE f
+Init == f = [i \in 0..2 |-> 0]
+Next == \E i \in DOMAIN f : f[i] = 0 /\ f' = [f EXCEPT ![i] = 1]
+Inv == \A i \in DOMAIN f : i \in 0..2",
+    )
+    .compiles(End::Pass, (8, 13, 4));
+    packed(
+        "DomainEquals",
+        r"VARIABLE f
+Init == f = [i \in 0..2 |-> 0]
+Next == \E i \in 0..2 : f[i] = 0 /\ f' = [f EXCEPT ![i] = 1]
+Inv == DOMAIN f = 0..2",
+    )
+    .compiles(End::Pass, (8, 13, 4));
+    packed(
+        "RecordDomain",
+        r#"VARIABLE r
+Init == r = [a |-> 0, b |-> 1]
+Next == r' = [a |-> r.b, b |-> r.a]
+Inv == DOMAIN r = {"a", "b"}"#,
+    )
+    .compiles(End::Pass, (2, 3, 2));
+    packed(
+        "SequenceDomain",
+        r"VARIABLE s
+Init == s = <<>>
+Next == Len(s) < 3 /\ s' = Append(s, Len(s))
+Inv == DOMAIN s = 1..Len(s) /\ \A i \in DOMAIN s : s[i] = i - 1",
+    )
+    .declines(End::Pass, (4, 4, 4), Decline::Feature);
+}
+
+/// A later update of one key wins, and `@` reads the update before it
+#[test]
+fn updates_apply_left_to_right() {
+    packed(
+        "ExceptTwice",
+        r"VARIABLE f
+Init == f = [i \in 0..1 |-> 0]
+Next == f[0] < 6 /\ f' = [f EXCEPT ![0] = @ + 1, ![0] = @ + 2]
+Inv == f[0] % 3 = 0",
+    )
+    .compiles(End::Pass, (3, 3, 3));
+}
+
+#[test]
+fn a_constant_replaced_by_the_cfg_is_the_function_it_names() {
+    Case::new(
+        "OverrideFunction",
+        r"EXTENDS Integers
+CONSTANT Weight
+VARIABLES i, sum
+Heavy == [k \in 1..3 |-> k * k]
+Get(k) == k
+Doubled(k) == 2 * k
+Init == i = 1 /\ sum = 0
+Next == i <= 3 /\ sum' = sum + Weight[i] + Get(i) /\ i' = i + 1
+Inv == sum <= 26",
+        "CONSTANT Weight <- Heavy\nCONSTANT Get <- Doubled\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .declines(End::Pass, (4, 4, 4), Decline::Feature);
+}
+
+/// A key outside the domain changes nothing, and one the operator argument picks is used
+#[test]
+fn updates_through_operators_and_absent_keys() {
+    Case::new(
+        "HigherOrderUpdate",
+        r"EXTENDS Integers
+VARIABLE f
+Map(Op(_), g) == [i \in DOMAIN g |-> Op(g[i])]
+Put(g, k, v) == [g EXCEPT ![k] = v]
+Init == f = [i \in 0..2 |-> i]
+Next == \/ f' = Map(LAMBDA n : (n + 1) % 3, f)
+        \/ f' = Put(f, 7, 1)
+        \/ f' = Put(f, f[0], f[1])
+Inv == DOMAIN f = 0..2 /\ \A i \in DOMAIN f : f[i] \in 0..2",
+        CHECKED,
+    )
+    .declines(End::Pass, (12, 37, 6), Decline::Identity);
+}
+
+#[test]
+fn a_key_outside_the_domain_is_an_error() {
+    Case::new(
+        "ApplyOutside",
+        r"EXTENDS Integers
+VARIABLES f, i
+Init == f = [k \in 0..2 |-> k] /\ i = 0
+Next == i < 4 /\ i' = i + 1 /\ UNCHANGED f
+Inv == f[i] = i",
+        CHECKED,
+    )
+    .compiles(invariant_error("Inv"), (4, 4, 4));
+}
+
+#[test]
+fn signed_record_keys_reach_four_states() {
+    Case::new(
+        "SignedKeys",
+        r"EXTENDS Integers, TLC
+VARIABLES c, b
+Init == /\ c = 0
+        /\ b \in {<<>>, ([q |-> 0] :> 1)}
+Next == \/ /\ c > -2
+           /\ c' = c - 1
+           /\ b' = ([q |-> c - 1] :> 1)
+        \/ \E k \in DOMAIN b : /\ k.q = c
+                                /\ UNCHANGED <<c, b>>",
+        "INIT Init\nNEXT Next\n",
+    )
+    .declines(End::Pass, (4, 8, 3), Decline::Feature);
+}
+
+/// A record whose fields vary, against values TLC does not compare it with
+#[test]
+fn records_of_varying_fields() {
+    let varying = |name: &str, inv: &str| {
+        Case::new(
+            name,
+            &format!(
+                r#"EXTENDS Naturals, TLC
+CONSTANT P
+VARIABLES m, d
+TypeOK == m \in [q : Nat] \cup [who : P]
+Init == m = [q |-> 0] /\ d = {{"q"}}
+Next == m' = [who |-> CHOOSE p \in P : TRUE] /\ d' = d
+Inv == {inv}"#
+            ),
+            "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
+        )
+    };
+    varying("VaryingPass", r"m \notin [other : P]").declines(
+        End::Pass,
+        (2, 3, 2),
+        Decline::Feature,
+    );
+    varying("VaryingInt", "m /= 0").declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    varying("VaryingNat", r"m \notin Nat").declines(
+        invariant_error("Inv"),
+        (1, 1, 1),
+        Decline::Feature,
+    );
+    varying("VaryingFuncSet", r"m \in [d -> Nat] \/ m.who \in P").declines(
+        End::Pass,
+        (2, 3, 2),
+        Decline::Feature,
+    );
+    varying("VaryingBool", "m # (d = {})").declines(
+        invariant_error("Inv"),
+        (1, 1, 1),
+        Decline::Feature,
+    );
+    Case::new(
+        "UnionOfRecords",
+        r#"EXTENDS Naturals
+VARIABLE m
+Msg == [t : {"a"}] \cup [t : {"b"}, q : Nat]
+Init == m = [t |-> "a"]
+Next == m' = IF m.t = "a" THEN [t |-> "b", q |-> 2] ELSE [t |-> "a"]
+TypeOK == m \in Msg"#,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+}
+
+/// A function set over a state domain, whose members Next ranges over
+#[test]
+fn function_sets_over_a_state_domain() {
+    Case::new(
+        "FuncSetOverState",
+        r"EXTENDS Naturals
+Nodes == 1..2
+VARIABLES a, b
+Init == a \in SUBSET Nodes /\ b \in SUBSET Nodes
+Next == \E f \in {g \in [{v \in a : TRUE} -> b] : \A v \in a : g[v] \in b} :
+          \/ (a' = a /\ b' = {f[v] : v \in a})
+          \/ (a' = b /\ b' = a)
+TypeOK == a \subseteq Nodes /\ b \subseteq Nodes",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+    )
+    .compiles(End::Pass, (16, 52, 1));
+}

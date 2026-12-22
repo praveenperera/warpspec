@@ -79,6 +79,16 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     })
 }
 
+/// `r`, a listing of an intersection or difference, or the set TLC holds unlisted, `lazy`, where
+/// a fold is computing one it keeps so and the listing failed. Whether the fold keeps a value
+/// turns on whether TLC meets that error, which only a later operation on the set decides
+fn listed_or_kept(r: R<Value>, lazy: Option<Lazy>) -> R<Value> {
+    match (r, lazy) {
+        (Err(Fault::MaybeEval(_)), Some(lazy)) => Ok(Value::Lazy(LazySet::new(lazy))),
+        (r, _) => r,
+    }
+}
+
 use warpspec_tlc_value::tlc_enumerable;
 
 /// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
@@ -1879,6 +1889,12 @@ impl<'p> Machine<'p> {
 
     /// `S \cap T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
+        let lazy = (self.in_fold() && !is_reducible(&a) && !is_reducible(&b))
+            .then(|| Lazy::Cap(a.clone(), b.clone()));
+        listed_or_kept(self.list_intersect(a, b), lazy)
+    }
+
+    fn list_intersect(&self, a: Value, b: Value) -> R<Value> {
         let a_unlisted = matches!(&a, Value::Lazy(l) if is_unlisted(l));
         let b_unlisted = matches!(&b, Value::Lazy(l) if is_unlisted(l));
         let reducible = is_reducible(&a) || is_reducible(&b);
@@ -1932,6 +1948,11 @@ impl<'p> Machine<'p> {
 
     /// `S \ T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value) -> R<Value> {
+        let lazy = (self.in_fold() && !is_reducible(&a)).then(|| Lazy::Diff(a.clone(), b.clone()));
+        listed_or_kept(self.list_minus(a, b), lazy)
+    }
+
+    fn list_minus(&self, a: Value, b: Value) -> R<Value> {
         if matches!(&a, Value::Lazy(l) if is_unlisted(l))
             || value::failed_filter_error(&a).is_some()
         {

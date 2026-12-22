@@ -441,10 +441,10 @@ fn split_prop<'p>(
                 }
                 if args.is_empty() {
                     // pure startup values can still be pending when the cfg first reads them
-                    match m.constant_value(*id) {
+                    match m.folded(*id) {
                         Ok(Some(v)) => return held_property(&op.name, &v),
-                        Err(f) if f.is_refusal() => return Err(stop_without_verdict(f).into()),
-                        _ => {}
+                        Ok(None) => {}
+                        Err(f) => return Err(stop_without_verdict(f).into()),
                     }
                     if let ExprKind::Lit(l) = &op.body.kind {
                         return held_property(&op.name, &prog.literal(l));

@@ -23,7 +23,6 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use crate::action::LabelArgs;
 use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
-use crate::error::Fault;
 use crate::eval::{Binding, Ctx, Env, Machine};
 use crate::live::{Plan, PlanError, ResolvedProps, resolve_props};
 use crate::load::{CheckKind, ConstantTarget, FrozenProgram, Program, PropPart, SpecConstant};
@@ -116,7 +115,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     for c in &prog.spec_checks {
         let name = match c {
             SpecConstant::False(n) => n,
-            SpecConstant::Def(n, op) => match m.constant_value(*op) {
+            SpecConstant::Def(n, op) => match m.folded(*op) {
                 Ok(Some(Value::Bool(true))) => continue,
                 Ok(Some(Value::Bool(false))) => n,
                 Ok(Some(v)) => {
@@ -125,18 +124,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                     ))
                     .into());
                 }
-                Ok(None)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::EmptySequence(_)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
+                Ok(None) => {
                     return Err(Stop::Unsupported(format!(
                         "the SPECIFICATION's conjunct {n}, a constant TLC does not read as \
                          TRUE or FALSE"
@@ -254,7 +242,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<V
                     c.name
                 )));
             }
-            ConstantTarget::Op(op) => match m.constant_value(*op) {
+            ConstantTarget::Op(op) => match m.folded(*op) {
                 Ok(None) => continue,
                 Ok(Some(Value::Bool(true))) => None,
                 // TLC holds the value it computed in place of the definition and refuses any
@@ -264,17 +252,6 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<V
                     v.write_tla(&mut shown);
                     Some(shown)
                 }
-                Err(
-                    Fault::Eval(_)
-                    | Fault::Method(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Arithmetic(_, _)
-                    | Fault::EmptySequence(_)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => continue,
                 Err(u) => return Err(stop(u)),
             },
         };
