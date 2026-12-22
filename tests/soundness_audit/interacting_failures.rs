@@ -631,9 +631,9 @@ Mid == x # 6
 
 /// TLC's `-continue` prints `Early` as a violation by the initial state before it finishes
 /// computing them, then `Mid` with its trace 5, 6 and the error after (exit 255; 5
-/// generated, 5 distinct, 2 left), as the TLC adapter does on every backend. The runtime
-/// effect at `x = 10` comes after the stop in TLC's order, so the ordered replay confirms
-/// `Mid`'s trace is TLC's
+/// generated, 5 distinct, 2 left), as the TLC adapter does wherever the interpreter may
+/// answer. The runtime effect at `x = 10` comes after the stop in TLC's order. A forced
+/// compiled backend refuses a continued check with runtime effects
 #[test]
 fn the_tlc_adapter_keeps_where_a_continued_failure_was_found() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Early\nINVARIANT Mid\nCHECK_DEADLOCK FALSE\n";
@@ -642,6 +642,14 @@ fn the_tlc_adapter_keeps_where_a_continued_failure_was_found() {
     for backend in ["interp", "jit", "rustc", AUTO_COLD] {
         let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
         let at = format!("{backend}: {text}");
+        if matches!(backend, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{at}");
+            assert!(text.contains("require the interpreter"), "{at}");
+            for answer in ["Invariant", "states generated", "x = "] {
+                assert!(!text.contains(answer), "{answer}: {at}");
+            }
+            continue;
+        }
         assert_eq!(code, Some(255), "{at}");
         let mut from = 0;
         for line in [
@@ -653,7 +661,10 @@ fn the_tlc_adapter_keeps_where_a_continued_failure_was_found() {
             "Error: The behavior up to this point is:",
             "x = 5",
             "x = 6",
-            "Error: Evaluating Next failed",
+            "Error: The second argument of \\div is 0.",
+            "x = 0",
+            "x = 1",
+            "Error: The second argument of \\div is 0.",
             "x = 0",
             "x = 1",
             "5 states generated, 5 distinct states found, 2 states left on queue.",
@@ -1368,10 +1379,6 @@ Early == x # 1
     for (label, spec, counts, primary_trace) in cases {
         for (run, code, v) in check_every_run(spec, cfg, &[], &["--continue", "--threads", "1"]) {
             let at = format!("{label} on {run:?}: {v}");
-            if matches!(run, Run::JitCompact | Run::JitSpill) {
-                assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
-                continue;
-            }
             assert_eq!(code, Some(12), "{at}");
             assert_eq!(v["result"], "violation", "{at}");
             assert_eq!(v["violation"]["property"], "Early", "{at}");

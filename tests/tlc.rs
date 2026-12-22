@@ -2326,7 +2326,7 @@ fn possible_reads_as_tlcs() {
 
 /// `_Possible!_Counts` never drops non-integer or interval-backed entries in `"s:_possible"`
 /// (TLC exits 10) and sums main-thread finalizer writes across all workers (TLC prints `10`,
-/// exit 0 with `-workers 2`), failing closed on compiled backends rather than answering wrongly
+/// exit 0 with `-workers 2`), on the interpreter and the compiled backends alike
 #[test]
 fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2422,7 +2422,7 @@ fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     .expect("write TwoWorkersCounts.tla");
     std::fs::write(&two_cfg, "INIT Init\nNEXT Next\nPOSTCONDITION Post\n")
         .expect("write TwoWorkersCounts.cfg");
-    for backend in ["interp", "auto"] {
+    for backend in ["interp", "auto", "jit", "rustc"] {
         let (out, v) = run_check(backend, "2", &two_tla, &two_cfg);
         assert_eq!(
             out.status.code(),
@@ -2438,19 +2438,6 @@ fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
         assert_eq!(
             v["postcondition"]["printed"],
             serde_json::json!(["10"]),
-            "TwoWorkersCounts {backend}: {v}"
-        );
-    }
-    for backend in ["jit", "rustc"] {
-        let (out, v) = run_check(backend, "2", &two_tla, &two_cfg);
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "TwoWorkersCounts {backend}: {v}"
-        );
-        assert_eq!(v["result"], "stopped", "TwoWorkersCounts {backend}: {v}");
-        assert_eq!(
-            v["error"]["reason"], "unsupported",
             "TwoWorkersCounts {backend}: {v}"
         );
     }

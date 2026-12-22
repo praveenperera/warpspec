@@ -9497,10 +9497,11 @@ fn simulate_checks_each_behaviors_properties() {
     assert_eq!(skipped.status.code(), Some(0), "{}", stdout(&skipped));
 }
 
-/// TLC's simulator skips initial-state PROPERTY predicates (it exits 0 on this cfg), where its
-/// breadth-first search checks them; warpspec's simulation matches TLC and exits 0
+/// TLC's simulator never checks an initial-state PROPERTY, so it passes this cfg (exit 0)
+/// although its breadth-first search finds the property violated by `x = 0` (exit 13).
+/// warpspec's simulation reports that violation rather than copying the missed one
 #[test]
-fn simulate_skips_initial_state_properties() {
+fn simulate_checks_initial_state_properties() {
     let args = [
         "check",
         "tests/specs/tlc/Counter.tla",
@@ -9515,10 +9516,14 @@ fn simulate_skips_initial_state_properties() {
         "--cpu",
     ];
     let out = run(&[&args[..], &["--json"]].concat());
-    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
     let v = json(&out);
-    assert_eq!(v["result"], "ok", "{v}");
-    assert_eq!(v["simulation"]["traces_completed"], 5, "{v}");
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["kind"], "initial", "{v}");
+    assert_eq!(v["violation"]["property"], "StartsAtOne", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+    assert_eq!(v["simulation"]["traces_completed"], 0, "{v}");
 }
 
 /// Fair behaviors satisfy every PROPERTY of the cfg, temporal and action alike
