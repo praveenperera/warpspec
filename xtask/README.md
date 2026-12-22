@@ -507,10 +507,19 @@ The collector checks the exact test list of each audit shard. It builds the prev
 stable release and candidate from Git archives and runs every exhaustive Examples model
 in four configurations: `default` (no backend flags, cold), `jit` (`--cpu-backend jit`),
 `cpu` (`--cpu`, cold) and `cpu_jit` (`--cpu --cpu-backend jit`). Allow 120 seconds per
-invocation. `--run corpus` saves the capture as `corpus.json` and `--reuse-corpus` reads it
-back, holding a reused capture to the same checks as a fresh one and reporting every
-invalid run at once. With `tools/tla2tools.jar` present, each counterexample is replayed
-through TLC as `verify validate-traces` does.
+invocation. The collector refuses to start unless the Examples checkout and model inventory
+match the pinned ones. It runs every model before it fails, then names every invalid run and
+regression at once.
+
+`--run corpus` saves a passing capture as `corpus.json`. `--reuse-corpus` reads it back
+instead of building and running both releases again, and holds it to the same checks. It
+accepts a capture only from the same Git repository and host, for the same candidate and
+previous release commits, Examples revision, model inventory, thread count and timeout. The
+output of `rustc -vV` and the values of `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` must also
+match. A capture that does not record them is refused, so capture the corpus again.
+
+With `tools/tla2tools.jar` present, each counterexample is replayed through TLC as
+`verify validate-traces` does.
 The record uses schema 3. It contains `version` without a leading v, `commit_sha`,
 `created_at_utc`, `schema_version`, `tlc_version`, `workflows`, `hardware_checks`,
 `soundness_audit`, `summaries` and `archives`. The audit has `total_shards` and

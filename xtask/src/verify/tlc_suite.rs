@@ -797,19 +797,29 @@ impl SuiteStop {
     /// The examples oracle records only successes, so no input rejection can match it
     pub(super) fn corpus_refusal(self, exit: i32, policy: CorpusPolicy) -> Result<()> {
         ensure!(exit == 1, "invalid stopped exit code {exit} for {self}");
-        ensure!(
-            self.is_refusal(true)
-                || matches!(
-                    self.0,
-                    StopTag::Kind(StopKind::Capacity)
-                        | StopTag::Reason(
-                            StopDisposition::Unsupported | StopDisposition::Unsettled
-                        )
-                )
-                || (policy == CorpusPolicy::LegacyBaseline
-                    && matches!(self.0, StopTag::Kind(StopKind::Usage | StopKind::Runner))),
-            "invalid corpus stop {self}"
-        );
+        let accepted = match self.0 {
+            StopTag::Kind(
+                StopKind::Generation
+                | StopKind::EncodingOverflow
+                | StopKind::Capacity
+                | StopKind::RecountLimit,
+            )
+            | StopTag::Reason(
+                StopDisposition::InitEncoding
+                | StopDisposition::Unsupported
+                | StopDisposition::Unsettled,
+            ) => true,
+            // older releases gave their refusals these kinds without a reason
+            StopTag::Kind(StopKind::Usage | StopKind::Runner) => match policy {
+                CorpusPolicy::Strict => false,
+                CorpusPolicy::LegacyBaseline => true,
+            },
+            StopTag::Kind(
+                StopKind::Spec | StopKind::Config | StopKind::Build | StopKind::GpuUnavailable,
+            )
+            | StopTag::Reason(StopDisposition::Fault) => false,
+        };
+        ensure!(accepted, "invalid corpus stop {self}");
         Ok(())
     }
 
@@ -818,12 +828,24 @@ impl SuiteStop {
             if exit == i32::from(kind.exit_code()))
     }
 
+    /// Whether the suite counts this stop as a refusal rather than another answer than TLC's
     fn is_refusal(self, recount: bool) -> bool {
         match self.0 {
             StopTag::Kind(StopKind::Generation | StopKind::EncodingOverflow)
             | StopTag::Reason(StopDisposition::InitEncoding) => true,
             StopTag::Kind(StopKind::RecountLimit) => recount,
-            _ => false,
+            StopTag::Kind(
+                StopKind::Usage
+                | StopKind::Spec
+                | StopKind::Config
+                | StopKind::Build
+                | StopKind::GpuUnavailable
+                | StopKind::Capacity
+                | StopKind::Runner,
+            )
+            | StopTag::Reason(
+                StopDisposition::Unsupported | StopDisposition::Unsettled | StopDisposition::Fault,
+            ) => false,
         }
     }
 }
@@ -4423,6 +4445,47 @@ mod tests {
         };
         assert_eq!(classify(&tlc_dead, &ws_dead(7)).0, Class::Match);
         assert_eq!(classify(&tlc_dead, &ws_dead(6)).0, Class::Mismatch);
+    }
+
+    #[test]
+    fn each_stop_has_one_answer_under_each_policy() {
+        // the stop, then whether the suite, a strict corpus run and a legacy baseline accept it
+        for (label, suite, strict, legacy) in [
+            ("usage", false, false, true),
+            ("spec", false, false, false),
+            ("config", false, false, false),
+            ("generation", true, true, true),
+            ("build", false, false, false),
+            ("gpu_unavailable", false, false, false),
+            ("capacity", false, true, true),
+            ("encoding_overflow", true, true, true),
+            ("runner", false, false, true),
+            ("runner:unsupported", false, true, true),
+            ("runner:unsettled", false, true, true),
+            ("generation:init_encoding", true, true, true),
+            ("runner:fault", false, false, false),
+        ] {
+            let stop = SuiteStop::parse(label).unwrap();
+            for recount in [false, true] {
+                assert_eq!(stop.is_refusal(recount), suite, "{label}");
+            }
+            for (policy, accepted) in [
+                (CorpusPolicy::Strict, strict),
+                (CorpusPolicy::LegacyBaseline, legacy),
+            ] {
+                assert_eq!(
+                    stop.corpus_refusal(1, policy).is_ok(),
+                    accepted,
+                    "{label} {policy:?}"
+                );
+            }
+        }
+        // only the suite tells a replay limit apart by whether its rules allow one
+        let recount = SuiteStop::parse("recount_limit").unwrap();
+        assert!(recount.is_refusal(true) && !recount.is_refusal(false));
+        for policy in [CorpusPolicy::Strict, CorpusPolicy::LegacyBaseline] {
+            assert!(recount.corpus_refusal(1, policy).is_ok());
+        }
     }
 
     #[test]

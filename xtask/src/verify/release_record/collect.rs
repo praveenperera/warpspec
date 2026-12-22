@@ -663,7 +663,7 @@ fn check(
         .stdout
         .lines()
         .next_back()
-        .ok_or_else(|| eyre!("no report for {cfg} ({})", out.status))?;
+        .ok_or_else(|| eyre!("no report ({})", out.status))?;
     // a run its configuration rules out is kept, so the capture reports every such run at once
     answer(
         side,
@@ -671,7 +671,6 @@ fn check(
         out.status.code(),
         |raw| witnesses.check(&spec, &cfg_path, raw),
     )
-    .wrap_err_with(|| format!("checking {cfg} ({})", config.label()))
 }
 
 fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {

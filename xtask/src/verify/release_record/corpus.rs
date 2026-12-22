@@ -11,6 +11,7 @@ json_objects!(
     Evidence,
     Inputs,
     Execution,
+    Toolchain,
     Checks,
     ConfigChecks,
     Comparison
@@ -44,6 +45,17 @@ struct Execution {
     platform: Platform,
     arch: Label,
     hardware_sha256: Sha256Digest,
+    toolchain: Toolchain,
+}
+
+/// What cargo compiles both releases with, besides their own sources
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Toolchain {
+    rustc: String,
+    // an empty value overrides the flags in cargo's configuration, so it is not a missing one
+    rustflags: Option<String>,
+    cargo_encoded_rustflags: Option<String>,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +150,8 @@ enum Mismatch {
     Revision,
     Inventory,
     Execution,
+    Toolchain,
+    NoToolchain,
     Invalid(String),
     Checksum,
 }
@@ -150,6 +164,10 @@ impl fmt::Display for Mismatch {
             Self::Revision => "corpus_rev differs from the pinned Examples checkout",
             Self::Inventory => "spec/config inventory differs from the candidate",
             Self::Execution => "build profile, threads, timeout, platform or hardware differs",
+            Self::Toolchain => "rustc, RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS differs",
+            Self::NoToolchain => {
+                "the capture does not record its toolchain, so capture the corpus again"
+            }
             Self::Invalid(detail) => detail,
             Self::Checksum => "no matching capture checksum in this Git repository",
         };
@@ -160,18 +178,15 @@ impl fmt::Display for Mismatch {
 impl std::error::Error for Mismatch {}
 
 impl Inputs {
-    fn current(root: &Path, head: &CommitSha) -> Result<Self> {
+    /// The checkout's inputs, refused unless they are the ones this tool was built to compare
+    fn pinned(root: &Path, head: &CommitSha) -> Result<Self> {
         let tsv = fs::read_to_string(root.join("results/examples-models.tsv"))?;
-        Ok(Self {
+        let inputs = Self {
             previous_commit: previous_commit(root, head)?,
             candidate_commit: head.clone(),
             corpus_rev: corpus_revision(root)?,
             models: models(&tsv)?,
-        })
-    }
-
-    fn pinned(root: &Path, head: &CommitSha) -> Result<Self> {
-        let inputs = Self::current(root, head)?;
+        };
         ensure!(
             inputs.corpus_rev.as_str() == EXAMPLES.trim(),
             Mismatch::Revision
@@ -180,24 +195,36 @@ impl Inputs {
         Ok(inputs)
     }
 
+    /// Runs every model under every configuration on both releases. Fails only once all of them
+    /// have run, naming each run that gave no usable report and each regression among the rest
     fn compare(&self, root: &Path, work: &Path) -> Result<Checks> {
         let examples = root.join("corpus/examples");
         let old = isolated(root, &self.previous_commit, &work.join("previous"))?;
         let new = isolated(root, &self.candidate_commit, &work.join("candidate"))?;
         let witnesses = Witnesses::new(root, work.join("witnesses"))?;
         let mut configs = BTreeMap::new();
+        let mut failures = Vec::new();
         for config in CorpusConfig::ALL {
             let mut rows = BTreeMap::new();
             for (cfg, spec) in &self.models {
-                let run =
-                    |side, bin: &Path| check(side, bin, &examples, spec, cfg, config, &witnesses);
-                rows.insert(
-                    cfg.clone(),
-                    Comparison {
-                        baseline: run(Side::Baseline, &old)?,
-                        candidate: run(Side::Candidate, &new)?,
-                    },
-                );
+                let mut run = |side: Side, bin: &Path| {
+                    check(side, bin, &examples, spec, cfg, config, &witnesses)
+                        .map_err(|e| {
+                            let (label, side) = (config.label(), side.label());
+                            failures.push(format!("{label} {side} run of {cfg}: {e:#}"));
+                        })
+                        .ok()
+                };
+                let (baseline, candidate) = (run(Side::Baseline, &old), run(Side::Candidate, &new));
+                if let (Some(baseline), Some(candidate)) = (baseline, candidate) {
+                    rows.insert(
+                        cfg.clone(),
+                        Comparison {
+                            baseline,
+                            candidate,
+                        },
+                    );
+                }
             }
             configs.insert(
                 config,
@@ -219,6 +246,11 @@ impl Inputs {
             corpus_revision(root)? == self.corpus_rev,
             "Examples changed during run"
         );
+        if !failures.is_empty() {
+            self.summary(checks)
+                .regressions(&mut |detail| failures.push(detail))?;
+            return Err(Mismatch::Invalid(failures.join("; ")).into());
+        }
         Ok(checks)
     }
 
@@ -248,8 +280,29 @@ impl Inputs {
     }
 }
 
+/// Separates this fingerprint from any other hash of the same machine identifier
+const HARDWARE_KEY: &[u8] = b"warpspec release corpus hardware v1\0";
+
+impl Toolchain {
+    fn current(root: &Path) -> Result<Self> {
+        let flags = |name| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(e) => Err(e).wrap_err(name),
+        };
+        // the build drops the same overrides, so this is the compiler it runs
+        let mut rustc = Command::new("rustc");
+        util::scrub_toolchain_env(&mut rustc);
+        Ok(Self {
+            rustc: output(rustc.current_dir(root).arg("-vV"))?,
+            rustflags: flags("RUSTFLAGS")?,
+            cargo_encoded_rustflags: flags("CARGO_ENCODED_RUSTFLAGS")?,
+        })
+    }
+}
+
 impl Execution {
-    fn current() -> Result<Self> {
+    fn current(root: &Path) -> Result<Self> {
         let platform = platform()?;
         // never export a machine identifier in release inputs
         let machine = match platform {
@@ -266,6 +319,7 @@ impl Execution {
         };
         ensure!(!machine.trim().is_empty(), "empty machine identity");
         let mut hardware = Sha256::new();
+        hardware.update(HARDWARE_KEY);
         hardware.update(machine.trim());
         if platform == Platform::Linux {
             // a Linux installation can move between CPUs without changing its machine ID
@@ -284,11 +338,42 @@ impl Execution {
             platform,
             arch: env::consts::ARCH.parse().map_err(Report::msg)?,
             hardware_sha256: Sha256Digest::from_hasher(hardware),
+            toolchain: Toolchain::current(root)?,
         })
     }
 }
 
 impl Evidence {
+    /// Runs the comparison on a checkout that matches the pinned Examples revision and models
+    fn gather(root: &Path, head: &CommitSha, work: &Path) -> Result<Self> {
+        let inputs = Inputs::pinned(root, head)?;
+        let execution = Execution::current(root)?;
+        let checks = inputs.compare(root, work)?;
+        Ok(Self {
+            inputs,
+            execution,
+            checks,
+        })
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Capture {
+            execution: Recorded,
+        }
+        #[derive(Deserialize)]
+        struct Recorded {
+            toolchain: Option<de::IgnoredAny>,
+        }
+        serde_json::from_slice(bytes).map_err(|e| {
+            // a capture from before the toolchain was recorded is well formed, only too old
+            match serde_json::from_slice::<Capture>(bytes) {
+                Ok(old) if old.execution.toolchain.is_none() => Mismatch::NoToolchain.into(),
+                Ok(_) | Err(_) => e.into(),
+            }
+        })
+    }
+
     fn verify(self, expected: &Inputs, execution: &Execution) -> Result<Corpus> {
         ensure!(
             self.inputs.candidate_commit == expected.candidate_commit,
@@ -303,6 +388,10 @@ impl Evidence {
             Mismatch::Revision
         );
         ensure!(self.inputs.models == expected.models, Mismatch::Inventory);
+        ensure!(
+            self.execution.toolchain == execution.toolchain,
+            Mismatch::Toolchain
+        );
         ensure!(self.execution == *execution, Mismatch::Execution);
         let mut errors = Vec::new();
         let corpus = expected.summary(self.checks);
@@ -332,18 +421,11 @@ fn receipt(root: &Path, bytes: &[u8]) -> Result<PathBuf> {
 }
 
 pub(super) fn capture(root: &Path, head: &CommitSha, work: &Path, path: &Path) -> Result<()> {
-    let inputs = Inputs::pinned(root, head)?;
-    let execution = Execution::current()?;
-    let checks = inputs.compare(root, work)?;
-    let evidence = Evidence {
-        inputs,
-        execution,
-        checks,
-    };
+    let evidence = Evidence::gather(root, head, work)?;
     let bytes = serde_json::to_vec(&evidence)?;
     evidence.verify(
         &Inputs::pinned(root, &revision(root)?)?,
-        &Execution::current()?,
+        &Execution::current(root)?,
     )?;
     let receipt = receipt(root, &bytes)?;
     fs::create_dir_all(receipt.parent().expect("receipt directory"))?;
@@ -355,23 +437,14 @@ pub(super) fn capture(root: &Path, head: &CommitSha, work: &Path, path: &Path) -
 pub(super) fn load(root: &Path, head: &CommitSha, path: &Path) -> Result<Corpus> {
     let bytes =
         fs::read(path).wrap_err_with(|| format!("reading corpus evidence {}", path.display()))?;
-    let evidence: Evidence = serde_json::from_slice(&bytes)
+    let evidence = Evidence::parse(&bytes)
         .wrap_err_with(|| format!("parsing corpus evidence {}", path.display()))?;
-    let corpus = evidence.verify(&Inputs::pinned(root, head)?, &Execution::current()?)?;
+    let corpus = evidence.verify(&Inputs::pinned(root, head)?, &Execution::current(root)?)?;
     ensure!(receipt(root, &bytes)?.is_file(), Mismatch::Checksum);
     Ok(corpus)
 }
 
 pub(super) fn fresh(root: &Path, head: &CommitSha, work: &Path) -> Result<Corpus> {
-    let inputs = Inputs::current(root, head)?;
-    let execution = Execution::current()?;
-    let checks = inputs.compare(root, work)?;
-    let expected = Inputs::current(root, head)?;
-    // every invalid run at once, as a capture reports them
-    Evidence {
-        inputs,
-        execution,
-        checks,
-    }
-    .verify(&expected, &Execution::current()?)
+    Evidence::gather(root, head, work)?
+        .verify(&Inputs::pinned(root, head)?, &Execution::current(root)?)
 }
