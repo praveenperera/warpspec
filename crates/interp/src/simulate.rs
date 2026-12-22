@@ -24,6 +24,7 @@ use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind,
     Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
+use crate::constraints::Asked;
 use crate::diag::sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
@@ -188,7 +189,7 @@ pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begu
                 .into(),
         ));
     };
-    let exec = crate::uses::ExecutionPlan::new(prog, &props);
+    let exec = crate::uses::ExecutionPlan::new(m, &props);
     Ok(Begun::Searching(Box::new(Started {
         init,
         props,
@@ -394,7 +395,6 @@ fn walk<'a>(
     for st_vals in raw_init.drain(..) {
         let mut checks = SimInit {
             m,
-            prog,
             props: &props,
             state: &st_vals,
         };
@@ -414,11 +414,7 @@ fn walk<'a>(
                     fail,
                     SimFail::Invariant(_, SimBreach::False)
                         | SimFail::InitialProperty(_, crate::check::Breach::False)
-                ) && prog
-                    .plan
-                    .constraints
-                    .iter()
-                    .all(|c| prog.uses.expr(c).is_pure())
+                ) && m.state_constraints().all(|c| prog.uses.expr(c).is_pure())
                     && matches!(checks.constraint(), Ok(false));
                 let (verdict, mut trace) = match fail {
                     SimFail::Constraint(_, f) => (
@@ -578,11 +574,9 @@ fn walk<'a>(
 
     let action_count = m.actions.get().expect("startup split").len();
     let multi_action = action_count > 1;
-    let pure_constraints = prog
-        .plan
-        .constraints
-        .iter()
-        .chain(&prog.plan.action_constraints)
+    let pure_constraints = m
+        .state_constraints()
+        .chain(m.action_constraints(Asked::All))
         .all(|c| prog.uses.expr(c).is_pure());
     let next_uses = prog
         .plan
@@ -689,7 +683,6 @@ fn walk<'a>(
                         // (`CheckMode::Simulate`), and stops at the first that fails
                         let mut checks = SimStep {
                             m,
-                            prog,
                             props: &props,
                             cur: &cur,
                             next: &next_vals,
@@ -973,7 +966,7 @@ fn walk<'a>(
         }
 
         if let Some(plan) = temporal.take() {
-            let counters = crate::uses::ExecutionPlan::new(prog, &props).counters;
+            let counters = crate::uses::ExecutionPlan::new(m, &props).counters;
             let mut graph = Recorder::new(plan, false, counters);
             if exec.temporal.observable() {
                 return Err(Stop::Unsupported("simulated liveness with effects".into()));
@@ -1130,9 +1123,9 @@ fn generate_one(
             emitted += 1;
             let state: Vec<_> = t.iter().cloned().collect();
             // only effect-free constraints classify draws; the selected check owns any error
-            let eligible = check_constraint(m, m.prog, &state, level + 1).and_then(|ok| {
+            let eligible = check_constraint(m, &state, level + 1).and_then(|ok| {
                 if ok {
-                    check_action_constraint(m, m.prog, cur, &state, level)
+                    check_action_constraint(m, cur, &state, level)
                 } else {
                     Ok(false)
                 }
@@ -1224,7 +1217,6 @@ impl SimFail {
 /// An initial state's checks, which [`walk_init`] runs in the simulator's order
 struct SimInit<'a, 'm> {
     m: &'a Machine<'m>,
-    prog: &'m Program,
     props: &'a crate::live::ResolvedProps<'m>,
     state: &'a [Value],
 }
@@ -1233,8 +1225,7 @@ impl InitChecks for SimInit<'_, '_> {
     type Fail = SimFail;
 
     fn constraint(&mut self) -> Result<bool, SimFail> {
-        check_constraint(self.m, self.prog, self.state, 1)
-            .map_err(|(by, f)| SimFail::constraint(by, f))
+        check_constraint(self.m, self.state, 1).map_err(|(by, f)| SimFail::constraint(by, f))
     }
 
     fn seen(&mut self) -> Result<bool, SimFail> {
@@ -1266,7 +1257,6 @@ impl InitChecks for SimInit<'_, '_> {
 /// the level of the state `cur` the step leaves
 struct SimStep<'a, 'm> {
     m: &'a Machine<'m>,
-    prog: &'m Program,
     props: &'a crate::live::ResolvedProps<'m>,
     cur: &'a [Value],
     next: &'a [Value],
@@ -1277,12 +1267,12 @@ impl SuccChecks for SimStep<'_, '_> {
     type Fail = SimFail;
 
     fn constraint(&mut self) -> Result<bool, SimFail> {
-        check_constraint(self.m, self.prog, self.next, self.level + 1)
+        check_constraint(self.m, self.next, self.level + 1)
             .map_err(|(by, f)| SimFail::constraint(by, f))
     }
 
     fn action_constraint(&mut self) -> Result<bool, SimFail> {
-        check_action_constraint(self.m, self.prog, self.cur, self.next, self.level)
+        check_action_constraint(self.m, self.cur, self.next, self.level)
             .map_err(|(by, f)| SimFail::constraint(by, f))
     }
 
@@ -1437,14 +1427,9 @@ fn action_property_error(
 }
 
 /// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
-fn check_constraint<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    next: &[Value],
-    level: u64,
-) -> Result<bool, (Pruner, Fault)> {
+fn check_constraint(m: &Machine<'_>, next: &[Value], level: u64) -> Result<bool, (Pruner, Fault)> {
     m.level.set(level);
-    for c in &prog.plan.constraints {
+    for c in m.state_constraints() {
         match m.eval(c, &None, &Ctx::succ(None, St::Full(next))) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(false),
@@ -1462,16 +1447,15 @@ fn check_constraint<'a>(
 
 /// Whether the ACTION_CONSTRAINT keeps the step `cur -> next`, read at the level `level` of
 /// the state the step leaves
-fn check_action_constraint<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
+fn check_action_constraint(
+    m: &Machine<'_>,
     cur: &[Value],
     next: &[Value],
     level: u64,
 ) -> Result<bool, (Pruner, Fault)> {
     m.level.set(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
-    for c in &prog.plan.action_constraints {
+    for c in m.action_constraints(Asked::All) {
         match m.eval(c, &None, &cx) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(false),

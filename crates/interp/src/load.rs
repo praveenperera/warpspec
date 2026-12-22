@@ -41,6 +41,7 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
 use crate::check::Stop;
+use crate::constraints::WrittenConstraints;
 use crate::error::{Fault, R};
 use crate::eval::{CachePlan, MemoShape, OpCache};
 use crate::value::{Atom, Budget, Interner, Value};
@@ -211,13 +212,8 @@ pub struct FrozenProgram {
     pub(crate) prop_call_names: HashMap<ExprId, String>,
     /// Whether `--skip-liveness` is active (only `[]P` invariants from PROPERTYs are checked)
     pub(crate) skip_liveness: bool,
-    /// The CONSTRAINTs' conjuncts, in the order TLC asks them
-    pub(crate) conjuncts: Vec<crate::early::Conjunct>,
-    /// How many leading entries of `conjuncts` come from user `CONSTRAINT`s (before `_POSSIBLE`)
-    pub(crate) user_conjuncts: usize,
-    /// How many leading entries of `action_constraints` come from user `ACTION_CONSTRAINT`s
-    /// (before `_POSSIBLE`)
-    pub(crate) user_action_constraints: usize,
+    /// The constraints as lowered, which only the set startup keeps may read
+    pub(crate) written_constraints: WrittenConstraints,
     /// Whether the cfg names `_POSSIBLE` predicates, whose `_Track` the constraints end with
     pub(crate) possible: bool,
     /// Whether the generator can read the printed states back as values
@@ -423,15 +419,20 @@ fn schedule<T>(steps: &mut Vec<StartupStep>, result: L<T>) -> Option<T> {
     match result {
         Ok(t) => Some(t),
         Err(stop) => {
-            steps.push(StartupStep::Fail(match stop {
-                Stop::Config(m) => StartupError::Config(m),
-                Stop::ConstantCheck { message } => StartupError::ConstantCheck(message),
-                Stop::Spec(m) => StartupError::Spec(m),
-                Stop::Unsupported(m) => StartupError::Unsupported(m),
-                other => unreachable!("non-loading error {other:?}"),
-            }));
+            steps.push(StartupStep::Fail(startup_error(stop)));
             None
         }
+    }
+}
+
+/// A loading error as startup raises it
+fn startup_error(stop: Stop) -> StartupError {
+    match stop {
+        Stop::Config(m) => StartupError::Config(m),
+        Stop::ConstantCheck { message } => StartupError::ConstantCheck(message),
+        Stop::Spec(m) => StartupError::Spec(m),
+        Stop::Unsupported(m) => StartupError::Unsupported(m),
+        other => unreachable!("non-loading error {other:?}"),
     }
 }
 
@@ -3430,22 +3431,21 @@ impl<'a> Loader<'a> {
             ));
         }
 
-        let mut constraints = Vec::new();
-        let mut action_constraints = Vec::new();
+        let mut constraints = WrittenConstraints::default();
         for (field, names, steps, exprs, max, step) in [
             (
                 CfgField::Constraint,
                 &cfg.constraints,
                 &mut fields.constraints,
-                &mut constraints,
+                &mut constraints.state,
                 Level::State,
-                StartupStep::Constraint as fn(ConfigReference) -> StartupStep,
+                StartupStep::Constraint as fn(_, _) -> _,
             ),
             (
                 CfgField::ActionConstraint,
                 &cfg.action_constraints,
                 &mut fields.action_constraints,
-                &mut action_constraints,
+                &mut constraints.action,
                 Level::Action,
                 StartupStep::ActionConstraint,
             ),
@@ -3454,20 +3454,21 @@ impl<'a> Loader<'a> {
                 let Some(Some(id)) = schedule(steps, predicate(field, n)) else {
                     continue;
                 };
-                steps.push(step(reference(n, id)));
+                let kept = match levels[id.index()] > max {
+                    true => Err(unsupported(format!(
+                        "the {} {n} exceeds {max} level",
+                        field.cfg_word()
+                    ))),
+                    false => written(id),
+                }
+                .map(|expr| exprs.cfg(&n.name, expr))
+                .map_err(startup_error);
+                steps.push(step(reference(n, id), kept));
+                // TLC discards the binding even where startup folded the constraint to TRUE
                 schedule(
                     steps,
                     self.constraint_keeps_bindings(field.cfg_word(), n, id, &cfg.possible),
                 );
-                if levels[id.index()] > max {
-                    steps.push(StartupStep::Fail(StartupError::Unsupported(format!(
-                        "the {} {n} exceeds {max} level",
-                        field.cfg_word()
-                    ))));
-                }
-                if let Some(expr) = schedule(steps, written(id)) {
-                    exprs.push(expr);
-                }
             }
         }
         if let Some(n) = &cfg.rl_reward
@@ -3482,8 +3483,6 @@ impl<'a> Loader<'a> {
                 .periodic
                 .push(StartupStep::Periodic(reference(n, id)));
         }
-        let user_constraints = constraints.len();
-        let user_action_constraints = action_constraints.len();
         let mut possible = Vec::new();
         for n in &cfg.possible {
             match read_field(CfgField::Possible, n) {
@@ -3509,7 +3508,7 @@ impl<'a> Loader<'a> {
         let possible_checks = if possible.is_empty() {
             None
         } else {
-            let generated = self.possible(&possible, &mut constraints, &mut action_constraints);
+            let generated = self.possible(&possible, &mut constraints);
             fields
                 .possible
                 .push(StartupStep::ValidatePossible(possible));
@@ -3738,9 +3737,11 @@ impl<'a> Loader<'a> {
         // parser met it
         let names = self.names.recorded();
         let atoms: Vec<Atom> = names.texts().map(|t| self.interner.atom(t)).collect();
-        let conjuncts = crate::early::conjuncts(&ops, &constraints);
-        // each appended `_Track` call is a single unsplit conjunct
-        let user_conjuncts = conjuncts.len() - (constraints.len() - user_constraints);
+        // startup may still drop some, so what is decided here covers every one of them
+        let lowered_constraints = || {
+            let WrittenConstraints { state, action } = &constraints;
+            state.lowered().chain(action.lowered())
+        };
         let spec_info = SpecInfo {
             inits: spec_init_names.and_then(|ns| {
                 ns.iter()
@@ -3796,8 +3797,9 @@ impl<'a> Loader<'a> {
                 .any(|p| matches!(p, PropPart::Live { .. } | PropPart::Opaque { .. })))
             .then_some(Vec::new()),
             variables: self.var_names.is_empty().then_some(Vec::new()),
-            actionconstraints: action_constraints.is_empty().then_some(Vec::new()),
-            constraints: constraints.is_empty().then_some(Vec::new()),
+            actionconstraints: (constraints.action.lowered().next().is_none())
+                .then_some(Vec::new()),
+            constraints: (constraints.state.lowered().next().is_none()).then_some(Vec::new()),
         };
 
         let mut prop_locs = HashMap::new();
@@ -3866,7 +3868,7 @@ impl<'a> Loader<'a> {
                 .iter()
                 .filter(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. }))
                 .any(|p| impure(p.expr()))
-            || constraints.iter().chain(&action_constraints).any(impure);
+            || lowered_constraints().any(impure);
         // the check always drives trace printing and post-search finalizers through one
         // schedule where its caller leaves them to it and its search stops at its first
         // failure, even with no ALIAS, `_POSSIBLE` or POSTCONDITION, so trace recovery prints
@@ -3903,8 +3905,7 @@ impl<'a> Loader<'a> {
                 .chain(&next)
                 .chain(invariants.iter().map(|(_, e)| e))
                 .chain(prop_parts.iter().map(PropPart::expr))
-                .chain(&constraints)
-                .chain(&action_constraints)
+                .chain(lowered_constraints())
                 .chain(&view)
                 .chain(&fairness)
                 .any(|e| uses.expr(e).any_of(crate::uses::Uses::TRACE))
@@ -3916,8 +3917,7 @@ impl<'a> Loader<'a> {
                 .chain(&next)
                 .chain(invariants.iter().map(|(_, e)| e))
                 .chain(prop_parts.iter().map(PropPart::expr))
-                .chain(&constraints)
-                .chain(&action_constraints)
+                .chain(lowered_constraints())
                 .chain(&view)
                 .chain(&fairness)
                 .any(|e| expr_reaches(e, &hit, leaf))
@@ -3979,8 +3979,6 @@ impl<'a> Loader<'a> {
                 init,
                 next,
                 invariants,
-                constraints,
-                action_constraints,
                 view,
                 symmetry,
                 fairness,
@@ -4001,9 +3999,7 @@ impl<'a> Loader<'a> {
             possible_checks,
             prop_call_names,
             skip_liveness: opts.skip_liveness,
-            conjuncts,
-            user_conjuncts,
-            user_action_constraints,
+            written_constraints: constraints,
             possible: !cfg.possible.is_empty(),
             replay_trace: named,
             uses,
@@ -4100,8 +4096,7 @@ impl<'a> Loader<'a> {
     fn possible(
         &self,
         possible: &[ConfigReference],
-        constraints: &mut Vec<Expr>,
-        action_constraints: &mut Vec<Expr>,
+        constraints: &mut WrittenConstraints,
     ) -> L<PossibleChecks> {
         // the loader loads `_Possible` beside the root module whenever the cfg names a
         // predicate, so its exported operators must belong to `_Possible` alone; otherwise
@@ -4141,8 +4136,8 @@ impl<'a> Loader<'a> {
             let name = || Expr::new(ExprKind::Lit(Literal::Str(literal)));
             let tracked = Expr::new(ExprKind::Call(track, vec![pred, name()]));
             match entry.level {
-                Level::Constant | Level::State => constraints.push(tracked),
-                Level::Action => action_constraints.push(tracked),
+                Level::Constant | Level::State => constraints.state.tracking(tracked),
+                Level::Action => constraints.action.tracking(tracked),
                 Level::Temporal => unreachable!("temporal name rejected during validation"),
             }
             let at = self

@@ -50,7 +50,9 @@ impl ResolvedProgram {
     }
 }
 
-/// The cfg's parts a check evaluates, resolved against a [`ResolvedProgram`]
+/// The cfg's parts a check evaluates, resolved against a [`ResolvedProgram`]. It holds no
+/// constraint: which of them a check asks is known only once startup has run
+/// ([`crate::startup::ActiveChecks`])
 #[derive(Debug)]
 pub struct CheckPlan {
     /// The initial predicate, none where the SPECIFICATION conjoins no state predicate, which
@@ -60,10 +62,6 @@ pub struct CheckPlan {
     pub next: Option<Expr>,
     /// The cfg's INVARIANTs, by name, in cfg order
     pub invariants: Vec<(String, Expr)>,
-    /// The cfg's CONSTRAINTs, then the constraints `_POSSIBLE` adds
-    pub constraints: Vec<Expr>,
-    /// The cfg's ACTION_CONSTRAINTs, then those `_POSSIBLE` adds
-    pub action_constraints: Vec<Expr>,
     /// The cfg's VIEW
     pub view: Option<Expr>,
     /// The cfg's SYMMETRY
@@ -81,37 +79,23 @@ pub struct CheckPlan {
 }
 
 impl CheckPlan {
-    /// Every expression the search evaluates on states: Init, Next, the invariants, both
-    /// kinds of constraint, the VIEW, the SYMMETRY and the fairness conjuncts
+    /// Every expression here that the search evaluates on states: Init, Next, the invariants,
+    /// the VIEW, the SYMMETRY and the fairness conjuncts
     pub fn checked_exprs(&self) -> impl Iterator<Item = &Expr> {
         self.init
             .iter()
             .chain(&self.next)
             .chain(self.invariants.iter().map(|(_, e)| e))
-            .chain(&self.constraints)
-            .chain(&self.action_constraints)
-            .chain(&self.view)
-            .chain(&self.symmetry)
+            .chain(self.identity_reads())
             .chain(&self.fairness)
     }
 
-    /// What trace recovery evaluates as it rebuilds a trace by fingerprint before TLC's
-    /// finalizers read it: Init and Next for the states, the constraints that keep them, and
-    /// the VIEW and SYMMETRY their fingerprints come from
-    pub fn recovery_reads(&self) -> impl Iterator<Item = &Expr> {
-        self.init.iter().chain(self.successor_reads())
-    }
-
-    /// Next and the expressions that filter and identify each successor
-    pub fn successor_reads(&self) -> impl Iterator<Item = &Expr> {
-        self.next
-            .iter()
-            .chain(&self.constraints)
-            .chain(&self.action_constraints)
-            .chain(&self.view)
-            .chain(&self.symmetry)
+    /// The VIEW and SYMMETRY, which a state's fingerprint comes from
+    pub fn identity_reads(&self) -> impl Iterator<Item = &Expr> {
+        self.view.iter().chain(&self.symmetry)
     }
 }
+
 /// A definition the cfg names that TLC looks up only when it evaluates it, so a name
 /// nothing defines is no error until then
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,10 +273,12 @@ pub enum StartupStep {
     Property(ConfigReference, Range<usize>),
     /// Check only the requirements of the remaining predicates
     RequireBehavior,
-    /// Read a state constraint
-    Constraint(ConfigReference),
-    /// Read an action constraint
-    ActionConstraint(ConfigReference),
+    /// Read a state constraint. It reaches the search only if the root entry is still the
+    /// definition, and only then does the second field apply: the place of its lowered body,
+    /// or why no search can ask it
+    Constraint(ConfigReference, Result<usize, StartupError>),
+    /// Read an action constraint, as [`Self::Constraint`] does a state constraint
+    ActionConstraint(ConfigReference, Result<usize, StartupError>),
     /// Read the reward from the pre-fold table
     Reward(ConfigReference),
     /// Read the periodic hook
@@ -365,8 +351,8 @@ impl ConfigSteps {
                     | BehaviorSelection::Next(r),
                 )
                 | StartupStep::Property(r, _)
-                | StartupStep::Constraint(r)
-                | StartupStep::ActionConstraint(r)
+                | StartupStep::Constraint(r, _)
+                | StartupStep::ActionConstraint(r, _)
                 | StartupStep::View(r)
                 | StartupStep::Symmetry(r) => {
                     readers.insert(r.op);

@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup};
@@ -27,6 +28,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use crate::action::LabelArgs;
 use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
+use crate::constraints::ActiveConstraints;
 use crate::eval::{Binding, Ctx, Env, Machine, RootEntry};
 use crate::live::{Plan, PlanError, ResolvedProps};
 use crate::load::{FrozenProgram, PropPart, SpecConstant};
@@ -116,12 +118,26 @@ fn require_definition(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Resu
     Ok(())
 }
 
-/// Execute the ordered program once, before any checker exists
+/// The stop a loading error schedules at its place in startup
+fn scheduled(e: &StartupError) -> Stop {
+    match e {
+        StartupError::Config(s) => Stop::Config(s.clone()),
+        StartupError::ConstantCheck(message) => Stop::ConstantCheck {
+            message: message.clone(),
+        },
+        StartupError::Spec(s) => Stop::Spec(s.clone()),
+        StartupError::Unsupported(s) => Stop::Unsupported(s.clone()),
+    }
+}
+
+/// Execute the ordered program once, before any checker exists. It leaves the actions and the
+/// active constraints on the machine, where every enumeration reads them
 pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> {
     let prog = m.prog;
     let mut props = ResolvedProps::default();
     let mut invariants = prog.plan.invariants.iter();
     let mut perms = Vec::new();
+    let (mut state, mut action) = (Vec::new(), Vec::new());
     for step in &prog.plan.startup.steps {
         match step {
             StartupStep::Substitute(c) => {
@@ -221,11 +237,15 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                     return Err(Stop::MissingNext.into());
                 }
             }
-            StartupStep::Constraint(r) => {
-                predicate(m, r, "constraint")?;
+            StartupStep::Constraint(r, kept) => {
+                if predicate(m, r, "constraint")? {
+                    state.push(*kept.as_ref().map_err(scheduled)?);
+                }
             }
-            StartupStep::ActionConstraint(r) => {
-                predicate(m, r, "action constraint")?;
+            StartupStep::ActionConstraint(r, kept) => {
+                if predicate(m, r, "action constraint")? {
+                    action.push(*kept.as_ref().map_err(scheduled)?);
+                }
             }
             // these two fields use TLC's saved pre-fold table
             StartupStep::Reward(_) => {}
@@ -246,19 +266,15 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 // TLC evaluates the original expression even if startup already stored its value
                 perms = permutations(m, &prog.hir.ops[r.op]).map_err(stop)?;
             }
-            StartupStep::Fail(e) => {
-                return Err(match e {
-                    StartupError::Config(s) => Stop::Config(s.clone()),
-                    StartupError::ConstantCheck(message) => Stop::ConstantCheck {
-                        message: message.clone(),
-                    },
-                    StartupError::Spec(s) => Stop::Spec(s.clone()),
-                    StartupError::Unsupported(s) => Stop::Unsupported(s.clone()),
-                }
-                .into());
-            }
+            StartupStep::Fail(e) => return Err(scheduled(e).into()),
         }
     }
+    m.activate_constraints(Arc::new(ActiveConstraints::new(
+        prog.hir.ops.defs(),
+        &prog.written_constraints,
+        state,
+        action,
+    )));
     use crate::action::split::SplitFailure;
     m.next_actions().map_err(|e| match e {
         SplitFailure::Startup(message) => StartupFail::ActionSplit(message),
@@ -439,7 +455,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
             under_symmetry,
         });
     };
-    let exec = crate::uses::ExecutionPlan::new(prog, &props);
+    let exec = crate::uses::ExecutionPlan::new(m, &props);
     Ok(Begun::Searching(Box::new(Started {
         init,
         props,
@@ -493,6 +509,7 @@ pub(crate) struct FrozenChecks {
     init: Vec<FrozenCheck>,
     action: Vec<FrozenCheck>,
     temporal: Vec<FrozenCheck>,
+    constraints: Arc<ActiveConstraints>,
     actions: Vec<FrozenAction>,
     plan: Option<FrozenTemporal>,
 }
@@ -561,6 +578,7 @@ impl FrozenChecks {
             init,
             action,
             temporal,
+            constraints: Arc::clone(m.constraints()),
             actions,
             plan,
         })
@@ -570,6 +588,7 @@ impl FrozenChecks {
     /// frozen program's own, and each value admitted by `admit`
     pub(crate) fn thaw<'s>(
         &'s self,
+        program: &'s FrozenProgram,
         exprs: &HashMap<ExprId, &'s Expr>,
         admit: &dyn Fn(&[u8]) -> Result<CanonValue, AdmissionError>,
     ) -> Result<Projection<'s>, CompileDecline> {
@@ -611,11 +630,15 @@ impl FrozenChecks {
                 })
                 .collect()
         };
+        let (constraints, action_constraints) =
+            self.constraints.project(&program.written_constraints);
         let active = ActiveChecks {
             invariants: checks(&self.invariants)?,
             init: checks(&self.init)?,
             action: checks(&self.action)?,
             temporal: checks(&self.temporal)?,
+            constraints,
+            action_constraints,
         };
         let actions = self
             .actions
@@ -676,6 +699,7 @@ pub(crate) fn program_nodes(
     for (_, op) in hir.ops.iter() {
         walk(&op.body, &mut exprs, &mut lets);
     }
+    // an active constraint is found by its place, so none is looked up here
     let roots = plan
         .checked_exprs()
         .chain(program.prop_parts.iter().map(PropPart::expr));

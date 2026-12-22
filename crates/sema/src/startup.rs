@@ -10,7 +10,7 @@ use warpspec_abi::wire::claim::{ArtifactId, StartupId};
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
 use crate::hir::{Expr, ExprId, LetGroup};
-use crate::plan::{CheckPlan, ResolvedProgram, StartupStep};
+use crate::plan::{CheckPlan, ResolvedProgram};
 
 /// A register's key as it crosses from startup to a worker or compiler, its name apart from
 /// any interner
@@ -216,23 +216,14 @@ impl<'s> CompilerInput<'s> {
         std::ptr::eq(self.output, output)
     }
 
-    /// Names of the cfg's state and action constraints in plan order, `None` for any
-    /// synthetic constraint that does not name a single operator
+    /// Names of the active state and action constraints in the order they are asked, `None`
+    /// for one that tracks a `_POSSIBLE` predicate
     pub fn constraint_names(&self) -> (Vec<Option<&str>>, Vec<Option<&str>>) {
-        // a written body can itself be a call to a different definition. The cfg
-        // supplies the names; generated tracking predicates follow the named ones
-        let mut state = Vec::new();
-        let mut action = Vec::new();
-        for step in &self.plan.startup.steps {
-            match step {
-                StartupStep::Constraint(r) => state.push(Some(r.name.as_str())),
-                StartupStep::ActionConstraint(r) => action.push(Some(r.name.as_str())),
-                _ => {}
-            }
-        }
-        state.resize(self.plan.constraints.len(), None);
-        action.resize(self.plan.action_constraints.len(), None);
-        (state, action)
+        let names = |cs: &[ActiveConstraint<'s>]| cs.iter().map(|c| c.name).collect();
+        (
+            names(&self.checks.constraints),
+            names(&self.checks.action_constraints),
+        )
     }
 }
 
@@ -423,6 +414,15 @@ pub struct ActiveCheck<'s> {
     pub scope: CapturedScope,
 }
 
+/// One constraint startup left as a definition. TLC drops one its startup replaced with TRUE
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveConstraint<'s> {
+    /// The cfg's name for it, none for one that tracks a `_POSSIBLE` predicate
+    pub name: Option<&'s str>,
+    /// The predicate to ask
+    pub expr: &'s Expr,
+}
+
 /// The checks startup made active, each set in TLC's order (`SpecProcessor.processConfigProps`):
 /// a check's place in its set is its order
 #[derive(Clone, Debug, Default)]
@@ -435,6 +435,10 @@ pub struct ActiveChecks<'s> {
     pub action: Vec<ActiveCheck<'s>>,
     /// PROPERTY conjuncts the liveness pass checks
     pub temporal: Vec<ActiveCheck<'s>>,
+    /// State constraints asked of every state, the cfg's before those that track `_POSSIBLE`
+    pub constraints: Vec<ActiveConstraint<'s>>,
+    /// Action constraints asked of every step, in the same order
+    pub action_constraints: Vec<ActiveConstraint<'s>>,
 }
 
 impl<'s> ActiveChecks<'s> {

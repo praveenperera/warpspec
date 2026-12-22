@@ -658,7 +658,7 @@ unsafe impl StartupSource for StartupSnapshot {
         }
         let (exprs, let_groups) = program_nodes(&self.program);
         let (startup, thawed) = self.store.canonicalize(self.program.integers, |admit| {
-            self.checks.thaw(&exprs, admit)
+            self.checks.thaw(&self.program, &exprs, admit)
         });
         let (checks, actions, temporal) = thawed?;
         let permutations = self

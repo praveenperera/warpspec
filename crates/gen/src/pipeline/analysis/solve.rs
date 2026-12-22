@@ -41,7 +41,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{ActiveConstraint, CompilerInput};
 use warpspec_value::canon::{CanonValue, Node, Store};
 
 use super::domain::{Cover, Lost, Val};
@@ -359,9 +359,13 @@ impl<'p> Solver<'_, 'p> {
 
     /// Whether every predicate of `preds`, in order, may hold, each evaluated only where the
     /// ones before it may
-    fn all_may_hold(&mut self, preds: &'p [Expr], cx: impl Fn() -> Cx<'p>) -> R<bool> {
+    fn all_may_hold(
+        &mut self,
+        preds: &'p [ActiveConstraint<'p>],
+        cx: impl Fn() -> Cx<'p>,
+    ) -> R<bool> {
         for p in preds {
-            let f = self.rules.root().constraint(p, cx())?;
+            let f = self.rules.root().constraint(p.expr, cx())?;
             if !holds_somewhere(f) {
                 return Ok(false);
             }
@@ -371,17 +375,17 @@ impl<'p> Solver<'_, 'p> {
 
     /// Whether the state constraints may keep `st`, which TLC has not fingerprinted yet
     fn constrained(&mut self, st: &Made) -> R<bool> {
-        let plan = self.input.plan;
+        let checks = &self.input.checks;
         let held = self.as_assigned(st);
-        self.all_may_hold(&plan.constraints, || Cx::state(held.clone()))
+        self.all_may_hold(&checks.constraints, || Cx::state(held.clone()))
     }
 
     /// Whether the action constraints may keep the step from the kept state `pre` to
     /// `post`, which TLC has not fingerprinted yet
     fn action_constrained(&mut self, pre: &Made, post: &Made) -> R<bool> {
-        let plan = self.input.plan;
+        let checks = &self.input.checks;
         let (pre, post) = (self.explored(pre), self.as_assigned(post));
-        self.all_may_hold(&plan.action_constraints, || {
+        self.all_may_hold(&checks.action_constraints, || {
             Cx::step(pre.clone(), post.clone())
         })
     }

@@ -487,8 +487,8 @@ impl<'p> Applications<'p> {
             .chain([search.init])
             .chain(search.actions.iter().map(|a| a.root.expr))
             .chain(search.invariants.iter().map(|i| i.root.expr))
-            .chain(&input.plan.constraints)
-            .chain(&input.plan.action_constraints)
+            .chain(input.checks.constraints.iter().map(|c| c.expr))
+            .chain(input.checks.action_constraints.iter().map(|c| c.expr))
             .chain(&input.plan.view)
         {
             visit(&mut apps, input, layout, e);
@@ -770,8 +770,8 @@ impl<'a> PreparedPlan<'a> {
                 }
             }
         }
-        roots.extend(&plan.constraints);
-        roots.extend(&plan.action_constraints);
+        roots.extend(input.checks.constraints.iter().map(|c| c.expr));
+        roots.extend(input.checks.action_constraints.iter().map(|c| c.expr));
         roots.extend(&plan.view);
         // startup supplies the evaluated group, only ordinary reads need the definition
         roots.extend(&plan.fairness);

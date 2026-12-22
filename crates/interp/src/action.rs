@@ -11,6 +11,7 @@ pub(crate) mod split;
 
 use std::rc::Rc;
 
+use crate::constraints::Asked;
 use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
@@ -373,8 +374,9 @@ fn enumerate_actions(
         failed_in: None,
         failed_split: None,
         partial: None,
-        early: (!batched && m.prog.conjuncts.first().is_some_and(|c| c.early.is_some()))
-            .then_some(Known::NONE),
+        early: (!batched
+            && (m.constraints().conjuncts(Asked::All).first()).is_some_and(|c| c.early.is_some()))
+        .then_some(Known::NONE),
         fork: None,
         skipping: false,
         extra_generated: 0,

@@ -1048,6 +1048,9 @@ pub(crate) type TlcCacheKey = (ExprId, Value);
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
     pub(crate) actions: std::cell::OnceCell<Vec<crate::action::split::Planned<'p>>>,
+    /// The constraints startup kept, read through [`Machine::constraints`]
+    pub(crate) constraints:
+        std::cell::OnceCell<std::sync::Arc<crate::constraints::ActiveConstraints>>,
     pub prog: &'p Program,
     /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
     pub prints: RefCell<Vec<Vec<String>>>,
@@ -1361,6 +1364,7 @@ impl<'p> Machine<'p> {
         });
         Machine {
             actions: Default::default(),
+            constraints: Default::default(),
             prog,
             prints: RefCell::new(Vec::new()),
             authority,

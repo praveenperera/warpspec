@@ -472,8 +472,7 @@ fn walk<'a>(
     // operator can observe how a state was reached
     let runtime = |e: &Expr| matches!(&e.kind, ExprKind::Builtin(op, _) if op.impure());
     let ops = ops_reaching_pred(prog.hir.ops.defs(), &runtime);
-    let track_level = prog
-        .plan
+    let track_level = m
         .checked_exprs()
         .chain(prog.prop_parts.iter().map(|p| p.expr()))
         .any(|e| expr_reaches_pred(e, &ops, &runtime));

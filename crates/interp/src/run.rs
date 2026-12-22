@@ -697,8 +697,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             _ => false,
         };
         let hit = ops_reaching_pred(self.prog.hir.ops.defs(), &runtime);
-        self.prog
-            .plan
+        self.m
             .checked_exprs()
             .chain(self.prog.prop_parts.iter().map(|p| p.expr()))
             .any(|e| expr_reaches_pred(e, &hit, &runtime))
@@ -720,12 +719,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// Proof that no finalizer of this run makes the lookup `K`, where none does: what the
     /// ALIAS, the `_POSSIBLE` checks and the POSTCONDITIONs reach, and what the trace recovery
-    /// before them evaluates ([`warpspec_sema::plan::CheckPlan::recovery_reads`]), through every operator,
+    /// before them evaluates ([`Machine::recovery_reads`]), through every operator,
     /// reference and wrapper. A name the cfg gives that defines nothing, or a built-in the
     /// call graph cannot follow, proves nothing
     pub fn prove_unused<K: LookupKind>(&self) -> Option<UnusedProof<'run, K>> {
         let prog = self.prog;
-        let plan = &prog.plan;
         let proof = UnusedProof {
             brand: PhantomData,
             kind: PhantomData,
@@ -741,7 +739,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         };
         let hit = ops_reaching_pred(prog.hir.ops.defs(), &makes);
         let mut roots = Finalizers::resolved_roots(prog)?;
-        roots.extend(plan.recovery_reads());
+        roots.extend(self.m.recovery_reads());
         roots
             .into_iter()
             .all(|e| !expr_reaches_pred(e, &hit, &makes))
@@ -1167,7 +1165,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }
         };
         if let Some(regs) = &registers {
-            if !crate::par::search_uses_impure(self.prog) && *regs != *self.m.regs.borrow() {
+            if !crate::par::search_uses_impure(&self.m) && *regs != *self.m.regs.borrow() {
                 return Err(self.rejected());
             }
             if self.prog.possible

@@ -27,6 +27,7 @@ use warpspec_abi::{search_counts::ClosingTotals, wire::claim};
 use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named, generation_result};
+use crate::constraints::Asked;
 use crate::diagnostic::{DiagnosticPass, Thrown};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R, TlcError};
@@ -1314,9 +1315,7 @@ impl Lookups {
         let SeenInput::Supplied(states) = &self.seen else {
             return Ok(());
         };
-        if props.invariants.is_empty()
-            || par::inv_uses_level(m.prog)
-            || par::search_uses_impure(m.prog)
+        if props.invariants.is_empty() || par::inv_uses_level(m.prog) || par::search_uses_impure(m)
         {
             return Ok(());
         }
@@ -3983,7 +3982,8 @@ impl<'p> Machine<'p> {
         match &known.decided {
             Some(Decided::False) => return Ok(InModel::Pruned),
             Some(Decided::NotBoolean(_)) => {
-                let expr = self.prog.conjuncts[known.held].at.expr(self.prog);
+                let decided = &self.constraints().conjuncts(Asked::All)[known.held];
+                let expr = decided.at.expr(self.prog);
                 return Ok(InModel::NotBoolean(
                     Pruner::Constraint,
                     CheckError::predicate(self.prog, expr, "CONSTRAINT"),
@@ -3993,15 +3993,14 @@ impl<'p> Machine<'p> {
             None => {}
         }
         // the unreduced symmetry liveness pass checks only real pruners, never `_Possible!_Track`
-        let temporal = checks == Checks::Temporal;
-        let conjuncts_end = if temporal {
-            self.prog.user_conjuncts
-        } else {
-            self.prog.conjuncts.len()
+        let asked = match checks {
+            Checks::Temporal => Asked::Cfg,
+            Checks::All => Asked::All,
         };
+        let conjuncts = self.constraints().conjuncts(asked);
         self.level.set(level);
         let cx = Ctx::succ(None, t);
-        for c in &self.prog.conjuncts[known.held.min(conjuncts_end)..conjuncts_end] {
+        for c in &conjuncts[known.held.min(conjuncts.len())..] {
             match early::holds(self, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
                 Ok(true) => {}
                 Ok(false) => return Ok(InModel::Pruned),
@@ -4024,12 +4023,7 @@ impl<'p> Machine<'p> {
             self.level.set(level.saturating_sub(1));
             let cx = Ctx::succ(Some(s), t);
             let mut out = None;
-            let act_end = if temporal {
-                self.prog.user_action_constraints
-            } else {
-                self.prog.plan.action_constraints.len()
-            };
-            for c in &self.prog.plan.action_constraints[..act_end] {
+            for c in self.action_constraints(asked) {
                 match holds(c, &cx, Pruner::ActionConstraint) {
                     Ok(Some(res)) => {
                         out = Some(Ok(res));
@@ -4287,7 +4281,7 @@ impl<'m, 'p> Search<'m, 'p> {
             && self.cov.is_none()
             && self.dump.is_none()
             && self.cont.is_none()
-            && par::can_parallelize(self.prog, &self.limits, self.live.as_ref()))
+            && par::can_parallelize(self.m, &self.limits, self.live.as_ref()))
         .then(|| InitFan {
             m,
             prog,
@@ -4601,7 +4595,7 @@ impl<'m, 'p> Search<'m, 'p> {
             && self.cov.is_none()
             && self.dump.is_none()
             && self.cont.is_none()
-            && par::can_parallelize(self.prog, &self.limits, self.live.as_ref());
+            && par::can_parallelize(self.m, &self.limits, self.live.as_ref());
         let check_invs_on_kept = self.prog.plan.view.is_none()
             && self.perms.is_empty()
             && !par::inv_uses_level(self.prog);
@@ -7885,8 +7879,8 @@ impl<'m, 'p> Search<'m, 'p> {
             features: tr::SpecFeatures {
                 symmetry: !self.perms.is_empty(),
                 view: self.prog.plan.view.is_some(),
-                constraint: self.prog.user_conjuncts != 0,
-                action_constraint: self.prog.user_action_constraints != 0,
+                constraint: self.m.constraints().prunes_states(),
+                action_constraint: self.m.constraints().prunes_steps(),
             },
             failure,
             display: tr::TraceDisplayPolicy::Full,
@@ -8974,8 +8968,8 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
     fn initial(&self, node: u32) -> R<u32> {
         let search = self.search;
         let kept = &search.nodes[node as usize].state;
-        // with no user CONSTRAINT Init's first state in a view is the one the search kept for it
-        if search.prog.user_conjuncts == 0 {
+        // with no active CONSTRAINT Init's first state in a view is the one the search kept for it
+        if !search.m.constraints().prunes_states() {
             return self.number(kept);
         }
         if let Some(&hit) = self.initial.borrow().get(&node) {

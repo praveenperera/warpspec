@@ -216,8 +216,8 @@ pub fn infer_schema<'i, 's>(solved: Solved<'i, 's>) -> Result<Layout<'i, 's>, De
         None => None,
     };
     let plan = input.plan;
-    let has_constraints = !plan.constraints.is_empty();
-    let has_action_constraints = !plan.action_constraints.is_empty();
+    let has_constraints = !input.checks.constraints.is_empty();
+    let has_action_constraints = !input.checks.action_constraints.is_empty();
     let plan = LayoutPlan {
         schema,
         view,

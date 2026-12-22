@@ -2,7 +2,11 @@
 
 use std::fmt::Write;
 use std::fs;
-use warpspec_interp::{Limits, Options, Report, Stop, Verdict, check};
+use std::path::Path;
+use warpspec_interp::{
+    CompileRequest, CompileTarget, EffectGrant, Limits, Options, PossibleRegisters, Recorded,
+    Report, RunConfig, StartupOutcome, Stop, Verdict, check, startup,
+};
 
 fn model(body: &str, z: &str, binding: &str) -> Result<Report, Stop> {
     let dir = std::env::temp_dir().join(format!(
@@ -187,4 +191,223 @@ fn an_operator_table_uses_the_first_row_even_with_binary_search() {
         "",
         &rows,
     );
+}
+
+/// `ConstTrue` folds to TRUE at startup, though evaluating it again would give FALSE
+const FOLDED: &str = "---- MODULE M ----
+EXTENDS TLC, TLCExt, Naturals
+VARIABLE x
+ConstTrue == TLCGetOrDefault(1, TRUE)
+ASSUME TLCSet(1, FALSE)
+Below == x < 150
+Step == x' # 149
+Init == x \\in 0..99
+Next == x' = x + 100 \\/ x' = (x + 1) % 200
+Safe == x # 160
+====
+";
+
+/// A module whose always-TRUE constraints sit above the level their field allows
+const LEVELS: &str = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Prime == TRUE \\/ x' = 0
+Temp == TRUE \\/ []TRUE
+Init == x = 0
+Next == x' = 1 - x
+Safe == x = 0
+====
+";
+
+fn in_dir<T>(spec: &str, cfg: &str, run: impl FnOnce(&Path, &Path) -> T) -> T {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec_startup_constraints_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let (tla, config) = (dir.join("M.tla"), dir.join("M.cfg"));
+    fs::write(&tla, spec).unwrap();
+    fs::write(&config, cfg).unwrap();
+    let out = run(&tla, &config);
+    fs::remove_dir_all(dir).unwrap();
+    out
+}
+
+fn on_workers(spec: &str, cfg: &str, workers: u32) -> Result<Report, Stop> {
+    let options = Options {
+        workers,
+        ..Options::default()
+    };
+    in_dir(spec, cfg, |tla, config| {
+        check(tla, config, &options, Limits::default())
+    })
+}
+
+/// The state constraints and then the action constraints a compiler asks, by cfg name
+fn compiled_names(spec: &str, cfg: &str) -> [Vec<Option<String>>; 2] {
+    in_dir(spec, cfg, |tla, config| {
+        let run = RunConfig::recorded(Options::default(), Limits::default());
+        startup::<Recorded, _>(tla, config, run, |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("startup settled the check")
+            };
+            let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
+            let input = (ready.snapshot().unwrap().compiler_input(request)).unwrap();
+            let owned = |names: Vec<Option<&str>>| {
+                names.into_iter().map(|n| n.map(str::to_owned)).collect()
+            };
+            let (state, action) = input.constraint_names();
+            Ok([owned(state), owned(action)])
+        })
+        .unwrap()
+    })
+}
+
+/// TLC never asks a constraint its startup replaced with TRUE, and asks the ones after it. The
+/// levels are wide enough for the workers, whose machines take the coordinator's set
+#[test]
+fn a_folded_constraint_is_dropped_on_every_worker_and_the_next_one_kept() {
+    let kept =
+        "INIT Init\nNEXT Next\nCONSTRAINTS ConstTrue Below\nACTION_CONSTRAINTS ConstTrue Step\n";
+    let violated =
+        "INIT Init\nNEXT Next\nCONSTRAINT ConstTrue\nACTION_CONSTRAINT ConstTrue\nINVARIANT Safe\n";
+    for workers in [1, 4] {
+        // TLC with one worker: exit 0, 398 generated, 149 distinct, depth 2
+        let r = on_workers(FOLDED, kept, workers).unwrap();
+        assert_eq!(r.verdict, Verdict::Passed, "{workers} workers");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (398, 149, 2),
+            "{workers} workers"
+        );
+        // TLC with one worker: exit 12, 221 generated, 161 distinct, 60 -> 160
+        let r = on_workers(FOLDED, violated, workers).unwrap();
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Safe".into()
+            },
+            "{workers} workers"
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct),
+            (221, 161),
+            "{workers} workers"
+        );
+        let trace = r.trace.unwrap();
+        let xs: Vec<_> = (trace.json["trace"].as_array().unwrap().iter())
+            .map(|s| s["vars"]["x"].as_i64().unwrap())
+            .collect();
+        assert_eq!(xs, [60, 160], "{workers} workers");
+    }
+}
+
+/// A compiler is given the constraints the search asks, each with its own name, whichever of
+/// the cfg's startup dropped before it
+#[test]
+fn a_compiler_reads_the_kept_constraints_under_their_own_names() {
+    let some = |n: &str| Some(n.to_owned());
+    let names = |fields: &str| compiled_names(FOLDED, &format!("INIT Init\nNEXT Next\n{fields}"));
+    assert_eq!(
+        names("CONSTRAINTS ConstTrue Below\nACTION_CONSTRAINTS ConstTrue Step\n"),
+        [vec![some("Below")], vec![some("Step")]]
+    );
+    assert_eq!(
+        names("CONSTRAINT ConstTrue\nACTION_CONSTRAINT ConstTrue\n"),
+        [vec![], vec![]]
+    );
+    // the tracking predicates follow the kept constraints and have no name of their own
+    assert_eq!(
+        names(
+            "CONSTRAINTS ConstTrue Below\nACTION_CONSTRAINT ConstTrue\n_POSSIBLE Safe\n_POSSIBLE Step\n"
+        ),
+        [vec![some("Below"), None], vec![None]]
+    );
+}
+
+/// `_POSSIBLE` counts what the kept constraints let through, beside one startup dropped
+#[test]
+fn possible_predicates_are_tracked_beside_a_folded_constraint() {
+    let spec = "---- MODULE M ----
+EXTENDS TLC, TLCExt, Naturals
+VARIABLE x
+ConstTrue == TLCGetOrDefault(1, TRUE)
+ASSUME TLCSet(1, FALSE)
+RealConstraint == x < 2
+Init == x = 0
+Next == x' = x + 1
+AtOne == x = 1
+Moved == x' = 1
+====
+";
+    // TLC: exit 0, 3 generated, 2 distinct, depth 2
+    let r = on_workers(
+        spec,
+        "INIT Init\nNEXT Next\nCONSTRAINTS ConstTrue RealConstraint\nACTION_CONSTRAINT ConstTrue\n\
+         _POSSIBLE AtOne\n_POSSIBLE Moved\nCHECK_DEADLOCK FALSE\n",
+        1,
+    )
+    .unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (3, 2, 2)
+    );
+    let Some(PossibleRegisters::Counts { explorer, .. }) = r.possible else {
+        panic!("expected _POSSIBLE counts, got {:?}", r.possible)
+    };
+    assert_eq!(
+        explorer,
+        Some([("AtOne".to_owned(), 1), ("Moved".to_owned(), 1)].into())
+    );
+}
+
+/// Startup folds no body above constant level, even one that is always TRUE: TLC prints
+/// `PrintT("p") /\ (TRUE \/ x' = 0)` once per state. So such a constraint is never dropped, and
+/// one above its field's level stays refused
+#[test]
+fn a_constraint_above_its_fields_level_is_not_taken_for_a_folded_one() {
+    for (field, name) in [
+        ("CONSTRAINT", "Prime"),
+        ("CONSTRAINT", "Temp"),
+        ("ACTION_CONSTRAINT", "Temp"),
+    ] {
+        let cfg = format!("INIT Init\nNEXT Next\n{field} {name}\nINVARIANT Safe\n");
+        let refused = format!("the {field} {name} exceeds");
+        let r = on_workers(LEVELS, &cfg, 1);
+        assert!(
+            matches!(&r, Err(Stop::Unsupported(why)) if why.starts_with(&refused)),
+            "{field} {name}: {r:?}"
+        );
+    }
+}
+
+/// Processing a constraint discards a module-scoped binding on its body even where the written
+/// body is TRUE: TLC exits 12 with either constraint below and 0 without it. The binding stays
+/// refused there, and the same cfg without the constraint is answered
+#[test]
+fn a_constant_true_constraint_over_a_scoped_binding_is_refused() {
+    let spec = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+F == FALSE
+C == TRUE
+Init == x = 0
+Next == x' = 1 - x
+Inv == C => x = 0
+====
+";
+    let base = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT C <- [M] F\n";
+    for field in ["CONSTRAINT", "ACTION_CONSTRAINT"] {
+        let r = on_workers(spec, &format!("{base}{field} C\n"), 1);
+        let refused = format!("the {field} C, whose body a module-scoped cfg binding binds");
+        assert!(
+            matches!(&r, Err(Stop::Unsupported(why)) if why.starts_with(&refused)),
+            "{field}: {r:?}"
+        );
+    }
+    let r = on_workers(spec, base, 1).unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (3, 2));
 }
