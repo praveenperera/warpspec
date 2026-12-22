@@ -49,6 +49,8 @@ Prop == {formula}
 V == x
 Collapsed == IF x < 2 THEN 0 ELSE x
 Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Reached == <>(x = 2)
+BadLater == <>(x = 2 /\ 1 \div (x - 1) = 1)
 ====
 "
             ),
@@ -266,6 +268,135 @@ fn startup_initial_invariant_and_step_failures_stay_distinct() {
             invariant: "line 13, col 26 to line 13, col 34 of module T".into()
         }
     );
+}
+
+/// TLC decides such a PROPERTY as it expands the first state (exit 12), before the liveness
+/// check of the whole graph and before `Next` fails on the state after it
+#[test]
+fn a_property_that_folds_to_false_is_violated_as_the_first_state_is_expanded() {
+    let formulas = [
+        "IF FALSE THEN <>FALSE ELSE FALSE",
+        "IF FALSE THEN [](x < 1) ELSE FALSE",
+        "IF FALSE THEN <>(x = 1) ELSE 1 = 2",
+        "IF TRUE THEN FALSE ELSE <>(x = 1)",
+        r"L :: ([](x >= 0) /\ FALSE)",
+        r"L :: (1 = 2 /\ [](x < 9))",
+        // these keep a state predicate or a box in the tableau
+        "IF FALSE THEN <>FALSE ELSE x = 1",
+        "IF x = 1 THEN <>(x = 1) ELSE FALSE",
+        "L :: ([]([]FALSE))",
+        r"\E i \in {} : <>(x = i)",
+        r"~(TRUE \/ <>(x = 1))",
+    ];
+    // generated, distinct and queued states as TLC counts them where it stops
+    let nexts = [
+        (r"x < 2 /\ x' = x + 1", (2, 2, 1)),
+        (r"x < 2 /\ x' = <<1>>[x + 1]", (2, 2, 1)),
+        ("UNCHANGED x", (2, 1, 0)),
+    ];
+    for formula in formulas {
+        for (next, counts) in nexts {
+            for workers in [1, 4] {
+                let at = format!("{formula} with Next == {next} on {workers}");
+                let r = Model::configured(
+                    formula,
+                    "x = 0",
+                    next,
+                    "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE",
+                )
+                .with_workers(12, workers)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                assert_eq!(
+                    r.verdict,
+                    Verdict::PropertyViolated {
+                        kind: PropertyKind::SafetyTemporal,
+                        property: "Prop".into()
+                    },
+                    "{at}"
+                );
+                assert_eq!(
+                    (r.stats.generated, r.stats.distinct, r.stats.queue),
+                    counts,
+                    "{at}"
+                );
+                assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)], "{at}");
+            }
+        }
+    }
+}
+
+/// A `<>[]` or `[]<>` part, the SPECIFICATION's or its fairness included, needs a cycle, so
+/// TLC finds the violation only in the finished graph (exit 13), or reports what fails in
+/// `Next` before it (exit 75)
+#[test]
+fn a_false_property_beside_a_cyclic_part_waits_for_the_whole_graph() {
+    let cases = [
+        ("<>[]FALSE", "INIT Init\nNEXT Next"),
+        ("[]<>FALSE", "INIT Init\nNEXT Next"),
+        (r"[](x = 0) \/ <>[]FALSE", "INIT Init\nNEXT Next"),
+        (r"[](x = 0) \/ []<>FALSE", "INIT Init\nNEXT Next"),
+        ("<>FALSE", "INIT Init\nNEXT Next"),
+        // `Spec` assumes WF_x(Next)
+        ("IF FALSE THEN <>FALSE ELSE FALSE", "SPECIFICATION Spec"),
+    ];
+    for (formula, config) in cases {
+        let config = format!("{config}\nCHECK_DEADLOCK FALSE");
+        let r = Model::configured(formula, "x = 0", r"x < 2 /\ x' = x + 1", &config)
+            .run(13)
+            .unwrap_or_else(|e| panic!("{formula}: {e:?}"));
+        assert!(
+            matches!(&r.verdict, Verdict::LivenessViolated { property, .. } if property == "Prop"),
+            "{formula}: {:?}",
+            r.verdict
+        );
+        assert_eq!((r.stats.generated, r.stats.distinct), (3, 3), "{formula}");
+    }
+
+    let r = Model::configured(
+        "<>FALSE",
+        "x = 0",
+        r"x < 2 /\ x' = <<1>>[x + 1]",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE",
+    )
+    .run(75)
+    .unwrap();
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 2));
+}
+
+/// TLC negates all the PROPERTYs at once, so one that folds to FALSE decides the check on the
+/// first state whichever comes first in the cfg, and the others' atoms are never evaluated
+#[test]
+fn a_property_that_folds_to_false_decides_the_check_for_the_others() {
+    for config in ["PROPERTY Reached", "PROPERTY BadLater"] {
+        let config = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{config}");
+        let r = Model::configured(
+            "IF FALSE THEN <>FALSE ELSE FALSE",
+            "x = 0",
+            r"x < 2 /\ x' = x + 1",
+            &config,
+        )
+        .run(12)
+        .unwrap_or_else(|e| panic!("{config}: {e:?}"));
+        assert_eq!(
+            r.verdict,
+            Verdict::PropertyViolated {
+                kind: PropertyKind::SafetyTemporal,
+                property: "Prop".into()
+            },
+            "{config}"
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (2, 2, 1),
+            "{config}"
+        );
+        assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)], "{config}");
+    }
 }
 
 #[test]

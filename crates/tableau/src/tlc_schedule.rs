@@ -568,6 +568,9 @@ pub fn build_solutions(
         ae_action: Vec<u32>,
         ae_state: Vec<u32>,
         ea_action: Vec<u32>,
+        /// Whether the disjunct has a `[]<>` or `<>[]` part, which reads no atom when its body
+        /// is a constant, so the lists above cannot tell
+        cyclic: bool,
         tfs: Vec<Tf>,
         check: usize,
     }
@@ -585,12 +588,14 @@ pub fn build_solutions(
                         let Tf::Always(body) = &**inner else {
                             unreachable!("<>[] checked above")
                         };
+                        pem.cyclic = true;
                         body.ordered_atoms(&mut pem.ea_action);
                     }
                     Tf::Always(inner) if c.is_promise_free_pem() => {
                         let Tf::Eventually(body) = &**inner else {
                             unreachable!("[]<> checked above")
                         };
+                        pem.cyclic = true;
                         if body.has_step() {
                             body.ordered_atoms(&mut pem.ae_action);
                         } else {
@@ -601,6 +606,10 @@ pub fn build_solutions(
                 }
             }
             let tf = match pem.tfs.len() {
+                // with no fairness and no part at all the disjunct is TRUE itself, which TLC
+                // classifies as a tableau formula like any other (`classifyExpr`), so its
+                // tableau reaches the empty accepting particle on the first expansion
+                0 if fair.is_empty() && !pem.cyclic => Some(Tf::Bool(true)),
                 0 => None,
                 1 => pem.tfs.pop(),
                 _ => Some(Tf::And(std::mem::take(&mut pem.tfs))),
@@ -701,10 +710,8 @@ pub fn build_solutions(
         }
         // fairness puts a `[]<>` part in every disjunct of `livespec /\ ~prop`
         let mut safety_checks = Vec::new();
-        for p in pems.iter().filter(|_| fair.is_empty()) {
-            if p.ae_action.is_empty() && p.ae_state.is_empty() && p.ea_action.is_empty() {
-                push_uniq(&mut safety_checks, p.check);
-            }
+        for p in pems.iter().filter(|p| fair.is_empty() && !p.cyclic) {
+            push_uniq(&mut safety_checks, p.check);
         }
         for pem in pems {
             for a in pem.ae_action.into_iter().chain(pem.ea_action) {
@@ -935,6 +942,48 @@ mod tests {
                 .all(|s| s.nodes.iter().flatten().all(|&l| l >> 1 != 0)),
             "{s_c:?}"
         );
+    }
+
+    /// TLC classifies a disjunct TRUE as a tableau formula, so the first expansion reaches its
+    /// empty accepting particle, while a constant under `<>[]` or `[]<>` needs a cycle
+    #[test]
+    fn a_disjunct_that_is_true_gets_a_tableau_and_a_constant_cycle_does_not() {
+        let [s] = &solutions(&[Tf::Bool(true)])[..] else {
+            panic!("one solution")
+        };
+        assert_eq!(s.safety_checks, [0]);
+        // no particle reads an atom, and the initial one steps to the accepting sink
+        assert_eq!(s.init_particles, 1);
+        let sink = s
+            .particles
+            .iter()
+            .position(|p| p.accepting)
+            .expect("a sink");
+        assert_eq!(s.particles[0].next, [sink as u32]);
+        assert!(s.particles.iter().all(|p| p.lits.is_empty() && !p.blocked));
+
+        for f in [
+            Tf::eventually(Tf::always(Tf::Bool(true))),
+            Tf::always(Tf::eventually(Tf::Bool(true))),
+        ] {
+            let [s] = &solutions(std::slice::from_ref(&f))[..] else {
+                panic!("one solution for {f:?}")
+            };
+            assert_eq!(s.safety_checks, [0; 0], "{f:?}");
+            assert_eq!(s.particles, [], "{f:?}");
+        }
+
+        let fair = [Fair {
+            strong: false,
+            enabled: 0,
+            step: 0,
+        }];
+        let s = build_solutions(&fair, &[Tf::Bool(true)], &[Some(0)], 1, &mut || Ok(())).unwrap();
+        let [s] = &s.solutions[..] else {
+            panic!("one solution under fairness")
+        };
+        assert_eq!(s.safety_checks, [0; 0]);
+        assert_eq!(s.particles, []);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged. The interpreter refused it before.
 - The interpreter evaluates a definition that passes a state-reading operator, such as a fold over a `LAMBDA`, at each use as TLC does instead of reporting a false evaluation error. An unused one no longer stops the check.
 - A recursive function that reads the state only through an operator argument, such as `f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]`, keeps no state, as in TLC. Its domain and any entry that needs no state answer, and an entry that reads the state is an evaluation error (exit 75) instead of a pass. The compiled backends decline a search that uses one.
+- A PROPERTY that folds to FALSE, such as `IF FALSE THEN <>FALSE ELSE FALSE` or `L :: ([](x >= 0) /\ FALSE)`, is violated on the first state with exit 12, as in TLC. The interpreter reported it after the search with exit 13, or exit 75 if `Next` failed first.
 - `--gpu-report` works again with the new compiler. It lists every PROPERTY, variable and runtime operator the GPU cannot check, with its place in the spec, and never writes a file or starts a process.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU instead of stopping with a fault. `--gpu` stops with the reason.
 

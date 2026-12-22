@@ -1049,16 +1049,24 @@ pub struct PropertyPlan {
 /// Builds the checks of `input`'s temporal conjuncts: each disjunct of a conjunct's negation,
 /// with the SPECIFICATION's assumptions, becomes a check with its tableau, except one that
 /// reads no atom and whose tableau has no node, which no behavior can satisfy, without a
-/// fairness constraint whose atoms TLC would read for it. `tick` is called through each
-/// tableau's expansion and TLC's evaluation schedule ([`build_solutions`]), which a caller
-/// with a deadline stops through its error
+/// fairness constraint whose atoms TLC would read for it. A conjunct that folds to FALSE is
+/// violated by every behavior the assumptions allow, so it is the only one checked. `tick` is
+/// called through each tableau's expansion and TLC's evaluation schedule ([`build_solutions`]),
+/// which a caller with a deadline stops through its error
 pub fn assemble<X, E>(
     input: &PlanInput<'_, X, E>,
     tick: &mut dyn FnMut() -> R<()>,
 ) -> R<PropertyPlan> {
     let mut checks_tf: Vec<(String, Tf)> = Vec::new();
     let mut tautology = !input.temporal.is_empty();
-    for (name, f) in input.temporal {
+    // TLC checks the negation of all the PROPERTIES at once (`Liveness.parseLiveness`), so one
+    // that folds to FALSE makes that TRUE whatever the others say, and TLC reads none of them
+    let decided = input
+        .temporal
+        .iter()
+        .find(|(_, f)| f.neg() == Tf::Bool(true));
+    let temporal = decided.map_or(input.temporal, std::slice::from_ref);
+    for (name, f) in temporal {
         // TLC refuses the PROPERTYs as a tautology where its whole liveness formula, the
         // assumptions with the negations, folds to FALSE
         for d in f.neg().disjuncts() {
@@ -1226,6 +1234,46 @@ mod tests {
             ]
         );
         assert_eq!(solution.state, [1]);
+    }
+
+    #[test]
+    fn a_conjunct_that_folds_to_false_is_the_only_one_checked() {
+        let mut atoms = Atoms::<(), ()>::default();
+        for _ in 0..2 {
+            atoms.state_atom(AtomKind::Pred(()), &(), String::new());
+        }
+        let temporal = [
+            ("Q".into(), Tf::eventually(Tf::State(0, true))),
+            ("P".into(), Tf::Bool(false)),
+            ("R".into(), Tf::eventually(Tf::State(1, true))),
+        ];
+        let plan = |temporal: &[(String, Tf)]| {
+            assemble(
+                &PlanInput {
+                    state_atoms: 2,
+                    step_atoms: &atoms.step,
+                    temporal,
+                    assume: &[],
+                    fair: &[],
+                    leading_state: &[],
+                    extra_step: &[],
+                },
+                &mut || Ok(()),
+            )
+            .unwrap()
+        };
+        let checked = |p: &PropertyPlan| -> Vec<String> {
+            p.checks.iter().map(|c| c.property.clone()).collect()
+        };
+
+        let decided = plan(&temporal);
+        assert_eq!(checked(&decided), ["P"]);
+        assert_eq!(decided.state_order, [0; 0]);
+        assert!(!decided.tautology);
+
+        let both = plan(&[temporal[0].clone(), temporal[2].clone()]);
+        assert_eq!(checked(&both), ["Q", "R"]);
+        assert_eq!(both.state_order, [0, 1]);
     }
 
     #[derive(Clone, Debug)]
