@@ -22,7 +22,8 @@ const MAX_TABLE: usize = 1 << 20;
 /// A member as the position each moved atom goes to
 type Member = Box<[u16]>;
 
-/// A SYMMETRY's group of permutations of model values, its identity left out
+/// A SYMMETRY's group of permutations of model values, its identity left out: at least one
+/// member that moves some value, so holding a group means TLC reduces by it
 #[derive(Debug)]
 pub(crate) struct Group {
     /// Every model value a member moves, each once
@@ -65,10 +66,10 @@ fn after(p: &Member, q: &Member) -> Member {
 }
 
 impl Group {
-    /// The group of `input`'s SYMMETRY, none where the cfg names none. A set of fewer than two
-    /// permutations gives a group of the identity alone, under which TLC reduces nothing
+    /// The group of `input`'s SYMMETRY, none where the cfg names none or its set resolves to no
+    /// permutation besides the identity, under which TLC checks every state as it stands
     pub fn parse(input: &CompilerInput<'_>) -> Result<Option<Group>, DeclineReason> {
-        if input.plan.symmetry.is_none() {
+        if input.plan.symmetry.is_none() || input.permutations.is_empty() {
             return Ok(None);
         }
         let mut atoms = Vec::new();
@@ -120,11 +121,6 @@ impl Group {
             members,
             generators,
         }))
-    }
-
-    /// Whether the group holds the identity alone
-    pub fn is_trivial(&self) -> bool {
-        self.members.is_empty()
     }
 
     /// Members besides the identity

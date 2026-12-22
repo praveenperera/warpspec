@@ -271,30 +271,44 @@ Next == x' \in P",
 /// operator is written with, and reduces nothing where the set is no larger
 #[test]
 fn a_symmetry_no_larger_than_its_arguments_reduces_nothing() {
-    for (name, sym, counts) in [
+    for (name, sym, counts, reduces) in [
         (
             "SymWritten",
             "{[p \\in P |-> p], [p \\in P |-> Turn(p)]}",
             (27, 244, 4),
+            false,
         ),
-        ("SymChosen", "IF p1 # p2 THEN Pair ELSE {}", (27, 244, 4)),
+        (
+            "SymChosen",
+            "IF p1 # p2 THEN Pair ELSE {}",
+            (27, 244, 4),
+            false,
+        ),
         (
             "SymChosenAll",
             "IF p1 # p2 THEN Permutations(P) ELSE {}",
             (7, 64, 3),
+            true,
         ),
-        ("SymJoined", "Pair \\cup Pair", (27, 244, 4)),
+        ("SymJoined", "Pair \\cup Pair", (27, 244, 4), false),
         (
             "SymJoinedMore",
             "Pair \\cup Permutations({p2, p3})",
             (7, 64, 3),
+            true,
         ),
-        ("SymApplied", "[i \\in {1} |-> Pair][1]", (27, 244, 4)),
-        ("SymAlias", "Pair", (15, 136, 4)),
+        (
+            "SymApplied",
+            "[i \\in {1} |-> Pair][1]",
+            (27, 244, 4),
+            false,
+        ),
+        ("SymAlias", "Pair", (15, 136, 4), true),
         (
             "SymFiltered",
             "{g \\in Permutations(P) : g[p3] = p3}",
             (15, 136, 4),
+            true,
         ),
     ] {
         let body = format!(
@@ -308,7 +322,54 @@ Sym == {sym}
 Init == f = [p \in P |-> p1]
 Next == \E p, q \in P : f' = [f EXCEPT ![p] = q]"
         );
-        case(name, &body, "").compiles(End::Pass, counts);
+        let compiled = case(name, &body, "").compiles(End::Pass, counts);
+        assert_eq!(compiled.lir().meta.symmetry, reduces, "{name}");
+    }
+}
+
+/// Under a VIEW alone TLC never normalizes a variable the VIEW leaves out, and a SYMMETRY that
+/// resolves to no permutation leaves it so: the test of `<<1, "a">>` still enters the filter,
+/// where TLC fails comparing 1 with "a" (exit 75)
+#[test]
+fn a_view_with_a_symmetry_of_identities_keeps_filters_lazy() {
+    for (name, constants, sym) in [
+        ("TrivialSymViewFilter", "m", r"{[v \in {m} |-> v]}"),
+        ("TwoIdSymViewFilter", "a, b, m", "S"),
+    ] {
+        let set = match sym {
+            "S" => r"S == {[v \in {a} |-> v], [v \in {b} |-> v]}",
+            _ => "",
+        };
+        let body = format!(
+            r#"EXTENDS Integers, Sequences, TLC
+CONSTANTS {constants}
+VARIABLES x, d
+{set}
+Sym == {sym}
+V == x
+Init == x = 0 /\ d = {{p \in {{m, "a"}} \X {{1}} : p[1] = m}}
+Next == x' = x /\ d' = d
+Inv == ~(<<"a", 1>> \in d) /\ ~(<<1, "a">> \in d)
+Low == x = 0"#
+        );
+        let check = |invariant: &str| {
+            let given: String = constants
+                .split(", ")
+                .map(|c| format!("{c} = {c} "))
+                .collect();
+            Case::new(
+                name,
+                &body,
+                &format!(
+                    "CONSTANTS {given}\nINIT Init\nNEXT Next\nVIEW V\nSYMMETRY Sym\nINVARIANT {invariant}\nCHECK_DEADLOCK FALSE\n"
+                ),
+            )
+        };
+        check("Inv").refused(Decline::Identity);
+        // an invariant that leaves the filter alone compiles, keyed by the VIEW with no orbits
+        let compiled = check("Low").compiles(End::Pass, (1, 2, 1));
+        let meta = &compiled.lir().meta;
+        assert!(meta.view && !meta.symmetry, "{name}");
     }
 }
 

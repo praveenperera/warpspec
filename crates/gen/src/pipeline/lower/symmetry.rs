@@ -85,8 +85,8 @@ fn holds_model(rep: &Rep) -> bool {
     }
 }
 
-/// Emits [`CANON`], which every function that keys a state calls. A group of the identity
-/// alone, which reduces nothing, gives each state itself
+/// Emits [`CANON`], which every function that keys a state calls. Where no variable can hold a
+/// model value it gives each state itself
 pub(super) fn canon(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
@@ -96,7 +96,7 @@ pub(super) fn canon(
     let moving: Vec<usize> = (0..l.var_reps.len())
         .filter(|&i| holds_model(&l.var_reps[i]))
         .collect();
-    let images = if group.is_trivial() || moving.is_empty() {
+    let images = if moving.is_empty() {
         None
     } else {
         let models = l.u.values(Kind::Model);

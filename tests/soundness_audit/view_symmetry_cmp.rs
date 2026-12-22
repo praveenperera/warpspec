@@ -523,6 +523,55 @@ fn view_symmetry_refuses_a_lazy_filter_beside_a_complete_projection() {
     );
 }
 
+/// A SYMMETRY that resolves to no permutation leaves the VIEW's omitted `d` a lazy filter, so
+/// TLC fails comparing 1 with "a" (exit 75, 1 state). No engine may pass it: each refuses the
+/// membership test, whose answer depends on whether TLC has listed the filter
+#[test]
+fn view_with_a_symmetry_of_identities_never_passes_a_lazy_filter() {
+    let trivial = r#"---- MODULE TrivialSymViewFilter ----
+EXTENDS Integers, Sequences, TLC
+CONSTANTS m
+VARIABLES x, d
+Sym == {[v \in {m} |-> v]}
+V == x
+Init == x = 0 /\ d = {p \in {m, "a"} \X {1} : p[1] = m}
+Next == x' = x /\ d' = d
+Inv == ~(<<"a", 1>> \in d) /\ ~(<<1, "a">> \in d)
+Low == x = 0
+====
+"#;
+    let two = trivial
+        .replace("TrivialSymViewFilter", "TwoIdSymViewFilter")
+        .replace("CONSTANTS m", "CONSTANTS a, b, m")
+        .replace(
+            r"Sym == {[v \in {m} |-> v]}",
+            "S == {[v \\in {a} |-> v], [v \\in {b} |-> v]}\nSym == S",
+        );
+    let rest = "INIT Init\nNEXT Next\nVIEW V\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    for (name, tla, constants) in [
+        ("TrivialSymViewFilter", trivial, "m = m"),
+        ("TwoIdSymViewFilter", &two, "a = a b = b m = m"),
+    ] {
+        let cfg = format!("CONSTANTS {constants}\n{rest}");
+        check_projection(
+            name,
+            tla,
+            &format!("{cfg}INVARIANT Inv\n"),
+            &Tlc::Unsupported,
+            None,
+        );
+        // an invariant that leaves the filter alone passes everywhere
+        let want = Tlc::Passed((1, 2, 1));
+        check_projection(
+            name,
+            tla,
+            &format!("{cfg}INVARIANT Low\n"),
+            &want,
+            Some(&want),
+        );
+    }
+}
+
 #[test]
 fn view_symmetry_refuses_partial_derived_and_context_reads() {
     for (name, view) in [
