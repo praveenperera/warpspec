@@ -3392,7 +3392,7 @@ fn a_continued_check_refuses_a_trace_dump() {
     let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(
-        text.contains("Error: option -dumpTrace is not supported"),
+        text.contains("Error: warpspec does not run -dumpTrace together with -continue"),
         "{text}"
     );
     assert!(!text.contains("states generated"), "{text}");
