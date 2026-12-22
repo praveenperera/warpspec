@@ -3038,3 +3038,169 @@ V == <<x,y>>",
         },
     );
 }
+
+/// How the compiled test of a set hiding members of the sets behind it is proven: by the sort
+/// those members share, or by survivors that already have the candidate's
+#[test]
+fn a_test_of_hidden_members_compiles_where_its_candidate_is_proven() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    let kept_model = r#"{p \in {m, "a"} \X {1} : p[1] = m}"#;
+    let no_edges = r"{e \in {1, 2} \X {1, 2} : FALSE}";
+    let same = "y' = y";
+    let cases = [
+        (kept_model, same, r"<<m, 1>> \in y", true),
+        (kept_model, same, r"<<1, 1>> \notin y", false),
+        (no_edges, same, r"<<1, 2>> \notin y", true),
+        (no_edges, same, r"<<m, 2>> \notin y", true),
+        (no_edges, same, r"<<1, 2, 3>> \notin y", true),
+        (no_edges, same, r#"<<"a", 2>> \notin y"#, false),
+        (no_edges, same, r"{<<1, 2>>} \cap y = {}", true),
+        (no_edges, same, r#"{<<1, "a">>} \cap y = {}"#, false),
+        // the sort passes through each operator built on the hiding set
+        (
+            r"{e \in {d \in {1, 2} \X {1, 2} : FALSE} : TRUE}",
+            same,
+            r#"<<"a", 2>> \notin y"#,
+            false,
+        ),
+        (
+            r"{e \in {1, 2} \X {1, 2} : FALSE} \cup ({1} \X {2})",
+            same,
+            r"<<1, 2>> \in y",
+            true,
+        ),
+        (
+            r"SUBSET {e \in {1, 2} \X {1, 2} : FALSE}",
+            same,
+            r"{<<1, 2>>} \notin y",
+            true,
+        ),
+        (
+            r"SUBSET {e \in {1, 2} \X {1, 2} : FALSE}",
+            same,
+            r#"{<<"a", 2>>} \notin y"#,
+            false,
+        ),
+        // each factor of an empty product keeps its own sort
+        ("{}", same, r"<<1, 2>> \notin y \X y", true),
+        // a product written at the test is tested factor by factor, so its error compiles, and
+        // one behind a definition is a value that lists nothing
+        ("{}", same, r#"<<"a", 1>> \notin {1} \X y"#, true),
+        (
+            "{}",
+            same,
+            r#"LET S == {1} \X y IN <<"a", 1>> \notin S"#,
+            false,
+        ),
+        (
+            r"[{2, 3} -> {}]",
+            same,
+            r"[i \in {2, 3} |-> 1] \notin y",
+            true,
+        ),
+        (r"[{1, 2} -> {}]", same, r"<<1, 2>> \notin y", true),
+        (
+            r"{f \in [{2, 3} -> {1}] : FALSE}",
+            same,
+            r#"[i \in {2, 3} |-> "a"] \notin y"#,
+            false,
+        ),
+        // an enumeration lists all it compares with, and a set taken out of one may not
+        (
+            r"{{e \in {1, 2} \X {1, 2} : FALSE}}",
+            same,
+            r"{} \in y",
+            true,
+        ),
+        (
+            r"{{e \in {1, 2} \X {1, 2} : FALSE}}",
+            same,
+            r#"\A s \in y : <<"a", 1>> \notin s"#,
+            false,
+        ),
+        (
+            r"{{{e \in {1, 2} \X {1, 2} : FALSE}}}",
+            same,
+            r#"\A t \in y : \A s \in t : <<"a", 1>> \notin s"#,
+            false,
+        ),
+        (
+            r"<<<<{e \in {1, 2} \X {1, 2} : FALSE}>>>>",
+            same,
+            r#"<<"a", 1>> \notin y[1][1]"#,
+            false,
+        ),
+        // two assignments hiding members of different sorts prove neither
+        (
+            r"{e \in {1} \X {1} : FALSE}",
+            r#"y' = {e \in {"a"} \X {1} : FALSE}"#,
+            r"<<1, 1>> \notin y",
+            false,
+        ),
+    ];
+    for (set, next, test, compiles) in cases {
+        let tla = module(
+            "Hidden",
+            &format!(
+                r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ {next}
+Inv == IF x = 0 THEN TRUE ELSE {test}
+V == x"
+            ),
+        );
+        let cfg =
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\nVIEW V\n";
+        with_input(&tla, cfg, |input| {
+            match (pipeline::compile(input, probe()), compiles) {
+                (Ok(_), true) => {}
+                (
+                    Err(LowerError::Declined(DeclineReason::IdentitySensitive {
+                        op: Some(id),
+                        ..
+                    })),
+                    false,
+                ) if id == op(input, "Inv") => {}
+                (got, _) => panic!("{set}, {next}, {test}: {:?}", got.err()),
+            }
+        });
+    }
+}
+
+/// A sequence variable with too many values to hold one by one is proven by the sort of its
+/// elements at each position of the tuples behind the filter
+#[test]
+fn a_sequence_known_by_its_elements_is_tested_beside_hidden_tuples() {
+    use warpspec_gen::pipeline::{self, lower::LowerError};
+
+    for (first, compiles) in [("{1, 2}", true), (r#"{"a"}"#, false)] {
+        let tla = module(
+            "HiddenTuples",
+            &format!(
+                r"EXTENDS Integers, Sequences
+VARIABLES s, y
+Init == s = <<>> /\ y = {{t \in {first} \X {{1, 2}} : FALSE}}
+Next == \E n \in 1..5 : Len(s) < 6 /\ s' = Append(s, n) /\ y' = y
+Inv == s \notin y
+V == s"
+            ),
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nVIEW V\n";
+        with_input(&tla, cfg, |input| {
+            match (pipeline::compile(input, probe()), compiles) {
+                (Ok(_), true) => {}
+                (
+                    Err(LowerError::Declined(DeclineReason::IdentitySensitive {
+                        op: Some(id),
+                        ..
+                    })),
+                    false,
+                ) if id == op(input, "Inv") => {}
+                (got, _) => panic!("{first}: {:?}", got.err()),
+            }
+        });
+    }
+}

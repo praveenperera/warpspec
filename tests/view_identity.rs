@@ -727,3 +727,179 @@ V == x"
         }
     }
 }
+
+/// TLC tests membership in a set it keeps lazily through the sets it was built from, which the
+/// listed members may hide: a filter, `\cap` or `\` drops some, and an empty factor drops them
+/// all. Where comparing the candidate with a hidden member is TLC's error, no compiled backend
+/// answers in any storage mode, and where its sort proves it comparable with all of them,
+/// every one does. The exits and counts are TLC 2026.11.28's
+#[test]
+fn sets_hiding_members_answer_as_tlc_or_stop() {
+    let every = ["x"].as_slice();
+    let both = ["x", ""].as_slice();
+    let listed = ["x", "<<x, y>>"].as_slice();
+    let all = ["x", "<<x, y>>", ""].as_slice();
+    let kept_model = r#"{p \in {m, "a"} \X {1} : p[1] = m}"#;
+    let kept_none = r"{p \in {1} \X {1} : p[1] = 2}";
+    let kept_function = r#"{f \in [{1} -> {m, "a"}] : f[1] = m}"#;
+    let no_edges = r"{e \in {1, 2} \X {1, 2} : FALSE}";
+    // the interpreter stops on a stored filter whose answer turns on whether TLC has listed it
+    let stops = 1;
+    for (set, test, views, tlc_exit, interp_exit) in [
+        (kept_model, r"<<1, 1>> \notin y", every, 76, stops),
+        (kept_model, r"~({<<1, 1>>} \subseteq y)", every, 76, stops),
+        (kept_none, r#"<<"a", 1>> \notin y"#, every, 76, stops),
+        (kept_none, r#"~(<<"a", 1>> \in y)"#, every, 76, stops),
+        (kept_none, r#"{<<"a", 1>>} \cap y = {}"#, every, 76, stops),
+        (kept_none, r#"{<<"a", 1>>} \ y # {}"#, every, 76, stops),
+        (
+            kept_model,
+            r"[i \in y |-> TRUE][<<m, 1>>] /\ [i \in y |-> TRUE][<<1, 1>>]",
+            every,
+            76,
+            stops,
+        ),
+        (
+            r"{f \in [{1} -> {1}] : f[1] = 2}",
+            r#"<<"a">> \notin y"#,
+            every,
+            76,
+            stops,
+        ),
+        (kept_function, r"<<1>> \notin y", every, 76, stops),
+        (
+            r#"{r \in [a : {m, "a"}] : r.a = m}"#,
+            r"[a |-> 1] \notin y",
+            every,
+            76,
+            stops,
+        ),
+        (
+            r"{r \in [a : {1}] : r.a = 2}",
+            r#"[a |-> "a"] \notin y"#,
+            every,
+            76,
+            stops,
+        ),
+        (
+            r#"({m, "a"} \X {1}) \cap ({m} \X {1})"#,
+            r"<<1, 1>> \notin y",
+            every,
+            76,
+            76,
+        ),
+        (
+            r#"({m, "a"} \X {1}) \ {<<"a", 1>>}"#,
+            r"<<1, 1>> \notin y",
+            both,
+            76,
+            76,
+        ),
+        (r"{1} \X {}", r#"<<"a", 1>> \notin y"#, both, 76, 76),
+        (r"[{1} -> {}]", r"[a |-> 1] \notin y", every, 76, 76),
+        (
+            r"[a : {1}, b : {}]",
+            r#"[a |-> "a", b |-> 1] \notin y"#,
+            every,
+            76,
+            76,
+        ),
+        (
+            r"({1} \X {2}) \cup ({3} \X {})",
+            r#"<<"a", 1>> \notin y"#,
+            every,
+            76,
+            76,
+        ),
+        (kept_model, r"<<m, 1>> \in y", listed, 0, 0),
+        (kept_function, r"<<m>> \in y", listed, 0, 0),
+        (
+            r"{p \in {1} \X {2} : p[1] = 1}",
+            r"<<1, 2>> \in y",
+            listed,
+            0,
+            0,
+        ),
+        (r"{i \in SUBSET {1} : TRUE}", r"{1} \in y", listed, 0, 0),
+        // the sets behind an empty listing hold pairs of the candidate's own sort
+        (no_edges, r"<<1, 2>> \notin y", all, 0, 0),
+        (r"{1, 2} \X {}", r"<<1, 2>> \notin y", both, 0, 0),
+        (
+            r"({1} \X {2}) \cup ({3} \X {})",
+            r"<<3, 2>> \notin y",
+            every,
+            0,
+            0,
+        ),
+        // a set written at the test is tested part by part, which reaches what it does not list
+        (r"{1}", r#"<<"a", 1>> \notin (y \X {})"#, both, 76, 76),
+        (r"{1}", r#"<<1, "a">> \notin (y \X {})"#, both, 0, 0),
+        (
+            r"{1}",
+            r#"<<2, "a">> \notin {p \in {1} \X {1} : p[1] = 2}"#,
+            both,
+            0,
+            0,
+        ),
+        // a definition holds the set it names, listing and all
+        (
+            r"{1}",
+            r#"LET S == {1} \X {} IN <<"a", 1>> \notin S"#,
+            both,
+            76,
+            76,
+        ),
+    ] {
+        for view in views {
+            let mut module = format!(
+                r"EXTENDS Integers
+CONSTANT m
+VARIABLES x, y
+Init == x = 0 /\ y = {set}
+Next == x = 0 /\ x' = 1 /\ y' = y
+Inv == IF x = 0 THEN TRUE ELSE {test}"
+            );
+            let mut cfg = "INVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m".to_owned();
+            if !view.is_empty() {
+                module.push_str(&format!("\nV == {view}"));
+                cfg.push_str("\nVIEW V");
+            }
+            // each backend builds its own model, so they run side by side
+            std::thread::scope(|scope| {
+                for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+                    let (module, cfg) = (&module, &cfg);
+                    scope.spawn(move || {
+                        let dir = tempfile::tempdir().unwrap();
+                        let spill = dir.path().join("spill");
+                        let modes = [
+                            &[][..],
+                            &["--compact", "1024"],
+                            &["--spill", spill.to_str().unwrap(), "--spill-ram", "0"],
+                        ];
+                        // compact and spill require a compiled search, including under auto
+                        let used = if backend == "interp" { 1 } else { 3 };
+                        for extra in &modes[..used] {
+                            let exit = match (tlc_exit, backend, extra.is_empty()) {
+                                (0, _, _) => 0,
+                                (_, AUTO_COLD | "interp", true) => interp_exit,
+                                _ => 1,
+                            };
+                            let report = check_module(backend, module, cfg, exit, extra);
+                            if exit == 1 {
+                                assert_eq!(report["result"], "stopped");
+                                assert_eq!(report["error"]["reason"], "unsupported");
+                                assert!(report["stats"].is_null() && report["trace"].is_null());
+                            } else {
+                                assert_eq!(
+                                    counts(&report),
+                                    (2, 2, 2),
+                                    "{backend} {extra:?}: {report}"
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+}

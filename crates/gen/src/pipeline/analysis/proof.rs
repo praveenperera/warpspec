@@ -167,9 +167,9 @@ mod tests {
             Ok(())
         );
         // a powerset and a lazy union are listed, and TLC may cache the listing in place
-        let p = SetFacts::subset(&listed, &s);
+        let p = SetFacts::subset(&listed, None, &s);
         assert!(require(Operation::Convert, Some(&p), 10).is_err());
-        let cup = SetFacts::union(&p, &p, &s);
+        let cup = SetFacts::union(&p, &p, None, &s);
         assert!(require(Operation::Convert, Some(&cup), 10).is_err());
         // a record TLC rebuilds as a function
         assert!(require(Operation::Convert, Some(&SetFacts::built(&[listed])), 10).is_err());
