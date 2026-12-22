@@ -199,14 +199,19 @@ fn sequence_errors_are_not_encoding_overflows() {
 #[test]
 fn full_carriers_do_not_prune_a_violation() {
     for backend in [AUTO_COLD, "interp"] {
-        for (name, action) in [("CutFirst", "Grow"), ("FamilyCut", "Next")] {
-            let v = check(name, backend, &[], 12);
-            assert_eq!(counts(&v), (1, 2, 1));
-            assert_eq!(v["violation"]["property"], "Safe");
-            assert_eq!(v["trace"][1]["action"], action);
-            assert_eq!(v["trace"][1]["pruned"], true);
-            assert_eq!(lengths(&v, "s"), [12, 13]);
-        }
+        let v = check("CutFirst", backend, &[], 12);
+        assert_eq!(counts(&v), (1, 2, 1));
+        assert_eq!(v["violation"]["property"], "Safe");
+        assert_eq!(v["trace"][1]["action"], "Grow");
+        assert_eq!(v["trace"][1]["pruned"], true);
+        assert_eq!(lengths(&v, "s"), [12, 13]);
+        // rebuilding the last step runs all of Next, whose later copies divide by zero, so TLC
+        // reports Safe but its trace ends at the state before the step
+        let v = check("FamilyCut", backend, &[], 12);
+        assert_eq!(counts(&v), (1, 2, 1));
+        assert_eq!(v["violation"]["property"], "Safe");
+        assert_eq!(v["trace"][0]["action"], "Initial predicate");
+        assert_eq!(lengths(&v, "s"), [12]);
         for name in ["CutIndex", "CutDynamicIndex"] {
             let v = check(name, backend, &[], 12);
             assert_eq!(counts(&v), (2, 2, 2));

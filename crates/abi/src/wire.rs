@@ -1791,7 +1791,9 @@ pub mod claim {
         pub emission: u64,
         /// Physical slot in the compiled model
         pub slot: u32,
-        /// Family cursor immediately before the build, empty for a scalar slot
+        /// Cursor words immediately before the build. A compiled LIR module writes the same number
+        /// for every slot, at least one, so a slot without a family holds zeros, `[0]` in a model
+        /// without families. A runner whose walk keeps no cursors records `[]`
         pub cursor: Vec<u64>,
         /// Zero-based copy within the multiplicity of that build
         pub copy: u32,
@@ -3664,6 +3666,8 @@ pub mod claim {
         }
 
         fn exit(&mut self, x: &'a SearchExit) -> ResultOf<ClosingTotals> {
+            // the arms below rely on this for the bound of a depth-limited search and its lack of
+            // temporal checks
             self.request
                 .admit_search()
                 .map_err(|_| ClaimError::WrongMode)?;
@@ -3728,9 +3732,6 @@ pub mod claim {
                     let Search::Dfid { bound, .. } = self.request.search else {
                         return Err(ClaimError::WrongMode);
                     };
-                    if self.request.liveness {
-                        return Err(ClaimError::WrongMode);
-                    }
                     match d {
                         DfidExit::Finished {
                             bound: b,
@@ -3739,7 +3740,7 @@ pub mod claim {
                             initial,
                             completion,
                         } => {
-                            counts(*b == bound && bound.get() >= 2 && t.distinct <= t.generated)?;
+                            counts(*b == bound && t.distinct <= t.generated)?;
                             counts(
                                 initial.close().is_some()
                                     && initial.inserted <= t.distinct

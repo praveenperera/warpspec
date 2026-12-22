@@ -33,6 +33,8 @@ pub trait Expand {
 
     /// Admits one more pair into the graph
     fn grow(&mut self) -> Result<(), Self::Err>;
+    /// Why the run stops when the graph needs a particle or pair number that `u32` cannot hold
+    fn full(&mut self) -> Self::Err;
     /// `TBGraphNode.isConsistent`: whether particle `p` holds on `s`, of graph state `at`
     fn consistent(&mut self, p: u32, at: u32, s: &Self::State) -> Result<bool, Self::Err>;
     /// `OrderOfSolution.checkState` on `s`, of graph state `at`
@@ -129,6 +131,11 @@ struct Frame<S> {
     stage: Stage<S>,
 }
 
+/// The number of the pair or particle at `at`, or how many there are, where `u32` holds it
+fn number<X: Expand>(x: &mut X, at: usize) -> Result<u32, X::Err> {
+    u32::try_from(at).map_err(|_| x.full())
+}
+
 impl TlcGraph {
     /// The graph of `solution`, empty
     pub fn of(solution: &Solution) -> Self {
@@ -177,8 +184,8 @@ impl TlcGraph {
 
     /// Records the pair of `state` and `particle`, which is not in the graph yet
     fn record<X: Expand>(&mut self, x: &mut X, state: u32, particle: u32) -> Result<u32, X::Err> {
+        let id = number(x, self.pairs.len())?;
         x.grow()?;
-        let id = self.pairs.len() as u32;
         self.pairs.push(Pair {
             state,
             particle,
@@ -225,7 +232,7 @@ impl TlcGraph {
         state: u32,
         s: &X::State,
     ) -> Result<(), X::Err> {
-        for p in 0..self.init as u32 {
+        for p in 0..number(x, self.init)? {
             if x.consistent(p, state, s)? && self.pair(state, p).is_none() {
                 let id = self.record(x, state, p)?;
                 self.initial.push(id);
@@ -512,6 +519,10 @@ mod tests {
             Ok(())
         }
 
+        fn full(&mut self) -> String {
+            "full".into()
+        }
+
         fn consistent(&mut self, p: u32, _: u32, s: &u32) -> Result<bool, String> {
             self.log.push(format!("p{p}@{s}"));
             let p = &self.particles[p as usize];
@@ -588,6 +599,24 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn a_number_past_u32_stops_instead_of_wrapping() {
+        let mut g = graph(Tf::always(Tf::State(0, true)));
+        let mut model = Model {
+            atom: &[true],
+            succ: &[&[0]],
+            particles: g.particles().to_vec(),
+            log: Vec::new(),
+        };
+        let max = u32::MAX as usize;
+        assert_eq!(number(&mut model, max), Ok(u32::MAX));
+        assert_eq!(number(&mut model, max + 1), Err("full".into()));
+        // a count that wraps to 0 must not pass for a graph without initial particles
+        g.init = max + 1;
+        assert_eq!(g.add_init(&mut model, 0, &0), Err("full".into()));
+        assert!(model.log.is_empty() && g.is_empty());
     }
 
     #[test]
