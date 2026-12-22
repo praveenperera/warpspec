@@ -1,8 +1,10 @@
 //! Functions, records and maps on the pipeline: constructors, `DOMAIN`, `EXCEPT`, `@@`, bags
 //! and values that are functions themselves
 //!
-//! The state layout has no form for a function whose domain changes from state to state, so a
-//! check holding one is declined with a typed reason and the interpreter gives TLC's answer
+//! The state layout stores a function whose domain changes from state to state by the keys it
+//! may have, so a check whose keys are not all known, or that builds one with an operator the
+//! compiler does not read, is declined with a typed reason and the interpreter gives TLC's
+//! answer
 
 #[path = "support/parity.rs"]
 mod parity;
@@ -38,7 +40,7 @@ Inv == DOMAIN net[0] = {} /\ DOMAIN net[1] = {}",
 #[test]
 fn bags_take_keys_from_next() {
     Case::regress("MapBag", "MapBag").declines(End::Pass, (85, 277, 7), Decline::Feature);
-    Case::regress("MapBagArith", "MapBagArith").declines(End::Pass, (36, 85, 9), Decline::Feature);
+    Case::regress("MapBagArith", "MapBagArith").compiles(End::Pass, (36, 85, 9));
 }
 
 #[test]
@@ -335,7 +337,7 @@ Next == \/ f' = Map(LAMBDA n : (n + 1) % 3, f)
 Inv == DOMAIN f = 0..2 /\ \A i \in DOMAIN f : f[i] \in 0..2",
         CHECKED,
     )
-    .declines(End::Pass, (12, 37, 6), Decline::Identity);
+    .compiles(End::Pass, (12, 37, 6));
 }
 
 #[test]

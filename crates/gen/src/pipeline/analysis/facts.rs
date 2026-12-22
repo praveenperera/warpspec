@@ -1387,7 +1387,7 @@ impl SetFacts {
     /// Whether TLC may hold the set lazily, and so test membership through other sets
     fn may_be_lazy(&self) -> bool {
         match self.class {
-            SetClass::Enumerated | SetClass::Interval => false,
+            SetClass::Enumerated | SetClass::Interval | SetClass::Reducible => false,
             SetClass::Lazy(_) | SetClass::Unknown => true,
         }
     }
