@@ -8,9 +8,8 @@ use crate::{
     CheckError,
     error::{Fault, R, TlcError},
     eval::{Ctx, Machine, St},
-    fingerprint::listed_members,
     load::SpecLoc,
-    value::{Budget, Lazy, Origin, Value},
+    value::{Lazy, Origin, Value, tlc_prints},
 };
 
 /// A failure together with the frames active when it was raised
@@ -147,46 +146,16 @@ fn formats_without_source(v: &Value) -> bool {
         Value::Fun(kv, _) => kv
             .iter()
             .all(|(k, x)| formats_without_source(k) && formats_without_source(x)),
-        Value::Lazy(l) => matches!(
-            &**l,
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings
-        ),
-        Value::LazyFun(_) => false,
-    }
-}
-
-/// Whether TLC is known to print `v` with no error, though printing it may sort or list a set
-fn prints(v: &Value, budget: Budget<'_>) -> bool {
-    let all = |xs: &[&Value]| xs.iter().all(|x| prints(x, budget));
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
-        // one TLC cannot build prints as its constructor
-        Value::LazyFun(_) => true,
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(|x| prints(x, budget)),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| prints(x, budget)),
-        Value::Fun(kv, _) => kv.iter().all(|(k, x)| all(&[k, x])),
         Value::Lazy(l) => match &**l {
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
-            // TLC prints one of these as written where it is too large to list or infinite
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => prints(s, budget),
-            Lazy::FunSet(s, t) => all(&[s, t]),
-            Lazy::RecSet(fs) => fs.iter().all(|(_, s)| prints(s, budget)),
-            Lazy::Product(sets) => sets.iter().all(|s| prints(s, budget)),
-            Lazy::Held(xs, _) => xs.iter().all(|x| prints(x, budget)),
-            // where listing one of these fails, TLC prints what it was built from
-            Lazy::Cup(s, t, _)
-            | Lazy::Cap(s, t)
-            | Lazy::Diff(s, t)
-            | Lazy::Unreduced(_, _, Origin::Cap(s, t) | Origin::Diff(s, t)) => all(&[s, t]),
-            Lazy::FailedFilter(s, ..) | Lazy::Unreduced(_, _, Origin::Filter(s, _)) => {
-                prints(s, budget)
+            Lazy::Seq(s) => formats_without_source(s),
+            // a set enumeration of at most one member does zero comparisons in `normalize()`
+            Lazy::Unreduced(xs, _, Origin::Enum) if xs.len() <= 1 => {
+                xs.iter().all(formats_without_source)
             }
-            // but it raises the error of sorting or listing one of these
-            Lazy::Union(_) | Lazy::Unreduced(_, _, Origin::Enum) => {
-                listed_members(v, budget).is_ok()
-            }
-            Lazy::Filter(_) => false,
+            _ => false,
         },
+        Value::LazyFun(_) => false,
     }
 }
 
@@ -438,7 +407,7 @@ impl Machine<'_> {
                 formats_without_source(v)
                     // an error printing a value inside one the pass built goes through that
                     // source too, so only whether it prints matters
-                    || source.is_some() && prints(v, self.budget())
+                    || source.is_some() && tlc_prints(v, self.budget())
             });
             self.calls
                 .failure

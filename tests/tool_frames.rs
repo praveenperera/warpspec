@@ -2236,6 +2236,137 @@ fn printable_receivers_the_pass_built_count_every_initial_state() {
     }
 }
 
+/// TLC prints set enumerations and unions via `normalize()` (`compareTo`) without
+/// fingerprinting their members, and falls back on lazy filters and lambda domains, so
+/// printable non-concrete values report TLC's exact stack and totals while unprintable
+/// combinations stop without an answer
+#[test]
+fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
+    let spec_for = |defs: &str, inv: &str| {
+        let body = format!(
+            "EXTENDS Naturals, Integers, Sequences, TLC\nVARIABLE x\n{defs}\nInit == x \\in {{0, 1}}\nNext == UNCHANGED x\nInv == {inv}"
+        );
+        module_fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv")
+    };
+
+    // printable built-receiver cases: TLC reports frame 2147 after 2102 with 2/1/1
+    for inv in [
+        "<<1>>[{Nat}] = 1",
+        r#"[a |-> {Nat}]["b"] = 1"#,
+        "<<1>>[{1}] = 1",
+        "<<1>>[{Int}] = 1",
+        "<<1>>[{STRING}] = 1",
+        "<<1>>[{SUBSET Nat}] = 1",
+        "<<1>>[{Seq(Nat)}] = 1",
+        "<<1>>[{Nat, Int}] = 1",
+        "<<1>>[{Int, Nat}] = 1",
+        "<<1>>[{Nat, Nat}] = 1",
+        "<<1>>[{{Nat}, {Int}}] = 1",
+        "<<1>>[{SUBSET Nat, SUBSET Int}] = 1",
+        "<<1>>[UNION {{Nat}}] = 1",
+        "<<1>>[UNION (SUBSET {Nat})] = 1",
+        "<<1>>[UNION (SUBSET {Nat, Int})] = 1",
+        r#"[a |-> UNION (SUBSET {Nat})]["b"] = 1"#,
+        "<<1>>[SUBSET {Nat}] = 1",
+        "<<1>>[SUBSET {Nat, Int}] = 1",
+        r"<<1>>[{y \in Nat : y = 1}] = 1",
+        r"<<1>>[{y \in SUBSET Nat : TRUE}] = 1",
+        r"<<1>>[[y \in Nat \cup {Nat} |-> y]] = 1",
+    ] {
+        let spec = spec_for("", inv);
+        placed_failure(&spec, "2147:1", (2, 1, 1));
+        for backend in ["auto", "interp"] {
+            let out = command()
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(75), "{backend} {inv}: {text}");
+            let ids = events(&text);
+            let at = ids.iter().position(|&id| id == "2102:1").expect(&text);
+            assert_eq!(ids[at + 1], "2147:1", "{backend} {inv}: {text}");
+            assert_totals(&text, 2, 1, 1, 1);
+        }
+    }
+
+    // neighboring passing case: accessing the valid field succeeds on both interp and auto
+    let passing = spec_for("", r#"Nat \in [a |-> {Nat}]["a"]"#);
+    for backend in ["auto", "interp"] {
+        let out = command()
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &passing])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert_totals(&text, 4, 2, 0, 1);
+    }
+    if jar.is_file() {
+        let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &passing])
+            .output()
+            .unwrap();
+        let expected = String::from_utf8(oracle.stdout).unwrap();
+        assert_eq!(oracle.status.code(), Some(0), "{expected}");
+        assert_totals(&expected, 4, 2, 0, 1);
+    }
+
+    // unsourced single-element `{Nat}` prints without comparisons: frame 2103 with 1/1/1
+    for (defs, inv) in [
+        ("T == <<1>>", "T[{Nat}] = 1"),
+        ("R == [a |-> {Nat}]", r#"R["b"] = 1"#),
+        ("", "1 = {Nat}"),
+    ] {
+        let spec = spec_for(defs, inv);
+        placed_failure(&spec, "2103:1", (1, 1, 1));
+    }
+
+    // unprintable multi-element, nested, UNION, filter and lazy-function domain cases:
+    // TLC fails while printing the formatted value and replaces the original error, so
+    // WarpSpec stops without an answer on both interp and auto
+    for inv in [
+        "<<1>>[{Nat, 1}] = 1",
+        "<<1>>[{1, 2, Nat}] = 1",
+        "<<1>>[{{Nat}, {1}}] = 1",
+        r#"<<1>>[{{1, "a"}}] = 1"#,
+        r#"[a |-> {{1, "a"}}]["b"] = 1"#,
+        "<<1>>[UNION (SUBSET {Nat, 1})] = 1",
+        r#"<<1>>[UNION (SUBSET {{1, "a"}})] = 1"#,
+        r"<<1>>[UNION ((1..0) \cup {Nat})] = 1",
+        r#"[a |-> UNION ((1..0) \cup {Nat})]["b"] = 1"#,
+        "<<1>>[SUBSET {Nat, 1}] = 1",
+        r#"<<1>>[SUBSET {{1, "a"}}] = 1"#,
+        r#"<<1>>[{y \in SUBSET {1, "a"} : TRUE}] = 1"#,
+        r#"<<1>>[[y \in Nat \cup {1, "a"} |-> y]] = 1"#,
+        r#"[a |-> [y \in Nat \cup {1, "a"} |-> y]]["b"] = 1"#,
+    ] {
+        let spec = spec_for("", inv);
+        for backend in ["auto", "interp"] {
+            let out = command()
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{backend} {inv}: {text}");
+            assert!(
+                !text.contains("states generated"),
+                "{backend} {inv}: {text}"
+            );
+        }
+        let report = json_check(&spec, 1);
+        assert_eq!(report["result"], "stopped", "{inv}: {report}");
+        assert_eq!(report["error"]["reason"], "unsupported", "{inv}: {report}");
+        for field in ["stats", "verdict", "trace", "violation"] {
+            assert!(report[field].is_null(), "{inv}: {report}");
+        }
+    }
+}
+
 #[test]
 fn printable_operands_stop_at_the_first_initial_state() {
     let dir = tempfile::tempdir().unwrap();
