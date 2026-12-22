@@ -3697,9 +3697,10 @@ impl<'p> Machine<'p> {
                 return fv
                     .select_placing_miss(&k, self.budget(), |reason| {
                         match source {
-                            ValueSource::Built(at) => self.freeze(
+                            ValueSource::Built(at) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
                                 Some(at),
+                                &[&fv],
                             ),
                             ValueSource::Unsourced => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
