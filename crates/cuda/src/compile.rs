@@ -18,7 +18,7 @@ use warpspec_ptx::Target;
 use warpspec_trace::GENERATOR_CONTRACT_HASH;
 
 use crate::nvrtc::{Nvrtc, NvrtcError};
-use crate::{Model, Program};
+use crate::{Model, Program, StepRule};
 
 /// A model's kernels, compiled or read from the cache, with the model they were compiled
 /// from. The state layout the search sizes its buffers by is the one the kernels were built for
@@ -247,8 +247,14 @@ impl Producer<'_> {
         add(arch);
         add(match program {
             Program::Search => "search",
-            Program::Simulate => "simulate",
+            Program::Simulate(_) => "simulate",
         });
+        if let Program::Simulate(rule) = program {
+            add(&match rule {
+                StepRule::Action { actions } => format!("one of {actions} actions"),
+                StepRule::Successor => "one successor".to_owned(),
+            });
+        }
         add(name);
         add(digest);
         match self {
@@ -458,7 +464,7 @@ fn direct(
     }
     let ptx = match program {
         Program::Search => warpspec_ptx::emit(lir, target),
-        Program::Simulate => warpspec_ptx::emit_simulation(lir, target),
+        Program::Simulate(rule) => warpspec_ptx::emit_simulation(lir, rule, target),
     }
     .map_err(CompileError::Direct)?;
     let cubin = device
@@ -823,7 +829,7 @@ mod tests {
             key(
                 direct((13, 2)),
                 "sm_120",
-                Program::Simulate,
+                Program::Simulate(StepRule::Successor),
                 GENERATOR_CONTRACT_HASH,
             ),
             key(
@@ -1074,13 +1080,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let at = Some(&cache);
+        let walks = Program::Simulate(StepRule::Successor);
         let search = compile_direct(&model, "sm_89", at).expect("the search's PTX");
-        let sim = compile_direct_program(&model, Program::Simulate, "sm_89", at)
-            .expect("the simulation's PTX");
-        assert_eq!(
-            (search.program(), sim.program()),
-            (Program::Search, Program::Simulate)
-        );
+        let sim = compile_direct_program(&model, walks, "sm_89", at).expect("the simulation's PTX");
+        assert_eq!((search.program(), sim.program()), (Program::Search, walks));
         assert_ne!(search.key(), sim.key());
         let (sp, mp) = (search.ptx().expect("PTX"), sim.ptx().expect("PTX"));
         for k in [
@@ -1101,13 +1104,10 @@ mod tests {
             assert!(mp.contains(&format!(".entry {k}(")), "{k}");
             assert!(!sp.contains(&format!(".entry {k}(")), "{k}");
         }
-        let again = compile_direct_program(&model, Program::Simulate, "sm_89", at)
-            .expect("the simulation's PTX");
+        let again =
+            compile_direct_program(&model, walks, "sm_89", at).expect("the simulation's PTX");
         assert!(again.cached());
-        assert_eq!(
-            (again.program(), again.ptx()),
-            (Program::Simulate, Some(mp))
-        );
+        assert_eq!((again.program(), again.ptx()), (walks, Some(mp)));
     }
 
     /// A file at a kernel's PTX name that is empty or has no `.version` is not one warpspec

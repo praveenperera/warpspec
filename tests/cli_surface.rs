@@ -168,21 +168,14 @@ fn tlc_continues_in_occurrence_order_and_exits_zero() {
 fn unsupported_requests_stop_without_search_results() {
     let dir = model();
     for flags in [
-        &["--gpu", "--simulate"][..],
-        &[
-            "--gpu",
-            "--generate",
-            "--traces",
-            "2^4",
-            "--depth",
-            "-1",
-            "--seed",
-            "2",
-            "--replay",
-            "0",
-        ],
-        &["--simulate", "--diff-trace"],
+        &["--simulate", "--diff-trace"][..],
         &["--simulate", "--dump-trace-json", "x.json"],
+        &["--gpu", "--simulate", "--diff-trace"],
+        &["--gpu", "--simulate", "--dump-trace-json", "x.json"],
+        &["--gpu", "--simulate", "--dump-trace-tla", "Trace.tla"],
+        &["--gpu", "--generate", "--diff-trace"],
+        &["--gpu", "--generate", "--dump-trace-json", "x.json"],
+        &["--gpu", "--generate", "--dump-trace-tla", "Trace.tla"],
         &["--gpu-report"],
         &["--build-only"],
         &["--trace-limit", "4", "--dump-dot", "x.dot"],
@@ -576,6 +569,12 @@ fn usage_errors_exit_1_and_report_json_when_requested() {
         &["--simulate", "--generate"],
         &["--simulate", "--compact", "10"],
         &["--simulate", "--depth", "0"],
+        &["--gpu", "--simulate", "--dump-dot", "x.dot"],
+        &["--gpu", "--simulate", "--dump-states", "x.dump"],
+        &["--gpu", "--simulate", "--coverage"],
+        &["--gpu", "--generate", "--dump-dot", "x.dot"],
+        &["--gpu", "--generate", "--dump-states", "x.dump"],
+        &["--gpu", "--generate", "--coverage"],
         &["--seed", "5"],
         &["--generate", "--replay", "0"],
         &["--compact", "0"],
@@ -612,6 +611,7 @@ fn usage_errors_exit_1_and_report_json_when_requested() {
         assert!(r["error"].get("reason").is_none(), "{args:?}: {r}");
         assert_eq!(r["prints"], json!([]));
     }
+    assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla"]);
     let text_out = check_text(&dir).args(["--cpu", "--gpu"]).output().unwrap();
     assert_eq!(text_out.status.code(), Some(1));
     assert!(text_out.stdout.is_empty());

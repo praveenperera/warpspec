@@ -329,12 +329,13 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
         m.meta.pruned_property, m.meta.pruned_truncated
     )
     .unwrap();
-    // the outcome of a kept build in the ordered walk's events, the one the counterexample
-    // kernels fingerprint and check
+    // the outcomes of a complete build in the ordered walk's events: the kept one the
+    // counterexample kernels fingerprint and check, and the pruned one a walk also visits
     writeln!(
         out,
-        "{k} {u32_} TRACED_KEPT = {}u;",
-        warpspec_abi::TracedBuild::Kept.as_wire()
+        "{k} {u32_} TRACED_KEPT = {}u;\n{k} {u32_} TRACED_PRUNED = {}u;",
+        warpspec_abi::TracedBuild::Kept.as_wire(),
+        warpspec_abi::TracedBuild::Pruned.as_wire()
     )
     .unwrap();
     for &entry in entries {

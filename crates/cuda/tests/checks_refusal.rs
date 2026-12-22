@@ -1,6 +1,6 @@
 //! Device-free contract checks for sealed CUDA models and unified PTX liveness refusals
 
-use warpspec_cuda::{Model, Program, compile_direct, compile_direct_program};
+use warpspec_cuda::{Model, Program, StepRule, compile_direct, compile_direct_program};
 use warpspec_gpu::ChecksRefusal;
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::ir::{Int, Live, Liveness as IrLiveness, Pass, Table, Ty};
@@ -97,7 +97,15 @@ fn runnable_artifact_requires_cuda_dialect_and_compiles_directly() {
     assert_eq!(model.meta().name, "width1");
     assert_eq!(model.try_cu().unwrap(), cuda_runnable.code());
     assert!(compile_direct(&model, "sm_89", None).is_ok());
-    assert!(compile_direct_program(&model, Program::Simulate, "sm_89", None).is_ok());
+    assert!(
+        compile_direct_program(
+            &model,
+            Program::Simulate(StepRule::Successor),
+            "sm_89",
+            None
+        )
+        .is_ok()
+    );
 
     let metal_runnable = warpspec_lir::lower_module(
         warpspec_gen::fixtures::width(1),

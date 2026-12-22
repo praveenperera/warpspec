@@ -1,5 +1,6 @@
 //! The Metal runner: a verified model's plain breadth-first search on Apple silicon, settled
-//! through [`super::settle_with`]
+//! through [`super::settle_with`], and its random walks, settled through
+//! [`super::settle_walks`]
 //!
 //! The runner takes a [`DeviceRequest`] bound to a verified MSL artifact, which admits it
 //! for [`Backend::Metal`] ([`DeviceRequest::for_runnable`]), and the `warpspec_metal::Model`
@@ -15,9 +16,9 @@
 //! [`DeviceStop::Device`]: super::DeviceStop::Device
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-pub use available::{MetalRun, Options, run, run_reporting};
+pub use available::{MetalRun, Options, run, run_reporting, walk};
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-pub use unavailable::run;
+pub use unavailable::{run, walk};
 
 use warpspec_lir::{Dialect, RunnableGpu};
 
@@ -52,7 +53,11 @@ mod available {
     use warpspec_metal::runtime::ArchiveUse;
     use warpspec_metal::trace::{MAX_RUN, Tracer};
 
-    use super::super::{DeviceExit, DeviceRequest, DeviceStop, settle_with};
+    use warpspec_metal::sim::Simulator;
+
+    use super::super::{
+        DeviceExit, DeviceRequest, DeviceStop, WalkRequest, settle_walks, settle_with,
+    };
     use super::admit;
 
     pub use warpspec_metal::bfs::Options;
@@ -94,14 +99,34 @@ mod available {
         });
         MetalRun { exit, archive }
     }
+
+    /// Walks `model` as `request` asks and settles its behaviors, compiling the trace kernels
+    /// only for a failing one
+    pub fn walk(request: &WalkRequest<'_>, model: &Model) -> Result<DeviceExit, DeviceStop> {
+        admit(request.device(), model.sealed())?;
+        let mut sim = Simulator::open(model, request.rule()).map_err(DeviceStop::of_search)?;
+        settle_walks(request, &mut sim, || {
+            Tracer::open(model, MAX_RUN)
+                .map(Box::new)
+                .map_err(DeviceStop::of_search)
+        })
+    }
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 mod unavailable {
     use warpspec_lir::RunnableGpu;
 
-    use super::super::{DeviceExit, DeviceRequest, DeviceStop};
+    use super::super::{DeviceExit, DeviceRequest, DeviceStop, WalkRequest};
     use super::{UNAVAILABLE, admit};
+
+    /// `run` for the random walks of the admitted artifact
+    pub fn walk(
+        request: &WalkRequest<'_>,
+        sealed: Option<&RunnableGpu>,
+    ) -> Result<DeviceExit, DeviceStop> {
+        run(request.device(), sealed)
+    }
 
     /// No Metal on this host: the request and the artifact `sealed` from the model are
     /// admitted as on macOS, then the run stops with a typed device reason

@@ -1,5 +1,5 @@
 //! Bind each walk to one startup and publish only the verified result
-use super::{CheckEffects, Engine, Path, Retry, Run, report};
+use super::{CheckEffects, Engine, Path, Retry, Run, eligibility, report};
 use crate::request::{Backend, Cpu, Depth, Mode, Request, Seed};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
@@ -16,6 +16,7 @@ use warpspec_interp::{
 
 pub(super) fn check(
     r: Request,
+    cpu_option: Option<&'static str>,
     mut output: report::Output,
     effects: &std::sync::Arc<CheckEffects>,
     cache: Option<&crate::cache::Store>,
@@ -73,14 +74,35 @@ pub(super) fn check(
         options: r.options,
     };
     let result = interp::startup_walk(&r.spec, &r.cfg, config, plan, |started| match started {
-        StartupOutcome::Settled(done) => Ok(report::Completion::settled(done)),
+        StartupOutcome::Settled(done) => {
+            if let Backend::Gpu { cuda } = r.backend {
+                prints = done.prints;
+                Err(eligibility::mode(
+                    cuda,
+                    "startup settled the check before the GPU walks",
+                    &mut output,
+                ))
+            } else {
+                Ok(report::Completion::settled(done))
+            }
+        }
         StartupOutcome::Ready(ready) => {
             prints = ready.startup_prints();
-            let cpu = match r.backend {
-                Backend::Cpu(c) | Backend::Automatic { cpu: c, .. } => c,
-                Backend::Gpu { .. } => unreachable!(),
-            };
-            execute(ready, cpu, r.compile, cache, &mut output).map(report::Completion::finished)
+            // the TLC transcript has no message for a walk's live counts
+            if output.tlc.is_none() {
+                output.report_progress(&ready);
+            }
+            eligibility::dispatch_walks(
+                ready,
+                r.backend,
+                cpu_option,
+                r.compile,
+                cache,
+                &mut output,
+                |ready, cpu, output| {
+                    execute(ready, cpu, r.compile, cache, output).map(report::Completion::finished)
+                },
+            )
         }
     });
     output.show(result, prints, effects)
@@ -157,11 +179,7 @@ fn execute(
             .meta;
         (
             meta.init_generated,
-            package.checks_liveness()
-                || meta.view
-                || meta.init.is_empty()
-                || !meta.init_pruned.is_empty()
-                || meta.init_stop.is_some(),
+            package.checks_liveness() || !meta.walkable_init(),
         )
     };
     if unsupported_walk {

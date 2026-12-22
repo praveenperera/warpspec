@@ -1261,6 +1261,16 @@ impl Meta {
     pub fn view_init_error(&self) -> bool {
         self.init_stop == Some(InitStop::View)
     }
+
+    /// Whether a compiled random walk can start from `init`: Init's complete vector, with a
+    /// state in it, none pruned and none compared by a VIEW
+    pub fn walkable_init(&self) -> bool {
+        !self.view
+            && !self.init.is_empty()
+            && self.init_stop.is_none()
+            && self.init_pruned.is_empty()
+            && self.init_generated.checked_mul(self.words) == Some(self.init.len() as u64)
+    }
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it

@@ -1,15 +1,16 @@
-//! Random-walk simulation on NVIDIA GPUs (`--simulate`): thin CUDA adapter delegating the
+//! Random-walk simulation on NVIDIA GPUs (`--simulate`, `--generate`): thin CUDA adapter delegating the
 //! chunk loop, adaptive synchronization, and walk reduction to `warpspec-gpu::sim`.
 
 use std::time::Instant;
 
 use warpspec_gpu::abi::WALK_RUNNING;
-use warpspec_gpu::mix;
-use warpspec_gpu::sim::{SimDevice, SimOptions, StepResult, run as run_sim, walkable};
+use warpspec_gpu::sim::{SimDevice, StepResult, Walker, run as run_sim, walkable};
 use warpspec_lir::meta::ViewMode;
 
 pub use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
-pub use warpspec_gpu::sim::{CHUNK, Failed, Totals, Walk};
+pub use warpspec_gpu::sim::{
+    CHUNK, Failed, SimOptions as Options, SimOutcome as Outcome, Totals, Walk,
+};
 
 use crate::compile::Kernels;
 use crate::driver::{Arg, Buffer, Device, Driver, Function};
@@ -19,42 +20,17 @@ use crate::{Model, Program};
 /// Threads a block
 const BLOCK: u32 = 256;
 /// Words of cu/sim.cuh's `WsWalk`
-const WALK_WORDS: usize = 5;
-
-/// What to walk
-#[derive(Clone, Copy, Debug)]
-pub struct Options {
-    pub traces: u64,
-    /// The most steps a behavior takes after its initial state
-    pub depth: u64,
-    pub seed: u64,
-    /// Whether a state with no successor the CONSTRAINT keeps fails the behavior
-    pub deadlock: bool,
-    /// Behaviors walked at once
-    pub chunk: u64,
-}
-
-/// A finished run
-#[derive(Clone, Debug)]
-pub struct Outcome {
-    pub totals: Totals,
-    pub failed: Option<Failed>,
-    pub device: String,
-    /// Loading the kernels and allocating
-    pub setup_s: f64,
-    /// The walks, from the first launch to the last chunk's sums
-    pub seconds: f64,
-    pub chunks: u64,
-}
+const WALK_WORDS: usize = 6;
 
 fn walk_of(w: &[u64]) -> Walk {
     Walk {
         rng: w[0],
-        generated: w[1],
-        steps: w[2],
-        status: w[3] as u32,
-        err: (w[3] >> 32) as u32,
-        code: w[4] as u32,
+        retries: w[1],
+        generated: w[2],
+        steps: w[3],
+        status: w[4] as u32,
+        err: (w[4] >> 32) as u32,
+        code: w[5] as u32,
     }
 }
 
@@ -132,7 +108,7 @@ impl SimDevice for CudaSim<'_> {
     fn start_chunk(
         &self,
         state: &mut RunBufs,
-        seed_mix: u64,
+        seed: u64,
         base: u64,
         n: u64,
         _depth: u64,
@@ -149,7 +125,7 @@ impl SimDevice for CudaSim<'_> {
                 &[
                     Arg::Buf(&self.0.init),
                     Arg::U64(self.0.n_init),
-                    Arg::U64(seed_mix),
+                    Arg::U64(seed),
                     Arg::U64(base),
                     Arg::U64(n),
                     Arg::Buf(&state.cur),
@@ -240,7 +216,7 @@ impl Simulator {
     /// Loads `kernels`, which must be the simulation's ([`Program::Simulate`]), on CUDA
     /// device `device`.
     pub fn open(kernels: &Kernels, device: usize) -> R<Self> {
-        if kernels.program() != Program::Simulate {
+        if !matches!(kernels.program(), Program::Simulate(_)) {
             return Err(SearchError::Load(
                 "the simulation needs the simulation kernels, not the search's".into(),
             ));
@@ -319,22 +295,7 @@ impl Simulator {
     /// Walks the behaviors `o` asks for: the totals of every behavior before the first that
     /// failed, and that failure.
     pub fn run(&self, o: &Options) -> R<Outcome> {
-        let sim_opts = SimOptions {
-            traces: o.traces,
-            depth: o.depth,
-            seed: o.seed,
-            deadlock: o.deadlock,
-            chunk: o.chunk,
-        };
-        let out = run_sim(&CudaSim(self), &sim_opts, self.setup_s)?;
-        Ok(Outcome {
-            totals: out.totals,
-            failed: out.failed,
-            device: out.device,
-            setup_s: out.setup_s,
-            seconds: out.seconds,
-            chunks: out.chunks,
-        })
+        run_sim(&CudaSim(self), o, self.setup_s)
     }
 
     /// Walks behavior `id` alone for at most `depth` steps: its states from the initial one to
@@ -358,7 +319,7 @@ impl Simulator {
                 &[
                     Arg::Buf(&self.init),
                     Arg::U64(self.n_init),
-                    Arg::U64(mix(o.seed)),
+                    Arg::U64(o.seed),
                     Arg::U64(id),
                     Arg::U64(depth),
                     Arg::U64(u64::from(o.deadlock)),
@@ -377,6 +338,24 @@ impl Simulator {
             .download_prefix((walk.steps as usize + 1) * w)
             .map_err(drv_err)?;
         Ok((words.chunks(w).map(<[u64]>::to_vec).collect(), walk))
+    }
+}
+
+impl Walker for Simulator {
+    fn device_name(&self) -> String {
+        self.device().to_owned()
+    }
+
+    fn init_codes(&mut self) -> R<Vec<u32>> {
+        Self::init_codes(self)
+    }
+
+    fn walk(&mut self, o: &Options) -> R<Outcome> {
+        self.run(o)
+    }
+
+    fn replay(&mut self, o: &Options, id: u64, depth: u64) -> R<(Vec<Vec<u64>>, Walk)> {
+        Self::replay(self, o, id, depth)
     }
 }
 

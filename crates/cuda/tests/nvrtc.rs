@@ -10,7 +10,7 @@ use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 use warpspec_cuda::compile::{CompileError, compile, options};
 use warpspec_cuda::driver::Image;
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
-use warpspec_cuda::{Model, Program};
+use warpspec_cuda::{Model, Program, StepRule};
 use warpspec_lir::Dialect;
 
 /// Two counters that each step up to 3, the shape of the generator's CUDA output
@@ -114,7 +114,7 @@ fn targets(nvrtc: &Nvrtc) -> (String, String) {
 }
 
 fn toy_source(symmetry: bool, cu: &str) -> String {
-    warpspec_cuda::format_program_source(2, symmetry, cu, Program::Search)
+    warpspec_cuda::format_program_source(2, symmetry, cu)
 }
 
 fn assert_no_calls(ptx: &str) {
@@ -442,7 +442,18 @@ fn compiles_a_model_that_checks_its_pruned_states() {
         let Some(nvrtc) = &compiler else { continue };
         let (_, virt) = targets(nvrtc);
         let model = Model::from_runnable(&low.into_runnable()).unwrap();
-        for program in [Program::Search, Program::Simulate] {
+        for program in [
+            Program::Search,
+            Program::Simulate(StepRule::Successor),
+            Program::Simulate(StepRule::Action {
+                actions: model
+                    .meta()
+                    .tlc_action_ids
+                    .iter()
+                    .max()
+                    .map_or(1, |a| a + 1),
+            }),
+        ] {
             let compiled = nvrtc
                 .compile(
                     &model.program_source(program).unwrap(),
@@ -453,7 +464,7 @@ fn compiles_a_model_that_checks_its_pruned_states() {
             let ptx = compiled.ptx.expect("PTX");
             let entries: &[&str] = match program {
                 Program::Search => &["ws_expand", "ws_tr_count", "ws_tr_emit", "ws_tr_ordered"],
-                Program::Simulate => &["ws_sim_walk", "ws_sim_replay"],
+                Program::Simulate(_) => &["ws_sim_walk", "ws_sim_replay"],
             };
             for k in entries {
                 assert!(ptx.contains(&format!(".entry {k}(")), "{name}: no {k}");

@@ -1,5 +1,6 @@
 //! Walk reports have no exhaustive search totals
 use super::Output;
+use crate::dispatch::Path;
 use serde_json::{Value, json};
 use warpspec_interp::{InvariantErrorAt, Simulation, Verdict};
 
@@ -59,9 +60,14 @@ pub(super) fn text(output: &Output, sim: &Simulation, code: u8) {
                 .into_owned()
         };
         println!(
-            "simulating {} with {} on the CPU",
+            "simulating {} with {} on {}",
             file(&r.spec),
-            file(&r.cfg)
+            file(&r.cfg),
+            match &output.path {
+                Some((Path::Device(_, name), _)) => name.as_str(),
+                Some((Path::Compiled(_) | Path::Interpreter | Path::Fallback(_), _)) | None =>
+                    "the CPU",
+            }
         );
     }
     if code == 0 {

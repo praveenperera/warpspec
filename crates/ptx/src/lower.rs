@@ -286,6 +286,17 @@ impl DataSet {
         self.by_name.insert(c.name.clone(), k);
         Ok(k)
     }
+
+    /// A table of u32s a kernel reads that no constant of the model holds
+    pub fn table(&mut self, values: &[u32]) -> Sym {
+        let k = self.data.len() as u32;
+        self.data.push(Data {
+            name: format!("ws_k{k}"),
+            align: 8,
+            bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+        Sym::Data(k)
+    }
 }
 
 /// What a kernel does with the sink calls of the `successors` inlined into it: each method

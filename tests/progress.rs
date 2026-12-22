@@ -250,6 +250,50 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
     }
 }
 
+/// Compiled walks count behaviors as they finish them, where the interpreter's show nothing
+#[test]
+fn check_shows_the_progress_of_random_walks() {
+    for (mode, backend, traces, engine) in [
+        ("--simulate", "jit", "4000", Some("[Cranelift JIT]")),
+        ("--generate", "jit", "4000", Some("[Cranelift JIT]")),
+        ("--simulate", "rustc", "4000", Some("[rustc runner]")),
+        ("--simulate", "interp", "50", None),
+    ] {
+        let out = warpspec(&[
+            "check",
+            "tests/specs/tlc/Plane.tla",
+            mode,
+            "--traces",
+            traces,
+            "--seed",
+            "1",
+            "--cpu-backend",
+            backend,
+        ])
+        .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+        .output()
+        .expect("run warpspec check");
+        assert_eq!(out.status.code(), Some(0), "{mode} {backend}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = err
+            .lines()
+            .filter(|l| l.starts_with("progress: "))
+            .collect();
+        match engine {
+            Some(engine) => {
+                assert!(!lines.is_empty(), "{mode} {backend}: {err}");
+                assert!(
+                    lines.iter().all(|l| l.contains(" behaviors, ")
+                        && l.contains(" states generated (")
+                        && l.ends_with(engine)),
+                    "{mode} {backend}: {err}"
+                );
+            }
+            None => assert!(lines.is_empty(), "{mode} {backend}: {err}"),
+        }
+    }
+}
+
 /// The rustc runner is a child, whose progress lines reach the reports and not its log
 #[test]
 fn the_rustc_runner_reports_through_its_stderr() {

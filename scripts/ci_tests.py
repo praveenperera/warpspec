@@ -89,7 +89,8 @@ SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 
 # these integration binaries require a GPU and run separately in the GPU queue, on an NVIDIA
 # GPU (`cargo test --locked --test cuda_matrix -- --ignored --test-threads=1`) and on Apple
-# silicon (`cargo test --locked --test metal_matrix -- --ignored --test-threads=1`)
+# silicon (`cargo test --locked --test metal_matrix -- --ignored --test-threads=1`);
+# device_walks runs its tests without a GPU in the CPU jobs and its ignored ones in the queue
 GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 
 # Windows PRs check process exits, stream framing, paths and both compiled CPU backends

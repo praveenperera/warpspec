@@ -21,6 +21,7 @@ pub use warpspec_abi::check_order::{
     ViolatedCheck, check_init_props, is_fatal_invariant,
 };
 use warpspec_abi::RaisedKind;
+use warpspec_abi::walk::EmissionCounter;
 
 use crate::generated::{
     ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, FpTable, GenSink, INIT_SUFFIX,
@@ -2659,26 +2660,6 @@ fn violations<P: Spec>(
 
 const ACTIONS_OUT_OF_ORDER: &str = "TLC actions out of order";
 
-/// The coordinates the interpreter replays an emission by: its TLC action and its position
-/// among that action's emissions from the parent, every copy one emission, starting at zero. A parent's actions come in nondecreasing order
-#[derive(Default)]
-struct ReplayCursor(Option<(u32, u64)>);
-
-impl ReplayCursor {
-    /// The next emission's occurrence, None for actions out of order
-    fn next(&mut self, action: u32, slot: u32, cursor: &[u64], copy: u32) -> Option<warpspec_abi::wire::claim::Occurrence> {
-        let n = match self.0 {
-            Some((previous, next)) if previous == action => next,
-            Some((previous, _)) if previous > action => return None,
-            _ => 0,
-        };
-        self.0 = Some((action, n.checked_add(1)?));
-        Some(warpspec_abi::wire::claim::Occurrence {
-            action, emission: n, slot, cursor: cursor.to_vec(), copy,
-        })
-    }
-}
-
 /// What stops a claim's expansion row at an ordered build
 enum RowStop {
     Storage(crate::explore::IndexStop),
@@ -3174,7 +3155,7 @@ fn search_indexed<P: Spec>(
         let mut built = 0u64;
         let mut failed_action = None;
         let mut action_state: Option<(u32, u64)> = None;
-        let mut replay = ReplayCursor::default();
+        let mut replay = EmissionCounter::default();
         if dfid.is_none() { rows.prepare::<P>(&seen.states[index..level_end]); }
         let walk = rows.walk::<P>(&state, &mut |b| {
             if b.copies == 0 {

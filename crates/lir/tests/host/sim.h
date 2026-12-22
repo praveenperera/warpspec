@@ -23,11 +23,11 @@ int main() {
             return 0;
         }
     }
-    unsigned long long seed_mix = ws_mix(WS_SIM_SEED);
+    unsigned long long seed = WS_SIM_SEED;
     unsigned long long completed = 0, steps = 0, generated = 0, max_depth = 0;
     for (unsigned long long id = 0; id < WS_SIM_TRACES; id++) {
         State s;
-        WsWalk w = ws_sim_begin(ws_init_words, n_init, seed_mix, id, s);
+        WsWalk w = ws_sim_begin(ws_init_words, n_init, seed, id, s);
         while (w.status == WS_SIM_RUNNING && w.steps < WS_SIM_DEPTH) {
             w.status = ws_sim_step(s, w, WS_SIM_DEADLOCK);
         }
