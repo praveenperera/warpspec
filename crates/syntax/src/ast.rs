@@ -139,6 +139,8 @@ pub struct Def {
     pub kind: DefKind,
     /// The whole definition
     pub range: Range,
+    /// The name and parameters it is written with, `Step(i)`
+    pub head: Range,
 }
 
 /// What a definition defines

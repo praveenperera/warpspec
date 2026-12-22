@@ -4,17 +4,20 @@ use crate::{
     jvm::JvmProperties,
     request::{
         self, Backend, Depth, Effects, Features, Mode, Output, Request, Seed, Storage, Table, Walk,
+        dumps::{Dumps, StateDump},
     },
 };
 use clap::ValueEnum;
 use std::{
     ffi::OsString,
     fmt,
+    mem::discriminant,
     num::NonZeroU32,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
-use warpspec_interp::{AfterAssigned, Options};
+use warpspec_interp::{AfterAssigned, DumpFormat, Options, TraceDump, TraceFormat};
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
 const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
@@ -27,10 +30,11 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -depth N  -aril N  (ignored outside simulation and generation)
   --cpu-backend auto|interp|jit|rustc
   --max-code-mb N  --max-temps N  (0 removes the limit)
+  -coverage MIN  -dump FILE  -dump dot[,actionlabels][,colorize] FILE
+  -dumpTrace json|tla FILE  -difftrace
 Recognized but not available:
   -lncheck off
-  -checkpoint MIN  -recover DIR  -metadir DIR  -coverage MIN  -view  -difftrace
-  -dump [dot] FILE  -dumpTrace json|tla FILE  -postCondition MOD!OP";
+  -checkpoint MIN  -recover DIR  -metadir DIR  -view  -postCondition MOD!OP";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Takes {
@@ -228,6 +232,7 @@ fn parse(
         ..Default::default()
     };
     let mut features = Features::default();
+    let mut dumps = Dumps::default();
     let mut cpu = None;
     let (mut max_code_mb, mut max_temps) = (None, None);
     let mut warnings = vec![];
@@ -365,7 +370,7 @@ fn parse(
                 max_code_mb = Some(limit("--max-code-mb", &value("--max-code-mb")?)?)
             }
             "--max-temps" => max_temps = Some(limit("--max-temps", &value("--max-temps")?)?),
-            "-difftrace" => features.diff_trace = true,
+            "-difftrace" => dumps.diff_trace = true,
             "-view" => return Err(unsupported("-view")),
             "-coverage" => {
                 let v = value("-coverage")?;
@@ -379,7 +384,7 @@ fn parse(
                         format!("expected an integer from 0 to {}", i32::MAX),
                     ));
                 }
-                features.coverage = true;
+                dumps.coverage = true;
             }
             "-dump" => {
                 let first = args
@@ -392,20 +397,13 @@ fn parse(
                     false => None,
                 };
 
-                if let Some(file) = file {
-                    if first.to_ascii_lowercase().contains("constrained") {
-                        return Err(ArgError::Unsupported {
-                            flag: "-dump dot,constrained".into(),
-                            why: "warpspec does not write the states the CONSTRAINT prunes",
-                        });
-                    }
-                    if first != "dot" {
-                        return Err(unsupported("-dump dot options"));
-                    }
-                    features.dump_dot = Some(absolute(with_extension(&file, ".dot")));
-                } else {
-                    features.dump_states = Some(absolute(with_extension(&first, ".dump")));
-                }
+                dumps.state = Some(match file {
+                    Some(file) => dot_dump(&first, &file)?,
+                    None => StateDump {
+                        path: absolute(with_extension(&first, ".dump")),
+                        format: DumpFormat::States,
+                    },
+                });
             }
             // TLC reads this option's name in any case
             flag if flag.eq_ignore_ascii_case("-postCondition") => {
@@ -434,11 +432,28 @@ fn parse(
                 let format = value("-dumpTrace")?;
                 let file = value("-dumpTrace")?;
 
-                match format.to_ascii_lowercase().as_str() {
-                    "json" => features.dump_trace_json = Some(file.into()),
-                    "tla" => features.dump_trace_tla = Some(file.into()),
+                // TLC reads the format's name in any case
+                let format = match format.to_ascii_lowercase().as_str() {
+                    "json" => TraceFormat::Json,
+                    // the module takes the path as given without its first `.tla`, even when
+                    // that is no module name
+                    "tla" => TraceFormat::Tla {
+                        module: file.replacen(".tla", "", 1),
+                    },
                     _ => return Err(unsupported(&format!("-dumpTrace {format}"))),
+                };
+                let dump = TraceDump {
+                    format,
+                    path: file,
+                    announce: true,
+                };
+                // TLC holds a format's file in one CONSTANT, which its last -dumpTrace sets,
+                // and writes it once for each of them
+                let same = |d: &TraceDump| discriminant(&d.format) == discriminant(&dump.format);
+                for earlier in dumps.traces.iter_mut().filter(|d| same(d)) {
+                    *earlier = dump.clone();
                 }
+                dumps.traces.push(dump);
             }
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 if let Some(&(name, takes, why)) = IGNORED.iter().find(|(name, ..)| *name == flag) {
@@ -485,6 +500,42 @@ fn parse(
             },
         }
     }
+    if let Some(with) = search.flag() {
+        // TLC writes no counterexample file under -dfid
+        if matches!(search, Search::Dfid(_)) && !dumps.traces.is_empty() {
+            dumps.traces.clear();
+            warnings.push((
+                "-dumpTrace".into(),
+                "TLC writes no counterexample file under -dfid",
+            ));
+        }
+        // under -continue TLC writes one where a deadlock stops it, which warpspec does not
+        for (given, flag) in [
+            (dumps.state.is_some(), "-dump"),
+            (dumps.coverage, "-coverage"),
+            (!dumps.traces.is_empty(), "-dumpTrace"),
+        ] {
+            if given {
+                return Err(ArgError::Conflict { flag, with });
+            }
+        }
+    }
+    let saved = features.checkpoint_interval.is_some() || features.recover.is_some();
+    if let Some(flag) = dumps.graph_flag().filter(|_| saved) {
+        return Err(ArgError::Conflict {
+            flag: match flag {
+                "--coverage" => "-coverage",
+                _ => "-dump",
+            },
+            with: match features.recover {
+                Some(_) => "-recover",
+                None => "-checkpoint",
+            },
+        });
+    }
+    let dumps = dumps
+        .distinct()
+        .map_err(|why| ArgError::Tlc(format!("{why}; TLC would overwrite one with the other")))?;
     let spec = spec.ok_or(ArgError::NoSpec)?;
     // TLC takes the module's name with or without its extension
     let spec = if spec.ends_with(".tla") {
@@ -545,6 +596,7 @@ fn parse(
         options: opts,
         compile: request::tlc_options(max_code_mb, max_temps).map_err(ArgError::Tlc)?,
         features,
+        dumps,
     };
     Ok(Invocation {
         request,
@@ -641,6 +693,41 @@ fn unsupported(flag: &str) -> ArgError {
         why: "not available with this search engine",
     }
 }
+/// `-dump dot,...` to `file`: the options after `dot` and the file with `.dot` added, as TLC
+/// adds it
+fn dot_dump(format: &str, file: &str) -> Result<StateDump, ArgError> {
+    // TLC looks for each option anywhere in the argument, in any case, and skips the rest
+    let options = format.to_ascii_lowercase();
+    let refused = [
+        (
+            "constrained",
+            "warpspec does not write the states the CONSTRAINT prunes",
+        ),
+        (
+            "snapshot",
+            "warpspec writes no snapshot of the graph while it searches",
+        ),
+        ("stuttering", "warpspec draws no stuttering steps"),
+        (
+            "strict",
+            "warpspec writes every edge, under the strict digraph header",
+        ),
+    ];
+    if let Some((option, why)) = refused.iter().find(|(o, _)| options.contains(o)) {
+        return Err(ArgError::Unsupported {
+            flag: format!("-dump dot,{option}"),
+            why,
+        });
+    }
+    Ok(StateDump {
+        path: absolute(with_extension(file, ".dot")),
+        format: DumpFormat::Dot {
+            labels: options.contains("actionlabels"),
+            colorize: options.contains("colorize"),
+        },
+    })
+}
+
 /// `file` ending in `ext`, added when it lacks it, as TLC names its dumps
 fn with_extension(file: &str, ext: &str) -> PathBuf {
     match file.ends_with(ext) {
@@ -773,7 +860,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm: &JvmProperties) -> ExitCo
         Err(e) => return tool::bad_command(args.iter().any(|a| a == "-tool"), &e),
     };
     let mut output = crate::report::Output::new(&request);
-    output.tlc = Some(tool::Printer::new(tool, user, &request, warnings));
+    output.tlc = Some(Arc::new(tool::Printer::new(tool, user, &request, warnings)));
     crate::dispatch::check_with_output(request, output)
 }
 

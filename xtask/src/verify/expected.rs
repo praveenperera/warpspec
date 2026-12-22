@@ -33,16 +33,19 @@ pub enum TlcBug {
     TemporalDnfLimit,
     /// VIEW merges states that disagree on temporal predicates or cycle closure
     ViewLiveness,
+    /// TLC's simulator never checks an initial-state `PROPERTY`
+    SimulationInitialProperty,
 }
 
 impl TlcBug {
     /// Every documented class
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::SymmetryLiveness,
         Self::LazyExcept,
         Self::UnicodeFingerprint,
         Self::TemporalDnfLimit,
         Self::ViewLiveness,
+        Self::SimulationInitialProperty,
     ];
 
     /// The class's name in a baseline row
@@ -53,6 +56,7 @@ impl TlcBug {
             Self::UnicodeFingerprint => "unicode_fingerprint",
             Self::TemporalDnfLimit => "temporal_dnf_limit",
             Self::ViewLiveness => "view_liveness",
+            Self::SimulationInitialProperty => "simulation_initial_property",
         }
     }
 
@@ -167,6 +171,16 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = &[
         "Github742",
         BugSource::TlcSuiteBaseline,
         TlcBug::TemporalDnfLimit,
+    ),
+    (
+        "SimInitialProperty",
+        BugSource::IntegrationTest,
+        TlcBug::SimulationInitialProperty,
+    ),
+    (
+        "CounterInitProperty",
+        BugSource::IntegrationTest,
+        TlcBug::SimulationInitialProperty,
     ),
 ];
 

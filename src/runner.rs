@@ -1,7 +1,8 @@
 //! Admit search evidence. Only the supervisor can turn it into a report.
 use std::fmt;
+use std::io::{BufRead, BufReader};
 use std::marker::PhantomData;
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
 
 use color_eyre::eyre::{Result, ensure};
 use serde::Deserialize;
@@ -133,27 +134,60 @@ pub fn in_process(
 
 /// Reject a failed child even if it wrote a complete claim, naming what it wrote to stderr
 pub fn child(expected: &Request, command: &mut Command) -> Result<HostExit> {
-    child_pausable(expected, command, false)
+    child_pausable(expected, command, false, None)
 }
 
-/// Run a compiled child and forward pause signals when checkpointing is active
+/// What `child` wrote once it exits, without the stderr lines `take` took
+fn finished(mut child: Child, take: Option<TakeLine>) -> std::io::Result<Output> {
+    let Some(take) = take else {
+        return child.wait_with_output();
+    };
+    let stderr = child.stderr.take();
+    std::thread::scope(|s| {
+        // both pipes drain at once, so the child never waits on one for the other
+        let log = s.spawn(move || {
+            let mut log = Vec::new();
+            let mut lines = BufReader::new(stderr?);
+            let mut line = Vec::new();
+            while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                if !take(&String::from_utf8_lossy(&line)) {
+                    log.extend_from_slice(&line);
+                }
+                line.clear();
+            }
+            Some(log)
+        });
+        let mut output = child.wait_with_output()?;
+        output.stderr = log.join().ok().flatten().unwrap_or_default();
+        Ok(output)
+    })
+}
+
+/// Takes a line of a child's stderr as it is written, or leaves it for the child's log
+pub type TakeLine = fn(&str) -> bool;
+
+/// Run a compiled child and forward pause signals when checkpointing is active. With `take`,
+/// the child writes its progress and `take` sees each line of its stderr as it comes
 pub fn child_pausable(
     expected: &Request,
     command: &mut Command,
     checkpointing: bool,
+    take: Option<TakeLine>,
 ) -> Result<HostExit> {
     command.env(EXIT_REQUEST_ENV, serde_json::to_string(expected)?);
+    match take {
+        Some(_) => command.env(warpspec_host::progress::ENV, "1"),
+        None => command.env_remove(warpspec_host::progress::ENV),
+    };
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let output = if checkpointing {
         let guard = pause::hold();
         pause::own_group(command);
-        let spawned = command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
+        let spawned = command.spawn()?;
         guard.forward_to(spawned.id());
-        spawned.wait_with_output()?
+        finished(spawned, take)?
     } else {
-        command.output()?
+        finished(command.spawn()?, take)?
     };
     ensure!(
         output.status.success(),

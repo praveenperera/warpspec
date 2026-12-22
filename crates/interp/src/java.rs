@@ -15,6 +15,8 @@
 //! Java hash map's order, a value the Java holds as a function where an equal tuple or
 //! record would pass) the operator is refused with the reason
 
+mod trace_dump;
+
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use warpspec_tlc_value::{RecordForm, draw::DrawCall};
@@ -695,6 +697,18 @@ impl<'p> Machine<'p> {
     /// numbered from 1, each step as the action that took it between its two states, and
     /// `console |-> FALSE` where the worker that reads it did not report the failure
     fn counter_example(&self, behavior: &Behavior) -> R<Value> {
+        let spec_te = self.prog.generate_spec_te;
+        self.recorded(behavior, spec_te, |label| self.action_record(label))
+    }
+
+    /// The same with each step's action as `record` gives it, after TLC's trace-exploration
+    /// spec read it where `spec_te`
+    fn recorded(
+        &self,
+        behavior: &Behavior,
+        spec_te: bool,
+        record: impl Fn(&Option<Label>) -> R<Value>,
+    ) -> R<Value> {
         let i = &self.prog.interner;
         let budget = self.budget();
         let states = behavior.states();
@@ -709,12 +723,13 @@ impl<'p> Machine<'p> {
             budget.push(&mut numbered_states, numbered(k)?)?;
         }
         let mut steps = Vec::new();
-        for (k, label) in behavior.steps().iter().enumerate() {
-            let step = budget.items(vec![
-                numbered(k)?,
-                self.action_record(label)?,
-                numbered(k + 1)?,
-            ])?;
+        let taken = behavior.steps().iter().enumerate();
+        let taken = taken.map(|(k, label)| (k, label, k + 1));
+        let close = behavior
+            .close()
+            .map(|c| (states.len() - 1, &c.action, c.to));
+        for (from, label, to) in taken.chain(close) {
+            let step = budget.items(vec![numbered(from)?, record(label)?, numbered(to)?])?;
             budget.push(&mut steps, Value::tuple(step))?;
         }
         // TLC constructs CounterExample unnormalized as [action, state] (+ console when
@@ -722,7 +737,7 @@ impl<'p> Machine<'p> {
         // and the counterexample was reported, TLC's SpecTE interns "state" before "action" and
         // deep-normalizes the record (sorting top-level fields by intern order and normalizing
         // inner aliased records); otherwise TLC leaves it unnormalized with "action" first
-        let (action, state) = if self.prog.generate_spec_te {
+        let (action, state) = if spec_te {
             let state = i.atom("state");
             let action = i.atom("action");
             (action, state)
@@ -740,7 +755,7 @@ impl<'p> Machine<'p> {
             return Value::insertion_record(fields, budget);
         }
         let rec = Value::insertion_record(fields, budget)?;
-        if self.prog.generate_spec_te {
+        if spec_te {
             crate::fingerprint::settle_counterexample(rec, budget)
         } else {
             Ok(rec)
@@ -1306,7 +1321,12 @@ impl<'p> Machine<'p> {
             if !op.id().runtime_writer() || !self.authority.is_live() {
                 return Err(Fault::unsupported("runtime write without an ordered check"));
             }
-            let path = self.path(path.as_str(), &op.name())?;
+            let shown = path.as_str();
+            let path = self.path(shown, &op.name())?;
+            if writer == FileWriter::Json {
+                let host = self.host(&op.name(), "checking the JSON destination")?;
+                self.check_open(host, writer, &path, shown)?;
+            }
             return self.hold(PendingWrite {
                 path,
                 data,
@@ -1330,6 +1350,16 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// Runs `write` and makes every write it holds a trace dump's
+    pub(super) fn holding_trace_dump<T>(&self, write: impl FnOnce() -> R<T>) -> R<T> {
+        let first = self.pending_writes.borrow().len();
+        let written = write()?;
+        for w in &mut self.pending_writes.borrow_mut()[first..] {
+            w.by = HeldBy::TraceDump;
+        }
+        Ok(written)
+    }
+
     /// Checks the destinations while the search memory budget still applies
     pub(crate) fn prepare_writes(&self) -> R<PendingWrites> {
         let writes = self.pending_writes.take();
@@ -1345,6 +1375,19 @@ impl<'p> Machine<'p> {
         Ok(PendingWrites(writes))
     }
 
+    /// Java reports an open failure in the evaluating operator even when we hold its bytes
+    fn check_open(&self, host: &HostServices, writer: FileWriter, p: &Path, shown: &str) -> R<()> {
+        if self.directory_at(host.reads(), p)? {
+            return Err(Fault::eval(writer.unopened(shown, Unopened::Directory)));
+        }
+        if writer == FileWriter::Json && host.write_denied(p) {
+            return Err(Fault::eval(
+                writer.unopened(shown, Unopened::PermissionDenied),
+            ));
+        }
+        Ok(())
+    }
+
     fn write_now(&self, op: JavaNative, writer: FileWriter, path: &str, data: &[u8]) -> R<()> {
         let name = op.name();
         let short = name.rsplit('!').next().unwrap_or(&name);
@@ -1357,10 +1400,8 @@ impl<'p> Machine<'p> {
             return Ok(());
         }
         self.write_with(op, &p, path, |granted| {
+            self.check_open(granted.host(), writer, &p, path)?;
             let reads = granted.host().reads();
-            if self.directory_at(reads, &p)? {
-                return Err(Fault::eval(writer.unopened(path, Unopened::Directory)));
-            }
             if !writer.creates_parents() && self.parent_of(op, reads, &p, path)? == Parent::Missing
             {
                 return Err(Fault::eval(writer.unopened(path, Unopened::NoParent)));
@@ -1941,7 +1982,7 @@ impl<'p> Machine<'p> {
                 ));
             }
             // a file this user may not write, which Java opens and fails on
-            Some(_) if host.write_denied(p) => {
+            _ if host.write_denied(p) => {
                 return failed(format!("java.nio.file.AccessDeniedException: {path}"));
             }
             _ => {}
@@ -3358,12 +3399,28 @@ impl PendingWrites {
     /// The writes in evaluation order, ready to commit before printing the answer
     pub fn into_writes(self) -> impl Iterator<Item = HeldWrite> {
         self.0.into_iter().map(|w| HeldWrite {
-            append: w.appends(),
+            update: match (w.by, w.mode) {
+                (_, WriteMode::Append) => HeldUpdate::Append,
+                (HeldBy::TraceDump, WriteMode::Replace) => HeldUpdate::ReplaceWhole,
+                (HeldBy::Search | HeldBy::Finalizer, WriteMode::Replace) => HeldUpdate::Replace,
+            },
             create_parents: w.create_parents,
             path: w.path,
             data: w.data,
         })
     }
+}
+
+/// How a held write changes its file once the check's answer stands
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldUpdate {
+    /// Adds to the end of the file, as the spec's own writers do
+    Append,
+    /// Writes over the file in place, as the spec's own writers do
+    Replace,
+    /// Replaces the file at once with an output of the command, which a failure of this write
+    /// or of a later one leaves as it was
+    ReplaceWhole,
 }
 
 /// One pending write with its destination and creation policy
@@ -3373,8 +3430,8 @@ pub struct HeldWrite {
     pub path: PathBuf,
     /// The bytes it writes
     pub data: Vec<u8>,
-    /// Whether it adds to the file rather than replacing it
-    pub append: bool,
+    /// How it changes the file
+    pub update: HeldUpdate,
     /// Whether it creates the file's missing directories first
     pub create_parents: bool,
 }

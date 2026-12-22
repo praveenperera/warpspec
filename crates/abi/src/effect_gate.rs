@@ -901,6 +901,17 @@ macro_rules! effect_io {
                     self
                 }
 
+                /// Make this write, once its batch's tickets are verified
+                pub fn apply(&self, permit: WorldWritePermit<'_>) -> io::Result<()> {
+                    write_with_options(
+                        permit,
+                        &self.path,
+                        &self.bytes,
+                        self.mode,
+                        self.create_parents,
+                    )
+                }
+
                 /// Verify every ticket before touching the filesystem and keep the batch on error
                 pub fn commit(
                     gate: &mut EffectGate,
@@ -908,15 +919,7 @@ macro_rules! effect_io {
                 ) -> io::Result<$crate::effect_gate::PublishOutput> {
                     gate.verify_writes(writes)
                         .map_err(io::Error::other)?
-                        .commit(|permit, write| {
-                            write_with_options(
-                                permit,
-                                &write.path,
-                                &write.bytes,
-                                write.mode,
-                                write.create_parents,
-                            )
-                        })
+                        .commit(|permit, write| write.apply(permit))
                 }
             }
 

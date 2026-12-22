@@ -1,13 +1,17 @@
 //! TLC's message stream, emitted only after report finalization
-use crate::report::{Answer, Resolved};
+use crate::progress::{Cadence, Render, Search, Tick, grouped};
+use crate::report::{Answer, Diff, Resolved};
 use std::{
-    cell::Cell,
     fmt::Display,
     fs::File,
-    io::Write,
-    path::PathBuf,
+    io::{self, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
-    time::{Instant, SystemTime},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 use warpspec_abi::{
     check_order::KeepCallStack,
@@ -16,12 +20,15 @@ use warpspec_abi::{
     trace_recovery::{InvariantSite, TraceFailure},
     wire::{StopDisposition, StopTag},
 };
+use warpspec_host::progress::Snapshot;
 use warpspec_interp::{
     AfterAssigned, CheckError, ContinueKind as K, ContinueRaise, DiagnosticStack,
     EvaluationDiagnostic, InitDiagnostic, InitialContext, Lasso, PostconditionHeld,
     PostconditionOutcome, PropertyKind, Stats, Trace, Verdict, print_text,
 };
-use warpspec_interp::{CheckMessages, InitCount, InitStep, InvariantErrorAt, Replay, TableauError};
+use warpspec_interp::{
+    CheckMessages, CoverageReport, InitCount, InitStep, InvariantErrorAt, Replay, TableauError,
+};
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{TlcError, TlcException};
 
@@ -76,7 +83,75 @@ enum UserLog {
     /// untouched
     Named(UserFiles),
     /// The last `-userFile`, created
-    Open(File),
+    Open(UserFile),
+}
+
+/// Where a command's prints go once its `-userFile`s are created
+pub(crate) enum UserOutput {
+    Console,
+    File,
+}
+
+/// An open `-userFile`, by whether what it took can be taken back
+enum UserFile {
+    /// A regular file, which a failed write or commit leaves as it was before
+    Regular(File),
+    /// A pipe or a device, which keeps every byte it took
+    Stream(File),
+}
+
+impl UserFile {
+    fn create(path: &Path) -> io::Result<Self> {
+        let file = File::create(path)?;
+        Ok(if file.metadata()?.is_file() {
+            Self::Regular(file)
+        } else {
+            Self::Stream(file)
+        })
+    }
+
+    /// Writes `prints` and runs `commit`, so that a failure of either leaves none of `prints`
+    /// in a regular file and `commit` does not run once writing them failed. A stream takes
+    /// them after `commit`, which a write that then fails cannot undo
+    fn write<'a>(
+        &self,
+        prints: impl IntoIterator<Item = &'a Vec<String>>,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Regular(file) => {
+                let mut file: &File = file;
+                let start = file.stream_position()?;
+                let Err(error) = write_prints(file, prints).and_then(|()| commit()) else {
+                    return Ok(());
+                };
+                match file
+                    .set_len(start)
+                    .and_then(|()| file.seek(SeekFrom::Start(start)))
+                {
+                    Ok(_) => Err(error),
+                    Err(e) => Err(io::Error::new(
+                        error.kind(),
+                        format!("{error}; cannot restore the user output log file: {e}"),
+                    )),
+                }
+            }
+            Self::Stream(file) => {
+                commit()?;
+                write_prints(file, prints)
+            }
+        }
+    }
+}
+
+fn write_prints<'a>(
+    mut file: &File,
+    prints: impl IntoIterator<Item = &'a Vec<String>>,
+) -> io::Result<()> {
+    for p in prints {
+        writeln!(file, "{}", print_text(p))?;
+    }
+    file.flush()
 }
 
 pub(crate) struct Printer {
@@ -85,12 +160,57 @@ pub(crate) struct Printer {
     user: UserLog,
     workers: u32,
     dfid: Option<u32>,
+    defer_init: bool,
     warn: bool,
     warnings: Vec<(String, &'static str)>,
     started: Instant,
     /// Whether a warning of TLC's own has been printed, after the first of which TLC's plain
     /// output no longer says how to turn warnings off
-    warned: Cell<bool>,
+    warned: AtomicBool,
+    /// What live progress printed of the messages before the answer, which come once
+    live: Mutex<Live>,
+}
+
+/// The messages before a check's answer that its live progress already printed
+#[derive(Clone, Copy, Default)]
+struct Live {
+    /// Every message up to the initial states, and how many prints among them
+    head: Option<usize>,
+    /// The count of initial states
+    init: bool,
+}
+
+pub(crate) struct Transcript<'a> {
+    printer: &'a Printer,
+    resolved: &'a Resolved<'a>,
+    prepared: PreparedTranscript<'a>,
+}
+
+impl Transcript<'_> {
+    /// Commits the check's other writes with the prints the `-userFile` has yet to take,
+    /// which a regular file keeps only when `commit` succeeds
+    pub(crate) fn commit_user(&self, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let UserLog::Open(file) = &self.printer.user else {
+            return commit();
+        };
+        let prepared = &self.prepared;
+        let live = self.printer.printed().head;
+        let prints = prepared
+            .startup
+            .constants
+            .iter()
+            .chain(prepared.startup.assumptions)
+            .chain(prepared.events.iter().filter_map(|e| match e {
+                Event::Print(p) => Some(*p),
+                _ => None,
+            }))
+            .skip(live.unwrap_or(0));
+        file.write(prints, commit)
+    }
+
+    pub(crate) fn emit(self) -> ExitCode {
+        self.printer.answer(self.resolved, self.prepared)
+    }
 }
 
 impl Printer {
@@ -112,34 +232,59 @@ impl Printer {
                 crate::request::Mode::Dfid(n) => Some(n.get()),
                 _ => None,
             },
+            defer_init: opts.continue_search,
             warn,
             warnings,
             started: Instant::now(),
-            warned: Cell::new(false),
+            warned: AtomicBool::new(false),
+            live: Mutex::default(),
         }
+    }
+
+    /// Whether its messages are framed, as under `-tool`
+    pub(crate) fn framed(&self) -> bool {
+        self.stream.0
+    }
+
+    fn printed(&self) -> Live {
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows a search's progress among TLC's messages, after those before the search, which
+    /// give what startup printed (`prints`) and found
+    pub(crate) fn live(
+        self: Arc<Self>,
+        prints: Vec<Vec<String>>,
+        messages: CheckMessages,
+    ) -> (Box<dyn Render>, Cadence) {
+        let cadence = Cadence::from_env(Cadence {
+            first: Duration::from_secs(3),
+            every: Duration::from_secs(60),
+        });
+        let live = LiveTranscript {
+            printer: self,
+            prints,
+            messages,
+        };
+        (Box::new(live), cadence)
     }
     /// Creates the `-userFile`s, once the command has passed the checks that can stop it
     /// before it runs, so a stopped command leaves them untouched
-    pub(crate) fn create_user_files(&mut self) -> Result<(), ExitCode> {
+    pub(crate) fn create_user_files(&mut self) -> Result<UserOutput, ExitCode> {
         let UserLog::Named(files) = &self.user else {
-            return Ok(());
+            return Ok(UserOutput::Console);
         };
-        let mut created = None;
-        for path in files.earlier.iter().chain([&files.last]) {
-            match File::create(path) {
-                Ok(file) => created = Some(file),
-                Err(_) => {
-                    return Err(bad_command(
-                        self.stream.0,
-                        &super::ArgError::Tlc("Failed to create user output log file.".into()),
-                    ));
-                }
+        let earlier: io::Result<Vec<_>> = files.earlier.iter().map(File::create).collect();
+        match earlier.and_then(|_| UserFile::create(&files.last)) {
+            Ok(file) => {
+                self.user = UserLog::Open(file);
+                Ok(UserOutput::File)
             }
+            Err(_) => Err(bad_command(
+                self.stream.0,
+                &super::ArgError::Tlc("Failed to create user output log file.".into()),
+            )),
         }
-        if let Some(file) = created {
-            self.user = UserLog::Open(file);
-        }
-        Ok(())
     }
     fn preamble(&self) {
         self.stream.version();
@@ -150,13 +295,16 @@ impl Printer {
             }
         }
     }
-    fn opening(&self) {
+    fn opening(&self, engine: Option<&str>) {
         let s = self.stream;
+        let engine = engine.map_or(String::new(), |e| format!(" ({e})"));
         if self.dfid.is_some() {
             s.emit(
                 2271,
                 0,
-                "Running depth-first search Model-Checking with 1 worker on the CPU.",
+                format_args!(
+                    "Running depth-first search Model-Checking with 1 worker on the CPU{engine}."
+                ),
             );
             return;
         }
@@ -176,12 +324,12 @@ impl Printer {
             2187,
             0,
             format_args!(
-                "Running breadth-first search Model-Checking with {n} worker{plural} on the CPU."
+                "Running breadth-first search Model-Checking with {n} worker{plural} on the CPU{engine}."
             ),
         );
     }
-    fn start(&self, notes: &[String]) {
-        self.opening();
+    fn start(&self, notes: &[String], engine: Option<&str>) {
+        self.opening(engine);
         let s = self.stream;
         s.emit(2220, 0, "Starting SANY...");
         for note in notes {
@@ -202,18 +350,11 @@ impl Printer {
         );
         ExitCode::from(code)
     }
-    fn write_user<'a>(
-        &self,
-        prints: impl IntoIterator<Item = &'a Vec<String>>,
-    ) -> std::io::Result<()> {
-        if let UserLog::Open(file) = &self.user {
-            let mut file: &File = file;
-            for p in prints {
-                writeln!(file, "{}", print_text(p))?;
-            }
-            file.flush()?;
+    fn write_user<'a>(&self, prints: impl IntoIterator<Item = &'a Vec<String>>) -> io::Result<()> {
+        match &self.user {
+            UserLog::Open(file) => file.write(prints, || Ok(())),
+            UserLog::Console | UserLog::Named(_) => Ok(()),
         }
-        Ok(())
     }
 
     fn prints(&self, prints: &[Vec<String>]) {
@@ -234,15 +375,17 @@ impl Printer {
         prints: &[Vec<String>],
         warned: &[String],
     ) -> ExitCode {
-        self.preamble();
-        if let Err(e) = self.write_user(prints) {
-            return self.write_fault(e);
-        }
-        self.start(&[]);
-        self.prints(prints);
-        if self.warn {
-            for inv in warned {
-                self.constant_invariant(inv);
+        if self.printed().head.is_none() {
+            self.preamble();
+            if let Err(e) = self.write_user(prints) {
+                return self.write_fault(e);
+            }
+            self.start(&[], None);
+            self.prints(prints);
+            if self.warn {
+                for inv in warned {
+                    self.constant_invariant(inv);
+                }
             }
         }
         self.stream.emit(id, 1, message);
@@ -257,11 +400,11 @@ impl Printer {
         self.preamble();
         let id = match site {
             warpspec_interp::NumeralSite::Cfg => {
-                self.opening();
+                self.opening(None);
                 1000
             }
             warpspec_interp::NumeralSite::Spec => {
-                self.start(&[]);
+                self.start(&[], None);
                 2265
             }
         };
@@ -271,7 +414,7 @@ impl Printer {
 
     pub(crate) fn config_error(&self, kind: ErrorKind, message: &str) -> ExitCode {
         self.preamble();
-        self.opening();
+        self.opening(None);
         self.stream.emit(kind.tlc_code(), 1, message);
         let code = StopKind::Config.exit_code();
         if kind == ErrorKind::Unreadable {
@@ -286,17 +429,22 @@ impl Printer {
         if kind == StopKind::Config {
             return self.configuration(5002, message, prints, &[]);
         }
-        self.preamble();
+        let live = self.printed().head;
+        if live.is_none() {
+            self.preamble();
+        }
+        // a stop reports only what startup printed, which a live head already did
+        let prints = prints.get(live.unwrap_or(0)..).unwrap_or_default();
         if let Err(e) = self.write_user(prints) {
             return self.write_fault(e);
         }
         if self.simulation_seed.is_some() && kind != StopKind::Spec {
-            self.start(&[]);
+            self.start(&[], None);
         }
         self.prints(prints);
         match kind {
-            StopKind::Spec => {
-                self.start(&[]);
+            StopKind::Spec if live.is_none() => {
+                self.start(&[], None);
                 self.stream.emit(
                     3002,
                     1,
@@ -328,9 +476,13 @@ impl Printer {
     pub(crate) fn prepare<'a>(
         &'a self,
         resolved: &'a Resolved<'_>,
-    ) -> Result<impl FnOnce() -> ExitCode + 'a, String> {
+    ) -> Result<Transcript<'a>, String> {
         let prepared = PreparedTranscript::try_from(resolved).map_err(|e| e.to_string())?;
-        Ok(move || self.answer(resolved, prepared))
+        Ok(Transcript {
+            printer: self,
+            resolved,
+            prepared,
+        })
     }
 
     fn answer(&self, resolved: &Resolved<'_>, prepared: PreparedTranscript<'_>) -> ExitCode {
@@ -340,26 +492,12 @@ impl Printer {
             Answer::Settled(r) => &r.messages,
             Answer::Finished(r) => &r.report.messages,
         };
-        if let Err(e) = self.write_user(
-            prepared
-                .startup
-                .constants
-                .iter()
-                .chain(prepared.startup.assumptions)
-                .chain(prepared.events.iter().filter_map(|e| match e {
-                    Event::Print(p) => Some(*p),
-                    _ => None,
-                })),
-        ) {
+        let live = self.printed().head;
+        if live.is_none() {
             self.preamble();
-            return self.write_fault(e);
+            self.start(&resolved.warnings, None);
+            self.startup(&prepared.startup, messages);
         }
-        self.preamble();
-        self.start(&resolved.warnings);
-        // TLC computes the constants, warns of the cfg's checks, then checks the ASSUMEs
-        self.prints(prepared.startup.constants);
-        self.warnings(messages);
-        self.prints(prepared.startup.assumptions);
         let dfid = self.dfid.map(|bound| DfidEvents {
             bounded: resolved
                 .stats
@@ -371,10 +509,17 @@ impl Printer {
         self.finish(resolved.code)
     }
 
+    /// TLC computes the constants, warns of the cfg's checks, then checks the ASSUMEs
+    fn startup(&self, prints: &StartupPrints<'_>, messages: &CheckMessages) {
+        self.prints(prints.constants);
+        self.warnings(messages);
+        self.prints(prints.assumptions);
+    }
+
     /// A warning TLC prints through `MP.printWarning`, the first of which in a run TLC's plain
     /// output follows with how to turn warnings off
     fn warning(&self, id: u16, text: impl Display) {
-        if self.stream.0 || self.warned.replace(true) {
+        if self.stream.0 || self.warned.swap(true, Ordering::Relaxed) {
             self.stream.emit(id, 3, text);
         } else {
             self.stream.emit(
@@ -409,6 +554,130 @@ impl Printer {
         }
     }
 }
+
+/// `warpspec tlc`'s progress on standard output, in TLC's order: the messages before the
+/// search with the first report, the count of initial states once it is known, then a progress
+/// message a report
+struct LiveTranscript {
+    printer: Arc<Printer>,
+    prints: Vec<Vec<String>>,
+    messages: CheckMessages,
+}
+
+impl LiveTranscript {
+    /// The messages before the search, which the answer then leaves out; false where the
+    /// `-userFile` took none of them, which the answer reports
+    fn head(&self, engine: &str) -> bool {
+        let p = &self.printer;
+        if p.write_user(&self.prints).is_err() {
+            return false;
+        }
+        p.preamble();
+        let stale: Vec<_> = crate::pcal::check_stale_files(&self.messages.modules)
+            .into_iter()
+            .map(|(_, _, message)| message)
+            .collect();
+        p.start(&stale, Some(engine));
+        p.startup(
+            &StartupPrints::split(&self.prints, &self.messages),
+            &self.messages,
+        );
+        if p.dfid.is_none() {
+            p.stream.emit(2189, 0, INIT_START);
+        }
+        true
+    }
+}
+
+impl Render for LiveTranscript {
+    fn render(&mut self, search: &Search, counts: &Snapshot, tick: &Tick) {
+        let p = &self.printer;
+        let s = p.stream;
+        let mut live = p.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.head.is_none() {
+            if !self.head(search.engine) {
+                return;
+            }
+            live.head = Some(self.prints.len());
+        }
+        if let Some(notice) = &tick.notice {
+            s.emit(1000, 0, notice);
+        }
+        let init = match *counts {
+            Snapshot::Bfs {
+                init,
+                init_generated,
+                ..
+            } => init.zip(init_generated),
+            Snapshot::Dfid { init, .. } => Some((init, init)),
+            Snapshot::Simulate { .. } => None,
+        };
+        // continued initial violations come from the finished transcript, before these totals
+        if !p.defer_init
+            && let (false, Some((distinct, generated))) = (live.init, init)
+        {
+            let count = InitCount {
+                generated,
+                distinct,
+            };
+            if p.dfid.is_some() {
+                s.dfid_init(count);
+            } else {
+                s.init(count);
+            }
+            live.init = true;
+        }
+        match *counts {
+            Snapshot::Bfs {
+                depth,
+                generated,
+                distinct,
+                queue,
+                ..
+            } if p.dfid.is_none() => {
+                let minute = |rate: f64| grouped((rate * 60.) as u64);
+                let (spm, dspm) = tick.rates(counts);
+                s.emit(
+                    2200,
+                    0,
+                    format_args!(
+                        "Progress({depth}) at {}: {} states generated ({} s/min), {} distinct states found ({} ds/min), {} states left on queue.",
+                        now(),
+                        grouped(generated),
+                        minute(spm),
+                        grouped(distinct),
+                        minute(dspm),
+                        grouped(queue)
+                    ),
+                );
+            }
+            Snapshot::Bfs {
+                generated,
+                distinct,
+                ..
+            }
+            | Snapshot::Dfid {
+                generated,
+                distinct,
+                ..
+            } => s.dfid_progress(generated, distinct),
+            Snapshot::Simulate { .. } => {}
+        }
+        let _ = std::io::stdout().flush();
+    }
+
+    fn note(&mut self, text: &str) {
+        self.printer.stream.emit(1000, 0, text);
+    }
+
+    fn finish(&mut self, restart: Option<String>) {
+        if let Some(notice) = restart {
+            self.note(&notice);
+        }
+    }
+}
+
+const INIT_START: &str = "Computing initial states...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TranscriptError {
@@ -452,6 +721,7 @@ enum Event<'a> {
     Init(InitCount),
     Live(&'a Stats),
     LiveDone,
+    Coverage(&'a CoverageReport),
     Summary(&'a Stats),
 }
 
@@ -502,7 +772,7 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
     fn try_from(resolved: &'a Resolved<'_>) -> Result<Self, Self::Error> {
         let a = resolved.answer;
         let verdict = a.verdict();
-        let states = States::parse(a).ok_or(TranscriptError::InvalidRow)?;
+        let states = States::shown(resolved).ok_or(TranscriptError::InvalidRow)?;
         let mut out = Self::default();
         let report = match a {
             Answer::Settled(r) => {
@@ -526,7 +796,7 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
         out.startup = StartupPrints::split(groups.startup, messages);
         out.simulation = a.simulation();
         if out.simulation.is_none() {
-            out.emit(2189, 0, "Computing initial states...");
+            out.emit(2189, 0, INIT_START);
         }
         if let Verdict::Continued(items) = verdict {
             let split = items.partition_point(|f| f.initial());
@@ -656,6 +926,10 @@ impl<'a> TryFrom<&'a Resolved<'_>> for PreparedTranscript<'a> {
             messages.evaluation.as_deref(),
         );
         if let Some(stats) = &resolved.stats {
+            // TLC prints no coverage of a search that ended with no totals
+            if let Some(coverage) = a.coverage() {
+                out.events.push(Event::Coverage(coverage));
+            }
             out.events.push(Event::Summary(stats));
             if (resolved.code == 0
                 || matches!(verdict, Verdict::Continued(items) if items.iter().any(|f| matches!(f.kind, K::InvariantError { at: ContinueRaise::Kept { replay: Replay::Quiet, .. }, .. })))
@@ -1350,7 +1624,7 @@ pub(crate) fn check_trace<'a>(resolved: &'a Resolved<'_>) -> Result<impl FnOnce(
     let Answer::Finished(r) = a else {
         return Err(TranscriptError::MissingRow.to_string());
     };
-    let states = States::parse(a).ok_or_else(|| TranscriptError::InvalidRow.to_string())?;
+    let states = States::shown(resolved).ok_or_else(|| TranscriptError::InvalidRow.to_string())?;
     let mut out = PreparedTranscript {
         simulation: a.simulation(),
         native_trace: true,
@@ -1401,9 +1675,11 @@ impl Stream {
         let s = self;
         let bounded = dfid.is_some_and(|d| d.bounded);
         let bare_states = dfid.is_some_and(|d| d.bare_states);
+        let live = printer.map(Printer::printed).unwrap_or_default();
         for event in events {
             match event {
-                Event::Frame(2189, ..) if dfid.is_some() => {}
+                Event::Frame(2189, ..) if dfid.is_some() || live.head.is_some() => {}
+                Event::Init(_) if live.init => {}
                 Event::Frame(2193, ..) if bounded => {}
                 Event::Frame(id, class, text) => s.emit(id, class, text),
                 Event::Nested {
@@ -1423,20 +1699,15 @@ impl Stream {
                     Some(p) => p.prints(std::slice::from_ref(values)),
                     None => println!("{}", print_text(values)),
                 },
-                Event::Init(count) if dfid.is_some() => s.emit(
-                    2208,
-                    0,
-                    format_args!(
-                        "Finished computing initial states: {} states generated, with {} of them distinct.",
-                        count.generated, count.distinct
-                    ),
-                ),
+                Event::Init(count) if dfid.is_some() => s.dfid_init(count),
                 Event::Init(count) => s.init(count),
                 Event::Live(stats) => s.live(stats),
                 Event::LiveDone => s.live_done(),
-                Event::Row(row) if bare_states => {
-                    s.emit(2216, 4, format_args!("{}:\n{}\n", row.number, row.variables))
-                }
+                Event::Row(row) if bare_states => s.emit(
+                    2216,
+                    4,
+                    format_args!("{}:\n{}\n", row.number, row.variables),
+                ),
                 Event::Row(row) => s.state(&row, printer.is_some()),
                 Event::Stutter(n, warn) => {
                     s.emit(2218, 4, format_args!("{n}: Stuttering"));
@@ -1455,8 +1726,11 @@ impl Stream {
                 Event::CloseLoop { target, action } => {
                     println!("Back to state {target}: <{action}>\n")
                 }
+                Event::Coverage(c) => s.coverage(c, printer.map(|p| p.started.elapsed())),
                 Event::Summary(stats) if dfid.is_some() => {
-                    s.emit(2206, 0, "");
+                    if s.0 {
+                        s.dfid_progress(stats.generated, stats.distinct);
+                    }
                     s.emit(
                         2204,
                         0,
@@ -1488,12 +1762,66 @@ impl Stream {
         self.progress(stats);
         self.emit(2192,0,format_args!("Checking temporal properties for the complete state space with {} total distinct states at ({})",stats.distinct,now()));
     }
+    /// Init and each action with where the spec writes it and how many new states it found
+    /// of those it generated. TLC's counts of each subexpression, variable and invariant have
+    /// no counterpart
+    fn coverage(self, coverage: &CoverageReport, elapsed: Option<Duration>) {
+        self.emit(
+            2201,
+            0,
+            format_args!("The coverage statistics at {} (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).", now()),
+        );
+        for (i, a) in coverage.actions.iter().enumerate() {
+            self.emit(
+                if i == 0 { 2773 } else { 2772 },
+                0,
+                format_args!("<{}>: {}:{}", a.placed(), a.distinct, a.generated),
+            );
+        }
+        // `CostModelCreator` words the end otherwise after more than five minutes
+        if elapsed.is_some_and(|e| e > Duration::from_secs(300)) {
+            self.emit(2777, 0, "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).");
+        } else {
+            self.emit(2202, 0, "End of statistics.");
+        }
+    }
     fn live_done(self) {
         self.emit(
             2267,
             0,
             format_args!("Finished checking temporal properties at {}", now()),
         );
+    }
+    fn dfid_init(self, count: InitCount) {
+        self.emit(
+            2208,
+            0,
+            format_args!(
+                "Finished computing initial states: {} states generated, with {} of them distinct.",
+                count.generated, count.distinct
+            ),
+        );
+    }
+    /// The depth-first checker counts neither a depth nor a queue
+    fn dfid_progress(self, generated: u64, distinct: u64) {
+        if self.0 {
+            self.emit(
+                2206,
+                0,
+                format_args!(
+                    "Progress(-1) at {}: {generated} states generated, {distinct} distinct states found, -1 states left on queue.",
+                    now()
+                ),
+            );
+        } else {
+            self.emit(
+                2206,
+                0,
+                format_args!(
+                    "Progress: {generated} states generated, {distinct} distinct states found."
+                ),
+            );
+        }
     }
     fn init(self, init: InitCount) {
         let n = init.distinct;
@@ -1553,8 +1881,45 @@ fn shown_action(row: &serde_json::Value) -> Option<&str> {
     row.get("call").unwrap_or(&row["action"]).as_str()
 }
 
+/// Each variable of a state's text by name, with its lines. A value runs on over indented
+/// lines, while an ALIAS's `_format` writes each variable on lines of its own, which TLC
+/// diffs one by one
+fn fields(variables: &str) -> Vec<(String, String)> {
+    let name = |line: &str| {
+        let name = line.split_once(" = ").map_or(line, |(name, _)| name);
+        name.trim().to_owned()
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in variables.split_inclusive('\n') {
+        match (line.strip_prefix("/\\ "), out.last_mut()) {
+            (Some(rest), _) => out.push((name(rest), line.into())),
+            (None, Some((_, text))) if line.starts_with(char::is_whitespace) => text.push_str(line),
+            (None, _) => out.push((name(line), line.into())),
+        }
+    }
+    out
+}
+
 struct States<'a>(Vec<State<'a>>);
 impl<'a> States<'a> {
+    /// The states of the answer's trace as the check prints them, with only what changed
+    /// where `-difftrace` asks for that
+    fn shown(resolved: &'a Resolved<'_>) -> Option<Self> {
+        let mut states = Self::parse(resolved.answer)?;
+        if let Some(diff) = resolved.diff {
+            let whole_last = diff == Diff::Between;
+            let last = states.0.len().saturating_sub(1);
+            let lines: Vec<_> = states.0.iter().map(|s| fields(&s.variables)).collect();
+            for (i, state) in states.0.iter_mut().enumerate().skip(1) {
+                if i < last || !whole_last {
+                    let changed = lines[i].iter().filter(|f| !lines[i - 1].contains(f));
+                    state.variables = changed.map(|(_, text)| text.as_str()).collect();
+                }
+            }
+        }
+        Some(states)
+    }
+
     // read structured rows, never state boundaries inferred from user text
     fn parse(answer: &'a Answer) -> Option<Self> {
         Self::with_trace(
@@ -1716,6 +2081,25 @@ mod tests {
             },
             States(vec![]),
         )
+    }
+
+    #[test]
+    fn a_failed_commit_keeps_what_the_user_file_already_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prints.log");
+        let user = UserFile::create(&path).unwrap();
+        let line = |s: &str| vec![vec![s.to_owned()]];
+        let text = || std::fs::read_to_string(&path).unwrap();
+
+        user.write(&line("startup"), || Ok(())).unwrap();
+        let failed = user.write(&line("search"), || {
+            assert_eq!(text(), "startup\nsearch\n");
+            Err(io::Error::other("no room"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "no room");
+        assert_eq!(text(), "startup\n");
+        user.write(&line("next"), || Ok(())).unwrap();
+        assert_eq!(text(), "startup\nnext\n");
     }
 
     #[test]

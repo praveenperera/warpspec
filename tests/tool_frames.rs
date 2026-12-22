@@ -200,7 +200,7 @@ Next == x' = x
     for (flags, exit) in [
         (&["-help"][..], 0),
         (&["-bogus"][..], 1),
-        (&["-difftrace"][..], 1),
+        (&["-view"][..], 1),
     ] {
         fs::write(&first, "old").unwrap();
         fs::write(&last, "old").unwrap();
@@ -285,18 +285,13 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
             [(2262, 0), (1102, 1)]
         );
     }
-    for args in [
-        &["-coverage", "0"][..],
-        &["-dump", "dot", "file"],
-        &["-dumpTrace", "json", "trace"],
-        &["-difftrace"],
-    ] {
-        assert_eq!(
-            frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 1),
-            [(2262, 0), (1000, 1), (2186, 0)],
-            "{args:?}"
-        );
-    }
+    assert_eq!(
+        frames(
+            &run(&["tlc", "-tool", "-simulate", "-difftrace", "Missing"]),
+            1
+        ),
+        [(2262, 0), (1000, 1), (2186, 0)]
+    );
     // accepted options reach configuration loading, not an unsupported-mode error
     for args in [
         &["-continue"][..],
@@ -784,6 +779,25 @@ fn environment_options_and_refusals_use_the_requested_names() {
         assert_eq!(frames(&out, 1)[1], (code, 1));
         assert!(String::from_utf8(out.stdout).unwrap().contains(key));
     }
+    // the budget is for a temporal graph, so only a check that builds one is refused
+    let budgeted = |spec: &str| {
+        command()
+            .env("WARPSPEC_LIVE_SPILL_RAM", "1M")
+            .args(["tlc", "-tool", spec])
+            .output()
+            .unwrap()
+    };
+    let safety = frames(&budgeted("tests/specs/tlc/Counter"), 0);
+    assert!(safety.contains(&(2193, 0)), "{safety:?}");
+    let live = budgeted("tests/specs/tlc/LiveCounter");
+    let codes = frames(&live, 1);
+    assert!(codes.contains(&(1000, 1)), "{codes:?}");
+    assert!(!codes.iter().any(|&(c, _)| c == 2193 || c == 2199));
+    assert!(
+        String::from_utf8(live.stdout)
+            .unwrap()
+            .contains("WARPSPEC_LIVE_SPILL_RAM")
+    );
     let dir = tempfile::tempdir().unwrap();
     let out = command()
         .env("WARPSPEC_CACHE_DIR", dir.path())
@@ -793,14 +807,6 @@ fn environment_options_and_refusals_use_the_requested_names() {
         .output()
         .unwrap();
     assert!(frames(&out, 0).contains(&(2193, 0)));
-    for args in [&["-coverage", "0"][..], &["-dumpTrace", "json", "trace"]] {
-        let out = run(&[&["tlc", "-tool"], args, &["S"]].concat());
-        assert!(
-            String::from_utf8(out.stdout)
-                .unwrap()
-                .contains(&format!("option {} is not supported", args[0]))
-        );
-    }
 }
 
 #[cfg(unix)]
@@ -1064,9 +1070,11 @@ Bad == FALSE"#,
 fn refusals_keep_tlc_spelling_and_one_error_prefix() {
     for args in [
         &["-workers", "0"][..],
-        &["-coverage", "1"],
-        &["-difftrace"],
-        &["-dumpTrace", "json", "ignored"],
+        &["-coverage", "x"],
+        &["-coverage", "1", "-continue"],
+        &["-dump", "dot,strict", "ignored"],
+        &["-dumpTrace", "json", "ignored", "-simulate"],
+        &["-difftrace", "-continue"],
     ] {
         let out = run(&[&["tlc"], args, &["Missing"]].concat());
         assert_eq!(out.status.code(), Some(1));

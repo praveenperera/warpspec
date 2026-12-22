@@ -163,7 +163,7 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewInfinite",
-            Answer::Refused(Decline::Feature),
+            Answer::Declines(End::InitError, (0, 1, 1), Decline::Feature),
             "VIEW NatPair",
         ),
         (
@@ -173,7 +173,7 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewLaterFailure",
-            Answer::Declines(End::InitError, (1, 3, 1), Decline::Feature),
+            Answer::Compiles(End::InitError, (1, 3, 1)),
             "VIEW Picky",
         ),
         (
@@ -356,7 +356,7 @@ fn an_error_in_init_keeps_the_states_before_it() {
     for (name, answer, init, check) in [
         (
             "InitViewFault",
-            Answer::Declines(End::InitError, (1, 2, 1), Decline::Feature),
+            Answer::Compiles(End::InitError, (1, 2, 1)),
             "x = 0",
             "VIEW Key",
         ),

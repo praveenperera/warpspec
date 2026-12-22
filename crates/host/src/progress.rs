@@ -61,6 +61,34 @@ pub enum Event {
     Paused,
 }
 
+impl Event {
+    /// The event a progress line of a runner's stderr holds: none for any other line, and an
+    /// inner none for one this version does not read
+    pub fn parse(line: &str) -> Option<Option<Self>> {
+        let v: Value = match serde_json::from_str(line.strip_prefix(PREFIX)?.trim_end()) {
+            Ok(v) => v,
+            Err(_) => return Some(None),
+        };
+        let n = |key: &str| v[key].as_u64();
+        Some((|| {
+            Some(Event::Count(match v["kind"].as_str()? {
+                "paused" => return Some(Event::Paused),
+                "bfs" => Snapshot::Bfs {
+                    depth: n("depth")?,
+                    generated: n("generated")?,
+                    distinct: n("distinct")?,
+                    queue: n("queue")?,
+                    init: n("init"),
+                    init_generated: n("init_generated"),
+                },
+                "dfid" => Snapshot::Dfid { depth: n("depth")?, generated: n("generated")?, distinct: n("distinct")?, init: n("init")? },
+                "simulate" => Snapshot::Simulate { generated: n("generated")?, traces: n("traces")? },
+                _ => return None,
+            }))
+        })())
+    }
+}
+
 /// The latest counts, and whether the thread has written them
 struct Latest {
     snapshot: Option<Snapshot>,
@@ -327,5 +355,21 @@ mod tests {
         assert_eq!(sim, json!({"kind": "simulate", "generated": 5, "traces": 1}));
         let dfid = Snapshot::Dfid { depth: 4, generated: 9, distinct: 6, init: 2 }.to_json();
         assert_eq!(dfid, json!({"kind": "dfid", "depth": 4, "generated": 9, "distinct": 6, "init": 2}));
+    }
+
+    #[test]
+    fn a_line_reads_back_as_the_event_it_was_written_for() {
+        for s in [
+            Snapshot::Bfs { depth: 3, generated: 10, distinct: 7, queue: 2, init: Some(1), init_generated: None },
+            Snapshot::Dfid { depth: 4, generated: 9, distinct: 6, init: 2 },
+            Snapshot::Simulate { generated: 5, traces: 1 },
+        ] {
+            assert_eq!(Event::parse(&format!("{PREFIX}{}\n", s.to_json())), Some(Some(Event::Count(s))));
+        }
+        assert_eq!(Event::parse(&format!("{PREFIX}{}", json!({"kind": "paused"}))), Some(Some(Event::Paused)));
+        assert_eq!(Event::parse("checker error: table full"), None);
+        for damaged in ["not json", "{\"kind\":\"bfs\",\"depth\":1}", "{\"kind\":\"walk\"}"] {
+            assert_eq!(Event::parse(&format!("{PREFIX}{damaged}")), Some(None));
+        }
     }
 }

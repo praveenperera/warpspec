@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use harness::{json, repo, stdout, wait_for_exit, warpspec};
 
-/// The compiled Grid search can finish in under 100 ms with a warm cache
-const WARM_GRID_INTERVAL: &str = "0.005";
-const INTERVAL: &str = "0.05";
+/// The compiled Plane search can finish in under 100 ms
+const INTERVAL: &str = "0.002";
+/// Plane's 61 * 61 states, each stepping to 61 states by x and 61 by y
+const PLANE: (u64, u64) = (453_963, 3_721);
 
 fn tlc(args: &[&str], interval: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -93,19 +94,10 @@ fn progress_counts(text: &str) -> (u64, u64, u64) {
 
 #[test]
 fn tool_reports_progress_in_tlcs_frames_and_order() {
-    // let the cold interpreter report before a compiled search starts again at Init
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .args(["tlc", "-tool", "-workers", "1", "tests/specs/tlc/Grid"])
-        .current_dir(repo())
-        .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
-        .env_remove("WARPSPEC_TIER0")
-        .env_remove("WARPSPEC_CPU_BACKEND")
-        .env("WARPSPEC_TIER0_MAX_MS", "500")
-        .env("WARPSPEC_TIER0_MAX_STATES", "1000000")
-        .env("WARPSPEC_TIER0_RACE", "off")
-        .output()
-        .unwrap();
+    let out = tlc(
+        &["-tool", "-workers", "1", "tests/specs/tlc/Plane"],
+        INTERVAL,
+    );
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     let f = frames(&text);
@@ -135,26 +127,14 @@ fn tool_reports_progress_in_tlcs_frames_and_order() {
         assert!(r.starts_with("Progress("), "{r}");
         assert!(r.ends_with(" states left on queue."), "{r}");
     }
-    // TLC opens once. Counts can restart only after an explicit handoff
+    // TLC opens once, naming the engine whose counts follow
     assert_eq!(codes.iter().filter(|c| **c == 2187).count(), 1, "{codes:?}");
-    assert!(f[1].1.contains("interpreter"), "{text}");
-    assert_eq!(
-        f.iter()
-            .filter(|(code, msg)| *code == 1000
-                && msg.starts_with("Search restarted on the Cranelift JIT."))
-            .count(),
-        1,
-        "{text}"
-    );
+    assert!(f[1].1.ends_with("on the CPU (Cranelift JIT)."), "{text}");
     let mut previous = (0, 0, 0);
-    for (code, msg) in &f {
-        if *code == 1000 && msg.starts_with("Search restarted on the ") {
-            previous = (0, 0, 0);
-        } else if *code == 2200 {
-            let counts = progress_counts(msg);
-            assert!(counts.0 >= previous.0 && counts.1 >= previous.1, "{text}");
-            previous = counts;
-        }
+    for report in &reports {
+        let counts = progress_counts(report);
+        assert!(counts.0 >= previous.0 && counts.1 >= previous.1, "{text}");
+        previous = counts;
     }
     // the last is the search's totals, which TLC's closing message gives too
     let (generated, distinct, queue) = previous;
@@ -165,8 +145,7 @@ fn tool_reports_progress_in_tlcs_frames_and_order() {
             "{generated} states generated, {distinct} distinct states found, 0 states left on queue."
         )
     );
-    // Grid's 201 * 201 * 41 states
-    assert_eq!(distinct, 1_656_441);
+    assert_eq!((generated, distinct), PLANE);
 }
 
 #[test]
@@ -177,8 +156,8 @@ fn tool_reports_dfid_progress_after_the_initial_states() {
             "-workers",
             "1",
             "-dfid",
-            "90",
-            "tests/specs/tlc/Grid",
+            "4",
+            "tests/specs/tlc/Plane",
         ],
         INTERVAL,
     );
@@ -194,19 +173,17 @@ fn tool_reports_dfid_progress_after_the_initial_states() {
     );
     assert_eq!(codes.iter().filter(|c| **c == 2208).count(), 1, "{codes:?}");
     assert_eq!(
-        f[5].1, "Finished computing initial states: 1 distinct state generated.",
+        f[5].1, "Finished computing initial states: 1 states generated, with 1 of them distinct.",
         "{codes:?}"
     );
+    assert!(f[6].1.starts_with("Progress(-1) at "), "{:?}", f[6]);
     let tail = &codes[codes.len() - 3..];
     assert_eq!(tail, [2206, 2204, 2186], "{codes:?}");
 }
 
 #[test]
 fn plain_tlc_prints_progress_lines_before_the_verdict() {
-    let out = tlc(
-        &["-workers", "1", "tests/specs/tlc/Grid"],
-        WARM_GRID_INTERVAL,
-    );
+    let out = tlc(&["-workers", "1", "tests/specs/tlc/Plane"], INTERVAL);
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     let lines: Vec<&str> = text.lines().collect();
@@ -231,14 +208,14 @@ fn plain_tlc_prints_progress_lines_before_the_verdict() {
 fn check_shows_progress_on_stderr_unless_json_or_quiet() {
     let args = [
         "check",
-        "tests/specs/tlc/Grid.tla",
+        "tests/specs/tlc/Plane.tla",
         "--cpu",
         "--threads",
         "1",
     ];
     let run = |extra: &[&str]| {
         warpspec(&[&args[..], extra].concat())
-            .env("WARPSPEC_PROGRESS_INTERVAL", WARM_GRID_INTERVAL)
+            .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
             .output()
             .expect("run warpspec check")
     };
@@ -252,9 +229,9 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
         .collect();
     assert!(lines.len() >= 2, "{err}");
     assert!(
-        lines
-            .iter()
-            .all(|l| l.contains(" states generated, ") && l.contains(" on queue (")),
+        lines.iter().all(|l| l.contains(" states generated, ")
+            && l.contains(" on queue (")
+            && l.ends_with(" [Cranelift JIT]")),
         "{err}"
     );
     // the runner's own progress lines never reach the output
@@ -268,9 +245,77 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("progress:"), "{quiet}: {err}");
         if quiet == "--json" {
-            assert_eq!(json(&out)["stats"]["distinct"], 1_656_441);
+            assert_eq!(json(&out)["stats"]["distinct"], PLANE.1);
         }
     }
+}
+
+/// Compiled walks count behaviors as they finish them, where the interpreter's show nothing
+#[test]
+fn check_shows_the_progress_of_random_walks() {
+    for (mode, backend, traces, engine) in [
+        ("--simulate", "jit", "500", Some("[Cranelift JIT]")),
+        ("--generate", "jit", "500", Some("[Cranelift JIT]")),
+        ("--simulate", "rustc", "1000", Some("[rustc runner]")),
+        ("--simulate", "interp", "50", None),
+    ] {
+        let out = warpspec(&[
+            "check",
+            "tests/specs/tlc/Plane.tla",
+            mode,
+            "--traces",
+            traces,
+            "--seed",
+            "1",
+            "--cpu-backend",
+            backend,
+        ])
+        .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+        .output()
+        .expect("run warpspec check");
+        assert_eq!(out.status.code(), Some(0), "{mode} {backend}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = err
+            .lines()
+            .filter(|l| l.starts_with("progress: "))
+            .collect();
+        match engine {
+            Some(engine) => {
+                assert!(!lines.is_empty(), "{mode} {backend}: {err}");
+                assert!(
+                    lines.iter().all(|l| l.contains(" behaviors, ")
+                        && l.contains(" states generated (")
+                        && l.ends_with(engine)),
+                    "{mode} {backend}: {err}"
+                );
+            }
+            None => assert!(lines.is_empty(), "{mode} {backend}: {err}"),
+        }
+    }
+}
+
+/// The rustc runner is a child, whose progress lines reach the reports and not its log
+#[test]
+fn the_rustc_runner_reports_through_its_stderr() {
+    let out = warpspec(&[
+        "check",
+        "tests/specs/tlc/Plane.tla",
+        "--cpu-backend",
+        "rustc",
+        "--threads",
+        "1",
+    ])
+    .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+    .output()
+    .expect("run warpspec check");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("warpspec-progress"), "{err}");
+    assert!(
+        err.lines()
+            .all(|l| l.starts_with("progress: depth ") && l.ends_with(" [rustc runner]")),
+        "{err}"
+    );
 }
 
 /// A caller that reads all of stdout before stderr, with stderr a small pipe, still gets
@@ -282,7 +327,7 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
     use std::os::fd::AsRawFd;
     use std::process::Stdio;
 
-    for backend in ["jit", harness::AUTO_COLD] {
+    for (backend, engine) in [("jit", "Cranelift JIT"), ("interp", "interpreter")] {
         let (mut unread, err) = std::io::pipe().expect("a pipe");
         // a page of room fills after a few dozen progress lines
         // SAFETY: fcntl on a pipe descriptor this function owns
@@ -290,7 +335,7 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
         assert!(sized >= 4096, "F_SETPIPE_SZ failed");
         let mut child = warpspec(&[
             "check",
-            "tests/specs/tlc/Grid.tla",
+            "tests/specs/tlc/Plane.tla",
             "--cpu",
             "--threads",
             "1",
@@ -298,9 +343,6 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
             backend,
         ])
         .env("WARPSPEC_PROGRESS_INTERVAL", "0.0002")
-        .env("WARPSPEC_TIER0_RACE", "off")
-        .env("WARPSPEC_TIER0_MAX_STATES", "500000")
-        .env("WARPSPEC_TIER0_MAX_MS", "1000")
         .stdout(Stdio::piped())
         .stderr(err)
         .spawn()
@@ -317,14 +359,9 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
         unread.read_to_string(&mut log).unwrap();
         assert_eq!(status.code(), Some(0), "{backend}: {text}\n{log}");
         assert!(text.contains("No error has been found"), "{text}");
-        assert!(text.contains("Cranelift JIT"), "{text}");
-        assert!(text.contains("1656441 distinct states found"), "{text}");
+        assert!(text.contains("3721 distinct states found"), "{text}");
         assert!(log.len() >= 3900, "{backend}: {log}");
-        assert_eq!(
-            log.contains("[interpreter]"),
-            backend == harness::AUTO_COLD,
-            "{log}"
-        );
+        assert!(log.contains(&format!("[{engine}]")), "{log}");
     }
 }
 
@@ -372,14 +409,11 @@ fn live_tlc(name: &str, tool: bool, user_file: bool) -> (String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.current_dir(dir.path())
         .args(["tlc", "-workers", "1", "-config", cfg])
-        .env_remove("WARPSPEC_CPU_BACKEND")
-        .env_remove("WARPSPEC_TIER0")
+        .env("WARPSPEC_CPU_BACKEND", "interp")
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_TIER0_MAX_MS", "10000")
-        .env("WARPSPEC_TIER0_MAX_STATES", "20000")
         .env("WARPSPEC_PROGRESS_INTERVAL", "0.001");
     if name == "InitBad" {
-        cmd.arg("-continue").env("WARPSPEC_CPU_BACKEND", "interp");
+        cmd.arg("-continue");
     }
     if tool {
         cmd.arg("-tool");
@@ -461,7 +495,7 @@ fn live_assume_prints_precede_init_and_are_written_once() {
                 assert_eq!(
                     codes,
                     [
-                        2262, 2187, 2220, 2219, 2185, 2189, 2190, 2193, 2199, 2194, 2186
+                        2262, 2187, 2220, 2219, 2185, 2189, 2190, 2193, 2199, 2194, 2268, 2186
                     ]
                 );
             }
@@ -493,86 +527,59 @@ fn live_continue_reports_initial_violations_before_init_totals() {
             assert_eq!(
                 codes,
                 [
-                    2262, 2187, 2220, 2219, 2185, 2189, 2107, 2190, 2193, 2199, 2194, 2186
+                    2262, 2187, 2220, 2219, 2185, 2189, 2107, 2190, 2193, 2199, 2194, 2268, 2186
                 ]
             );
         }
     }
 }
 
+/// The JIT stops once level 3 leaves its integers, after its counts were shown, and the
+/// interpreter starts again at Init
 #[test]
 fn a_short_compiled_search_explains_the_restart_before_totals() {
     use std::fs::{File, read_to_string};
 
-    for args in [
-        &["check", "--cpu", "--threads", "1"][..],
-        &["tlc", "-workers", "1"],
-        &["tlc", "-tool", "-workers", "1"],
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let spec = model("Grid", dir.path(), 22);
-        // spend time in the interpreter without increasing the compiled state space
-        let source = read_to_string(&spec).unwrap();
-        std::fs::write(
-            &spec,
-            source.replace(
-                "0..M\nInit",
-                "0..M /\\ (\\A i \\in 1..256 : x + i >= i)\nInit",
-            ),
-        )
+    // `warpspec tlc` has no such handoff, as an integer that leaves the encoding is TLC's
+    // own overflow there
+    let args = [
+        "check",
+        "--cpu",
+        "--threads",
+        "1",
+        "tests/specs/tlc/Plane.tla",
+        "tests/specs/tlc/PlaneWide.cfg",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output");
+    let out = File::create(&path).unwrap();
+    let mut cmd = harness::tier0(&args);
+    // a shared file records the order of the stderr notices and the stdout totals
+    cmd.stderr(out.try_clone().unwrap());
+    let mut child = cmd
+        .stdout(out)
+        .env("WARPSPEC_NO_GPU", "1")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.0005")
+        .spawn()
         .unwrap();
-        let path = dir.path().join("output");
-        let out = File::create(&path).unwrap();
-        let mut cmd = harness::tier0(args);
-        // a shared file records the order of check's stderr notices and stdout totals
-        if args[0] == "check" {
-            cmd.stderr(out.try_clone().unwrap());
-        } else {
-            cmd.stderr(std::process::Stdio::null());
-        }
-        let mut child = cmd
-            .arg(spec)
-            .stdout(out)
-            .env("WARPSPEC_NO_GPU", "1")
-            .env_remove("WARPSPEC_CPU_BACKEND")
-            .env("WARPSPEC_TIER0_RACE", "off")
-            .env("WARPSPEC_TIER0_MAX_MS", "550")
-            // force promotion before all 21,689 states even on fast release builds
-            .env("WARPSPEC_TIER0_MAX_STATES", "16000")
-            .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
-            .spawn()
-            .unwrap();
-        // a standalone run may still have to hash the full debug binary
-        let status = wait_for_exit(&mut child, Duration::from_secs(90));
-        let text = read_to_string(path).unwrap();
-        assert_eq!(status.code(), Some(0), "{text}");
-        let notice = "Search restarted on the Cranelift JIT. Counts start again at Init.";
-        assert_eq!(text.matches(notice).count(), 1, "{args:?}: {text}");
-        let (before, after) = text.split_once(notice).unwrap();
-        assert!(
-            before.contains("interpreter")
-                && before.contains(if args[0] == "check" {
-                    "progress: depth"
-                } else {
-                    "Progress("
-                }),
-            "{text}"
-        );
-        assert!(
-            after.contains(
-                "62653 states generated, 21689 distinct states found, 0 states left on queue."
-            ),
-            "{text}"
-        );
-        if args.contains(&"-tool") {
-            assert!(
-                frames(&text)
-                    .iter()
-                    .any(|(code, msg)| *code == 1000 && msg == notice),
-                "{text}"
-            );
-        }
-    }
+    // a standalone run may still have to hash the full debug binary
+    let status = wait_for_exit(&mut child, Duration::from_secs(90));
+    let text = read_to_string(path).unwrap();
+    assert_eq!(status.code(), Some(0), "{text}");
+    let notice = "Search restarted on the interpreter because a value left the JIT runner's encoding. Counts start again at Init.";
+    assert_eq!(text.matches(notice).count(), 1, "{args:?}: {text}");
+    let (before, after) = text.split_once(notice).unwrap();
+    assert!(
+        before.contains("progress: depth") && before.contains(" [Cranelift JIT]"),
+        "{text}"
+    );
+    assert!(
+        after.contains(
+            "453963 states generated, 3721 distinct states found, 0 states left on queue."
+        ),
+        "{text}"
+    );
 }
 
 #[cfg(unix)]
@@ -582,7 +589,8 @@ mod interrupted {
     use std::os::unix::process::ExitStatusExt;
     use std::time::Instant;
 
-    const REFUSAL: &str = "VIEW Snapshot together with SYMMETRY Sym";
+    /// Why the compiled engines left the search to the interpreter
+    const REFUSAL: &str = "The search runs on the interpreter because ";
 
     fn generated(line: &str) -> Option<u64> {
         let (before, _) = line.split_once(" states generated")?;
@@ -802,8 +810,6 @@ mod interrupted {
                         .any(|(code, msg)| *code == 1000 && msg.contains(REFUSAL)),
                     "{text}"
                 );
-            } else {
-                assert!(text.contains("interpreter promoted"), "{text}");
             }
         }
     }
@@ -825,7 +831,7 @@ mod interrupted {
     #[test]
     fn speculative_startup_keeps_the_print_private_on_decline() {
         use warpspec_gen::pipeline::{
-            self, CompileRequest, CompileTarget, DeclineReason, EffectGrant, lower::LowerError,
+            self, CompileRequest, CompileTarget, EffectGrant, lower::LowerError,
         };
         use warpspec_interp::{
             Limits, NoEffects, Options, RunConfig, StartupOutcome, Stop, startup,
@@ -863,12 +869,8 @@ mod interrupted {
                 let err = pipeline::compile(&input, Default::default())
                     .expect_err("SymView with symmetry declines compilation");
                 assert!(
-                    matches!(
-                        &err,
-                        LowerError::Declined(DeclineReason::StartupAdmission { slot, .. })
-                            if slot == "definition Sym"
-                    ),
-                    "expected StartupAdmission decline for definition Sym, got {err:?}"
+                    matches!(&err, LowerError::Declined(_)),
+                    "expected a decline, got {err:?}"
                 );
                 assert_eq!(ready.startup_prints(), [vec![r#""startup""#]]);
                 Ok(())
@@ -877,8 +879,10 @@ mod interrupted {
         .unwrap();
     }
 
+    /// Startup's print belongs to the run whatever engine searches after it, so a live head
+    /// gives it once to the `-userFile` and never to the message stream
     #[test]
-    fn a_speculative_print_and_a_refusal_after_skipping_it_stay_private() {
+    fn a_live_head_writes_the_startup_print_once_to_the_user_file() {
         let dir = tempfile::tempdir().unwrap();
         let spec = printing_model(dir.path());
         let prints = dir.path().join("prints");
@@ -886,32 +890,18 @@ mod interrupted {
         cmd.args(["tlc", "-tool", "-userFile"])
             .arg(&prints)
             .arg(&spec)
-            .env_remove("WARPSPEC_CPU_BACKEND")
-            .env_remove("WARPSPEC_TIER0")
-            .env("WARPSPEC_TIER0_MAX_STATES", "1")
-            .env("WARPSPEC_TIER0_RACE", "on");
-        let text = interrupt(cmd, true, false);
-        assert!(
-            frames(&text)
-                .iter()
-                .any(|(code, msg)| *code == 2187 && msg.contains("interpreter")),
-            "{text}"
-        );
-        assert_eq!(read_to_string(prints).unwrap(), "");
+            .env_remove("WARPSPEC_CPU_BACKEND");
+        let text = interrupt(cmd, true, true);
+        assert!(!text.contains("startup"), "{text}");
+        assert_eq!(read_to_string(prints).unwrap(), "\"startup\"\n");
     }
 
     #[test]
     fn symmetry_refusal_is_visible_during_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let spec = model("SymView", dir.path(), 1_000_000);
-        let mut cmd = harness::tier0(&["check", spec.to_str().unwrap(), "--cpu", "--threads", "1"]);
-        cmd.env("WARPSPEC_TIER0_MAX_STATES", "1")
-            .env("WARPSPEC_TIER0_RACE", "off");
-        let text = interrupt(cmd, false, true);
-        assert!(
-            text.contains("the compiled pipeline refused the spec"),
-            "{text}"
-        );
+        let cmd = harness::tier0(&["check", spec.to_str().unwrap(), "--cpu", "--threads", "1"]);
+        interrupt(cmd, false, true);
 
         // the live TLC opening owns warnings even if the interpreter uses a fresh draft
         let source = read_to_string(&spec).unwrap();
@@ -925,10 +915,7 @@ VARIABLES q, x
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args(["tlc", "-tool"])
             .arg(&spec)
-            .env_remove("WARPSPEC_CPU_BACKEND")
-            .env_remove("WARPSPEC_TIER0")
-            .env("WARPSPEC_TIER0_MAX_STATES", "1")
-            .env("WARPSPEC_TIER0_RACE", "off");
+            .env_remove("WARPSPEC_CPU_BACKEND");
         let text = interrupt(cmd, true, true);
         assert_eq!(
             text.matches("The TLA+ translation in module SymView has changed")
@@ -940,21 +927,18 @@ VARIABLES q, x
 }
 
 #[test]
-fn a_race_refusal_does_not_change_a_checked_json_result() {
+fn a_compiled_refusal_keeps_a_json_result_quiet() {
     let dir = tempfile::tempdir().unwrap();
     let spec = model("SymView", dir.path(), 30_000);
     let out = harness::tier0(&["check", spec.to_str().unwrap(), "--cpu", "--json"])
-        .env("WARPSPEC_TIER0_MAX_STATES", "1")
-        .env("WARPSPEC_TIER0_RACE", "on")
-        .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.001")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
     let result = json(&out);
     assert_eq!(harness::counts(&result), (30_001, 30_001, 30_001));
-    assert_eq!(result["tier0"]["outcome"], "checked");
-    assert!(result["tier0"].get("reason").is_none(), "{result}");
+    assert_eq!(result["cpu_backend"], "interp");
 }
 
 #[test]

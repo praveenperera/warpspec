@@ -1441,24 +1441,19 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("foo", <<2>>)"#;
             }
         }
     }
+
     #[test]
-    fn an_invalid_destination_leaves_no_partial_files_or_directories() {
-        for (init, post) in [
-            (
-                "",
-                r#"JsonSerialize("foo", <<1>>) /\ JsonSerialize("foo/bar.json", <<2>>)"#,
-            ),
+    fn a_denied_json_write_fails_post_and_keeps_earlier_writes() {
+        for (init, post, earlier) in [
             (
                 "",
                 r#"JsonSerialize("new/ok.json", <<1>>) /\ JsonSerialize("ro.json", <<2>>)"#,
+                "new/ok.json",
             ),
             (
                 r#" /\ JsonSerialize("ok.json", <<x>>)"#,
                 r#"JsonSerialize("ro.json", <<2>>)"#,
-            ),
-            (
-                r#" /\ JsonSerialize("foo", <<x>>)"#,
-                r#"JsonSerialize("foo/child", <<2>>)"#,
+                "ok.json",
             ),
         ] {
             let dir = tempdir().unwrap();
@@ -1466,7 +1461,7 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("foo", <<2>>)"#;
             let ro = d.join("ro.json");
             fs::write(&ro, "[9]").unwrap();
             fs::set_permissions(&ro, fs::Permissions::from_mode(0o400)).unwrap();
-            if post.contains("ro.json") && fs::File::options().write(true).open(&ro).is_ok() {
+            if fs::File::options().write(true).open(&ro).is_ok() {
                 continue;
             }
             let body = format!(
@@ -1475,11 +1470,44 @@ Next == x' = x
 Post == TLCGet("distinct") = 1 /\ {post}"#
             );
             let (code, v) = run(d, &body, "POSTCONDITION Post", "interp", &[]);
-            stopped(code, &v);
+            assert_eq!(code, Some(10), "{v}");
+            assert_eq!(counts(&v), (1, 2, 1));
+            let checked = &v["postcondition"]["checked"][0];
+            assert_eq!(checked["name"], "Post");
+            assert_eq!(checked["outcome"], "failed");
+            assert!(
+                checked["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("ro.json (Permission denied)")
+            );
             assert_eq!(fs::read(ro).unwrap(), b"[9]");
-            for file in ["foo", "new", "ok.json"] {
-                assert!(!d.join(file).exists(), "{file} leaked on stop");
-            }
+            assert_eq!(fs::read(d.join(earlier)).unwrap(), b"[1]");
+        }
+    }
+
+    #[test]
+    fn an_invalid_destination_leaves_no_partial_files_or_directories() {
+        for (init, post) in [
+            (
+                "",
+                r#"JsonSerialize("foo", <<1>>) /\ JsonSerialize("foo/bar.json", <<2>>)"#,
+            ),
+            (
+                r#" /\ JsonSerialize("foo", <<x>>)"#,
+                r#"JsonSerialize("foo/child", <<2>>)"#,
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            let body = format!(
+                r#"Init == x = 1{init}
+Next == x' = x
+Post == TLCGet("distinct") = 1 /\ {post}"#
+            );
+            let (code, v) = run(d, &body, "POSTCONDITION Post", "interp", &[]);
+            stopped(code, &v);
+            assert!(!d.join("foo").exists(), "foo leaked on stop");
         }
     }
 }

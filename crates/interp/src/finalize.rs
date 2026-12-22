@@ -30,6 +30,7 @@ use warpspec_abi::check_order::CheckMode;
 
 use crate::action::Label;
 use crate::check::{CheckError, Ending, Stats, Stop, Verdict, stop};
+use crate::diag::TraceDump;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
@@ -208,6 +209,8 @@ pub struct Finalized {
     /// What they printed, among the trace's states and the checks, in TLC's order; the run's
     /// own prints hold none of it
     pub transcript: Transcript,
+    /// The counterexample files among the check's held writes, in the order TLC writes them
+    pub trace_dumps: Vec<TraceDump>,
 }
 
 impl Finalized {
@@ -231,6 +234,7 @@ impl Finalized {
             witness: WitnessOutcome::NotScheduled,
             postconditions,
             transcript: Transcript::default(),
+            trace_dumps: Vec::new(),
         }
     }
 }
@@ -355,6 +359,8 @@ pub(crate) struct Finalizers {
     alias: Option<CfgOp>,
     /// Whether the cfg names a `_POSSIBLE` predicate ([`Program::possible_checks`])
     possible: bool,
+    /// Whether the command names a trace dump ([`Program::trace_dumps`])
+    dumps: bool,
     postconditions: Vec<CfgOp>,
     output: RefCell<Recorder>,
 }
@@ -394,6 +400,8 @@ impl Finalizers {
         Finalizers {
             alias: prog.plan.alias.clone(),
             possible: prog.possible_checks.is_some(),
+            // TLC's depth-first checker runs no POSTCONDITION
+            dumps: !prog.trace_dumps.is_empty() && prog.dfid.is_none(),
             postconditions: prog.plan.postconditions.clone(),
             output: RefCell::default(),
         }
@@ -415,9 +423,14 @@ impl Finalizers {
         Some(roots)
     }
 
-    /// Whether TLC checks anything once its search ended: a `_POSSIBLE` predicate or a
-    /// POSTCONDITION
+    /// Whether TLC checks anything once its search ended: a `_POSSIBLE` predicate, a
+    /// POSTCONDITION, or the one that writes a trace dump
     pub(crate) fn has_checks(&self) -> bool {
+        self.dumps || self.has_cfg_checks()
+    }
+
+    /// Whether the cfg names any of them
+    pub(crate) fn has_cfg_checks(&self) -> bool {
         self.possible || !self.postconditions.is_empty()
     }
 
@@ -503,8 +516,13 @@ impl Finalizers {
         m: &Machine<'_>,
         post: fin::Postconditions<'_, C>,
         counterexample: Counterexample,
-    ) -> R<Postconditions> {
+        dumped: DumpedTrace,
+    ) -> R<(Postconditions, Vec<TraceDump>)> {
         let count = self.postconditions.len();
+        let dumps = match self.dumps {
+            true => &m.prog.trace_dumps[..],
+            false => &[],
+        };
         let totals = post.totals();
         let slots = post.executor().register_slots();
         self.emit(m, OutputEvent::Checking);
@@ -527,21 +545,61 @@ impl Finalizers {
         };
         let checks = m.prog.possible_checks.as_ref();
         let possible = checks.map_or(&[][..], |p| &p.preds[..]);
-        let mut evaluating = match post.resolve(possible.len(), count, resolve)? {
+        let mut evaluating = match post.resolve(dumps.len(), possible.len(), count, resolve)? {
             fin::Resolved::Evaluating(e) => e,
             fin::Resolved::Unresolved(unresolved) => {
-                return Ok(Postconditions::Unresolved {
+                let unresolved = Postconditions::Unresolved {
                     name: self.postconditions[unresolved.index()].name.clone(),
                     failure: unresolved.failure(),
                     disposition: unresolved.disposition(),
-                });
+                };
+                return Ok((unresolved, Vec::new()));
             }
         };
+        let mut written = Vec::new();
         let last = Final::new(counterexample, totals, slots);
         let mut out = Vec::with_capacity(possible.len() + count);
         while let Some(check) = evaluating.current() {
             // `_CheckName("P")` for a `_POSSIBLE` P, the definition for a POSTCONDITION
             let (name, op, args, at) = match (check, checks) {
+                (Check::TraceDump(i), _) => {
+                    let dump = &dumps[i];
+                    let context = Context::Postcondition(last.clone());
+                    let held = m.in_context(context, || dumped.write(m, dump));
+                    let held = match held {
+                        Ok(DumpWrite::Nothing) => None,
+                        Ok(DumpWrite::Written) => {
+                            written.push(dump.clone());
+                            None
+                        }
+                        Ok(DumpWrite::False) => Some((PostconditionHeld::False, Held::False)),
+                        Err(f @ Fault::Internal(_)) => return Err(f),
+                        Err(f) if f.is_refusal() => return Err(f),
+                        Err(f) => {
+                            let message = CheckError::raised(f)?;
+                            Some((PostconditionHeld::Failed { message }, Held::Raised))
+                        }
+                    };
+                    let held = match held {
+                        None => Held::True,
+                        Some((held, end)) => {
+                            let (name, at) = dump.format.postcondition();
+                            out.push(PostconditionOutcome {
+                                kind: CheckKind::TraceDump,
+                                name: name.into(),
+                                at: at.into(),
+                                held,
+                            });
+                            self.emit(m, OutputEvent::Checked);
+                            end
+                        }
+                    };
+                    match evaluating.evaluated(held) {
+                        PostNext::Evaluate(e) => evaluating = e,
+                        PostNext::Done(_) => break,
+                    }
+                    continue;
+                }
                 (Check::Possible(i), Some(p)) => {
                     let pred = &p.preds[i];
                     let at = pred.at.clone().ok_or_else(|| {
@@ -586,7 +644,7 @@ impl Finalizers {
                         }));
                         Held::Raised
                     }
-                    CheckKind::Possible => {
+                    CheckKind::TraceDump | CheckKind::Possible => {
                         return Err(Fault::unsupported(format!(
                             "a _POSSIBLE check {name} whose value is not a Boolean"
                         )));
@@ -615,7 +673,42 @@ impl Finalizers {
                 PostNext::Done(_) => break,
             }
         }
-        Ok(Postconditions::Ran { outcomes: out })
+        let post = if out.is_empty() && !self.has_cfg_checks() {
+            Postconditions::None
+        } else {
+            Postconditions::Ran { outcomes: out }
+        };
+        Ok((post, written))
+    }
+}
+
+/// The counterexample TLC's `-dumpTrace` POSTCONDITIONs write
+pub(crate) enum DumpedTrace {
+    /// The search found none
+    Empty,
+    Behavior(Behavior),
+    /// One TLC records in a way the interpreter does not know, for this reason
+    Unknown(&'static str),
+}
+
+/// What writing a trace dump came to
+pub(crate) enum DumpWrite {
+    /// TLC writes no file for this counterexample
+    Nothing,
+    Written,
+    /// The POSTCONDITION that writes it is false, as Java could not write the file
+    False,
+}
+
+impl DumpedTrace {
+    fn write(&self, m: &Machine<'_>, dump: &TraceDump) -> R<DumpWrite> {
+        match self {
+            DumpedTrace::Empty => Ok(DumpWrite::Nothing),
+            // TLC writes a trace whose failure the worker that reads it reported
+            DumpedTrace::Behavior(b) if !b.reported() => Ok(DumpWrite::Nothing),
+            DumpedTrace::Behavior(b) => m.write_trace_dump(dump, b),
+            DumpedTrace::Unknown(why) => Err(Fault::unsupported(format!("a trace dump of {why}"))),
+        }
     }
 }
 
@@ -751,6 +844,18 @@ fn alias_on(
 pub(crate) struct TraceSteps<'a> {
     pub(crate) actions: &'a [Option<Label>],
     pub(crate) reported: bool,
+    /// How a lasso goes on from its last state
+    pub(crate) close: Option<&'a ClosingStep>,
+}
+
+/// The step a lasso closes with, which TLC's counterexample records as one more
+#[derive(Clone)]
+pub(crate) struct ClosingStep {
+    /// The action that takes it, none for a stutter on an initial state, which no action
+    /// reached
+    pub(crate) action: Option<Label>,
+    /// The state it goes back to, the last itself for a stutter
+    pub(crate) to: usize,
 }
 
 impl TraceSteps<'_> {
@@ -758,6 +863,7 @@ impl TraceSteps<'_> {
     pub(crate) const INITIAL: TraceSteps<'static> = TraceSteps {
         actions: &[],
         reported: true,
+        close: None,
     };
 
     /// The behavior through `states`, the first of the trace's states, with their steps
@@ -767,7 +873,7 @@ impl TraceSteps<'_> {
             .get(..states.len().saturating_sub(1))
             .ok_or_else(|| Fault::Internal("short action list for counterexample".into()))?
             .to_vec();
-        Behavior::new(states, steps, self.reported)
+        Ok(Behavior::new(states, steps, self.reported)?.closing(self.close.cloned()))
     }
 }
 
@@ -777,6 +883,27 @@ pub(crate) struct LassoStates {
     /// How many come before the cycle
     pub(crate) stem: usize,
     pub(crate) close: LassoClose,
+    /// The action into each state after the first
+    pub(crate) actions: Vec<Option<Label>>,
+    /// The action back to the cycle's first state, where the cycle does not stutter
+    pub(crate) back: Option<Label>,
+}
+
+impl LassoStates {
+    /// The step it closes with. TLC records a stutter with the action that reached the state
+    pub(crate) fn closing(&self) -> ClosingStep {
+        let last = self.states.len().saturating_sub(1);
+        match self.close {
+            LassoClose::BackTo(to) => ClosingStep {
+                action: self.back.clone(),
+                to,
+            },
+            LassoClose::Stutter => ClosingStep {
+                action: self.actions.last().cloned().flatten(),
+                to: last,
+            },
+        }
+    }
 }
 
 impl Finalizers {
@@ -796,7 +923,7 @@ impl Finalizers {
 
     /// What the POSTCONDITIONs did where TLC runs none: nothing, or nothing for a cfg naming any
     pub(crate) fn not_run(&self) -> Postconditions {
-        if self.has_checks() {
+        if self.has_cfg_checks() {
             Postconditions::NotRun
         } else {
             Postconditions::None
@@ -823,29 +950,48 @@ impl Finalizers {
             name: op.name.clone(),
             rows: r.0,
         });
-        let none = || self.not_run();
-        let (witness, postconditions) = match witness {
+        let none = || (self.not_run(), Vec::new());
+        let (witness, (postconditions, trace_dumps)) = match witness {
             WitnessEnd::Ready(ce) => {
                 let prefix = |n| {
                     states
                         .get(..n)
                         .ok_or_else(|| Fault::Internal("short counterexample".into()))
                 };
-                let counterexample = match ce.kind() {
-                    CounterexampleKind::RawStates(n) => {
-                        Counterexample::States(steps.behavior(records(m, prefix(n)?)?)?)
-                    }
+                let raw = |n| steps.behavior(records(m, prefix(n)?)?);
+                let states =
+                    |b: Behavior| (Counterexample::States(b.clone()), DumpedTrace::Behavior(b));
+                let (counterexample, dumped) = match ce.kind() {
+                    CounterexampleKind::RawStates(n) => states(raw(n)?),
                     CounterexampleKind::Aliased(n) => match ce.values().values(m, prefix(n)?)? {
-                        Some(values) => Counterexample::States(steps.behavior(values)?),
-                        None => Counterexample::Unreadable,
+                        Some(values) => states(steps.behavior(values)?),
+                        None => (
+                            Counterexample::Unreadable,
+                            DumpedTrace::Unknown("a trace whose ALIAS raised on a state"),
+                        ),
                     },
-                    CounterexampleKind::Lasso { .. } => Counterexample::Lasso,
-                    CounterexampleKind::SafetyPrefix(_) => Counterexample::SafetyPrefix,
-                    CounterexampleKind::Empty => Counterexample::Empty,
+                    CounterexampleKind::Lasso { states, .. } => (
+                        Counterexample::Lasso,
+                        match self.dumps {
+                            true => DumpedTrace::Behavior(raw(states)?),
+                            false => DumpedTrace::Empty,
+                        },
+                    ),
+                    CounterexampleKind::SafetyPrefix(n) => (
+                        Counterexample::SafetyPrefix,
+                        match (self.dumps, self.has_alias()) {
+                            (false, _) => DumpedTrace::Empty,
+                            (true, false) => DumpedTrace::Behavior(raw(n)?),
+                            (true, true) => DumpedTrace::Unknown(
+                                "a temporal property's finite violation under an ALIAS",
+                            ),
+                        },
+                    ),
+                    CounterexampleKind::Empty => (Counterexample::Empty, DumpedTrace::Empty),
                 };
                 let post = match ce.postconditions(tlc_workers(m), StopCounts::AtStop(counts)) {
                     Some(post) if self.has_checks() => {
-                        self.postconditions(m, post, counterexample)?
+                        self.postconditions(m, post, counterexample, dumped)?
                     }
                     _ => none(),
                 };
@@ -859,6 +1005,7 @@ impl Finalizers {
             witness,
             postconditions,
             transcript: self.transcript(m),
+            trace_dumps,
         })
     }
 
@@ -1031,7 +1178,7 @@ impl Finalizers {
         &self,
         m: &Machine<'_>,
         lasso: Lasso<'_>,
-        states: &[List<Value>],
+        (states, steps): (&[List<Value>], TraceSteps<'_>),
         counts: SearchCounts,
         recovery: &mut dyn LivenessRecovery,
     ) -> R<Finalized> {
@@ -1062,8 +1209,7 @@ impl Finalizers {
                     c.closed()
                 }
                 LassoNext::Done(rows, witness) => {
-                    // a lasso's counterexample keeps no steps the interpreter reads
-                    let trace = (walk.states(), TraceSteps::INITIAL);
+                    let trace = (walk.states(), steps);
                     return f.after_witness(m, Some(rows), witness, trace, counts);
                 }
             };
@@ -1272,15 +1418,11 @@ pub(crate) fn finish_search(
     let follow = |end| finalizers.has_checks() && fin::finalizers_follow(CheckMode::Bfs, end);
     match ending {
         Ending::Failure(finalized) => Ok(finalized),
-        Ending::Lasso(LassoStates {
-            states,
-            stem,
-            close,
-        }) => {
+        Ending::Lasso(walk) => {
             let lasso = Lasso::new(
-                stem,
-                states.len(),
-                close,
+                walk.stem,
+                walk.states.len(),
+                walk.close,
                 follow(CheckEnd::LivenessViolated),
             )
             .ok_or_else(|| {
@@ -1288,8 +1430,14 @@ pub(crate) fn finish_search(
             })?;
             // only a search whose graph keeps TLC's schedule runs the recovery again, and it
             // finalizes its lasso where it meets it
+            let closing = walk.closing();
+            let steps = TraceSteps {
+                actions: &walk.actions,
+                reported: true,
+                close: Some(&closing),
+            };
             finalizers
-                .print_liveness(m, lasso, &states, counts, &mut Unreplayed)
+                .print_liveness(m, lasso, (&walk.states, steps), counts, &mut Unreplayed)
                 .map_err(stop)
         }
         Ending::NoTrace { .. } if !follow(verdict_end(verdict)) => {
@@ -1299,6 +1447,12 @@ pub(crate) fn finish_search(
             } else {
                 Finalized::failure(post, None)
             })
+        }
+        // a failure that printed no trace leaves a trace dump nothing to write
+        Ending::NoTrace { .. }
+            if !finalizers.has_cfg_checks() && !matches!(verdict, Verdict::Passed) =>
+        {
+            Ok(Finalized::failure(finalizers.not_run(), None))
         }
         Ending::NoTrace { initial } => match verdict {
             Verdict::InitError {
@@ -1310,8 +1464,8 @@ pub(crate) fn finish_search(
                     tlc_workers(m),
                     StopCounts::AtStop(SearchCounts { initial, ..counts }),
                 );
-                let postconditions = finalizers
-                    .postconditions(m, post, Counterexample::Empty)
+                let (postconditions, _) = finalizers
+                    .postconditions(m, post, Counterexample::Empty, DumpedTrace::Empty)
                     .map_err(stop)?;
                 Ok(Finalized {
                     transcript: finalizers.transcript(m),
@@ -1438,19 +1592,22 @@ pub(crate) fn finish_walk(
             f.emit(m, OutputEvent::Row);
         }
     }
-    let postconditions = if f.has_checks()
+    let (postconditions, trace_dumps) = if f.has_checks()
         && fin::finalizers_follow(CheckMode::Simulate, verdict_end(&walk.verdict))
         && walk.stats.initial.is_some()
     {
         let post = fin::Postconditions::after_success(tlc_workers(m), StopCounts::AtStop(counts));
-        f.postconditions(m, post, Counterexample::Empty)
+        // a walk refuses `-dumpTrace` before it starts, so this trace is never written
+        let dumped = DumpedTrace::Unknown("a simulated behavior");
+        f.postconditions(m, post, Counterexample::Empty, dumped)
             .map_err(stop)?
     } else {
-        f.not_run()
+        (f.not_run(), Vec::new())
     };
     Ok(Finalized {
         alias,
         postconditions,
+        trace_dumps,
         transcript: f.transcript(m),
         witness: WitnessOutcome::NotScheduled,
     })

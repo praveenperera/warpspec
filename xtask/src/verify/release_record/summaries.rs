@@ -214,6 +214,13 @@ impl Version {
 }
 
 impl Side {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Candidate => "candidate",
+        }
+    }
+
     fn policy(
         self,
         legacy: Option<&LegacyReport>,
@@ -797,13 +804,7 @@ impl Corpus {
             if !runs.rows.keys().eq(models.keys()) {
                 invalid(format!("incomplete {label} corpus inventory"));
             }
-            let mut verified = 0;
-            for (name, pair) in &runs.rows {
-                match judge_pair(config, pair, oracles.get(name.as_str())) {
-                    Ok(ok) => verified += u64::from(ok),
-                    Err(why) => invalid(format!("{label} corpus answer for {name}: {why}")),
-                }
-            }
+            let verified = runs.judge(config, &oracles, invalid);
             if verified < 25 {
                 invalid(format!(
                     "{label} verified only {verified} corpus answers against TLC"
@@ -811,6 +812,36 @@ impl Corpus {
             }
         }
         Ok(())
+    }
+
+    /// Reports the invalid or regressed comparisons among the pairs that ran, for a comparison
+    /// that already failed because others did not
+    pub(super) fn regressions(&self, invalid: &mut impl FnMut(String)) -> Result<()> {
+        let oracles = oracles()?;
+        for (config, runs) in self.configs() {
+            runs.judge(config, &oracles, invalid);
+        }
+        Ok(())
+    }
+}
+
+impl CorpusRuns {
+    /// Judges every pair, reporting each failure, and counts the answers verified against TLC
+    fn judge(
+        &self,
+        config: CorpusConfig,
+        oracles: &BTreeMap<&str, Totals>,
+        invalid: &mut impl FnMut(String),
+    ) -> u64 {
+        let label = config.label();
+        let mut verified = 0;
+        for (name, pair) in &self.rows {
+            match judge_pair(config, pair, oracles.get(name.as_str())) {
+                Ok(ok) => verified += u64::from(ok),
+                Err(why) => invalid(format!("{label} corpus answer for {name}: {why}")),
+            }
+        }
+        verified
     }
 }
 
@@ -850,11 +881,7 @@ pub(super) fn judge_pair(
         (Side::Candidate, &pair.candidate),
     ] {
         if let Some(why) = run.inconsistency(config, side) {
-            let label = match side {
-                Side::Baseline => "baseline",
-                Side::Candidate => "candidate",
-            };
-            return Err(format!("invalid {label} run: {why}"));
+            return Err(format!("invalid {} run: {why}", side.label()));
         }
     }
     if pair.candidate.answer().is_some_and(Answer::refuted) {

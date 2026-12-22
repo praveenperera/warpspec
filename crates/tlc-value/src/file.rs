@@ -258,6 +258,15 @@ enum Destination {
     Directory,
 }
 
+/// Whether creating a missing file would fail for lack of directory permissions
+pub fn creation_denied(path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .enumerate()
+        .find(|(_, dir)| dir.exists())
+        .is_some_and(|(depth, dir)| dir.is_dir() && !can_create(dir, depth > 0))
+}
+
 /// Check the full ordered set without creating directories or truncating files
 pub fn check_destinations<'a>(
     writes: impl Iterator<Item = Write<'a>>,
@@ -497,6 +506,22 @@ pub enum Unopened {
     Directory,
     /// The directory the name is in is missing, and the writer makes none
     NoParent,
+    /// The name leads through a file as if it were a directory
+    NotDirectory,
+    /// The process cannot open or create the file for writing
+    PermissionDenied,
+}
+
+impl Unopened {
+    /// What a `java.io.FileOutputStream` says after the name
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Directory => "Is a directory",
+            Self::NoParent => "No such file or directory",
+            Self::NotDirectory => "Not a directory",
+            Self::PermissionDenied => "Permission denied",
+        }
+    }
 }
 
 impl FileWriter {
@@ -521,34 +546,41 @@ impl FileWriter {
         const VALUE: &str = "tlc2.value.impl.Value";
         const THROWS: &str = "throws java.io.IOException";
         let (method, detail) = match (self, why) {
-            (Self::Cbor, Unopened::Directory) => {
+            (
+                Self::Cbor,
+                Unopened::Directory | Unopened::NotDirectory | Unopened::PermissionDenied,
+            ) => {
                 return format!(
-                    "CBORSerialize could not write {shown}: java.nio.file.FileSystemException: {shown}: Is a directory."
+                    "CBORSerialize could not write {shown}: java.nio.file.FileSystemException: {shown}: {}.",
+                    why.reason()
                 );
             }
             (Self::Json | Self::NdJson | Self::Cbor, Unopened::NoParent) => {
                 unreachable!("{self:?} makes the directories its path names")
             }
-            (Self::Json, Unopened::Directory) => (
+            (
+                Self::Json,
+                Unopened::Directory | Unopened::NotDirectory | Unopened::PermissionDenied,
+            ) => (
                 format!(
                     "public static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize({STRING},{VALUE}) {THROWS}"
                 ),
-                format!("{shown} (Is a directory)"),
+                format!("{shown} ({})", why.reason()),
             ),
-            (Self::NdJson, Unopened::Directory) => (
+            (
+                Self::NdJson,
+                Unopened::Directory | Unopened::NotDirectory | Unopened::PermissionDenied,
+            ) => (
                 format!(
                     "public static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.ndSerialize({STRING},{VALUE}) {THROWS}"
                 ),
-                format!("{shown} (Is a directory)"),
+                format!("{shown} ({})", why.reason()),
             ),
             (Self::IoSerialize, why) => (
                 format!(
                     "public static final tlc2.value.IValue tlc2.overrides.IOUtils.ioSerialize(tlc2.value.IValue,{STRING},tlc2.value.impl.BoolValue) {THROWS}"
                 ),
-                match why {
-                    Unopened::Directory => format!("{shown} (Is a directory)"),
-                    Unopened::NoParent => format!("{shown} (No such file or directory)"),
-                },
+                format!("{shown} ({})", why.reason()),
             ),
             (Self::CsvWrite, why) => (
                 format!(
@@ -573,7 +605,9 @@ impl FileWriter {
 /// `NoSuchFileException`, whose message is the path alone
 fn csv_unopened(shown: &str, why: Unopened) -> String {
     match why {
-        Unopened::Directory => format!("{shown}: Is a directory"),
+        Unopened::Directory | Unopened::NotDirectory | Unopened::PermissionDenied => {
+            format!("{shown}: {}", why.reason())
+        }
         Unopened::NoParent => shown.to_string(),
     }
 }

@@ -96,6 +96,16 @@ fn validated(
 #[test]
 fn simulation_reports_and_refusals_match_the_schema() {
     let v = validator();
+    // only the interpreter walks a model that prints, so `--gpu` stops on every machine
+    let dir = tempfile::tempdir().unwrap();
+    let prints = dir.path().join("Prints.tla");
+    std::fs::write(
+        &prints,
+        "---- MODULE Prints ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         Init == x = 0\nNext == x' = x + 1 /\\ PrintT(x)\n====\n",
+    )
+    .unwrap();
+    std::fs::write(prints.with_extension("cfg"), "INIT Init\nNEXT Next\n").unwrap();
     for mode in ["--simulate", "--generate"] {
         let args = [
             "tests/specs/SimAllPruned.tla",
@@ -113,7 +123,8 @@ fn simulation_reports_and_refusals_match_the_schema() {
         assert_eq!(report["trace"][1]["vars"]["x"], 1);
         assert_eq!(report["trace"][1]["pruned"], true);
         assert!(report["stats"].is_null());
-        let stop = check(&v, &[args.as_slice(), &["--gpu"]].concat(), 1, "stopped");
+        let forced = [&[prints.to_str().unwrap()], &args[1..], &["--gpu"]].concat();
+        let stop = check(&v, &forced, 1, "stopped");
         assert_closed_stop(&stop, 0);
         assert_eq!(stop["error"]["reason"], "unsupported");
         let pass = check(
@@ -798,7 +809,7 @@ Post == Cardinality(CounterExample.state) = 2
             let args = [&base[..], &[backend], extra].concat();
             let report = check_tier0(&v, &args, &[], 1, "stopped");
             assert_closed_stop(&report, 0);
-            assert_eq!(report["error"]["reason"], "unsupported");
+            assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
             assert!(report["compiled_bfs"].is_null());
             assert!(report.get("invariants_before_stop").is_none());
             assert!(report.get("error_before_stop").is_none());

@@ -1854,15 +1854,18 @@ pub struct Evaluating<'r, C> {
     counterexample: Counterexample<'r, C>,
     totals: Totals,
     next: usize,
+    dumps: usize,
     possible: usize,
     count: usize,
 }
 
-/// A predicate TLC checks once its search ended. TLC's list holds the `_POSSIBLE` checks
-/// before the cfg's POSTCONDITIONs (`SpecProcessor.getPostConditionSpecs`, then
-/// `Spec.getPostConditionSpecs`)
+/// A predicate TLC checks once its search ended. TLC's list holds the command line's first,
+/// one for each `-dumpTrace` file, then the `_POSSIBLE` checks and the cfg's POSTCONDITIONs
+/// (`SpecProcessor.getPostConditionSpecs`, then `Spec.getPostConditionSpecs`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Check {
+    /// The write of the `-dumpTrace` file at this index
+    TraceDump(usize),
     /// `_Possible!_CheckName` of the cfg's `_POSSIBLE` predicate at this index
     Possible(usize),
     /// The cfg's POSTCONDITION at this index
@@ -1872,6 +1875,7 @@ pub enum Check {
 /// Which list of the cfg a [`Check`] comes from, which names it in TLC's errors
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CheckKind {
+    TraceDump,
     Possible,
     Postcondition,
 }
@@ -1880,6 +1884,7 @@ impl Check {
     /// The list it comes from
     pub const fn kind(self) -> CheckKind {
         match self {
+            Check::TraceDump(_) => CheckKind::TraceDump,
             Check::Possible(_) => CheckKind::Possible,
             Check::Postcondition(_) => CheckKind::Postcondition,
         }
@@ -1920,13 +1925,15 @@ impl<'r, C> Postconditions<'r, C> {
     }
 
     /// TLC resolves the whole list before evaluating any (`Spec.getPostConditionSpecs`): the
-    /// `possible` `_POSSIBLE` checks startup resolved, then the cfg's `count` POSTCONDITIONs,
+    /// `dumps` trace dumps, the `possible` `_POSSIBLE` checks startup resolved, then the cfg's
+    /// `count` POSTCONDITIONs,
     /// each name as it reaches it. `resolve(k)` resolves the POSTCONDITION at `k`, and the
     /// first that fails ends the resolution as its executor decides, before any check is
     /// evaluated. An `Err` from `resolve` is the engine's own, which ends it with nothing
     /// resolved
     pub fn resolve<E>(
         self,
+        dumps: usize,
         possible: usize,
         count: usize,
         mut resolve: impl FnMut(usize) -> Result<Option<ResolutionFailure>, E>,
@@ -1944,6 +1951,7 @@ impl<'r, C> Postconditions<'r, C> {
             counterexample: self.counterexample,
             totals: self.totals,
             next: 0,
+            dumps,
             possible,
             count,
         }))
@@ -1961,8 +1969,11 @@ pub enum Resolved<'r, C> {
 impl<'r, C> Evaluating<'r, C> {
     /// The predicate evaluated next, none once all are
     pub fn current(&self) -> Option<Check> {
-        match self.next.checked_sub(self.possible) {
-            None => Some(Check::Possible(self.next)),
+        let Some(i) = self.next.checked_sub(self.dumps) else {
+            return Some(Check::TraceDump(self.next));
+        };
+        match i.checked_sub(self.possible) {
+            None => Some(Check::Possible(i)),
             Some(k) => (k < self.count).then_some(Check::Postcondition(k)),
         }
     }
@@ -2292,7 +2303,8 @@ mod tests {
             duration: 0,
         };
         let constant_at_one = |k| Ok::<_, ()>((k == 1).then_some(ResolutionFailure::Constant));
-        let disposition = |post: Postconditions<'_, _>| match post.resolve(0, 2, constant_at_one) {
+        let disposition = |post: Postconditions<'_, _>| match post.resolve(0, 0, 2, constant_at_one)
+        {
             Ok(Resolved::Unresolved(u)) => Some((u.index(), u.failure(), u.disposition())),
             Ok(Resolved::Evaluating(_)) | Err(()) => None,
         };
@@ -2513,10 +2525,11 @@ mod tests {
             initial: 1,
             duration: 0,
         };
-        let Ok(Resolved::Evaluating(e)) =
-            Postconditions::after_success(four, StopCounts::AtStop(counts))
-                .resolve(0, 3, |_| Ok::<_, ()>(None))
-        else {
+        let Ok(Resolved::Evaluating(e)) = Postconditions::after_success(
+            four,
+            StopCounts::AtStop(counts),
+        )
+        .resolve(0, 0, 3, |_| Ok::<_, ()>(None)) else {
             panic!("definitions")
         };
         assert_eq!(e.current(), Some(Check::Postcondition(0)));
@@ -2527,11 +2540,11 @@ mod tests {
             e.evaluated(Held::False),
             PostNext::Done(Some(Check::Postcondition(1)))
         ));
-        // the `_POSSIBLE` checks come first, and a POSTCONDITION that does not resolve
+        // the trace dumps and the `_POSSIBLE` checks come first, and a POSTCONDITION that does not resolve
         // leaves them unevaluated
         let mut resolved = Vec::new();
         let Ok(Resolved::Evaluating(mut e)) =
-            Postconditions::after_success(four, StopCounts::AtStop(counts)).resolve(2, 1, |k| {
+            Postconditions::after_success(four, StopCounts::AtStop(counts)).resolve(1, 2, 1, |k| {
                 resolved.push(k);
                 Ok::<_, ()>(None)
             })
@@ -2553,6 +2566,7 @@ mod tests {
         assert_eq!(
             order,
             [
+                Check::TraceDump(0),
                 Check::Possible(0),
                 Check::Possible(1),
                 Check::Postcondition(0)
@@ -2560,7 +2574,7 @@ mod tests {
         );
         let missing = |_| Ok::<_, ()>(Some(ResolutionFailure::Undefined));
         assert!(matches!(
-            Postconditions::after_success(four, StopCounts::AtStop(counts)).resolve(2, 1, missing),
+            Postconditions::after_success(four, StopCounts::AtStop(counts)).resolve(1, 2, 1, missing),
             Ok(Resolved::Unresolved(u)) if u.index() == 0
         ));
     }

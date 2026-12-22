@@ -60,6 +60,7 @@ use warpspec_sema::resolve::{DefScope, FreshScopes, Globals, Resolver, Scope};
 mod bindings;
 mod locals;
 mod locations;
+pub(crate) mod sites;
 
 /// Source location reported by `TLCGet("spec")` entries (`[beginLine, beginColumn, endLine,
 /// endColumn, module]`).
@@ -260,6 +261,12 @@ pub struct FrozenProgram {
     pub(crate) coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub(crate) dump: Option<crate::diag::DumpOption>,
+    /// The counterexample files TLC writes among its POSTCONDITIONs (`--dump-trace-json`,
+    /// `--dump-trace-tla`)
+    pub(crate) trace_dumps: Vec<crate::diag::TraceDump>,
+    /// Where the spec writes its actions, kept for a run whose coverage or trace dumps name
+    /// them
+    pub(crate) sites: Option<sites::Sites>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub(crate) continue_search: Option<warpspec_abi::check_order::ContinueExitPolicy>,
     /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
@@ -582,6 +589,9 @@ pub struct Options {
     pub coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub dump: Option<crate::diag::DumpOption>,
+    /// Counterexample files to write, in the order TLC writes them (`--dump-trace-json`,
+    /// `--dump-trace-tla`)
+    pub trace_dumps: Vec<crate::diag::TraceDump>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub continue_search: bool,
     /// How to group continued failures and choose the exit code
@@ -619,6 +629,7 @@ impl Default for Options {
             workers: 1,
             coverage: false,
             dump: None,
+            trace_dumps: Vec::new(),
             continue_search: false,
             continue_policy: warpspec_abi::check_order::ContinueExitPolicy::RankedPrimary,
             simulate_mode: false,
@@ -3742,6 +3753,17 @@ impl<'a> Loader<'a> {
             let WrittenConstraints { state, action } = &constraints;
             state.lowered().chain(action.lowered())
         };
+        let sites = (opts.coverage || !opts.trace_dumps.is_empty())
+            .then(|| {
+                let init = spec_init_names.as_ref().and_then(|names| names.first());
+                let init = init.map(|n| {
+                    self.written_definition(n)
+                        .map_or_else(|| n.clone(), |id| self.defs[id.index()].name.clone())
+                });
+                let root = self.modules.last()?;
+                Some(sites::Sites::new(&root.name, &self.parsed, init))
+            })
+            .flatten();
         let spec_info = SpecInfo {
             inits: spec_init_names.and_then(|ns| {
                 ns.iter()
@@ -3896,8 +3918,8 @@ impl<'a> Loader<'a> {
             let walk = init.iter().chain(&next).chain(&view).any(observed);
             // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION;
             // without any named finalizer or printing walk, nothing observes the witness walk
-            let finalizer =
-                (finalizes && named) || (mode != LoadMode::Finalized && opts.counterexample);
+            let finalizer = (finalizes && (named || !opts.trace_dumps.is_empty()))
+                || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
         let uses_trace = {
@@ -4012,6 +4034,8 @@ impl<'a> Loader<'a> {
             finalizes,
             coverage: opts.coverage,
             dump: opts.dump.clone(),
+            trace_dumps: opts.trace_dumps.clone(),
+            sites,
             continue_search: opts.continue_search.then_some(opts.continue_policy),
             simulate_mode: opts.simulate_mode,
             dfid: opts.dfid,
@@ -4057,10 +4081,16 @@ impl<'a> Loader<'a> {
         })
     }
 
+    /// The definition as the spec wrote it that the root name `name` stands for, through any
+    /// cfg replacement
+    fn written_definition(&self, name: &str) -> Option<OpId> {
+        let (id, _) = self.root_definition(name)?;
+        Some(self.replaced_defs.get(&id).copied().unwrap_or(id))
+    }
+
     /// Source location metadata for operator definition `name` in `TLCGet("spec")`.
     fn def_spec_entry(&self, name: &str) -> Option<SpecEntry> {
-        let (id, _) = self.root_definition(name)?;
-        let id = self.replaced_defs.get(&id).copied().unwrap_or(id);
+        let id = self.written_definition(name)?;
         let eff = self.defs[id.index()].name.as_str();
         if QualifiedName::parse(eff).is_qualified() {
             return None;
