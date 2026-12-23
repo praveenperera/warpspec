@@ -22,8 +22,10 @@
 //!   with a key that is no string, while the other operand as receiver compares sizes first,
 //!   so `[a |-> 1] = <<1, 2>>` fails where `<<1, 2>> = [a |-> 1]` is FALSE. A `TupleValue`
 //!   receiver converts a function on keys other than `1..n` into a function on an interval,
-//!   which fails on a key that is no integer. Only `<<>>` joins every function's sort: every
-//!   receiver compares it by size, which differs.
+//!   which fails on a key that is no integer. `<<>>` joins the sorts of tuples and other
+//!   functions, whose receivers compare it by size, which differs. It joins no record's:
+//!   `[a |-> 1] = <<>>` is FALSE, but `[a |-> 1] = [i \in 1..0 |-> 0]` fails, as TLC converts
+//!   no function on an interval to a record, and one canonical form stands for both.
 //! - Within one class, values of different sizes compare by size alone, so tuples are kept
 //!   by length, records by their field names and other functions by domain size. Values of
 //!   one size compare position by position: each position's sorts must join, and a
@@ -383,6 +385,11 @@ impl Table {
 
     fn join_fcn(&mut self, f: FcnSort, g: FcnSort) -> Option<FcnSort> {
         let class = match (f.class, g.class) {
+            // TLC's record fails on an empty function over an interval but is unequal to
+            // `<<>>`, and the canonical form stands for both
+            (FcnClass::Empty, FcnClass::Records(_)) | (FcnClass::Records(_), FcnClass::Empty) => {
+                return None;
+            }
             (FcnClass::Empty, c) | (c, FcnClass::Empty) => c,
             (FcnClass::Tuples(x), FcnClass::Tuples(y)) => FcnClass::Tuples(self.merge(
                 &x,
@@ -475,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn function_classes_stay_apart_but_join_the_empty_function() {
+    fn function_classes_stay_apart_and_only_records_from_the_empty_function() {
         let s = Sorts::new();
         let tup = s.tuple(&[SortId::INT, SortId::INT]);
         let rec = s.record(&[7], &[SortId::INT]);
@@ -484,9 +491,11 @@ mod tests {
             assert_eq!(s.join(x, y), None);
             assert_eq!(s.join(y, x), None);
         }
-        for x in [tup, rec, fun] {
+        for x in [tup, fun] {
             assert!(s.compatible(SortId::EMPTY_FCN, x));
         }
+        assert_eq!(s.join(SortId::EMPTY_FCN, rec), None);
+        assert_eq!(s.join(rec, SortId::EMPTY_FCN), None);
         // tuples of different lengths compare by length alone
         let other = s.tuple(&[SortId::STR]);
         assert!(s.compatible(tup, other));

@@ -14,6 +14,7 @@
 - A PROPERTY that folds to FALSE, such as `IF FALSE THEN <>FALSE ELSE FALSE` or `L :: ([](x >= 0) /\ FALSE)`, is violated on the first state with exit 12, as in TLC. The interpreter reported it after the search with exit 13, or exit 75 if `Next` failed first. It hides a wrongly placed action, such as `<><<A>>_v`, in another PROPERTY, and one in the SPECIFICATION's own temporal conjuncts is TLC's error (exit 255) instead of a refusal.
 - `S \subseteq T` walks an enumerated `S` in TLC's sorted order instead of being refused when `T` may fail on a member.
 - The interpreter reports TLC's error and counts when SYMMETRY compares values of different types in functions of plain values in an initial state. It refused these before.
+- Compiled checks decline a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records. TLC calls `[a |-> 1] = <<>>` false but fails on `[a |-> 1] = [i \in 1..0 |-> 0]`, and a compiled value cannot tell the two apart. The JIT and rustc backends could pass a model that TLC stops with exit 75. Automatic selection uses the interpreter.
 - `--gpu-report` works again with the new compiler. It lists every PROPERTY, variable and runtime operator the GPU cannot check, with its place in the spec, and never writes a file or starts a process.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU instead of stopping with a fault. `--gpu` stops with the reason.
 
