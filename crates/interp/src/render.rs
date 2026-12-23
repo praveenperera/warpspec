@@ -19,6 +19,17 @@ pub struct ShownState {
     pub tla: Json,
 }
 
+impl ShownState {
+    /// A state TLC prints as `text` alone, with no value of its own for each variable
+    pub(crate) fn text(text: String) -> Self {
+        ShownState {
+            text,
+            vars: Json::Object(Map::new()),
+            tla: Json::Object(Map::new()),
+        }
+    }
+}
+
 /// The number of values is independent of how many of them Next assigned
 pub(crate) fn check_width(prog: &Program, width: usize) -> R<()> {
     let expected = prog.hir.vars.len();

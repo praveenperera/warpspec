@@ -29,12 +29,14 @@ use warpspec_value::TlcException;
 use warpspec_abi::check_order::CheckMode;
 
 use crate::action::Label;
-use crate::check::{CheckError, Ending, Stats, Stop, Verdict, stop};
+use crate::check::{CheckError, Ending, InitStep, Stats, Stop, Verdict, stop};
 use crate::diag::TraceDump;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
+use crate::fingerprint::view_value;
 use crate::list::List;
+use crate::load::view::ViewLabels;
 use crate::load::{Program, ProgramCheck};
 use crate::render::{ShownState, show_record, show_state};
 use crate::value::{Atom, Dom, Items, Value};
@@ -64,10 +66,19 @@ pub enum DisplayKind {
     Formatted,
 }
 
-/// The cfg's ALIAS and the row it gave each state of the printed trace
+/// Whether TLC's printer shows a trace's last state whole under `-difftrace`, as its
+/// breadth-first checker does and its liveness printer does not
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WholeLast {
+    Yes,
+    No,
+}
+
+/// The cfg's ALIAS, or its VIEW under `-view`, and the row it gave each state of the printed
+/// trace
 #[derive(Clone, Debug, PartialEq)]
 pub struct AliasedTrace {
-    /// The operator the cfg's ALIAS names
+    /// The operator the cfg's ALIAS or VIEW names
     pub name: String,
     /// One row per printed state, in the trace's order
     pub rows: Vec<DisplayRow>,
@@ -357,6 +368,8 @@ pub use fold::{FinalizerDef, FoldEvidence};
 /// `_POSSIBLE` checks startup resolved
 pub(crate) struct Finalizers {
     alias: Option<CfgOp>,
+    /// Whether `-view` prints the states by the cfg's VIEW ([`Program::view_trace`])
+    view: bool,
     /// Whether the cfg names a `_POSSIBLE` predicate ([`Program::possible_checks`])
     possible: bool,
     /// Whether the command names a trace dump ([`Program::command_checks`])
@@ -404,6 +417,7 @@ impl Finalizers {
         };
         Finalizers {
             alias: prog.plan.alias.clone(),
+            view: prog.view_trace.is_some(),
             possible: prog.possible_checks.is_some(),
             dumps: commands(false),
             named: commands(true),
@@ -453,10 +467,10 @@ impl Finalizers {
         states: &[List<Value>],
         counts: SearchCounts,
     ) -> R<WitnessValue> {
-        let cfg = self
-            .alias
-            .as_ref()
-            .ok_or_else(|| Fault::unsupported("an ALIAS row with no ALIAS"))?;
+        let Some(cfg) = &self.alias else {
+            // the VIEW changes what TLC prints, not the state its counterexample holds
+            return Ok(WitnessValue::NonRecord);
+        };
         let unresolved = |f: ResolutionFailure| {
             let (before, after) = f.message_parts(FinalizerField::Alias);
             WitnessValue::Row(AliasRow::EvalError(alias_message(
@@ -486,19 +500,6 @@ impl Finalizers {
         })
     }
 
-    /// The row TLC's printer shows for `request` over `states`: the ALIAS's record, or the
-    /// state beside the `_ALIASEvalError` TLC caught
-    fn show(
-        &self,
-        m: &Machine<'_>,
-        request: ShowRequest<'_>,
-        states: &[List<Value>],
-        counts: SearchCounts,
-    ) -> R<DisplayRow> {
-        let value = self.alias_row(m, request, states, counts)?;
-        Self::shown_alias(m, &states[request.state()], &value)
-    }
-
     fn shown_alias(m: &Machine<'_>, state: &List<Value>, value: &WitnessValue) -> R<DisplayRow> {
         match value {
             WitnessValue::Row(AliasRow::Shown(fields)) => {
@@ -507,7 +508,7 @@ impl Finalizers {
             }
             WitnessValue::NonRecord => Ok(DisplayRow {
                 kind: DisplayKind::NonRecord,
-                ..raw_row(m, state)?
+                ..state_row(m, state)?
             }),
             WitnessValue::Row(AliasRow::EvalError(message)) => Ok(DisplayRow {
                 kind: DisplayKind::EvalError,
@@ -734,6 +735,90 @@ impl DumpedTrace {
     }
 }
 
+/// The row of a state TLC prints without an ALIAS: by the VIEW under `-view`, or raw
+fn state_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
+    let Some(trace) = &m.prog.view_trace else {
+        return raw_row(m, state);
+    };
+    let refused =
+        |why: String| Fault::unsupported(format!("-view with the VIEW {} {why}", trace.name));
+    let drawn = || (m.rng_state(), m.enumerable.get());
+    let before = drawn();
+    let value = view_value(m, state).map_err(|f| match f.is_refusal() {
+        true => f,
+        // TLC stops its trace at this state with a general error
+        false => refused(format!("failing on a state it prints: {}", f.message())),
+    })?;
+    let Some(value) = value else {
+        return raw_row(m, state);
+    };
+    if drawn() != before {
+        return Err(refused(
+            "drawing a random value TLC draws again for each state it prints".into(),
+        ));
+    }
+    if value.has_opaque_lazy() {
+        return Err(refused(
+            "giving a lazy function or filter whose TLA+ text is not preserved".into(),
+        ));
+    }
+    crate::value::check_replay_text(&value)?;
+
+    let elements = if let Value::Seq(xs, Dom::Tuple) = &value {
+        Some(xs)
+    } else {
+        None
+    };
+    let text = match (&trace.labels, elements) {
+        (ViewLabels::Named(names), Some(xs)) if names.len() == xs.len() => names
+            .iter()
+            .zip(xs.iter())
+            .map(|(name, v)| format!("/\\ {name} = {v}\n"))
+            .collect::<String>(),
+        (ViewLabels::Constants { constants, reads }, Some(xs)) if *reads == xs.len() => {
+            return Err(Fault::unsupported(format!(
+                "VIEW {} reads the constants {}, of which -view names one that depends on Java's hash order",
+                trace.name,
+                constants.join(", ")
+            )));
+        }
+        _ => {
+            return Ok(DisplayRow {
+                // TLC leaves no line blank after the value
+                kind: DisplayKind::Formatted,
+                shown: ShownState::text(value.to_string()),
+            });
+        }
+    };
+    Ok(DisplayRow {
+        kind: DisplayKind::Formatted,
+        shown: ShownState::text(text),
+    })
+}
+
+/// The row `-view -difftrace` prints for `state` where it does not show it whole: the
+/// variables that changed since the state `before` it
+fn changed_row(m: &Machine<'_>, before: &List<Value>, state: &List<Value>) -> R<DisplayRow> {
+    let vars = &m.prog.hir.vars;
+    let prefix = if vars.len() > 1 { "/\\ " } else { "" };
+    let mut text = String::new();
+    for ((name, old), new) in vars.iter().zip(before.iter()).zip(state.iter()) {
+        if [old, new].iter().any(|v| v.has_opaque_lazy()) {
+            return Err(Fault::unsupported(
+                "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+            ));
+        }
+        let shown = new.to_string();
+        if old.to_string() != shown {
+            text.push_str(&format!("{prefix}{name} = {shown}\n"));
+        }
+    }
+    Ok(DisplayRow {
+        kind: DisplayKind::Formatted,
+        shown: ShownState::text(text),
+    })
+}
+
 /// The row of a state TLC prints raw
 pub(crate) fn raw_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
     let (text, vars, tla) = show_state(m.prog, state.iter().map(Some))?;
@@ -929,17 +1014,25 @@ impl LassoStates {
 }
 
 impl Finalizers {
-    /// The row TLC prints for `request`: under the ALIAS, or the state itself without one
+    /// The row TLC prints for `request`: under the ALIAS, or the state itself without one.
+    /// `last` is whether the printer shows the last of `states` whole under `-difftrace`
     fn row(
         &self,
         m: &Machine<'_>,
         request: ShowRequest<'_>,
         states: &[List<Value>],
         counts: SearchCounts,
+        last: WholeLast,
     ) -> R<DisplayRow> {
-        match self.alias {
-            Some(_) => self.show(m, request, states, counts),
-            None => raw_row(m, &states[request.state()]),
+        let k = request.state();
+        if self.alias.is_some() {
+            let value = self.alias_row(m, request, states, counts)?;
+            return Self::shown_alias(m, &states[k], &value);
+        }
+        let whole = k == 0 || (last == WholeLast::Yes && k + 1 == states.len());
+        match &m.prog.view_trace {
+            Some(trace) if trace.diff && !whole => changed_row(m, &states[k - 1], &states[k]),
+            _ => state_row(m, &states[k]),
         }
     }
 
@@ -952,9 +1045,10 @@ impl Finalizers {
         }
     }
 
-    /// Whether the cfg names an ALIAS
+    /// Whether TLC prints a state otherwise than by its variables: under the cfg's ALIAS, or
+    /// by its VIEW under `-view`
     pub(crate) fn has_alias(&self) -> bool {
-        self.alias.is_some()
+        self.alias.is_some() || self.view
     }
 
     /// What TLC's finalizers did on a failure: the printed rows where an ALIAS shows them, the
@@ -968,8 +1062,13 @@ impl Finalizers {
         (states, steps): (&[List<Value>], TraceSteps<'_>),
         counts: SearchCounts,
     ) -> R<Finalized> {
-        let alias = rows.zip(self.alias.as_ref()).map(|(r, op)| AliasedTrace {
-            name: op.name.clone(),
+        let name = (self.alias.as_ref().map(|op| &op.name)).or(m
+            .prog
+            .view_trace
+            .as_ref()
+            .map(|v| &v.name));
+        let alias = rows.zip(name).map(|(r, name)| AliasedTrace {
+            name: name.clone(),
             rows: r.0,
         });
         let none = || (self.not_run(), Vec::new());
@@ -1044,7 +1143,7 @@ impl Finalizers {
         let states = std::slice::from_ref(state);
         self.begin(m);
         let row = match show.request() {
-            Some(request) => self.show(m, request, states, counts)?,
+            Some(request) => self.row(m, request, states, counts, WholeLast::Yes)?,
             None => raw_row(m, state)?,
         };
         let (row, witness) = show.shown(row);
@@ -1216,7 +1315,7 @@ impl Finalizers {
                     r.recovered()
                 }
                 LassoNext::Show(pending) => {
-                    let row = f.row(m, pending.request(), walk.states(), counts)?;
+                    let row = f.row(m, pending.request(), walk.states(), counts, WholeLast::No)?;
                     pending.shown(row)
                 }
                 // TLC names the property before it prints its error and the rows
@@ -1334,9 +1433,13 @@ impl<'f, 'p> Printer<'f, 'p> {
                         self.finalizers.emit(m, OutputEvent::Behavior);
                     }
                     let before = (m.prints.borrow().len(), m.reg_writes.get());
-                    let row =
-                        self.finalizers
-                            .row(m, pending.request(), self.states, self.counts)?;
+                    let row = self.finalizers.row(
+                        m,
+                        pending.request(),
+                        self.states,
+                        self.counts,
+                        WholeLast::Yes,
+                    )?;
                     let (prints, writes) = self.made.get();
                     self.made.set((
                         prints + m.prints.borrow().len() - before.0,
@@ -1349,7 +1452,7 @@ impl<'f, 'p> Printer<'f, 'p> {
                     if !self.behavior_emitted.replace(true) {
                         self.finalizers.emit(m, OutputEvent::Behavior);
                     }
-                    let row = raw_row(m, &self.states[0])?;
+                    let row = state_row(m, &self.states[0])?;
                     display = pending.shown(row);
                     self.finalizers.emit(m, OutputEvent::Row);
                 }
@@ -1433,6 +1536,51 @@ pub(crate) fn finish_search(
     stats: &Stats,
     ending: Ending,
 ) -> Result<Finalized, Stop> {
+    let finalized = finish(m, verdict, stats, ending)?;
+    if let Some(view) = &m.prog.view_trace
+        && finalized.alias.is_none()
+        && prints_state(verdict)
+    {
+        return Err(Stop::Unsupported(format!(
+            "-view with the VIEW {}, by which TLC prints the state in this error",
+            view.name
+        )));
+    }
+    Ok(finalized)
+}
+
+/// Whether TLC prints a state for `verdict`
+fn prints_state(verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::Passed
+        | Verdict::NoNextAction
+        | Verdict::Assumption { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. } => false,
+        Verdict::InitTemporalError { reported, .. } => reported.is_some(),
+        Verdict::InitError { at, .. } => match at {
+            InitStep::Predicate => false,
+            InitStep::Incomplete | InitStep::Unprintable | InitStep::State(_) => true,
+        },
+        Verdict::Violated { .. }
+        | Verdict::InvariantError { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. }
+        | Verdict::NextError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::Continued(_) => true,
+    }
+}
+
+fn finish(
+    m: &Machine<'_>,
+    verdict: &Verdict,
+    stats: &Stats,
+    ending: Ending,
+) -> Result<Finalized, Stop> {
     let finalizers = Finalizers::of(m.prog).ok_or_else(|| {
         Stop::Unsupported("a search that finalized with no ALIAS or POSTCONDITION".into())
     })?;
@@ -1478,7 +1626,7 @@ pub(crate) fn finish_search(
         }
         Ending::NoTrace { initial } => match verdict {
             Verdict::InitError {
-                at: crate::check::InitStep::Incomplete,
+                at: InitStep::Incomplete,
                 ..
             } => Ok(Finalized::failure(Postconditions::OverIncompleteInit, None)),
             Verdict::Passed => {
@@ -1608,8 +1756,10 @@ pub(crate) fn finish_walk(
         for k in 0..states.len() {
             if let Some(a) = &mut alias {
                 let request = ShowRequest::simulation(k, states.len()).expect("row in trace");
-                a.rows
-                    .push(f.show(m, request, states, counts).map_err(stop)?);
+                a.rows.push(
+                    f.row(m, request, states, counts, WholeLast::Yes)
+                        .map_err(stop)?,
+                );
             }
             f.emit(m, OutputEvent::Row);
         }

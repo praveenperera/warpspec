@@ -200,7 +200,7 @@ Next == x' = x
     for (flags, exit) in [
         (&["-help"][..], 0),
         (&["-bogus"][..], 1),
-        (&["-view"][..], 1),
+        (&["-view", "-continue"][..], 1),
     ] {
         fs::write(&first, "old").unwrap();
         fs::write(&last, "old").unwrap();
@@ -277,7 +277,7 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         &["-maxSetSize", "0"],
         &["--max-code-mb", "17592186044416"],
         &["-postCondition", "X"],
-        &["-view"],
+        &["-view", "-dfid", "3"],
         &["-lncheck", "off"],
     ] {
         assert_eq!(

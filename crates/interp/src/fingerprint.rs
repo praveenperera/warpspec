@@ -205,6 +205,13 @@ pub(crate) fn settle_counterexample(rec: Value, budget: Budget<'_>) -> R<Value> 
     order::settle(rec, budget).map(Settled::into_value)
 }
 
+/// The cfg's VIEW of a whole state, as `-view` prints it, or `None` without one
+pub(crate) fn view_value(m: &Machine<'_>, state: &List<Value>) -> R<Option<Value>> {
+    let view = m.prog.plan.view.as_ref();
+    view.map(|e| m.eval(e, &None, &Ctx::succ(None, St::Full(state))))
+        .transpose()
+}
+
 /// State `t`'s VIEW as TLC fingerprints it. `TLCStateMut.fingerPrint` always evaluates it
 /// with the plain tool, in a diagnostic pass too, so nothing the VIEW builds has a source, while
 /// a value the pass built and the VIEW reads keeps its own

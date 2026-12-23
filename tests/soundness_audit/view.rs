@@ -1,12 +1,22 @@
 //! A cfg VIEW changes identity, not the variables of a counterexample. The separate
-//! TLC display flag must not print a guessed projection or fall back to the raw state
+//! TLC display flag prints the states by it, or stops where TLC's text depends on Java's hash
+//! order. It never prints a guessed projection or falls back to the raw state
 
 use crate::harness::{AUTO_COLD, counts};
-use crate::support::{BACKENDS, check, tlc, write_module};
+use crate::support::{BACKENDS, between, check, tlc, write_module};
 use serde_json::{Value, json};
 use std::path::Path;
 
-fn view(dir: &Path, name: &str, body: &str, cfg: &str, rows: [Value; 2]) {
+/// Checks `body` under `-view`, which prints the two states as `shown` or stops for the
+/// `Err` reason, and on every backend without it, which reports `rows`
+fn view(
+    dir: &Path,
+    name: &str,
+    body: &str,
+    cfg: &str,
+    shown: Result<[&str; 2], &str>,
+    rows: [Value; 2],
+) {
     write_module(dir, name, body);
     let config = dir.join(format!("{name}.cfg"));
     std::fs::write(
@@ -15,9 +25,29 @@ fn view(dir: &Path, name: &str, body: &str, cfg: &str, rows: [Value; 2]) {
     )
     .unwrap();
     let (code, text) = tlc(dir, AUTO_COLD, &["-view", name]);
-    assert_eq!(code, Some(1), "{text}");
-    assert!(text.contains("the TLC option -view is not supported"));
-    assert!(!text.contains("<Initial predicate>"));
+    match shown {
+        Ok([first, second]) => {
+            assert_eq!(code, Some(12), "{name}: {text}");
+            let states = between(&text, "State 1:", " states generated")
+                .lines()
+                .map(|l| match l.starts_with("State 2: <Next") {
+                    true => "State 2: <Next>",
+                    false => l,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                states,
+                format!("State 1: <Initial predicate>\n{first}\nState 2: <Next>\n{second}"),
+                "{name}: {text}"
+            );
+        }
+        Err(why) => {
+            assert_eq!(code, Some(1), "{name}: {text}");
+            assert!(text.contains(why), "{name}: {text}");
+            assert!(!text.contains("<Initial predicate>"), "{name}: {text}");
+        }
+    }
     for b in BACKENDS.into_iter().chain(["interp"]) {
         let (code, report) = check(&dir.join(format!("{name}.tla")), &config, b, &[]);
         assert_eq!(code, Some(12), "{b} {name}: {report}");
@@ -34,8 +64,9 @@ fn view(dir: &Path, name: &str, body: &str, cfg: &str, rows: [Value; 2]) {
     }
 }
 
-/// TLC exits with 12 on all three. Its display order can depend on a helper's source,
-/// a tuple's representation, or the order SANY assigned to constants
+/// TLC exits with 12 on all three. It prints a record in the order its operator writes the
+/// fields, names the values of a tuple a variable holds, and names one of several constants by
+/// the order of Java's hash set (TLC 2026.11.28 prints `F = 0`, `a = 0`, `b = 2` for the last)
 #[test]
 fn a_view_prints_as_tlc_or_stops() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -46,6 +77,7 @@ fn a_view_prints_as_tlc_or_stops() {
         "ViewExternalRec",
         "EXTENDS Naturals, Ops\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nI == x = 0\nV == Rec(x)",
         "",
+        Ok(["[b |-> 0, a |-> 0]", "[b |-> 1, a |-> 0]"]),
         [json!({"x":0}), json!({"x":1})],
     );
     view(
@@ -53,6 +85,7 @@ fn a_view_prints_as_tlc_or_stops() {
         "ViewTupleVar",
         "EXTENDS Naturals\nVARIABLE x\nInit == x = <<0>>\nNext == x' = <<1>>\nI == x = <<0>>\nV == x",
         "",
+        Ok(["/\\ x = 0\n", "/\\ x = 1"]),
         [json!({"x":[0]}), json!({"x":[1]})],
     );
     view(
@@ -61,6 +94,7 @@ fn a_view_prints_as_tlc_or_stops() {
         "EXTENDS Naturals\nVARIABLE a, b\nCONSTANT C, D, E, F\nInit == a = 0 /\\ b = 0\n\
          Next == a' = 1 /\\ b' = 1\nI == a = 0\nV == <<a, b, C, D, E, F>>",
         "CONSTANTS C = 2 D = 3 E = 4 F = 5\n",
+        Err("VIEW V reads the constants C, D, E, F"),
         [json!({"a":0,"b":0}), json!({"a":1,"b":1})],
     );
 }

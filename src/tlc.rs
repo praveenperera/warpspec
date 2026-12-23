@@ -17,7 +17,9 @@ use std::{
     process::ExitCode,
     sync::Arc,
 };
-use warpspec_interp::{AfterAssigned, CommandCheck, DumpFormat, Options, TraceDump, TraceFormat};
+use warpspec_interp::{
+    AfterAssigned, CommandCheck, DumpFormat, Options, TraceDump, TraceFormat, ViewTraceOption,
+};
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
 const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
@@ -33,9 +35,10 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -coverage MIN  -dump FILE  -dump dot[,actionlabels][,colorize] FILE
   -postCondition MOD!OP  (evaluated after the check; repeatable)
   -dumpTrace json|tla FILE  -difftrace
+  -view  (print the states of a counterexample as the cfg's VIEW)
 Recognized but not available:
   -lncheck off
-  -checkpoint MIN  -recover DIR  -metadir DIR  -view";
+  -checkpoint MIN  -recover DIR  -metadir DIR";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Takes {
@@ -234,6 +237,7 @@ fn parse(
     };
     let mut features = Features::default();
     let mut dumps = Dumps::default();
+    let mut view = false;
     let mut cpu = None;
     let (mut max_code_mb, mut max_temps) = (None, None);
     let mut warnings = vec![];
@@ -372,7 +376,7 @@ fn parse(
             }
             "--max-temps" => max_temps = Some(limit("--max-temps", &value("--max-temps")?)?),
             "-difftrace" => dumps.diff_trace = true,
-            "-view" => return Err(unsupported("-view")),
+            "-view" => view = true,
             "-coverage" => {
                 let v = value("-coverage")?;
                 let ok = v
@@ -516,10 +520,30 @@ fn parse(
                 return Err(ArgError::Conflict { flag, with });
             }
         }
+        // TLC prints these states by the VIEW too
+        if view {
+            return Err(ArgError::Conflict {
+                flag: "-view",
+                with,
+            });
+        }
         // a continued search runs no check after its failures
         if matches!(search, Search::Continue) && !dumps.command.is_empty() {
             return Err(unsupported("-postCondition"));
         }
+    }
+    if view {
+        // TLC writes the VIEW of each state to the dump
+        if dumps.state.is_some() {
+            return Err(ArgError::Conflict {
+                flag: "-view",
+                with: "-dump",
+            });
+        }
+        // the interpreter gives the rows, diffed where TLC diffs the states' variables
+        opts.view_trace = Some(ViewTraceOption {
+            diff: std::mem::take(&mut dumps.diff_trace),
+        });
     }
     let saved = features.checkpoint_interval.is_some() || features.recover.is_some();
     if let Some(flag) = dumps.graph_flag().filter(|_| saved) {

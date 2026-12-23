@@ -61,6 +61,7 @@ mod bindings;
 mod locals;
 mod locations;
 pub(crate) mod sites;
+pub(crate) mod view;
 
 /// Source location reported by `TLCGet("spec")` entries (`[beginLine, beginColumn, endLine,
 /// endColumn, module]`).
@@ -242,6 +243,8 @@ pub struct FrozenProgram {
     /// Metadata for `TLCGet("spec")`
     pub(crate) spec_info: SpecInfo,
     pub(crate) view_projection: ViewProjection,
+    /// How `-view` prints the states of a counterexample, where the cfg names a VIEW
+    pub(crate) view_trace: Option<view::ViewTrace>,
     /// Whether any `ACTION_CONSTRAINT` reaches `TLCExt!PickSuccessor`
     pub(crate) uses_pick_successor: bool,
     /// How many strings and names were interned when the spec loaded, before evaluation
@@ -591,6 +594,8 @@ pub struct Options {
     /// The checks the command line adds once the search ends, in its order: counterexample
     /// files to write (`--dump-trace-json`, `--dump-trace-tla`) and TLC's `-postCondition`s
     pub command_checks: Vec<crate::diag::CommandCheck>,
+    /// Print each state of a counterexample as the cfg's VIEW of it (TLC's `-view`)
+    pub view_trace: Option<ViewTraceOption>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub continue_search: bool,
     /// How to group continued failures and choose the exit code
@@ -608,6 +613,13 @@ pub struct Options {
     pub generate_spec_te: bool,
     /// TLC's `-tool` framing for error messages held as ALIAS values
     pub tool_messages: bool,
+}
+
+/// How TLC's `-view` prints a counterexample
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewTraceOption {
+    /// Print the states TLC's `-difftrace` does not show whole by the variables that changed
+    pub diff: bool,
 }
 
 impl Default for Options {
@@ -629,6 +641,7 @@ impl Default for Options {
             coverage: false,
             dump: None,
             command_checks: Vec::new(),
+            view_trace: None,
             continue_search: false,
             continue_policy: warpspec_abi::check_order::ContinueExitPolicy::RankedPrimary,
             simulate_mode: false,
@@ -3620,8 +3633,14 @@ impl<'a> Loader<'a> {
             }
             checks
         };
+        let mut view_trace = None;
         let view = cfg.view.as_ref().and_then(|n| {
             let id = schedule(&mut fields.view, read_field(CfgField::View, n))?;
+            view_trace = opts.view_trace.map(|option| view::ViewTrace {
+                name: n.as_str().to_string(),
+                labels: view::labels(&self, id.index()),
+                diff: option.diff,
+            });
             fields.view.push(StartupStep::View(reference(n, id)));
             if levels[id.index()] > Level::State {
                 fields
@@ -3991,6 +4010,19 @@ impl<'a> Loader<'a> {
         // failure, even with no ALIAS, `_POSSIBLE` or POSTCONDITION, so trace recovery prints
         // land in TLC's order around the error and behavior headers
         let named = alias.is_some() || !postconditions.is_empty() || possible_checks.is_some();
+        if let (Some(trace), Some(body)) = (&view_trace, &view) {
+            // a definition startup computed keeps the value it drew, which the row checks
+            let u = uses.expr(body).without(crate::uses::Uses::DRAWS);
+            if u.observable() || u.varies() {
+                return Err(unsupported(format!(
+                    "-view with the VIEW {}, whose value or effects depend on when TLC evaluates it to print a state",
+                    trace.name
+                )));
+            }
+            if trace.diff && alias.is_some() {
+                return Err(unsupported("-view and -difftrace with an ALIAS"));
+            }
+        }
         let finalizes = match mode {
             // the TLC stream needs a display schedule for each continued trace
             LoadMode::Finalized => {
@@ -4061,6 +4093,7 @@ impl<'a> Loader<'a> {
         };
         let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
+        let replay_trace = named || view_trace.is_some();
         let frozen = FrozenProgram {
             module_name: self
                 .modules
@@ -4083,6 +4116,7 @@ impl<'a> Loader<'a> {
             uses_random_search,
             spec_info,
             view_projection,
+            view_trace,
             uses_pick_successor,
             interned_at_load,
             hir: ResolvedProgram {
@@ -4118,7 +4152,7 @@ impl<'a> Loader<'a> {
             skip_liveness: opts.skip_liveness,
             written_constraints: constraints,
             possible: !cfg.possible.is_empty(),
-            replay_trace: named,
+            replay_trace,
             uses,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots,

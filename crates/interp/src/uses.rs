@@ -51,6 +51,11 @@ impl Uses {
         Self(self.0 | other.0)
     }
 
+    /// The kinds that are not in `other`
+    pub(crate) const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
     /// Whether any kind of `other` is here
     pub(crate) const fn any_of(self, other: Self) -> bool {
         self.0 & other.0 != 0

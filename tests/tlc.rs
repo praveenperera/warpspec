@@ -3928,12 +3928,12 @@ fn a_fingerprint_tlc_picks_at_random_is_refused() {
     }
 }
 
-/// -view stops printing the trace at the first state whose VIEW fails to evaluate, with that
-/// error, and the violation's exit code stands (TLC 2026.11.28 prints state 1 as `1`, then
-/// `The second argument of \div is 0.`, exit 12). The JIT does not run a VIEW, so the
-/// default backend, the rustc runner, checks it
+/// TLC stops a trace under -view at the first state whose VIEW fails to evaluate, with that
+/// error under the violation's exit code (TLC 2026.11.28 prints state 1 as `1`, then
+/// `The second argument of \div is 0.`, exit 12). The check stops with no answer rather than
+/// print part of a trace as a whole one
 #[test]
-fn view_printing_stops_at_a_state_whose_view_fails() {
+fn view_printing_refuses_a_state_whose_view_fails() {
     for backend in [None, Some("rustc")] {
         let spec = format!("{DIR}/BadView");
         let args = ["-workers", "1", "-view", spec.as_str()];
@@ -3942,13 +3942,12 @@ fn view_printing_stops_at_a_state_whose_view_fails() {
             None => tlc(&args),
         };
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(12), "{backend:?}: {text}");
+        assert_eq!(out.status.code(), Some(1), "{backend:?}: {text}");
         assert!(
-            text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: The second argument of \\div is 0.\n"),
+            text.contains("Error: -view with the VIEW V failing on a state it prints: The second argument of \\div is 0.\n"),
             "{backend:?}: {text}"
         );
-        assert!(!text.contains("State 2:"), "{backend:?}: {text}");
-        assert!(!text.contains("x = 0"), "{backend:?}: {text}");
+        assert!(!text.contains("State 1:"), "{backend:?}: {text}");
     }
 }
 
@@ -4125,19 +4124,15 @@ fn postconditions_read_the_counts_after_a_liveness_violation() {
 /// operator builds it (TLC 2026.11.28)
 #[test]
 fn view_prints_through_operators_with_parameters() {
-    let args = ["-workers", "1", "-view", "tests/specs/tlc/ParamView"];
-    for backend in BACKENDS {
-        let out = tlc_on(backend, &repo(), &args);
-        let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
-        for line in [
-            "1: <Initial predicate>\n[z |-> 0, a |-> 1]\n",
-            ">\n[z |-> 1, a |-> 1]\n",
-            ">\n[z |-> 2, a |-> 1]\n",
-        ] {
-            assert!(text.contains(line), "{backend} {line}: {text}");
-        }
-    }
+    let out = tlc(&["-workers", "1", "-view", "tests/specs/tlc/ParamView"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert_eq!(
+        behavior(&text),
+        "State 1: <Initial predicate>\n[z |-> 0, a |-> 1]\n\
+         State 2: <Next>\n[z |-> 1, a |-> 1]\n\
+         State 3: <Next>\n[z |-> 2, a |-> 1]\n"
+    );
 }
 
 /// `-view` prints each element of a VIEW's tuple as the IF, CASE or LET branch TLC evaluated
@@ -4178,14 +4173,14 @@ fn view_prints_the_branch_the_view_took() {
             cfg,
             "tests/specs/tlc/ViewBranches",
         ];
-        let out = tlc_on("rustc", &repo(), &args);
+        let out = tlc(&args);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(12), "{cfg}: {text}");
         let expected = format!(
             "State 1: <Initial predicate>\n/\\ x = {}\n\nState 2: <Next>\n/\\ x = {}\n\nState 3: <Next>\n/\\ x = {}\n\n",
             states[0], states[1], states[2]
         );
-        assert!(text.contains(&expected), "{cfg}: {text}");
+        assert_eq!(behavior(&text), expected, "{cfg}: {text}");
     }
 }
 
@@ -7046,13 +7041,14 @@ fn view_prints_the_states_an_alias_gives_no_record_for() {
         let (code, text) = one_worker(backend, "AliasFallback", &["-view"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
-            text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n11\n"),
+            behavior(&text)
+                .starts_with("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n11\n"),
             "{backend}: {text}"
         );
         let (code, text) = one_worker(backend, "AliasFailView", &["-view"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
-            text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n/\\ x = 1\n/\\ _ALIASEvalError = "),
+            behavior(&text).starts_with("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n/\\ x = 1\n/\\ _ALIASEvalError = "),
             "{backend}: {text}"
         );
     }

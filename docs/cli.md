@@ -328,7 +328,15 @@ The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` an
 
 `-postCondition MOD!OP` evaluates operator `OP` of module `MOD` once the check ends, before the cfg's `_POSSIBLE` predicates and `POSTCONDITION`s. Repeat it for more. WarpSpec looks for `MOD` where it looks for the spec's other modules. Neither sees the other's names, and a cfg value or replacement does not reach a constant or definition only `MOD` has. `OP` can be `LOCAL` or come from a module `MOD` extends. A false result changes a passing exit to 10. TLC checks no postcondition under `-dfid`, so there the option only loads the module, with a warning. WarpSpec stops with exit 1 before the search when `MOD` does not define `OP`, `MOD` declares a variable or a constant the spec also names, `OP` takes an operator as a parameter, or with `-continue`.
 
-Unsupported requests exit with an error instead of running a different check. These include periodic checkpoints, recovery, `-metadir` and `-view`. `-checkpoint 0` disables checkpoints. Liveness checks run at the end. Warpspec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
+`-view` prints each state of a counterexample as the cfg's `VIEW` of it, as TLC does. A tuple with as many values as the `VIEW` names variables and constants prints one line for each name, such as `/\ x = 1`. Any other value prints on its own. `-difftrace` prints the changed variables of the states between the first and the last. An `ALIAS` prints the states instead, except one on which it gives no record. The action's place in the spec is missing, since the interpreter prints these states. WarpSpec stops with exit 1 when:
+
+- the tuple names two or more constants, since TLC keeps the one that comes first in a Java hash set
+- the `VIEW` prints, writes, reads the clock, a file or the search's state, or draws a random value after startup
+- the `VIEW` fails on a state of the counterexample
+- TLC would print an initial state that failed to evaluate
+- it is combined with `-continue`, `-dfid`, `-simulate`, `-generate` or `-dump`, or with both `-difftrace` and an `ALIAS`
+
+Unsupported requests exit with an error instead of running a different check. These include periodic checkpoints, recovery and `-metadir`. `-checkpoint 0` disables checkpoints. Liveness checks run at the end. Warpspec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
 
 ## `warpspec sany`
 
