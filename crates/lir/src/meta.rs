@@ -9,7 +9,7 @@ mod init;
 pub use init::{InitEmission, InitError, InitEvidence, PrunedFail, Seed};
 
 /// Why a model's metadata cannot support a verdict search, simulation, trace, or liveness pass
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChecksRefusal {
     /// The initial-state evidence in the metadata is malformed or incomplete
     Init(InitError),
@@ -386,6 +386,12 @@ pub struct Node {
 }
 
 impl LiveMeta {
+    /// Whether the PROPERTIES need TLC's liveness checker, not only checks on the initial
+    /// states and on each step
+    pub fn checks_temporal(&self) -> bool {
+        !self.checks.is_empty() || !self.solutions.is_empty() || !self.fair.is_empty()
+    }
+
     /// u64 words of state atom bits per state, one at least
     pub fn state_words(&self) -> usize {
         (self.state_atoms as usize).div_ceil(64).max(1)
@@ -791,6 +797,14 @@ impl ModelMeta {
             .parse_init(explicit_order.then_some(&model.init_at))
             .map_err(serde::de::Error::custom)?;
         Ok(model)
+    }
+
+    /// The tables of the lowered liveness pass
+    pub fn live_meta(&self) -> Option<&LiveMeta> {
+        match &self.liveness {
+            None | Some(Liveness::Unsupported(_)) => None,
+            Some(Liveness::Lowered(live)) => Some(live),
+        }
     }
 
     /// Whether the cfg's PROPERTIES need the liveness pass

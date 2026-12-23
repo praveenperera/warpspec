@@ -146,6 +146,7 @@ fn stopped(history: History, failure: ExpansionFault) -> SearchExit {
     SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
         history,
         failure,
+        step: None,
     }))
 }
 fn interrupted(earlier: Vec<Event>, terminal: FatalEvent) -> SearchExit {
@@ -175,6 +176,7 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
                 emissions: vec![child(1)],
             }]),
             failure: ExpansionFault::Check(invariant(raised())),
+            step: None,
         };
         let search = Search::Dfid {
             bound: nz(limit),
@@ -417,6 +419,13 @@ fn path(n: u32) -> Path {
 fn real(slot: u32) -> Edge {
     Edge::Real {
         occurrence: occ(slot),
+    }
+}
+fn raised_step(edge: Edge) -> RaisedStep {
+    RaisedStep {
+        edge,
+        atom: check(),
+        fault: fault(),
     }
 }
 fn cycle() -> Lasso {
@@ -985,6 +994,7 @@ fn dfid_rebuilds_each_occurrence_in_each_iteration() {
     let mut e = ExpansionExit {
         history: history(rows),
         failure: ExpansionFault::Check(invariant(violated())),
+        step: None,
     };
     let exit = |e| SearchExit::Dfid(DfidExit::ExpansionFailure(e));
     assert_eq!(round(search.clone(), exit(e.clone())), dfid(4, 4));
@@ -1026,6 +1036,7 @@ fn dfid_marks_require_the_active_stack_and_a_new_iteration_to_reexpand() {
         SearchExit::Dfid(DfidExit::ExpansionFailure(ExpansionExit {
             history: h,
             failure: ExpansionFault::Deadlock,
+            step: None,
         }))
     };
     assert_eq!(round(mode.clone(), exit(h.clone())), dfid(3, 2));
@@ -1241,6 +1252,7 @@ fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
         let e = ExpansionExit {
             history: history(vec![row(0, vec![child(1)]), row(1, emissions)]),
             failure,
+            step: None,
         };
         for (mode, exit, path) in [
             (
@@ -1306,9 +1318,7 @@ fn a_missing_transition_cannot_become_a_temporal_verdict() {
     let r = request(search.clone());
     let e = TemporalNextExit {
         history: history(vec![row(0, vec![child(1)]), row(1, vec![child(2)])]),
-        edge: real(2),
-        atom: check(),
-        fault: fault(),
+        raised: raised_step(real(2)),
     };
     let exit = |e| interrupted(vec![event(1, 0)], FatalEvent::TemporalNext(e));
     assert_eq!(round(search.clone(), exit(e.clone())), bfs(1, 3, 3, 1, 3));
@@ -1339,6 +1349,7 @@ fn continuation_keeps_earlier_violations_but_cannot_pass_a_fatal_error() {
     let e = ExpansionExit {
         history: history(vec![row(0, vec![child(1), child(2)])]),
         failure: ExpansionFault::Check(invariant(raised())),
+        step: None,
     };
     let exit = |events| interrupted(events, FatalEvent::Expansion(e.clone()));
     assert_eq!(
@@ -1360,9 +1371,7 @@ fn continuation_keeps_earlier_violations_but_cannot_pass_a_fatal_error() {
 fn temporal_next_requires_a_completed_parent_and_an_admitted_edge() {
     let temporal = |rows, edge| TemporalNextExit {
         history: history(rows),
-        edge,
-        atom: check(),
-        fault: fault(),
+        raised: raised_step(edge),
     };
     let rows = vec![row(0, vec![child(1)]), row(1, vec![child(2)])];
     for mode in [Search::Bfs, Search::Continue] {
@@ -1393,6 +1402,32 @@ fn temporal_next_requires_a_completed_parent_and_an_admitted_edge() {
             bfs(1, 1, 1, 0, 1)
         );
     }
+}
+
+#[test]
+fn a_failed_expansion_carries_only_the_liveness_step_its_search_makes() {
+    let failed = |step| ExpansionExit {
+        history: history(vec![row(0, vec![child(1)]), row(1, vec![child(2)])]),
+        failure: ExpansionFault::Check(invariant(raised())),
+        step,
+    };
+    let exit = |step| SearchExit::Bfs(BfsExit::ExpansionFailure(failed(step)));
+    let steps = [
+        StoppedStep::Passed,
+        StoppedStep::Raised(raised_step(real(2))),
+        StoppedStep::Raised(raised_step(Edge::Stutter {})),
+    ];
+    let mut unchecked = request(Search::Bfs);
+    unchecked.liveness = false;
+    for step in steps {
+        let x = exit(Some(step));
+        assert_eq!(round(Search::Bfs, x.clone()), bfs(1, 3, 3, 0, 3));
+        assert!(ExitClaim::new(unchecked.clone(), x).is_err());
+    }
+    assert!(ExitClaim::new(unchecked, exit(None)).is_ok());
+    // the step leaves the parent of the last row, by a successor of that row
+    let elsewhere = StoppedStep::Raised(raised_step(real(1)));
+    reject(Search::Bfs, exit(Some(elsewhere)));
 }
 
 #[test]
@@ -1504,9 +1539,7 @@ fn dfid_cannot_start_with_liveness_or_reach_a_bound_without_an_iteration() {
         }),
         BfsExit::TemporalNext(TemporalNextExit {
             history: chain(),
-            edge: Edge::Stutter {},
-            atom: check(),
-            fault: fault(),
+            raised: raised_step(Edge::Stutter {}),
         }),
     ] {
         let mut bad = record(&r, &x);

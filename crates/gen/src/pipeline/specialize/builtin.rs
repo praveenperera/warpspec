@@ -27,7 +27,7 @@ use super::{
     Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Bound as PlanBound, Collect, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
+    Bound as PlanBound, Collect, Domain, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
 use crate::pipeline::schema::repr::{Maps, project};
@@ -437,7 +437,7 @@ impl<'a> Spec<'a> {
             bounds: vec![PlanBound {
                 elem,
                 sort: elem_sort.clone(),
-                domain,
+                domain: Domain::Set(domain),
             }],
         });
         self.fold_loop(seed.clone(), &sort, plan, |s, acc| {
@@ -705,8 +705,8 @@ impl<'a> Spec<'a> {
             }
             (None, _) => {}
         }
-        if st.mode == Mode::State {
-            return unsupported("TLCSet in an invariant or the VIEW");
+        if matches!(st.mode, Mode::State | Mode::Atom | Mode::Edge | Mode::Post) {
+            return unsupported("TLCSet in an invariant, a PROPERTY or the VIEW");
         }
         self.effect(Effect::WriteRegister { key: reg, value })?;
         Ok(self.bool(true))
@@ -884,7 +884,7 @@ impl<'a> Spec<'a> {
             bounds: vec![PlanBound {
                 elem,
                 sort: Sort::Int,
-                domain,
+                domain: Domain::Set(domain),
             }],
         };
         self.loops += 1;

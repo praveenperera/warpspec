@@ -996,7 +996,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .map_err(|_| self.rejected())?,
             words: NonZeroU64::new(words).ok_or_else(|| self.rejected())?,
             deadlock: self.prog.check_deadlock,
-            liveness: self.phase.started.plan.is_some(),
+            liveness: (self.phase.started.plan.as_ref()).is_some_and(|plan| !plan.is_vacuous()),
             search: if let Some(depth) = self.prog.dfid {
                 claim::Search::Dfid {
                     bound: depth.into(),
@@ -1487,6 +1487,7 @@ mod tests {
                                 terminal: Box::new(FatalEvent::Expansion(ExpansionExit {
                                     history,
                                     failure: ExpansionFault::Deadlock,
+                                    step: None,
                                 })),
                             }
                         } else {
@@ -1662,7 +1663,11 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                             roots: 1,
                         }
                     } else {
-                        BfsExit::ExpansionFailure(ExpansionExit { history, failure })
+                        BfsExit::ExpansionFailure(ExpansionExit {
+                            history,
+                            failure,
+                            step: None,
+                        })
                     };
                     let claim = ExitClaim::new(request, SearchExit::Bfs(outcome))
                         .map_err(|e| Stop::Fault(e.to_string()))?;

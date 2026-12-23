@@ -5,7 +5,8 @@ use warpspec_trace::{
     Admission::{New, Seen},
     Build,
     Candidate::{self, Fault, Incomplete, Kept, Overflow, Pruned},
-    Edge, Expand, Expansion, Initial, OrderedEnd, OrderedPath, Row, States, reconstruct_ordered,
+    Edge, Expand, Expansion, Initial, OrderedEnd, OrderedPath, Row, States, reconstruct_graph,
+    reconstruct_ordered,
     twopass::OrderedOffsets,
 };
 
@@ -511,5 +512,65 @@ fn incomplete_init_counts_the_attempt_but_generation_failure_does_not() {
                 }
             )
         );
+    }
+}
+
+/// A search no check stops keeps every occurrence of every state, those past the last new
+/// state too, with its closing counts, and one a check stops keeps nothing
+#[test]
+fn a_whole_graph_keeps_every_row_and_a_stopped_one_none() {
+    let roots = vec![prune(80, 0), kept(0)];
+    let rows = |last: Row| vec![vec![build(0, 0, kept(1)), build(1, 0, prune(99, 0))], last];
+    for chunk in [1, 10] {
+        let mut whole = Graph {
+            roots: roots.clone(),
+            rows: rows(vec![build(2, 3, kept(1)), build(3, 0, kept(0))]),
+            chunk,
+        };
+        let g = reconstruct_graph(&mut whole, 100).unwrap().unwrap();
+        assert_eq!(
+            g.counts,
+            Some(WorkerStop {
+                initial: 2,
+                generated: 6,
+                distinct: 2,
+                queue: 0,
+                diameter: 2,
+            })
+        );
+        assert_eq!(
+            g.roots
+                .iter()
+                .map(|r| (r.ordinal, matches!(r.result, Kept { key: New, .. })))
+                .collect::<Vec<_>>(),
+            [(0, false), (1, true)]
+        );
+        let edges: Vec<Vec<_>> = g
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|e| match &e.result {
+                        Kept { state, key, .. } => (e.parent, e.action, state[0], Some(*key)),
+                        Pruned { state, .. } => (e.parent, e.action, state[0], None),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                vec![(0, 4, 1, Some(New)), (0, 4, 99, None)],
+                vec![(1, 9, 1, Some(Seen(1))), (1, 12, 0, Some(Seen(0)))],
+            ]
+        );
+        // state 1 has no successor
+        let mut stopped = Graph {
+            roots: roots.clone(),
+            rows: rows(Vec::new()),
+            chunk,
+        };
+        assert!(reconstruct_graph(&mut stopped, 100).unwrap().is_none());
     }
 }

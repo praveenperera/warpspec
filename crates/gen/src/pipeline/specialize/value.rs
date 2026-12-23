@@ -13,14 +13,14 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use crate::pipeline::analysis::{Application, Cover, OperatorCall, Selection};
+use crate::pipeline::analysis::{Application, ConstructorScope, Cover, OperatorCall, Selection};
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, JavaOperator, OperatorSource};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, OpId, PathEl, VarId,
 };
 use warpspec_value::canon::ops::{self, FunctionParts};
-use warpspec_value::canon::{CanonValue, OpError};
+use warpspec_value::canon::{CanonValue, Node, OpError};
 
 use super::env::{Bound, Callable, Env, let_frame, lookup, push};
 use super::sets::push_frames;
@@ -29,7 +29,7 @@ use super::{
     static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, Sort, Stmt, each_stmt,
+    Action, Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, Sort, Stmt, each_stmt,
 };
 use crate::pipeline::core_ir::{Collect, SetSource};
 use crate::pipeline::types::{DeclineReason, ExprClass};
@@ -158,7 +158,7 @@ impl<'a> Spec<'a> {
             ExprKind::Call(..)
             | ExprKind::CallLocal(..)
             | ExprKind::App(..)
-            | ExprKind::Builtin(..) => match self.application(e)? {
+            | ExprKind::Builtin(..) => match self.application(e, st)? {
                 Application::Kept(v) => CoreVal::Static((*v).clone()),
                 Application::Selected(selection) => {
                     let (body, inner) = self.selected(e, selection, env, st)?;
@@ -202,20 +202,10 @@ impl<'a> Spec<'a> {
             ExprKind::Unsupported(why) => return unsupported(why.to_string()),
             ExprKind::Var(v) => self.read_var(*v, st, e)?,
             ExprKind::Primed(v) => self.read_primed(*v, st, e)?,
-            ExprKind::Prime(x) => match st.mode {
-                Mode::Next | Mode::Step => {
-                    let next = St {
-                        mode: Mode::Primed,
-                        primed: st.primed.clone(),
-                    };
-                    return self.value_by(x, env, &next, d);
-                }
-                Mode::Primed => return unsupported("a doubly primed expression"),
-                Mode::Candidate => return unsupported("a primed expression in a CONSTRAINT"),
-                Mode::Init | Mode::State => {
-                    return unsupported("a primed expression outside an action");
-                }
-            },
+            ExprKind::Prime(x) => {
+                let next = st.successor()?;
+                return self.value_by(x, env, &next, d);
+            }
             ExprKind::And(xs) => self.junction(true, xs, env, st)?,
             ExprKind::Or(xs) => self.junction(false, xs, env, st)?,
             ExprKind::Not(x) => {
@@ -289,14 +279,30 @@ impl<'a> Spec<'a> {
             ExprKind::FuncSet(..) | ExprKind::RecordSet(_) | ExprKind::Product(_) => {
                 CoreVal::Static(self.static_set(e, env, st)?)
             }
+            ExprKind::Unchanged(x) => self.unchanged_value(x, env, st)?,
+            ExprKind::SquareAct(a, v) => self.square(a, v, env, st)?,
+            ExprKind::AngleAct(a, v) => {
+                let a = self.truth(a, env, st, "an action")?;
+                self.short(true, a, |s| {
+                    let same = s.unchanged_value(v, env, st)?;
+                    Ok(s.not(same))
+                })?
+            }
+            ExprKind::Enabled(a) => match st.mode {
+                Mode::State | Mode::Atom | Mode::Edge => self.enabled(a, None, env)?,
+                Mode::Init
+                | Mode::Next
+                | Mode::Candidate
+                | Mode::Step
+                | Mode::Primed
+                | Mode::Post => {
+                    return unsupported("an ENABLED outside a predicate over a stored state");
+                }
+            },
             ExprKind::Fresh(_)
             | ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
-            | ExprKind::Unchanged(_)
-            | ExprKind::SquareAct(..)
-            | ExprKind::AngleAct(..)
             | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
             | ExprKind::Temporal(..) => {
                 return unsupported("an action-level or temporal form as a value");
             }
@@ -306,11 +312,23 @@ impl<'a> Spec<'a> {
 
     /// What applying `e` does, as the analysis proved it, or that no state the search meets
     /// evaluates it
-    fn application(&self, e: &Expr) -> R<&'a Application<'a>> {
-        match self.applications.demanded(e.id()) {
-            true => Ok(self.applications.get(e.id(), Entry::Value)?),
-            false => Err(Halt::Unreached(e.id())),
+    fn application(&self, e: &Expr, st: &St) -> R<&'a Application<'a>> {
+        // an ENABLED walks the action its step atom evaluates as a value, so a proof of the
+        // walk alone leaves the value evaluated on no step
+        let reached = match st.mode {
+            Mode::Edge | Mode::Post => self.applications.entered(e.id(), Entry::Value),
+            Mode::Init
+            | Mode::Next
+            | Mode::State
+            | Mode::Candidate
+            | Mode::Step
+            | Mode::Primed
+            | Mode::Atom => self.applications.demanded(e.id()),
+        };
+        if !reached {
+            return Err(Halt::Unreached(e.id()));
         }
+        Ok(self.applications.get(e.id(), Entry::Value)?)
     }
 
     /// `v` as demand `d` asks for it
@@ -395,20 +413,39 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// The one value every generated state gives `v`, if it has one. It covers pruned states
+    /// too, so a check of one keeps it static and skips the same unreachable arms as the
+    /// analysis
+    fn fixed(&self, v: VarId) -> Option<CoreVal> {
+        match self.generated.get(v.index()) {
+            Some(Some(Cover::Exact(values))) => match values.as_slice() {
+                [only] => Some(CoreVal::Static(only.clone())),
+                _ => None,
+            },
+            Some(Some(_) | None) | None => None,
+        }
+    }
+
+    /// `v` in the second state of a step between two stored states
+    fn read_post(&mut self, v: VarId) -> CoreVal {
+        self.fixed(v).unwrap_or_else(|| {
+            let sort = self.var_sort(v);
+            self.b.bind(CoreExpr::ReadPrime(v), sort)
+        })
+    }
+
     fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
+            Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
             Mode::Next if self.current.contains_key(&v) => {
                 Ok(CoreVal::Static(self.current[&v].clone()))
             }
-            Mode::Next | Mode::State | Mode::Step => {
-                // a fixed generated value also covers pruned states. Keep it static so
-                // a state check skips the same unreachable arms as the analysis
-                if st.mode == Mode::State
-                    && let Some(Some(Cover::Exact(values))) = self.generated.get(v.index())
-                    && let [only] = values.as_slice()
+            Mode::Next | Mode::State | Mode::Step | Mode::Atom | Mode::Edge => {
+                if matches!(st.mode, Mode::State | Mode::Atom | Mode::Edge)
+                    && let Some(only) = self.fixed(v)
                 {
-                    return Ok(CoreVal::Static(only.clone()));
+                    return Ok(only);
                 }
                 let sort = self.var_sort(v);
                 Ok(self.b.bind(CoreExpr::ReadVar(v), sort))
@@ -428,8 +465,11 @@ impl<'a> Spec<'a> {
                 ),
                 Some(e.id()),
             ),
-            Mode::Primed => unsupported("a doubly primed variable"),
-            Mode::Init | Mode::State => unsupported("a primed variable outside an action"),
+            Mode::Edge => Ok(self.read_post(v)),
+            Mode::Primed | Mode::Post => unsupported("a doubly primed variable"),
+            Mode::Init | Mode::State | Mode::Atom => {
+                unsupported("a primed variable outside an action")
+            }
         }
     }
 
@@ -437,6 +477,11 @@ impl<'a> Spec<'a> {
     fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.primed.get(v.index()) {
             Some(Some(x)) => Ok(x.clone()),
+            Some(None) | None if self.changing => self.fail(
+                FaultCause::EvalError,
+                warpspec_sema::messages::subscript_unassigned(self.input.program.var_name(v)),
+                Some(e.id()),
+            ),
             Some(None) | None => self.fail(
                 FaultCause::UndefinedIdent,
                 format!(
@@ -563,6 +608,86 @@ impl<'a> Spec<'a> {
                       effect"
                     .into(),
             })),
+        }
+    }
+
+    // steps
+
+    /// `UNCHANGED x`: whether `x` has one value in both states of the step. A tuple is
+    /// compared part by part, through the names that stand for it, which evaluates the same
+    /// parts in the same states as building both tuples
+    pub(super) fn unchanged_value(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        if let ExprKind::Label(y) = &x.kind {
+            return self.unchanged_value(y, env, st);
+        }
+        if let ExprKind::Tuple(xs) = &x.kind {
+            let mut same = self.bool(true);
+            for y in xs {
+                let part = self.unchanged_value(y, env, st)?;
+                same = self.connect(true, same, part);
+            }
+            return Ok(same);
+        }
+        if let ExprKind::Call(op, args) = &x.kind
+            && args.is_empty()
+            && let def = &self.input.program.ops[*op]
+            && !def.rec_fn
+            && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+        {
+            return self.unfold(|s| s.unchanged_value(&def.body, &None, st));
+        }
+        if let ExprKind::Local(slot) = &x.kind {
+            match lookup(env, *slot) {
+                Some((Bound::Lazy(y, yenv), _)) => return self.unchanged_value(y, &yenv, st),
+                Some((Bound::Let(def), at)) if def.params.is_empty() => {
+                    self.no_let_effects(def)?;
+                    return self.unfold(|s| s.unchanged_value(&def.body, &at, st));
+                }
+                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {}
+            }
+        }
+        let next = st.successor()?;
+        let now = self.value(x, env, st)?;
+        let then = self.value(x, env, &next)?;
+        self.eq(now, then, Some(x.id()))
+    }
+
+    /// `[a]_v` as a value: `v` is compared only where `a` is false
+    pub(super) fn square(
+        &mut self,
+        a: &'a Expr,
+        v: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
+        let taken = self.truth(a, env, st, "an action")?;
+        self.short(false, taken, |s| s.unchanged_value(v, env, st))
+    }
+
+    /// Whether `ENABLED act`, or `ENABLED <<act>>_sub`, holds in the state unprimed variables
+    /// read
+    pub(super) fn enabled(
+        &mut self,
+        act: &'a Expr,
+        sub: Option<&'a Expr>,
+        env: &Env<'a>,
+    ) -> R<CoreVal> {
+        match self.witnesses(act, sub, env)? {
+            Action::Found => Ok(self.bool(true)),
+            Action::Disabled => Ok(self.bool(false)),
+            search @ (Action::Raise(_)
+            | Action::Do(..)
+            | Action::Choose(_)
+            | Action::If { .. }
+            | Action::ForEach { .. }
+            | Action::Generate(_)) => {
+                let dst = self.b.fresh_temp(Sort::Bool);
+                self.b.push(Stmt::Enabled {
+                    dst,
+                    search: Box::new(search),
+                });
+                Ok(CoreVal::Dynamic(dst, Sort::Bool))
+            }
         }
     }
 
@@ -1084,13 +1209,14 @@ impl<'a> Spec<'a> {
                 ..
             } => {
                 let outer = match scope {
-                    Some(slot) => {
+                    ConstructorScope::Module | ConstructorScope::Startup => None,
+                    ConstructorScope::Let(slot) => {
                         let Some((_, frame)) = lookup(env, *slot) else {
                             return unsupported("a constructor outside its LET frame");
                         };
                         frame
                     }
-                    None => env.clone(),
+                    ConstructorScope::Caller => env.clone(),
                 };
                 let domain = self.value(&bind.set, &outer, st)?;
                 (self.enumerable(domain, id)?, *key, *body, outer)
@@ -1446,9 +1572,18 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        let sets = self.bind_sets(binds, env, st, id)?;
-        let Some(statics) = all_static(&sets) else {
-            return self.quant_loop(forall, binds, sets, body, env, st);
+        let domains = self.bind_domains(binds, env, st, id)?;
+        let statics = domains.iter().map(|domain| match domain {
+            Domain::Set(CoreVal::Static(set)) => Some(set.clone()),
+            Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => None,
+        });
+        // every domain is evaluated by now, and an empty one leaves no member to test, whatever
+        // the others hold
+        if (statics.clone().flatten()).any(|s| matches!(s.node(), Node::Set(xs) if xs.is_empty())) {
+            return Ok(self.bool(forall));
+        }
+        let Some(statics) = statics.collect::<Option<Vec<_>>>() else {
+            return self.quant_loop(forall, binds, domains, body, env, st);
         };
         let mut acc = self.bool(forall);
         for ctx in self.contexts(&statics)? {
@@ -1471,7 +1606,7 @@ impl<'a> Spec<'a> {
         &mut self,
         forall: bool,
         binds: &'a [Bind],
-        sets: Vec<CoreVal>,
+        domains: Vec<Domain>,
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
@@ -1479,7 +1614,7 @@ impl<'a> Spec<'a> {
         if binds.iter().any(|b| b.tuple) {
             return unsupported("a tuple bound over a set known only at run time");
         }
-        let (plan, benv) = self.plan(binds, sets, env);
+        let (plan, benv) = self.plan(domains, env);
         let acc = self.b.fresh_temp(Sort::Bool);
         self.loops += 1;
         let r = self.block(|s| s.truth(body, &benv, st, "a quantifier's body"));

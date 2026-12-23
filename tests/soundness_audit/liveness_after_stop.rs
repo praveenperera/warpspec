@@ -19,8 +19,7 @@ use crate::support::{check, write_spec};
 /// Each backend's exit: interp, a cold check, jit and rustc
 type Exits = [(&'static str, i32); 4];
 
-/// Every engine either gives TLC's verdict or refuses (exit 1). The compiled searches check
-/// no temporal or action PROPERTY, so jit and rustc refuse each case here
+/// Every engine either gives TLC's verdict or refuses (exit 1)
 const fn exits(interp: i32, auto: i32, jit: i32, rustc: i32) -> Exits {
     [
         ("interp", interp),
@@ -50,7 +49,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\n\
                Live == <>(x = 1)",
         cfg: LIVE,
-        exits: exits(255, 255, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 2, 0),
     },
     Case {
@@ -61,7 +60,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ SF_vars(B)\n\
                Live == <>(x = 3)",
         cfg: LIVE,
-        exits: exits(255, 255, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (4, 3, 1),
     },
     Case {
@@ -73,7 +72,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(A)\n\
                Live == []<><<D>>_vars",
         cfg: LIVE,
-        exits: exits(255, 255, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (4, 3, 1),
     },
     Case {
@@ -85,7 +84,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 1)",
         cfg: LIVE,
-        exits: exits(255, 255, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 2, 0),
     },
     Case {
@@ -109,7 +108,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 1)",
         cfg: LIVE,
-        exits: exits(14, 14, 1, 1),
+        exits: exits(14, 14, 14, 14),
         counts: (2, 2, 0),
     },
     Case {
@@ -168,7 +167,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 1)",
         cfg: "SPECIFICATION Spec\nPROPERTY Live\nPROPERTY AP\n",
-        exits: exits(13, 13, 1, 1),
+        exits: exits(13, 13, 13, 13),
         counts: (2, 2, 0),
     },
     Case {
@@ -177,7 +176,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars\n\
                Live == <>(x = 1)",
         cfg: LIVE,
-        exits: exits(75, 75, 1, 1),
+        exits: exits(75, 75, 75, 75),
         counts: (2, 2, 0),
     },
     Case {
@@ -185,7 +184,7 @@ const CASES: &[Case] = &[
         defs: "Next == CASE x = 0 -> x' = 1\n\
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)",
         cfg: "SPECIFICATION Spec\n",
-        exits: exits(75, 75, 1, 1),
+        exits: exits(75, 75, 75, 75),
         counts: (2, 2, 0),
     },
 ];
@@ -257,14 +256,12 @@ Live == <>(x = 1)
 ";
 
 const WHOLE: &[Whole] = &[
-    // the CLI refuses --coverage and --dump-dot before any engine searches, so no engine
-    // answers without the labeled search behind them
     Whole {
         name: "WF raising after an error computing a successor, under --coverage",
         tla: WF_RAISING,
         cfg: LIVE,
         args: &["--coverage"],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 2, 0),
         trace: 2,
     },
@@ -273,7 +270,7 @@ const WHOLE: &[Whole] = &[
         tla: WF_RAISING,
         cfg: LIVE,
         args: &["--dump-dot", "{dir}/states.dot"],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 2, 0),
         trace: 2,
     },
@@ -316,7 +313,7 @@ Live == <>[][A]_x
 ",
         cfg: "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
         args: &[],
-        exits: exits(255, 255, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 2, 0),
         trace: 2,
     },
@@ -345,8 +342,7 @@ Live == []<><<x > 5>>_v
         trace: 2,
     },
     // under a VIEW TLC reads the tableau on each successor Next generated: (2, 1) shares
-    // (2, 0)'s view but raises, so TLC skips its replay. Tier 0 cannot tell whether TLC's
-    // node reaches the atom, so every engine refuses
+    // (2, 0)'s view but raises, so TLC skips its replay and exits 255
     Whole {
         name: "a tableau atom raising on a successor of a seen view after an error",
         tla: "---- MODULE M ----
@@ -365,7 +361,7 @@ Live == <>((y = 1) => (1 \\div (y - 1) = 0))
 ",
         cfg: "SPECIFICATION Spec\nVIEW V\nPROPERTY Live\n",
         args: &[],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (3, 2, 1),
         trace: 1,
     },
@@ -520,10 +516,15 @@ Prop == {prop}"#
         );
         for backend in ["interp"].into_iter().chain(crate::support::BACKENDS) {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
-            let Some(prints) = prints.filter(|_| !matches!(backend, "jit" | "rustc")) else {
+            let Some(prints) = prints else {
                 super::tableau_constants::refused(code, &v, backend);
                 continue;
             };
+            // the compiled search runs no Next that prints
+            if ["jit", "rustc"].contains(&backend) {
+                super::tableau_constants::refused(code, &v, backend);
+                continue;
+            }
             assert_eq!(code, Some(255), "{backend}: {v}");
             assert_eq!(v["stats"]["generated"], 2, "{v}");
             assert_eq!(v["stats"]["distinct"], 2, "{v}");
@@ -599,13 +600,15 @@ fn the_liveness_step_prints_after_a_stop_without_a_call_stack() {
         for backend in ["interp"].into_iter().chain(crate::support::BACKENDS) {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             let at = format!("{defs} on {backend}");
-            // the compiled search checks no temporal property
-            let Some((exit, (generated, distinct), prints)) =
-                answer.filter(|_| !matches!(backend, "jit" | "rustc"))
-            else {
+            let Some((exit, (generated, distinct), prints)) = answer else {
                 super::tableau_constants::refused(code, &v, &at);
                 continue;
             };
+            // the compiled search runs no temporal PROPERTY that prints
+            if ["jit", "rustc"].contains(&backend) && defs.contains("PrintT") {
+                super::tableau_constants::refused(code, &v, &at);
+                continue;
+            }
             assert_eq!(code, Some(exit), "{at}: {v}");
             assert_eq!(v["stats"]["generated"], generated, "{at}: {v}");
             assert_eq!(v["stats"]["distinct"], distinct, "{at}: {v}");
@@ -745,7 +748,7 @@ fn the_liveness_step_prints_after_the_trace_and_its_finalizers() {
         for backend in ["interp"].into_iter().chain(crate::support::BACKENDS) {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             let at = format!("{defs} on {backend}");
-            // the compiled search checks no temporal property
+            // the compiled search runs no temporal PROPERTY or fairness that prints
             if matches!(backend, "jit" | "rustc") {
                 super::tableau_constants::refused(code, &v, &at);
                 continue;
@@ -821,10 +824,7 @@ fn a_safety_temporal_violation_waits_for_the_rest_of_the_liveness_step() {
         for backend in ["interp"].into_iter().chain(crate::support::BACKENDS) {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             let at = format!("{defs} on {backend}");
-            let Some(shown) = answer
-                .as_ref()
-                .filter(|_| !matches!(backend, "jit" | "rustc"))
-            else {
+            let Some(shown) = answer.as_ref() else {
                 super::tableau_constants::refused(code, &v, &at);
                 continue;
             };

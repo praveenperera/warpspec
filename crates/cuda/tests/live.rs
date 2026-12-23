@@ -413,7 +413,7 @@ fn the_other_live_models_reach_the_cpu_verdicts() {
             "live_pure_order",
             unordered("at depth 1 one step violates Prop and another stops the search"),
             2,
-            3,
+            2,
         ),
         // x = 0 fails the PROPERTY's initial predicate NotZero before x = 1 fails the
         // invariant NotOne, which the seed's lowest invariant code alone would name, and TLC
@@ -710,7 +710,7 @@ fn init_order_and_initial_properties_match_tlc() {
     assert_eq!(
         kept_prop_err.verdict,
         Verdict::AtomError(AtomError {
-            atom: "P: initial predicate".into(),
+            atom: "line 6, col 7 to line 6, col 24 of module KeptPropError".into(),
             phase: AtomPhase::Init(InitCutoff {
                 generated: 2,
                 distinct: 2,
@@ -809,16 +809,16 @@ fn init_order_and_initial_properties_match_tlc() {
         })
     );
 
-    // GpuHiddenAtom: P == x = 1 (false at x = 0), Q == 1 \div x = 1 (initial predicate error,
-    // code 2), R == <>(1 \div (x * 2) = 1) (temporal atom error, code 3). Because `lv_seed`
+    // GpuHiddenAtom: P == x = 1 (false at x = 0), Q == 1 \div x = 1 (initial predicate error),
+    // R == <>(1 \div (x * 2) = 1) (temporal atom error). Because `lv_seed`
     // evaluates temporal atoms (`live_state(s, false)`) separately from initial predicates, the
-    // temporal atom error on R is not masked by Q's earlier code and hands off to CPU replay
+    // temporal atom error on R is not masked by Q's code and hands off to CPU replay
     // (exit 255 with R's error + P violated at x = 0, 1 generated, 1 distinct)
     let hidden = run_fixture("gpu_hidden_atom");
     assert_eq!(
         hidden.verdict,
         Verdict::AtomError(AtomError {
-            atom: "R: state predicate 2".into(),
+            atom: "R: state predicate 0".into(),
             phase: AtomPhase::Initial,
         })
     );

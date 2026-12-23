@@ -3,7 +3,7 @@
 use std::path::Path;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    EffectGrant, ProbePlatform,
+    EffectGrant, ProbePlatform, lower::LowerError,
 };
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 use warpspec_lir::{Blocker, Dialect, Lowered, ProbeModule, VerifiedModule};
@@ -149,6 +149,11 @@ fn sources(name: &str) -> (&'static str, &'static str, &'static str, Case) {
 
 /// Compile a file-backed input with the same bounds and active checks as its source case
 pub fn compile(name: &str, request: CompileRequest) -> CompiledPackage {
+    try_compile(name, request).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// [`compile`], keeping why the pipeline declines the check
+pub fn try_compile(name: &str, request: CompileRequest) -> Result<CompiledPackage, LowerError> {
     let (dir, spec, cfg, case) = sources(name);
     let spec = format!("{spec}.tla");
     let cfg = format!("{cfg}.cfg");
@@ -204,7 +209,7 @@ pub fn compile(name: &str, request: CompileRequest) -> CompiledPackage {
     let input = snap
         .compiler_input(request)
         .unwrap_or_else(|e| panic!("{name}: compiler input: {e}"));
-    pipeline::compile(&input, bounds).unwrap_or_else(|e| panic!("{name}: {e}"))
+    pipeline::compile(&input, bounds)
 }
 
 /// Keep all verdict checks

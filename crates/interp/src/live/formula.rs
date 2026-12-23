@@ -758,6 +758,12 @@ impl<'p> ResolvedProps<'p> {
 }
 
 impl<'p> Plan<'p> {
+    /// Whether the PROPERTIES simplified to TRUE, so no behavior can violate them and a
+    /// compiled search records no graph (`TemporalSchedule::is_vacuous`)
+    pub(crate) fn is_vacuous(&self) -> bool {
+        self.checks.is_empty() && self.schedule.solutions.is_empty() && self.fair.is_empty()
+    }
+
     /// Builds TLC's solutions before assumptions. Simulation accepts an empty set of
     /// solutions when the whole negated property simplifies to FALSE
     pub(crate) fn build(

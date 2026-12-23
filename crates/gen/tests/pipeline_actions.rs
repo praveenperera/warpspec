@@ -335,10 +335,13 @@ PropQuantLet == \A i \in 1..2 : LET k == i * 2 IN [](x <= k)",
 #[test]
 fn verify_startup_rejects_probe_program_for_verdict_input() {
     let snap = frozen(
-        r"Init == x = 0
+        r"CONSTANTS a, b
+Init == x = 0
 Next == x < 1 /\ x' = x + 1
+Key == x
+Sym == Permutations({a, b})
 Live == <>(x = 1)",
-        "PROPERTY Live",
+        "CONSTANTS a = a b = b\nVIEW Key\nSYMMETRY Sym\nPROPERTY Live",
     );
     let probe_input = snap
         .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))

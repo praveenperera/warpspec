@@ -354,12 +354,7 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
             assert_eq!(code, Some(*exit), "{at}");
             assert_eq!(v["error"]["kind"], "evaluation", "{at}");
             assert_eq!(states(), *trace, "{at}");
-            // tier 0's totals, else the compiled runner's, which replays the step too
-            let totals = ["stopped_bfs", "compiled_bfs"]
-                .into_iter()
-                .map(|k| &v[k])
-                .find(|t| !t.is_null())
-                .unwrap_or(&Value::Null);
+            let totals = stop_totals(&v);
             assert_eq!(totals["distinct"], *distinct, "{at}");
             assert_eq!(totals["queue"], *queue, "{at}");
         }
@@ -824,13 +819,35 @@ pub fn steps_follow_tlc(dir: &Path, cases: &[Step<'_>]) {
     }
 }
 
-/// A fallback's totals supersede the refused runner's partial checkpoint
+/// The totals where a check stopped: a fallback's supersede the refused runner's partial
+/// checkpoint, and a search that gave an answer has them in its stats
 pub fn stop_totals(v: &Value) -> &Value {
-    if v["stopped_bfs"].is_object() {
-        &v["stopped_bfs"]
-    } else {
-        &v["runner"]["stopped_bfs"]
+    [&v["stopped_bfs"], &v["runner"]["stopped_bfs"]]
+        .into_iter()
+        .find(|t| t.is_object())
+        .unwrap_or(&v["stats"])
+}
+
+/// Whether run `v` on backend `b` with `extra` flags needs a compiled search of a spec only
+/// the interpreter answers, where `unsupported` says no compiler takes the spec's construct
+/// yet. The decline must name itself unsupported and carry no part of an answer. The default
+/// check answers all the same, unless a flag asks for storage only a compiled search has
+pub fn left_to_interpreter(
+    at: &str,
+    (b, extra): (&str, &[&str]),
+    unsupported: bool,
+    code: Option<i32>,
+    v: &Value,
+) -> bool {
+    let compiled = ["jit", "rustc"].contains(&b)
+        || extra
+            .iter()
+            .any(|flag| ["--compact", "--spill"].contains(flag));
+    let left = unsupported && compiled;
+    if left {
+        assert_report(at, code, v.clone(), &Tlc::Unsupported);
     }
+    left
 }
 
 /// Whether `v`, a run on `backend`, is the default check stopping with no verdict where tier

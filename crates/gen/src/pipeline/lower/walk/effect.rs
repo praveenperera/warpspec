@@ -102,7 +102,7 @@ impl Ctx<'_> {
     /// the runtime reads the registers afresh on each check and saves nothing for a replay
     fn read_number(&self, site: &EffectSite) -> LR<StagedVal> {
         match (site.phase, site.number) {
-            (EffectPhase::State, None) if matches!(self.role, Role::Invariant(_)) => Ok(u64v(0)),
+            (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => Ok(u64v(0)),
             (
                 EffectPhase::State
                 | EffectPhase::Successor
@@ -151,7 +151,7 @@ impl Ctx<'_> {
         }
         let fx = self.read_number(site)?;
         let i = self.l.register(key)?;
-        if let Role::Invariant(code) = self.role {
+        if let Role::Check(code) = self.role {
             let set = StagedVal::host(HostFn::RegHas, vec![fx.clone(), StagedVal::i64(i)])?;
             b.guard(set, |b| {
                 b.ret(StagedVal::u32(code | warpspec_abi::INV_EVAL_ERROR))

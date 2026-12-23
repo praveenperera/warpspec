@@ -7,9 +7,8 @@ use std::path::Path;
 use warpspec_gen::pipeline::analysis::{Proof, analyze};
 use warpspec_gen::pipeline::schema::{OPEN_LEN, infer_schema};
 use warpspec_gen::pipeline::{
-    Analysis, Bounds, CheckKind, CompileOptions, CompileRequest, CompileTarget, DeclineReason,
-    EffectGrant, ExprClass, LayoutPlan, OpFacts, ProbePlatform, RecursionKind, Sort, VarLayout,
-    VarRepr, Width,
+    Analysis, Bounds, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+    ExprClass, LayoutPlan, OpFacts, ProbePlatform, RecursionKind, Sort, VarLayout, VarRepr, Width,
 };
 use warpspec_interp::{
     CompilerInput, Limits, Options, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -652,7 +651,7 @@ fn a_view_gets_its_own_schema_and_fairness_alone_marks_no_liveness() {
          Next == x' = (x + 1) % 5 /\\ \\E p \\in P : y' = p\nV == <<x % 2, y>>\n\
          Spec == Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)\nLive == <>(x = 0)",
     );
-    // TLC reads the fairness only to check a temporal PROPERTY, and none is active
+    // no temporal PROPERTY is active, so nothing reads the fairness
     let cfg = "CONSTANT P = {p1, p2}\nSPECIFICATION Spec\nVIEW V\n";
     with_input(&tla, cfg, |input| {
         let (_, plan) = compile(input, &probe());
@@ -2392,16 +2391,12 @@ fn fairness_leaves_its_effects_unproven() {
         "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\n\
          Live == <>(x = 1)\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next /\\ PrintT(\"fair\"))",
     );
-    // a verdict declines the temporal PROPERTY the compiled search does not check, and a probe,
-    // granted no effect, declines the print no operator of the search owns
+    // no operator of the search owns the print, whatever effects the run is granted
     with_input(&tla, "SPECIFICATION Spec\nPROPERTY Live\n", |input| {
-        assert_eq!(
+        assert!(matches!(
             declined(input, &probe()),
-            DeclineReason::UncompiledCheck {
-                kind: CheckKind::Temporal,
-                name: "Live".into()
-            }
-        );
+            DeclineReason::UnsupportedEffect { op: None, .. }
+        ));
     });
     for request in [GPU, PURE] {
         with_input_for(
@@ -2594,15 +2589,18 @@ fn a_discarded_successor_past_the_exact_walk_has_its_invariants_proven() {
 fn a_verdict_is_refused_exactly_where_an_active_check_is_not_compiled() {
     let tla = module(
         "Verdict",
-        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n\
+        "EXTENDS Naturals, TLC\nCONSTANTS a, b\nVARIABLE x\n\
+         Init == x = 0\nNext == x' = (x + 1) % 3\n\
          TypeOK == x \\in 0..2\nAlways == [](x < 3)\nStarts == x = 0\n\
-         Grows == [][x' # x]_x\nReaches == []<>(x = 0)",
+         Grows == [][x' # x]_x\nReaches == []<>(x = 0)\n\
+         Key == x\nSym == Permutations({a, b})",
     );
+    let constants = "CONSTANTS a = a b = b\n";
     let verdict = RUNTIME;
     with_input_for(
         verdict,
         &tla,
-        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        &format!("{constants}INIT Init\nNEXT Next\nINVARIANT TypeOK\n"),
         |input| {
             let solved = analyze(input, probe()).expect("a verdict over compiled invariants");
             let layout = infer_schema(solved).expect("schema");
@@ -2610,20 +2608,27 @@ fn a_verdict_is_refused_exactly_where_an_active_check_is_not_compiled() {
             assert_eq!(var(layout.plan(), "x").bounds, closed(0, 2));
         },
     );
-    for (property, kind, name) in [
-        ("Starts", CheckKind::Init, "Starts"),
-        ("Grows", CheckKind::Action, "Grows"),
-        ("Reaches", CheckKind::Temporal, "Reaches"),
+    let cfg = |property: &str, reduced: &str| {
+        format!("{constants}INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY {property}\n{reduced}")
+    };
+    // a cycle of orbits seen through a view need not be a behavior, so only a temporal
+    // PROPERTY under both is left out
+    for (property, reduced, compiled) in [
+        ("Starts", "", true),
+        ("Grows", "", true),
+        ("Reaches", "", true),
+        ("Reaches", "VIEW Key\n", true),
+        ("Reaches", "SYMMETRY Sym\n", true),
+        ("Grows", "VIEW Key\nSYMMETRY Sym\n", true),
+        ("Reaches", "VIEW Key\nSYMMETRY Sym\n", false),
     ] {
-        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY {property}\n");
+        let cfg = cfg(property, reduced);
         with_input_for(verdict, &tla, &cfg, |input| {
-            assert_eq!(
-                declined(input, &probe()),
-                DeclineReason::UncompiledCheck {
-                    kind,
-                    name: name.to_string()
-                }
-            );
+            let refused = analyze(input, probe()).err();
+            let expected = (!compiled).then(|| DeclineReason::UncompiledTemporal {
+                name: property.into(),
+            });
+            assert_eq!(refused, expected, "{cfg}");
         });
         // a probe reports no verdict, so the same check compiles
         with_input_for(PURE, &tla, &cfg, |input| {

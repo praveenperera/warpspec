@@ -424,28 +424,35 @@ fn a_cfg_with_possible_predicates_is_blocked() {
     );
 }
 
-/// No GPU search or walk checks a temporal PROPERTY, so the report names it with its place, and
-/// `--skip-liveness`, which leaves the safety checks, makes the spec eligible
+/// The GPU search checks a temporal PROPERTY, and no GPU walk does, so the report on a walk
+/// names it with its place, and `--skip-liveness`, which leaves the safety checks, makes the
+/// spec eligible
 #[test]
-fn a_check_with_properties_is_blocked() {
+fn properties_block_walks_and_not_a_search() {
     let spec = "tests/specs/tlc/Counter.tla";
     let cfg = "tests/specs/tlc/CounterLiveness.cfg";
-    for walks in [&["--simulate", "--seed", "1"][..], &[]] {
-        let v = report_json(spec, &[&[cfg], walks].concat());
-        assert_eq!(v["eligible"], false, "{v}");
-        let [property] = &v["blockers"].as_array().expect("blockers")[..] else {
-            panic!("{v}");
-        };
-        assert_eq!(property["kind"], "liveness", "{v}");
-        assert_eq!(
-            property["subject"],
-            json!({ "kind": "property", "name": "ReachesFive" }),
-            "{v}"
-        );
-        assert_eq!(property["location"]["line"], 25, "{v}");
-        let v = report_json(spec, &[&[cfg, "--skip-liveness"], walks].concat());
-        assert_eq!(v["eligible"], true, "{v}");
-    }
+    let v = report_json(spec, &[cfg]);
+    assert_eq!(
+        (&v["eligible"], &v["blockers"]),
+        (&json!(true), &json!([])),
+        "{v}"
+    );
+
+    let walks = ["--simulate", "--seed", "1"];
+    let v = report_json(spec, &[&[cfg], &walks[..]].concat());
+    assert_eq!(v["eligible"], false, "{v}");
+    let [property] = &v["blockers"].as_array().expect("blockers")[..] else {
+        panic!("{v}");
+    };
+    assert_eq!(property["kind"], "liveness", "{v}");
+    assert_eq!(
+        property["subject"],
+        json!({ "kind": "property", "name": "ReachesFive" }),
+        "{v}"
+    );
+    assert_eq!(property["location"]["line"], 25, "{v}");
+    let v = report_json(spec, &[&[cfg, "--skip-liveness"], &walks[..]].concat());
+    assert_eq!(v["eligible"], true, "{v}");
 }
 
 /// `WARPSPEC_ARCH` builds for an arch without looking for a GPU, so the report names no device

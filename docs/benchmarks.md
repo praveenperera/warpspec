@@ -100,7 +100,7 @@ The CPU liveness pass keeps its state graph and each check's product within a me
 
 The in-memory pass would need about 30 GB for this graph and the larger check's product. N = 3 (1,520,618 states) with `--spill-ram 64M` peaks at 242 MB against 1.1 GB in memory, with the same counts and product.
 
-A property quantified over processes is many checks of one graph. `tests/specs/ManyChecks.tla` with N = 6, M = 10 (1,000,000 states) and `PROPERTIES Back Leads` is 12 checks, each under 3 WF constraints. While the graph is in memory, the checks run on as many threads as the budget holds and reuse the arrays of those before them:
+A property quantified over processes is many checks of one graph. `tests/specs/ManyChecks.tla` with P = {1, 2, 3, 4, 5, 6}, M = 10 (1,000,000 states) and `PROPERTIES Back Leads` is 12 checks, each under 3 WF constraints. While the graph is in memory, the checks run on as many threads as the budget holds and reuse the arrays of those before them:
 
 | Threads | This pass, checks | Peak memory | Before, checks | Peak memory |
 |---:|---:|---:|---:|---:|

@@ -9,7 +9,7 @@ mod parity;
 
 use parity::{Answer, Case, Decline, End, each_gives, invariant_error, rustc_agrees, violated};
 use warpspec_cranelift::Arena;
-use warpspec_gen::pipeline::{CheckKind, VarRepr};
+use warpspec_gen::pipeline::VarRepr;
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet};
 
@@ -222,7 +222,7 @@ Bound == x <= 1
 Inv == ENABLED Next",
         "CONSTRAINT Bound\nINVARIANT Inv",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
     // the guard reads the length the Append gives, past what the constraint keeps
     case(
         "CutShortGuard",
@@ -811,11 +811,7 @@ Next == x' = 1 /\ s' = {1, TRUE}",
         ),
         (
             "SymFactor",
-            Answer::Declines(
-                End::Pass,
-                (280, 1961, 13),
-                Decline::Uncompiled(CheckKind::Action, "Monotone".into()),
-            ),
+            Answer::Compiles(End::Pass, (280, 1961, 13)),
             "SymFactor",
         ),
         (
@@ -856,8 +852,12 @@ Next == UNCHANGED x"
         ),
         &format!("CONSTANTS b_1 = b_1 u = u\n{three}"),
     )
-    .refused(Decline::Identity);
-    case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).refused(Decline::Identity);
+    .declines(End::InitError, (0, 1, 1), Decline::Identity);
+    case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).declines(
+        End::InitError,
+        (0, 1, 1),
+        Decline::Identity,
+    );
     case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).refused(Decline::Identity);
     for (name, answer, values) in [
         (
@@ -898,9 +898,9 @@ TypeOK == q \in Seq(Seq({F}))",
     .declines(End::InitError, (0, 1, 1), Decline::Identity);
 }
 
-/// A temporal PROPERTY is no compiled check yet, so the interpreter gives the answer
+/// Every kind of PROPERTY compiles into the module's liveness tables, beside the safety search
 #[test]
-fn temporal_properties_are_the_interpreters() {
+fn properties_compile_beside_the_search() {
     case(
         "Liveness",
         r"VARIABLE x
@@ -910,11 +910,7 @@ Progress == []<>x
 Changes == [][x' # x]_x",
         "PROPERTY Progress Changes",
     )
-    .declines(
-        End::LivenessViolated("Progress".into()),
-        (2, 3, 2),
-        Decline::Uncompiled(CheckKind::Action, "Changes".into()),
-    );
+    .compiles(End::LivenessViolated("Progress".into()), (2, 3, 2));
     case(
         "ViewLiveness",
         r"VARIABLE x
@@ -926,11 +922,7 @@ Progress == []<>x
 OK == ~x",
         "VIEW Key\nPROPERTY Starts Progress\nINVARIANT OK",
     )
-    .declines(
-        violated("OK"),
-        (2, 2, 2),
-        Decline::Uncompiled(CheckKind::Init, "Starts".into()),
-    );
+    .compiles(violated("OK"), (2, 2, 2));
     // a call of a state predicate is checked on the initial states, by the operator's name
     case(
         "PropertyCall",
@@ -942,11 +934,7 @@ Drop(a, b) == a
 Property == Drop(x = 1, x' = 0)",
         "PROPERTY Property",
     )
-    .declines(
-        End::PropertyViolated("Drop".into()),
-        (1, 1, 1),
-        Decline::Uncompiled(CheckKind::Init, "Drop".into()),
-    );
+    .compiles(End::PropertyViolated("Drop".into()), (1, 1, 1));
     case(
         "ActionProperty",
         r"VARIABLE x
@@ -955,71 +943,35 @@ Next == x' = ~x
 Changes == [][x' # x]_x",
         "PROPERTY Changes",
     )
-    .declines(
-        End::Pass,
-        (2, 3, 2),
-        Decline::Uncompiled(CheckKind::Action, "Changes".into()),
-    );
+    .compiles(End::Pass, (2, 3, 2));
     for (cfg, answer) in [
         (
             "LiveCounterUnfair",
-            Answer::Declines(
-                End::LivenessViolated("ReachesN".into()),
-                (4, 5, 4),
-                Decline::Uncompiled(CheckKind::Temporal, "ReachesN".into()),
-            ),
+            Answer::Compiles(End::LivenessViolated("ReachesN".into()), (4, 5, 4)),
         ),
-        (
-            "LiveCounter",
-            Answer::Declines(
-                End::Pass,
-                (4, 5, 4),
-                Decline::Uncompiled(CheckKind::Action, "Steps".into()),
-            ),
-        ),
+        ("LiveCounter", Answer::Compiles(End::Pass, (4, 5, 4))),
     ] {
         Case::regress("LiveCounter", cfg).gives(answer);
     }
     let cases = [
+        ("InternLive", Answer::Compiles(End::Pass, (4, 5, 4))),
         (
-            "InternLive",
-            Answer::Declines(
-                End::Pass,
-                (4, 5, 4),
-                Decline::Uncompiled(CheckKind::Action, "Steps".into()),
-            ),
-        ),
-        (
+            // `Next` reads the level, which the compiled search does not keep
             "LiveInitPropOrder",
             Answer::Declines(
                 End::PropertyViolated("First".into()),
                 (1, 1, 1),
-                Decline::Uncompiled(CheckKind::Init, "First".into()),
+                Decline::Effect,
             ),
         ),
         (
             "LiveSquareOrder",
-            Answer::Declines(
-                End::LivenessError,
-                (2, 2, 2),
-                Decline::Uncompiled(CheckKind::Temporal, "Square".into()),
-            ),
+            Answer::Compiles(End::LivenessError, (2, 2, 2)),
         ),
-        (
-            "LiveStepEvalArena",
-            Answer::Declines(
-                End::Pass,
-                (3, 3, 3),
-                Decline::Uncompiled(CheckKind::Temporal, "Reach".into()),
-            ),
-        ),
+        ("LiveStepEvalArena", Answer::Compiles(End::Pass, (3, 3, 3))),
         (
             "LiveInitPruneDiv",
-            Answer::Declines(
-                End::InitTemporalError,
-                (1, 2, 1),
-                Decline::Uncompiled(CheckKind::Temporal, "P".into()),
-            ),
+            Answer::Compiles(End::InitTemporalError, (1, 2, 1)),
         ),
     ];
     each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
@@ -1304,10 +1256,7 @@ fn regression_specs() {
             "RecTailLoop",
             Answer::Declines(End::Pass, (1296, 4321, 5), Decline::Recursion),
         ),
-        (
-            "AngleWitness",
-            Answer::Declines(End::Pass, (2, 4, 1), Decline::Feature),
-        ),
+        ("AngleWitness", Answer::Compiles(End::Pass, (2, 4, 1))),
         (
             "SeqTailWord",
             Answer::Declines(End::Pass, (7, 22, 4), Decline::Resource),
@@ -1350,13 +1299,10 @@ fn regression_specs() {
             "SpillAllPruned",
             Answer::Compiles(violated("Inv"), (0, 1, 0)),
         ),
-        (
-            "LazyConstDom",
-            Answer::Declines(End::Pass, (2, 3, 2), Decline::Feature),
-        ),
+        ("LazyConstDom", Answer::Compiles(End::Pass, (2, 3, 2))),
         (
             "LazyMemoCheck",
-            Answer::Declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature),
+            Answer::Compiles(invariant_error("Inv"), (1, 1, 1)),
         ),
         (
             "GuardedEnumCounter",

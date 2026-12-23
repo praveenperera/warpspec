@@ -1,7 +1,7 @@
 //! Partial-evaluation specializer from `CompilerInput` to the region-based [`CoreProgram`]
 //!
 //! The specializer walks the resolved program once per part of the check (Init, Next, each
-//! invariant, the VIEW) over values that are either known at compile time
+//! invariant, the VIEW, each atom the PROPERTIES read) over values that are either known at compile time
 //! ([`CoreVal::Static`], computed by `warpspec_value::canon::ops`, the one implementation of
 //! TLC's value operations) or only at run time ([`CoreVal::Dynamic`], a temporary). It writes
 //! regions through [`CoreBuilder`]:
@@ -37,17 +37,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
+use warpspec_sema::evaluation::AfterAssigned;
 use warpspec_sema::hir::{Expr, ExprId, VarId};
-use warpspec_sema::startup::{CompilerInput, StartupRegister};
+use warpspec_sema::startup::{
+    ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
+};
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{
     AdmissionError, CanonValue, Decline, Node, OpError, Read, Reader, Tree, model_type,
 };
 
-use super::analysis::{self, Applications, Capture, Cover, SearchPlan, SetFacts};
+use super::analysis::{self, Applications, Capture, Cover, Scoped, SearchPlan, SetFacts};
 use super::core_ir::{
-    Action, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End, Invariant, Judge, Slot,
-    Stmt, needs_runtime,
+    Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End,
+    Invariant, Judge, LiveProgram, Slot, StateAtom, StateValue, StepAtom, Stmt, needs_runtime,
 };
 use super::schema::Layout;
 use super::types::{Analysis, CoreVal, DeclineReason, EffectGrant, FaultSiteId, LayoutPlan, Sort};
@@ -142,6 +145,7 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
     } else {
         s.view()?
     };
+    let live = s.live(search)?;
     let init_reads = s.init_reads;
     let program = s.b.finish(CoreParts {
         vars,
@@ -149,6 +153,7 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
         next,
         invariants,
         view,
+        live,
     });
     // a run replays Init's effects, and recovering a trace replays them again from the
     // registers startup left, which an Init that reads one would see differently
@@ -295,6 +300,13 @@ pub(crate) enum Mode {
     Step,
     /// `e'` inside an action: an unprimed variable is the successor's
     Primed,
+    /// An atom over one state the search keeps, or an initial one
+    Atom,
+    /// An atom over a step between two stored states: an unprimed variable is the first's, a
+    /// primed one the second's
+    Edge,
+    /// `e'` inside an atom over a step: an unprimed variable is the second state's
+    Post,
 }
 
 /// The successor a path is building: the value it gave each variable it assigned
@@ -342,6 +354,25 @@ impl Raising {
     }
 }
 
+impl St {
+    /// Where `e'` is evaluated from here
+    fn successor(&self) -> R<St> {
+        let mode = match self.mode {
+            Mode::Next | Mode::Step => Mode::Primed,
+            Mode::Edge => Mode::Post,
+            Mode::Primed | Mode::Post => return unsupported("a doubly primed expression"),
+            Mode::Candidate => return unsupported("a primed expression in a CONSTRAINT"),
+            Mode::Init | Mode::State | Mode::Atom => {
+                return unsupported("a primed expression outside an action");
+            }
+        };
+        Ok(St {
+            mode,
+            primed: self.primed.clone(),
+        })
+    }
+}
+
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
 pub(crate) struct Spec<'a> {
@@ -362,6 +393,13 @@ pub(crate) struct Spec<'a> {
     raising: Raising,
     /// The phase of the effects written now
     phase: EffectPhase,
+    /// How the walk of an action takes the conjuncts after the last assignment
+    after_assigned: AfterAssigned,
+    /// Whether the walk searches for a witness of an ENABLED
+    searching: bool,
+    /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
+    /// names a variable A left unassigned with an error of its own
+    changing: bool,
     /// How many run-time loops enclose the current point, inside which an effect has no
     /// number
     loops: u32,
@@ -403,6 +441,9 @@ impl<'a> Spec<'a> {
             stage: FaultStage::Next,
             raising: Raising::Own,
             phase: EffectPhase::Init,
+            after_assigned: input.config.after_assigned,
+            searching: false,
+            changing: false,
             loops: 0,
             depth: 0,
             typed_models: input
@@ -489,12 +530,10 @@ impl<'a> Spec<'a> {
         let mut out = Vec::with_capacity(search.invariants.len());
         for (index, check) in search.invariants.iter().enumerate() {
             let c = check.root;
-            let st = St {
-                mode: Mode::State,
-                primed: vec![None; self.vars()],
-            };
             let env = environment(&check.frames);
-            let body = self.block(|s| s.truth(c.expr, &env, &st, "an invariant"))?;
+            let body = self.atom(Mode::State, |s, st| {
+                s.truth(c.expr, &env, st, "an invariant")
+            })?;
             out.push(Invariant {
                 index,
                 name: c.source.name.clone(),
@@ -505,6 +544,146 @@ impl<'a> Spec<'a> {
             });
         }
         Ok(out)
+    }
+
+    /// The atoms the PROPERTIES read, in startup's numbering: the temporal checks' own, then
+    /// one per initial-state PROPERTY among the state atoms and one per `[][A]_v` PROPERTY
+    /// among the step atoms
+    fn live(&mut self, search: &SearchPlan<'a>) -> Result<Option<LiveProgram>, DeclineReason> {
+        if !analysis::has_properties(self.input) {
+            return Ok(None);
+        }
+        self.phase = EffectPhase::State;
+        let mut state = Vec::new();
+        for atom in &search.state_atoms {
+            state.push(StateAtom {
+                name: atom.root.label.to_owned(),
+                value: StateValue::Eval(self.test(atom, Mode::Atom)?),
+            });
+        }
+        let compounds =
+            analysis::temporal_plan(self.input).map_or(&[][..], |p| &p.schedule.compounds);
+        state.extend(compounds.iter().enumerate().map(|(i, c)| StateAtom {
+            name: format!("tableau node predicate {i}"),
+            value: StateValue::Compound(*c),
+        }));
+        let first_init = state.len();
+        for check in &search.init_properties {
+            state.push(StateAtom {
+                name: check.root.source.name.clone(),
+                value: StateValue::Eval(self.property(check, Mode::Atom)?),
+            });
+        }
+        let mut step = Vec::new();
+        for atom in &search.step_atoms {
+            step.push(StepAtom {
+                name: atom.root.label.to_owned(),
+                eval: self.test(atom, Mode::Edge)?,
+                guard: match atom.root.test {
+                    TemporalTest::Angle { enabled, .. } => enabled,
+                    TemporalTest::Pred(_)
+                    | TemporalTest::Enabled { .. }
+                    | TemporalTest::Square { .. }
+                    | TemporalTest::Implied { .. } => None,
+                },
+            });
+        }
+        let first_action = step.len();
+        for check in &search.action_properties {
+            step.push(StepAtom {
+                name: check.root.source.name.clone(),
+                eval: self.property(check, Mode::Edge)?,
+                guard: None,
+            });
+        }
+        Ok(Some(LiveProgram {
+            state,
+            step,
+            first_init,
+            first_action,
+        }))
+    }
+
+    /// One PROPERTY conjunct TLC checks on each initial state or generated step
+    fn property(
+        &mut self,
+        check: &Scoped<'a, ActiveCheck<'a>>,
+        mode: Mode,
+    ) -> Result<AtomEval, DeclineReason> {
+        let e = check.root.expr;
+        let env = environment(&check.frames);
+        Ok(AtomEval {
+            source: AtomSource::Property(e.id()),
+            body: self.atom(mode, |s, st| s.truth(e, &env, st, "a property"))?,
+        })
+    }
+
+    /// One atom of the temporal checks, its parts in the order TLC evaluates them: `<<A>>_v`
+    /// compares v first, so a step that leaves it unchanged never evaluates A, while `[A]_v`
+    /// compares it only where A is false
+    fn test(
+        &mut self,
+        atom: &Scoped<'a, TemporalAtom<'a>>,
+        mode: Mode,
+    ) -> Result<AtomEval, DeclineReason> {
+        let env = environment(&atom.frames);
+        let (source, body) = match atom.root.test {
+            TemporalTest::Pred(p) => (
+                TemporalTest::Pred(p.id()),
+                self.atom(mode, |s, st| s.truth(p, &env, st, "a state predicate"))?,
+            ),
+            TemporalTest::Enabled { act, sub } => (
+                TemporalTest::Enabled {
+                    act: act.id(),
+                    sub: sub.id(),
+                },
+                self.atom(mode, |s, _| s.enabled(act, Some(sub), &env))?,
+            ),
+            TemporalTest::Angle { act, sub, enabled } => (
+                TemporalTest::Angle {
+                    act: act.id(),
+                    sub: sub.id(),
+                    enabled,
+                },
+                self.atom(mode, |s, st| {
+                    let same = s.unchanged_value(sub, &env, st)?;
+                    let changed = s.not(same);
+                    s.short(true, changed, |s| s.truth(act, &env, st, "an action"))
+                })?,
+            ),
+            TemporalTest::Square { act, sub } => (
+                TemporalTest::Square {
+                    act: act.id(),
+                    sub: sub.id(),
+                },
+                self.atom(mode, |s, st| s.square(act, sub, &env, st))?,
+            ),
+            TemporalTest::Implied { act, sub } => (
+                TemporalTest::Implied {
+                    act: act.id(),
+                    sub: sub.id(),
+                },
+                self.atom(mode, |s, st| s.square(act, sub, &env, st))?,
+            ),
+        };
+        Ok(AtomEval {
+            source: AtomSource::Test(source),
+            body,
+        })
+    }
+
+    /// The block of an invariant or atom `f` evaluates in `mode`. One the analysis evaluated
+    /// on no state, as a step whose guard holds nowhere, stops a run that would evaluate it
+    fn atom(
+        &mut self,
+        mode: Mode,
+        f: impl FnOnce(&mut Self, &St) -> R<CoreVal>,
+    ) -> Result<Block, DeclineReason> {
+        let st = St {
+            mode,
+            primed: vec![None; self.vars()],
+        };
+        self.block(|s| f(s, &st))
     }
 
     fn view(&mut self) -> Result<Option<Block>, DeclineReason> {

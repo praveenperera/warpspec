@@ -24,13 +24,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_lir::budget::NodeBudget;
-use warpspec_sema::evaluation::{Constructor, Entry, FunctionTarget, JavaOperator};
+use warpspec_sema::evaluation::{AfterAssigned, Constructor, Entry, FunctionTarget, JavaOperator};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
 };
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::plan::ResolvedProgram;
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{CompilerInput, TemporalTest};
 use warpspec_value::canon::{CanonValue, Node, Sorts, Store, ops};
 
 use super::callgraph::kept;
@@ -43,8 +43,9 @@ use super::transfer::{
     Tested, Update, Uses, gap, identity, proven, too_large,
 };
 use super::{
-    Application, Applications, Cover, FoldMethod, FoldProof, FoldWalk, MemberShape, OperatorCall,
-    OperatorSource, Selection, ShapeFrames, UnionOrder, application, member_shape, saved,
+    Application, Applications, ConstructorScope, Cover, FoldMethod, FoldProof, FoldWalk,
+    MemberShape, OperatorCall, OperatorSource, Selection, ShapeFrames, UnionOrder, application,
+    member_shape, saved,
 };
 use crate::pipeline::types::EffectSummary;
 
@@ -141,7 +142,10 @@ enum Reads {
 /// What TLC's constant processing makes of a definition
 #[derive(Clone, Copy)]
 enum ConstantEnd {
-    Value,
+    /// A value, which `built` says is sure to be no function TLC still keeps unbuilt
+    Value {
+        built: bool,
+    },
     Error,
 }
 
@@ -197,6 +201,8 @@ pub(crate) struct Rules<'p> {
     constructors: Constructors,
     kept_reads: KeptReads,
     reads: Reads,
+    /// How the walk takes the conjuncts after the last assignment
+    after_assigned: AfterAssigned,
     depth: usize,
     steps: u64,
     expansion: NodeBudget,
@@ -204,6 +210,8 @@ pub(crate) struct Rules<'p> {
     kept_facts: HashMap<OpId, SetFacts>,
     /// How TLC's constant processing ends on each definition used as a function target
     constant_ends: HashMap<OpId, ConstantEnd>,
+    /// Whether startup is sure to build the function each definition asked for names
+    startup_built: HashMap<OpId, bool>,
     /// The integers a comparison held against one known only by its bounds
     pub(super) limits: Limits,
 }
@@ -245,11 +253,13 @@ impl<'p> Rules<'p> {
             constructors: Constructors::default(),
             kept_reads: KeptReads::default(),
             reads: Reads::Value,
+            after_assigned: input.config.after_assigned,
             depth: 0,
             steps: 0,
             expansion: NodeBudget::default(),
             kept_facts: HashMap::new(),
             constant_ends: HashMap::new(),
+            startup_built: HashMap::new(),
             limits: Limits::default(),
         }
     }
@@ -368,7 +378,7 @@ impl<'p> Rules<'p> {
                 target,
                 binds,
                 body,
-            }) = constructor(f, &cx.env)
+            }) = constructor(self.input, f, entry, &cx.env)
         {
             let ([bind], [key]) = (binds, args) else {
                 return gap(at, "a constructor without one key");
@@ -376,7 +386,15 @@ impl<'p> Rules<'p> {
             if bind.tuple || bind.n != 1 {
                 return gap(at, "a constructor without one scalar bound");
             }
-            if scope.is_some() {
+            let scope = match (scope, &f.kind) {
+                (ConstructorScope::Module, ExprKind::Call(id, _))
+                    if self.built_at_startup(at, *id) =>
+                {
+                    ConstructorScope::Startup
+                }
+                (scope, _) => scope,
+            };
+            if matches!(scope, ConstructorScope::Let(_)) {
                 self.kept_reads.lazily.insert(target.id());
             }
             Application::Selected(Selection::Constructor {
@@ -841,7 +859,7 @@ impl<'p> Rules<'p> {
         self.tick(e)?;
         let guards = cx.guards();
         let (cx, before) = cx.split();
-        let entry = cx.entry(self.input.config.after_assigned);
+        let entry = cx.entry(self.after_assigned);
         let f = match self.plan(e, entry, &cx)? {
             Step::Applied(f) => f
                 .bind(|v, c| Ok(self.kit.as_bool(e, &v, c)))?
@@ -1129,6 +1147,17 @@ impl<'p> Rules<'p> {
             Application::Kept(v) => {
                 let facts = self.kept(e, v);
                 return self.materialized(e, self.kit.startup(v, facts, cx));
+            }
+            Application::Selected(
+                selection @ Selection::Constructor {
+                    scope: ConstructorScope::Startup,
+                    ..
+                },
+            ) if self.control == Control::Domain => {
+                let values = self.controlled(Control::KeepLazy, |this| {
+                    this.selected(e, selection, cx, Self::eval)
+                })?;
+                return self.materialized(e, values);
             }
             Application::Selected(selection) => return self.selected(e, selection, cx, Self::eval),
             Application::LazyOperator(OperatorCall::Global(id, args)) => {
@@ -1508,10 +1537,90 @@ impl<'p> Rules<'p> {
                     false => self.same_value(e, v, c),
                 })
             }
-            ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
-            | ExprKind::Enabled(_)
-            | ExprKind::Temporal(..) => gap(e, "a temporal or ENABLED form in a value"),
+            ExprKind::AngleAct(a, v) => {
+                let fa = self.truth(a, cx)?;
+                fa.bind(|t, c| match t.holds() {
+                    true => {
+                        let same = self.same_value(e, v, c)?;
+                        self.negate(same, e)
+                    }
+                    false => Ok(self.kit.bool_lit(false, c)),
+                })
+            }
+            // a predicate over one state, where TLC searches from the state it reads. Inside
+            // an action, a prime or Init the search would read a state still being built
+            ExprKind::Enabled(a) if cx.target() == Target::Neither && cx.fixed() => {
+                self.enabled(a, None, cx)
+            }
+            ExprKind::Compose(..) | ExprKind::Enabled(_) | ExprKind::Temporal(..) => {
+                gap(e, "a temporal or ENABLED form in a value")
+            }
+        }
+    }
+
+    /// Whether `ENABLED act` holds on the path's state, or `ENABLED <<act>>_sub`, as
+    /// `Tool.enabled` searches it: the walk of an action that keeps enumerating after the last
+    /// assignment, a path that ends being a witness however many variables it assigned
+    pub fn enabled(
+        &mut self,
+        act: &'p Expr,
+        sub: Option<&'p Expr>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
+        let search = cx.searching();
+        let found = self.cleared(|this| {
+            this.reading(Reads::Successor(act.id()), |this| {
+                let f = this.act(act, search)?;
+                match sub {
+                    Some(v) => f.bind(|(), c| this.changed(v, c)),
+                    None => Ok(f),
+                }
+            })
+        });
+        self.after_assigned = after;
+        Ok(self.kit.witnessed(found?, &cx))
+    }
+
+    /// The part of `<<A>>_v` that runs after A: the path goes on where `v` has another value
+    /// in the successor as far as the path assigned it
+    fn changed(&mut self, v: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, ()>> {
+        let same = self.same_value(v, v, cx)?;
+        same.bind(|s, c| {
+            self.kit
+                .as_bool(v, &s, c)
+                .bind(|s, c| Ok(self.kit.guard(s.negated(), c)))
+        })
+    }
+
+    /// The Boolean the liveness atom `test` takes, on one state or on a step, in the order
+    /// TLC evaluates its parts: `<<A>>_v` compares v first, so a step that leaves it unchanged
+    /// never evaluates A, while `[A]_v` compares it only where A is false
+    pub fn atom(&mut self, test: TemporalTest<&'p Expr>, cx: Cx<'p>) -> R<Flow<'p, BooleanResult>> {
+        match test {
+            TemporalTest::Pred(p) => self.predicate(p, cx),
+            TemporalTest::Enabled { act, sub } => {
+                let f = self.enabled(act, Some(sub), cx)?;
+                f.bind(|v, c| Ok(self.kit.as_bool(act, &v, c)))
+            }
+            TemporalTest::Angle { act, sub, .. } => {
+                let same = self.same_value(sub, sub, cx)?;
+                let same = same.bind(|v, c| Ok(self.kit.as_bool(sub, &v, c)))?;
+                same.bind(|same, c| match same.holds() {
+                    true => Ok(self.kit.pass(c).map(|()| same.negated())),
+                    false => self.truth(act, c),
+                })
+            }
+            TemporalTest::Square { act, sub } | TemporalTest::Implied { act, sub } => {
+                let taken = self.truth(act, cx)?;
+                taken.bind(|t, c| match t.holds() {
+                    true => Ok(self.kit.pass(c).map(|()| t)),
+                    false => {
+                        let same = self.same_value(sub, sub, c)?;
+                        same.bind(|v, c| Ok(self.kit.as_bool(sub, &v, c)))
+                    }
+                })
+            }
         }
     }
 
@@ -1677,12 +1786,31 @@ impl<'p> Rules<'p> {
     /// and evaluates it on each use
     fn computed_constant(&mut self, at: &'p Expr, id: OpId, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match self.constant_ends(at, id)? {
-            ConstantEnd::Value => {
+            ConstantEnd::Value { .. } => {
                 let values = self.cleared(|this| this.call(at, id, &[], cx))?;
                 self.materialized(at, values)
             }
             ConstantEnd::Error => self.call(at, id, &[], cx),
         }
+    }
+
+    /// Whether TLC's constant processing is sure to build the function the definition `id`
+    /// names, which evaluates every entry outside any target. One over a set TLC does not
+    /// reduce, such as a powerset, stays unbuilt, so a later use evaluates its entries. Where
+    /// the analysis cannot tell, TLC may not have built it
+    fn built_at_startup(&mut self, at: &'p Expr, id: OpId) -> bool {
+        if !self.program.ops[id].startup.keeps_value() {
+            return false;
+        }
+        if let Some(built) = self.startup_built.get(&id) {
+            return *built;
+        }
+        let built = matches!(
+            self.constant_ends(at, id),
+            Ok(ConstantEnd::Value { built: true })
+        );
+        self.startup_built.insert(id, built);
+        built
     }
 
     /// How TLC's constant processing ends on the definition `id`. TLC drops a computation
@@ -1702,7 +1830,9 @@ impl<'p> Rules<'p> {
         self.steps = trial.steps;
         let s = f.summary();
         let end = match (s.effects.any(), f.len(), s.may_fault) {
-            (false, 1, false) => ConstantEnd::Value,
+            (false, 1, false) => ConstantEnd::Value {
+                built: f.all_built(),
+            },
             // its one outcome is the error
             (false, 1, true) => ConstantEnd::Error,
             (true, _, _) | (false, _, _) => {
@@ -1724,6 +1854,13 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
         run: fn(&mut Self, &'p Expr, Cx<'p>) -> R<Flow<'p, T>>,
     ) -> R<Flow<'p, T>> {
+        let built = matches!(
+            plan,
+            Selection::Constructor {
+                scope: ConstructorScope::Startup,
+                ..
+            }
+        );
         let (domains, arg, body, base, root) = match plan {
             Selection::Constructor {
                 scope,
@@ -1733,13 +1870,14 @@ impl<'p> Rules<'p> {
                 body,
             } => {
                 let base = match scope {
-                    Some(slot) => {
+                    ConstructorScope::Module | ConstructorScope::Startup => Env::default(),
+                    ConstructorScope::Let(slot) => {
                         let Some((_, frame)) = cx.env.lookup(slot) else {
                             return gap(at, "a constructor outside its LET frame");
                         };
                         frame
                     }
-                    None => cx.env.clone(),
+                    ConstructorScope::Caller => cx.env.clone(),
                 };
                 self.enter_constructor(target)?;
                 let domains = self
@@ -1797,7 +1935,12 @@ impl<'p> Rules<'p> {
                             self.enter(at)?;
                             let caller = c.env.clone();
                             let env = base.push(vec![Binding::Val(a.clone(), fa)]);
-                            let f = run(self, body, c.with_env(env))?;
+                            let c = c.with_env(env);
+                            // startup built the entry outside any target
+                            let f = match built {
+                                true => self.cleared(|this| run(this, body, c))?,
+                                false => run(self, body, c)?,
+                            };
                             self.leave();
                             Ok(f.rescope(&caller))
                         })
@@ -2000,23 +2143,32 @@ impl<'p> Rules<'p> {
             }
         }
         let sets = self.bind_sets(binds, cx)?;
-        sets.bind(|sets, c| {
-            let mut f = self.kit.pass(c).map(|()| Vec::new());
-            for s in &sets {
-                f = f.bind(|ms: Vec<Rc<NormalizedMembers>>, c| {
-                    let members = match demand {
-                        Demand::Eager => self.kit.members(at, s, c)?,
-                        Demand::Lazy => self.kit.lazy_members(at, s, c)?,
-                    };
-                    Ok(members.map(|m| {
-                        let mut ms = ms.clone();
-                        ms.push(m);
-                        ms
-                    }))
-                })?;
-            }
-            Ok(f)
-        })
+        sets.bind(|sets, c| self.members_of(at, &sets, demand, c))
+    }
+
+    /// The members of each of `sets` in TLC's normalized order
+    fn members_of(
+        &self,
+        at: &'p Expr,
+        sets: &[Val],
+        demand: Demand,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Vec<Rc<NormalizedMembers>>>> {
+        let mut f = self.kit.pass(cx).map(|()| Vec::new());
+        for s in sets {
+            f = f.bind(|ms: Vec<Rc<NormalizedMembers>>, c| {
+                let members = match demand {
+                    Demand::Eager => self.kit.members(at, s, c)?,
+                    Demand::Lazy => self.kit.lazy_members(at, s, c)?,
+                };
+                Ok(members.map(|m| {
+                    let mut ms = ms.clone();
+                    ms.push(m);
+                    ms
+                }))
+            })?;
+        }
+        Ok(f)
     }
 
     /// The frames one choice of members binds, one frame a bound, each member held as its
@@ -2068,14 +2220,52 @@ impl<'p> Rules<'p> {
         body: &'p Expr,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
-        doms.bind(|ms, c| {
-            let mut bodies = Vec::new();
-            for combo in combos(at, &ms)? {
-                let envs = self.frames(at, binds, &combo, c.clone())?;
-                bodies.push(envs.bind(|env, c| self.truth(body, c.with_env(env)))?);
+        for b in binds {
+            if b.tuple {
+                tuple_proven(b)?;
             }
-            Ok(self.kit.quantify(at, forall, bodies, c))
+        }
+        let sets = self.bind_sets(binds, cx)?;
+        sets.bind(|sets, c| {
+            if let Some(spreads) = spreads(binds, &sets) {
+                return self.quant_spread(at, forall, (binds, spreads), body, c);
+            }
+            let doms = self.members_of(at, &sets, Demand::Eager, c)?;
+            doms.bind(|ms, c| {
+                let mut bodies = Vec::new();
+                for combo in combos(at, &ms)? {
+                    let envs = self.frames(at, binds, &combo, c.clone())?;
+                    bodies.push(envs.bind(|env, c| self.truth(body, c.with_env(env)))?);
+                }
+                Ok(self.kit.quantify(at, forall, bodies, c))
+            })
+        })
+    }
+
+    /// A quantifier over sets of integers one of which is known only by its bounds. The body
+    /// is evaluated once with every member of each set at a time, so what it may give for some
+    /// member it gives here, and where every set may be empty so is the answer without one
+    fn quant_spread(
+        &mut self,
+        at: &'p Expr,
+        forall: bool,
+        (binds, spreads): (&'p [Bind], Vec<Spread>),
+        body: &'p Expr,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let without = self.kit.quantify(at, forall, Vec::new(), cx.clone());
+        let Some(members) = (spreads.iter().map(|s| s.members)).collect::<Option<Vec<_>>>() else {
+            return Ok(without);
+        };
+        let mut env = cx.env.clone();
+        for (set, members) in self.bound_facts(binds).into_iter().zip(members) {
+            env = env.push(vec![Binding::Val(self.kit.int_val(members), set.taken())]);
+        }
+        let truth = self.truth(body, cx.clone().with_env(env))?;
+        let some = self.kit.quantify(at, forall, vec![truth], cx);
+        Ok(match spreads.iter().any(|s| s.may_be_empty) {
+            true => some.union(without),
+            false => some,
         })
     }
 
@@ -3191,8 +3381,11 @@ impl<'p> Rules<'p> {
                 let step = self.act(a, cx.clone())?;
                 Ok(step.union(self.unchanged(e, v, cx)?))
             }
-            ExprKind::AngleAct(..)
-            | ExprKind::Compose(..)
+            ExprKind::AngleAct(a, v) => {
+                let step = self.act(a, cx)?;
+                step.bind(|(), c| self.changed(v, c))
+            }
+            ExprKind::Compose(..)
             | ExprKind::Enabled(_)
             | ExprKind::Temporal(..)
             | ExprKind::Fresh(_) => gap(e, "an action form the analysis does not follow"),
@@ -3954,6 +4147,56 @@ fn matches_lazy(v: &Val) -> bool {
     }
 }
 
+/// A set of integers by the bounds of its members
+struct Spread {
+    /// The least interval holding every member, none for the empty set
+    members: Option<Iv>,
+    may_be_empty: bool,
+}
+
+/// The sets of `binds` by their bounds, where one is an interval the analysis does not list
+/// and each of the others is one too or an exact set of integers
+fn spreads(binds: &[Bind], sets: &[Val]) -> Option<Vec<Spread>> {
+    if binds.iter().any(|b| b.tuple) || !sets.iter().any(|s| matches!(s, Val::Set { .. })) {
+        return None;
+    }
+    let spread = |set: &Val| match set {
+        Val::Set { card, elem } => match elem.as_deref() {
+            Some(Cover::Int(members)) => Some(Spread {
+                members: Some(*members),
+                may_be_empty: card.min() <= 0,
+            }),
+            None => Some(Spread {
+                members: None,
+                may_be_empty: true,
+            }),
+            Some(_) => None,
+        },
+        Val::Canon(c) => {
+            let Node::Set(xs) = c.node() else {
+                return None;
+            };
+            let ints = xs.iter().map(|x| match x.node() {
+                Node::Int(i) => Some(i64::from(i)),
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
+            });
+            let members = Iv::enclosing(ints.collect::<Option<Vec<_>>>()?.into_iter());
+            Some(Spread {
+                may_be_empty: members.is_none(),
+                members,
+            })
+        }
+        Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) | Val::Lazy(_) => None,
+    };
+    sets.iter().map(spread).collect()
+}
+
 /// Every choice of one member from each list, in the order TLC's enumerator gives them, none
 /// past [`MEMBER_LIMIT`]
 fn combos(at: &Expr, lists: &[Rc<NormalizedMembers>]) -> R<Vec<Vec<CanonValue>>> {
@@ -3968,7 +4211,7 @@ fn combos(at: &Expr, lists: &[Rc<NormalizedMembers>]) -> R<Vec<Vec<CanonValue>>>
 }
 
 struct ResolvedConstructor<'p> {
-    scope: Option<LocalSlot>,
+    scope: ConstructorScope,
     target: &'p Expr,
     binds: &'p [Bind],
     body: &'p Expr,
@@ -3976,11 +4219,38 @@ struct ResolvedConstructor<'p> {
 
 /// Resolve a constructor in its defining frame. The private application helper
 /// already had its domain checked at selection, so only its result remains
-fn constructor<'p>(f: &'p Expr, env: &Env<'p>) -> Option<ResolvedConstructor<'p>> {
+fn constructor<'p>(
+    input: &'p CompilerInput<'p>,
+    f: &'p Expr,
+    entry: Entry,
+    env: &Env<'p>,
+) -> Option<ResolvedConstructor<'p>> {
     if let ExprKind::FuncCons(binds, body) = &f.kind {
         return Some(ResolvedConstructor {
-            scope: None,
+            scope: ConstructorScope::Caller,
             target: f,
+            binds,
+            body,
+        });
+    }
+    // one entry of a function startup computed gives, and fails with, what computing that
+    // entry alone does, so a definition whose value it did not keep is entered the same way.
+    // An action walks the entry only where that computation failed, so it is no such read
+    if entry == Entry::Value
+        && let ExprKind::Call(id, args) = &f.kind
+        && args.is_empty()
+        && !kept(input, *id)
+    {
+        let op = &input.program.ops[*id];
+        let ExprKind::FuncCons(binds, body) = &op.body.kind else {
+            return None;
+        };
+        if op.rec_dom_owner.is_some() {
+            return None;
+        }
+        return Some(ResolvedConstructor {
+            scope: ConstructorScope::Module,
+            target: &op.body,
             binds,
             body,
         });
@@ -4007,7 +4277,7 @@ fn constructor<'p>(f: &'p Expr, env: &Env<'p>) -> Option<ResolvedConstructor<'p>
         result = app.body.function_result()?;
     }
     Some(ResolvedConstructor {
-        scope: Some(slot),
+        scope: ConstructorScope::Let(slot),
         target: &def.body,
         binds,
         body: result,

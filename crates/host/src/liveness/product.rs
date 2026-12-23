@@ -156,6 +156,11 @@ struct Product<'a> {
 }
 
 impl Product<'_> {
+    /// Node `v`'s graph state and tableau node
+    fn pair(&self, v: u32) -> Pair {
+        Pair { state: self.st[v as usize], tableau: u32::from(self.q[v as usize]) }
+    }
+
     fn len(&self) -> usize {
         self.st.len()
     }
@@ -425,10 +430,25 @@ fn check_view_edges(p: &Product, fair: &[(bool, u32, u32)]) -> Result<()> {
 /// Calls its argument on each node a pass starts from
 type Roots<'a> = dyn FnMut(&mut dyn FnMut(u32) -> Result<()>) -> Result<()> + 'a;
 
+/// One node of a product: a graph state and the tableau node paired with it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pair {
+    pub state: u32,
+    pub tableau: u32,
+}
+
 pub(super) struct Outcome {
     pub nodes: usize,
-    /// The graph states of a counterexample's stem and cycle
-    pub lasso: Option<(Vec<u32>, Vec<u32>)>,
+    /// The product nodes of a counterexample's stem and cycle
+    pub lasso: Option<(Vec<Pair>, Vec<Pair>)>,
+}
+
+impl Outcome {
+    /// The graph states of the counterexample's stem and cycle
+    pub fn states(self) -> Option<(Vec<u32>, Vec<u32>)> {
+        let states = |walk: Vec<Pair>| walk.into_iter().map(|p| p.state).collect();
+        self.lasso.map(|(stem, cycle)| (states(stem), states(cycle)))
+    }
 }
 
 /// The components' search: Pearce's index per node, its root bit, each node's label and the
@@ -723,7 +743,7 @@ pub(super) fn check_all(g: &Graph, checks: &[LiveCheck], fair: &[(bool, u32, u32
 }
 
 /// Searches one check's product for a fair accepting cycle; returns the lasso's stem and cycle
-/// as graph states when there is one;
+/// as product nodes when there is one;
 /// `graph_ram` is the bytes of the graph in memory, not in files
 pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_ram: u64, mem: &Mem) -> Result<Outcome> {
     let (property, nodes, accept) = *c;
@@ -821,12 +841,12 @@ fn search(p: &Product, rules: &Rules, inits: &[u32], order: Order, mem: &Mem) ->
     Ok(scc)
 }
 
-/// The graph states of the stem to `start`, from the initial pair the search recorded in
+/// The nodes of the stem to `start`, from the initial pair the search recorded in
 /// `parent` started at, `start` itself left to the cycle
-fn stem_to(p: &Product, parent: &[u32], start: u32) -> Vec<u32> {
+fn stem_to(p: &Product, parent: &[u32], start: u32) -> Vec<Pair> {
     let mut stem = path_back(parent, start);
     stem.pop();
-    stem.iter().map(|&v| p.st[v as usize]).collect()
+    stem.iter().map(|&v| p.pair(v)).collect()
 }
 
 /// Component `cl`'s nodes in order, each with its place among them set in `rindex`
@@ -917,12 +937,12 @@ fn path_back(parent: &[u32], mut v: u32) -> Vec<u32> {
     path
 }
 
-/// The graph states of a lasso through component `k` entered at `start`: the cycle from there
+/// The nodes of a lasso through component `k` entered at `start`: the cycle from there
 /// through a node of every acceptance set and a witness of every fairness constraint, its last
 /// state stepping back to its first. Each hop is a shortest one, and the last need is the one
 /// that makes the way out to it and back to `start` shortest, so a cycle with at most one need
 /// is a shortest such cycle through `start`
-fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<Vec<u32>> {
+fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<Vec<Pair>> {
     let mut cycle = rules.cycle(|step| {
         k.nodes.iter().any(|&v| {
             let mut taken = false;
@@ -953,7 +973,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
     }
     // the walk ends where it began, which the cycle's last step returns to
     walk.pop();
-    Ok(walk.iter().map(|&v| p.st[v as usize]).collect())
+    Ok(walk.iter().map(|&v| p.pair(v)).collect())
 }
 
 /// Behavior steps plus 1 from each node of component `k`, by its place, to `to`, through the
@@ -1148,7 +1168,7 @@ mod tests {
         let sb = [0u8; 3];
         let g_view = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let out = check(&g_view, &c, &[], 0, &mem).unwrap();
-        assert!(matches!(out.lasso, Some((ref stem, ref cycle)) if stem == &[0] && (cycle == &[1] || cycle == &[2])));
+        assert!(matches!(out.states(), Some((ref stem, ref cycle)) if stem == &[0] && (cycle == &[1] || cycle == &[2])));
 
         // 0 -> {0, 1}, 1 -> 1: upstream component {0} reaches sink {1}, so {1} is uniquely first
         let off_chain = [0u64, 2, 3];
@@ -1157,7 +1177,7 @@ mod tests {
         let sb_chain = [0u8; 2];
         let g_chain = Graph { off: &off_chain, dst: &dst_chain, eb: &eb_chain, ebw: 1, sb: &sb_chain, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let out = check(&g_chain, &c, &[], 0, &mem).unwrap();
-        assert_eq!(out.lasso, Some((vec![0], vec![1])));
+        assert_eq!(out.states(), Some((vec![0], vec![1])));
     }
 
     #[test]
@@ -1176,7 +1196,7 @@ mod tests {
         let sb = [0u8; 7];
         let g = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let out = check(&g, &c, &[], 0, &mem).unwrap();
-        assert_eq!(out.lasso, Some((vec![0, 1, 3], vec![4])));
+        assert_eq!(out.states(), Some((vec![0, 1, 3], vec![4])));
     }
 
     #[test]
@@ -1196,7 +1216,7 @@ mod tests {
         let g = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let fair = [(false, 1, 1), (false, 0, 0)];
         let out = check(&g, &c, &fair, 0, &mem).unwrap();
-        assert_eq!(out.lasso, Some((vec![], vec![0, 1, 0, 1])));
+        assert_eq!(out.states(), Some((vec![], vec![0, 1, 0, 1])));
 
         // parallel self-loops 0 -> 0 with distinct fairness bits likewise require one hop per edge
         let off_self = [0u64, 2];
@@ -1205,6 +1225,6 @@ mod tests {
         let sb_self = [0b11u8];
         let g_self = Graph { off: &off_self, dst: &dst_self, eb: &eb_self, ebw: 1, sb: &sb_self, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let out_self = check(&g_self, &c, &fair, 0, &mem).unwrap();
-        assert_eq!(out_self.lasso, Some((vec![], vec![0, 0])));
+        assert_eq!(out_self.states(), Some((vec![], vec![0, 0])));
     }
 }

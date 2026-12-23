@@ -44,10 +44,25 @@ pub enum Verdict {
         property: String,
         check: usize,
         lasso: Lasso,
+        /// The product cells the lasso walks, stuttering steps kept
+        walk: ProductWalk,
     },
     /// At this depth several steps or states fail differently, and which one TLC names
     /// depends on the order a one-worker search meets them, which the GPU does not keep.
     Unordered(String),
+}
+
+/// A fair accepting cycle of the product of the state graph with a check's tableau, and the
+/// path to it from an initial state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductWalk {
+    /// Each node's state words and tableau node, the stem followed by one turn of the cycle,
+    /// whose last node steps back to `close`.
+    pub nodes: Vec<(Vec<u64>, u32)>,
+    /// Where the cycle starts.
+    pub close: usize,
+    /// For each acceptance set of the check, a node of the cycle in it.
+    pub witnesses: Vec<usize>,
 }
 
 /// A finished liveness pass.
@@ -528,11 +543,12 @@ pub fn run<D: LiveDevice>(
                 let (lasso, nodes) = check(&mut state, c, chk)?;
                 launches.push(state.launches - before);
                 product_nodes = product_nodes.max(nodes);
-                if let Some(lasso) = lasso {
+                if let Some((lasso, walk)) = lasso {
                     found = Verdict::Temporal {
                         property: chk.property.clone(),
                         check: c,
                         lasso,
+                        walk,
                     };
                     break;
                 }
@@ -837,7 +853,7 @@ fn check<D: LiveDevice>(
     run: &mut State<D>,
     c: usize,
     chk: &Check,
-) -> Result<(Option<Lasso>, u64), LiveError> {
+) -> Result<(Option<(Lasso, ProductWalk)>, u64), LiveError> {
     run.dev.prepare_check(c, chk)?;
     let base = SweepArgs::default();
 
@@ -923,7 +939,7 @@ fn lasso<D: LiveDevice>(
     c: usize,
     chk: &Check,
     root: u32,
-) -> Result<Lasso, LiveError> {
+) -> Result<(Lasso, ProductWalk), LiveError> {
     let k = chk.nodes.len() as u32;
     let n_acc = chk.accept.len() as u32;
     let base = SweepArgs::default();
@@ -991,12 +1007,43 @@ fn lasso<D: LiveDevice>(
             "the {label} liveness pass found an invalid lasso: {e}"
         )));
     }
+    let walk = product_walk(run, chk, &stem, &cycle)?;
     let state = |v: &u32| v / k;
     let (stem, cycle): (Vec<u32>, Vec<u32>) = (
         stem.iter().map(state).collect(),
         cycle.iter().map(state).collect(),
     );
-    states(run, &stem, &cycle)
+    Ok((states(run, &stem, &cycle)?, walk))
+}
+
+/// The walk of a validated lasso, whose `stem` ends at the first cell of `cycle`, which ends
+/// at its own first cell
+fn product_walk<D: LiveDevice>(
+    run: &State<D>,
+    chk: &Check,
+    stem: &[u32],
+    cycle: &[u32],
+) -> Result<ProductWalk, LiveError> {
+    let k = chk.nodes.len() as u32;
+    let close = stem.len() - 1;
+    let ring = &cycle[..cycle.len() - 1];
+    let nodes = stem[..close]
+        .iter()
+        .chain(ring)
+        .map(|&v| Ok((run.dev.read_state_words(v / k, run.meta.words)?, v % k)))
+        .collect::<Result<_, LiveError>>()?;
+    let witnesses = chk
+        .accept
+        .iter()
+        .map(|set| ring.iter().position(|&v| set.contains(&(v % k))))
+        .map(|at| at.map(|i| close + i))
+        .collect::<Option<_>>()
+        .ok_or_else(|| checker("the cycle misses an acceptance set"))?;
+    Ok(ProductWalk {
+        nodes,
+        close,
+        witnesses,
+    })
 }
 
 fn states<D: LiveDevice>(run: &State<D>, stem: &[u32], cycle: &[u32]) -> Result<Lasso, LiveError> {

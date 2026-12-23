@@ -190,11 +190,6 @@ fn a_view_stem_with_an_unreplayable_alternate_is_refused() {
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for mode in [&[][..], &["--no-trace"]] {
             let (code, v) = check("ViewStemReplay", "ViewStemReplay", backend, mode);
-            if matches!(backend, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-                continue;
-            }
             assert_eq!(code, Some(13), "{v}");
             assert_eq!(counts(&v), (5, 7, 4), "{v}");
             assert_eq!(v["violation"]["property"], "P", "{v}");
@@ -270,11 +265,6 @@ fn a_sibling_component_with_a_replay_trap_is_refused() {
         for backend in BACKENDS {
             for mode in [&[][..], &["--tlc-ints"], &["--no-trace"]] {
                 let (code, v) = check(spec, spec, backend, mode);
-                if matches!(backend, "jit" | "rustc") {
-                    assert_eq!(code, Some(1), "{spec}: {v}");
-                    assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
-                    continue;
-                }
                 assert_eq!(code, Some(13), "{spec}: {v}");
                 assert_eq!(counts(&v), expected, "{spec}: {v}");
                 assert_eq!(v["violation"]["property"], "P", "{spec}: {v}");

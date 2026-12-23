@@ -8,10 +8,9 @@ mod pipeline;
 use pipeline::{CompileError, Fixture};
 use warpspec_gen::pipeline::lower::LowerError;
 use warpspec_gen::pipeline::{
-    CheckKind, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant,
-    ProbePlatform,
+    CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant, ProbePlatform,
 };
-use warpspec_lir::meta::{InitEmission, Pruned, check_model_checks};
+use warpspec_lir::meta::{ChecksRefusal, InitEmission, Pruned, check_model_checks};
 use warpspec_lir::{Dialect, RunnableGpu};
 
 const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
@@ -213,13 +212,15 @@ fn a_gpu_target_refuses_what_it_cannot_run_rather_than_dropping_it() {
             if why == "a GPU target performs no print, register or random effect"),
         "{d:?}"
     );
-    // a liveness property TLC checks, which the compiled search does not make
-    let d = declined("Cut", CUT, "INIT Init\nNEXT Next\nPROPERTY Live\n", GPU);
-    assert!(
-        matches!(&d, DeclineReason::UncompiledCheck { kind: CheckKind::Temporal, name }
-            if name == "Live"),
-        "{d:?}"
+    // a liveness property beside an invariant TLC checks on the states the CONSTRAINT prunes,
+    // which the liveness pass keeps no graph of
+    let live = |constraint| format!("INIT Init\nNEXT Next\nPROPERTY P Live\n{constraint}");
+    let d = declined("Cut", CUT, &live("CONSTRAINT Keep\n"), GPU);
+    assert_eq!(
+        d,
+        DeclineReason::DeviceLiveness(ChecksRefusal::PrunedLiveness)
     );
+    assert!(package("Cut", CUT, &live(""), GPU).checks_liveness());
     // a value with no packed shape needs the CPU's interned arena
     let mixed = COUNTER
         .replace("n' = n + 1", "n' = IF n = 0 THEN \"a\" ELSE 1")

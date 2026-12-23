@@ -70,6 +70,8 @@ pub(crate) struct Output {
     json: bool,
     pub(crate) dfid: Option<Dfid>,
     pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
+    /// What the compiled search's liveness pass used
+    pub(crate) liveness: Option<warpspec_abi::wire::LivenessStats>,
     pub(crate) hint: Option<&'static str>,
     /// The state dump the search writes beside its destination
     state_dump: Option<Staged>,
@@ -206,6 +208,7 @@ impl Output {
             json,
             dfid: None,
             index: None,
+            liveness: None,
             hint: None,
             state_dump: None,
             limit: None,
@@ -280,6 +283,9 @@ impl Output {
             out["checkpoint"] = json!(self.checkpoint);
             if let Some(index) = self.index {
                 out["runner"] = json!({"index":index});
+            }
+            if let Some(liveness) = &self.liveness {
+                out["runner"]["extra"] = json!({"liveness":liveness});
             }
         }
         if let Some(mode) = self.usage_mode {

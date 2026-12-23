@@ -2062,7 +2062,10 @@ pub(super) enum Expected {
     InitialInvariant,
     LaterInvariant,
     InitialProperty,
+    /// The run stutters at x = 0
     Stutter,
+    /// The run steps to x = 1 and stutters there
+    LateStutter,
     Config,
     TemporalError,
     WitnessError,
@@ -2074,7 +2077,7 @@ pub(super) fn check_temporal_case(prop: &str, fair: &str, expected: Expected) {
         Pass => (0, "ok", ""),
         InitialInvariant => (12, "violation", "x = 1"),
         LaterInvariant => (12, "violation", "x < 2"),
-        InitialProperty | Stutter => (13, "violation", ""),
+        InitialProperty | Stutter | LateStutter => (13, "violation", ""),
         Config => (151, "stopped", ""),
         TemporalError | WitnessError => (255, "error", ""),
     };
@@ -2137,6 +2140,17 @@ Prop == {prop}
                 assert_eq!(lasso["cycle"].as_array().map(Vec::len), Some(1), "{at}");
                 assert_eq!(lasso["cycle"][0]["vars"]["x"], 0, "{at}");
                 assert_eq!(lasso["back_to"]["state"], 1, "{at}");
+            }
+            LateStutter => {
+                assert_eq!(counts(&v), (3, 3, 3), "{at}");
+                assert_eq!(v["violation"]["property"], "Prop", "{at}");
+                let lasso = &v["lasso_trace"];
+                let xs = ["stem", "cycle"].map(|part| {
+                    let states = lasso[part].as_array().into_iter().flatten();
+                    states.map(|s| s["vars"]["x"].clone()).collect::<Vec<_>>()
+                });
+                assert_eq!(xs, [[json!(0)], [json!(1)]], "{at}");
+                assert_eq!(lasso["back_to"]["state"], 2, "{at}");
             }
             InitialInvariant | LaterInvariant | InitialProperty => {
                 let (name, states) = match expected {
@@ -2218,6 +2232,8 @@ fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
         let (p, c) = write_spec(dir.path(), "M", &tla, &cfg);
         for backend in ["interp"].into_iter().chain(BACKENDS) {
             let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".into()]);
+            // no compiled value holds a set of an integer and a string, and no compiled search
+            // checks a safety-temporal PROPERTY under a VIEW
             let Some(exit) = exit.filter(|_| !matches!(backend, "jit" | "rustc")) else {
                 super::tableau_constants::refused(code, &v, backend);
                 continue;

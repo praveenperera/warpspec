@@ -985,6 +985,7 @@ fn exact_runtime_witness_bypasses_the_limit() {
                     SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
                         history,
                         failure,
+                        step: None,
                     })),
                 )
                 .unwrap();

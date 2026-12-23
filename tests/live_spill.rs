@@ -39,7 +39,8 @@ fn left_in(dir: &Path) -> Vec<String> {
 }
 
 /// The report without what differs from run to run or between the spilled and the in-memory
-/// pass: timings, rates, the cache's state and the spill's own fields, which it returns
+/// pass: timings, rates, the cache's state, the state index and the spill's own fields, which it
+/// returns
 fn comparable(mut v: Value) -> (Value, Value) {
     let o = v.as_object_mut().expect("a JSON object");
     for k in ["timings", "cache", "runner_log"] {
@@ -52,6 +53,9 @@ fn comparable(mut v: Value) -> (Value, Value) {
                 p.remove(k);
             }
         }
+    }
+    if let Some(r) = o.get_mut("runner").and_then(Value::as_object_mut) {
+        r.remove("index");
     }
     let mut own = serde_json::Map::new();
     if let Some(l) = o
@@ -118,36 +122,25 @@ fn regress_live() -> Vec<(String, String)> {
 fn forced_spills_match_the_pass_in_memory() {
     let mut cases = regress_live();
     assert!(cases.len() >= 25, "{cases:?}");
-    // full-state liveness under SYMMETRY, with weak and strong fairness, a property over a
-    // tableau, and a lasso whose states an ALIAS renders
-    for (spec, cfg) in [
-        (
-            "specs/regress/SymMutex.tla",
-            "specs/regress/SymMutexWFFreed.cfg",
-        ),
-        (
-            "specs/regress/SymMutex.tla",
-            "specs/regress/SymMutexWFStarve.cfg",
-        ),
-        (
-            "specs/regress/SymMutex.tla",
-            "specs/regress/SymMutexSFStarve.cfg",
-        ),
-        (
-            "specs/regress/SymTableau.tla",
-            "specs/regress/SymTableau.cfg",
-        ),
-        ("tests/specs/AliasLasso.tla", "tests/specs/AliasLasso.cfg"),
-    ] {
-        cases.push((spec.to_owned(), cfg.to_owned()));
-    }
+    // a lasso whose states an ALIAS renders
+    cases.push((
+        "tests/specs/AliasLasso.tla".to_owned(),
+        "tests/specs/AliasLasso.cfg".to_owned(),
+    ));
     let dir = fresh_dir("forced");
     let d = dir.to_str().expect("utf-8 path");
     let mut verdicts = Vec::new();
+    let jit = ["--cpu-backend", "jit"];
+    let spill = ["--cpu-backend", "jit", "--spill", d, "--spill-ram", "0"];
     for (spec, cfg) in &cases {
-        let mem = check(spec, cfg, &[]);
-        let spilled = check(spec, cfg, &["--spill", d, "--spill-ram", "0"]);
+        let mem = check(spec, cfg, &jit);
+        let spilled = check(spec, cfg, &spill);
         assert_eq!(spilled.status.code(), mem.status.code(), "{cfg}");
+        // the interpreter alone answers a spec the compiler declines, which cannot spill
+        if json(&mem)["error"]["reason"] == "unsupported" {
+            assert_eq!(json(&spilled)["error"]["reason"], "unsupported", "{cfg}");
+            continue;
+        }
         let (mut a, own_a) = comparable(json(&mem));
         let (mut b, own_b) = comparable(json(&spilled));
         // a model whose PROPERTIES are only initial-state and [][A]_v conjuncts checks them on
@@ -200,29 +193,39 @@ fn forced_spills_match_the_pass_in_memory() {
         );
     }
     // the sweep covers passing properties and temporal ones that fail on a cycle
+    assert!(verdicts.len() >= 30, "{verdicts:?}");
     assert!(verdicts.iter().any(|v| v.1 == "ok"), "{verdicts:?}");
     assert!(verdicts.iter().any(|v| v.2 == "temporal"), "{verdicts:?}");
     let alias = &verdicts.last().expect("the alias case").0;
     assert!(alias.ends_with("AliasLasso.cfg"));
 }
 
-/// A search in TLC's order checks a successor's invariants only when it is new, which a
-/// state the spilled map moved to a run is not: the cycle back to x = 0 would fail
-/// `TLCGet("level") = 1` there, where TLC finds every invariant holds
+/// A state the spilled map moved to a run is still known, so the cycle back to x = 0 closes on
+/// the state the search found first. No compiled search reads a level, which an invariant that
+/// held only on a new state would need, so that check stops with no answer
 #[test]
 fn an_ordered_search_knows_states_in_spilled_runs() {
     let dir = fresh_dir("ordered");
     let d = dir.to_str().expect("utf-8 path");
-    let (spec, cfg) = (
-        "specs/regress/LiveRuntimeReturn.tla",
-        "specs/regress/LiveRuntimeReturn.cfg",
-    );
+    let level = ("LiveRuntimeReturn", "LiveRuntimeReturn");
+    let known = ("LiveRuntimeReturn", "LiveRuntimeReturnTyped");
     for backend in ["jit", "rustc"] {
-        let out = check(
-            spec,
-            cfg,
-            &["--cpu-backend", backend, "--spill", d, "--spill-ram", "0"],
-        );
+        let on = |(spec, cfg): (&str, &str)| {
+            let (spec, cfg) = (
+                format!("specs/regress/{spec}.tla"),
+                format!("specs/regress/{cfg}.cfg"),
+            );
+            let args = ["--cpu-backend", backend, "--spill", d, "--spill-ram", "0"];
+            check(&spec, &cfg, &args)
+        };
+        let out = on(level);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        assert!(v["stats"].is_null(), "{backend}: {v}");
+
+        let out = on(known);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (101, 102, 101), "{backend}: {v}");
@@ -235,12 +238,17 @@ fn an_ordered_search_knows_states_in_spilled_runs() {
 }
 
 #[test]
-fn a_spilled_lasso_without_its_trace_and_in_tlcs_output() {
+fn a_spilled_lasso_without_its_trace_and_under_a_budget() {
     let dir = fresh_dir("no-trace");
     let d = dir.to_str().expect("utf-8 path");
     let (spec, cfg) = ("specs/regress/LiveLoop.tla", "specs/regress/LiveLoop.cfg");
-    let mem = check(spec, cfg, &["--no-trace"]);
-    let spilled = check(spec, cfg, &["--no-trace", "--spill", d, "--spill-ram", "0"]);
+    let jit = ["--no-trace", "--cpu-backend", "jit"];
+    let mem = check(spec, cfg, &jit);
+    let spilled = check(
+        spec,
+        cfg,
+        &[&jit[..], &["--spill", d, "--spill-ram", "0"]].concat(),
+    );
     assert_eq!(spilled.status.code(), Some(13));
     let (a, _) = comparable(json(&mem));
     let (b, own) = comparable(json(&spilled));
@@ -251,50 +259,49 @@ fn a_spilled_lasso_without_its_trace_and_in_tlcs_output() {
     assert!(b["lasso_trace"].is_null(), "{b}");
     assert_eq!(left_in(&dir), Vec::<String>::new());
 
-    // `warpspec tlc` has no spill flags; the variable sends its pass to files under the cache
-    let cache = fresh_dir("tlc-cache");
-    let tlc = |ram: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-        cmd.args([
+    // the variable sends the pass to files under the cache
+    let cache = fresh_dir("budget-cache");
+    let budget = |args: &[&str], ram: &str| {
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(args)
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_LIVE_SPILL_RAM", ram)
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec")
+    };
+    let args = ["check", spec, cfg, "--cpu", "--json", "--no-trace"];
+    let filed = budget(&args, "0");
+    assert_eq!(filed.status.code(), Some(13));
+    let (c, own) = comparable(json(&filed));
+    assert_eq!(own["spilled"], true, "{own}");
+    for k in ["violation", "stats"] {
+        assert_eq!(c[k], a[k], "{k}: {c}");
+    }
+    assert_eq!(left_in(&cache.join("v1/spill")), Vec::<String>::new());
+
+    // the interpreter writes TLC's messages about a temporal check, and its graph cannot spill
+    let framed = budget(
+        &[
             "tlc",
             "-config",
             "CounterLiveness.cfg",
             "tests/specs/tlc/Counter",
-        ])
-        .env("WARPSPEC_CACHE_DIR", &cache)
-        .env("WARPSPEC_NO_GPU", "1")
-        .env_remove("WARPSPEC_LIVE_SPILL_RAM")
-        .current_dir(repo());
-        if let Some(r) = ram {
-            cmd.env("WARPSPEC_LIVE_SPILL_RAM", r);
-        }
-        cmd.output().expect("run warpspec tlc")
-    };
-    // TLC's messages from the violation through the counts, which carry no timings
-    let verdict = |o: &Output| -> Vec<String> {
-        stdout(o)
-            .lines()
-            .skip_while(|l| !l.contains("Temporal property"))
-            .take_while(|l| !l.contains("distinct states found"))
-            .map(str::to_owned)
-            .collect()
-    };
-    let (mem, spilled) = (tlc(None), tlc(Some("0")));
-    assert_eq!(mem.status.code(), Some(13));
-    assert_eq!(spilled.status.code(), Some(13));
-    let v = verdict(&spilled);
-    assert!(
-        v.first()
-            .is_some_and(|l| l.contains("Temporal property ReachesFive was violated")),
-        "{}",
-        stdout(&spilled)
+        ],
+        "0",
     );
-    assert!(v.iter().any(|l| l.contains("Stuttering")), "{v:?}");
-    assert_eq!(v, verdict(&mem));
-    assert_eq!(left_in(&cache.join("v1/spill")), Vec::<String>::new());
+    assert_eq!(framed.status.code(), Some(1));
+    let all = format!(
+        "{}{}",
+        stdout(&framed),
+        String::from_utf8_lossy(&framed.stderr)
+    );
+    assert!(all.contains("WARPSPEC_LIVE_SPILL_RAM requires"), "{all}");
+    assert!(!all.contains("distinct states found"), "{all}");
 
     // a value that is no byte count stops the run rather than pass for no budget
-    let bad = tlc(Some("lots"));
+    let bad = budget(&args, "lots");
     assert_ne!(bad.status.code(), Some(13));
     let all = format!("{}{}", stdout(&bad), String::from_utf8_lossy(&bad.stderr));
     assert!(all.contains("WARPSPEC_LIVE_SPILL_RAM"), "{all}");

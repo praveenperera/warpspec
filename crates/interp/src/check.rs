@@ -602,6 +602,15 @@ impl Raised {
         }
     }
 
+    /// The class a compiled claim states this error by, which names an undefined identifier
+    /// apart from the core errors [`Raised::kind`] counts it with
+    pub(crate) fn claimed(self) -> Option<RaisedKind> {
+        match self {
+            Raised::Undefined => Some(RaisedKind::Undefined),
+            _ => self.kind(),
+        }
+    }
+
     /// Whether TLC reports this error checking an initial state with that state, as
     /// `EC.TLC_INITIAL_STATE` (2102) "While working on the initial state", rather than alone
     /// (1000): `ModelChecker.modelCheck` prints a standard module's `EvalException` and a
@@ -1372,6 +1381,8 @@ enum Terminal<'a> {
     Pass(Option<&'a claim::History>),
     Init(&'a claim::InitExit),
     Expansion(&'a claim::ExpansionExit),
+    TemporalNext(&'a claim::TemporalNextExit),
+    SafetyTemporal(&'a claim::FiniteTemporalExit),
     Cycle(&'a claim::LassoExit),
 }
 
@@ -1386,6 +1397,8 @@ impl<'a> Terminal<'a> {
             | SearchExit::Bfs(BfsExit::InitFailure(e)) => Ok(Self::Init(e)),
             SearchExit::Dfid(DfidExit::ExpansionFailure(e))
             | SearchExit::Bfs(BfsExit::ExpansionFailure(e)) => Ok(Self::Expansion(e)),
+            SearchExit::Bfs(BfsExit::TemporalNext(e)) => Ok(Self::TemporalNext(e)),
+            SearchExit::Bfs(BfsExit::SafetyTemporal(e)) => Ok(Self::SafetyTemporal(e)),
             SearchExit::Bfs(BfsExit::Lasso(e)) => Ok(Self::Cycle(e)),
             SearchExit::Continue(ContinueExit::Finished {
                 counts: FinishedCounts::Recorded(h),
@@ -1395,8 +1408,9 @@ impl<'a> Terminal<'a> {
                 match terminal.as_ref() {
                     FatalEvent::Init(e) => Ok(Self::Init(e)),
                     FatalEvent::Expansion(e) => Ok(Self::Expansion(e)),
+                    FatalEvent::TemporalNext(e) => Ok(Self::TemporalNext(e)),
+                    FatalEvent::SafetyTemporal(e) => Ok(Self::SafetyTemporal(e)),
                     FatalEvent::Lasso(e) => Ok(Self::Cycle(e)),
-                    _ => Err(mismatch()),
                 }
             }
             _ => Err(mismatch()),
@@ -1600,6 +1614,8 @@ impl WireReplay {
                     partial(state, &mut add);
                 }
             }
+            Terminal::TemporalNext(e) => history(&e.history, &mut add),
+            Terminal::SafetyTemporal(e) => history(&e.history, &mut add),
             Terminal::Cycle(e) => {
                 history(&e.history, &mut add);
                 for node in &e.lasso.nodes {
@@ -1650,6 +1666,8 @@ impl WireReplay {
         let history = match terminal {
             Terminal::Pass(h) => h,
             Terminal::Expansion(e) => Some(&e.history),
+            Terminal::TemporalNext(e) => Some(&e.history),
+            Terminal::SafetyTemporal(e) => Some(&e.history),
             Terminal::Cycle(e) => Some(&e.history),
             Terminal::Init(_) => None,
         };
@@ -1705,8 +1723,12 @@ impl WireReplay {
         match self.terminal()? {
             Terminal::Pass(Some(h)) => graph.replay(m, h, false, decode)?,
             Terminal::Expansion(e) => graph.replay(m, &e.history, true, decode)?,
+            // TLC's liveness step follows a whole row, so the row it stops on counts in full
+            Terminal::TemporalNext(e) => graph.replay(m, &e.history, false, decode)?,
+            Terminal::SafetyTemporal(e) => graph.replay(m, &e.history, false, decode)?,
+            Terminal::Cycle(e) => graph.replay(m, &e.history, false, decode)?,
             Terminal::Init(_) => {}
-            Terminal::Pass(None) | Terminal::Cycle(_) => {
+            Terminal::Pass(None) => {
                 return Err(Fault::Internal(
                     "a compiled search that recorded no state graph".into(),
                 ));
@@ -1726,8 +1748,24 @@ impl WireReplay {
     fn history(&self) -> R<&claim::History> {
         match self.terminal()? {
             Terminal::Pass(Some(h)) => Ok(h),
+            Terminal::Expansion(_) | Terminal::TemporalNext(_) => self.stopped_history(),
+            Terminal::Pass(None)
+            | Terminal::Init(_)
+            | Terminal::SafetyTemporal(_)
+            | Terminal::Cycle(_) => Err(mismatch()),
+        }
+    }
+
+    /// The history of a search that stopped expanding the parent of its last row, whose
+    /// discovery chain the witness follows before it runs that row again
+    fn stopped_history(&self) -> R<&claim::History> {
+        match self.terminal()? {
             Terminal::Expansion(e) => Ok(&e.history),
-            _ => Err(mismatch()),
+            Terminal::TemporalNext(e) => Ok(&e.history),
+            Terminal::Pass(_)
+            | Terminal::Init(_)
+            | Terminal::SafetyTemporal(_)
+            | Terminal::Cycle(_) => Err(mismatch()),
         }
     }
 
@@ -1799,10 +1837,8 @@ impl WireReplay {
     }
 
     fn prior(&self) -> R<Option<(u64, List<Value>)>> {
-        let Terminal::Expansion(e) = self.terminal()? else {
-            return Err(mismatch());
-        };
-        let row = e.history.rows.last().ok_or_else(mismatch)?;
+        let history = self.stopped_history()?;
+        let row = history.rows.last().ok_or_else(mismatch)?;
         let Some(emission) = row.emissions.get(self.emitted) else {
             return Err(mismatch());
         };
@@ -1814,9 +1850,9 @@ impl WireReplay {
             .discovery(usize::try_from(discovery).map_err(|_| mismatch())?)
             .ok_or_else(mismatch)?
         {
-            claim::Discovery::Root(i) => &e.history.roots[i],
+            claim::Discovery::Root(i) => &history.roots[i],
             claim::Discovery::Successor { row, emission } => {
-                &e.history.rows[row].emissions[emission].candidate
+                &history.rows[row].emissions[emission].candidate
             }
         };
         Ok(Some((discovery, self.decode(&prior.state)?.into())))
@@ -1826,10 +1862,8 @@ impl WireReplay {
     /// over that row. The witness holds only its own path, so most repeats are known only to
     /// the row's recorded admissions, which the search has already checked
     fn repeats(&self, at: u64, t: &List<Value>) -> R<bool> {
-        let Terminal::Expansion(e) = self.terminal()? else {
-            return Err(mismatch());
-        };
-        let row = e.history.rows.last().ok_or_else(mismatch)?;
+        let history = self.stopped_history()?;
+        let row = history.rows.last().ok_or_else(mismatch)?;
         let Some(item) = usize::try_from(at)
             .ok()
             .filter(|&at| at < self.emitted)
@@ -1865,7 +1899,10 @@ impl WireReplay {
                     .ok_or_else(mismatch)?
             }
             (Terminal::Init(i), None) => i.checked.get(self.emitted).ok_or_else(mismatch)?,
-            (Terminal::Expansion(_) | Terminal::Pass(Some(_)), Some(slot)) => {
+            (
+                Terminal::Expansion(_) | Terminal::TemporalNext(_) | Terminal::Pass(Some(_)),
+                Some(slot),
+            ) => {
                 let rows = &self.history()?.rows;
                 let row = match &self.continued {
                     Some(c) => c.rows.checked_sub(1).and_then(|i| rows.get(i)),
@@ -1912,7 +1949,7 @@ impl WireReplay {
             _ => return Err(mismatch()),
         };
         require(
-            fault.site == site && Raised::of(error).and_then(Raised::kind) == Some(fault.raised),
+            fault.site == site && Raised::of(error).and_then(Raised::claimed) == Some(fault.raised),
         )?;
         self.candidate(state, split, claim::Admission::BeforeInsertion)?;
         self.view_failure = Some(fault.raised);
@@ -1933,8 +1970,13 @@ impl WireReplay {
         let len = match self.terminal()? {
             Terminal::Pass(Some(h)) => self.row_len(h.rows.len())?,
             Terminal::Init(e) => e.checked.len(),
-            Terminal::Expansion(e) => e.history.rows.last().ok_or_else(mismatch)?.emissions.len(),
-            _ => return Err(mismatch()),
+            Terminal::Expansion(_) | Terminal::TemporalNext(_) => {
+                let rows = &self.stopped_history()?.rows;
+                rows.last().ok_or_else(mismatch)?.emissions.len()
+            }
+            Terminal::Pass(None) | Terminal::SafetyTemporal(_) | Terminal::Cycle(_) => {
+                return Err(mismatch());
+            }
         };
         let t = &self.expected;
         require(
@@ -1972,7 +2014,17 @@ impl WireReplay {
         let (initial, expansion) = match self.terminal()? {
             Terminal::Init(i) => (Some(&i.failure), None),
             Terminal::Expansion(e) => (None, Some(&e.failure)),
-            _ => return Err(mismatch()),
+            Terminal::TemporalNext(e) => {
+                let Failure::Liveness { atom, error, .. } = f else {
+                    return Err(mismatch());
+                };
+                require(raises(&e.raised.atom, e.raised.fault, atom, error))?;
+                self.verified.set(true);
+                return Ok(());
+            }
+            Terminal::Pass(_) | Terminal::SafetyTemporal(_) | Terminal::Cycle(_) => {
+                return Err(mismatch());
+            }
         };
         let check = |which: &claim::Check, k: usize, name: &str| {
             which.index as usize == k && which.name.as_str() == name
@@ -1980,7 +2032,7 @@ impl WireReplay {
         let predicate = |p: &claim::Predicate, raised: Option<Raised>| match (p, raised) {
             (claim::Predicate::Violated {}, None) => true,
             (claim::Predicate::Raised { fault }, Some(r)) => {
-                fault.site == 0 && r.kind() == Some(fault.raised)
+                fault.site == 0 && r.claimed() == Some(fault.raised)
             }
             _ => false,
         };
@@ -2076,6 +2128,51 @@ impl WireReplay {
         self.verified.set(true);
         Ok(())
     }
+
+    /// The claimed error of a temporal predicate on initial state `ordinal`, which stops Init's
+    /// first pass before the state's own checks
+    fn initial_atom(&self, s: &Search<'_, '_>, error: &InitAtomError) -> R<()> {
+        require(!self.verified.get())?;
+        self.evidence(s)?;
+        let Terminal::Init(claim::InitExit {
+            failure: claim::InitFault::Check(claim::InitialCheck::Atom { which, fault }),
+            ..
+        }) = self.terminal()?
+        else {
+            return Err(mismatch());
+        };
+        require(raises(which, *fault, &error.atom, &error.error))?;
+        self.verified.set(true);
+        Ok(())
+    }
+
+    /// The temporal predicate `step` names, raising again on the claimed step of `from`, the
+    /// parent of the search's last row
+    fn raised_step<'p>(
+        &self,
+        m: &Machine<'p>,
+        plan: &Plan<'p>,
+        from: &List<Value>,
+        step: &claim::RaisedStep,
+    ) -> R<AtomFault> {
+        let to = match &step.edge {
+            claim::Edge::Stutter {} => from.clone(),
+            claim::Edge::Real { occurrence } => {
+                let rows = &self.stopped_history()?.rows;
+                let emission = rows
+                    .last()
+                    .ok_or_else(mismatch)?
+                    .emissions
+                    .iter()
+                    .find(|e| e.occurrence == *occurrence)
+                    .ok_or_else(mismatch)?;
+                self.decode(&emission.candidate.state)?.into()
+            }
+        };
+        plan.raised(m, step.atom.name.as_str(), step.fault.raised, from, &to)?
+            .ok_or_else(mismatch)
+    }
+
     fn same_words<'a>(&self, values: impl Iterator<Item = &'a Value>, words: &[u64]) -> R<bool> {
         replay_matches(
             Budget::outside_eval(self.integers),
@@ -2088,6 +2185,13 @@ impl WireReplay {
         self.states
             .partial_matches(Budget::outside_eval(self.integers), values, state)
     }
+}
+
+/// Whether `error`, raised by the temporal predicate `atom`, is the claimed `fault` of `which`
+fn raises(which: &claim::Check, fault: claim::Fault, atom: &str, error: &TlcError) -> bool {
+    which.name.as_str() == atom
+        && fault.site == 0
+        && Raised::of(&error.to_fault()).and_then(Raised::claimed) == Some(fault.raised)
 }
 
 /// Replay can see a literal in insertion order before the search lists its members. An error
@@ -2135,8 +2239,8 @@ struct WitnessState {
 }
 
 impl WireReplay {
-    fn stem(&self, end: &claim::ExpansionExit) -> R<Stem> {
-        let h = &end.history;
+    fn stem(&self) -> R<Stem> {
+        let h = self.stopped_history()?;
         let mut row = h.rows.len().checked_sub(1).ok_or_else(mismatch)?;
         let mut states = Vec::new();
         let mut edges = Vec::new();
@@ -2271,10 +2375,18 @@ impl WireReplay {
             }
         }
         self.lookups.take().ok_or_else(mismatch)?.verify(s)?;
+        // TLC's recovery of the lasso runs Init, Next and the PROPERTIES again, none of which a
+        // claim repeats
+        s.exec
+            .unwalked_recovery()
+            .map_err(|r| Fault::unsupported(r.to_string()))?;
         let mut cycle = walk.split_off(close);
         live::normalize_walk(&mut walk, &mut cycle);
         let stem = walk.len();
         walk.extend(cycle);
+        if s.prog.plan.view.is_none() {
+            plan.attribute(s.m, &states, &walk, stem)?;
+        }
         let property = check.property.clone();
         let (lasso, behavior) = live::render_walk(s.m, &property, &states, &walk, stem, |a, b| {
             labels.get(&(a, b))
@@ -2381,13 +2493,7 @@ impl Search<'_, '_> {
             } else {
                 (None, self.witness_root(stem.ordinal, &expected)?)
             };
-            let level = i as u64 + 1;
-            let raw = State::Built(&state.values);
-            self.room(None)?;
-            let Admitted::New(id) = self.admit(raw, state.key, parent, || label, level)? else {
-                return Err(mismatch());
-            };
-            parent = Some(id);
+            parent = Some(self.witness_node(state, parent.zip(label))?);
         }
         let id = parent.ok_or_else(mismatch)?;
         let depth = self.nodes[id as usize].level;
@@ -2409,6 +2515,109 @@ impl Search<'_, '_> {
             &mut BudgetedVec::new(),
         )?
         .ok_or_else(mismatch)
+    }
+}
+
+/// The path of a finite temporal counterexample, over the witness's own nodes
+struct FinitePath {
+    property: String,
+    nodes: Vec<u32>,
+    /// The action of each step
+    actions: Vec<Label>,
+}
+
+impl Search<'_, '_> {
+    /// The claimed finite counterexample to a temporal PROPERTY, checked step by step against
+    /// Init, Next and the tableau of its safety part
+    fn witness_safety(&mut self) -> R<(Verdict, Option<Trace>)> {
+        let w = self.replay.take().ok_or_else(mismatch)?;
+        let path = self.finite_path(&w);
+        self.replay = Some(w);
+        let path = path?;
+        self.m.effects.set(Effects::Run);
+        self.safety_temporal(path.property, &path.nodes, Some(&path.actions))
+    }
+
+    fn finite_path(&mut self, w: &WireReplay) -> R<FinitePath> {
+        let Terminal::SafetyTemporal(exit) = w.terminal()? else {
+            return Err(mismatch());
+        };
+        // the live step reaches the sink through concrete successors, which a graph of views
+        // does not keep
+        require(self.prog.plan.view.is_none())?;
+        let ordinal = usize::try_from(exit.path.initial.ordinal).map_err(|_| mismatch())?;
+        let root = self.witness_root(ordinal, &w.decode(&exit.path.initial.state)?)?;
+        let mut ids = HashMap::new();
+        let mut nodes = Vec::with_capacity(exit.path.steps.len() + 1);
+        let mut actions = Vec::with_capacity(exit.path.steps.len());
+        let id = self.witness_node(root, None)?;
+        ids.insert(exit.path.initial.state.as_slice(), id);
+        nodes.push(id);
+        for (i, step) in exit.path.steps.iter().enumerate() {
+            let from = nodes[i];
+            let (label, state) = self.witness_edge(
+                &self.nodes[from as usize].state,
+                &w.decode(&step.state)?,
+                &step.occurrence,
+                i as u64 + 1,
+            )?;
+            let id = match ids.entry(step.state.as_slice()) {
+                std::collections::hash_map::Entry::Occupied(known) => *known.get(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    *new.insert(self.witness_node(state, Some((from, label.clone())))?)
+                }
+            };
+            nodes.push(id);
+            actions.push(label);
+        }
+        let plan = &self.live.as_ref().ok_or_else(mismatch)?.plan;
+        let index = exit.property.index as usize;
+        let check = plan.checks.get(index).ok_or_else(mismatch)?;
+        require(exit.property.name.as_str() == check.property)?;
+        let states: Vec<&[Value]> = nodes
+            .iter()
+            .map(|&id| &*self.nodes[id as usize].state)
+            .collect();
+        require(plan.ends_badly(self.m, index, &states))?;
+        // TLC names the first safety part of the solution that met the violation
+        let property = plan
+            .schedule
+            .solutions
+            .iter()
+            .find(|s| s.safety_checks.contains(&index))
+            .and_then(|s| plan.checks.get(*s.safety_checks.first()?))
+            .ok_or_else(mismatch)?
+            .property
+            .clone();
+        self.stats = w.stats();
+        self.install_counts();
+        *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+        w.lookups.take().ok_or_else(mismatch)?.verify(self)?;
+        w.verified.set(true);
+        Ok(FinitePath {
+            property,
+            nodes,
+            actions,
+        })
+    }
+
+    /// Keeps a new state of a witness, found from `parent` by its action
+    fn witness_node(&mut self, state: WitnessState, parent: Option<(u32, Label)>) -> R<u32> {
+        let level = parent
+            .as_ref()
+            .map_or(1, |(id, _)| self.nodes[*id as usize].level + 1);
+        let (parent, action) = parent.unzip();
+        self.room(None)?;
+        match self.admit(
+            State::Built(&state.values),
+            state.key,
+            parent,
+            || action,
+            level,
+        )? {
+            Admitted::New(id) => Ok(id),
+            Admitted::Seen(_) => Err(mismatch()),
+        }
     }
 }
 
@@ -2439,9 +2648,9 @@ struct Search<'m, 'p> {
     since_measured: u32,
     /// The state graph the liveness checks search, recorded when the program has any
     live: Option<Recorder<'p>>,
-    /// Whether a second search over every state checks the temporal PROPERTIES (a SYMMETRY
-    /// without VIEW), so this one records no graph to run TLC's liveness step on
-    live_deferred: bool,
+    /// Why the search records no graph to run TLC's liveness step on, though it checks
+    /// temporal PROPERTIES
+    unrecorded: Option<Unrecorded<'p>>,
     /// What each phase of the check may do
     exec: crate::uses::ExecutionPlan,
     /// What the search checks
@@ -2469,6 +2678,15 @@ pub(crate) enum SearchInput<T> {
 pub(crate) struct TraceRequest {
     pub finalizing: Option<Finalizing>,
     pub input: SearchInput<Box<WireReplay>>,
+}
+
+/// Who makes TLC's liveness step where the search records no graph for it
+enum Unrecorded<'p> {
+    /// A second search over every state checks the temporal PROPERTIES (a SYMMETRY without
+    /// VIEW)
+    Symmetry,
+    /// The compiled search a witness replays made it, over the graph only it recorded
+    Claimed(Box<Plan<'p>>),
 }
 
 struct CompletedDisplay {
@@ -2872,7 +3090,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         past_slots: false,
         since_measured: 0,
         live,
-        live_deferred: unreduced.is_some(),
+        unrecorded: unreduced.is_some().then_some(Unrecorded::Symmetry),
         exec: exec.clone(),
         checks: Checks::All,
         graph,
@@ -2911,20 +3129,22 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         }
         Some(w) if w.continued.is_some() => s.search(&mut publish),
         Some(w) => {
-            let stem = match w.terminal().map_err(stop)? {
-                Terminal::Cycle(_) => unreachable!(),
-                Terminal::Expansion(e) => Some(w.stem(e).map_err(stop)?),
-                Terminal::Init(_) => None,
-                Terminal::Pass(_) => return Err(stop(mismatch())),
-            };
             // the graph limit bounds exploration, not the supplied witness
             s.limits.max_distinct = None;
-            match stem {
-                Some(stem) => {
-                    s.live = None;
+            match w.terminal().map_err(stop)? {
+                Terminal::Expansion(_) | Terminal::TemporalNext(_) => {
+                    let stem = w.stem().map_err(stop)?;
+                    // the witness holds one path of the graph TLC's liveness step runs over
+                    if let Some(g) = s.live.take()
+                        && !g.plan.is_vacuous()
+                    {
+                        s.unrecorded = Some(Unrecorded::Claimed(Box::new(g.plan)));
+                    }
                     s.witness_expansion(stem)
                 }
-                None => s.initial_failure(&mut publish, mismatch()),
+                Terminal::SafetyTemporal(_) => s.witness_safety(),
+                Terminal::Init(_) => s.initial_failure(&mut publish, mismatch()),
+                Terminal::Pass(_) | Terminal::Cycle(_) => return Err(stop(mismatch())),
             }
         }
     };
@@ -3083,7 +3303,7 @@ fn unreduced_liveness<'p>(
         past_slots: false,
         since_measured: 0,
         live: Some(Recorder::new(plan, false, exec.counters.clone())),
-        live_deferred: false,
+        unrecorded: None,
         exec,
         checks: Checks::Temporal,
         graph: None,
@@ -4543,7 +4763,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             return Err(mismatch());
                         };
                         require(matches!(&exit.failure,claim::InitFault::Generation(site)
-                            if site.site==0 && Raised::of(&fault).and_then(Raised::kind)==Some(site.raised)))?;
+                            if site.site==0 && Raised::of(&fault).and_then(Raised::claimed)==Some(site.raised)))?;
                         a.evidence(self)?;
                         a.verified.set(true);
                         // the claim stands, so TLC's second pass may make its effects
@@ -4586,6 +4806,10 @@ impl<'m, 'p> Search<'m, 'p> {
             ));
         }
         if let Some(error) = live_init_err {
+            if let Some(a) = self.replay.as_deref() {
+                a.initial_atom(self, &error)?;
+                self.m.effects.set(Effects::Run);
+            }
             return self.replay_init(
                 InitReplay::Live {
                     error,
@@ -5033,7 +5257,10 @@ impl<'m, 'p> Search<'m, 'p> {
         if let Some(g) = &mut self.graph {
             g.expanded(self.m, &s)?;
         }
-        let expansion = self.liveness_step(i)?;
+        let expansion = match self.claimed_step(i)? {
+            Some(raised) => raised,
+            None => self.liveness_step(i)?,
+        };
         match expansion {
             Expansion::Complete => {}
             Expansion::AtomFault { atom, fault } => {
@@ -5064,7 +5291,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     .map(Some);
             }
             Expansion::SafetyHit { property, trace } => {
-                return self.safety_temporal(property, &trace).map(Some);
+                return self.safety_temporal(property, &trace, None).map(Some);
             }
         }
         self.within_limits()?;
@@ -5074,8 +5301,15 @@ impl<'m, 'p> Search<'m, 'p> {
     /// TLC's report of a safety part of temporal `property` that the graph's trace `path`
     /// violates: its liveness checker prints the trace as it prints a lasso with no stem,
     /// recovering the states by running Init and Next again between the ALIAS rows, names the
-    /// property, then runs the POSTCONDITIONs, with no worker walk of the counterexample
-    fn safety_temporal(&mut self, property: String, path: &[u32]) -> R<(Verdict, Option<Trace>)> {
+    /// property, then runs the POSTCONDITIONs, with no worker walk of the counterexample.
+    /// `claimed` names the action of each step where a claim gives the path, as only the
+    /// compiled search has the graph
+    fn safety_temporal(
+        &mut self,
+        property: String,
+        path: &[u32],
+        claimed: Option<&[Label]>,
+    ) -> R<(Verdict, Option<Trace>)> {
         if let Some(g) = &mut self.graph {
             g.stop();
         }
@@ -5107,6 +5341,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 let node = &self.nodes[sid as usize];
                 let label = if pos == 0 {
                     None
+                } else if let Some(labels) = claimed {
+                    labels.get(pos - 1).cloned()
                 } else {
                     g.edge_between(path[pos - 1], sid)
                         .and_then(|e| g.labels[e].clone())
@@ -5173,6 +5409,45 @@ impl<'m, 'p> Search<'m, 'p> {
         result
     }
 
+    /// The error the claimed search met in TLC's liveness step on `from`, whose expansion the
+    /// witness has just run again
+    fn claimed_step(&self, from: u32) -> R<Option<Expansion>> {
+        let (Some(w), Some(Unrecorded::Claimed(plan))) = (&self.replay, &self.unrecorded) else {
+            return Ok(None);
+        };
+        let Terminal::TemporalNext(exit) = w.terminal()? else {
+            return Ok(None);
+        };
+        let state = &self.nodes[from as usize].state;
+        Ok(Some(Expansion::AtomFault {
+            atom: exit.raised.atom.name.as_str().to_owned(),
+            fault: w.raised_step(self.m, plan, state, &exit.raised)?,
+        }))
+    }
+
+    /// How the claimed search's liveness step on `from` ended after a failure stopped its
+    /// expansion, where the claim says. The claim's own search refuses a safety-temporal
+    /// violation there, and no compiled temporal PROPERTY prints or writes
+    fn stopped_step(&self, plan: &Plan<'p>, from: u32) -> R<Expansion> {
+        let w = self.replay.as_deref().ok_or_else(mismatch)?;
+        let Terminal::Expansion(exit) = w.terminal()? else {
+            return Err(mismatch());
+        };
+        let state = &self.nodes[from as usize].state;
+        Ok(match &exit.step {
+            Some(claim::StoppedStep::Passed) => Expansion::Complete,
+            Some(claim::StoppedStep::Raised(raised)) => Expansion::AtomFault {
+                atom: raised.atom.name.as_str().to_owned(),
+                fault: w.raised_step(self.m, plan, state, raised)?,
+            },
+            None => {
+                return Err(Fault::unsupported(
+                    "the liveness step after a stop, which the compiled search did not make",
+                ));
+            }
+        })
+    }
+
     /// TLC's liveness step on kept state `from` after failure `f` stopped its expansion:
     /// `Worker.run` calls `doNextCheckLiveness` after every stop, a false invariant, a
     /// deadlock or a violated `[][A]_v` too, on the successors generated so far and the
@@ -5187,22 +5462,27 @@ impl<'m, 'p> Search<'m, 'p> {
             _ if self.cont.is_some() => return Ok(Replay::Quiet),
             f => f.keeps_call_stack(),
         };
-        if self.live.is_none() {
+        let expanded = match &self.unrecorded {
             // the second search over every state evaluates no liveness step on this one, so
             // whether TLC's step there raises, prints or writes is unknown after any stop
-            if self.live_deferred {
+            Some(Unrecorded::Symmetry) => {
                 return Err(Fault::unsupported(
                     "the liveness step after a stop under SYMMETRY needs the reduced graph",
                 ));
             }
-            return Ok(Replay::Quiet);
-        }
-        let m = self.m;
-        let before = m.prints.borrow().len();
-        let expanded = self.liveness_step(from)?;
-        // TLC prints them after the trace and its finalizers, before the call-stack replay
-        m.liveness_prints
-            .replace(m.prints.borrow_mut().split_off(before));
+            Some(Unrecorded::Claimed(plan)) => self.stopped_step(plan, from)?,
+            None if self.live.is_none() => return Ok(Replay::Quiet),
+            None => {
+                let m = self.m;
+                let before = m.prints.borrow().len();
+                let expanded = self.liveness_step(from)?;
+                // TLC prints them after the trace and its finalizers, before the call-stack
+                // replay
+                m.liveness_prints
+                    .replace(m.prints.borrow_mut().split_off(before));
+                expanded
+            }
+        };
         Ok(match expanded {
             Expansion::AtomFault {
                 fault: AtomFault::Raised(_),
@@ -6411,7 +6691,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut pass2_past: Option<u64> = None;
         let mut pass2_stop: Option<Pass2> = None;
         let mut placed = None;
-        let mut reported: Option<InitReported> = None;
+        let mut reported: Option<(InitReported, List<Value>)> = None;
         let mut unknown_source = false;
         m.level.set(0);
         let initial = if batch {
@@ -6551,9 +6831,9 @@ impl<'m, 'p> Search<'m, 'p> {
                             if let Some((k, breach)) = this.replay_initial_invariants(&t, !kept)? {
                                 match breach {
                                     Breach::False => {
-                                        *reported = Some(InitReported::Invariant(
-                                            this.props.invariants[k].name.clone(),
-                                        ));
+                                        let name = this.props.invariants[k].name.clone();
+                                        *reported =
+                                            Some((InitReported::Invariant(name), t.clone()));
                                         return Ok(false);
                                     }
                                     Breach::Error { message, raised } => {
@@ -6577,9 +6857,8 @@ impl<'m, 'p> Search<'m, 'p> {
                             if let Some((k, breach)) = this.init_properties(St::Full(&t))? {
                                 match breach {
                                     Breach::False => {
-                                        *reported = Some(InitReported::Property(
-                                            this.props.init_props[k].name.clone(),
-                                        ));
+                                        let name = this.props.init_props[k].name.clone();
+                                        *reported = Some((InitReported::Property(name), t.clone()));
                                         return Ok(false);
                                     }
                                     Breach::Error { message, raised } => {
@@ -6885,13 +7164,26 @@ impl<'m, 'p> Search<'m, 'p> {
             live.ok_or_else(|| recovery("initial check did not repeat"))?;
         // doInit retains errState for runtime and fingerprint errors, but an EvalException
         // escapes before the functor can return its state to the model checker
-        let trace =
-            if Raised::of(&error.to_fault()).and_then(Raised::kind) == Some(RaisedKind::Core) {
-                let step = (self.nodes[state as usize].state.clone(), None, false, None);
-                Some(self.render(&[step], Head::InitTemporal(&atom))?)
-            } else {
-                None
-            };
+        let core = Raised::of(&error.to_fault()).and_then(Raised::kind) == Some(RaisedKind::Core);
+        // the second pass prints the state it found failing a check, past the error's own
+        let shown = match &reported {
+            Some((check, state)) => Some((
+                state.clone(),
+                match check {
+                    InitReported::Invariant(name) => Head::Violated(name),
+                    InitReported::Property(name) => Head::Property(PropertyKind::Initial, name),
+                },
+            )),
+            None if core => Some((
+                self.nodes[state as usize].state.clone(),
+                Head::InitTemporal(&atom),
+            )),
+            None => None,
+        };
+        let trace = shown
+            .map(|(state, head)| self.render(&[(state, None, false, None)], head))
+            .transpose()?;
+        let reported = reported.map(|(check, _)| check);
         Ok((
             Verdict::InitTemporalError {
                 atom,

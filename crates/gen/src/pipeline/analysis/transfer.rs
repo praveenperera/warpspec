@@ -546,6 +546,16 @@ impl<'p> Cx<'p> {
         }
     }
 
+    /// Searching an ENABLED's witness from the state this path reads, with no successor
+    /// variable assigned yet
+    pub fn searching(&self) -> Self {
+        Cx {
+            next: Some(Rc::new(vec![Slot::Unassigned; self.cur.len()])),
+            target: Target::Next,
+            ..self.clone()
+        }
+    }
+
     /// The same path in other frames
     pub fn with_env(&self, env: Env<'p>) -> Self {
         Cx {
@@ -909,6 +919,14 @@ impl<'p, T> Flow<'p, T> {
 }
 
 impl<'p> Flow<'p, Val> {
+    /// Whether no path returns a function TLC may keep unbuilt
+    pub fn all_built(&self) -> bool {
+        self.0.iter().all(|o| match o {
+            Outcome::Return(v, _, facts) => !facts.may_be_unbuilt(v),
+            Outcome::Fault(..) | Outcome::Prune(_) => true,
+        })
+    }
+
     /// One success with the value `v`, of which only what its kind says is known: a scalar
     /// holds no set, and of any other value nothing is known
     fn val(v: Val, cx: Cx<'p>) -> Self {
@@ -1090,6 +1108,10 @@ impl<'p> Flow<'p, ()> {
 pub(crate) struct BooleanResult(bool);
 
 impl BooleanResult {
+    pub fn negated(self) -> Self {
+        Self(!self.0)
+    }
+
     pub fn holds(self) -> bool {
         self.0
     }
@@ -1658,7 +1680,7 @@ impl<'a> Kit<'a> {
     }
 
     /// The integer `iv` holds where it holds one, else the interval
-    fn int_val(&self, iv: Iv) -> Val {
+    pub fn int_val(&self, iv: Iv) -> Val {
         match iv.single().and_then(i32_of) {
             Some(i) => Val::Canon(self.tree.int(i)),
             None => Val::Int(iv),
@@ -2136,6 +2158,29 @@ impl<'a> Kit<'a> {
             true => Flow::ret((), cx),
             false => Flow(vec![Outcome::Prune(cx.effects)]),
         }
+    }
+
+    /// Whether the search of an ENABLED, whose `paths` end in witnesses, finds one, on the path
+    /// `outer` it searches from. A path stands for one alternative or for one value the state
+    /// may hold, so a witness proves only that one may exist
+    pub fn witnessed<'p>(&self, paths: Flow<'p, ()>, outer: &Cx<'p>) -> Flow<'p, Val> {
+        let effects = paths.summary().effects;
+        let outer = outer.clone().effect(effects);
+        let found = paths.0.iter().any(|o| matches!(o, Outcome::Return((), ..)));
+        let mut out = self.bool_lit(false, outer.clone());
+        if found {
+            out = out.union(self.bool_lit(true, outer));
+        }
+        let mut faults: Vec<ExprId> = Vec::new();
+        for o in paths.0 {
+            if let Outcome::Fault(e, fx) = o
+                && !faults.contains(&e)
+            {
+                faults.push(e);
+                out.0.push(Outcome::Fault(e, fx));
+            }
+        }
+        out
     }
 
     /// An action part that holds without assigning or testing anything

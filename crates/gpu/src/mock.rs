@@ -2871,10 +2871,19 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
             property,
             check,
             lasso,
+            walk,
         } => {
             assert_eq!(property, "EventuallyHit");
             assert_eq!(check, 0);
             assert_eq!(lasso.cycle_steps(), 2);
+            // the walk starts at the initial state and closes a cycle through two states
+            let states: Vec<_> = walk.nodes.iter().map(|(s, _)| s[0]).collect();
+            let cycle: BTreeSet<_> = states[walk.close..].iter().copied().collect();
+            assert_eq!((states[0], cycle), (0, BTreeSet::from([0, 1])));
+            assert_eq!(walk.witnesses.len(), live_wf.checks[0].accept.len());
+            for (&at, set) in walk.witnesses.iter().zip(&live_wf.checks[0].accept) {
+                assert!(at >= walk.close && set.contains(&walk.nodes[at].1));
+            }
         }
         other => panic!("expected Temporal violation under WF, got {other:?}"),
     }

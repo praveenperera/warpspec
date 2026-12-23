@@ -8,11 +8,11 @@ use std::collections::BTreeSet;
 use pipeline::{CompileError, Fixture};
 use warpspec_gen::pipeline::lower::LowerError;
 use warpspec_gen::pipeline::{
-    CheckKind, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, ProbePlatform,
+    CompileRequest, CompileTarget, CompiledPackage, DeclineReason, ProbePlatform,
 };
 use warpspec_lir::gpu::{EntryPoint, IntegerLimit, Kind, PrunedCoverage, Reducer};
 use warpspec_lir::ir::{Const, ConstVal, Int, Intern, Liveness, Ty};
-use warpspec_lir::meta::Pruned;
+use warpspec_lir::meta::{ChecksRefusal, Pruned};
 use warpspec_lir::{Dialect, GpuModule, emit, lower_module, verify};
 
 const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
@@ -75,32 +75,47 @@ fn both_compilers_bind_the_same_search_and_trace_functions() {
 }
 
 #[test]
-fn host_effects_and_temporal_obligations_never_produce_a_device_verdict() {
+fn host_effects_never_produce_a_device_verdict() {
     let printed = SPEC
         .replace("EXTENDS Naturals", "EXTENDS Naturals, TLC")
         .replace("% 3", "% 3 /\\ PrintT(x)");
-    for (source, cfg, temporal) in [
-        (printed.as_str(), CFG.to_owned(), false),
-        (SPEC, format!("{CFG}PROPERTY Live\n"), true),
-    ] {
-        let result = Fixture::load("Ring", source, &cfg)
+    let result = Fixture::load("Ring", &printed, CFG)
+        .unwrap()
+        .compile(GPU, Default::default());
+    let Err(CompileError::Compile(LowerError::Declined(reason))) = result else {
+        panic!("expected a typed refusal");
+    };
+    assert!(
+        matches!(reason, DeclineReason::UnsupportedEffect { .. }),
+        "{reason:?}"
+    );
+}
+
+/// A temporal PROPERTY reaches the device with the tableau its liveness pass checks, and one
+/// over states a constraint prunes, whose steps the pass records none of, never does
+#[test]
+fn a_temporal_property_carries_its_liveness_pass_or_is_refused() {
+    let compile = |cfg: String| {
+        Fixture::load("Ring", SPEC, &cfg)
             .unwrap()
-            .compile(GPU, Default::default());
-        let Err(CompileError::Compile(LowerError::Declined(reason))) = result else {
-            panic!("expected a typed refusal");
-        };
-        match reason {
-            DeclineReason::UncompiledCheck {
-                kind: CheckKind::Temporal,
-                name,
-            } => {
-                assert!(temporal);
-                assert_eq!(name, "Live");
-            }
-            DeclineReason::UnsupportedEffect { .. } => assert!(!temporal),
-            other => panic!("{other:?}"),
-        }
+            .compile(GPU, Default::default())
+    };
+    let package = compile(format!("{CFG}PROPERTY Live\n")).unwrap();
+    for dialect in [Dialect::Cuda, Dialect::Msl] {
+        let runnable = package.runnable_gpu(dialect).unwrap();
+        let live = runnable.meta().live_meta().expect("a liveness pass");
+        assert!(live.checks_temporal());
+        let checks: Vec<_> = live.checks.iter().map(|c| c.property.as_str()).collect();
+        assert_eq!(checks, ["Live"]);
     }
+    let result = compile(format!("{CFG}PROPERTY Live\nCONSTRAINT Keep\n"));
+    let Err(CompileError::Compile(LowerError::Declined(reason))) = result else {
+        panic!("expected a typed refusal");
+    };
+    assert_eq!(
+        reason,
+        DeclineReason::DeviceLiveness(ChecksRefusal::PrunedLiveness)
+    );
 }
 
 #[test]

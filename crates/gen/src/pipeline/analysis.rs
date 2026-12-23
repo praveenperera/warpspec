@@ -23,9 +23,14 @@
 //!    each state's least image; a VIEW whose value may tell which image TLC picks, where more
 //!    than one variable moves, is [`DeclineReason::IdentitySensitive`]
 //! 6. [`DeclineReason::UnsupportedEffect`]: any effect on a GPU target or where the options
-//!    grant none, and on those the fairness of a check with a temporal PROPERTY, which TLC
-//!    evaluates in its liveness pass the solve does not follow; elsewhere it counts as an
-//!    effect the search may perform
+//!    grant none
+//!
+//! The solve evaluates what the PROPERTIES read as well: an initial-state conjunct on every
+//! initial state, a `[][A]_v` conjunct on every step Next generates, and the liveness atoms
+//! on every state the search keeps, its stuttering step and its kept steps. None of them may
+//! perform an effect, whose order against the liveness pass no compiled search fixes. A
+//! SPECIFICATION's fairness is read through its atoms alone, so where no temporal PROPERTY
+//! asks for a liveness pass TLC never evaluates it and neither does the solve
 //!
 //! An expression's class is projected from its proof and never assumed. The solve records a
 //! proof for an expression only where it evaluated it, joining what every evaluation did:
@@ -55,6 +60,7 @@ use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::startup::{
     ActiveCheck, CapturedBinding, CapturedScope, CompilerInput, DeferredBinding, StartupAction,
+    TemporalAtom, TemporalPlan, TemporalTest,
 };
 use warpspec_value::canon::CanonValue;
 
@@ -66,8 +72,8 @@ use self::transfer::{Halt, Summary};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
-    Analysis, CheckKind, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ExprClass,
-    ModelPurpose, OpFacts, RecursionKind, Sort,
+    Analysis, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ExprClass, ModelPurpose,
+    OpFacts, RecursionKind, Sort,
 };
 
 impl Sort {
@@ -297,13 +303,27 @@ pub enum Application<'p> {
     SelectSeq(&'p Expr, JavaOperator, &'p Expr),
 }
 
+/// The frame a function constructor's bound and body are evaluated in
+#[derive(Clone, Copy, Debug)]
+pub enum ConstructorScope {
+    /// The caller's own, for a constructor written where it is applied
+    Caller,
+    /// The LET that defines the function
+    Let(LocalSlot),
+    /// None, for the body of a module definition
+    Module,
+    /// None, for a module definition whose function TLC built at startup, evaluating every entry
+    /// outside any target
+    Startup,
+}
+
 /// The domain and entry of an unbuilt function
 #[derive(Clone, Debug)]
 pub enum Selection<'p> {
     /// Evaluate the domain, then the key, then only the selected entry
     Constructor {
-        /// The LET frame that owns this constructor, or the caller for a literal
-        scope: Option<LocalSlot>,
+        /// Where the constructor's own frame is
+        scope: ConstructorScope,
         /// Function target whose domain evaluation is recorded
         target: &'p Expr,
         /// Eager key evaluated in the caller
@@ -436,9 +456,12 @@ pub(super) struct Applications<'p> {
 impl<'p> Applications<'p> {
     /// An argument never entered in any mode can have no deferred effects
     pub(super) fn demanded(&self, id: ExprId) -> bool {
-        Entry::ALL
-            .iter()
-            .any(|&entry| self.sites.contains_key(&(id, entry)))
+        Entry::ALL.iter().any(|&entry| self.entered(id, entry))
+    }
+
+    /// Whether the analysis entered `id` at `entry`
+    pub(super) fn entered(&self, id: ExprId, entry: Entry) -> bool {
+        self.sites.contains_key(&(id, entry))
     }
 
     pub(super) fn get(&self, id: ExprId, entry: Entry) -> Result<&Application<'p>, DeclineReason> {
@@ -495,6 +518,8 @@ impl<'p> Applications<'p> {
             .chain([search.init])
             .chain(search.actions.iter().map(|a| a.root.expr))
             .chain(search.invariants.iter().map(|i| i.root.expr))
+            .chain(search.properties().map(|c| c.root.expr))
+            .chain(search.atoms().flat_map(|a| tested(&a.root.test)))
             .chain(input.checks.constraints.iter().map(|c| c.expr))
             .chain(input.checks.action_constraints.iter().map(|c| c.expr))
             .chain(&input.plan.view)
@@ -654,8 +679,13 @@ fn application<'p>(
                 Ok(Application::Walk)
             }
         }
-        ExprKind::AngleAct(..)
-        | ExprKind::Compose(..)
+        // TLC walks `<<A>>_v` as A followed by the test that v changed, in Next as in ENABLED
+        ExprKind::AngleAct(..) => match entry {
+            Entry::PartialNext | Entry::EnumerateNext => Ok(Application::Walk),
+            Entry::Value | Entry::BoundInit | Entry::BoundNext => Ok(Application::Value),
+            Entry::Init => gap(e, "an unsupported action entry"),
+        },
+        ExprKind::Compose(..)
         | ExprKind::Enabled(_)
         | ExprKind::Temporal(..)
         | ExprKind::Fresh(_) => {
@@ -731,6 +761,25 @@ pub(super) struct SearchPlan<'a> {
     pub next: &'a Expr,
     pub actions: Vec<Scoped<'a, StartupAction<'a>>>,
     pub invariants: Vec<Scoped<'a, ActiveCheck<'a>>>,
+    /// PROPERTY conjuncts checked on every initial state
+    pub init_properties: Vec<Scoped<'a, ActiveCheck<'a>>>,
+    /// `[][A]_v` PROPERTY conjuncts checked on every step Next generates
+    pub action_properties: Vec<Scoped<'a, ActiveCheck<'a>>>,
+    /// The liveness pass's state atoms, in schedule order
+    pub state_atoms: Vec<Scoped<'a, TemporalAtom<'a>>>,
+    /// The liveness pass's step atoms, in schedule order
+    pub step_atoms: Vec<Scoped<'a, TemporalAtom<'a>>>,
+}
+
+/// The expressions a liveness atom evaluates
+pub(super) fn tested<'a>(test: &TemporalTest<&'a Expr>) -> Vec<&'a Expr> {
+    match *test {
+        TemporalTest::Pred(p) => vec![p],
+        TemporalTest::Enabled { act, sub }
+        | TemporalTest::Angle { act, sub, .. }
+        | TemporalTest::Square { act, sub }
+        | TemporalTest::Implied { act, sub } => vec![act, sub],
+    }
 }
 
 /// A frame whose deferred LET definitions are resolved, before value admission runs
@@ -747,8 +796,58 @@ enum PreparedFrame<'a> {
 struct PreparedPlan<'a> {
     init: &'a Expr,
     next: &'a Expr,
-    actions: Vec<(&'a StartupAction<'a>, Vec<PreparedFrame<'a>>)>,
-    invariants: Vec<(&'a ActiveCheck<'a>, Vec<PreparedFrame<'a>>)>,
+    actions: Vec<Prepared<'a, StartupAction<'a>>>,
+    invariants: Vec<Prepared<'a, ActiveCheck<'a>>>,
+    init_properties: Vec<Prepared<'a, ActiveCheck<'a>>>,
+    action_properties: Vec<Prepared<'a, ActiveCheck<'a>>>,
+    state_atoms: Vec<Prepared<'a, TemporalAtom<'a>>>,
+    step_atoms: Vec<Prepared<'a, TemporalAtom<'a>>>,
+}
+
+/// One startup predicate and its frames, innermost last
+type Prepared<'a, T> = (&'a T, Vec<PreparedFrame<'a>>);
+
+/// `roots` with the deferred bindings of each one's scope resolved
+fn resolved<'a, T>(
+    input: &'a CompilerInput<'_>,
+    roots: &'a [T],
+    scope: impl Fn(&'a T) -> &'a CapturedScope,
+    label: impl Fn(&T) -> String,
+) -> Result<Vec<Prepared<'a, T>>, DeclineReason> {
+    roots
+        .iter()
+        .map(|r| Ok((r, resolve_deferred(input, scope(r), || label(r))?)))
+        .collect()
+}
+
+/// `roots` with every value their frames hold admitted
+fn admitted<'a, T>(
+    roots: Vec<Prepared<'a, T>>,
+    label: impl Fn(&T) -> String,
+) -> Result<Vec<Scoped<'a, T>>, DeclineReason> {
+    roots
+        .into_iter()
+        .map(|(root, frames)| {
+            let frames = admit_frames(frames, || label(root))?;
+            Ok(Scoped { root, frames })
+        })
+        .collect()
+}
+
+fn action_label(a: &StartupAction<'_>) -> String {
+    format!("action {} at split {}", a.name, a.split)
+}
+
+fn invariant_label(c: &ActiveCheck<'_>) -> String {
+    format!("invariant {}", c.source.name)
+}
+
+fn property_label(c: &ActiveCheck<'_>) -> String {
+    format!("property {}", c.source.name)
+}
+
+fn atom_label(a: &TemporalAtom<'_>) -> String {
+    format!("the liveness atom {}", a.label)
 }
 
 impl<'a> PreparedPlan<'a> {
@@ -763,37 +862,43 @@ impl<'a> PreparedPlan<'a> {
                 why: "the specification states no next-state action".into(),
             });
         };
-        let mut actions = Vec::with_capacity(input.actions.len());
-        for a in &input.actions {
-            let frames = resolve_deferred(input, &a.scope, || {
-                format!("action {} at split {}", a.name, a.split)
-            })?;
-            actions.push((a, frames));
-        }
-        let mut invariants = Vec::with_capacity(input.checks.invariants.len());
-        for c in &input.checks.invariants {
-            let frames =
-                resolve_deferred(input, &c.scope, || format!("invariant {}", c.source.name))?;
-            invariants.push((c, frames));
-        }
+        let checks = &input.checks;
+        let (state, step) =
+            temporal_plan(input).map_or((&[][..], &[][..]), |p| (&p.state, &p.step));
         Ok(Self {
             init,
             next,
-            actions,
-            invariants,
+            actions: resolved(input, &input.actions, |a| &a.scope, action_label)?,
+            invariants: resolved(input, &checks.invariants, |c| &c.scope, invariant_label)?,
+            init_properties: resolved(input, &checks.init, |c| &c.scope, property_label)?,
+            action_properties: resolved(input, &checks.action, |c| &c.scope, property_label)?,
+            state_atoms: resolved(input, state, |a| &a.scope, atom_label)?,
+            step_atoms: resolved(input, step, |a| &a.scope, atom_label)?,
         })
     }
 
     fn roots(&self, input: &'a CompilerInput<'_>) -> Vec<&'a Expr> {
         let plan = input.plan;
         let mut roots = vec![self.init];
-        for (expr, frames) in self
+        let checks = self
+            .invariants
+            .iter()
+            .chain(&self.init_properties)
+            .chain(&self.action_properties)
+            .map(|(c, fs)| (vec![c.expr], fs));
+        let atoms = self
+            .state_atoms
+            .iter()
+            .chain(&self.step_atoms)
+            .map(|(a, fs)| (tested(&a.test), fs));
+        for (exprs, frames) in self
             .actions
             .iter()
-            .map(|(a, fs)| (a.expr, fs))
-            .chain(self.invariants.iter().map(|(c, fs)| (c.expr, fs)))
+            .map(|(a, fs)| (vec![a.expr], fs))
+            .chain(checks)
+            .chain(atoms)
         {
-            roots.push(expr);
+            roots.extend(exprs);
             for frame in frames {
                 if let PreparedFrame::Definitions(group) = frame {
                     roots.extend(group.defs.iter().map(|d| &d.body));
@@ -802,34 +907,36 @@ impl<'a> PreparedPlan<'a> {
         }
         roots.extend(input.checks.constraints.iter().map(|c| c.expr));
         roots.extend(input.checks.action_constraints.iter().map(|c| c.expr));
-        roots.extend(&plan.view);
         // startup supplies the evaluated group, only ordinary reads need the definition
-        roots.extend(checked_fairness(input));
+        roots.extend(&plan.view);
         roots
     }
 
     fn admit(self) -> Result<SearchPlan<'a>, DeclineReason> {
-        let mut actions = Vec::with_capacity(self.actions.len());
-        for (a, frames) in self.actions {
-            let frames =
-                admit_frames(frames, || format!("action {} at split {}", a.name, a.split))?;
-            actions.push(Scoped { root: a, frames });
-        }
-        let mut invariants = Vec::with_capacity(self.invariants.len());
-        for (c, frames) in self.invariants {
-            let frames = admit_frames(frames, || format!("invariant {}", c.source.name))?;
-            invariants.push(Scoped { root: c, frames });
-        }
         Ok(SearchPlan {
             init: self.init,
             next: self.next,
-            actions,
-            invariants,
+            actions: admitted(self.actions, action_label)?,
+            invariants: admitted(self.invariants, invariant_label)?,
+            init_properties: admitted(self.init_properties, property_label)?,
+            action_properties: admitted(self.action_properties, property_label)?,
+            state_atoms: admitted(self.state_atoms, atom_label)?,
+            step_atoms: admitted(self.step_atoms, atom_label)?,
         })
     }
 }
 
 impl<'a> SearchPlan<'a> {
+    /// The PROPERTY conjuncts checked as the search meets each state or step
+    pub fn properties(&self) -> impl Iterator<Item = &Scoped<'a, ActiveCheck<'a>>> {
+        self.init_properties.iter().chain(&self.action_properties)
+    }
+
+    /// Every liveness atom, state atoms first
+    pub fn atoms(&self) -> impl Iterator<Item = &Scoped<'a, TemporalAtom<'a>>> {
+        self.state_atoms.iter().chain(&self.step_atoms)
+    }
+
     #[cfg(feature = "fixtures")]
     fn new(input: &'a CompilerInput<'_>) -> Result<Self, DeclineReason> {
         let plan = PreparedPlan::prepare(input)?.admit()?;
@@ -843,6 +950,8 @@ impl<'a> SearchPlan<'a> {
             .iter()
             .map(|a| &a.frames)
             .chain(self.invariants.iter().map(|c| &c.frames))
+            .chain(self.properties().map(|c| &c.frames))
+            .chain(self.atoms().map(|a| &a.frames))
         {
             for frame in frames {
                 if let Capture::Definitions(group) = frame {
@@ -1123,8 +1232,7 @@ pub(super) fn survey<'i, 's>(
     })?;
     let mut refusals = runtime_operators(input, &solved);
     if let Err(reason) = effects(input, &solved.analysis.op_facts, reached)
-        && (refusals.is_empty() || !checked_fairness(input).is_empty())
-        && input.checks.temporal.is_empty()
+        && refusals.is_empty()
     {
         refusals.push(reason.into());
     }
@@ -1256,17 +1364,11 @@ fn solve_check<'i, 's>(
         .iter()
         .map(|(id, s)| (*id, class_of(*s)))
         .collect();
-    // TLC evaluates the fairness conjuncts in its liveness pass, which the solve does not
-    // follow, so whatever they may do is unproven rather than absent
-    let unfollowed = EffectSummary {
-        unknown_call: !checked_fairness(input).is_empty(),
-        ..EffectSummary::default()
-    };
     let reached = graph
         .roots
         .iter()
         .filter_map(|e| reach.proofs.get(&e.id()))
-        .fold(unfollowed, |acc, s| acc.join(s.effects));
+        .fold(EffectSummary::default(), |acc, s| acc.join(s.effects));
     let solved = Solved {
         input,
         search,
@@ -1533,14 +1635,6 @@ fn recursive_lets(
     }
 }
 
-/// The fairness conjuncts TLC reads, which it does only to check a temporal PROPERTY
-fn checked_fairness<'s>(input: &CompilerInput<'s>) -> &'s [Expr] {
-    match input.checks.temporal.is_empty() {
-        true => &[],
-        false => &input.plan.fairness,
-    }
-}
-
 /// Declines effects the target cannot perform
 fn effects(
     input: &CompilerInput<'_>,
@@ -1558,14 +1652,6 @@ fn effects(
             .find(|(id, _)| op_facts[id.index()].effects().is_some_and(&bad))
             .map(|(id, _)| id)
     };
-    if !checked_fairness(input).is_empty() && denied {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "TLC evaluates the fairness conjuncts in its liveness pass, which the \
-                  analysis does not follow, so no proof shows they perform no effect"
-                .into(),
-        });
-    }
     if reached.any() && target.is_gpu() {
         return Err(DeclineReason::UnsupportedEffect {
             op: owner(&|e: EffectSummary| e.any()),
@@ -1581,19 +1667,30 @@ fn effects(
     Ok(())
 }
 
-/// Only state invariants have a compiled evaluator
+/// The temporal checks startup prepared, none where the compiled search leaves them out: under
+/// both a VIEW and a SYMMETRY the liveness pass, which walks single states under a SYMMETRY,
+/// would have to tell apart states the VIEW merges
+pub(super) fn temporal_plan<'i, 's>(input: &'i CompilerInput<'s>) -> Option<&'i TemporalPlan<'s>> {
+    let merged = input.plan.view.is_some() && input.plan.symmetry.is_some();
+    input.temporal.as_ref().filter(|_| !merged)
+}
+
+/// Whether the compiled search evaluates any PROPERTY, which its liveness tables then state
+pub(super) fn has_properties(input: &CompilerInput<'_>) -> bool {
+    let checks = &input.checks;
+    !checks.init.is_empty() || !checks.action.is_empty() || temporal_plan(input).is_some()
+}
+
+/// Declines a check with no compiled evaluator
 pub(super) fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), DeclineReason> {
     uncompiled(input).next().map_or(Ok(()), Err)
 }
 
 /// Every check [`uncompiled_checks`] declines, in the order the check lists them
 pub(super) fn uncompiled(input: &CompilerInput<'_>) -> impl Iterator<Item = DeclineReason> {
-    input
-        .checks
-        .all()
-        .filter(|(kind, _)| *kind != CheckKind::Invariant)
-        .map(|(kind, check)| DeclineReason::UncompiledCheck {
-            kind,
-            name: check.source.name.clone(),
-        })
+    let left_out = temporal_plan(input).is_none();
+    let temporal = input.checks.temporal.iter().filter(move |_| left_out);
+    temporal.map(|check| DeclineReason::UncompiledTemporal {
+        name: check.source.name.clone(),
+    })
 }

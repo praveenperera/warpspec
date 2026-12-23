@@ -265,9 +265,6 @@ pub(crate) const JAVA: &str = "a Java method without a proven operand plan";
 pub(crate) enum Answer<'a> {
     /// A forced compiler cannot execute this model; automatic selection must give the answer
     ForcedDecline(&'a str, &'a Answer<'a>),
-    /// A forced compiler cannot execute this model in exact mode, while compact and spill skip
-    /// liveness and give the safety answer
-    ForcedExactDecline(&'a str, &'a Answer<'a>),
     /// No error, with these distinct and generated counts
     Ok(u64, u64),
     /// The invariant or property `property` violated, exit 12 or 13, by the behavior whose
@@ -362,19 +359,13 @@ pub(crate) fn assert_tlc_or_stop_showing(
                     assert_unsupported(code, &v, message, &[]);
                     continue;
                 }
-                Answer::ForcedExactDecline(message, _)
-                    if matches!(backend, "jit" | "rustc") && at.ends_with(" exact") =>
-                {
-                    assert_unsupported(code, &v, message, &[]);
-                    continue;
-                }
-                Answer::ForcedDecline(_, answer) | Answer::ForcedExactDecline(_, answer) => *answer,
+                Answer::ForcedDecline(_, answer) => *answer,
                 answer => answer,
             };
             assert_eq!(v["simulation"], Value::Null, "{at}: {v}");
             assert_eq!(v["prints"], value!(shown.prints), "{at}: {v}");
             match want {
-                Answer::ForcedDecline(..) | Answer::ForcedExactDecline(..) => {
+                Answer::ForcedDecline(..) => {
                     panic!("nested compiler expectation")
                 }
                 Answer::Ok(distinct, generated) => {
@@ -467,10 +458,7 @@ fn constant_checks_run_before_init_as_tlc_schedules_them() {
             "x = 0",
             "Never(v) == FALSE\nProp == x = 0\n",
             prop,
-            Answer::ForcedExactDecline(
-                "the compiled search does not check the initial-state property Prop",
-                &Answer::Ok(1, 2),
-            ),
+            Answer::Ok(1, 2),
         ),
         ("failing, no state", "x \\in {}", failing, inv, NO_VALUES),
         ("failing, one state", "x = 0", failing, inv, DEFERRED_ERROR),

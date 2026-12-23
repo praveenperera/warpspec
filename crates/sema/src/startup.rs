@@ -509,7 +509,7 @@ pub struct UnderSymmetry {
 }
 
 /// What a liveness atom evaluates, with its original subscript and source-state guard
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemporalTest<X> {
     /// A state predicate
     Pred(X),
@@ -561,7 +561,7 @@ pub struct Fairness {
 }
 
 /// A short-circuit compound over two state literals, left first
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Compound {
     /// Conjunction rather than disjunction
     pub and: bool,
@@ -658,6 +658,14 @@ pub struct TemporalSchedule {
     pub first_compound: usize,
     /// Compound predicates in dependency order
     pub compounds: Vec<Compound>,
+}
+
+impl TemporalSchedule {
+    /// Whether the PROPERTIES simplified to TRUE, which leaves no check, solution or fairness
+    /// for a search to record a graph for
+    pub fn is_vacuous(&self) -> bool {
+        self.checks.is_empty() && self.solutions.is_empty() && self.fair.is_empty()
+    }
 }
 
 /// Original atoms and formulas for effectful trace recovery, before renumbering

@@ -15,9 +15,9 @@ use warpspec_gpu::live::{
 };
 
 pub use warpspec_gpu::abi::{ERR_EDGES_FULL, ERR_STATES_FULL};
-pub use warpspec_gpu::live::Verdict;
+pub use warpspec_gpu::live::{ProductWalk, Verdict};
 
-use crate::bfs::Totals;
+use crate::bfs::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Totals};
 use crate::runtime::{Arg, Batch, Buffer, Gpu, Kernel};
 use crate::{Check, Model};
 
@@ -48,6 +48,24 @@ pub struct Options {
     pub edges: u64,
     /// Threads per threadgroup
     pub group: NonZeroUsize,
+}
+
+impl Options {
+    /// The pass over a graph of `states` and `edges`, with twice the states' slots at least:
+    /// the safety search's own table may be a dense bitmap, whose size says nothing here
+    pub fn of_graph(states: u64, edges: u64, group: NonZeroUsize) -> Self {
+        let slots_log2 = states
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .map_or(MAX_SLOTS_LOG2, u64::ilog2)
+            .clamp(MIN_SLOTS_LOG2, MAX_SLOTS_LOG2);
+        Self {
+            slots_log2,
+            states,
+            edges,
+            group,
+        }
+    }
 }
 
 /// The recording and the products do not fit the GPU; the caller can check on the CPU

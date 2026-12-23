@@ -221,9 +221,9 @@ Keep == x < 2
         );
     }
 
-    /// A request for another model, and a Metal model whose metadata has a liveness pass or
-    /// maps no slot to a TLC action, are refused at admission, so the Metal runner never gets
-    /// a request to run them
+    /// A request for another model, and a Metal model whose metadata has temporal checks the
+    /// request does not name or maps no slot to a TLC action, are refused at admission, so
+    /// the Metal runner never gets a request to run them
     #[test]
     fn another_model_a_liveness_pass_and_no_slots_are_refused_before_a_kernel() {
         use warpspec_lir::meta::{LiveMeta, Liveness};
@@ -255,7 +255,11 @@ Keep == x < 2
             fair: Vec::new(),
             init: Vec::new(),
             action: Vec::new(),
-            checks: Vec::new(),
+            checks: vec![warpspec_lir::meta::Check {
+                property: "Live".into(),
+                nodes: Vec::new(),
+                accept: Vec::new(),
+            }],
             solutions: Vec::new(),
             tableau_atoms: Vec::new(),
             safety_sinks: Vec::new(),

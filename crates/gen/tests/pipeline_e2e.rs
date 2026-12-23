@@ -178,7 +178,9 @@ Inv == x \in 0..1 /\ ([i \in 2..1 |-> x] \notin [a: {0}])
 #[test]
 fn startup_print_is_not_repeated_on_decline() {
     for (backend, exit) in [("auto", 13), ("jit", 1), ("rustc", 1), ("gpu", 1)] {
-        let r = run("ASSUME PrintT(\"once\")", "PROPERTY Live", backend, exit);
+        // no compiled search fixes the order of a read of TLC's statistics
+        let extra = "ASSUME PrintT(\"once\")\nLevel == TLCGet(\"level\") < 9";
+        let r = run(extra, "INVARIANT Level\nPROPERTY Live", backend, exit);
         assert_eq!(r["prints"], json!(["\"once\""]));
         if backend == "auto" {
             assert_eq!(r["cpu_backend"], "interp");

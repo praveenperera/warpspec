@@ -8,8 +8,8 @@ use warpspec_abi::finalization::OutputEvent;
 use warpspec_abi::finalization::{CheckKind, Disposition, FinalizerField};
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_interp::{
-    CheckMessages, FinalReport, PostconditionHeld, PostconditionOutcome, Postconditions,
-    PropertyKind, StartupReport, Stats, Stop, Trace, Verdict,
+    CheckMessages, FinalReport, InitReported, PostconditionHeld, PostconditionOutcome,
+    Postconditions, PropertyKind, StartupReport, Stats, Stop, Trace, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -983,6 +983,19 @@ impl Resolved<'_> {
             }
             if let Verdict::PropertyViolated { kind, property } = v {
                 out["violation"] = json!({"kind":kind.name(),"property":property});
+            }
+            // TLC's second pass over Init reports a false check past the atom's error
+            if let Verdict::InitTemporalError {
+                reported: Some(check),
+                ..
+            } = v
+            {
+                out["violation"] = match check {
+                    InitReported::Invariant(name) => json!({"property":name}),
+                    InitReported::Property(name) => {
+                        json!({"kind":PropertyKind::Initial.name(),"property":name})
+                    }
+                };
             }
             if let Verdict::LivenessViolated { property, lasso } = v {
                 out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});

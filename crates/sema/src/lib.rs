@@ -9,6 +9,7 @@
 //! - [`scopes`]: SANY `(ModuleId, DeclId)` lexical scope resolution across `EXTENDS`, `LOCAL`,
 //!   and bare `INSTANCE` copies.
 //! - [`liveness`]: TLC property classification, specification assumptions and setup order.
+//! - [`messages`]: TLC's wording for the errors more than one engine raises.
 //! - [`level`]: the level of an expression under SANY's rules or TLC's bound
 //!   (`LevelSemantics`), one walk every engine shares.
 //! - [`binding`]: what the cfg binds each declaration and body to, in TLC's order and with
@@ -31,6 +32,7 @@ pub mod jvm;
 pub mod let_instance;
 pub mod level;
 pub mod liveness;
+pub mod messages;
 pub mod order;
 pub mod overrides;
 pub mod plan;

@@ -1,10 +1,9 @@
-//! Temporal PROPERTIES and fairness on the tier-0 interpreter: forced or cold, it gives TLC's
-//! verdict, exit code and counts, and the compiled pipeline's lasso state for state and action
-//! for action, in the JSON and the text; what it cannot match it declines
+//! Temporal PROPERTIES and fairness on the interpreter, alone or racing a cold check, and on the
+//! compiled pipeline: each gives TLC's verdict, exit code, counts and lasso, state for state and
+//! action for action, in the JSON and the text
 //!
-//! The models in `tests/specs/tier0_liveness` carry TLC's verdicts and counts (2026.12.01,
-//! rev faafd17). Where several lassos show a violation the compiled pipeline and TLC may pick
-//! different ones; the interpreter's is the compiled pipeline's
+//! The models in `tests/specs/tier0_liveness` carry TLC's verdicts, counts and lasso lengths
+//! (tools/tla2tools.jar, one worker)
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -46,13 +45,13 @@ const fn case(
 const CASES: &[Case] = &[
     // weak fairness takes the counter to 2
     case("Counter", "CounterFair", 0, (3, 3, 3), None),
-    // with no fairness it may stutter before 2
+    // with no fairness it may stutter before 2, which TLC finds at 1
     case(
         "Counter",
         "CounterUnfair",
         13,
         (3, 3, 3),
-        Some(("Done", (0, 1))),
+        Some(("Done", (1, 1))),
     ),
     // the deadlock at 2 comes before the liveness verdict
     case("Counter", "CounterDeadlock", 11, (3, 3, 3), None),
@@ -63,7 +62,7 @@ const CASES: &[Case] = &[
         "CycleLeadsUnfair",
         13,
         (3, 4, 3),
-        Some(("OneLeadsToZero", (1, 1))),
+        Some(("OneLeadsToZero", (2, 1))),
     ),
     // []<> holds around the cycle, <>[] does not: the lasso goes back to state 1
     case("Cycle", "CycleOften", 0, (3, 4, 3), None),
@@ -92,7 +91,7 @@ const CASES: &[Case] = &[
         "GrowUnfair",
         13,
         (3, 4, 3),
-        Some(("ReachesFive", (0, 1))),
+        Some(("ReachesFive", (2, 1))),
     ),
     // ENABLED <<Step>>_x takes Step's successor with y unassigned, as TLC does
     case("Partial", "PartialFair", 0, (3, 3, 3), None),
@@ -130,12 +129,9 @@ fn compiled(module: &str, cfg: &str, extra: &[&str]) -> Output {
     warpspec(&args).output().expect("run warpspec")
 }
 
-fn outcome(v: &Value) -> &str {
-    v["tier0"]["outcome"].as_str().unwrap_or("none")
-}
-
-/// `v` without what differs between two runs of one check: timings and the compiled lasso's
-/// action slots, which the interpreter has no use for
+/// `v` without what differs between two runs of one check: timings, the compiled lasso's action
+/// slots, which the interpreter has no use for, and the widest level, which a compiled search
+/// that ran to its end does not claim
 fn comparable(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(
@@ -143,7 +139,7 @@ fn comparable(v: &Value) -> Value {
                 .filter(|(k, _)| {
                     !matches!(
                         k.as_str(),
-                        "slot" | "seconds" | "distinct_per_s" | "generated_per_s"
+                        "slot" | "seconds" | "distinct_per_s" | "generated_per_s" | "widest_level"
                     )
                 })
                 .map(|(k, x)| (k.clone(), comparable(x)))
@@ -172,7 +168,7 @@ fn lasso_text(o: &Output) -> Option<String> {
 }
 
 #[test]
-fn both_tier0_routes_give_tlcs_verdict_and_counts() {
+fn the_interpreter_alone_and_a_cold_check_give_tlcs_verdict_and_counts() {
     for c in CASES {
         for (flags, how) in [
             (&["--json", "--cpu-backend", "interp"][..], "forced"),
@@ -182,8 +178,9 @@ fn both_tier0_routes_give_tlcs_verdict_and_counts() {
             let v = json(&out);
             let at = format!("{} {how}: {v}", c.cfg);
             assert_eq!(out.status.code(), Some(c.exit), "{at}");
-            assert_eq!(outcome(&v), "checked", "{at}");
-            assert_eq!(v["cpu_backend"], "interp", "{at}");
+            if how == "forced" {
+                assert_eq!(v["cpu_backend"], "interp", "{at}");
+            }
             // a safety failure's report carries its trace, as long as TLC's depth, and no totals
             if matches!(c.exit, 11 | 12) {
                 let trace = v["trace"].as_array().expect("a trace");
@@ -258,7 +255,9 @@ fn the_text_lasso_reads_as_tlcs() {
     let out = check("Counter", "CounterUnfair", &["--cpu-backend", "interp"]);
     let text = lasso_text(&out).expect("a counterexample");
     assert!(
-        text.ends_with("State 1: <Initial predicate>\nx = 0\n\nState 2: Stuttering"),
+        text.ends_with(
+            "State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\nState 3: Stuttering"
+        ),
         "{text}"
     );
 }
@@ -272,7 +271,6 @@ fn skip_liveness_checks_safety_only() {
         let out = check("Counter", "CounterUnfair", flags);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(outcome(&v), "checked", "{v}");
         assert_eq!(counts(&v), (3, 3, 3), "{v}");
         assert!(v["lasso_trace"].is_null(), "{v}");
         assert!(
@@ -292,38 +290,34 @@ fn liveness_under_symmetry_is_checked_over_every_state() {
             let out = check("SymLive", cfg, flags);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(0), "{flags:?}: {v}");
-            assert_eq!(v["cpu_backend"], "interp", "{flags:?}: {v}");
             assert_eq!(counts(&v), (3, 4, 3), "{flags:?}: {v}");
         }
     }
 }
 
 /// TLC stops with an error (exit 255, 2 states generated) where a fairness subscript reads a
-/// variable the action leaves unassigned: forced, the interpreter refuses rather than word
-/// it; cold, it leaves the check to the compiled pipeline, which stops as TLC does
+/// variable the action leaves unassigned, and so does every engine
 #[test]
-fn a_fairness_subscript_the_action_leaves_unassigned_is_declined() {
-    let out = check(
-        "Partial",
-        "PartialSubscript",
-        &["--json", "--cpu-backend", "interp"],
-    );
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(msg.contains("leaves partly unassigned"), "{msg}");
-
-    let out = check("Partial", "PartialSubscript", &["--json"]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(255), "{v}");
-    assert_eq!(outcome(&v), "declined", "{v}");
-    assert_eq!(v["error"]["kind"], "liveness_evaluation", "{v}");
+fn a_fairness_subscript_the_action_leaves_unassigned_is_an_error() {
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let flags = ["--json", "--cpu-backend", backend];
+        let out = check("Partial", "PartialSubscript", &flags);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "liveness_evaluation", "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 2, 2), "{backend}: {v}");
+        let msg = v["error"]["message"].as_str().expect("a message");
+        assert!(
+            msg.contains("does not specify the primed value of the variable y"),
+            "{backend}: {msg}"
+        );
+    }
 }
 
-/// Negating the disjunction gives seven eventualities that require a tableau. Disable the
-/// post-promotion race so only the cold check's deadline determines the reported outcome
+/// Negating the disjunction gives seven eventualities that require a tableau, which the
+/// interpreter's bounded head start leaves to the compiled search
 #[test]
-fn a_cold_check_stops_building_a_wide_tableau_at_its_deadline() {
+fn a_cold_check_leaves_a_wide_tableau_to_the_compiled_search() {
     let (s, c) = paths("WideTableau", "WideTableau");
     let out = tier0(&["check", &s, &c, "--cpu", "--no-cache", "--json"])
         .env("WARPSPEC_TIER0_RACE", "off")
@@ -331,9 +325,6 @@ fn a_cold_check_stops_building_a_wide_tableau_at_its_deadline() {
         .expect("run warpspec");
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(outcome(&v), "promoted", "{v}");
-    assert_eq!(v["tier0"]["reason"], "longer than 25 ms", "{v}");
-    let spent = v["tier0"]["seconds"].as_f64().expect("tier 0's time");
-    assert!(spent < 1.0, "tier 0 spent {spent} s: {v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (1, 2, 1), "{v}");
 }

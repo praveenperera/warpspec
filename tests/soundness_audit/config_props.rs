@@ -448,15 +448,7 @@ fn scoped_overrides_keep_written_bodies_for_checks() {
         let cfg =
             format!("INIT Init\nNEXT Next\n{kind}\nCONSTANT Z = [M]TRUE\nCHECK_DEADLOCK FALSE\n");
         use crate::startup_checks::{Answer, assert_tlc_or_stop};
-        let want = if kind == "PROPERTY Z" {
-            Answer::ForcedExactDecline(
-                "the compiled search does not check the initial-state property Z",
-                &Answer::Ok(2, 3),
-            )
-        } else {
-            Answer::Ok(2, 3)
-        };
-        assert_tlc_or_stop(what, tla_ok, &cfg, &[], want);
+        assert_tlc_or_stop(what, tla_ok, &cfg, &[], Answer::Ok(2, 3));
     }
     let tla_bad = "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nZ == x = 1\n====\n";
     let cfg_bad = "INIT Init\nNEXT Next\nINVARIANT Z\nCONSTANT Z = [M]TRUE\nCHECK_DEADLOCK FALSE\n";

@@ -23,6 +23,7 @@ use crate::list::List;
 use crate::value::{self, Value};
 use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, VarId};
+use warpspec_sema::messages::subscript_unassigned;
 
 /// TLC prints operator arguments as part of the call but they are not state values
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -964,20 +965,31 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     primed: false,
                     enabled,
                 };
-                let v0 = self
-                    .m
-                    .eval(sub, env, &cx0)
-                    .map_err(|f| map_partial(cx0.cur, f))?;
+                self.m.unassigned.set(None);
+                let v0 = self.m.eval(sub, env, &cx0).map_err(|f| {
+                    // TLC reads v in the state before the step without naming the operator
+                    if enabled && self.m.unassigned.get().is_some() {
+                        f
+                    } else {
+                        map_partial(cx0.cur, f)
+                    }
+                })?;
                 let cx1 = Ctx {
                     cur: St::Partial(self.next),
                     next: St::None,
                     primed: false,
                     enabled,
                 };
+                self.m.unassigned.set(None);
                 let v1 = self
                     .m
                     .with_levels(next_lvl, None, || self.m.eval(sub, env, &cx1))
-                    .map_err(|f| map_partial(cx1.cur, f))?;
+                    .map_err(|f| match (f, self.m.unassigned.get()) {
+                        (Fault::Undefined(_), Some(v)) if enabled => {
+                            Fault::Eval(subscript_unassigned(&self.m.prog.hir.vars[v.index()]))
+                        }
+                        (f, _) => map_partial(cx1.cur, f),
+                    })?;
                 if value::eq(&v0, &v1, self.m.budget())? {
                     Ok(true)
                 } else {

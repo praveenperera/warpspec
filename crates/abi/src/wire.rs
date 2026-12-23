@@ -30,6 +30,53 @@ pub enum VisitedIndex {
     },
 }
 
+/// What the liveness pass of a compiled search recorded and used
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LivenessStats {
+    /// Nodes of the recorded state graph
+    pub states: u64,
+    /// Its edges, each state's stuttering step included
+    pub edges: u64,
+    /// Temporal checks the PROPERTIES make, one per tableau
+    pub checks: u64,
+    /// Fairness constraints of the SPECIFICATION
+    pub fairness: u64,
+    /// Whether the graph or a check went to files
+    pub spilled: bool,
+    /// Bytes written to those files, absent where nothing spilled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_bytes: Option<u64>,
+    /// Bytes the pass could keep in memory, absent where nothing spilled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_budget: Option<u64>,
+    /// What the checks over the finished graph used, absent where the search stopped before
+    #[serde(default, flatten, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<ProductStats>,
+}
+
+/// What the temporal checks over a finished state graph used
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProductStats {
+    /// Seconds the checks took
+    pub check_s: f64,
+    /// Nodes of the largest product of the graph with a tableau
+    pub product_nodes: u64,
+    /// Checks run at once
+    pub check_workers: u64,
+    /// The checks' arrays in memory
+    pub array_bytes: ArrayBytes,
+}
+
+/// Bytes of the arrays the temporal checks keep in memory
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArrayBytes {
+    /// Asked for over the whole pass
+    pub requested: u64,
+    /// Allocated rather than taken from a finished check
+    pub allocated: u64,
+}
+
 // keep one spelling for the no_std tags and the JSON protocol
 macro_rules! tags {
     ($($ty:ty),*) => {$(
@@ -2698,20 +2745,48 @@ pub mod claim {
         pub history: History,
         /// First fatal failure
         pub failure: ExpansionFault,
+        /// How TLC's liveness step on the failing row's parent ended, over the successors kept
+        /// before the failure. Absent without temporal checks or where no step was made
+        pub step: Option<StoppedStep>,
     }
 
-    /// Liveness can fail only after a complete row, never after an expansion failure
+    /// The liveness step TLC still makes after a failure stopped an expansion, which decides
+    /// whether it recovers the failure's call stack. A finite counterexample there would be a
+    /// second error, so no claim carries one
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(
+        deny_unknown_fields,
+        tag = "kind",
+        content = "data",
+        rename_all = "snake_case"
+    )]
+    pub enum StoppedStep {
+        /// Every temporal predicate evaluated
+        Passed,
+        /// A temporal predicate raised
+        Raised(RaisedStep),
+    }
+
+    /// Where a temporal predicate raised in the liveness step on an expanded parent
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub struct TemporalNextExit {
-        /// Search through the completed row
-        pub history: History,
-        /// Admitted transition or implicit stutter of the expanded parent
+    pub struct RaisedStep {
+        /// Admitted transition or implicit stutter of the parent
         pub edge: Edge,
         /// Temporal predicate that raised
         pub atom: Check,
         /// Evaluation error
         pub fault: Fault,
+    }
+
+    /// A temporal predicate raised after a complete row, the first failure of the search
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct TemporalNextExit {
+        /// Search through the completed row
+        pub history: History,
+        /// The predicate and the step it raised on
+        pub raised: RaisedStep,
     }
 
     /// Where generation or the deadlock check stopped, before any liveness check
@@ -3413,15 +3488,43 @@ pub mod claim {
                         .parent_order()
                         .contains(&ParentStep::TemporalNextAtoms),
             )?;
-            let parent = exit.history.rows.last().ok_or(ClaimError::Evidence)?;
             // a complete row proves that generation and deadlock checks returned
             let totals = self.history(&exit.history, earlier, None)?;
-            self.name(List::Atom, &exit.atom)?;
-            exit.fault.admit(FaultContext::TemporalAction)?;
-            exit.edge.admit(&mut self.index)?;
-            if let Edge::Real { occurrence } = &exit.edge {
+            self.raised(&exit.history, &exit.raised)?;
+            Ok(totals)
+        }
+
+        fn raised(&mut self, history: &'a History, step: &'a RaisedStep) -> ResultOf<()> {
+            let parent = history.rows.last().ok_or(ClaimError::Evidence)?;
+            self.name(List::Atom, &step.atom)?;
+            step.fault.admit(FaultContext::TemporalAction)?;
+            step.edge.admit(&mut self.index)?;
+            if let Edge::Real { occurrence } = &step.edge {
                 let source = *at(&self.graph.discoveries, parent.parent)?;
                 require(self.graph.transitions.contains_key(&(source, occurrence)))?;
+            }
+            Ok(())
+        }
+
+        /// A failed expansion, with the liveness step only a search with temporal checks makes
+        fn expansion(
+            &mut self,
+            exit: &'a ExpansionExit,
+            earlier: &'a [Event],
+        ) -> ResultOf<ClosingTotals> {
+            let totals = self.history(&exit.history, earlier, Some(&exit.failure))?;
+            let stepped = self
+                .mode
+                .parent_order()
+                .contains(&ParentStep::TemporalNextAtoms);
+            match &exit.step {
+                None => {}
+                Some(step) => {
+                    require(self.request.liveness && stepped)?;
+                    if let StoppedStep::Raised(raised) = step {
+                        self.raised(&exit.history, raised)?;
+                    }
+                }
             }
             Ok(totals)
         }
@@ -3523,7 +3626,7 @@ pub mod claim {
                     }
                 },
                 ContinueExit::Interrupted { earlier, terminal } => match terminal.as_ref() {
-                    FatalEvent::Expansion(e) => self.history(&e.history, earlier, Some(&e.failure)),
+                    FatalEvent::Expansion(e) => self.expansion(e, earlier),
                     FatalEvent::Init(x) => self.init(x, earlier),
                     FatalEvent::TemporalNext(x) => self.temporal_next(x, earlier),
                     FatalEvent::SafetyTemporal(x) => self.finite(x, earlier),
@@ -3741,9 +3844,7 @@ pub mod claim {
                             Ok(ClosingTotals::Unavailable)
                         }
                         BfsExit::InitFailure(i) => self.init(i, &[]),
-                        BfsExit::ExpansionFailure(e) => {
-                            self.history(&e.history, &[], Some(&e.failure))
-                        }
+                        BfsExit::ExpansionFailure(e) => self.expansion(e, &[]),
                         BfsExit::TemporalNext(x) => self.temporal_next(x, &[]),
                         BfsExit::Lasso(x) => self.cycle(x, &[]),
                         BfsExit::SafetyTemporal(x) => self.finite(x, &[]),
@@ -3780,9 +3881,7 @@ pub mod claim {
                             Ok(ClosingTotals::Dfid(*t))
                         }
                         DfidExit::InitFailure(i) => self.init(i, &[]),
-                        DfidExit::ExpansionFailure(e) => {
-                            self.history(&e.history, &[], Some(&e.failure))
-                        }
+                        DfidExit::ExpansionFailure(e) => self.expansion(e, &[]),
                     }
                 }
                 SearchExit::Continue(c) => {

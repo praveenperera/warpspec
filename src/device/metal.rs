@@ -50,13 +50,15 @@ fn admit(request: &DeviceRequest<'_>, sealed: Option<&RunnableGpu>) -> Result<()
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod available {
     use warpspec_metal::Model;
+    use warpspec_metal::live::{self, TableFull, TooLarge};
     use warpspec_metal::runtime::ArchiveUse;
     use warpspec_metal::trace::{MAX_RUN, Tracer};
 
     use warpspec_metal::sim::Simulator;
 
     use super::super::{
-        DeviceExit, DeviceRequest, DeviceStop, WalkRequest, settle_walks, settle_with,
+        DeviceExit, DeviceRequest, DeviceStop, GraphSize, PassEnd, WalkRequest, settle_walks,
+        settle_with,
     };
     use super::admit;
 
@@ -94,10 +96,25 @@ mod available {
         let searched = warpspec_metal::bfs::search(model, opts);
         let archive = searched.as_ref().ok().map(|s| s.archive);
         let search = searched.map(|s| s.plain);
-        let exit = settle_with(request, search, || {
-            Tracer::open(model, MAX_RUN).map(Box::new)
-        });
+        let exit = settle_with(
+            request,
+            search,
+            || Tracer::open(model, MAX_RUN).map(Box::new),
+            |size| properties(model, size, opts),
+        );
         MetalRun { exit, archive }
+    }
+
+    /// Runs the liveness pass over the graph the model's search found
+    fn properties(model: &Model, size: GraphSize, opts: &Options) -> Result<PassEnd, DeviceStop> {
+        let sized = live::Options::of_graph(size.states, size.edges, opts.group);
+        match live::run(model, &sized) {
+            Ok(out) => Ok(out.verdict.into()),
+            Err(e) if e.is::<TooLarge>() || e.is::<TableFull>() => {
+                Err(DeviceStop::Memory(e.to_string()))
+            }
+            Err(e) => Err(DeviceStop::Driver(e.to_string())),
+        }
     }
 
     /// Walks `model` as `request` asks and settles its behaviors, compiling the trace kernels

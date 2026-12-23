@@ -14,7 +14,7 @@ use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_gen::pipeline::{
-    self, CheckKind, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
+    self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
 };
 use warpspec_interp::{
     BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, CompilerInput, LiveEffects,
@@ -287,7 +287,7 @@ pub(super) fn dispatch_walks<'a>(
         Ok(i) => i,
         Err(e) => return unanswered(Attempt::Declined(unsupported(e)), ready, output),
     };
-    if let Some(why) = unsearchable(&input) {
+    if let Some(why) = view(&input).or_else(|| walk_liveness(&input)) {
         return unanswered(Attempt::Declined(why), ready, output);
     }
     let package = match compiled(&input, opts) {
@@ -399,20 +399,12 @@ fn on_device<T>(
     Ok(exit.into_claim())
 }
 
-/// Why no GPU run answers a check with these obligations, found before anything compiles
-fn unsearchable(input: &CompilerInput<'_>) -> Option<Blocker> {
-    match input.checks.temporal.first() {
-        Some(first) => Some(temporal(&first.source.name)),
-        None => view(input),
-    }
-}
-
-pub(super) fn temporal(property: &str) -> Blocker {
-    cpu_blocker(
-        Kind::Liveness,
-        format!("temporal property {property} is not supported on GPU"),
-    )
-    .about(SubjectKind::Property, property)
+/// The temporal PROPERTY that keeps random walks off the GPU, if any: the liveness pass checks the
+/// graph a search records, which a walk has none of
+pub(super) fn walk_liveness(input: &CompilerInput<'_>) -> Option<Blocker> {
+    let property = &input.checks.temporal.first()?.source.name;
+    let why = format!("GPU walks do not check the temporal property {property}");
+    Some(cpu_blocker(Kind::Liveness, why).about(SubjectKind::Property, property))
 }
 
 pub(super) fn view(input: &CompilerInput<'_>) -> Option<Blocker> {
@@ -489,10 +481,10 @@ pub(super) fn unsupported(why: impl ToString) -> Blocker {
 
 pub(super) fn compile_error(error: DeclineReason) -> Blocker {
     let kind = match &error {
-        DeclineReason::UncompiledCheck {
-            kind: CheckKind::Temporal,
-            name,
-        } => return cpu_blocker(Kind::Liveness, &error).about(SubjectKind::Property, name),
+        DeclineReason::UncompiledTemporal { name } => {
+            return cpu_blocker(Kind::Liveness, &error).about(SubjectKind::Property, name);
+        }
+        DeclineReason::DeviceLiveness(why) => return why.blocker("GPU"),
         DeclineReason::Encoding { name, .. } => {
             return cpu_blocker(Kind::Capacity, &error).about(SubjectKind::Variable, name);
         }
@@ -511,10 +503,6 @@ pub(super) fn compile_error(error: DeclineReason) -> Blocker {
         // no initial state exists to start a device search
         DeclineReason::InitialEvaluation | DeclineReason::StateArithmetic => Kind::Mode,
         DeclineReason::UnsupportedEffect { .. } => Kind::CpuOnlyBuiltin,
-        DeclineReason::UncompiledCheck {
-            kind: CheckKind::Init | CheckKind::Invariant | CheckKind::Action,
-            name,
-        } => return unsupported(&error).about(SubjectKind::Property, name),
         DeclineReason::UnsupportedFeature { .. }
         | DeclineReason::UnboundedSet { .. }
         | DeclineReason::IdentitySensitive { .. }
@@ -603,7 +591,7 @@ fn attempt<'a>(
         Err(e) => return Attempt::Declined(unsupported(e)),
     };
     // check cheap obligation/feature blockers before probing hardware or compiling GPU code
-    if let Some(why) = unsearchable(&input) {
+    if let Some(why) = view(&input) {
         return Attempt::Declined(why);
     }
     let Some(registers) = ready.prove_unused() else {
@@ -758,6 +746,8 @@ mod tests {
             })),
             DeviceStop::Claim(ClaimError::Evidence),
             DeviceStop::Request(Mismatch::Model),
+            DeviceStop::Request(Mismatch::Liveness),
+            DeviceStop::Evidence(Evidence::Lasso("has no cycle")),
             DeviceStop::Metadata(Metadata::NoSlots),
             WalkMismatch::Totals.into(),
             WalkMismatch::Replay.into(),
@@ -857,7 +847,7 @@ mod tests {
                 StopKind::Capacity,
             ),
             (
-                DeviceStop::Request(Mismatch::Liveness),
+                DeviceStop::Liveness("raised an error".into()),
                 Kind::Liveness,
                 StopKind::Runner,
             ),

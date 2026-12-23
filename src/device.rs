@@ -1,7 +1,8 @@
 //! The one request and outcome boundary every GPU backend shares with the dispatcher
 //!
 //! Metal, CUDA through direct PTX and CUDA through NVRTC each run the plain breadth-first
-//! search of `warpspec_gpu::bfs` or the random walks of `warpspec_gpu::sim` and, when one stops
+//! search of `warpspec_gpu::bfs`, followed by the liveness pass of `warpspec_gpu::live` where the
+//! cfg has PROPERTIES, or the random walks of `warpspec_gpu::sim` and, when one stops
 //! at a check, the ordered trace walk of `warpspec_trace`. A [`DeviceRequest`] binds a run to
 //! the supervisor's claim request and to the verified artifact before any kernel runs: a lowered
 //! kernel's dialect, code and metadata for Metal and NVRTC, the verified module and its host
@@ -34,7 +35,8 @@ mod result;
 mod sim;
 
 pub use result::{
-    DeviceExit, DeviceStop, Disagreement, Evidence, LevelProgress, settle, settle_with,
+    DeviceExit, DeviceStop, Disagreement, Evidence, GraphSize, LevelProgress, PassEnd, live_stop,
+    settle, settle_with,
 };
 
 #[allow(unused_imports)]
@@ -141,7 +143,8 @@ pub enum Mismatch {
     Words { request: u64, model: usize },
     /// The request checks deadlock where the model does not, or the other way round
     Deadlock { request: bool, model: bool },
-    /// Temporal verdicts do not cross this boundary
+    /// The request asks for temporal checks the model does not make, the model makes ones it
+    /// does not ask for, or the run has no liveness pass to check the PROPERTIES with
     Liveness,
     /// The device settles only the exact in-memory search, not `--compact` or `--spill`
     Storage,
@@ -168,7 +171,9 @@ impl fmt::Display for Mismatch {
                 f,
                 "the request checks deadlock {request} and the model {model}"
             ),
-            Self::Liveness => f.write_str("the GPU search reports no temporal verdict"),
+            Self::Liveness => f.write_str(
+                "the GPU run does not check the PROPERTIES the request and the model name",
+            ),
             Self::Storage => f.write_str(
                 "the GPU settles only the exact in-memory search, not --compact or --spill",
             ),
@@ -278,12 +283,10 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
-        let live = gpu.meta().live();
         Self::admit(
             Backend::of_dialect(gpu.dialect()),
             claim,
             Admitted::Runnable(gpu),
-            live,
             constraints,
             trace_limit,
             Runs::Search,
@@ -299,12 +302,10 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
-        let live = module.meta.live();
         Self::admit(
             Backend::Cuda(CudaCompiler::DirectPtx),
             claim,
             Admitted::Module(module),
-            live,
             constraints,
             trace_limit,
             Runs::Search,
@@ -313,8 +314,8 @@ impl<'m> DeviceRequest<'m> {
 
     /// Admits `claim` on `backend` for the model `meta`, before any kernel runs: the model
     /// must keep every check TLC makes, map its slots to TLC actions, name each invariant,
-    /// carry the request's name, width and deadlock setting and no liveness pass, and the
-    /// request must be a breadth-first search without temporal checks. `trace_limit` bounds
+    /// carry the request's name, width and deadlock setting and make the temporal checks it
+    /// asks for, and the request must be a breadth-first search. `trace_limit` bounds
     /// the states an ordered trace walk keeps. Metadata alone settles a device's report, but
     /// no GPU runner admits it: see [`Self::for_runnable`]
     pub fn new(
@@ -328,20 +329,17 @@ impl<'m> DeviceRequest<'m> {
             backend,
             claim,
             Admitted::Meta(meta),
-            meta.live(),
             constraints,
             trace_limit,
             Runs::Search,
         )
     }
 
-    // single owner of device request admission; `checks_liveness` comes from the package when
-    // one certified the artifact, or from the bare artifact's metadata otherwise
+    // single owner of device request admission
     fn admit(
         backend: Backend,
         claim: Request,
         admitted: Admitted<'m>,
-        checks_liveness: bool,
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
         runs: Runs,
@@ -385,7 +383,17 @@ impl<'m> DeviceRequest<'m> {
                     model: meta.check_deadlock,
                 })
             })
-            .or_else(|| (claim.liveness || checks_liveness).then_some(Mismatch::Liveness));
+            .or_else(|| {
+                let live = meta.live_meta();
+                // walks check no PROPERTY, not even one on the initial states or each step
+                let checked = match runs {
+                    Runs::Search => {
+                        claim.liveness == live.is_some_and(|live| live.checks_temporal())
+                    }
+                    Runs::Walks => !claim.liveness && live.is_none(),
+                };
+                (!checked).then_some(Mismatch::Liveness)
+            });
         if let Some(m) = mismatch {
             return Err(DeviceStop::Request(m));
         }
@@ -405,7 +413,6 @@ impl<'m> DeviceRequest<'m> {
             Backend::of_dialect(gpu.dialect()),
             claim,
             Admitted::Runnable(gpu),
-            gpu.meta().live(),
             ConstraintNames::default(),
             TRACE_LIMIT,
             Runs::Walks,
@@ -560,7 +567,6 @@ impl Artifacts {
             target,
             claim,
             admitted,
-            package.checks_liveness(),
             constraints,
             // preflight refuses --trace-limit until device search wires a user cap
             TRACE_LIMIT,

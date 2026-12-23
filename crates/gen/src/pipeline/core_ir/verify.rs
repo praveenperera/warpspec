@@ -3,8 +3,9 @@
 //! A program verifies when every temporary is defined once, by a statement that dominates each
 //! use and with the sort each use claims; nothing an arm, branch or loop body binds is read
 //! outside it; every partial operation follows the check that guards it or is total on its
-//! operands; no Init or constraint reads a state it has no access to, and nothing reads the
-//! successor through a primed read; every fault site exists and belongs to the stage of the
+//! operands; no Init or constraint reads a state it has no access to, and only an atom over a
+//! step reads the successor through a primed read; an ENABLED's search ends in witnesses alone
+//! and a successor's walk in none; every fault site exists and belongs to the stage of the
 //! region that raises it; every effect carries the phase of its region, and the successor
 //! effects are numbered 1, 2, ... in walk order with none inside a run-time loop; every
 //! candidate has one value per variable; and every code the ABI packs fits its field
@@ -15,15 +16,18 @@ use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_abi::{CHECK_EFFECT, FaultStage};
-use warpspec_sema::startup::{CompilerInput, ModelPurpose};
+use warpspec_sema::hir::Expr;
+use warpspec_sema::startup::{
+    ActiveCheck, CompilerInput, Compound, ModelPurpose, TemporalAtom, TemporalTest,
+};
 use warpspec_value::canon::{Node, Read, Reader};
 
 use super::{
-    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, EffectPhase,
-    EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource,
-    Sort, Stmt, TempId, each_operand,
+    Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
+    Domain, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan,
+    Judge, SetSource, Sort, StateValue, Stmt, TempId, each_operand,
 };
-use crate::pipeline::analysis::uncompiled_checks;
+use crate::pipeline::analysis::{has_properties, temporal_plan, uncompiled_checks};
 use crate::pipeline::schema::Layout;
 use crate::pipeline::specialize::{Specialized, sorts};
 
@@ -38,6 +42,8 @@ pub enum CoreVerifyError {
     ActionPlan(usize),
     /// First missing, extra or mismatched invariant in startup order
     CheckPlan(usize),
+    /// First missing, extra or mismatched liveness atom in startup order
+    AtomPlan(usize),
     /// A temporary read where no statement before it, in a scope that encloses the read,
     /// defines it: an undefined one, or one an arm or loop body defined
     NotInScope(TempId),
@@ -59,8 +65,11 @@ pub enum CoreVerifyError {
     KnownFailure(FaultSiteId),
     /// A partial operation with no check before it and no proof it is total on its operands
     UnguardedPartial(TempId),
-    /// A primed read: a successor's values are operands, never read back from a state
+    /// A primed read outside an atom over a step: a successor's values are operands, never
+    /// read back from a state
     PrimedRead,
+    /// A witness outside an ENABLED's search, or a successor generated in one
+    Witness,
     /// A read of the current state where there is none (Init and its constraints)
     StateRead,
     /// A fault site past the program's sites
@@ -142,6 +151,10 @@ enum Region {
     NextBody,
     NextJudge,
     State,
+    /// A liveness atom over a step, which reads both its states
+    Edge,
+    /// The search for an ENABLED's witness from the current state
+    Witness,
 }
 
 impl Region {
@@ -150,13 +163,17 @@ impl Region {
             Region::InitBody => EffectPhase::Init,
             Region::InitJudge => EffectPhase::InitCheck,
             Region::NextBody | Region::NextJudge => EffectPhase::Successor,
-            Region::State => EffectPhase::State,
+            Region::State | Region::Edge | Region::Witness => EffectPhase::State,
         }
     }
 
     fn stage_ok(self, stage: FaultStage) -> bool {
         match self {
-            Region::InitBody | Region::NextBody | Region::State => stage == FaultStage::Next,
+            Region::InitBody
+            | Region::NextBody
+            | Region::State
+            | Region::Edge
+            | Region::Witness => stage == FaultStage::Next,
             Region::InitJudge => stage == FaultStage::Constraint,
             Region::NextJudge => {
                 matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
@@ -167,14 +184,22 @@ impl Region {
     fn reads_state(self) -> bool {
         match self {
             Region::InitBody | Region::InitJudge => false,
-            Region::NextBody | Region::NextJudge | Region::State => true,
+            Region::NextBody
+            | Region::NextJudge
+            | Region::State
+            | Region::Edge
+            | Region::Witness => true,
         }
     }
 
     fn judge(self) -> Region {
         match self {
             Region::InitBody | Region::InitJudge => Region::InitJudge,
-            Region::NextBody | Region::NextJudge | Region::State => Region::NextJudge,
+            Region::NextBody
+            | Region::NextJudge
+            | Region::State
+            | Region::Edge
+            | Region::Witness => Region::NextJudge,
         }
     }
 }
@@ -230,6 +255,30 @@ fn verify_regions(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
     }
     if let Some(view) = &p.view {
         v.scoped(|v| v.block_any(view, Region::State))?;
+    }
+    if let Some(live) = &p.live {
+        // an atom's 1-based number is the code its error returns, and a pruned state's
+        // PROPERTY code packs the property's beside its flags
+        if live.state.len() + live.step.len() > MAX_INVARIANTS {
+            return Err(CoreVerifyError::AbiRange(format!(
+                "more than the {MAX_INVARIANTS} liveness atoms an error code holds"
+            )));
+        }
+        for (at, atom) in live.state.iter().enumerate() {
+            match &atom.value {
+                StateValue::Eval(e) => {
+                    v.scoped(|v| v.block(&e.body, &Sort::Bool, Region::State))?;
+                }
+                // evaluated in one pass over the atoms, so its parts come first
+                StateValue::Compound(c) if c.parts.iter().any(|p| (p >> 1) as usize >= at) => {
+                    return Err(CoreVerifyError::AtomPlan(at));
+                }
+                StateValue::Compound(_) => {}
+            }
+        }
+        for step in &live.step {
+            v.scoped(|v| v.block(&step.eval.body, &Sort::Bool, Region::Edge))?;
+        }
     }
     drop(v);
     Ok(VerifiedProgram {
@@ -321,12 +370,108 @@ impl CoreProgram {
                 self.invariants.len().min(checks.len()),
             ));
         }
+        // only a probe may leave out a check, so its program never stands for a verdict
         if input.request.purpose() == ModelPurpose::VerdictReady
             && uncompiled_checks(input).is_err()
         {
             return Err(CoreVerifyError::CheckPlan(checks.len()));
         }
-        Ok(())
+        self.verify_live(input)
+    }
+
+    /// Check that every PROPERTY has its atoms, in startup's order and numbering
+    fn verify_live(&self, input: &CompilerInput<'_>) -> V {
+        let plan = temporal_plan(input);
+        let checks = &input.checks;
+        let Some(live) = &self.live else {
+            return match has_properties(input) {
+                true => Err(CoreVerifyError::AtomPlan(0)),
+                false => Ok(()),
+            };
+        };
+        /// What startup says one state atom is
+        #[derive(PartialEq)]
+        enum Atom {
+            Eval(AtomSource),
+            Compound(Compound),
+        }
+        let test = |t: &TemporalAtom<'_>| {
+            let e = |x: &Expr| x.id();
+            AtomSource::Test(match t.test {
+                TemporalTest::Pred(p) => TemporalTest::Pred(e(p)),
+                TemporalTest::Enabled { act, sub } => TemporalTest::Enabled {
+                    act: e(act),
+                    sub: e(sub),
+                },
+                TemporalTest::Angle { act, sub, enabled } => TemporalTest::Angle {
+                    act: e(act),
+                    sub: e(sub),
+                    enabled,
+                },
+                TemporalTest::Square { act, sub } => TemporalTest::Square {
+                    act: e(act),
+                    sub: e(sub),
+                },
+                TemporalTest::Implied { act, sub } => TemporalTest::Implied {
+                    act: e(act),
+                    sub: e(sub),
+                },
+            })
+        };
+        let property = |c: &ActiveCheck<'_>| AtomSource::Property(c.expr.id());
+        let state_at = |at: usize| -> Option<Atom> {
+            let tests = plan.map_or(&[][..], |p| &p.state);
+            let compounds = plan.map_or(&[][..], |p| &p.schedule.compounds);
+            if let Some(a) = tests.get(at) {
+                return Some(Atom::Eval(test(a)));
+            }
+            let at = at - tests.len();
+            if let Some(c) = compounds.get(at) {
+                return Some(Atom::Compound(*c));
+            }
+            let c = checks.init.get(at - compounds.len())?;
+            Some(Atom::Eval(property(c)))
+        };
+        let step_at = |at: usize| -> Option<AtomSource> {
+            let tests = plan.map_or(&[][..], |p| &p.step);
+            match tests.get(at) {
+                Some(a) => Some(test(a)),
+                None => checks.action.get(at - tests.len()).map(property),
+            }
+        };
+        for at in 0..=live.state.len() {
+            let found = live.state.get(at).map(|a| match &a.value {
+                StateValue::Eval(e) => Atom::Eval(e.source),
+                StateValue::Compound(c) => Atom::Compound(*c),
+            });
+            if found != state_at(at) {
+                return Err(CoreVerifyError::AtomPlan(at));
+            }
+        }
+        for at in 0..=live.step.len() {
+            if live.step.get(at).map(|s| s.eval.source) != step_at(at) {
+                return Err(CoreVerifyError::AtomPlan(live.state.len() + at));
+            }
+        }
+        if live.first_init + checks.init.len() != live.state.len()
+            || live.first_action + checks.action.len() != live.step.len()
+        {
+            return Err(CoreVerifyError::AtomPlan(
+                live.state.len() + live.step.len(),
+            ));
+        }
+        let guards = plan.iter().flat_map(|p| &p.step).map(|a| match a.test {
+            TemporalTest::Angle { enabled, .. } => enabled,
+            TemporalTest::Pred(_)
+            | TemporalTest::Enabled { .. }
+            | TemporalTest::Square { .. }
+            | TemporalTest::Implied { .. } => None,
+        });
+        let guards = guards.chain(checks.action.iter().map(|_| None));
+        match live.step.iter().zip(guards).position(|(s, g)| s.guard != g) {
+            Some(at) => Err(CoreVerifyError::AtomPlan(live.state.len() + at)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -501,7 +646,7 @@ impl Verifier<'_> {
                     }
                 }
                 Stmt::Effect { effect, site } => {
-                    if r == Region::State {
+                    if r.phase() == EffectPhase::State {
                         return Err(CoreVerifyError::StateEffect);
                     }
                     match effect {
@@ -566,6 +711,10 @@ impl Verifier<'_> {
                         res.map(|()| sort)
                     })?;
                     self.define(*acc, sort)?;
+                }
+                Stmt::Enabled { dst, search } => {
+                    self.scoped(|v| v.action(search, Region::Witness))?;
+                    self.define(*dst, &Sort::Bool)?;
                 }
             }
         }
@@ -779,10 +928,13 @@ impl Verifier<'_> {
 
     fn expr(&self, e: &CoreExpr, r: Region) -> V {
         match e {
-            CoreExpr::ReadPrime(_) => return Err(CoreVerifyError::PrimedRead),
+            CoreExpr::ReadPrime(_) if r != Region::Edge => {
+                return Err(CoreVerifyError::PrimedRead);
+            }
             CoreExpr::ReadVar(_) if !r.reads_state() => return Err(CoreVerifyError::StateRead),
             CoreExpr::Val(_)
             | CoreExpr::ReadVar(_)
+            | CoreExpr::ReadPrime(_)
             | CoreExpr::Unary(..)
             | CoreExpr::Binary(..)
             | CoreExpr::Select { .. }
@@ -837,7 +989,20 @@ impl Verifier<'_> {
             return Err(CoreVerifyError::Plan("a loop with no bound".into()));
         }
         for b in &plan.bounds {
-            match self.operand(&b.domain)? {
+            let set = match &b.domain {
+                Domain::Set(set) => set,
+                Domain::Interval { lo, hi } => {
+                    let ends = [self.operand(lo)?, self.operand(hi)?];
+                    if b.sort != Sort::Int || ends.iter().any(|s| *s != Sort::Int) {
+                        return Err(CoreVerifyError::Plan(format!(
+                            "a bound of sort {:?} over an interval from {:?} to {:?}",
+                            b.sort, ends[0], ends[1]
+                        )));
+                    }
+                    continue;
+                }
+            };
+            match self.operand(set)? {
                 Sort::Set(e) if *e == b.sort || *e == Sort::Bottom => {}
                 other @ Sort::Bottom
                 | other @ Sort::Bool
@@ -867,6 +1032,9 @@ impl Verifier<'_> {
     fn action(&mut self, a: &Action, r: Region) -> V {
         match a {
             Action::Disabled => Ok(()),
+            Action::Found if r == Region::Witness => Ok(()),
+            Action::Generate(_) if r == Region::Witness => Err(CoreVerifyError::Witness),
+            Action::Found => Err(CoreVerifyError::Witness),
             Action::Raise(site) => self.site(*site, r),
             Action::Do(stmts, rest) => {
                 self.stmts(stmts, r)?;

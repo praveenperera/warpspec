@@ -68,6 +68,8 @@ struct Plan {
     storage: Storage,
     depth: Option<NonZeroU32>,
     live_spill_ram: Option<u64>,
+    /// Whether the check builds a temporal graph under `live_spill_ram`, known once it loads
+    spills_graph: bool,
     /// Every option given that only a CPU search has
     cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
@@ -111,12 +113,17 @@ impl CpuOnly {
 
 impl Plan {
     fn interpreter(&self, decline: Option<&str>) -> Result<(), Stop> {
-        if matches!(self.storage.table, Keys::Compact(_))
+        let reason = if matches!(self.storage.table, Keys::Compact(_))
             || self.storage.spill.is_some()
             || self.storage.frontier.is_some()
         {
-            let reason =
-                "compact tables, spill budgets and fixed frontiers require a compiled CPU search";
+            Some("compact tables, spill budgets and fixed frontiers require a compiled CPU search")
+        } else if self.spills_graph {
+            Some("WARPSPEC_LIVE_SPILL_RAM requires a compiled CPU search, whose graph can spill")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             return Err(Stop::Unsupported(match decline {
                 Some(why) => format!("{reason}. Compilation stopped because {why}"),
                 None => reason.into(),
@@ -256,6 +263,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
             spill: None,
             checkpoint,
             graph: graph.is_some(),
+            live_dir: None,
         },
         memory,
     )
@@ -264,6 +272,7 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         storage,
         depth,
         live_spill_ram: r.storage.live_spill_ram,
+        spills_graph: false,
         cpu_only,
         graph,
     })
@@ -283,7 +292,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Err(e) => return output.replaced(&e),
     };
     let mut startup_prints = vec![];
-    let plan = match preflight(&r) {
+    let mut plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
             let mut stop = reason.stop(output.tlc.is_some());
@@ -393,19 +402,16 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     bound,
                     deadlock: ready.checks_deadlock(),
                 });
-                if !matches!(r.backend, Backend::Gpu { .. }) {
-                    if plan.depth.is_some() {
-                        if ready.has_liveness() {
-                            output.hint =
-                                Some("Use --skip-liveness to check only safety properties");
-                        }
-                        ready.admit_dfid()?;
+                if !matches!(r.backend, Backend::Gpu { .. }) && plan.depth.is_some() {
+                    if ready.has_liveness() {
+                        output.hint = Some("Use --skip-liveness to check only safety properties");
                     }
-                    if ready.has_liveness() && plan.live_spill_ram.is_some() {
-                        return Err(Stop::Unsupported(
-                            "WARPSPEC_LIVE_SPILL_RAM requires a spillable liveness graph".into(),
-                        ));
-                    }
+                    ready.admit_dfid()?;
+                }
+                if ready.has_liveness() && plan.live_spill_ram.is_some() {
+                    plan.spills_graph = true;
+                    // the interpreter's probe keeps to no budget either
+                    race.give_up();
                 }
                 // the TLC protocol needs the run's own events, not just a compiled verdict
                 if !matches!(r.mode, Mode::Continue)
@@ -731,6 +737,7 @@ fn execute(
         output.handles = uses_intern;
     }
     let index = exit.index();
+    let liveness = exit.liveness().cloned();
     let (claim, registers, seen_states) = exit.into_parts();
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
@@ -794,6 +801,7 @@ fn execute(
     let bound = ready.bind_packed_claim(&bound, &package, claim, registers, seen)?;
     let (run, verified) = ready.accept_claim(bound)?;
     output.index = index;
+    output.liveness = liveness;
     Ok(report::Completion::finished(run.finish(verified)?))
 }
 
@@ -967,6 +975,7 @@ fn invariant_overflow<'c>(
                     fate,
                     predicate: Predicate::EncodingOverflow {},
                 }),
+            ..
         }) => {
             if !package.matches_slots(claim) {
                 return Err(broken());

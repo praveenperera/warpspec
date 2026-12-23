@@ -18,6 +18,11 @@
 //! constraints only where the state constraints keep the state, each stopping where one is
 //! sure to fail
 //!
+//! An initial-state PROPERTY is evaluated on every initial state and a `[][A]_v` PROPERTY on
+//! every step Next generates, seen before or discarded alike, after the state's invariants. The
+//! liveness atoms are evaluated on every kept state, on its stuttering step and on each step
+//! that leads to a kept state, whose guard may hold
+//!
 //! The constraints, the VIEW and the invariants of a discarded state read each value as the
 //! step assigned it. TLC fingerprints a state once its constraints keep it, and the object
 //! it then explores may have been normalized in place, or built by another path that reached
@@ -41,14 +46,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
-use warpspec_sema::startup::{ActiveConstraint, CompilerInput};
+use warpspec_sema::startup::{ActiveCheck, ActiveConstraint, CompilerInput, TemporalTest};
 use warpspec_value::canon::{CanonValue, Node, Store};
 
 use super::domain::{Cover, Limits, Lost, Val};
 use super::facts::{Fingerprinted, SetFacts, StateFacts};
 use super::rules::Rules;
 use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, Uses, gap};
-use super::{Applications, Capture, SearchPlan};
+use super::{Applications, Capture, Scoped, SearchPlan, tested};
 use crate::pipeline::symmetry::Group;
 
 /// States the walk visits one by one before it keeps covers instead
@@ -465,6 +470,90 @@ impl<'p> Solver<'_, 'p> {
         Ok(())
     }
 
+    /// The PROPERTY conjuncts `checks` on one initial state or step, in order, each where those
+    /// before it may hold
+    fn properties(
+        &mut self,
+        checks: &[Scoped<'p, ActiveCheck<'p>>],
+        cx: impl Fn() -> Cx<'p>,
+    ) -> R<()> {
+        for check in checks {
+            let mut cx = cx();
+            cx.env = environment(&check.frames);
+            let e = check.root.expr;
+            let f = self.rules.root().predicate(e, cx)?;
+            unobserved(e, f.summary())?;
+            if !holds_somewhere(f) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The initial-state PROPERTIES on the initial state `st`
+    fn init_properties(&mut self, st: &Made, fate: Fate) -> R<()> {
+        let checks = &self.search.init_properties;
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let held = self.checked(st, fate);
+        self.properties(checks, || Cx::state(held.clone()))
+    }
+
+    /// The `[][A]_v` PROPERTIES on the step from the kept state `pre` to `post`, which TLC
+    /// checks on every step it generates (`Worker.doNextCheckImplied`)
+    fn action_properties(&mut self, pre: &Made, post: &Made, fate: Fate) -> R<()> {
+        let checks = &self.search.action_properties;
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let (pre, post) = (self.explored(pre), self.checked(post, fate));
+        self.properties(checks, || Cx::step(pre.clone(), post.clone()))
+    }
+
+    /// What the liveness pass reads of the kept state `pre`: its state atoms, and its step
+    /// atoms on the stuttering step and on those to the kept states `posts`, each where its
+    /// guard may hold
+    fn liveness(&mut self, pre: &Made, posts: &[Made]) -> R<()> {
+        let search = self.search;
+        if search.atoms().next().is_none() {
+            return Ok(());
+        }
+        let held = self.explored(pre);
+        let mut holds = Vec::with_capacity(search.state_atoms.len());
+        for atom in &search.state_atoms {
+            let mut cx = Cx::state(held.clone());
+            cx.env = environment(&atom.frames);
+            holds.push(self.atom(atom.root.test, cx)?);
+        }
+        for post in std::iter::once(pre).chain(posts) {
+            let next = self.explored(post);
+            for atom in &search.step_atoms {
+                let test = atom.root.test;
+                if let TemporalTest::Angle {
+                    enabled: Some(k), ..
+                } = test
+                    && !holds[k]
+                {
+                    continue;
+                }
+                let mut cx = Cx::step(held.clone(), next.clone());
+                cx.env = environment(&atom.frames);
+                self.atom(test, cx)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the liveness atom `test` may hold on the path `cx`
+    fn atom(&mut self, test: TemporalTest<&'p Expr>, cx: Cx<'p>) -> R<bool> {
+        let f = self.rules.root().atom(test, cx)?;
+        if let Some(e) = tested(&test).first() {
+            unobserved(e, f.summary())?;
+        }
+        Ok(holds_somewhere(f))
+    }
+
     /// Only kept states consume the requested set capacity and contribute to the VIEW,
     /// which TLC evaluates on the state as assigned to fingerprint it
     fn kept(&mut self, st: &Made) -> R<()> {
@@ -606,6 +695,7 @@ impl<'p> Solver<'_, 'p> {
                     let keep = self.constrained_exact(&mut constraint_holds, &key, &st)?;
                     let fate = Fate::of(keep, || kept_set.insert(self.kept_key(&key, &st)));
                     self.settle_exact(&mut checked, &key, &st, fate)?;
+                    self.init_properties(&st, fate)?;
                     if fate.explored() {
                         join_into(self.search.init, &mut kept, &st.values)?;
                         frontier.push_back(st);
@@ -613,12 +703,15 @@ impl<'p> Solver<'_, 'p> {
                 }
                 Some(_) | None => {
                     exact_mode = false;
-                    if self.constrained(&st)? {
+                    let fate = if self.constrained(&st)? {
                         // the rounds over covers check the kept states
                         join_into(self.search.init, &mut kept, &st.values)?;
+                        Fate::New
                     } else {
                         self.settle(&st, Fate::Discarded)?;
-                    }
+                        Fate::Discarded
+                    };
+                    self.init_properties(&st, fate)?;
                 }
             }
         }
@@ -626,6 +719,8 @@ impl<'p> Solver<'_, 'p> {
 
         let next = self.search.next;
         while exact_mode && let Some(pre) = frontier.pop_front() {
+            let mut steps: Vec<Made> = Vec::new();
+            let mut stepped: HashSet<Checked> = HashSet::new();
             for post in self.successors(&pre)? {
                 let Some(key) = exact(&post.values) else {
                     exact_mode = false;
@@ -642,11 +737,16 @@ impl<'p> Solver<'_, 'p> {
                 let keep = keep_state && self.action_constrained(&pre, &post)?;
                 let fate = Fate::of(keep, || kept_set.insert(self.kept_key(&key, &post)));
                 self.settle_exact(&mut checked, &key, &post, fate)?;
+                self.action_properties(&pre, &post, fate)?;
+                if keep && stepped.insert(self.kept_key(&key, &post)) {
+                    steps.push(post.clone());
+                }
                 if fate.explored() {
                     join_into(next, &mut kept, &post.values)?;
                     frontier.push_back(post);
                 }
             }
+            self.liveness(&pre, &steps)?;
             // every state met so far has its constraint answer recorded once
             if constraint_holds.len() > STATE_LIMIT || !self.all_exact() {
                 exact_mode = false;
@@ -748,11 +848,17 @@ impl<'p> Solver<'_, 'p> {
         for pre in pre_states(next, &kept)? {
             let pre = self.joined(pre);
             self.settle(&pre, Fate::New)?;
+            let mut steps = Vec::new();
             for post in self.successors(&pre)? {
-                if !(self.constrained(&post)? && self.action_constrained(&pre, &post)?) {
+                if self.constrained(&post)? && self.action_constrained(&pre, &post)? {
+                    self.action_properties(&pre, &post, Fate::Seen)?;
+                    steps.push(post);
+                } else {
                     self.settle(&post, Fate::Discarded)?;
+                    self.action_properties(&pre, &post, Fate::Discarded)?;
                 }
             }
+            self.liveness(&pre, &steps)?;
         }
         Ok(())
     }
@@ -803,6 +909,18 @@ impl Fate {
             Fate::New => true,
             Fate::Seen | Fate::Discarded => false,
         }
+    }
+}
+
+/// A PROPERTY's evaluation must leave no trace: TLC evaluates one in an order, and as often,
+/// as its liveness pass and its workers happen to
+fn unobserved(at: &Expr, s: Summary) -> R<()> {
+    match s.effects.any() {
+        true => Err(Halt::Effect {
+            expr: at.id(),
+            why: "a PROPERTY or fairness condition that performs an effect".into(),
+        }),
+        false => Ok(()),
     }
 }
 
