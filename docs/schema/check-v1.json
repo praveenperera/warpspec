@@ -196,7 +196,7 @@
     },
     "violations": {
       "type": ["array", "null"],
-      "description": "With --continue, every kind of failure found, the first as `violation` names it. Null when the check cannot report the full list, including when it reports only failures before a stop.",
+      "description": "With --continue, every kind of failure the search found, in the order it met them: all of them for a search that reached every state, an empty list when none failed, and those up to and including the error when evaluating Init or an invariant raised and ended the search. When a deadlock or a Next error ended it, `failures_before_stop` lists the failures instead. Null or absent for any other check.",
       "items": { "$ref": "#/$defs/found" }
     },
     "failures_before_stop": {
