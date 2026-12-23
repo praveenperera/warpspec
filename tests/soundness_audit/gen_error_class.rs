@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::harness::AUTO_COLD;
 use crate::support::{
     Expect, Tlc, Verdict, assert_every_run, assert_verdict_past, check, check_fixture_with,
-    check_modes, stop_totals, stopped_counts, write_spec,
+    check_modes, stop_totals, write_spec,
 };
 
 const ALL_BACKENDS: [&str; 4] = [AUTO_COLD, "jit", "rustc", "interp"];
@@ -110,6 +110,8 @@ pub(crate) struct Answer<'a> {
     pub(crate) prints: &'a [&'a str],
     /// Each state of the behavior shown, as its variables in name order, `x = 0, y = 1`
     pub(crate) trace: &'a [&'a str],
+    /// Whether the run searched with `--dfid`
+    depth_first: bool,
 }
 
 impl<'a> Answer<'a> {
@@ -120,6 +122,7 @@ impl<'a> Answer<'a> {
             counts: Some(counts),
             prints: &[],
             trace: &[],
+            depth_first: false,
         }
     }
 
@@ -130,6 +133,7 @@ impl<'a> Answer<'a> {
             counts: None,
             prints: &[],
             trace: state,
+            depth_first: false,
         }
     }
 
@@ -143,16 +147,28 @@ impl<'a> Answer<'a> {
         Self { prints, ..self }
     }
 
+    /// This answer from a `--dfid` run
+    pub(crate) fn depth_first(self) -> Self {
+        Self {
+            depth_first: true,
+            ..self
+        }
+    }
+
+    /// The part of the report `v` that holds its counts: the final statistics of a search that
+    /// ran to its end (exit 0, or 10 for a POSTCONDITION false after it) or of a `--dfid` run,
+    /// else the totals where a failure stopped the breadth-first search
+    fn totals<'v>(&self, v: &'v Value) -> &'v Value {
+        if self.depth_first || matches!(self.exit, 0 | 10) {
+            &v["stats"]
+        } else {
+            stop_totals(v)
+        }
+    }
+
     /// Asserts the check labeled `at`, which exited with `code` and reported `v`, gave it
     pub(crate) fn assert(&self, at: &str, code: Option<i32>, v: &Value) {
         assert_eq!(code, Some(self.exit), "{at}: {v}");
-        match self.counts {
-            Some(counts) => assert_eq!(stopped_counts(v), counts, "{at}: {v}"),
-            None => {
-                assert!(v["stats"].is_null(), "{at}: {v}");
-                assert!(stop_totals(v).is_null(), "{at}: {v}");
-            }
-        }
         assert_eq!(v["prints"], serde_json::json!(self.prints), "{at}: {v}");
         let trace: Vec<String> = v["trace"]
             .as_array()
@@ -170,6 +186,16 @@ impl<'a> Answer<'a> {
             })
             .collect();
         assert_eq!(trace, self.trace, "{at}: {v}");
+        // last, so a report that fails here has every other part right
+        if let Some((distinct, generated, depth)) = self.counts {
+            let totals = self.totals(v);
+            let given = ["distinct", "generated", "depth"].map(|k| totals[k].as_u64());
+            let want = [distinct, generated, depth].map(Some);
+            assert_eq!(given, want, "distinct, generated, depth: {at}: {v}");
+        } else {
+            assert!(v["stats"].is_null(), "{at}: {v}");
+            assert!(stop_totals(v).is_null(), "{at}: {v}");
+        }
     }
 }
 
@@ -207,12 +233,12 @@ pub(crate) fn assert_verdict_declined(
     answer: &Answer<'_>,
 ) {
     assert_verdict_past(what, tla, cfg, others, Verdict::Refused, want);
-    assert_answers(what, tla, cfg, others, answer);
     for backend in ["jit", "rustc"] {
         for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
             why.assert(&format!("{what} on {at}"), code, &v);
         }
     }
+    assert_answers(what, tla, cfg, others, answer);
 }
 
 /// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the

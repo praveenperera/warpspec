@@ -6,7 +6,7 @@
 //! everywhere
 
 use crate::gen_error_class::{Answer, Decline, forced};
-use crate::support::{BACKENDS, check, modes, stopped_counts, write_spec};
+use crate::support::{BACKENDS, check, modes, write_spec};
 
 /// The module `name` whose definitions `defs` read `TLCGet(key)`, where `@K@` stands
 fn spec(name: &str, defs: &str, key: &str) -> String {
@@ -115,9 +115,10 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
                     continue;
                 }
                 // TLC prints no depth here
-                let (distinct, generated, depth) = stopped_counts(&v);
-                assert_eq!((distinct, generated), dfid_counts, "{at}: {v}");
-                let answer = Answer::new(dfid, (distinct, generated, depth)).trace(trace);
+                let depth = v["stats"]["depth"].as_u64().expect(&at);
+                let answer = Answer::new(dfid, (dfid_counts.0, dfid_counts.1, depth))
+                    .trace(trace)
+                    .depth_first();
                 answer.assert(&at, code, &v);
             }
         }

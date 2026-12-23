@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::gen_error_class::{Answer, Decline};
 use crate::harness::{AUTO_COLD, json as parse, run};
-use crate::support::{Run, arg, check_every_run, stopped_counts, tlc, write_spec};
+use crate::support::{Run, arg, check_every_run, stop_totals, tlc, write_spec};
 
 /// The trace's variable records, or `None` when the report has no trace
 fn trace(v: &Value) -> Option<Vec<Value>> {
@@ -700,7 +700,6 @@ fn the_alias_replays_the_startup_draw() {
             Run::Interp | Run::AutoCold | Run::AutoWarm => {
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
-                assert_eq!(stopped_counts(&v), (3, 3, 3), "{at}");
                 let states = trace(&v).expect(&at);
                 let pick = &states[0]["pick"];
                 let xs: Vec<Value> = (0..3).map(|x| json!({"x": x, "pick": pick})).collect();
@@ -718,6 +717,9 @@ fn the_alias_replays_the_startup_draw() {
                     ]),
                     "{at}"
                 );
+                let stopped = stop_totals(&v);
+                let given = ["distinct", "generated", "depth"].map(|k| stopped[k].as_u64());
+                assert_eq!(given, [Some(3); 3], "{at}");
             }
         }
     }

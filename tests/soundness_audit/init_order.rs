@@ -1696,7 +1696,9 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
             }
             continue;
         }
-        let answer = Answer::new(75, (0, 0, 0)).prints(&["\"late-init\""]);
+        let answer = Answer::new(75, (0, 0, 0))
+            .prints(&["\"late-init\""])
+            .depth_first();
         answer.assert(&format!("dfid {b}"), code, &v);
         assert_eq!(v["error"]["kind"], "init_evaluation", "dfid {b}: {v}");
         assert!(
