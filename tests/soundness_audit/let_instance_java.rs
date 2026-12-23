@@ -15,9 +15,8 @@ use crate::support::{Verdict, assert_verdict, assert_verdict_past};
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
 /// `LET G == INSTANCE Graphs` dispatches `G!AreConnectedIn` (directly and inside
-/// `G!IsTreeWithRoot`) to TLC's Java override in the interpreter while the compiled tiers
-/// refuse qualified native operators cleanly (exit 1). Confirmed with TLC 2026.12.01:
-/// 2 distinct, 3 generated states (exit 0)
+/// `G!IsTreeWithRoot`) to TLC's Java override on every backend, whose startup computes the
+/// constant invariant. Confirmed with TLC faafd17: 2 distinct, 3 generated states (exit 0)
 #[test]
 fn let_instance_graphs_dispatches_are_connected_in() {
     let tla = "---- MODULE M ----
@@ -36,14 +35,7 @@ Inv ==
      /\\ ~G!AreConnectedIn(1, 2, T)
 ====
 ";
-    assert_verdict_past(
-        "LET G == INSTANCE Graphs",
-        tla,
-        CFG,
-        &[],
-        Verdict::Refused,
-        Verdict::Ok(2, 3),
-    );
+    assert_verdict("LET G == INSTANCE Graphs", tla, CFG, &[], Verdict::Ok(2, 3));
 }
 
 /// Nested `INSTANCE`: a helper module using `LET G == INSTANCE Graphs` instantiated by the
@@ -67,12 +59,11 @@ Next == UNCHANGED x
 Inv == H!TreeCheck([node |-> {1, 2}, edge |-> {<<2, 1>>}], 1)
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "nested INSTANCE of LET G == INSTANCE Graphs",
         main,
         CFG,
         &[("Helper", helper)],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
 }
@@ -202,11 +193,12 @@ Next == UNCHANGED x
 Inv == AreConnectedIn(1, 1, [node |-> {1}, edge |-> 42])
 ====
 ";
-    assert_verdict(
+    assert_verdict_past(
         "AreConnectedIn non-set edge field",
         bad_edge,
         CFG,
         &[],
+        Verdict::Refused,
         Verdict::Error(75),
     );
 
@@ -242,12 +234,11 @@ Next == UNCHANGED x
 Inv == LET E == INSTANCE TLCExt IN E!TLCDefer(TRUE)
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "unused LET E == INSTANCE TLCExt",
         tla,
         CFG,
         &[],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
 }
@@ -605,9 +596,8 @@ fn svg_startup_write_precedes_both_assumption_polarities() {
                     Some(exit),
                     "{op} {backend} {extra:?}: {v}"
                 );
-                if backend == AUTO_COLD {
-                    assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
-                }
+                // tier 0 runs without effects, so it cannot answer a check that writes
+                assert!(v.get("speculative").is_none(), "{backend}: {v}");
                 if exit == 0 {
                     assert_eq!(counts(&v), (1, 2, 1), "{v}");
                 } else {
@@ -648,7 +638,7 @@ fn svg_startup_write_precedes_both_assumption_polarities() {
 /// attempt, and the optional read also detects a missing write by verdict
 #[test]
 fn qualified_csv_write_runs_once_even_when_unused() {
-    use crate::harness::{AUTO_COLD, counts, json, tier0};
+    use crate::harness::{counts, json, tier0};
     use crate::support::{BACKENDS, tlc, write_spec};
 
     let row = if cfg!(windows) { "1\r\n" } else { "1\n" };
@@ -688,9 +678,8 @@ Next == UNCHANGED x
             let v = json(&out);
             assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
             assert_eq!(counts(&v), (1, 2, 1));
-            if backend == AUTO_COLD {
-                assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
-            }
+            // tier 0 runs without effects, so it cannot answer a check that writes
+            assert!(v.get("speculative").is_none(), "{backend}: {v}");
             assert_eq!(
                 std::fs::read_to_string(dir.path().join("out.csv")).unwrap(),
                 row
@@ -711,8 +700,8 @@ Next == UNCHANGED x
     }
 }
 
-/// Java TLC writes 1 then TRUE. The generator cannot compute SimplePath.
-/// Refuse before the search and do not replay the earlier append
+/// Java TLC writes 1 then TRUE. No engine computes SimplePath, so startup stops there without
+/// an answer, after the one append before it, which no fallback to another engine repeats
 #[test]
 fn an_unsupported_startup_write_cannot_pass_silently() {
     use crate::harness::{json, tier0};
@@ -744,15 +733,11 @@ Next == UNCHANGED x
         let v = json(&out);
         assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("startup definition After"),
-            "{v}"
-        );
+        assert_eq!(v["error"]["kind"], "runner", "{v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
         assert!(v["stats"].is_null(), "{v}");
-        assert!(!dir.path().join("before.csv").try_exists().unwrap());
+        let before = std::fs::read_to_string(dir.path().join("before.csv")).unwrap();
+        assert_eq!(before.lines().collect::<Vec<_>>(), ["1"], "{backend}: {v}");
         assert!(!dir.path().join("after.csv").try_exists().unwrap());
     }
 }
@@ -907,4 +892,250 @@ AlsoUnused == LET C == INSTANCE CSV IN Head(<<>>)"#,
         0,
         None,
     );
+}
+
+/// A module `PJ` folding with its operator constant `F`
+const FOLDS_WITH_F: &str = "---- MODULE PJ ----
+EXTENDS SequencesExt
+CONSTANT F(_, _)
+R == FoldLeft(F, 0, <<>>)
+====
+";
+
+/// Module `M` with two states, the definitions `defs` and the invariant `inv`
+fn two_states(defs: &str, inv: &str) -> String {
+    format!(
+        "---- MODULE M ----
+EXTENDS Integers, SequencesExt
+VARIABLE x
+{defs}
+Init == x = 0
+Next == x = 0 /\\ x' = 1
+Inv == {inv}
+====
+"
+    )
+}
+
+const TWO_STATES_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+/// Asserts TLC's evaluation error for a literal passed as an operator, which the compiled
+/// checks may decline instead, but never answer
+fn assert_literal_operator(what: &str, tla: &str, others: &[(&str, &str)]) {
+    assert_verdict_past(
+        what,
+        tla,
+        TWO_STATES_CFG,
+        others,
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+}
+
+/// `Tool.lookup` gives a Java method the literal attached to a definition whose body is a
+/// numeral or a string, however an INSTANCE passes that definition on, and no method takes it
+/// for an operator, even where it would never call it. The expansion's helper for
+/// `WITH F <- G` once hid the literal, so each of these passed with 2 distinct, 2 generated
+/// states. Confirmed with TLC faafd17: exit 75 on the first state
+#[test]
+fn instance_passes_a_literal_operator_to_java_as_tlc_does() {
+    let instance = "I == INSTANCE PJ WITH F <- G";
+    let shapes = [
+        (
+            "WITH F <- G",
+            format!("G(a, b) == 0\n{instance}"),
+            "I!R = 0",
+        ),
+        (
+            "a string",
+            format!("G(a, b) == \"s\"\n{instance}"),
+            "I!R = 0",
+        ),
+        (
+            "WITH F <- F",
+            "F(a, b) == 0\nI == INSTANCE PJ WITH F <- F".into(),
+            "I!R = 0",
+        ),
+        (
+            "an unnamed INSTANCE",
+            "G(a, b) == 0\nINSTANCE PJ WITH F <- G".into(),
+            "R = 0",
+        ),
+        (
+            "LET INSTANCE",
+            "G(a, b) == 0".into(),
+            "LET I == INSTANCE PJ WITH F <- G IN I!R = 0",
+        ),
+        (
+            "a LET operator",
+            String::new(),
+            "LET G(a, b) == 0 I == INSTANCE PJ WITH F <- G IN I!R = 0",
+        ),
+        (
+            "an operator parameter",
+            "G(a, b) == 0\nT(Op(_, _)) == LET I == INSTANCE PJ WITH F <- Op IN I!R".into(),
+            "T(G) = 0",
+        ),
+    ];
+    for (what, defs, inv) in &shapes {
+        let tla = two_states(defs, inv);
+        assert_literal_operator(what, &tla, &[("PJ", FOLDS_WITH_F)]);
+    }
+}
+
+/// The operators TLC accepts beside
+/// [`instance_passes_a_literal_operator_to_java_as_tlc_does`]: one that computes a value, a
+/// LAMBDA or a definition that calls the literal one, `TRUE`, which is no literal node, and a
+/// definition the cfg puts in the literal one's place. Confirmed with TLC faafd17: 2 distinct,
+/// 2 generated states
+#[test]
+fn instance_passes_a_callable_operator_to_java() {
+    let tla = two_states(
+        "Zero(a, b) == 0
+Computed(a, b) == a
+True(a, b) == TRUE
+Wrapped(a, b) == Zero(a, b)
+Q(a, b) == b
+Replaced(a, b) == 0
+I1 == INSTANCE PJ WITH F <- Computed
+I2 == INSTANCE PJ WITH F <- True
+I3 == INSTANCE PJ WITH F <- LAMBDA a, b : Zero(a, b)
+I4 == INSTANCE PJ WITH F <- Wrapped
+I5 == INSTANCE PJ WITH F <- Replaced",
+        "I1!R = 0 /\\ I2!R = 0 /\\ I3!R = 0 /\\ I4!R = 0 /\\ I5!R = 0",
+    );
+    assert_verdict(
+        "callable operators through WITH",
+        &tla,
+        &format!("{TWO_STATES_CFG}CONSTANT Replaced <- Q\n"),
+        &[("PJ", FOLDS_WITH_F)],
+        Verdict::Ok(2, 2),
+    );
+}
+
+/// The rule is the argument's, so it holds for every method taking an operator and through
+/// every INSTANCE around it: `SelectSeq` returns before it reads the operator of an empty
+/// sequence, and `MapThenFoldSet` has no Java method. Confirmed with TLC faafd17: exit 75
+/// where a method reads the literal, else 2 distinct, 2 generated states
+#[test]
+fn literal_operators_follow_each_java_method_through_nested_instances() {
+    let outer = "---- MODULE PK ----
+CONSTANT H(_, _)
+K == INSTANCE PJ WITH F <- H
+R == K!R
+====
+";
+    let tla = two_states(
+        "G(a, b) == 0\nI == INSTANCE PK WITH H <- G",
+        "x = 1 => I!R = I!R",
+    );
+    for fold in [
+        "FoldFunction(F, 0, <<>>)",
+        "FoldSet(F, 0, {})",
+        "SortSeq(<<1>>, F)",
+    ] {
+        let pj = format!(
+            "---- MODULE PJ ----
+EXTENDS TLC, Functions, FiniteSetsExt
+CONSTANT F(_, _)
+R == {fold}
+====
+"
+        );
+        // the first state that reads the operator fails, so the check reaches both states
+        assert_verdict_past(
+            fold,
+            &tla,
+            TWO_STATES_CFG,
+            &[("PJ", &pj), ("PK", outer)],
+            Verdict::Refused,
+            Verdict::Error(76),
+        );
+    }
+    let unread = "---- MODULE PJ ----
+EXTENDS Sequences, FiniteSetsExt
+CONSTANT F(_, _)
+R == /\\ MapThenFoldSet(F, 0, LAMBDA a : a, LAMBDA S : CHOOSE a \\in S : TRUE, {1}) = 0
+     /\\ LET P == INSTANCE PS IN P!R
+====
+";
+    let select = "---- MODULE PS ----
+EXTENDS Sequences
+Z(a) == 0
+R == SelectSeq(<<>>, Z) = <<>>
+====
+";
+    assert_verdict(
+        "literal operators no method reads",
+        &two_states("G(a, b) == 0\nI == INSTANCE PK WITH H <- G", "I!R"),
+        TWO_STATES_CFG,
+        &[("PJ", unread), ("PK", outer), ("PS", select)],
+        Verdict::Ok(2, 2),
+    );
+}
+
+/// A parameterized LET INSTANCE once passed its parameter to a library definition as one more
+/// argument, so the interpreter evaluated the TLA+ body in the place of TLC's Java method:
+/// `FoldBag` stopped with exit 151 and a literal operator passed. Confirmed with TLC faafd17:
+/// 2 distinct, 2 generated states, and exit 75 for the literal
+#[test]
+fn a_parameterized_let_instance_calls_the_java_method() {
+    let bag = "---- MODULE PJ ----
+EXTENDS Naturals, TLC, BagsExt
+CONSTANT zero
+R == FoldBag(LAMBDA a, k : a + k, zero, (1 :> 2) @@ (2 :> 1))
+====
+";
+    assert_verdict(
+        "FoldBag from LET I(zero) == INSTANCE PJ",
+        &two_states("", "LET I(zero) == INSTANCE PJ IN I(10)!R = 14"),
+        TWO_STATES_CFG,
+        &[("PJ", bag)],
+        Verdict::Ok(2, 2),
+    );
+    let own = "---- MODULE PJ ----
+EXTENDS SequencesExt
+CONSTANT zero
+G(a, b) == 0
+R == FoldLeft(G, zero, <<>>)
+====
+";
+    assert_literal_operator(
+        "a literal operator of the parameterized module",
+        &two_states("", "LET I(zero) == INSTANCE PJ IN I(0)!R = 0"),
+        &[("PJ", own)],
+    );
+    assert_literal_operator(
+        "a literal operator passed to a parameterized instance",
+        &two_states(
+            "G(a, b) == 0",
+            "LET I(Op(_, _)) == INSTANCE PJ WITH F <- Op IN I(G)!R = 0",
+        ),
+        &[("PJ", FOLDS_WITH_F)],
+    );
+}
+
+/// An operator parameter an INSTANCE substitutes cannot be named where the instantiated module
+/// binds the same name, so passing it on there is refused rather than read as that other
+/// name. TLC answers both with 2 distinct, 2 generated states
+#[test]
+fn a_captured_operator_parameter_refuses() {
+    let folds = |bound: &str| {
+        format!(
+            "---- MODULE PJ ----
+EXTENDS SequencesExt
+CONSTANT F(_, _)
+S({bound}(_, _)) == FoldLeft(F, 0, <<>>) + {bound}(1, 2)
+R == S(LAMBDA a, b : 5)
+====
+"
+        )
+    };
+    let tla = two_states(
+        "G(a, b) == a\nT(Op(_, _)) == LET I == INSTANCE PJ WITH F <- Op IN I!R",
+        "T(G) = 5",
+    );
+    for (bound, want) in [("Op", Verdict::Refused), ("Other", Verdict::Ok(2, 2))] {
+        assert_verdict(bound, &tla, TWO_STATES_CFG, &[("PJ", &folds(bound))], want);
+    }
 }
