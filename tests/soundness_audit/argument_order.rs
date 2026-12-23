@@ -28,11 +28,16 @@ fn every_eager_operand_is_evaluated_before_tlc_checks_its_kind() {
     for (spec, want) in [
         ("ArgOrderPlus", assert),
         ("ArgOrderMinus", assert),
-        ("ArgOrderEquiv", assert),
         ("ArgOrderCastPlus", raised),
+        ("EquivNotBool", raised),
+    ] {
+        assert_every_run(spec, &[], &Expect::everywhere(want));
+        assert_promoted(spec, &want);
+    }
+    for (spec, want) in [
+        ("ArgOrderEquiv", assert),
         ("ArgOrderCastLt", module),
         ("ArgOrderApp", raised),
-        ("EquivNotBool", raised),
     ] {
         assert_every_run(spec, &[], &tier0(want));
         assert_promoted(spec, &want);

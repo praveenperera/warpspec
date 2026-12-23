@@ -1409,6 +1409,7 @@ fn load_inner(
         apart: Apart::new(),
         substitutions: HashSet::new(),
         substituted_copies: HashSet::new(),
+        let_instance_names: HashMap::new(),
     };
     if !cfg.possible.is_empty() {
         load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
@@ -1523,6 +1524,7 @@ fn load_inner(
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
     loader.substituted_copies = scope.substituted_copies;
+    loader.let_instance_names = scope.let_instance_names;
     loader.parsed = parsed;
     let mut program = loader.finish(&cfg, opts, mode, &fresh, &bindings)?;
     program.modules = checked
@@ -1596,6 +1598,9 @@ struct LoadScope<'s> {
     /// copies in an enclosing instance)
     substitutions: HashSet<String>,
     substituted_copies: HashSet<String>,
+    /// Unqualified identifier spellings inside the exported definitions of `LET INSTANCE`
+    /// modules, keyed by the enclosing definition's `(origin_module, origin_name)`
+    let_instance_names: HashMap<(String, String), HashSet<String>>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -1931,6 +1936,20 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
     let mut decl_params = HashMap::new();
     for d in &m.defs {
         if has_let_instance(&d.body) {
+            let key = scope
+                .scoping
+                .renamed
+                .get(&d.name)
+                .filter(|(owner, _)| owner == &m.name)
+                .cloned()
+                .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
+            let mut names = HashSet::new();
+            collect_pre_expand_names(scope, &d.body, &mut names);
+            scope
+                .let_instance_names
+                .entry(key)
+                .or_default()
+                .extend(names);
             collect_inst_info(
                 scope,
                 &mut groups,
@@ -1976,6 +1995,251 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 lower::alpha_rename_let_instance_shadows_ast(&a.expr, &ext_names, &decl_params);
             a.expr = walk(scope, &mut groups, &cleaned);
         }
+    }
+}
+
+/// Collects every unqualified identifier spelling that TLC's `getLevelBound` visits inside
+/// a definition before `Ast::LetInstance` nodes are expanded into `Ast::Let`, so private
+/// `LOCAL INSTANCE` helpers of instantiated modules are not conflated with `LetInNode.getLets()`
+fn collect_pre_expand_names(scope: &LoadScope<'_>, a: &Ast, out: &mut HashSet<String>) {
+    match a {
+        Ast::Lambda(..) => {}
+        Ast::Ident(n) => {
+            let raw = lower::strip_hygiene_suffix(n.as_str());
+            if !raw.contains('!') {
+                out.insert(raw.to_string());
+            }
+        }
+        Ast::Apply(n, args) => {
+            let raw = lower::strip_hygiene_suffix(n.as_str());
+            if !raw.contains('!') {
+                out.insert(raw.to_string());
+            }
+            for arg in args {
+                collect_pre_expand_names(scope, arg, out);
+            }
+        }
+        Ast::Let(defs, body) => {
+            for ld in defs {
+                collect_pre_expand_names(scope, &ld.body, out);
+            }
+            collect_pre_expand_names(scope, body, out);
+        }
+        Ast::LetInstance(inst, body) => {
+            collect_exported_module_names(scope, &inst.module, &mut HashSet::new(), out);
+            for (_, e) in &inst.subs {
+                collect_pre_expand_names(scope, e, out);
+            }
+            collect_pre_expand_names(scope, body, out);
+        }
+        _ => {
+            for c in lower::children(a) {
+                collect_pre_expand_names(scope, c, out);
+            }
+        }
+    }
+}
+
+/// Walks the exported definitions of `module` (and modules it transitively EXTENDS or
+/// non-locally instantiates), plus any module-local helpers those definitions call, collecting
+/// every unqualified `OpApplNode` spelling TLC checks against `opName.getVarLoc() >= 0`
+fn collect_exported_module_names(
+    scope: &LoadScope<'_>,
+    module: &str,
+    visited_mods: &mut HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    fn collect_local_instance_defs<'s>(
+        scope: &'s LoadScope<'_>,
+        module: &str,
+        prefix: &str,
+        seen: &mut HashSet<String>,
+        local_defs: &mut HashMap<String, &'s Def>,
+    ) {
+        if !seen.insert(module.to_string()) {
+            return;
+        }
+        let m = match (scope.sources.get(module), scope.standard.get(module)) {
+            (Some(Ok(m)), _) | (_, Some((m, _))) => m,
+            _ => return,
+        };
+        for ext in &m.extends {
+            collect_local_instance_defs(scope, ext, prefix, seen, local_defs);
+        }
+        for inst in &m.instances {
+            if !inst.local {
+                let next_prefix = if inst.name.is_empty() {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix}{}!", inst.name)
+                };
+                collect_local_instance_defs(scope, &inst.module, &next_prefix, seen, local_defs);
+            }
+        }
+        for d in &m.defs {
+            let exported = scope
+                .bindings
+                .plan
+                .symbol(&m.name, &d.name)
+                .is_none_or(|s| s.is_exported());
+            let arity = lower::pinst::written_arity(d);
+            // Java-overridden operators resolve to MethodValue in getLevelBoundAppl and do
+            // not walk their TLA+ body when called through a LOCAL INSTANCE
+            if exported && !warpspec_sema::overrides::installed(&m.name, &d.name, arity) {
+                local_defs
+                    .entry(format!("{prefix}{}", d.name))
+                    .or_insert(d.as_ref());
+            }
+        }
+    }
+
+    fn walk_body(
+        a: &Ast,
+        local_defs: &HashMap<String, &Def>,
+        seen_local: &mut HashSet<String>,
+        scope: &LoadScope<'_>,
+        visited_mods: &mut HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        match a {
+            // SANY represents LAMBDA as an OpArgNode, whose getLevelBound is 0
+            Ast::Lambda(..) => {}
+            Ast::Ident(n) => {
+                let raw = lower::strip_hygiene_suffix(n.as_str());
+                if !raw.contains('!') {
+                    out.insert(raw.to_string());
+                }
+                if let Some(ld) = local_defs.get(n.as_str())
+                    && seen_local.insert(n.to_string())
+                {
+                    walk_body(&ld.body, local_defs, seen_local, scope, visited_mods, out);
+                }
+            }
+            Ast::Apply(n, args) => {
+                let raw = lower::strip_hygiene_suffix(n.as_str());
+                if !raw.contains('!') {
+                    out.insert(raw.to_string());
+                }
+                if let Some(ld) = local_defs.get(n.as_str())
+                    && seen_local.insert(n.to_string())
+                {
+                    walk_body(&ld.body, local_defs, seen_local, scope, visited_mods, out);
+                }
+                for arg in args {
+                    walk_body(arg, local_defs, seen_local, scope, visited_mods, out);
+                }
+            }
+            Ast::Let(defs, body) => {
+                for ld in defs {
+                    walk_body(&ld.body, local_defs, seen_local, scope, visited_mods, out);
+                }
+                walk_body(body, local_defs, seen_local, scope, visited_mods, out);
+            }
+            Ast::LetInstance(nested, body) => {
+                collect_exported_module_names(scope, &nested.module, visited_mods, out);
+                for (_, e) in &nested.subs {
+                    walk_body(e, local_defs, seen_local, scope, visited_mods, out);
+                }
+                walk_body(body, local_defs, seen_local, scope, visited_mods, out);
+            }
+            _ => {
+                for c in lower::children(a) {
+                    walk_body(c, local_defs, seen_local, scope, visited_mods, out);
+                }
+            }
+        }
+    }
+
+    if !visited_mods.insert(module.to_string()) {
+        return;
+    }
+    let m = match (scope.sources.get(module), scope.standard.get(module)) {
+        (Some(Ok(m)), _) | (_, Some((m, _))) => m,
+        _ => return,
+    };
+    for ext in &m.extends {
+        collect_exported_module_names(scope, ext, visited_mods, out);
+    }
+    let is_local = |name: &str| {
+        scope
+            .bindings
+            .plan
+            .symbol(&m.name, name)
+            .is_some_and(|s| !s.is_exported())
+    };
+    let mut local_defs: HashMap<String, &Def> = m
+        .defs
+        .iter()
+        .filter(|d| is_local(&d.name))
+        .map(|d| (d.name.clone(), d.as_ref()))
+        .collect();
+    for inst in &m.instances {
+        if inst.local {
+            let prefix = if inst.name.is_empty() {
+                String::new()
+            } else {
+                format!("{}!", inst.name)
+            };
+            collect_local_instance_defs(
+                scope,
+                &inst.module,
+                &prefix,
+                &mut HashSet::new(),
+                &mut local_defs,
+            );
+        }
+    }
+    let mut seen_local: HashSet<String> = HashSet::new();
+    for inst in &m.instances {
+        if !inst.local {
+            collect_exported_module_names(scope, &inst.module, visited_mods, out);
+            for (_, e) in &inst.subs {
+                walk_body(e, &local_defs, &mut seen_local, scope, visited_mods, out);
+            }
+        }
+    }
+    for d in &m.defs {
+        if !is_local(&d.name) {
+            walk_body(
+                &d.body,
+                &local_defs,
+                &mut seen_local,
+                scope,
+                visited_mods,
+                out,
+            );
+        }
+    }
+}
+
+/// Whether `a` contains an unqualified identifier or call whose original TLA+ spelling matches
+/// a state variable in `vars`, matching TLC's `opName.getVarLoc() >= 0` check in
+/// `SymbolNodeValueLookupProvider.getLevelBoundAppl`
+fn ast_hits_var_name(a: &Ast, vars: &HashMap<String, u32>) -> bool {
+    if vars.is_empty() {
+        return false;
+    }
+    match a {
+        Ast::Lambda(..) => false,
+        Ast::Ident(n) => {
+            let raw = lower::strip_hygiene_suffix(n.as_str());
+            !raw.contains('!') && vars.contains_key(raw)
+        }
+        Ast::Apply(n, args) => {
+            let raw = lower::strip_hygiene_suffix(n.as_str());
+            (!raw.contains('!') && vars.contains_key(raw))
+                || args.iter().any(|c| ast_hits_var_name(c, vars))
+        }
+        Ast::Let(defs, body) => {
+            defs.iter().any(|d| ast_hits_var_name(&d.body, vars)) || ast_hits_var_name(body, vars)
+        }
+        Ast::LetInstance(inst, body) => {
+            inst.subs.iter().any(|(_, e)| ast_hits_var_name(e, vars))
+                || ast_hits_var_name(body, vars)
+        }
+        _ => lower::children(a)
+            .into_iter()
+            .any(|c| ast_hits_var_name(c, vars)),
     }
 }
 
@@ -2187,6 +2451,10 @@ struct Loader<'a> {
     /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
     /// too, by name, which say where a lowered expression is written ([`Self::locate`])
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// Unqualified identifier spellings from exported definitions of `LET INSTANCE` modules,
+    /// keyed by the enclosing definition's `(origin_module, origin_name)`, matching TLC's
+    /// `getLevelBound` walk of `LetInNode.getLets()`
+    let_instance_names: HashMap<(String, String), HashSet<String>>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -2248,6 +2516,7 @@ impl<'a> Loader<'a> {
             replaced_defs: HashMap::new(),
             cfg_overrides,
             parsed: HashMap::new(),
+            let_instance_names: HashMap::new(),
         };
         for (mi, m) in modules.iter().enumerate() {
             for d in &m.defs {
@@ -2660,7 +2929,9 @@ impl<'a> Loader<'a> {
                     constant: c.constant.clone(),
                     by: c.by.clone(),
                     op: c.of,
-                    on_failure: if self.above_constant(&self.defs[c.of.index()].body) {
+                    on_failure: if !ops[c.of.index()].constant
+                        || self.above_constant(&self.defs[c.of.index()].body)
+                    {
                         SubstituteFailure::StopsCfg
                     } else {
                         SubstituteFailure::Dropped
@@ -3411,14 +3682,14 @@ impl<'a> Loader<'a> {
                             )));
                 let globals = if use_java_g { &java_g } else { &g };
                 let mut least_level = 0;
-                let body = match warpspec_sema::resolve::java_def_body(
+                let (body, is_java_override) = match warpspec_sema::resolve::java_def_body(
                     globals.library,
                     om,
                     on,
                     params,
                     true,
                 ) {
-                    Some(body) => body,
+                    Some(body) => (body, true),
                     None => {
                         let mut c = match apart {
                             Some(f) => Resolver::primed_apart(globals, f),
@@ -3437,7 +3708,7 @@ impl<'a> Loader<'a> {
                                 LevelSemantics::TlcBound,
                             ));
                         }
-                        e
+                        (e, false)
                     }
                 };
                 if let Some(parsed) = self.parsed.get(om) {
@@ -3446,6 +3717,15 @@ impl<'a> Loader<'a> {
                 let read_once = warpspec_sema::resolve::read_once(&body, params);
                 let recursive = d.in_recursive;
                 let library = self.library_def(OpId::from_index(id));
+                // TLC's getLevelBoundAppl checks opName.getVarLoc() >= 0 before lookup for any
+                // non-builtin OpApplNode, and LetInNode walks every non-local OpDefNode body
+                // directly (even Java-overridden ones)
+                let named_as_variable = (self.vars.contains_key(on) && !d.name.contains('!'))
+                    || (!is_java_override
+                        && match self.let_instance_names.get(&(om.clone(), on.clone())) {
+                            Some(names) => names.iter().any(|n| self.vars.contains_key(n)),
+                            None => ast_hits_var_name(&d.body, &self.vars),
+                        });
                 Ok(OpDef {
                     name: d.name.clone(),
                     params: params.clone(),
@@ -3457,7 +3737,7 @@ impl<'a> Loader<'a> {
                     startup: Default::default(),
                     startup_reads_state: false,
                     least_level,
-                    named_as_variable: self.vars.contains_key(on) && !d.name.contains('!'),
+                    named_as_variable,
                     uses_cfg_replace,
                     recursive,
                     library,
@@ -3476,7 +3756,12 @@ impl<'a> Loader<'a> {
                 op.least_level = op.least_level.max(self.sany_level(i));
             }
         }
-        let levels = crate::level::op_levels(&ops, LevelSemantics::TlcBound);
+        let mut levels = crate::level::op_levels(&ops, LevelSemantics::TlcBound);
+        for (i, op) in ops.iter().enumerate() {
+            if op.named_as_variable {
+                levels[i] = levels[i].max(Level::State);
+            }
+        }
         let sany_levels = crate::level::op_levels(&ops, LevelSemantics::SanyLexical);
         let volatile = op_volatile(&ops);
         let effectful = op_effectful(&ops);
@@ -5362,7 +5647,11 @@ impl<'a> Loader<'a> {
             Some(_) if self.spec_level(ident, &None) > Level::State => Err(unsupported(format!(
                 "the SPECIFICATION's conjunct {n}, which is above state level"
             ))),
-            Some((id, d)) if d.params.is_empty() && !self.above_constant(ident) => {
+            Some((id, d))
+                if d.params.is_empty()
+                    && ops[id.index()].constant
+                    && !self.above_constant(ident) =>
+            {
                 if !replaced && ops[id.index()].startup.keeps_value() {
                     out.checks.push(SpecConstant::Def(n.to_string(), id));
                     Ok(())
@@ -5686,8 +5975,10 @@ impl ApartReach<'_, '_> {
         }
         if let Ast::Ident(n) | Ast::Apply(n, _) = a {
             if f.contains(n.as_str()) {
-                if let Some(i) = from {
-                    self.reads[i] = true;
+                if let Some(i) = from
+                    && let Some(read) = self.reads.get_mut(i)
+                {
+                    *read = true;
                 }
             // a refused occurrence stops loading where its definition is compiled
             } else if let Ok(Some(h)) = self.loader.resolve_op(n)
@@ -5705,8 +5996,10 @@ impl ApartReach<'_, '_> {
                         j
                     }
                 };
-                if let Some(i) = from {
-                    self.calls[i].push(j);
+                if let Some(i) = from
+                    && let Some(calls) = self.calls.get_mut(i)
+                {
+                    calls.push(j);
                 }
             }
         }

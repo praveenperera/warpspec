@@ -1242,6 +1242,59 @@ mod tests {
             )]
         );
     }
+
+    #[test]
+    fn members_with_interned_handles_require_arena_and_strict_order() {
+        let layout = Layout::new(
+            2,
+            vec![Var {
+                name: "s".into(),
+                lay: Lay::Members {
+                    count: pos(0, 0, 2),
+                    elems: vec![
+                        Lay::Leaf {
+                            at: pos(0, 2, 32),
+                            ty: Ty::Handle,
+                        },
+                        Lay::Leaf {
+                            at: pos(1, 0, 32),
+                            ty: Ty::Handle,
+                        },
+                    ],
+                },
+            }],
+            vec![],
+            vec![vec![Val::Str("a".into()), Val::Str("b".into())]],
+        )
+        .unwrap();
+        assert!(layout.uses_intern());
+        let arena = |id: u32| match id {
+            1 => Some(Val::Str("a".into())),
+            2 => Some(Val::Str("b".into())),
+            3 => Some(Val::Str("unknown".into())),
+            _ => None,
+        };
+        let state = |n: u64, h0: u64, h1: u64| [n | (h0 << 2), h1];
+        assert_eq!(
+            layout.try_decode_var(&state(1, 1, 0), 0),
+            Err(DecodeError::MissingArena)
+        );
+        assert_eq!(
+            layout.try_decode_var_with(&state(1, 9, 0), 0, &arena),
+            Err(DecodeError::InvalidHandle(9))
+        );
+        assert_eq!(
+            layout.try_decode_var_with(&state(2, 1, 2), 0, &arena),
+            Ok(Val::Set(vec![Val::Str("a".into()), Val::Str("b".into())]))
+        );
+        // reversed, duplicate, and strings outside any shared universe are rejected
+        for bad in [state(2, 2, 1), state(2, 1, 1), state(2, 1, 3)] {
+            assert_eq!(
+                layout.try_decode_var_with(&bad, 0, &arena),
+                Err(DecodeError::MemberOrder)
+            );
+        }
+    }
 }
 
 #[cfg(kani)]

@@ -15,8 +15,11 @@ use crate::support::{Verdict, assert_verdict, assert_verdict_past};
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
 /// `LET G == INSTANCE Graphs` dispatches `G!AreConnectedIn` (directly and inside
-/// `G!IsTreeWithRoot`) to TLC's Java override on every backend, whose startup computes the
-/// constant invariant. Confirmed with TLC faafd17: 2 distinct, 3 generated states (exit 0)
+/// `G!IsTreeWithRoot`) to TLC's Java override: with `VARIABLE x`, `Graphs` defines operators
+/// mentioning `x`, so TLC's `getLevelBound` treats `Inv` as state-level (evaluated by the
+/// interpreter and declined by compiled backends); with a non-colliding variable `state`,
+/// startup folds the constant invariant on every backend. Confirmed with TLC: 2 distinct,
+/// 3 generated states (exit 0)
 #[test]
 fn let_instance_graphs_dispatches_are_connected_in() {
     let tla = "---- MODULE M ----
@@ -35,7 +38,26 @@ Inv ==
      /\\ ~G!AreConnectedIn(1, 2, T)
 ====
 ";
-    assert_verdict("LET G == INSTANCE Graphs", tla, CFG, &[], Verdict::Ok(2, 3));
+    assert_verdict_past(
+        "LET G == INSTANCE Graphs (state-level via VARIABLE x)",
+        tla,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(2, 3),
+    );
+    let folded = tla
+        .replace("VARIABLE x", "VARIABLE state")
+        .replace("x = ", "state = ")
+        .replace("x' = ", "state' = ")
+        .replace("UNCHANGED x", "UNCHANGED state");
+    assert_verdict(
+        "LET G == INSTANCE Graphs (startup-folded via VARIABLE state)",
+        &folded,
+        CFG,
+        &[],
+        Verdict::Ok(2, 3),
+    );
 }
 
 /// Nested `INSTANCE`: a helper module using `LET G == INSTANCE Graphs` instantiated by the
@@ -59,9 +81,21 @@ Next == UNCHANGED x
 Inv == H!TreeCheck([node |-> {1, 2}, edge |-> {<<2, 1>>}], 1)
 ====
 ";
-    assert_verdict(
-        "nested INSTANCE of LET G == INSTANCE Graphs",
+    assert_verdict_past(
+        "nested INSTANCE of LET G == INSTANCE Graphs (VARIABLE x)",
         main,
+        CFG,
+        &[("Helper", helper)],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+    let folded = main
+        .replace("VARIABLE x", "VARIABLE state")
+        .replace("x = 0", "state = 0")
+        .replace("UNCHANGED x", "UNCHANGED state");
+    assert_verdict(
+        "nested INSTANCE of LET G == INSTANCE Graphs (VARIABLE state)",
+        &folded,
         CFG,
         &[("Helper", helper)],
         Verdict::Ok(1, 2),
@@ -72,7 +106,9 @@ Inv == H!TreeCheck([node |-> {1, 2}, edge |-> {<<2, 1>>}], 1)
 /// (`TLCExt!TLCDefer`) Java overrides all dispatch through `LET I == INSTANCE Mod` in the
 /// interpreter rather than evaluating the pure TLA+ bodies (where `IsABag(1)` fails on
 /// `DOMAIN 1`, `FoldBag` gives 34 instead of 14, and `TLCDefer(1 \div 0)` divides by zero).
-/// Confirmed with TLC 2026.12.01: each passes with 1 distinct, 2 generated states (exit 0)
+/// Confirmed with TLC 2026.12.01: each passes with 1 distinct, 2 generated states (exit 0);
+/// `Bags` and `BagsExt` reference `x` so `VARIABLE x` checks `Inv` on states while a
+/// non-colliding variable folds `Inv` at startup on every backend
 #[test]
 fn let_instance_dispatches_value_higher_order_and_lazy_java_overrides() {
     let bags = "---- MODULE M ----
@@ -83,9 +119,20 @@ Next == UNCHANGED x
 Inv == LET B == INSTANCE Bags IN ~B!IsABag(1) /\\ B!IsABag(1 :> 2)
 ====
 ";
-    crate::support::assert_startup_verdict(
-        "LET B == INSTANCE Bags IsABag",
+    assert_verdict_past(
+        "LET B == INSTANCE Bags IsABag (VARIABLE x)",
         bags,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+    assert_verdict(
+        "LET B == INSTANCE Bags IsABag (VARIABLE state)",
+        &bags
+            .replace("VARIABLE x", "VARIABLE state")
+            .replace("x = 0", "state = 0")
+            .replace("UNCHANGED x", "UNCHANGED state"),
         CFG,
         &[],
         Verdict::Ok(1, 2),
@@ -99,9 +146,20 @@ Next == UNCHANGED x
 Inv == LET B == INSTANCE BagsExt IN B!FoldBag(LAMBDA a, k : a + k, 10, (1 :> 2) @@ (2 :> 1)) = 14
 ====
 ";
-    crate::support::assert_startup_verdict(
-        "LET B == INSTANCE BagsExt FoldBag",
+    assert_verdict_past(
+        "LET B == INSTANCE BagsExt FoldBag (VARIABLE x)",
         fold_bag,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+    assert_verdict(
+        "LET B == INSTANCE BagsExt FoldBag (VARIABLE state)",
+        &fold_bag
+            .replace("VARIABLE x", "VARIABLE state")
+            .replace("x = 0", "state = 0")
+            .replace("UNCHANGED x", "UNCHANGED state"),
         CFG,
         &[],
         Verdict::Ok(1, 2),
@@ -1065,9 +1123,21 @@ Z(a) == 0
 R == SelectSeq(<<>>, Z) = <<>>
 ====
 ";
-    assert_verdict(
-        "literal operators no method reads",
+    assert_verdict_past(
+        "literal operators no method reads (VARIABLE x)",
         &two_states("G(a, b) == 0\nI == INSTANCE PK WITH H <- G", "I!R"),
+        TWO_STATES_CFG,
+        &[("PJ", unread), ("PK", outer), ("PS", select)],
+        Verdict::Refused,
+        Verdict::Ok(2, 2),
+    );
+    let unread_folded = two_states("G(a, b) == 0\nI == INSTANCE PK WITH H <- G", "I!R")
+        .replace("VARIABLE x", "VARIABLE state")
+        .replace("x = 0", "state = 0")
+        .replace("x' = 1", "state' = 1");
+    assert_verdict(
+        "literal operators no method reads (VARIABLE state)",
+        &unread_folded,
         TWO_STATES_CFG,
         &[("PJ", unread), ("PK", outer), ("PS", select)],
         Verdict::Ok(2, 2),
@@ -1086,11 +1156,12 @@ CONSTANT zero
 R == FoldBag(LAMBDA a, k : a + k, zero, (1 :> 2) @@ (2 :> 1))
 ====
 ";
-    assert_verdict(
+    assert_verdict_past(
         "FoldBag from LET I(zero) == INSTANCE PJ",
         &two_states("", "LET I(zero) == INSTANCE PJ IN I(10)!R = 14"),
         TWO_STATES_CFG,
         &[("PJ", bag)],
+        Verdict::Refused,
         Verdict::Ok(2, 2),
     );
     let own = "---- MODULE PJ ----
@@ -1194,13 +1265,21 @@ fn an_instance_may_bind_the_name_of_the_operator_it_is_given() {
        /\\ Java(First) = <<8, 8, 8, 8, 8, 8, 8, 8, 8, 8>>
        /\\ Nested(Second) = 14";
     let unused = format!("{PASSES_OP}\nUnused == Java(Literal)");
-    for (what, defs, inv) in [
-        ("definitions nothing uses", unused.as_str(), "x < 2"),
-        ("definitions the invariant uses", PASSES_OP, used),
-    ] {
-        let tla = two_states(defs, inv);
-        assert_verdict(what, &tla, TWO_STATES_CFG, &BIND_OP, Verdict::Ok(2, 2));
-    }
+    assert_verdict(
+        "definitions nothing uses",
+        &two_states(&unused, "x < 2"),
+        TWO_STATES_CFG,
+        &BIND_OP,
+        Verdict::Ok(2, 2),
+    );
+    assert_verdict_past(
+        "definitions the invariant uses",
+        &two_states(PASSES_OP, used),
+        TWO_STATES_CFG,
+        &BIND_OP,
+        Verdict::Refused,
+        Verdict::Ok(2, 2),
+    );
 }
 
 /// The literal reaches the Java method past the other `Op` as well. Confirmed with TLC faafd17:
@@ -1210,4 +1289,273 @@ fn a_literal_operator_reaches_java_where_its_name_is_bound() {
     for inv in ["Java(Literal) # 0", "Nested(Literal) # 0"] {
         assert_literal_operator(inv, &two_states(PASSES_OP, inv), &BIND_OP);
     }
+}
+
+/// TLC's `SymbolNodeValueLookupProvider.getLevelBound` walks every non-local `OpDefNode` of a
+/// `LET INSTANCE` and checks `opName.getVarLoc() >= 0` before lookup on every non-builtin
+/// `OpApplNode`. When any walked parameter, bound variable, or substituted name shares a root
+/// `VARIABLE`'s spelling, the definition is above constant level and its `PrintT` does not run
+/// at startup; when no spelling collides (or inside a `LAMBDA` `OpArgNode`, record field,
+/// unused `LOCAL` helper, or direct top-level Java override), startup evaluates and prints it
+/// once. Confirmed against TLC (`-workers 1`)
+#[test]
+fn let_instance_level_bound_skips_startup_print_on_var_name_collision() {
+    use crate::harness::{counts, json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+
+    let helper = "---- MODULE Helper ----
+EXTENDS Naturals
+LOCAL UnusedLocal(x) == x + 1
+LOCAL UsedLocal(x) == x + 1
+CallsLocal == UsedLocal(1)
+ParamX(x) == x + 1
+QuantX(y) == \\E x \\in {y} : x = y
+PlainY(y) == y + 1
+Apply(Op(_)) == Op(1)
+LambdaX == Apply(LAMBDA x : x + 1)
+====
+";
+    let pj_var = "---- MODULE PJVar ----
+EXTENDS Naturals
+VARIABLE v
+Unused(x) == x + 1
+R == v + 1
+====
+";
+    let pj_local_unused = "---- MODULE PJLocUnused ----
+EXTENDS Naturals
+LOCAL Foo(x) == x + 1
+R == 1
+====
+";
+    let pj_local_used = "---- MODULE PJLocUsed ----
+EXTENDS Naturals
+LOCAL Foo(x) == x + 1
+R == Foo(1)
+====
+";
+    let pj_const_x = "---- MODULE PJConstX ----
+EXTENDS Naturals
+CONSTANT x
+R == x + 1
+====
+";
+
+    let cases: [(&str, &str, &str, bool); 11] = [
+        (
+            "LET INSTANCE PJ (SequencesExt) with VARIABLE x",
+            "x",
+            "G(a, b) == a + b\nC == LET I == INSTANCE PJ WITH F <- G IN PrintT(\"hi\") /\\ I!R = 0",
+            false,
+        ),
+        (
+            "LET INSTANCE PJ (SequencesExt) with VARIABLE state",
+            "state",
+            "G(a, b) == a + b\nC == LET I == INSTANCE PJ WITH F <- G IN PrintT(\"hi\") /\\ I!R = 0",
+            true,
+        ),
+        (
+            "LET INSTANCE PJVar (VARIABLE v, unused x) with VARIABLE x",
+            "x",
+            "C == LET I == INSTANCE PJVar WITH v <- 1 IN PrintT(\"hi\") /\\ I!R = 2",
+            false,
+        ),
+        (
+            "LET INSTANCE PJVar (VARIABLE v, unused x) with VARIABLE state",
+            "state",
+            "C == LET I == INSTANCE PJVar WITH v <- 1 IN PrintT(\"hi\") /\\ I!R = 2",
+            true,
+        ),
+        (
+            "LET INSTANCE unused LOCAL Foo(x) prints",
+            "x",
+            "C == LET I == INSTANCE PJLocUnused IN PrintT(\"hi\") /\\ I!R = 1",
+            true,
+        ),
+        (
+            "LET INSTANCE called LOCAL Foo(x) skips startup print",
+            "x",
+            "C == LET I == INSTANCE PJLocUsed IN PrintT(\"hi\") /\\ I!R = 2",
+            false,
+        ),
+        (
+            "LET INSTANCE CONSTANT x WITH x <- 1 skips startup print",
+            "x",
+            "C == LET I == INSTANCE PJConstX WITH x <- 1 IN PrintT(\"hi\") /\\ I!R = 2",
+            false,
+        ),
+        (
+            "EXTENDS Helper ParamX(x) and QuantX(y) skip startup print",
+            "x",
+            "C == PrintT(\"hi\") /\\ ParamX(1) = 2\nC2 == PrintT(\"hi2\") /\\ QuantX(1)",
+            false,
+        ),
+        (
+            "EXTENDS Helper PlainY(y) and record field .x print",
+            "x",
+            "C == PrintT(\"hi\") /\\ PlainY(1) = 2 /\\ [x |-> 1].x = 1",
+            true,
+        ),
+        (
+            "LAMBDA x OpArgNode still prints at startup",
+            "x",
+            "C == PrintT(\"hi\") /\\ LambdaX = 2",
+            true,
+        ),
+        (
+            "top-level I == INSTANCE PJ with Java FoldLeft still prints",
+            "x",
+            "G(a, b) == a + b\nI == INSTANCE PJ WITH F <- G\nC == PrintT(\"hi\") /\\ I!R = 0",
+            true,
+        ),
+    ];
+
+    for (what, var, defs, prints) in cases {
+        let tla = format!(
+            "---- MODULE M ----
+EXTENDS Integers, TLC, SequencesExt, Helper
+VARIABLE {var}
+{defs}
+Init == {var} = 0
+Next == UNCHANGED {var}
+====
+"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            for (name, body) in [
+                ("PJ", FOLDS_WITH_F),
+                ("Helper", helper),
+                ("PJVar", pj_var),
+                ("PJLocUnused", pj_local_unused),
+                ("PJLocUsed", pj_local_used),
+                ("PJConstX", pj_const_x),
+            ] {
+                std::fs::write(d.join(format!("{name}.tla")), body).unwrap();
+            }
+            write_spec(d, "M", &tla, "INIT Init\nNEXT Next\n");
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(0), "{at}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}");
+            let expected = if prints {
+                serde_json::json!(["\"hi\""])
+            } else {
+                serde_json::json!([])
+            };
+            assert_eq!(v["prints"], expected, "{at}");
+        }
+    }
+}
+
+/// A FALSE invariant whose value comes through a `LET INSTANCE` with a variable-name collision
+/// (`T == LET I == INSTANCE PJ WITH F <- G IN I!R`, `Inv == T = 77` with `VARIABLE x`) is not
+/// constant-folded by TLC: TLC reports an initial-state invariant violation (exit 12, 1
+/// distinct, 1 generated, trace of 1 state), not a constant FALSE invariant (exit 151).
+/// Without a variable-name collision (`VARIABLE state`), TLC folds `Inv` to FALSE at startup
+/// (exit 151), while a TRUE constant invariant passes (exit 0) and a state-reading FALSE
+/// invariant violates on the initial state (exit 12). Confirmed against TLC (`-workers 1`)
+#[test]
+fn let_instance_false_invariant_exits_12_on_var_name_collision_and_151_otherwise() {
+    use crate::harness::{AUTO_COLD, counts, json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+
+    let spec = |var: &str, inv: &str| {
+        format!(
+            "---- MODULE M ----
+EXTENDS Integers, SequencesExt
+VARIABLE {var}
+G(a, b) == a + b
+T == LET I == INSTANCE PJ WITH F <- G IN I!R
+Init == {var} = 0
+Next == {var} = 0 /\\ {var}' = 1
+Inv == {inv}
+====
+"
+        )
+    };
+
+    // 1. VARIABLE x collides with SequencesExt's x -> exit 12 on initial state (never 151)
+    let collide_false = spec("x", "T = 77");
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("PJ.tla"), FOLDS_WITH_F).unwrap();
+        write_spec(d, "M", &collide_false, TWO_STATES_CFG);
+        let out = tier0(&[
+            "check",
+            "M.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .current_dir(d)
+        .output()
+        .unwrap();
+        let v = json(&out);
+        let at = format!("collide FALSE on {backend}: {v}");
+        if matches!(backend, "interp" | AUTO_COLD) {
+            assert_eq!(out.status.code(), Some(12), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            let trace = v["trace"].as_array().expect("initial-state trace");
+            assert_eq!(trace.len(), 1, "{at}");
+            assert_eq!(trace[0]["vars"], serde_json::json!({"x": 0}), "{at}");
+            if !v["stats"].is_null() {
+                assert_eq!(counts(&v), (1, 1, 1), "{at}");
+            }
+        } else {
+            // compiled backends may decline unsupported FoldLeft on states, never exit 151
+            assert_eq!(out.status.code(), Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+        }
+    }
+
+    // 2. VARIABLE state does not collide with SequencesExt -> constant FALSE invariant (exit 151)
+    assert_verdict(
+        "non-colliding LET INSTANCE FALSE invariant exits 151",
+        &spec("state", "T = 77"),
+        TWO_STATES_CFG,
+        &[("PJ", FOLDS_WITH_F)],
+        Verdict::Error(151),
+    );
+
+    // 3. Adjacent TRUE invariants: colliding checks on states, non-colliding folds at startup
+    assert_verdict_past(
+        "colliding LET INSTANCE TRUE invariant",
+        &spec("x", "T = 0"),
+        TWO_STATES_CFG,
+        &[("PJ", FOLDS_WITH_F)],
+        Verdict::Refused,
+        Verdict::Ok(2, 2),
+    );
+    assert_verdict(
+        "non-colliding LET INSTANCE TRUE invariant",
+        &spec("state", "T = 0"),
+        TWO_STATES_CFG,
+        &[("PJ", FOLDS_WITH_F)],
+        Verdict::Ok(2, 2),
+    );
+
+    // 4. Adjacent state-reading FALSE invariant with non-colliding variable -> exit 12
+    assert_verdict(
+        "state-reading FALSE invariant with LET INSTANCE exits 12",
+        &spec("state", "state = 0 /\\ T = 77"),
+        TWO_STATES_CFG,
+        &[("PJ", FOLDS_WITH_F)],
+        Verdict::Violated(12, "Inv"),
+    );
 }
