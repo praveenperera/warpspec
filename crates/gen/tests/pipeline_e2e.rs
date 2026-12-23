@@ -57,12 +57,22 @@ fn run(extra: &str, cfg: &str, backend: &str, exit: i32) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// A cold automatic check races tier 0 against the JIT, so either may answer it. A named
+/// backend must answer itself
+fn assert_answered_by(report: &Value, backend: &str) {
+    let engine = report["cpu_backend"].as_str().unwrap_or_default();
+    let valid = match backend {
+        "auto" => matches!(engine, "interp" | "jit"),
+        named => engine == named,
+    };
+    assert!(valid, "{backend}: {report}");
+}
+
 #[test]
 fn packed_verdict_and_first_failure() {
     for backend in ["auto", "jit", "rustc"] {
-        let selected = if backend == "auto" { "jit" } else { backend };
         let pass = run("", "", backend, 0);
-        assert_eq!(pass["cpu_backend"], selected);
+        assert_answered_by(&pass, backend);
         assert_counts(&pass, 4, 3, 3);
         for (cfg, name, distinct) in [
             ("PROPERTY P", "P", 3),
@@ -70,7 +80,7 @@ fn packed_verdict_and_first_failure() {
             ("ACTION_CONSTRAINT Step\nINVARIANT Inv", "Inv", 2),
         ] {
             let r = run("", cfg, backend, 12);
-            assert_eq!(r["cpu_backend"], selected);
+            assert_answered_by(&r, backend);
             assert_eq!(r["violation"]["property"], name);
             assert_eq!(r["stats"]["generated"], 3);
             assert_eq!(r["stats"]["distinct"], distinct);
@@ -345,12 +355,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     )
     .unwrap();
-    for (backend, expected_engine) in [
-        ("auto", "jit"),
-        ("jit", "jit"),
-        ("rustc", "rustc"),
-        ("interp", "interp"),
-    ] {
+    for backend in ["auto", "jit", "rustc", "interp"] {
         let out = Command::new(binary())
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&seen_spec)
@@ -359,7 +364,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
         assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["result"], "ok", "{backend}: {r}");
-        assert_eq!(r["cpu_backend"], expected_engine, "{backend}: {r}");
+        assert_answered_by(&r, backend);
         assert_eq!(r["stats"]["distinct"], 2, "{backend}: {r}");
         assert_eq!(r["stats"]["generated"], 4, "{backend}: {r}");
     }
@@ -382,12 +387,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
     )
     .unwrap();
     let mut interp_trace: Option<Value> = None;
-    for (backend, expected_engine) in [
-        ("interp", "interp"),
-        ("auto", "jit"),
-        ("jit", "jit"),
-        ("rustc", "rustc"),
-    ] {
+    for backend in ["interp", "auto", "jit", "rustc"] {
         let out = Command::new(binary())
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&inv_spec)
@@ -395,7 +395,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
             .unwrap();
         assert_eq!(out.status.code(), Some(12), "{backend}: {out:?}");
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(r["cpu_backend"], expected_engine, "{backend}: {r}");
+        assert_answered_by(&r, backend);
         assert_eq!(r["violation"]["property"], "Inv", "{backend}: {r}");
         assert_eq!(r["stats"]["distinct"], 2, "{backend}: {r}");
         let trace = r["trace"].clone();
@@ -430,12 +430,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
     )
     .unwrap();
     let mut pruned_interp_trace: Option<Value> = None;
-    for (backend, expected_engine) in [
-        ("interp", "interp"),
-        ("auto", "jit"),
-        ("jit", "jit"),
-        ("rustc", "rustc"),
-    ] {
+    for backend in ["interp", "auto", "jit", "rustc"] {
         let out = Command::new(binary())
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&pruned_spec)
@@ -443,7 +438,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
             .unwrap();
         assert_eq!(out.status.code(), Some(12), "{backend}: {out:?}");
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(r["cpu_backend"], expected_engine, "{backend}: {r}");
+        assert_answered_by(&r, backend);
         assert_eq!(r["violation"]["property"], "Inv", "{backend}: {r}");
         assert_eq!(r["stats"]["distinct"], 1, "{backend}: {r}");
         let trace = r["trace"].clone();

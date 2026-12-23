@@ -63,6 +63,23 @@ fn a_zero_cache_limit_keeps_no_rustc_build_or_runner() {
     }
 }
 
+/// A cache limit of 0 keeps no JIT code either: no image is written, so every check compiles
+/// its own, and none names an entry a later check could read
+#[test]
+fn a_zero_cache_limit_keeps_no_jit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    for attempt in 0..2 {
+        let (code, v) = check_cached(LOCK, &cache, &["--cpu-backend", "jit", "--cache-max", "0"]);
+        assert_eq!(code, Some(0), "{attempt}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{v}");
+        assert_eq!(v["stats"]["distinct"], 20, "{v}");
+        assert_eq!(v["stats"]["generated"], 49, "{v}");
+        assert!(v["cache"].is_null(), "{attempt}: {v}");
+        assert!(!cache.join("v1/code").exists(), "{attempt}");
+    }
+}
+
 /// Two cold rustc checks of one model race for its cache entry: one builds and stamps the
 /// runner, the other waits on the build and runs that runner rather than replace it
 #[test]
@@ -532,4 +549,35 @@ fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
         bytes
     );
     assert!(!target.exists());
+}
+
+/// An older release built its runner in an unstamped `runner/`, which status sizes and only
+/// the user may delete: neither a check nor `cache clean` proves it owns the directory
+#[test]
+fn status_sizes_the_old_runner_directory_and_nothing_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let runner = root.join("runner");
+    fs::create_dir_all(runner.join("target")).unwrap();
+    fs::write(runner.join("target/build"), [0u8; 4096]).unwrap();
+    let cache = |args: &[&str]| {
+        let out = harness::warpspec(&["cache", "--json", "--cache-dir"])
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        harness::json(&out)
+    };
+    let status = cache(&["status"]);
+    assert_eq!(status["total_bytes"], 4096, "{status}");
+    let [entry] = status["entries"].as_array().unwrap().as_slice() else {
+        panic!("{status}")
+    };
+    assert_eq!(entry["area"], "target", "{status}");
+    assert_eq!(entry["bytes"], 4096, "{status}");
+    assert_eq!(entry["old"], true, "{status}");
+    assert!(entry["path"].as_str().unwrap().ends_with("runner"));
+    assert_eq!(cache(&["clean"])["removed_bytes"], 0);
+    assert!(runner.join("target/build").exists());
 }

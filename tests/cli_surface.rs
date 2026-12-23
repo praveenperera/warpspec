@@ -42,6 +42,17 @@ fn check_text(dir: &TempDir) -> Command {
     cmd
 }
 
+/// A cold automatic check races tier 0 against the JIT, so either may answer it. A named
+/// engine must answer itself
+fn assert_answered_by(report: &Value, engine: &str) {
+    let actual = report["cpu_backend"].as_str().unwrap_or_default();
+    let valid = match engine {
+        "auto" => matches!(actual, "interp" | "jit"),
+        named => actual == named,
+    };
+    assert!(valid, "{engine}: {report}");
+}
+
 fn run(cmd: &mut Command, code: i32) -> Value {
     let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(code), "{cmd:?}: {out:?}");
@@ -57,12 +68,12 @@ fn backend_selection() {
     let default_run = run(check(&dir).env("WARPSPEC_CUDA_BACKEND", "oxide"), 0);
     assert_eq!(default_run["gpu_ineligible"]["outcome"], "cpu_fallback");
     assert_eq!(default_run["result"], "ok");
-    assert_eq!(default_run["cpu_backend"], "jit");
+    assert_answered_by(&default_run, "auto");
     assert_eq!(default_run["stats"]["generated"], 4);
     assert_eq!(default_run["stats"]["distinct"], 3);
 
     for (requested, actual) in [
-        ("auto", "jit"),
+        ("auto", "auto"),
         ("jit", "jit"),
         ("cranelift", "jit"),
         ("rustc", "rustc"),
@@ -70,7 +81,7 @@ fn backend_selection() {
     ] {
         let r = run(check(&dir).args(["--cpu", "--cpu-backend", requested]), 0);
         assert_eq!(r["result"], "ok");
-        assert_eq!(r["cpu_backend"], actual);
+        assert_answered_by(&r, actual);
         assert_eq!(r["stats"]["generated"], 4);
         assert_eq!(r["stats"]["distinct"], 3);
     }
@@ -652,9 +663,9 @@ fn backend_environment_and_precedence() {
     assert!(r["error"]["message"].as_str().unwrap().contains(key));
 
     for (value, actual) in [
-        ("", "jit"),
-        ("   ", "jit"),
-        ("auto", "jit"),
+        ("", "auto"),
+        ("   ", "auto"),
+        ("auto", "auto"),
         ("cranelift", "jit"),
         ("rust", "rustc"),
         (" Tier0 ", "interp"),
@@ -662,7 +673,7 @@ fn backend_environment_and_precedence() {
         ("interp", "interp"),
     ] {
         let r = run(check(&dir).arg("--cpu").env(key, value), 0);
-        assert_eq!(r["cpu_backend"], actual, "value={value:?}: {r}");
+        assert_answered_by(&r, actual);
         assert_eq!(r["stats"]["distinct"], 3);
     }
     let r = run(
@@ -701,19 +712,17 @@ fn cpu_storage_and_depth_are_resolved_before_device_selection() {
         assert!(refused["stats"].is_null());
         for cpu in ["auto", "jit", "rustc"] {
             let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 0);
-            assert_eq!(
-                r["cpu_backend"],
-                if cpu == "rustc" { cpu } else { "jit" },
-                "{flags:?}: {r}"
-            );
+            assert_answered_by(&r, cpu);
             if cpu == "auto" {
                 assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback");
             } else {
                 assert!(r["gpu_ineligible"].is_null());
             }
             assert_eq!(r["result"], "ok");
+            // tier 0 searches before any storage is built, so only a compiled answer names one
             let kind = &r["runner"]["index"]["kind"];
             match flags {
+                _ if r["cpu_backend"] == "interp" => assert!(kind.is_null(), "{r}"),
                 ["--compact", ..] => assert_eq!(kind, "compact", "{r}"),
                 ["--fp128"] => assert_eq!(kind, "wide", "{r}"),
                 ["--threads", ..] => assert_eq!(kind, "bitmap", "{r}"),
@@ -1021,6 +1030,16 @@ fn environment_policies_cannot_be_silently_ignored() {
         );
         assert_eq!(r["result"], "ok", "{key}: {r}");
     }
+    // --cpu never reads the CUDA compiler, so only automatic selection shows that a blank one
+    // is unset
+    let unset = run(&mut check(&dir), 0);
+    let blank = run(check(&dir).env("WARPSPEC_CUDA_BACKEND", "   "), 0);
+    for r in [&unset, &blank] {
+        assert_eq!(r["result"], "ok", "{r}");
+        assert_eq!(r["stats"]["distinct"], 3, "{r}");
+        assert_eq!(r["stats"]["generated"], 4, "{r}");
+    }
+    assert_eq!(blank["gpu_ineligible"], unset["gpu_ineligible"]);
     // --cpu ignores WARPSPEC_CUDA_BACKEND
     let cpu_run = run(
         check(&dir)
