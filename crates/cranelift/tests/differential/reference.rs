@@ -4,7 +4,7 @@ mod model;
 mod walk;
 
 use model::{Params, State, live, trace};
-use walk::Row;
+use walk::{At, Reach, Row};
 
 impl model::Sink for Row {
     const PRUNED: bool = true;
@@ -22,7 +22,9 @@ impl model::Sink for Row {
     }
 }
 
-fn probe(s: &[u64], init: bool) -> Row {
+fn probe(s: &[u64], at: At) -> Option<Row> {
+    assert!(at != At::Flipped, "a handle flipped at random names no value");
+    let init = at == At::Init;
     let s: &State = s.try_into().unwrap();
     let mut row = Row {
         hash: model::fingerprint(s),
@@ -46,10 +48,11 @@ fn probe(s: &[u64], init: bool) -> Row {
             ));
         }
     }
-    row
+    Some(row)
 }
 
 fn main() {
+    let reach = Reach::of_arg(&std::env::args().nth(1).expect("a reach"));
     let init = model::INIT.iter().map(|s| s.to_vec()).collect();
-    print!("{}", walk::walk(init, model::INIT_GENERATED, probe));
+    print!("{}", walk::walk(init, model::INIT_GENERATED, reach, probe).log);
 }

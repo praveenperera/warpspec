@@ -37,8 +37,12 @@ fn verification_writes_the_trace_walks_and_takes_them_out_again() {
     }
     let raw = m.clone().into_module();
     assert!(TraceWalk::ALL.iter().all(|w| raw.func(w.name()).is_none()));
-    // the raw module verifies again to the same module, as a reader of the wire format gets
-    assert_eq!(verify(raw).expect("verifies again"), m);
+    // the raw module verifies again to the same module, as a reader of the wire format gets,
+    // but no longer claims the startup it was compiled for
+    let again = verify(raw).expect("verifies again");
+    assert_eq!(again.module(), m.module());
+    assert_eq!(again.shape(), m.shape());
+    assert!(m.origin().is_some() && again.origin().is_none());
     // a raw module never names a function as the verifier names a walk
     let mut taken = m.into_module();
     let mut b = ModuleBuilder::new();

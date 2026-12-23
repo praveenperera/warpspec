@@ -3,8 +3,11 @@
 mod model;
 mod walk;
 
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook};
+use std::sync::Once;
+
 use model::State;
-use walk::Row;
+use walk::{At, Reach, Row};
 
 impl model::Sink for Row {
     fn generated(&mut self) {
@@ -57,7 +60,7 @@ impl model::TraceSink for Trace<'_> {
     }
 }
 
-fn probe(s: &[u64], _: bool) -> Row {
+fn row(s: &[u64], at: At) -> Row {
     let s: &State = s.try_into().unwrap();
     let mut row = Row {
         hash: model::fingerprint(s),
@@ -65,11 +68,27 @@ fn probe(s: &[u64], _: bool) -> Row {
         ..Row::default()
     };
     row.count = model::successors(s, &mut row);
-    model::traced_builds(s, &mut Trace(s, &mut row));
+    if at != At::Flipped {
+        model::traced_builds(s, &mut Trace(s, &mut row));
+    }
     row
 }
 
+/// The row of a state, none for a flipped one that sends an index out of bounds
+fn probe(s: &[u64], at: At) -> Option<Row> {
+    match at {
+        At::Init | At::Later => Some(row(s, at)),
+        At::Flipped => {
+            // every panic from here on is one the walk leaves out
+            static QUIET: Once = Once::new();
+            QUIET.call_once(|| set_hook(Box::new(|_| {})));
+            catch_unwind(AssertUnwindSafe(|| row(s, at))).ok()
+        }
+    }
+}
+
 fn main() {
+    let reach = Reach::of_arg(&std::env::args().nth(1).expect("a reach"));
     let init = model::INIT.iter().map(|s| s.to_vec()).collect();
-    print!("{}", walk::walk(init, model::INIT_GENERATED, probe));
+    print!("{}", walk::walk(init, model::INIT_GENERATED, reach, probe).log);
 }

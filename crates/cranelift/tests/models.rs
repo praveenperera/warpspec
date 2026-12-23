@@ -274,113 +274,18 @@ fn violated_invariant_is_found() {
     );
 }
 
-#[rustfmt::skip]
-#[path = "../../../model/gen/trace_pruned.rs"]
-mod trace_pruned;
-#[rustfmt::skip]
-#[path = "../../../model/gen/trace_pruned_init.rs"]
-mod trace_pruned_init;
-#[rustfmt::skip]
-#[path = "../../../model/gen/pruned_seq_prop.rs"]
-mod pruned_seq_prop;
-#[rustfmt::skip]
-#[path = "../../../model/gen/pruned_seq_guard_elem.rs"]
-mod pruned_seq_guard_elem;
-#[rustfmt::skip]
-#[path = "../../../model/gen/spill_all_pruned.rs"]
-mod spill_all_pruned;
-
-/// What one `successors` call reports: the kept states' words, the successors generated, the
-/// overflows and the failed checks on pruned successors, in order
-type Step = (Vec<u64>, u64, u64, Vec<u32>);
-
-/// The rustc build's `successors`, Init's states and `INIT_PRUNED`
-type RustcBuild = (fn(&[u64]) -> Step, &'static [u64], &'static [u32]);
-
-/// `successors` of the rustc build of a model, with a sink that asks for the pruned checks
-macro_rules! rustc_step {
-    ($m:ident) => {{
-        fn step(s: &[u64]) -> Step {
-            struct K(Step);
-            impl $m::Sink for K {
-                fn generated(&mut self) {
-                    self.0.1 += 1;
-                }
-                fn emit(&mut self, s: &$m::State) {
-                    self.0.0.extend_from_slice(s);
-                }
-                fn overflow(&mut self) {
-                    self.0.2 += 1;
-                }
-                const PRUNED: bool = true;
-                fn pruned(&mut self, code: u32) {
-                    self.0.3.push(code);
-                }
-            }
-            let mut k = K(Default::default());
-            $m::successors(s.try_into().expect("a state"), &$m::Params, &mut k);
-            k.0
-        }
-        (
-            step as fn(&[u64]) -> Step,
-            $m::INIT.as_flattened(),
-            $m::INIT_PRUNED,
-        )
-    }};
-}
-
-/// The Cranelift build of `name`, lowered with its checks on pruned states, reports the same
-/// successors, overflows and failed pruned checks as the rustc build from every reachable state,
-/// and the same `INIT_PRUNED`
-fn pruned_checks_match(name: &str, (rustc, init, init_pruned): RustcBuild) {
-    let m = CompiledModel::compile(&model(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    assert!(m.meta().pruned_checks && m.meta().pruned_lowered, "{name}");
-    assert_eq!(m.meta().init_pruned, init_pruned, "{name}");
-    let w = m.words();
-    let mut seen: std::collections::HashSet<Vec<u64>> =
-        init.chunks(w).map(<[u64]>::to_vec).collect();
-    let mut todo: Vec<Vec<u64>> = seen.iter().cloned().collect();
-    let mut buf = StateBuf::new(w);
-    let mut failures = 0;
-    while let Some(s) = todo.pop() {
-        buf.clear();
-        m.successors(&s, &mut buf);
-        let jit: Step = (
-            buf.words().to_vec(),
-            buf.generated_count(),
-            buf.overflow_count(),
-            buf.pruned().iter().map(|p| p.code).collect(),
-        );
-        let want = rustc(&s);
-        assert_eq!(jit, want, "{name}: successors of {s:?}");
-        failures += want.3.len();
-        for t in want.0.chunks(w) {
-            if seen.insert(t.to_vec()) {
-                todo.push(t.to_vec());
-            }
-        }
-    }
-    assert!(
-        failures > 0 || !init_pruned.is_empty(),
-        "{name}: no pruned check failed"
-    );
-}
-
 /// A model that checks the states its CONSTRAINT prunes compiles with those checks: TLC's
-/// violation on pruned x = 4 shows up as the rustc build reports it. The skipping lowering
-/// leaves them out, so compiling it as the checked model is refused
+/// violation on pruned x = 4 stops the search, as the one on the pruned initial state x = 3
+/// does. The skipping lowering leaves them out, so compiling it as the checked model is refused
+/// (`pruned_invariant` in the differential tests compares the checks with rustc's build)
 #[test]
-fn pruned_state_checks_match_rustc() {
-    pruned_checks_match("trace_pruned", rustc_step!(trace_pruned));
-    pruned_checks_match("trace_pruned_init", rustc_step!(trace_pruned_init));
-    pruned_checks_match("pruned_seq_prop", rustc_step!(pruned_seq_prop));
-    pruned_checks_match("pruned_seq_guard_elem", rustc_step!(pruned_seq_guard_elem));
-    pruned_checks_match("spill_all_pruned", rustc_step!(spill_all_pruned));
-    // the search stops on Inv at pruned x = 4, and at the pruned initial state x = 3
-    let m = CompiledModel::compile(&model("trace_pruned")).expect("compiles");
-    assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)));
-    let m = CompiledModel::compile(&model("trace_pruned_init")).expect("compiles");
-    assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)));
+fn pruned_state_checks_stop_the_search() {
+    for (name, init_pruned) in [("trace_pruned", vec![]), ("trace_pruned_init", vec![1])] {
+        let m = CompiledModel::compile(&model(name)).expect("compiles");
+        assert!(m.meta().pruned_checks && m.meta().pruned_lowered, "{name}");
+        assert_eq!(m.meta().init_pruned, init_pruned, "{name}");
+        assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)), "{name}");
+    }
     check_probe_rejection("trace_pruned");
     assert!(CompiledModel::compile(&model("trace_diehard")).is_ok());
 }
@@ -425,58 +330,59 @@ fn bfs_search_respects_init_at_order() {
     assert_eq!(bfs::search(&pruned).stop, Some(Stop::Pruned(2)));
 }
 
+/// The decoders of a discarded successor give the values TLC prints for it. The first step
+/// the CONSTRAINT prunes reaches x = 4 from each of the two states at x = 2 and at x = 3
 #[test]
-fn discarded_successor_visits_match_the_rust_runner() {
-    use trace_pruned::trace::{self, Kind, Visit};
-    use warpspec_abi as abi;
-    use warpspec_lir::{ir::VisitOp, opt::optimize, pruned::Decoder};
-
-    struct Visits(Vec<VisitOp>);
-    impl Visit for Visits {
-        fn int(&mut self, v: i64) {
-            self.0.push(VisitOp::Int(v));
-        }
-        fn boolean(&mut self, v: bool) {
-            self.0.push(VisitOp::Bool(v));
-        }
-        fn string(&mut self, v: &'static str) {
-            self.0.push(VisitOp::String(v.into()));
-        }
-        fn model_value(&mut self, v: &'static str) {
-            self.0.push(VisitOp::ModelValue(v.into()));
-        }
-        fn open(&mut self, k: Kind) {
-            self.0.push(VisitOp::Open(match k {
-                Kind::Set => abi::KIND_SET,
-                Kind::Seq => abi::KIND_SEQ,
-                Kind::Rec => abi::KIND_REC,
-                Kind::Fun => abi::KIND_FUN,
-            }));
-        }
-        fn field(&mut self, name: &'static str) {
-            self.0.push(VisitOp::Field(name.into()));
-        }
-        fn close(&mut self) {
-            self.0.push(VisitOp::Close);
-        }
-    }
+fn a_discarded_successor_decodes_to_the_values_tlc_prints() {
+    use std::collections::BTreeSet;
+    use warpspec_abi::{KIND_REC, KIND_SET};
+    use warpspec_cranelift::{FirstFailure, TracedModel};
+    use warpspec_lir::{
+        ir::VisitOp::{Close, Field, Int, Open, String as Str},
+        opt::optimize,
+        pruned::Decoder,
+    };
 
     let raw = model("trace_pruned");
+    let traced = TracedModel::compile(&raw).expect("compiles");
+    let mut todo = vec![raw.meta.init.clone()];
+    let mut met = BTreeSet::new();
+    let mut pruned = Vec::new();
+    while let Some(s) = todo.pop() {
+        if !met.insert(s.clone()) {
+            continue;
+        }
+        if let Some(FirstFailure::Pruned { slot }) = traced.first_failure(&s, Some(1)) {
+            pruned.push((s.clone(), slot));
+        }
+        traced.traced_successors(&s, &mut |_, t| todo.push(t.to_vec()));
+    }
+    let four = |from| {
+        [
+            vec![Int(4)],
+            vec![Open(KIND_SET), Int(from), Int(4), Close],
+            vec![
+                Open(KIND_REC),
+                Field("a".into()),
+                Int(4),
+                Field("b".into()),
+                Str("hi".into()),
+                Close,
+            ],
+        ]
+    };
     for module in [&raw, &optimize(&raw)] {
         let decoder = Decoder::new(module).unwrap();
-        let mut compared = Vec::new();
-        trace::successors(&trace_pruned::INIT[0], |_, parent| {
-            trace::pruned(parent, |slot, _, cursor| {
-                for (i, name) in trace_pruned::VAR_NAMES.iter().enumerate() {
-                    let mut rust = Visits(Vec::new());
-                    trace::pruned_var(parent, slot, cursor, i, &mut rust);
-                    let direct = decoder.successor_var(parent, slot, cursor, i).unwrap();
-                    assert_eq!(direct, rust.0, "{name}");
-                    assert!(!direct.is_empty());
-                    compared.push(*name);
-                }
-            });
-        });
-        assert_eq!(compared, ["x", "pair", "r"]);
+        let shown: Vec<_> = pruned
+            .iter()
+            .map(|(from, slot)| {
+                [0, 1, 2].map(|var| decoder.successor_var(from, *slot, &[], var).unwrap())
+            })
+            .collect();
+        for from in [2, 3] {
+            let count = shown.iter().filter(|vars| **vars == four(from)).count();
+            assert_eq!(count, 2, "x = {from}: {shown:?}");
+        }
+        assert_eq!(shown.len(), 4, "{shown:?}");
     }
 }
