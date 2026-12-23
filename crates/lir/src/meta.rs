@@ -23,6 +23,9 @@ pub enum ChecksRefusal {
     PrunedLiveness,
     /// The GPU liveness pass cannot check temporal properties under `SYMMETRY`
     SymmetryLiveness,
+    /// The GPU liveness pass searches the finished graph for cycles, and TLC stops the search at
+    /// the first state where a safety-temporal property fails
+    SafetyTemporal,
 }
 
 impl ChecksRefusal {
@@ -46,6 +49,9 @@ impl ChecksRefusal {
             Self::SymmetryLiveness => format!(
                 "the {backend} liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state"
             ),
+            Self::SafetyTemporal => format!(
+                "the {backend} liveness pass cannot stop the search where a temporal PROPERTY that a finite behavior violates first fails, as TLC does"
+            ),
         }
     }
 
@@ -60,11 +66,13 @@ impl ChecksRefusal {
         match self {
             Self::Init(_) | Self::DroppedChecks => crate::gpu::Blocker::construct(backend, reason),
             Self::SkippedPruned => crate::gpu::Blocker::pruned_checks(backend),
-            Self::MissingLiveness(_) | Self::SymmetryLiveness => crate::gpu::Blocker::new(
-                crate::gpu::Kind::Liveness,
-                reason,
-                "check liveness on the CPU",
-            ),
+            Self::MissingLiveness(_) | Self::SymmetryLiveness | Self::SafetyTemporal => {
+                crate::gpu::Blocker::new(
+                    crate::gpu::Kind::Liveness,
+                    reason,
+                    "check liveness on the CPU",
+                )
+            }
             Self::PrunedLiveness => crate::gpu::Blocker::pruned_checks_in_liveness(backend),
         }
     }
@@ -152,6 +160,9 @@ pub(crate) fn gpu_checks<P: crate::Purpose>(
         }
         Some(Liveness::Lowered(_)) if P::VERDICT && pruned.is_some() => {
             return Err(ChecksRefusal::PrunedLiveness);
+        }
+        Some(Liveness::Lowered(live)) if P::VERDICT && live.has_safety_temporal() => {
+            return Err(ChecksRefusal::SafetyTemporal);
         }
         Some(Liveness::Lowered(_)) => {}
     }
@@ -390,6 +401,12 @@ impl LiveMeta {
     /// states and on each step
     pub fn checks_temporal(&self) -> bool {
         !self.checks.is_empty() || !self.solutions.is_empty() || !self.fair.is_empty()
+    }
+
+    /// Whether a finite behavior can violate one of the PROPERTIES, which TLC then reports from
+    /// the search itself, at the first such state. With fairness it checks cycles alone
+    pub fn has_safety_temporal(&self) -> bool {
+        self.fair.is_empty() && self.safety_sinks.iter().any(|&s| s != u32::MAX)
     }
 
     /// u64 words of state atom bits per state, one at least

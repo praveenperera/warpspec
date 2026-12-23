@@ -2056,6 +2056,57 @@ fn a_lasso_the_search_does_not_hold_is_refused() {
     }
 }
 
+/// A PROPERTY a finite behavior violates never reaches a pass that could settle it as a cycle:
+/// no backend's request and no tracer takes the model, until fairness leaves it only cycles
+#[test]
+fn a_finite_failure_never_reaches_a_liveness_pass() {
+    let edited = |edit: &dyn Fn(&mut LiveMeta)| {
+        let mut m = live_meta(vec![0], true);
+        let Some(Liveness::Lowered(live)) = &mut m.liveness else {
+            unreachable!()
+        };
+        edit(live);
+        m
+    };
+    let finite = edited(&|live| live.safety_sinks = vec![0]);
+    let cycles = edited(&|live| live.safety_sinks = vec![u32::MAX]);
+    let fair = edited(&|live| {
+        live.safety_sinks = vec![0];
+        live.fair = vec![lir_meta::Fair {
+            strong: false,
+            enabled: 0,
+            step: 0,
+        }];
+    });
+    for backend in [
+        Backend::Metal,
+        Backend::Cuda(CudaCompiler::Nvrtc),
+        Backend::Cuda(CudaCompiler::DirectPtx),
+    ] {
+        let admit = |m: &ModelMeta| {
+            let claim = Request {
+                liveness: true,
+                ..claim_request(true)
+            };
+            let limit = NonZeroU64::new(10).unwrap();
+            DeviceRequest::new(backend, claim, m, ConstraintNames::default(), limit).map(|_| ())
+        };
+        let stop = admit(&finite).unwrap_err();
+        assert_eq!(stop.decline_blocker().unwrap().kind, Kind::Liveness);
+        assert!(
+            matches!(
+                stop,
+                DeviceStop::Metadata(Metadata::Checks(ChecksRefusal::SafetyTemporal))
+            ),
+            "{backend:?}: {stop:?}"
+        );
+        assert!(admit(&cycles).is_ok(), "{backend:?}");
+        assert!(admit(&fair).is_ok(), "{backend:?}");
+    }
+    assert!(Tracer::new(ring_device(), &finite, 2).is_err());
+    assert!(Tracer::new(ring_device(), &cycles, 2).is_ok());
+}
+
 /// What the pass keeps no order for goes to the CPU: a PROPERTY that fails on a state or step,
 /// and a check that fails in the search of a model with PROPERTIES. A runner that has no pass
 /// for them answers nothing

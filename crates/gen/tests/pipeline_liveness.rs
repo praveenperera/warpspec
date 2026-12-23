@@ -5,7 +5,11 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use parity::{Case, Decline, End, rustc_agrees};
+use parity::{Case, Compiled, Decline, End, rustc_agrees, words};
+use warpspec_abi::FaultCause;
+use warpspec_lir::VerifiedModule;
+use warpspec_lir::interp::{Interp, Value};
+use warpspec_lir::ir::{Int, Liveness};
 
 fn case(name: &str, body: &str, checks: &str) -> Case {
     let cfg = format!("CHECK_DEADLOCK FALSE\n{checks}");
@@ -109,4 +113,65 @@ Moves == []<>(p = a \/ p = b)";
     case("Orbits", body, &cfg("SYMMETRY Sym")).compiles(End::Pass, (1, 4, 1));
     case("ViewedOrbits", body, &cfg("VIEW Key\nSYMMETRY Sym"))
         .refused(Decline::Uncompiled("Moves".into()));
+}
+
+/// The fault the first state atom of `m` that raises on the initial state gives there
+fn initial_atom_fault(m: &VerifiedModule) -> Option<FaultCause> {
+    let Liveness::Lowered(live) = &m.live else {
+        panic!("liveness atoms");
+    };
+    let mut with = (**m).clone();
+    with.funcs.extend(live.funcs.iter().cloned());
+    with.live = Liveness::Off;
+    let it = Interp::new(&with).expect("an interpreter");
+    let call = |f: &str, args: &mut [Value]| match it.call(f, args, None) {
+        Ok(v) => v.bits().expect("a code") as u32,
+        Err(e) => panic!("{f}: {e}"),
+    };
+    let s = words(&m.meta.init);
+    let bits = words(&vec![0; live.state_words() as usize]);
+    // atoms are numbered from 1, as 0 raises nothing
+    let atom = call("live_state", &mut [s.clone(), Value::Bool(true), bits]).checked_sub(1)?;
+    let k = Value::int(Int::U32, atom.into());
+    let code = call("live_atom_fault", &mut [s.clone(), s, k]);
+    Some(FaultCause::from_code(code).expect("a fault code"))
+}
+
+/// TLC evaluates all of a subscript in the state before any of it in the successor, so the
+/// division by zero in its second member comes before x, which `Drop` leaves unassigned
+#[test]
+fn a_subscript_raises_in_its_state_before_it_reads_the_successor() {
+    let body = r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = y
+Drop == y' = 0
+Same == y' = 0 /\ x' = x
+v == <<x, 1 \div (x - x)>>
+Spec == Init /\ [][Next]_<<x, y>>
+Tuple == WF_<<x, 1 \div (x - x)>>(Drop)
+Nested == WF_<<<<x, y>>, <<y, 1 \div (x - x)>>>>(Drop)
+Named == WF_v(Drop)
+Assigned == WF_v(Same)
+Missing == WF_<<x, y>>(Drop)
+Plain == WF_<<x, y>>(Same)";
+    let compile = |prop: &str, end: End, counts| {
+        let checks = format!("SPECIFICATION Spec\nPROPERTY {prop}");
+        case(prop, body, &checks).compiles(end, counts)
+    };
+    let cause = |c: &Compiled| c.modules().map(initial_atom_fault);
+    let raises = [
+        ("Tuple", FaultCause::ModuleError),
+        ("Nested", FaultCause::ModuleError),
+        ("Named", FaultCause::ModuleError),
+        ("Assigned", FaultCause::ModuleError),
+        // with nothing to raise before it, the variable `Drop` leaves unassigned is the error
+        ("Missing", FaultCause::EvalError),
+    ];
+    for (prop, want) in raises {
+        let c = compile(prop, End::LivenessError, (2, 2, 2));
+        assert_eq!(cause(&c), [Some(want); 2], "{prop}");
+    }
+    let plain = compile("Plain", End::Pass, (2, 3, 2));
+    assert_eq!(cause(&plain), [None; 2]);
 }

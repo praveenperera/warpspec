@@ -118,6 +118,56 @@ fn a_temporal_property_carries_its_liveness_pass_or_is_refused() {
     );
 }
 
+/// A PROPERTY a finite behavior violates never reaches a device, whose pass sees only cycles,
+/// and the ones only a cycle violates still do, as does any PROPERTY beside fairness
+#[test]
+fn a_property_a_finite_behavior_violates_is_refused_and_a_cycle_check_is_not() {
+    let compile = |prop: &str, fair: &str| {
+        let spec = format!(
+            r"---- MODULE Count ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Spec == Init /\ [][Next]_x{fair}
+Prop == {prop}
+===="
+        );
+        Fixture::load(
+            "Count",
+            &spec,
+            "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap()
+        .compile(GPU, Default::default())
+    };
+    for prop in ["~<>(x = 0)", "[](~<>(x = 1))"] {
+        let Err(CompileError::Compile(LowerError::Declined(reason))) = compile(prop, "") else {
+            panic!("{prop}: expected a typed refusal");
+        };
+        assert_eq!(
+            reason,
+            DeclineReason::DeviceLiveness(ChecksRefusal::SafetyTemporal),
+            "{prop}"
+        );
+    }
+    let fair = r" /\ WF_x(Next)";
+    for (prop, fair) in [
+        ("<>(x = 0)", ""),
+        ("[]<>(x = 0)", ""),
+        ("<>(x = 3)", fair),
+        ("~<>(x = 0)", fair),
+    ] {
+        let package = compile(prop, fair).unwrap();
+        for dialect in [Dialect::Cuda, Dialect::Msl] {
+            let runnable = package.runnable_gpu(dialect).unwrap();
+            let live = runnable.meta().live_meta().expect("a liveness pass");
+            assert_eq!(live.checks.len(), 1, "{prop}{fair}");
+            assert_eq!(live.fair.is_empty(), fair.is_empty(), "{prop}{fair}");
+        }
+    }
+}
+
 #[test]
 fn no_source_or_runnable_artifact_for_an_unavailable_pass_or_an_arena() {
     let original = package("")

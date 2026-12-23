@@ -118,7 +118,8 @@ impl From<ChecksRefusal> for Metadata {
             | ChecksRefusal::DroppedChecks
             | ChecksRefusal::MissingLiveness(_)
             | ChecksRefusal::PrunedLiveness
-            | ChecksRefusal::SymmetryLiveness => Self::Checks(refusal),
+            | ChecksRefusal::SymmetryLiveness
+            | ChecksRefusal::SafetyTemporal => Self::Checks(refusal),
         }
     }
 }

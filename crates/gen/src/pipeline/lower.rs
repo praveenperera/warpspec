@@ -183,7 +183,8 @@ fn gpu_checks<P: warpspec_lir::Purpose>(
         warpspec_lir::meta::check_model_checks(&meta).map_err(|refusal| match refusal {
             ChecksRefusal::MissingLiveness(_)
             | ChecksRefusal::PrunedLiveness
-            | ChecksRefusal::SymmetryLiveness => DeclineReason::DeviceLiveness(refusal),
+            | ChecksRefusal::SymmetryLiveness
+            | ChecksRefusal::SafetyTemporal => DeclineReason::DeviceLiveness(refusal),
             ChecksRefusal::Init(_)
             | ChecksRefusal::SkippedPruned
             | ChecksRefusal::DroppedChecks => refused(refusal.to_string()),

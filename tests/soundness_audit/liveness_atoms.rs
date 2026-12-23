@@ -1832,3 +1832,147 @@ Check == [][\A i \in s' : i # 257]_s
         }
     }
 }
+
+/// A subscript over two states of a step: the steps the behaviors take, the subscript and the
+/// action of a weak fairness PROPERTY
+struct Subscript {
+    name: &'static str,
+    step: &'static str,
+    prop: &'static str,
+}
+
+/// TLC evaluates all of a fairness subscript in the first state, then all of it in the second,
+/// and only then compares the two. `Drop` leaves x unassigned and `1 \div (x - x)` divides by
+/// zero, so an error that names x would be one TLC never reaches
+const SUBSCRIPT_ERRORS: [Subscript; 5] = [
+    Subscript {
+        name: "SubscriptTuple",
+        step: "Next",
+        prop: r"WF_<<x, 1 \div (x - x)>>(Drop)",
+    },
+    Subscript {
+        name: "SubscriptAssigned",
+        step: "Next",
+        prop: r"WF_<<x, 1 \div (x - x)>>(Drop /\ x' = x)",
+    },
+    Subscript {
+        name: "SubscriptNested",
+        step: "Next",
+        prop: r"WF_<<<<x, y>>, <<y, 1 \div (x - x)>>>>(Drop)",
+    },
+    Subscript {
+        name: "SubscriptNamed",
+        step: "Next",
+        prop: "WF_v(Drop)",
+    },
+    Subscript {
+        name: "SubscriptLet",
+        step: "Next",
+        prop: r"WF_(LET w == <<x, 1 \div (x - x)>> IN w)(Drop)",
+    },
+];
+
+/// `Mix` turns y from 0 to a string, which TLC cannot compare. It compares tuples member by
+/// member and stops at the first difference, so x before y hides that error. The compilers
+/// decline a variable of two types, and the interpreter answers
+const SUBSCRIPT_CYCLES: [Subscript; 3] = [
+    Subscript {
+        name: "SubscriptPlain",
+        step: "Next",
+        prop: "WF_<<x, y>>(Next)",
+    },
+    Subscript {
+        name: "SubscriptHides",
+        step: "Mix",
+        prop: "WF_<<x, y>>(Mix)",
+    },
+    Subscript {
+        name: "SubscriptHidesNested",
+        step: "Mix",
+        prop: "WF_<<<<x, 1>>, <<y>>>>(Mix)",
+    },
+];
+
+/// The exit and report of the subscript `case` on the interpreter and on each backend in every
+/// storage mode, but for the compiled runs that decline `Mix`
+fn subscript_runs(case: &Subscript) -> Vec<(String, Option<i32>, serde_json::Value)> {
+    let Subscript { name, step, prop } = case;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = format!(
+        r#"---- MODULE {name} ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = y
+Mix == x' = 1 - x /\ y' = IF x = 0 THEN "s" ELSE 0
+Drop == y' = 0
+v == <<x, 1 \div (x - x)>>
+Spec == Init /\ [][{step}]_<<x, y>>
+Prop == {prop}
+====
+"#
+    );
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+    let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+    let spill = dir.path().join("spill");
+    let modes: [&[&str]; 3] = [
+        &["--threads", "1"],
+        &["--threads", "1", "--spill", arg(&spill), "--spill-ram", "0"],
+        &["--threads", "1", "--compact", "16"],
+    ];
+    let mut out = Vec::new();
+    for b in BACKENDS {
+        for extra in modes {
+            let _ = std::fs::remove_dir_all(&spill);
+            let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+            let (code, v) = crate::support::check(&spec, &conf, b, &args);
+            let at = format!("{name} {b} {extra:?}: {v}");
+            if !left_to_interpreter(&at, (b, extra), *step == "Mix", code, &v) {
+                out.push((at, code, v));
+            }
+        }
+    }
+    let (code, v) = crate::support::check(&spec, &conf, "interp", &[]);
+    out.push((format!("{name} interp: {v}"), code, v));
+    out
+}
+
+/// The error in the subscript, read in the state itself, comes before the successor's missing
+/// variable on every backend: TLC 2026.12.06 (`-workers 1`) stops at exit 255 with 2 states
+/// generated, 2 distinct, 1 on the queue, depth 2 and the initial state as its trace
+#[test]
+fn a_tuple_subscript_is_evaluated_whole_in_each_state() {
+    for case in &SUBSCRIPT_ERRORS {
+        for (at, code, v) in subscript_runs(case) {
+            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
+            let s = stop_totals(&v);
+            let got = ["generated", "distinct", "queue", "depth"].map(|k| s[k].as_u64());
+            assert_eq!(got, [2, 2, 1, 2].map(Some), "{at}");
+            let vars: Vec<_> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a trace: {at}"))
+                .iter()
+                .map(|s| s["vars"].clone())
+                .collect();
+            assert_eq!(vars, [serde_json::json!({"x": 0, "y": 0})], "{at}");
+        }
+    }
+}
+
+/// A subscript that evaluates in both states is compared as before, and a difference hides the
+/// members after it that TLC could not compare: TLC reports the behavior that stutters forever
+/// (exit 13, 3 generated, 2 distinct)
+#[test]
+fn a_tuple_subscript_is_compared_up_to_its_first_difference() {
+    for case in &SUBSCRIPT_CYCLES {
+        for (at, code, v) in subscript_runs(case) {
+            assert_eq!(code, Some(13), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["violation"]["kind"], "temporal", "{at}");
+            assert_eq!(v["violation"]["property"], "Prop", "{at}");
+            assert_eq!(counts(&v), (2, 3, 2), "{at}");
+        }
+    }
+}

@@ -613,20 +613,54 @@ impl<'a> Spec<'a> {
 
     // steps
 
-    /// `UNCHANGED x`: whether `x` has one value in both states of the step. A tuple is
-    /// compared part by part, through the names that stand for it, which evaluates the same
-    /// parts in the same states as building both tuples
+    /// `UNCHANGED x`: whether `x` has one value in both states of the step. TLC evaluates all
+    /// of `x` in the first state, then all of it in the second, and compares only the finished
+    /// values, stopping at the first tuple member that differs (`TupleValue.equals`). A tuple is
+    /// held as its parts, which needs no tuple built
     pub(super) fn unchanged_value(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        let next = st.successor()?;
+        let mut parts = Vec::new();
+        self.tuple_parts(x, env, &mut parts)?;
+        let now = self.part_values(&parts, st)?;
+        let then = self.part_values(&parts, &next)?;
+        let mut same = self.bool(true);
+        for ((now, then), (part, _)) in now.into_iter().zip(then).zip(&parts) {
+            let id = Some(part.id());
+            same = match (&now, &then) {
+                // only comparing two known values can raise, which a difference before them hides
+                (CoreVal::Static(_), CoreVal::Static(_)) => {
+                    self.short(true, same, |s| s.eq(now, then, id))?
+                }
+                (CoreVal::Dynamic(..), _) | (_, CoreVal::Dynamic(..)) => {
+                    let part = self.eq(now, then, id)?;
+                    self.connect(true, same, part)
+                }
+            };
+        }
+        Ok(same)
+    }
+
+    fn part_values(&mut self, parts: &[(&'a Expr, Env<'a>)], st: &St) -> R<Vec<CoreVal>> {
+        parts
+            .iter()
+            .map(|(x, env)| self.value(x, env, st))
+            .collect()
+    }
+
+    /// The parts TLC compares of the tuple `x` stands for, in evaluation order: the members of
+    /// each nested tuple, through the names that stand for one, and any other expression whole.
+    /// It evaluates none of them
+    fn tuple_parts(
+        &mut self,
+        x: &'a Expr,
+        env: &Env<'a>,
+        out: &mut Vec<(&'a Expr, Env<'a>)>,
+    ) -> R<()> {
         if let ExprKind::Label(y) = &x.kind {
-            return self.unchanged_value(y, env, st);
+            return self.tuple_parts(y, env, out);
         }
         if let ExprKind::Tuple(xs) = &x.kind {
-            let mut same = self.bool(true);
-            for y in xs {
-                let part = self.unchanged_value(y, env, st)?;
-                same = self.connect(true, same, part);
-            }
-            return Ok(same);
+            return xs.iter().try_for_each(|y| self.tuple_parts(y, env, out));
         }
         if let ExprKind::Call(op, args) = &x.kind
             && args.is_empty()
@@ -634,22 +668,20 @@ impl<'a> Spec<'a> {
             && !def.rec_fn
             && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
         {
-            return self.unfold(|s| s.unchanged_value(&def.body, &None, st));
+            return self.unfold(|s| s.tuple_parts(&def.body, &None, out));
         }
         if let ExprKind::Local(slot) = &x.kind {
             match lookup(env, *slot) {
-                Some((Bound::Lazy(y, yenv), _)) => return self.unchanged_value(y, &yenv, st),
+                Some((Bound::Lazy(y, yenv), _)) => return self.tuple_parts(y, &yenv, out),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.no_let_effects(def)?;
-                    return self.unfold(|s| s.unchanged_value(&def.body, &at, st));
+                    return self.unfold(|s| s.tuple_parts(&def.body, &at, out));
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {}
             }
         }
-        let next = st.successor()?;
-        let now = self.value(x, env, st)?;
-        let then = self.value(x, env, &next)?;
-        self.eq(now, then, Some(x.id()))
+        out.push((x, env.clone()));
+        Ok(())
     }
 
     /// `[a]_v` as a value: `v` is compared only where `a` is false

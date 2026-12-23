@@ -346,6 +346,40 @@ fn liveness(backend: &str) {
     );
 }
 
+/// `--gpu` gives no answer for a PROPERTY a finite behavior violates, which TLC reports from its
+/// search at (2, 2) with the trace `x = 0`, and still checks the PROPERTIES only a cycle violates
+fn finite_failure(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |name: &str, prop: &str, exit: i32| {
+        let spec = dir.path().join(name).with_extension("tla");
+        let text = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+             Next == x < 3 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == {prop}\n====\n"
+        );
+        fs::write(&spec, text).unwrap();
+        let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        report(&mut cli(&spec, dir.path(), Some(backend)), exit)
+    };
+    let v = check("FiniteFails", "~<>(x = 0)", 1);
+    assert_eq!(v["result"], "stopped", "{v}");
+    for part in ["stats", "trace", "lasso_trace", "violation"] {
+        assert!(v[part].is_null(), "{part}: {v}");
+    }
+    assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+    assert_eq!(
+        v["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
+        "{v}"
+    );
+    let v = check("CycleHolds", "<>(x = 0)", 0);
+    assert!(v["violation"].is_null(), "{v}");
+    assert_eq!(counts(&v), json!([4, 4, 4, 0]), "{v}");
+    let v = check("CycleFails", "[]<>(x = 0)", 13);
+    assert_eq!(v["violation"]["kind"], "temporal", "{v}");
+    assert_eq!(v["violation"]["property"], "Prop", "{v}");
+    assert_eq!(counts(&v), json!([4, 4, 4, 0]), "{v}");
+}
+
 macro_rules! matrix {
     ($name:ident, $backend:expr) => {
         mod $name {
@@ -386,6 +420,11 @@ macro_rules! matrix {
             #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
             fn temporal_properties() {
                 liveness(stringify!($name));
+            }
+            #[test]
+            #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+            fn finite_property_failure() {
+                finite_failure(stringify!($name));
             }
         }
     };

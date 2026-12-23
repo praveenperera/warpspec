@@ -2248,3 +2248,59 @@ fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
         }
     }
 }
+
+/// `~<>(x = 0)` fails on the initial state, so TLC stops as it generates x = 1 with a finite
+/// trace (exit 12, 2 generated, 2 distinct, 1 on the queue, depth 2), while `<>(x = 0)` and
+/// `[]<>(x = 0)` are decided on the whole graph of 4 states
+#[test]
+fn a_finite_failure_stops_the_search_and_cycle_checks_finish_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "16"],
+        &["--spill", arg(&spill), "--spill-ram", "0"],
+    ];
+    for (name, prop, exit) in [
+        ("FiniteFails", "~<>(x = 0)", 12),
+        ("CycleHolds", "<>(x = 0)", 0),
+        ("CycleFails", "[]<>(x = 0)", 13),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+             Next == x < 3 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == {prop}\n====\n"
+        );
+        let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for extra in modes {
+                if b == "interp" && !extra.is_empty() {
+                    continue;
+                }
+                let _ = std::fs::remove_dir_all(&spill);
+                let mut args = vec!["--threads".to_owned(), "1".to_owned()];
+                args.extend(extra.iter().map(|s| s.to_string()));
+                let (code, v) = crate::support::check(&spec, &conf, b, &args);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(code, Some(exit), "{at}");
+                if exit != 12 {
+                    assert_eq!(counts(&v), (4, 4, 4), "{at}");
+                    assert_eq!(v["lasso_trace"].is_null(), exit == 0, "{at}");
+                    continue;
+                }
+                assert_eq!(v["violation"]["property"], "Prop", "{at}");
+                assert!(v["lasso_trace"].is_null(), "{at}");
+                let s = crate::support::stop_totals(&v);
+                let got = ["generated", "distinct", "queue", "depth"].map(|k| s[k].as_u64());
+                assert_eq!(got, [2, 2, 1, 2].map(Some), "{at}");
+                let xs: Vec<_> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a trace: {at}"))
+                    .iter()
+                    .map(|s| s["vars"]["x"].as_i64())
+                    .collect();
+                assert_eq!(xs, [Some(0)], "{at}");
+            }
+        }
+    }
+}

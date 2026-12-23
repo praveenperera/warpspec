@@ -205,7 +205,8 @@ fn compile_direct_live_parts(
         | ChecksRefusal::DroppedChecks
         | ChecksRefusal::MissingLiveness(_)
         | ChecksRefusal::PrunedLiveness
-        | ChecksRefusal::SymmetryLiveness => {
+        | ChecksRefusal::SymmetryLiveness
+        | ChecksRefusal::SafetyTemporal => {
             CompileError::Direct(refusal.into_blocker(warpspec_ptx::BACKEND))
         }
     })?;

@@ -31,7 +31,7 @@ use warpspec_gpu::bfs::{PlainEnd, PlainOutcome};
 use warpspec_gpu::live::{ProductWalk, Verdict as LiveVerdict};
 use warpspec_gpu::trace::OrderedRecordError;
 use warpspec_gpu::{Inconsistency, LiveError, SearchError, Totals};
-use warpspec_lir::meta::{ERR_INIT_VIEW, InitCutoff, Stop};
+use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, Stop};
 use warpspec_trace::search::Error as TraceError;
 use warpspec_trace::{
     Admission, BeforeInsertion, Candidate, Edge, Expand, Initial, OrderedEnd, OrderedPath,
@@ -836,6 +836,17 @@ where
 {
     if tracer.action_ids().is_empty() {
         return Err(Evidence::DisplayOnly.into());
+    }
+    // admission refuses such a model already, and a cycle of the finished graph is never the
+    // finite behavior TLC reports, so no request that got past it may settle as one either
+    if request
+        .meta()
+        .live_meta()
+        .is_some_and(|live| live.has_safety_temporal())
+    {
+        return Err(DeviceStop::Metadata(Metadata::Checks(
+            ChecksRefusal::SafetyTemporal,
+        )));
     }
     let graph = reconstruct_graph(tracer, request.trace_limit().get())
         .map_err(trace_error)?
