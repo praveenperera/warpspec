@@ -27,9 +27,10 @@
 //!   the witness rules below. On a pass warpspec must report every
 //!   count TLC reports (generated and distinct states, and the search depth where TLC prints
 //!   it); on a violation or error with the same exit code, each count both report must agree
-//! - `expected_unsupported`: warpspec refused the model at generation (exit 1,
-//!   `stopped:generation`), or stopped on its own encoding's limit (exit 1,
-//!   `stopped:encoding_overflow`), or hit a parallel replay limit with multiple threads
+//! - `expected_unsupported`: warpspec refused the model (exit 1, `runner:unsupported`, or
+//!   `generation` from an older release), or stopped on its own encoding's limit (exit 1,
+//!   `encoding_overflow` or `generation:init_encoding`), or hit a parallel replay limit with
+//!   multiple threads
 //! - `mismatch`: any other difference, such as a different verdict or count
 //! - `timeout`: either checker ran past `--timeout`
 //! - `harness_error`: either checker's report is missing or malformed, such as when the JVM
@@ -96,6 +97,7 @@ use super::expected::{
     TlcBug, documented_bug,
 };
 use super::trace_validate::report::{self, Counterexample, Parsed, Witness};
+use crate::fuzz::adapter::Stopped;
 use crate::util::{Waited, capture};
 
 /// The tlaplus/tlaplus revision of the jar the oracle scripts use (TLC 2026.12.01)
@@ -832,25 +834,23 @@ impl SuiteStop {
             if exit == i32::from(kind.exit_code()))
     }
 
-    /// Whether the suite counts this stop as a refusal rather than another answer than TLC's
-    fn is_refusal(self, recount: bool) -> bool {
+    /// Whether the suite counts this stop, at this exit status, as a refusal rather than
+    /// another answer than TLC's. A resource limit or an unsettled result is no refusal: the
+    /// model is supported and warpspec failed to answer it
+    fn is_refusal(self, exit: i32, recount: bool) -> bool {
+        if exit != 1 {
+            return false;
+        }
         match self.0 {
-            StopTag::Kind(StopKind::Generation | StopKind::EncodingOverflow)
-            | StopTag::Reason(StopDisposition::InitEncoding) => true,
-            StopTag::Kind(StopKind::RecountLimit) => recount,
-            StopTag::Kind(
-                StopKind::Usage
-                | StopKind::Spec
-                | StopKind::Config
-                | StopKind::InvariantLevel
-                | StopKind::Build
-                | StopKind::GpuUnavailable
-                | StopKind::Capacity
-                | StopKind::Runner,
-            )
-            | StopTag::Reason(
-                StopDisposition::Unsupported | StopDisposition::Unsettled | StopDisposition::Fault,
-            ) => false,
+            // the kind older releases gave a refusal, which no current stop has
+            StopTag::Kind(StopKind::Generation) => return true,
+            // the one capacity stop the rules may allow, for a parallel replay
+            StopTag::Kind(StopKind::RecountLimit) => return recount,
+            _ => {}
+        }
+        match Stopped::of(self.0, exit) {
+            Stopped::Unsupported | Stopped::Encoding | Stopped::InitEncoding => true,
+            Stopped::Rejected | Stopped::Unsettled | Stopped::Capacity | Stopped::Fault => false,
         }
     }
 }
@@ -1285,7 +1285,10 @@ impl AnswerFit {
                 None => Self::Agree,
             };
         }
-        if ws.exit == 1 && ws.stop.is_some_and(|s| s.is_refusal(rules.recount_refusal)) {
+        if ws
+            .stop
+            .is_some_and(|s| s.is_refusal(ws.exit, rules.recount_refusal))
+        {
             return Self::Refused;
         }
         Self::Differ(format!("TLC exits {}, warpspec {}", tlc.exit, ws.exit))
@@ -3605,13 +3608,13 @@ mod tests {
                 Some(SuiteAnswer::parse("exit=1 stop=generation").unwrap()),
             ));
             assert!(why.contains("lost the sound answer"), "{why}");
-            // a runner's stop is no refusal the comparison recognizes, so it is another answer
+            // a stop that settles nothing is no refusal, so it is another answer
             let why = failure(gate_real(
                 &baseline,
                 model,
                 Class::Mismatch,
                 Some(wrong.clone()),
-                Some(SuiteAnswer::parse("exit=1 stop=runner:unsupported").unwrap()),
+                Some(SuiteAnswer::parse("exit=1 stop=runner:unsettled").unwrap()),
             ));
             assert!(why.contains("the sound answer is"), "{why}");
             let why = failure(gate_real(
@@ -3806,11 +3809,13 @@ mod tests {
             )
             .is_err()
         );
-        // a refusal is a generation, encoding or replay-limit stop at exit 1, and nothing else
+        // a refusal is an unsupported, encoding or replay-limit stop at exit 1, and nothing else
         let tlc = a("exit=0 distinct=1");
         for ws in [
             "exit=1 stop=runner:fault",
-            "exit=1 stop=runner:unsupported",
+            "exit=1 stop=runner:unsettled",
+            "exit=1 stop=capacity",
+            "exit=12 stop=runner:unsupported",
             "exit=12 stop=generation",
             "exit=1 stop=build",
             "exit=1",
@@ -3844,6 +3849,7 @@ mod tests {
             .is_ok()
         );
         for ws in [
+            "exit=1 stop=runner:unsupported",
             "exit=1 stop=generation",
             "exit=1 stop=encoding_overflow",
             "exit=1 stop=generation:init_encoding",
@@ -4466,14 +4472,14 @@ mod tests {
             ("capacity", false, true, true),
             ("encoding_overflow", true, true, true),
             ("runner", false, false, true),
-            ("runner:unsupported", false, true, true),
+            ("runner:unsupported", true, true, true),
             ("runner:unsettled", false, true, true),
             ("generation:init_encoding", true, true, true),
             ("runner:fault", false, false, false),
         ] {
             let stop = SuiteStop::parse(label).unwrap();
             for recount in [false, true] {
-                assert_eq!(stop.is_refusal(recount), suite, "{label}");
+                assert_eq!(stop.is_refusal(1, recount), suite, "{label}");
             }
             for (policy, accepted) in [
                 (CorpusPolicy::Strict, strict),
@@ -4488,7 +4494,7 @@ mod tests {
         }
         // only the suite tells a replay limit apart by whether its rules allow one
         let recount = SuiteStop::parse("recount_limit").unwrap();
-        assert!(recount.is_refusal(true) && !recount.is_refusal(false));
+        assert!(recount.is_refusal(1, true) && !recount.is_refusal(1, false));
         for policy in [CorpusPolicy::Strict, CorpusPolicy::LegacyBaseline] {
             assert!(recount.corpus_refusal(1, policy).is_ok());
         }

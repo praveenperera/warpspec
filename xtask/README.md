@@ -176,9 +176,10 @@ the suite compares each count that both report.
   If Java rejects an alias format before it prints the trace, warpspec must report
   the format error and preserve the original states through the reported depth.
 
-The class is `expected_unsupported` for an exit 1 refusal at generation
-(`stopped:generation`), an encoding limit (`stopped:encoding_overflow`), or a replay
-limit (`stopped:recount_limit`) with more than one thread. Other classes are
+The class is `expected_unsupported` for an exit 1 refusal (`runner:unsupported`, or
+`generation` from an older release), an encoding limit (`encoding_overflow` or
+`generation:init_encoding`), or a replay limit (`recount_limit`) with more than one thread.
+A `capacity` or `runner:unsettled` stop is a `mismatch`. Other classes are
 `mismatch` for a difference, `timeout` (`--timeout`
 seconds, 120 by default, for either checker), or a `harness_error` when either report is
 missing or malformed, or the runner reports a fault. A fault cannot become an expected refusal or a recorded mismatch. The summary
@@ -540,7 +541,7 @@ rules to the other summary fields.
 
 | Field | Required evidence |
 | --- | --- |
-| `tlc_suite` | `revision` and `models` mapping every pinned baseline model to its result: `class` and the `tlc` and `warpspec` answers (`exit` and any `stop`, `distinct`, `generated`, `depth` and `witness` for a corrected violation). The class must fit the answers by the suite's own comparison rule: a `match` has the same exit, no stop of warpspec's own (only a spec or cfg rejection at its own exit, 150 or 151) and the same counts, TLC's answer never has a stop, an `expected_unsupported` has warpspec's generation, encoding or replay-limit stop at exit 1, and a record that breaks this does not parse. A model that draws at random records no counts. Each is judged against its baseline record as the suite's gate judges it. Require at least 324 verified answers (TLC's matches and documented TLC bugs' sound answers; never a recorded mismatch, refusal or timeout), all previous matches, no new or changed mismatches, no harness errors, and no known-wrong TLC answer. |
+| `tlc_suite` | `revision` and `models` mapping every pinned baseline model to its result: `class` and the `tlc` and `warpspec` answers (`exit` and any `stop`, `distinct`, `generated`, `depth` and `witness` for a corrected violation). The class must fit the answers by the suite's own comparison rule: a `match` has the same exit, no stop of warpspec's own (only a spec or cfg rejection at its own exit, 150 or 151) and the same counts, TLC's answer never has a stop, an `expected_unsupported` has warpspec's unsupported, encoding or replay-limit stop at exit 1, and a record that breaks this does not parse. A model that draws at random records no counts. Each is judged against its baseline record as the suite's gate judges it. Require at least 324 verified answers (TLC's matches and documented TLC bugs' sound answers; never a recorded mismatch, refusal or timeout), all previous matches, no new or changed mismatches, no harness errors, and no known-wrong TLC answer. |
 | `fuzz_diff` | One `summary.json` per family, including random. Retain `template`, `specs`, `passed`, `failures`, `comparisons` and `per_check`. Each check has `mode`, `mandatory`, `threshold`, `outcomes`, `actual_backend`, `matched_backend` and `cache`. Require 100 specs per family, 1,000 comparisons overall, and 25 matches and 25% coverage per runnable check or its stricter threshold. Require 25 backend matches each for BFS (rustc), JIT, forced interpreter and cold auto when selected by the template. Cold auto cannot reuse a cached runner. Only template-defined skips are allowed. |
 | `fuzztla` | Complete stock `AggregateSummary` including every shard. The sibling fields `matrix_run_id` and `matrix_attempt` identify the recorded GitHub run. Require at least two comparisons per shard, 100 overall and 25% coverage of attempted TLC-valid entries. Reject faults, unchecked entries, TLC-valid mismatches and soundness disagreements on rejected inputs. |
 | `cross_product` | The full sorted `tests` list includes all 12 combinations of packed, sparse, interned and nullable values with cold auto, JIT and rustc. |

@@ -176,17 +176,19 @@ fn command_lines_parse_into_typed_options() {
         tools(&["--sanitizers", "synccheck,memcheck"]),
         "memcheck,synccheck"
     );
-    assert!(
-        Cli::try_parse_from([
-            "xtask",
-            "verify",
-            "gpu-suite",
-            "t",
-            "--sanitizers",
-            "initcheck"
-        ])
-        .is_err()
+    // initcheck runs only when asked for
+    assert_eq!(tools(&["--sanitizers", "initcheck"]), "initcheck");
+    assert_eq!(
+        tools(&["--sanitizers", "initcheck,memcheck"]),
+        "memcheck,initcheck"
     );
+    for bad in ["boguscheck", "memcheck,boguscheck"] {
+        assert!(
+            Cli::try_parse_from(["xtask", "verify", "gpu-suite", "t", "--sanitizers", bad])
+                .is_err(),
+            "{bad}"
+        );
+    }
     assert!(
         Cli::try_parse_from(["xtask", "verify", "gpu-suite", "t", "--sanitizers", ""]).is_err()
     );
@@ -737,8 +739,12 @@ fn gpu_modal_forwards_the_sanitizer_list_to_the_container() {
     assert!(o.status.success(), "{}", text(&o.stderr));
     assert!(args.ends_with("memcheck,racecheck,synccheck\n"), "{args}");
 
-    // a bad list stops before modal starts a container
     let (o, args) = run(&[("GPU_SANITIZERS", "initcheck")]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(args.ends_with("\ninitcheck\n"), "{args}");
+
+    // a bad list stops before modal starts a container
+    let (o, args) = run(&[("GPU_SANITIZERS", "boguscheck")]);
     assert!(!o.status.success());
     assert_eq!(args, "");
 }

@@ -83,6 +83,20 @@ fn oracles(cache: &Path) -> Oracles {
     oracles
 }
 
+/// Whether an automatic check of an input the compiler declines answered as TLC does. Only the
+/// interpreter can answer it, and the answer counts as a fallback when the compiler declines
+/// before the interpreter's first probe finishes
+fn declined_auto_agrees(session: &mut Session, result: &CheckResult) -> bool {
+    let run = session.ws(WsMode::Backend(CpuBackend::Auto)).unwrap();
+    // a fallback that disagrees with TLC stays a mismatch
+    run.backend.as_deref() == Some("interp")
+        && match result.terminal() {
+            Terminal::Matched => !run.fallback,
+            Terminal::Unsupported => run.fallback,
+            _ => false,
+        }
+}
+
 #[test]
 fn only_searches_that_answer_count_on_the_feature_spec() {
     // records, a variant record, a sequence with Append, Tail, Head and SelectSeq, a function
@@ -110,6 +124,10 @@ fn only_searches_that_answer_count_on_the_feature_spec() {
     assert_eq!(interp.stats, tlc.stats);
     for check in Template::Random.default_checks() {
         let result = session.check(check).unwrap();
+        if check == Check::ColdAuto {
+            assert!(declined_auto_agrees(&mut session, &result), "{result:?}");
+            continue;
+        }
         let expected = match check {
             Check::Interp => Terminal::Matched,
             _ => Terminal::Unsupported,
@@ -139,7 +157,7 @@ fn deadlock_beside_a_deeper_violation_agrees_with_tlc() {
     let ws = session.ws(WsMode::Bfs).unwrap();
     assert_eq!(ws.outcome, Outcome::Invariant("Inv".into()), "{ws:?}");
     assert_eq!(ws.trace, Some(2));
-    for check in [Check::Bfs, Check::Jit, Check::Interp] {
+    for check in [Check::Bfs, Check::Jit, Check::Interp, Check::Threads] {
         assert_eq!(
             session.check(check).unwrap(),
             CheckResult::Agree,
@@ -157,10 +175,6 @@ fn deadlock_beside_a_deeper_violation_agrees_with_tlc() {
             .backend
             .as_deref(),
         Some("jit")
-    );
-    assert_eq!(
-        session.check(Check::Threads).unwrap().terminal(),
-        Terminal::Unsupported
     );
 }
 
@@ -237,8 +251,8 @@ fn a_violation_on_a_pruned_state_agrees_with_tlc() {
     assert_eq!(session.check(Check::Interp).unwrap(), CheckResult::Agree);
     for check in [Check::Bfs, Check::Continue, Check::Dfid] {
         assert_eq!(
-            session.check(check).unwrap().terminal(),
-            Terminal::Unsupported,
+            session.check(check).unwrap(),
+            CheckResult::Agree,
             "{}",
             check.label()
         );
@@ -353,17 +367,6 @@ fn the_minimizer_shrinks_a_spec_under_a_real_tlc_predicate() {
     );
 }
 
-fn assert_no_comparisons(tally: Tally, attempted: u64) {
-    let minimum = Threshold {
-        min_compared: 1,
-        min_coverage_pct: 0,
-    };
-    assert_eq!(
-        minimum.shortfall(&tally),
-        Some(Shortfall::NoComparisons { attempted })
-    );
-}
-
 #[test]
 fn module_overrides_need_the_community_jar() {
     let scratch = tempfile::tempdir().unwrap();
@@ -450,13 +453,11 @@ fn coverage_counts_matches_invalid_inputs_and_unsupported_backends_separately() 
         assert_eq!(result, CheckResult::Agree, "{check:?}");
         tally.record(result.terminal());
     }
-    assert_eq!(
-        session
-            .ws(WsMode::Backend(CpuBackend::Auto))
-            .unwrap()
-            .backend
-            .as_deref(),
-        Some("jit")
+    // either engine may finish an automatic check first
+    let auto = session.ws(WsMode::Backend(CpuBackend::Auto)).unwrap();
+    assert!(
+        matches!(auto.backend.as_deref(), Some("jit" | "interp")),
+        "{auto:?}"
     );
     drop(session);
 
@@ -553,24 +554,32 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
             for check in checks {
                 let result = s.check(check).unwrap();
                 let expected = match (check, t, seed) {
-                    (_, Template::CommunityIo | Template::StatementCache, _) => Terminal::Matched,
-                    (Check::Interp, Template::TlcgetKey, 0) => Terminal::Unsupported,
-                    (Check::Interp, _, _) | (Check::ColdAuto, Template::ContinuedDeadlock, _) => {
-                        Terminal::Matched
+                    (Check::ColdAuto, Template::MixedFailures, _) => {
+                        declined_auto_agrees(&mut s, &result)
                     }
-                    (
-                        Check::Bfs | Check::Jit,
-                        Template::ContinuedDeadlock | Template::HostileText,
+                    (Check::Interp, Template::TlcgetKey, 0) => {
+                        result.terminal() == Terminal::Unsupported
+                    }
+                    (Check::Interp | Check::ContinueTlc, _, _)
+                    | (
+                        _,
+                        Template::CommunityIo
+                        | Template::StatementCache
+                        | Template::ContinuedDeadlock
+                        | Template::HostileText,
                         _,
                     )
-                    | (Check::Bfs | Check::Jit, Template::SetQuantifier, 1) => Terminal::Matched,
-                    (Check::Bfs | Check::Jit, Template::RuntimeSetTuple, _) => Terminal::Refused,
-                    _ => Terminal::Unsupported,
+                    | (_, Template::InfiniteCompare, 0)
+                    | (
+                        _,
+                        Template::Multiplicity | Template::TlcgetKey | Template::SetQuantifier,
+                        1,
+                    ) => result == CheckResult::Agree,
+                    (_, Template::RuntimeSetTuple, _) => result.terminal() == Terminal::Refused,
+                    _ => result.terminal() == Terminal::Unsupported,
                 };
-                if result.terminal() != expected {
-                    failures.push(format!(
-                        "{t:?} {seed} {check:?}: expected {expected:?}, got {result:?}"
-                    ));
+                if !expected {
+                    failures.push(format!("{t:?} {seed} {check:?}: unexpected {result:?}"));
                 }
                 if check == Check::Interp {
                     interpreted.record(result.terminal());
@@ -630,15 +639,24 @@ fn seeded_walks_keep_tlc_order_and_report_unavailable_modes() {
                 _ => unreachable!(),
             }
             let result = session.check(check).unwrap();
+            let expected = match (check, feature) {
+                // no seed reproduces the clock or TLC's choice among several candidates
+                (_, "random_element") | (Check::Generate, "successor_order") => {
+                    Terminal::Unsupported
+                }
+                _ => Terminal::Matched,
+            };
             assert_eq!(
                 result.terminal(),
-                Terminal::Unsupported,
+                expected,
                 "{check:?} {feature}: {result:?}"
             );
             tally.record(result.terminal());
         }
     }
-    assert_no_comparisons(tally, 12);
+    assert_eq!(tally.attempted(), 12);
+    assert_eq!(tally.matched(), 9);
+    assert_eq!(tally.count(Terminal::Unsupported), 3);
 }
 
 #[test]
