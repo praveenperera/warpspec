@@ -481,7 +481,6 @@ fn walk<'a>(
         let mut next_map: BudgetedTable<usize> = BudgetedTable::new();
         let mut next_frontier: BudgetedVec<FrontierEntry> = BudgetedVec::new();
         let mut candidates: BudgetedVec<RawCandidate> = BudgetedVec::new();
-        let step_notes: Vec<String> = Vec::new();
 
         // 1. Stuttering steps (allowed when opts.stutter and obs names no action).
         if opts.stutter {
@@ -796,7 +795,7 @@ fn walk<'a>(
                     "verdict": "transition_mismatch",
                     "mismatch": {
                         "line": obs.line,
-                    "expected": obs.expected(&prog.hir.vars),
+                        "expected": obs.expected(&prog.hir.vars),
                         "nearest": nearest,
                         "last_matched": {
                             "line": prev_line,
@@ -804,7 +803,6 @@ fn walk<'a>(
                             "states": last_states,
                         },
                         "trace": trace,
-                        "notes": step_notes,
                     }
                 }),
             ));

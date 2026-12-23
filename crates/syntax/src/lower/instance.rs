@@ -152,9 +152,7 @@ impl Rewrite {
                     self.operator_use(n, bound);
                 }
                 // the copy is an occurrence of its own, apart from the one it copies
-                Ast::Ident(Name::new(
-                    self.name(n, bound).unwrap_or_else(|| n.to_string()),
-                ))
+                Ast::Ident(n.copied_as(self.name(n, bound).unwrap_or_else(|| n.to_string())))
             }
             Ast::Intrinsic(op, args) => Ast::Intrinsic(*op, self.all(args, bound)),
             Ast::Apply(n, args) => {
@@ -168,7 +166,7 @@ impl Rewrite {
                         self.name(n, bound)
                     };
                 Ast::Apply(
-                    Name::new(renamed.unwrap_or_else(|| n.to_string())),
+                    n.copied_as(renamed.unwrap_or_else(|| n.to_string())),
                     self.all(args, bound),
                 )
             }
@@ -314,9 +312,9 @@ pub fn operator_substitute(x: &str, arity: usize, e: &Ast) -> Option<(Vec<String
             let ps: Vec<String> = (1..=arity).map(|i| format!("{x}!{i}")).collect();
             let args = ps
                 .iter()
-                .map(|p| Ast::Ident(Name::new(p.as_str())))
+                .map(|p| Ast::Ident(Name::synthetic(p.as_str())))
                 .collect();
-            Some((ps, Ast::Apply(g.clone(), args)))
+            Some((ps, Ast::Apply(g.as_synthetic(), args)))
         }
         _ => None,
     }
@@ -653,7 +651,7 @@ fn rename_ast_for_let_instances(
     match a {
         Ast::Ident(n) => {
             let n2 = lookup_rename(renames, n).unwrap_or(n);
-            Ast::Ident(Name::new(n2))
+            Ast::Ident(n.copied_as(n2))
         }
         Ast::Apply(n, args) => {
             let n2 = lookup_rename(renames, n).unwrap_or(n).to_string();
@@ -661,7 +659,7 @@ fn rename_ast_for_let_instances(
                 .iter()
                 .map(|x| rename_ast_for_let_instances(x, shadows, inst_declared, renames, next_id))
                 .collect();
-            Ast::Apply(Name::new(n2), args)
+            Ast::Apply(n.copied_as(n2), args)
         }
         Ast::Let(defs, body) => {
             let encloses = has_let_instance(body) || defs.iter().any(|d| has_let_instance(&d.body));
@@ -806,7 +804,10 @@ fn rename_ast_for_let_instances(
                     if let Some(renamed) = lookup_rename(renames, c)
                         && renamed != c.as_str()
                     {
-                        new_subs.push((c.clone(), Ast::Ident(Name::new(renamed))));
+                        new_subs.push((
+                            c.clone(),
+                            Ast::Ident(Name::with_written(renamed, c.as_str())),
+                        ));
                     }
                 }
             }

@@ -196,12 +196,24 @@ impl PartialEq for Site {
     }
 }
 
+/// How a [`Name`]'s current text relates to what TLA+ source wrote
+#[derive(Clone)]
+enum Spelling {
+    /// Original source text matches `Name::text`
+    Own,
+    /// Rewritten from this original source spelling
+    Written(Box<str>),
+    /// Compiler-synthesized identifier with no source spelling
+    Synthetic,
+}
+
 /// A name as one occurrence of the lowered trees writes it: its text, which equality,
 /// ordering and hashing read, and the [`SiteId`] of the occurrence, which they ignore
 #[derive(Clone)]
 pub struct Name {
     text: String,
     site: SiteId,
+    spelling: Spelling,
 }
 
 impl Name {
@@ -210,6 +222,25 @@ impl Name {
         Name {
             text: text.into(),
             site: SiteId::fresh(),
+            spelling: Spelling::Own,
+        }
+    }
+
+    /// A compiler-synthesized identifier with no original TLA+ source spelling
+    pub fn synthetic(text: impl Into<String>) -> Self {
+        Name {
+            text: text.into(),
+            site: SiteId::fresh(),
+            spelling: Spelling::Synthetic,
+        }
+    }
+
+    /// This occurrence marked as compiler-synthesized while keeping its text and [`SiteId`]
+    pub fn as_synthetic(&self) -> Self {
+        Name {
+            text: self.text.clone(),
+            site: self.site,
+            spelling: Spelling::Synthetic,
         }
     }
 
@@ -221,6 +252,63 @@ impl Name {
     /// The name's text
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// The name's original written spelling before rewrites, or `None` if compiler-synthesized
+    pub fn written(&self) -> Option<&str> {
+        match &self.spelling {
+            Spelling::Own => Some(&self.text),
+            Spelling::Written(w) => Some(w),
+            Spelling::Synthetic => None,
+        }
+    }
+
+    fn rewritten_spelling(&self, new_text: &str) -> Spelling {
+        match &self.spelling {
+            Spelling::Own if new_text == self.text => Spelling::Own,
+            Spelling::Own => Spelling::Written(Box::from(self.text.as_str())),
+            Spelling::Written(w) => Spelling::Written(w.clone()),
+            Spelling::Synthetic => Spelling::Synthetic,
+        }
+    }
+
+    /// This occurrence rewritten to `text`, keeping its [`SiteId`] and original written spelling
+    pub fn renamed(&self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let spelling = self.rewritten_spelling(&text);
+        Name {
+            text,
+            site: self.site,
+            spelling,
+        }
+    }
+
+    /// A fresh occurrence copying this one with text `text`, preserving its original written
+    /// spelling
+    pub fn copied_as(&self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let spelling = self.rewritten_spelling(&text);
+        Name {
+            text,
+            site: SiteId::fresh(),
+            spelling,
+        }
+    }
+
+    /// A fresh occurrence of `text` whose original written spelling was `written`
+    pub fn with_written(text: impl Into<String>, written: impl Into<Box<str>>) -> Self {
+        let text = text.into();
+        let written = written.into();
+        let spelling = if *written == *text {
+            Spelling::Own
+        } else {
+            Spelling::Written(written)
+        };
+        Name {
+            text,
+            site: SiteId::fresh(),
+            spelling,
+        }
     }
 
     /// The name's text, owned
@@ -466,6 +554,18 @@ pub enum InstanceRole {
     SubstitutedCopy,
     /// A private helper of a Java override, independent of configuration replacements
     BuiltinCopy,
+    /// A private LET INSTANCE helper (`LOCAL` def or `LOCAL INSTANCE` copy) without enclosing
+    /// substitutions; excluded from SANY's `LetInNode.getLets()`
+    LetPrivate,
+    /// A private LET INSTANCE helper wrapped in a `SubstInNode`; excluded from SANY's
+    /// `LetInNode.getLets()` while retaining [`Self::SubstitutedCopy`] semantics
+    LetPrivateSubstituted,
+    /// An exported LET INSTANCE def pruned from runtime evaluation because it is unreachable
+    /// from the `LET` body, retained solely for TLC's `getLevelBound` walk
+    LetLevelOnly,
+    /// A private LET INSTANCE helper pruned from runtime evaluation, retained solely for
+    /// unfolding from a [`Self::LetLevelOnly`] def during TLC's `getLevelBound` walk
+    LetPrivateLevelOnly,
 }
 
 /// An operator definition

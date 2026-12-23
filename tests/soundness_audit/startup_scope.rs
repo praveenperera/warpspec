@@ -75,14 +75,7 @@ fn a_theorem_is_never_computed_at_startup() {
 #[test]
 fn an_unbounded_assumption_still_stops_the_check() {
     let tla = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nASSUME \\A S : S = S\nInit == x = 0\nNext == x' = x\n====\n";
-    assert_verdict_past(
-        "unbounded_assume",
-        tla,
-        NO_INV_CFG,
-        &[],
-        Verdict::Refused,
-        Verdict::Error(10),
-    );
+    assert_verdict("unbounded_assume", tla, NO_INV_CFG, &[], Verdict::Error(10));
 }
 
 /// The parameterized instance `P(c)` that an ASSUME applies at startup: TLC finds `Test`

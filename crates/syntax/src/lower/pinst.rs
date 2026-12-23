@@ -130,8 +130,10 @@ pub fn variable_params(inst: &Instance, group: &[Module]) -> Result<Instance, St
             *e = rename(e, p, &fresh).map_err(|w| format!("WITH {x}: {w}"))?;
         }
         if !explicit {
-            inst.subs
-                .push((p.clone(), Ast::Ident(Name::new(fresh.as_str()))));
+            inst.subs.push((
+                p.clone(),
+                Ast::Ident(Name::with_written(fresh.as_str(), p.as_str())),
+            ));
         }
         *p = fresh;
     }
@@ -275,7 +277,7 @@ pub fn parameterize(inst: &Instance, group: &[Module], x: Expanded) -> Result<Ex
 fn thread(a: &Ast, ps: &[String], arity: &HashMap<String, usize>) -> Ast {
     let args = |rest: Vec<Ast>| -> Vec<Ast> {
         ps.iter()
-            .map(|p| Ast::Ident(Name::new(p.as_str())))
+            .map(|p| Ast::Ident(Name::synthetic(p.as_str())))
             .chain(rest)
             .collect()
     };
@@ -287,11 +289,11 @@ fn thread(a: &Ast, ps: &[String], arity: &HashMap<String, usize>) -> Ast {
                 .map(|i| format!("{n}!/{i}"))
                 .collect();
             let call = Ast::Apply(
-                n.clone(),
+                n.as_synthetic(),
                 args(
                     fresh
                         .iter()
-                        .map(|f| Ast::Ident(Name::new(f.as_str())))
+                        .map(|f| Ast::Ident(Name::synthetic(f.as_str())))
                         .collect(),
                 ),
             );

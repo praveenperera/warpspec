@@ -832,10 +832,10 @@ Post == TLCGet("distinct") = 2 /\ TLCGet("unknown") = 0
                 &format!("INIT Init NEXT Next INVARIANT Inv ALIAS Show {post}"),
             );
             let (code, v) = check_in(d, "TraceFile", backend, &[]);
-            // TLC appends in both of its passes over the counterexample, which the interpreter,
-            // and so tier 0 in a cold default check, reproduces and a compiled check refuses
-            let twice = append && (backend == "interp" || backend == crate::harness::AUTO_COLD);
-            if revoke || (append && !twice) {
+            // TLC appends in both of its passes over the counterexample, which the interpreter
+            // finalizer reproduces across every backend
+            let twice = append;
+            if revoke {
                 assert_eq!(code, Some(1), "{backend}: {v}");
                 assert_eq!(v["result"], "stopped");
                 assert!(v["trace"].is_null());
@@ -1354,21 +1354,11 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("foo", <<2>>)"#;
         )
     }
 
-    /// What a compiled check does with a writer in a POSTCONDITION
-    #[derive(Clone, Copy)]
-    enum Compiled {
-        /// It evaluates the writer, so it fails as TLC fails
-        Fails,
-        /// It does not evaluate the writer, so the check stops with the POSTCONDITION refused
-        Refuses,
-    }
-
     /// A writer whose Java cannot open its file fails the POSTCONDITION with Java's error, as
     /// TLC's does: over a directory, and, for the writers that make no directories (the CSV
     /// writers and IOSerialize), in a missing one. TLC 2026.11.28 with
     /// CommunityModules-deps.jar (`tlc2.TLC -workers 1 -noTE Main`, `adir` a directory)
-    /// exits 10 with 2 generated and 1 distinct, and writes nothing. A compiled check that does
-    /// not evaluate the writer stops instead, writing nothing either
+    /// exits 10 with 2 generated and 1 distinct, and writes nothing
     #[test]
     fn a_writer_that_cannot_open_its_file_fails_its_postcondition() {
         const STRING: &str = "tlc2.value.impl.StringValue";
@@ -1392,51 +1382,42 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("foo", <<2>>)"#;
             (
                 r#"JsonSerialize("adir", <<2>>)"#,
                 java_error(&json, "adir (Is a directory)"),
-                Compiled::Fails,
             ),
             (
                 r#"ndJsonSerialize("adir", <<2>>)"#,
                 java_error(&nd, "adir (Is a directory)"),
-                Compiled::Fails,
             ),
             (
                 r#"CBORSerialize("adir", <<2>>)"#,
                 "CBORSerialize could not write adir: java.nio.file.FileSystemException: adir: Is a directory.".to_string(),
-                Compiled::Fails,
             ),
             (
                 r#"IOSerialize(<<2>>, "adir", TRUE)"#,
                 java_error(&io, "adir (Is a directory)"),
-                Compiled::Refuses,
             ),
             (
                 r#"CSVWrite("%1$s", <<2>>, "adir")"#,
                 java_error(&csv, "adir: Is a directory"),
-                Compiled::Fails,
             ),
             (
                 r##"CSVWriteRecord([a |-> 2], "#", FALSE, "adir")"##,
                 java_error(&record, "adir: Is a directory"),
-                Compiled::Fails,
             ),
             (
                 r#"IOSerialize(<<2>>, "missing/x.bin", TRUE)"#,
                 java_error(&io, "missing/x.bin (No such file or directory)"),
-                Compiled::Refuses,
             ),
             (
                 r#"CSVWrite("%1$s", <<2>>, "missing/x.csv")"#,
                 java_error(&csv, "missing/x.csv"),
-                Compiled::Fails,
             ),
             (
                 r##"CSVWriteRecord([a |-> 2], "#", FALSE, "missing/x.csv")"##,
                 java_error(&record, "missing/x.csv"),
-                Compiled::Fails,
             ),
         ];
         for backend in ["interp", "jit", AUTO_COLD] {
-            for (write, message, compiled) in &cases {
+            for (write, message) in &cases {
                 let dir = tempdir().unwrap();
                 let d = dir.path();
                 fs::create_dir(d.join("adir")).unwrap();
@@ -1447,21 +1428,10 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("foo", <<2>>)"#;
                 let (code, v) = check_in(d, "Main", backend, &[]);
                 let at = format!("{backend} {write}: {v}");
                 let post = &v["postcondition"]["checked"][0];
-                match (backend, compiled) {
-                    ("jit", Compiled::Refuses) => {
-                        assert_eq!(code, Some(1), "{at}");
-                        assert_eq!(v["result"], "stopped", "{at}");
-                        assert_eq!(v["stats"], Value::Null, "{at}");
-                        assert_eq!(post["name"], "Post", "{at}");
-                        assert_eq!(post["outcome"], "refused", "{at}");
-                    }
-                    _ => {
-                        assert_eq!(code, Some(10), "{at}");
-                        assert_eq!(counts(&v), (1, 2, 1), "{at}");
-                        assert_eq!(post["outcome"], "failed", "{at}");
-                        assert_eq!(post["message"], *message, "{at}");
-                    }
-                }
+                assert_eq!(code, Some(10), "{at}");
+                assert_eq!(counts(&v), (1, 2, 1), "{at}");
+                assert_eq!(post["outcome"], "failed", "{at}");
+                assert_eq!(post["message"], *message, "{at}");
                 assert!(
                     d.join("adir").is_dir()
                         && fs::read_dir(d.join("adir")).unwrap().next().is_none(),
