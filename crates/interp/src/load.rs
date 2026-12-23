@@ -16,7 +16,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_sema::binding::{
@@ -42,12 +41,11 @@ use warpspec_syntax::resolved::DeclKey;
 use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
-use crate::capability::{NoEffects, grant};
-use crate::check::{MemoryLimit, Stop};
+use crate::check::Stop;
 use crate::constraints::WrittenConstraints;
 use crate::error::{Fault, R};
-use crate::eval::{CachePlan, Ctx, Machine, MemoShape, OpCache, stack_for};
-use crate::value::{Atom, Budget, Cutoff, Interner, Value};
+use crate::eval::{CachePlan, MemoShape, OpCache};
+use crate::value::{Atom, Budget, Interner, Value};
 use warpspec_sema::hir::{
     BuiltinId, ConstId, Expr, ExprId, ExprKind, JavaNative, Literal, Name, NameTable, OpDef, OpId,
     Ops, VarId,
@@ -201,6 +199,9 @@ pub struct FrozenProgram {
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
+    /// The condition on which TLC finds the SPECIFICATION's next-state actions as `plan.next`
+    /// splits them ([`ActionSplit::reached`]), where startup decides it
+    pub(crate) spec_split: Option<Expr>,
     pub(crate) action_source: crate::action::split::Source,
     /// The cfg's PROPERTY parts, in cfg order, resolved into invariants, initial predicates,
     /// action properties, and temporal formulas once startup has run
@@ -1438,33 +1439,6 @@ impl ActionSplit<'_, '_> {
     }
 }
 
-/// Whether TLC finds the actions of a next-state action it splits in part, as the evaluation of
-/// `reached` decides ([`ActionSplit::reached`]). An error, an effect, a value that varies or
-/// one too large to compute here leaves it open
-fn splits_in_part(prog: &Program, reached: &Expr) -> bool {
-    // TLC makes an action for each binding, so a split it finishes holds few
-    const LONGEST: Duration = Duration::from_secs(10);
-    if !prog.uses.expr(reached).is_pure() {
-        return false;
-    }
-    let cutoff = Cutoff {
-        deadline: Cell::new(Some(Instant::now() + LONGEST)),
-        cancel: None,
-    };
-    let known = prog.interner.ranked();
-    let m = Machine::with_limits(
-        prog,
-        grant(NoEffects),
-        cutoff,
-        MemoryLimit::default(),
-        // the least stack any run loads on
-        stack_for(Some(0)),
-    );
-    matches!(m.bool(reached, &None, &Ctx::CONSTANT), Ok(true))
-        // a string made here would come before the ones startup makes in TLC's order
-        && prog.interner.ranked() == known
-}
-
 /// `scope` with `names` bound to values: the parameters of a definition or the names of a `\E`
 fn spec_values<'b>(
     scope: &SpecScope<'b>,
@@ -1856,19 +1830,11 @@ struct Closing<'b> {
 }
 
 impl<'b> Closing<'b> {
-    /// The definitions `a` reads around it, and no other
-    fn read_by(&self, a: Ast) -> Ast {
-        let mut names = HashSet::new();
-        collect_ast_names(&a, &mut names);
-        let read: Vec<Vec<_>> = self
-            .lets
-            .iter()
+    /// The LETs around `a`
+    fn within(lets: &[Vec<Arc<Def>>], a: Ast) -> Ast {
+        lets.iter()
             .rev()
-            .map(|defs| defs_read(defs, &mut names).into_iter().cloned().collect())
-            .collect();
-        read.into_iter()
-            .filter(|defs| !defs.is_empty())
-            .fold(a, |a, defs| Ast::Let(defs, Box::new(a)))
+            .fold(a, |a, defs| Ast::Let(defs.clone(), Box::new(a)))
     }
 
     /// The LETs around `body`, the expression as written or as [`ActionSplit`] rewrote it
@@ -1876,11 +1842,7 @@ impl<'b> Closing<'b> {
         let source = rewritten.is_none().then_some(self.source);
         let body = rewritten.unwrap_or(self.body);
         ClosedPart {
-            ast: self
-                .lets
-                .into_iter()
-                .rev()
-                .fold(body, |body, defs| Ast::Let(defs, Box::new(body))),
+            ast: Self::within(&self.lets, body),
             around: self.around,
             source,
         }
@@ -5624,6 +5586,7 @@ impl<'a> Loader<'a> {
             has_specification: cfg.specification.is_some(),
             fingerprint_source,
             spec_checks,
+            spec_split,
             prop_parts,
             prop_locs,
             check_locations,
@@ -5654,27 +5617,15 @@ impl<'a> Loader<'a> {
             tool_messages: opts.tool_messages,
             notes,
         };
-        let caches = || frozen.cache_plan.iter().map(OpCache::of).collect();
-        let fresh = caches();
-        let mut prog = Program {
+        let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
+        Ok(Program {
             modules: Vec::new(),
-            caches: caches(),
             frozen: Arc::new(frozen),
             interner,
             atoms,
+            caches,
             consts: self.const_table,
-        };
-        if let Some(reached) = &spec_split {
-            if !splits_in_part(&prog, reached) {
-                return Err(unsupported(
-                    "a next-state action of the SPECIFICATION TLC splits in part, with an \
-                     argument or a domain that fails to evaluate, has an effect or is too large",
-                ));
-            }
-            // startup has computed nothing yet
-            prog.caches = fresh;
-        }
-        Ok(prog)
+        })
     }
 
     fn init_source(&self, a: &Ast) -> Option<InitSource> {
@@ -6213,7 +6164,7 @@ impl<'a> Loader<'a> {
         };
         let reached = repeats
             .filter(|r| *r != Ast::Bool(true))
-            .map(|r| closing.read_by(r));
+            .map(|r| Closing::within(&closing.lets, r));
         Ok((closing.close(rewritten), reached))
     }
 

@@ -30,7 +30,8 @@ use warpspec_value::error::TlcException;
 use crate::action::LabelArgs;
 use crate::check::{CheckError, Stop, UnderSymmetry, Verdict, permutations, stop};
 use crate::constraints::ActiveConstraints;
-use crate::eval::{Binding, Ctx, Env, Machine, RootEntry};
+use crate::error::Fault;
+use crate::eval::{Binding, Ctx, Deferral, Effects, Env, Machine, RootEntry};
 use crate::live::{Plan, PlanError, ResolvedProps};
 use crate::load::{FrozenProgram, PropPart, SpecConstant};
 use crate::par::{encode_value, value_holds_opaque};
@@ -279,16 +280,44 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
         state,
         action,
     )));
-    use crate::action::split::SplitFailure;
-    m.next_actions().map_err(|e| match e {
-        SplitFailure::Startup(message) => StartupFail::ActionSplit(message),
-        SplitFailure::Refused(f) => StartupFail::Stop(stop(f)),
-    })?;
+    split_actions(m)?;
     Ok(Prepared {
         init: prog.plan.init.as_ref(),
         props,
         perms,
     })
+}
+
+/// Splits Next into TLC's actions, and checks that TLC finds the ones the loader split a call of
+/// the SPECIFICATION's into
+fn split_actions(m: &Machine<'_>) -> Result<(), StartupFail> {
+    use crate::action::split::SplitFailure;
+    let failed = match m.next_actions() {
+        Ok(_) => None,
+        Err(SplitFailure::Startup(message)) => Some(message),
+        Err(SplitFailure::Refused(f)) => return Err(stop(f).into()),
+    };
+    // the split made its strings already, in TLC's order, and this only makes them again. it
+    // decides and TLC does not compute it, so an effect it would have fails it. a limit that
+    // passed here is reported as one (`settle_result`)
+    if let Some(reached) = &m.prog.spec_split {
+        let was = m.effects.replace(Effects::Deferred(Deferral::Verification));
+        let found = m.bool(reached, &None, &Ctx::CONSTANT);
+        m.effects.set(was);
+        match found {
+            Ok(true) => {}
+            Err(f @ Fault::Internal(_)) => return Err(stop(f).into()),
+            Ok(false) | Err(_) => {
+                return Err(Stop::Unsupported(
+                    "a next-state action of the SPECIFICATION TLC splits in part, with an \
+                     argument or a domain that fails to evaluate, varies or has an effect"
+                        .into(),
+                )
+                .into());
+            }
+        }
+    }
+    failed.map_or(Ok(()), |message| Err(StartupFail::ActionSplit(message)))
 }
 
 fn specification(m: &Machine<'_>) -> Result<(), StartupFail> {

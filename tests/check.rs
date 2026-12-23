@@ -2977,11 +2977,86 @@ fn spec_parts_inside_let_match_tlc() {
             "",
             Refused("TLC splits in part"),
         ),
-        case(
+        printing(
             "AliasEffect",
             "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][\\E p \\in 1..2 : L(PrintT(p))]_x\nSpec == F(Next)",
-            "",
             Refused("TLC splits in part"),
+            &["1", "2"],
+        ),
+        // only an argument or a domain decides it, not an effect beside them
+        case(
+            "AliasEffectUnused",
+            "F(a) == Init /\\ [][LET U == PrintT(\"a\") L(k) == (Next /\\ k = k) \\/ a IN L(1)]_x\nSpec == F(Next)",
+            "",
+            Holds(2, 7, 2),
+        ),
+        printing(
+            "AliasEffectInAction",
+            "F(a) == Init /\\ [][LET L(k) == (Next /\\ PrintT(\"a\") /\\ k = k) \\/ a IN L(1)]_x\nSpec == F(Next)",
+            Holds(2, 7, 2),
+            &[A; 4],
+        ),
+        interpreted(
+            "AliasEffectPassed",
+            "P(k) == PrintT(\"a\")\nF(a) == LET L(k, Op(_)) == LET M(j) == (Next /\\ j = j) \\/ a IN M(k)\n        \
+             IN Init /\\ [][L(1, P)]_x\nSpec == F(Next)",
+            "",
+            Holds(2, 7, 2),
+        ),
+        printing(
+            "AliasEffectConstant",
+            "K == IF PrintT(\"a\") THEN 1 ELSE 2\nF(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][L(K)]_x\nSpec == F(Next)",
+            Holds(2, 7, 2),
+            &[A; 1],
+        ),
+        printing(
+            "AliasEffectRead",
+            "F(a) == Init /\\ [][LET U == PrintT(\"a\") L(k) == (Next /\\ k = k) \\/ a IN L(U)]_x\nSpec == F(Next)",
+            Refused("TLC splits in part"),
+            &[A; 1],
+        ),
+        // TLC splits the action once the cfg is read, before the ASSUMEs
+        printing(
+            "AliasFailsAfterFalse",
+            "K == PrintT(\"a\")\nF(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][L(CHOOSE y \\in {} : TRUE)]_x\n        \
+             Spec == FALSE /\\ F(Next)",
+            Stops(151, "The spec is trivially false because FALSE is false"),
+            &[A; 1],
+        ),
+        case(
+            "AliasEffectAfterFalse",
+            "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][L(PrintT(\"a\"))]_x\nSpec == FALSE /\\ F(Next)",
+            "",
+            Stops(151, "The spec is trivially false because FALSE is false"),
+        ),
+        case(
+            "AliasAfterFalse",
+            "F(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][L(1)]_x\nSpec == FALSE /\\ F(Next)",
+            "",
+            Stops(151, "The spec is trivially false because FALSE is false"),
+        ),
+        printing(
+            "AliasFailsBeforeAssume",
+            "K == PrintT(\"a\")\nASSUME PrintT(\"b\")\nF(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][L(CHOOSE y \\in {} : TRUE)]_x\n        \
+             Spec == F(Next)",
+            Refused("TLC splits in part"),
+            &[A; 1],
+        ),
+        // TLC orders strings as it makes them, and the split makes "zz" first
+        interpreted(
+            "AliasMakesString",
+            "LOCAL INSTANCE Sequences\nF(a) == LET L(k) == (Next /\\ k = k) \\/ a IN Init /\\ [][L(\"qleft_\" \\o \"qright_\")]_x\nSpec == F(Next)",
+            "",
+            Holds(2, 7, 2),
+        ),
+        printing(
+            "AliasOrdersStrings",
+            "LOCAL INSTANCE Sequences\nJoin(l, r) == l \\o r\nD(k) == Next /\\ k = k\nF(a) == LET L(k) == (Next /\\ k = k) \\/ a\n        \
+             IN Init /\\ [][D(Join(\"z\", \"z\")) \\/ L(Join(\"a\", \"a\"))]_x\n        \
+             Least == CHOOSE s \\in {Join(\"a\", \"a\"), Join(\"z\", \"z\")} : x = x\n        \
+             I == Init /\\ (x = 0 => PrintT(Least))\nSpec == F(Next) /\\ I",
+            Holds(2, 9, 2),
+            &["\"zz\""],
         ),
         // TLC evaluates an argument, or a LET around the formula, again at each use
         printing(
