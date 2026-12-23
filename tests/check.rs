@@ -4,8 +4,10 @@
 #[path = "support/harness.rs"]
 mod harness;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -181,9 +183,14 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
     }
 }
 
-/// What a `gen-cpu-bfs` of `spec`'s runner, built by `warpspec check --build-only`, gives
-/// with `args`
-fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
+/// The runner `warpspec check --build-only` builds for `spec`, and its one model's name, which
+/// the runner lists when asked for a model it does not have
+fn built_runner(spec: &str) -> (PathBuf, String) {
+    // one build for each spec, however often a test runs it
+    static BUILT: Mutex<BTreeMap<String, (PathBuf, String)>> = Mutex::new(BTreeMap::new());
+    if let Some(found) = BUILT.lock().expect("built runners").get(spec) {
+        return found.clone();
+    }
     let built = run(&[
         "check",
         spec,
@@ -195,12 +202,93 @@ fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
     ]);
     let v = json(&built);
     assert_eq!(built.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "built", "{v}");
     let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let unknown = Command::new(&runner)
+        .args(["gen-cpu-bfs", "--model", "?"])
+        .output()
+        .expect("run the runner");
+    let said = String::from_utf8_lossy(&unknown.stderr).into_owned();
+    let (_, names) = said.split_once("; have ").expect(&said);
+    // the report may end in a color code
+    let model = names.split(['\u{1b}', '\n']).next().expect("a model");
+    let found = (runner, model.trim().to_owned());
+    BUILT
+        .lock()
+        .expect("built runners")
+        .insert(spec.to_owned(), found.clone());
+    found
+}
+
+/// The rustc runner is compiled only into the cache, so with the cache off `--build-only`
+/// says it built nothing, while the JIT compiles without one and a kept runner is usable
+#[test]
+fn a_build_with_the_cache_off_never_claims_a_rustc_runner() {
+    let spec = "tests/specs/WidenCount.tla";
+    let build = |backend: &str| {
+        let out = run(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--build-only",
+            "--cache-max",
+            "0",
+            "--json",
+        ]);
+        (out.status.code(), json(&out))
+    };
+    let (code, v) = build("rustc");
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    let (code, v) = build("jit");
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["result"], "built", "{v}");
+    let (runner, model) = built_runner(spec);
+    assert!(runner.is_file(), "{}", runner.display());
+    assert!(!model.is_empty());
+}
+
+/// Asserts both compiled backends decline `spec` for `why` with no answer, and the default
+/// check, which then uses the reference interpreter, exits `code` with TLC's `counts`; returns
+/// that check's report
+fn declined_then_answered(
+    spec: &str,
+    (kind, why): (&str, &str),
+    code: i32,
+    want: (u64, u64, u64),
+) -> Value {
+    for backend in ["jit", "rustc"] {
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], kind, "{backend}: {v}");
+        let message = v["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(why), "{backend}: {v}");
+        assert!(
+            v["stats"].is_null() && v["trace"].is_null() && v["prints"] == serde_json::json!([]),
+            "{backend}: {v}"
+        );
+    }
+    let out = run(&["check", spec, "--cpu", "--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(code), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(counts(&v), want, "{v}");
+    v
+}
+
+/// What a `gen-cpu-bfs` of `spec`'s runner gives with `args`
+fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
+    let (runner, model) = built_runner(spec);
     Command::new(runner)
         .args([
             "gen-cpu-bfs",
             "--model",
-            "user_spec",
+            &model,
             "--skip-liveness",
             "--no-trace",
         ])
@@ -285,68 +373,33 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
     }
 }
 
-/// 80,000 initial states share one VIEW and no temporal PROPERTY reads them again, so the
-/// model lists one initial state, as before Init's order was kept: the run fits a 128 KiB
-/// budget and counts each generated state, as TLC does (80,001 generated, 1 distinct)
+/// 80,000 initial states share one VIEW, and the check counts each one generated, as TLC does
+/// (80,001 generated, 1 distinct). A compiled backend declines an Init that lists so many
 #[test]
 fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
-    let (ok, v) = runner_bfs(
+    declined_then_answered(
         "tests/specs/ViewPressure.tla",
-        &["--threads", "1", "--auto-ram", "128K"],
+        ("capacity", "an interval of 80000 is too large"),
+        0,
+        (1, 80_001, 1),
     );
-    assert!(ok, "{v}");
-    assert_eq!(runner_counts(&v), (1, 80_001, 1), "{v}");
 }
 
 #[test]
-fn a_register_writing_model_grows_its_table_mid_level_only_within_the_budget() {
-    // one state's 1,024 successors overflow a 16-slot table many times over in one expansion:
-    // each that finds no room is checked at once and owed to the table, which doubles once
-    // the chunk ends. A 2 KiB budget holds the old and doubled table of no more than 64 slots,
-    // and a model that writes registers cannot spill, so the run stops at the budget. Its one
-    // word is its own key, so by default it keeps a 256-byte dense bitmap, which never fills
-    // but keeps the budget too: its frontier of 1,024 states passes it the same way
-    for (flags, set) in [
-        (&[][..], "the dense bitmap and frontier reached"),
-        (&["--no-dense-bitmap"][..], "the 2 KiB memory budget"),
+fn a_model_that_writes_registers_is_never_searched_out_of_order() {
+    // one state's 1,024 successors, and a level's last state's 4,096: a compiled search moves
+    // them to a table or a spill tier that checks them later than Next made them, where the
+    // registers have changed, so it is granted no effects and declines the model
+    for (spec, want) in [
+        ("tests/specs/RegisterFan.tla", (1_025, 2_049, 2)),
+        ("tests/specs/LevelEndFan.tla", (4_099, 8_196, 3)),
     ] {
-        let mut args = vec!["--threads", "1", "--auto-start", "16", "--auto-ram", "2048"];
-        args.extend_from_slice(flags);
-        let out = runner_bfs_output("tests/specs/RegisterFan.tla", &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{flags:?}: {stderr}");
-        assert!(
-            stderr.contains(set)
-                && stderr.contains("the 2 KiB memory budget")
-                && stderr.contains("writes TLC's registers")
-                && stderr.contains("so the search stops here"),
-            "{flags:?}: {stderr}"
+        declined_then_answered(
+            spec,
+            ("runner", "the compilation is granted no effects"),
+            0,
+            want,
         );
-    }
-    let out = runner_bfs_output(
-        "tests/specs/RegisterFan.tla",
-        &[
-            "--threads",
-            "1",
-            "--auto-start",
-            "16",
-            "--auto-ram",
-            "2048",
-            "--no-dense-bitmap",
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for line in stderr
-        .lines()
-        .filter(|l| l.starts_with("fingerprint table grown to 2^"))
-    {
-        let k: u32 = line["fingerprint table grown to 2^".len()..]
-            .split(' ')
-            .next()
-            .and_then(|k| k.parse().ok())
-            .unwrap_or_else(|| panic!("{line}"));
-        // the old table, the doubled one and its rehash all fit the budget
-        assert!(3 * (1u64 << (k - 1)) * 8 <= 2048, "{stderr}");
     }
 }
 
@@ -398,12 +451,11 @@ fn a_dense_bitmap_spills_within_the_budget_with_tlcs_counts() {
 }
 
 /// A level's last parent or worker chunk can take both frontiers past the budget after the
-/// level's last mid-level check. The finished level still answers to the budget: a plain model
-/// whose two-state level fans out to 4,096 states spills with TLC's counts (4,099 distinct,
-/// 8,195 generated, depth 3), past what the packed frontier saves, and a model that writes
-/// TLC's registers, whose last state of a level fans out alike, stops. With four workers the
-/// dense bitmap meets the plain model's overrun only at the level's end; the table, which must
-/// grow, meets the budget earlier, and both visited sets must agree
+/// level's last mid-level check. The finished level still answers to the budget: a model whose
+/// 16-state level fans out to 4,080 states spills with TLC's counts (4,097 distinct, 8,177
+/// generated, depth 3), past what the packed frontier saves. With four workers the dense bitmap
+/// meets the overrun only at the level's end; the table, which must grow, meets the budget
+/// earlier, and both visited sets must agree
 #[test]
 fn a_finished_level_still_keeps_the_memory_budget() {
     for threads in ["1", "4"] {
@@ -427,30 +479,9 @@ fn a_finished_level_still_keeps_the_memory_budget() {
             }
             let (ok, v) = runner_bfs("tests/specs/LevelEndSpill.tla", &args);
             assert!(ok, "{at}: {v}");
-            assert_eq!(runner_counts(&v), (4_099, 8_195, 3), "{at}: {v}");
+            assert_eq!(runner_counts(&v), (4_097, 8_177, 3), "{at}: {v}");
             assert_eq!(v["extra"]["auto"]["spilled"], true, "{at}: {v}");
             assert_eq!(v["extra"]["dense"].is_object(), dense, "{at}: {v}");
-
-            let mut args = vec![
-                "--threads",
-                threads,
-                "--auto-start",
-                "16",
-                "--auto-ram",
-                "6K",
-            ];
-            if !dense {
-                args.push("--no-dense-bitmap");
-            }
-            let out = runner_bfs_output("tests/specs/LevelEndFan.tla", &args);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(!out.status.success(), "{at}: {stderr}");
-            assert!(
-                stderr.contains("the 6 KiB memory budget")
-                    && stderr.contains("writes TLC's registers")
-                    && stderr.contains("so the search stops here"),
-                "{at}: {stderr}"
-            );
         }
     }
 }
@@ -494,43 +525,16 @@ fn a_view_run_stops_at_the_budget_rather_than_spill() {
 }
 
 #[test]
-fn a_printing_model_stops_at_the_budget_rather_than_spill_out_of_order() {
+fn a_printing_model_is_never_spilled_out_of_order() {
     // spilling expands a batch before checking its new states' invariants, which would print
-    // Next's PrintT calls ahead of Inv's PrintT calls; both plain and --continue auto-spill
-    // must stop at the budget instead. The table asked for takes the whole budget at its
-    // smallest, where the model's one-word dense bitmap would fit beside the frontier
-    let dir = target().join("print-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("spill dir");
-    let spill = dir.to_str().expect("utf-8");
-    for mode in [&[][..], &["--continue"]] {
-        let mut args = vec![
-            "--threads",
-            "1",
-            "--auto-start",
-            "16",
-            "--auto-ram",
-            "128",
-            "--auto-spill-dir",
-            spill,
-            "--no-dense-bitmap",
-        ];
-        args.extend_from_slice(mode);
-        let out = runner_bfs_output("tests/specs/SpillPrint.tla", &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{mode:?}: {stderr}");
-        assert!(
-            stderr.contains("the 128 B memory budget")
-                && stderr.contains("Print or PrintT")
-                && stderr.contains("so the search stops here"),
-            "{mode:?}: {stderr}"
-        );
-        assert_eq!(
-            std::fs::read_dir(&dir).expect("spill dir").count(),
-            0,
-            "{mode:?}"
-        );
-    }
+    // Next's PrintT calls ahead of Inv's PrintT calls
+    let v = declined_then_answered(
+        "tests/specs/SpillPrint.tla",
+        ("runner", "identity-sensitive"),
+        0,
+        (5, 5, 3),
+    );
+    assert_eq!(v["prints"].as_array().map(Vec::len), Some(7), "{v}");
 }
 
 #[test]
@@ -719,75 +723,30 @@ fn continued_search_keeps_a_pruned_assertion_failure() {
 }
 
 #[test]
-fn a_full_table_checks_a_register_writers_successor_as_next_generates_it() {
-    // Init's state and successors 1 to 15 fill 16 slots, so x = 16 finds no room, and x = 17
-    // sets the register Inv reads on x = 16: TLC finds Inv false there on plain and checkpointed
-    // runs, while --continue stops unsettled because TLC's trace recovery re-runs Init and Next
-    // and keeps the registers they write
-    let spec = "tests/specs/RegisterRoom.tla";
-    let dir = target().join("register-room");
-    let _ = std::fs::remove_dir_all(&dir);
-    let ck = dir.join("ck");
-    let ck = ck.to_str().expect("utf-8");
-    for mode in [&[][..], &["--checkpoint", ck]] {
-        let mut args = vec!["--threads", "1", "--auto-start", "16"];
-        args.extend_from_slice(mode);
-        let out = runner_bfs_output(spec, &args);
-        let all = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-        assert!(!out.status.success(), "{mode:?}: {all}");
-        assert!(
-            all.contains("invariant violated: Inv") || all.contains("\"Inv\""),
-            "{mode:?}: {all}"
-        );
-    }
-    let (success, summary) = runner_bfs(
-        spec,
-        &["--threads", "1", "--auto-start", "16", "--continue"],
+fn a_register_writers_successor_is_checked_as_next_generates_it() {
+    // x = 17 sets the register Inv reads on x = 16, so Inv is false only where x = 16 is
+    // checked before Next goes on, which TLC does and a table with no room for it would not
+    let v = declined_then_answered(
+        "tests/specs/RegisterRoom.tla",
+        ("runner", "TLCGet reads TLC's registers"),
+        12,
+        (17, 17, 2),
     );
-    assert!(!success, "{summary}");
-    assert_eq!(
-        summary["runner_stop"]["kind"], "trace_recovery",
-        "{summary}"
-    );
-    assert_eq!(
-        summary["trace_recovery"]["reason"], "EffectsNotReplayed",
-        "{summary}"
-    );
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(v["trace"][1]["vars"]["x"], 16, "{v}");
 }
 
 #[test]
-fn a_search_that_spills_among_inits_states_stops_on_inits_later_error() {
+fn inits_later_error_stops_the_check() {
     // Init's x = 0 passes Inv, then its second branch divides by zero, where TLC stops (exit
-    // 75): a budget of nothing hands Init's level to the spill tier, checkpointed or not, and
-    // the tier must stop there too rather than expand Next and pass
-    let spec = "tests/specs/tlc/InitFaultPasses.tla";
-    let dir = target().join("init-fault-spill");
-    let _ = std::fs::remove_dir_all(&dir);
-    let spill = dir.join("spill");
-    std::fs::create_dir_all(&spill).expect("spill dir");
-    let ck = dir.join("ck");
-    let (spill, ck) = (spill.to_str().expect("utf-8"), ck.to_str().expect("utf-8"));
-    for mode in [&[][..], &["--checkpoint", ck]] {
-        let mut args = vec![
-            "--threads",
-            "1",
-            "--auto-start",
-            "16",
-            "--auto-ram",
-            "0",
-            "--auto-spill-dir",
-            spill,
-        ];
-        args.extend_from_slice(mode);
-        let out = runner_bfs_output(spec, &args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{mode:?}: {stderr}");
-        assert!(
-            stderr.contains("moving to the compact set and spilling"),
-            "{mode:?}: {stderr}"
-        );
-        assert!(stderr.contains("checker error:"), "{mode:?}: {stderr}");
-    }
+    // 75): a compiled search keeps the states Init made and must not expand Next from them
+    let v = declined_then_answered(
+        "tests/specs/tlc/InitFaultPasses.tla",
+        ("runner", "an Init that stops with an error"),
+        75,
+        (1, 1, 1),
+    );
+    assert_eq!(v["error"]["kind"], "init_evaluation", "{v}");
 }
 
 #[test]
@@ -1210,17 +1169,7 @@ fn a_level_that_already_failed_writes_no_spill_file() {
     // rest of the level nor grow; a spill now would write its runs to a file larger than
     // the process may write, and that error would stand in for the violation
     let spec = "tests/specs/WideInitInv.tla";
-    let built = run(&[
-        "check",
-        spec,
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--build-only",
-        "--json",
-    ]);
-    let v = json(&built);
-    let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let (runner, model) = built_runner(spec);
     let dir = target().join("wideinitinv-spill");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("spill dir");
@@ -1228,7 +1177,7 @@ fn a_level_that_already_failed_writes_no_spill_file() {
     cmd.args([
         "gen-cpu-bfs",
         "--model",
-        "user_spec",
+        &model,
         "--skip-liveness",
         "--no-trace",
     ])
@@ -3578,6 +3527,7 @@ fn missing_gpu_gives_a_setup_hint() {
 /// A one-word model whose sequence of a one-value type may grow past the 65,536 elements the
 /// trace decoder takes, so Metal searches it but cannot decode its states; it reaches
 /// `<<0, 0>>`, which violates Inv
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn long_seq_spec(dir: &Path) -> PathBuf {
     std::fs::write(
         dir.join("LongSeq.tla"),
@@ -4607,302 +4557,6 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
         assert_eq!(rendered["trace"], cpu["trace"], "{backend:?}");
         eprintln!("{backend:?} matched the CPU trace on {}", dev.name());
     }
-}
-
-/// The generator's `--gpu-eligibility`: what keeps a model off the GPU, named and placed in
-/// the spec, with how to make it GPU-eligible
-#[test]
-fn generator_names_what_keeps_a_model_off_the_gpu() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let generate = |spec: &str, cfg: &str, extra: &[&str]| -> Value {
-        let gpu = dir.path().join("gpu.json");
-        let status = gen_cmd()
-            .arg(repo().join(spec))
-            .arg(repo().join(cfg))
-            .arg(dir.path().join("model.rs"))
-            .arg("--gpu-eligibility")
-            .arg(&gpu)
-            .args(extra)
-            .output()
-            .expect("run tla-gpu-gen");
-        assert!(
-            status.status.success(),
-            "{spec}: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-        serde_json::from_str(&std::fs::read_to_string(&gpu).expect("gpu.json")).expect("JSON")
-    };
-    let msl = dir.path().join("model.metal");
-    let meta = msl.with_extension("json");
-    let msl = msl.to_str().expect("utf-8 path");
-
-    // a model Metal holds leaves its MSL, for the next model to replace or remove
-    generate(
-        "specs/regress/LiveCounter.tla",
-        "specs/regress/LiveCounter.cfg",
-        &["--skip-liveness", "--emit-msl", msl],
-    );
-    assert!(Path::new(msl).exists() && meta.exists());
-
-    let gpu_ir = Path::new(msl).with_extension("gpu.lir");
-    assert!(gpu_ir.is_file());
-    // a refused MSL lowering must not remove the CPU module
-    let lir = Path::new(msl).with_extension("lir");
-    std::fs::write(&lir, "not the generator's").expect("write the file");
-
-    // box's 15 records take 124 bits, which MSL holds in its prelude's two-word integers
-    let v = generate(
-        "specs/regress/VariantMsgs.tla",
-        "specs/regress/VariantMsgsTrace.cfg",
-        &["--emit-msl", msl],
-    );
-    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
-    assert!(
-        std::fs::read_to_string(msl)
-            .expect("the MSL")
-            .contains("ws_u128"),
-        "the 124-bit sequence is a ws_u128"
-    );
-
-    // a model the MSL lowering refuses leaves no MSL, not even the last model's: Metal's
-    // liveness pass skips the checks TLC makes on the states a constraint prunes
-    let v = generate(
-        "specs/regress/PrunedStart.tla",
-        "specs/regress/PrunedStartProp.cfg",
-        &["--emit-msl", msl],
-    );
-    assert_eq!(v["blockers"].as_array().map(Vec::len), Some(1), "{v}");
-    assert_eq!(v["blockers"][0]["kind"], "pruned_checks", "{v}");
-    assert_eq!(v["blockers"][0]["subject"]["name"], "Small", "{v}");
-    assert_eq!(
-        v["blockers"][0]["reason"],
-        "CONSTRAINT Small prunes states TLC still checks (Low), which the Metal liveness pass skips",
-        "{v}"
-    );
-    assert!(!Path::new(msl).exists() && !meta.exists() && !gpu_ir.exists(),);
-    assert_eq!(
-        std::fs::read_to_string(&lir).expect("the file beside the MSL"),
-        "not the generator's"
-    );
-
-    // the lowerings check the states a constraint prunes, so a model that has them lowers
-    // for Metal and CUDA; cuda-oxide's kernels skip those checks, which keeps it off them with
-    // the constraint named and the checks it prunes past
-    let cu = dir.path().join("model.cu");
-    let cu = cu.to_str().expect("utf-8 path");
-    for lower in [&["--emit-msl", msl][..], &["--emit-cuda", cu][..]] {
-        let v = generate(
-            "specs/regress/PrunedChecks.tla",
-            "specs/regress/PrunedChecksAction.cfg",
-            lower,
-        );
-        assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
-        assert!(
-            std::fs::read_to_string(lower[1])
-                .expect("the lowered code")
-                .contains(".pruned("),
-            "{} checks the pruned states",
-            lower[0]
-        );
-    }
-    let v = generate(
-        "specs/regress/PrunedChecks.tla",
-        "specs/regress/PrunedChecksAction.cfg",
-        &[],
-    );
-    let b = &v["blockers"][0];
-    assert_eq!(v["blockers"].as_array().map(Vec::len), Some(1), "{v}");
-    assert_eq!(b["kind"], "pruned_checks", "{v}");
-    assert_eq!(b["subject"]["kind"], "operator", "{v}");
-    assert_eq!(b["subject"]["name"], "StepOk", "{v}");
-    assert_eq!(b["location"]["line"], 16, "{v}");
-    assert_eq!(
-        b["reason"],
-        "ACTION_CONSTRAINT StepOk prunes states TLC still checks (Inv), which cuda-oxide's kernels skip",
-        "{v}"
-    );
-
-    // the eligibility file may not take the MSL metadata's place
-    let out = gen_cmd()
-        .arg(repo().join("specs/regress/LiveCounter.tla"))
-        .arg(repo().join("specs/regress/LiveCounter.cfg"))
-        .arg(dir.path().join("model.rs"))
-        .args(["--emit-msl", msl, "--gpu-eligibility"])
-        .arg(&meta)
-        .output()
-        .expect("run tla-gpu-gen");
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("is the same file as --emit-msl's metadata"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // a layout the single trace decoder refuses stops generation instead of emitting an
-    // untraceable model
-    let specs = tempfile::tempdir().expect("temp dir");
-    let long = long_seq_spec(specs.path());
-    let long = long.to_str().expect("utf-8 temp dir");
-    let out = gen_cmd()
-        .arg(long)
-        .arg(long.replace(".tla", ".cfg"))
-        .arg(dir.path().join("model.rs"))
-        .args(["--emit-msl", msl])
-        .output()
-        .expect("run tla-gpu-gen");
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("a sequence of up to 65538 elements, past the 65536 a state can hold"),
-        "{err}"
-    );
-
-    // the CUDA lowering holds 128 bits too, so nothing keeps it off cuda-oxide either
-    let v = generate(
-        "specs/regress/VariantMsgs.tla",
-        "specs/regress/VariantMsgsTrace.cfg",
-        &[],
-    );
-    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
-
-    // each liveness PROPERTY, at its definition; --skip-liveness leaves none
-    let v = generate(
-        "specs/regress/LiveCounter.tla",
-        "specs/regress/LiveCounter.cfg",
-        &[],
-    );
-    let names: Vec<(&str, u64)> = v["blockers"]
-        .as_array()
-        .expect("blockers")
-        .iter()
-        .map(|b| {
-            assert_eq!(b["kind"], "liveness", "{v}");
-            assert_eq!(b["subject"]["kind"], "property", "{v}");
-            (
-                b["subject"]["name"].as_str().expect("name"),
-                b["location"]["line"].as_u64().expect("line"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        names,
-        [
-            ("ReachesN", 16),
-            ("InfOftenZero", 17),
-            ("ZeroLeadsToN", 18),
-            ("Steps", 19)
-        ]
-    );
-    let v = generate(
-        "specs/regress/LiveCounter.tla",
-        "specs/regress/LiveCounter.cfg",
-        &["--skip-liveness"],
-    );
-    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
-    // Metal runs the liveness pass its lowering translated, so nothing keeps it off
-    let v = generate(
-        "specs/regress/LiveCounter.tla",
-        "specs/regress/LiveCounter.cfg",
-        &["--emit-msl", msl],
-    );
-    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
-    let m: Value =
-        serde_json::from_str(&std::fs::read_to_string(&meta).expect("metadata")).expect("JSON");
-    assert_eq!(
-        m["liveness"]["lowered"]["checks"].as_array().map(Vec::len),
-        Some(3),
-        "{m}"
-    );
-    // and so does CUDA, with the kernels warpspec-ptx writes
-    let cu_live = dir.path().join("live.cu");
-    let v = generate(
-        "specs/regress/LiveCounter.tla",
-        "specs/regress/LiveCounter.cfg",
-        &["--emit-cuda", cu_live.to_str().expect("utf-8 path")],
-    );
-    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
-    let m: Value = serde_json::from_str(
-        &std::fs::read_to_string(cu_live.with_extension("json")).expect("metadata"),
-    )
-    .expect("JSON");
-    assert_eq!(
-        m["liveness"]["lowered"]["checks"].as_array().map(Vec::len),
-        Some(3),
-        "{m}"
-    );
-
-    // but not under a SYMMETRY, whose classes its pass does not reduce by
-    let spec = dir.path().join("SymOwner.tla");
-    std::fs::write(
-        &spec,
-        "---- MODULE SymOwner ----\nEXTENDS TLC\nCONSTANTS A, B\nVARIABLE owner\n\
-         Init == owner \\in {A, B}\nNext == owner' \\in {A, B}\n\
-         Spec == Init /\\ [][Next]_owner\nPerms == Permutations({A, B})\n\
-         Owned == [][owner' \\in {A, B}]_owner\n====\n",
-    )
-    .expect("write SymOwner.tla");
-    let cfg = dir.path().join("SymOwner.cfg");
-    std::fs::write(
-        &cfg,
-        "CONSTANTS A = A B = B\nSPECIFICATION Spec\nSYMMETRY Perms\nPROPERTY Owned\n",
-    )
-    .expect("write SymOwner.cfg");
-    let v = generate(
-        spec.to_str().expect("utf-8 path"),
-        cfg.to_str().expect("utf-8 path"),
-        &["--emit-msl", msl],
-    );
-    let b = &v["blockers"][0];
-    assert_eq!(v["blockers"].as_array().map(Vec::len), Some(1), "{v}");
-    assert_eq!(
-        (&b["kind"], &b["subject"]["name"]),
-        (&"liveness".into(), &"Owned".into()),
-        "{v}"
-    );
-    assert!(
-        b["reason"].as_str().expect("reason").contains("SYMMETRY"),
-        "{v}"
-    );
-    assert!(
-        b["hint"].as_str().expect("hint").contains("drop SYMMETRY"),
-        "{v}"
-    );
-    // nor CUDA's
-    let v = generate(
-        spec.to_str().expect("utf-8 path"),
-        cfg.to_str().expect("utf-8 path"),
-        &["--emit-cuda", cu_live.to_str().expect("utf-8 path")],
-    );
-    let b = &v["blockers"][0];
-    assert_eq!(
-        (&b["kind"], &b["subject"]["name"]),
-        (&"liveness".into(), &"Owned".into()),
-        "{v}"
-    );
-    assert!(
-        b["reason"]
-            .as_str()
-            .expect("reason")
-            .contains("CUDA backend does not run"),
-        "{v}"
-    );
-
-    // a PROPERTY that folds to TRUE leaves the liveness pass nothing to check
-    let spec = dir.path().join("Toggle.tla");
-    std::fs::write(
-        &spec,
-        "---- MODULE Toggle ----\nVARIABLE b\nInit == b = FALSE\nNext == b' = ~b\n\
-         Spec == Init /\\ [][Next]_b\nTrivial == <>TRUE\n====\n",
-    )
-    .expect("write Toggle.tla");
-    let cfg = dir.path().join("Toggle.cfg");
-    std::fs::write(&cfg, "SPECIFICATION Spec\nPROPERTY Trivial\n").expect("write Toggle.cfg");
-    let v = generate(
-        spec.to_str().expect("utf-8 path"),
-        cfg.to_str().expect("utf-8 path"),
-        &[],
-    );
-    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
 }
 
 /// The Metal backend: the model lowered to MSL and searched in-process, with no runner build
@@ -13951,71 +13605,6 @@ mod runtime_builtins {
         assert_eq!(out.status.code(), Some(0), "{text}");
         let at = text.find("<<0, 10>>\n<<1, 11>>\n<<2, 13>>\n").expect(&text);
         assert!(at < text.find("4 states generated").expect(&text), "{text}");
-    }
-
-    /// The generator names each runtime builtin that keeps a model off the GPU, where it is
-    /// called, and how to check on the GPU, for Metal and CUDA alike
-    #[test]
-    fn the_generator_names_each_builtin_that_keeps_a_model_off_the_gpu() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let msl = dir.path().join("model.metal");
-        for extra in [
-            vec!["--emit-msl", msl.to_str().expect("utf-8 path")],
-            vec![],
-        ] {
-            let gpu = dir.path().join("gpu.json");
-            let out = gen_cmd()
-                .arg(repo().join("specs/regress/RuntimePrint.tla"))
-                .arg(repo().join("specs/regress/RuntimePrint.cfg"))
-                .arg(dir.path().join("model.rs"))
-                .arg("--gpu-eligibility")
-                .arg(&gpu)
-                .args(&extra)
-                .output()
-                .expect("run tla-gpu-gen");
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(&gpu).expect("gpu.json"))
-                .expect("JSON");
-            let got: Vec<(&str, &str, u64, u64, &str)> = v["blockers"]
-                .as_array()
-                .expect("blockers")
-                .iter()
-                .map(|b| {
-                    (
-                        b["kind"].as_str().expect("kind"),
-                        b["subject"]["name"].as_str().expect("name"),
-                        b["location"]["line"].as_u64().expect("line"),
-                        b["location"]["column"].as_u64().expect("column"),
-                        b["hint"].as_str().expect("hint"),
-                    )
-                })
-                .collect();
-            assert_eq!(
-                got,
-                [
-                    (
-                        "cpu_only_builtin",
-                        "PrintT",
-                        7,
-                        12,
-                        "remove the PrintT calls"
-                    ),
-                    (
-                        "cpu_only_builtin",
-                        "Print",
-                        10,
-                        12,
-                        "remove the Print calls"
-                    ),
-                ],
-                "{extra:?}: {v}"
-            );
-            assert!(!msl.exists(), "no MSL for a model Metal cannot check");
-        }
     }
 
     #[cfg(all(target_os = "macos", feature = "metal"))]

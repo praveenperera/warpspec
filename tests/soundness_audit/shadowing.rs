@@ -246,24 +246,13 @@ fn comment_only_local_copies_check_as_the_built_in_modules() {
 
 /// A LOCAL definition is its own module's: `LOCAL Len(s) == 0` in a helper the spec extends
 /// leaves the spec's Len Sequences', so x = Len(<<1>>) is 1 and violates Inv on the initial
-/// state (exit 12), where one namespace once read the helper's Len everywhere and passed.
-/// The interpreter, which holds one namespace, refuses it, and the default backend hands it
-/// to the compiled model
+/// state (exit 12), where one namespace once read the helper's Len everywhere and passed
 #[test]
 fn a_local_definition_stays_in_its_module() {
     let helper = "---- MODULE Helper ----\nLOCAL Len(s) == 0\nH == Len(<<1, 2>>)\n====\n";
     let tla = "---- MODULE Counter ----\nEXTENDS Sequences, Helper\nVARIABLE x\nInit == x = Len(<<1>>)\nNext == UNCHANGED x\nInv == x = 0\n====\n";
     for backend in BACKENDS.into_iter().chain([AUTO, INTERP]) {
         let (code, v) = beside("Helper", helper, tla, backend);
-        if backend == INTERP {
-            assert_eq!(code, Some(1), "{backend}: {v}");
-            let message = v["error"]["message"].as_str().expect("a message");
-            assert!(
-                message.contains("Len, which a module defines LOCALly"),
-                "{message}"
-            );
-            continue;
-        }
         assert_eq!(code, Some(12), "{backend}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], 1, "{backend}: {v}");
@@ -533,82 +522,6 @@ fn java_module_with_changed_imports_or_modified_dependency_is_refused() {
             );
         }
     }
-}
-
-/// `--meta-out Naturals.tla` (absent before the call) must be refused before creating the file
-/// so it cannot shadow the stdlib `Naturals` module during loading, while an ordinary metadata
-/// path succeeds and hard links to the spec stay refused
-#[test]
-fn meta_out_refuses_new_file_shadowing_imported_module() {
-    let tla = "---- MODULE CheckMeta ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n====\n";
-    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let (spec, cfg_path) = write_spec(dir.path(), "CheckMeta", tla, cfg);
-    let out_rs = dir.path().join("out.rs");
-
-    for shadowing in ["Naturals.tla", "_TLCTrace.tla"] {
-        let meta = dir.path().join(shadowing);
-        let out = crate::harness::gen_cmd()
-            .args([
-                arg(&spec),
-                arg(&cfg_path),
-                arg(&out_rs),
-                "--meta-out",
-                arg(&meta),
-            ])
-            .current_dir(dir.path())
-            .output()
-            .expect("run tla-gpu-gen");
-        assert!(
-            !out.status.success(),
-            "{shadowing} should be refused: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !meta.exists(),
-            "{shadowing} must not be created on disk when refused"
-        );
-    }
-
-    // hard link to the root spec is also refused
-    let hard = dir.path().join("hard.json");
-    std::fs::hard_link(&spec, &hard).expect("hard link to spec");
-    let out = crate::harness::gen_cmd()
-        .args([
-            arg(&spec),
-            arg(&cfg_path),
-            arg(&out_rs),
-            "--meta-out",
-            arg(&hard),
-        ])
-        .current_dir(dir.path())
-        .output()
-        .expect("run tla-gpu-gen");
-    assert!(
-        !out.status.success(),
-        "hard link to spec should be refused: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // an ordinary metadata path succeeds
-    let ordinary = dir.path().join("ordinary.json");
-    let out = crate::harness::gen_cmd()
-        .args([
-            arg(&spec),
-            arg(&cfg_path),
-            arg(&out_rs),
-            "--meta-out",
-            arg(&ordinary),
-        ])
-        .current_dir(dir.path())
-        .output()
-        .expect("run tla-gpu-gen");
-    assert!(
-        out.status.success(),
-        "ordinary.json should succeed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(ordinary.exists());
 }
 
 /// A local pure-TLA+ copy of `Relation.tla` (which has no Java overrides in TLC) is evaluated

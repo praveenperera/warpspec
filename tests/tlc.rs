@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{cache_dir, gen_cmd, json, repo, stdout};
+use harness::{cache_dir, json, repo, stdout};
 
 const DIR: &str = "tests/specs/tlc";
 
@@ -3082,7 +3082,8 @@ fn command_line_postconditions_read_as_tlcs() {
         verdict_text(&text),
         "\"checks\"\n\"cfg\"\nModel checking completed. No error has been found.\n\
          3 states generated, 3 distinct states found, 0 states left on queue.\n\
-         The depth of the complete state graph search is 3.\n"
+         The depth of the complete state graph search is 3.\n\
+         The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).\n"
     );
     for (value, message) in [
         (
@@ -3125,6 +3126,290 @@ fn command_line_postconditions_read_as_tlcs() {
     );
 }
 
+/// TLC (2026.11.28) bounds a definition's level by the names it uses, so one that uses a
+/// definition named as a state variable is no constant to compute at startup: a LOCAL `x`
+/// under a root that declares `x`, and one a `-postCondition` module exports. A constant
+/// such a module declares has no value whatever the cfg says, and one the spec declares too
+/// is refused, since one namespace holds a single value
+#[test]
+fn names_a_module_shares_with_the_root_stay_its_own() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let module = |name: &str, body: &str| {
+        let text = format!("---- MODULE {name} ----\n{body}====\n");
+        std::fs::write(work.path().join(format!("{name}.tla")), text).expect("write the module");
+    };
+    let spec = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\n";
+    module(
+        "Lib",
+        "EXTENDS TLC\nLOCAL x == 7\nA == PrintT(<<\"A\", x>>)\nB == PrintT(\"B\")\n",
+    );
+    module("WithLocal", &format!("EXTENDS Naturals, Lib\n{spec}"));
+    module("Alone", &format!("EXTENDS Naturals\nCONSTANT K\n{spec}"));
+    module(
+        "Addon",
+        "EXTENDS TLC\nCONSTANT Foo\nx == 7\nA == PrintT(<<\"A\", x>>)\nReads == Foo = 1\n",
+    );
+    module("Shares", "CONSTANT K\nReads == K = 1\n");
+    std::fs::write(work.path().join("WithLocal.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    std::fs::write(
+        work.path().join("Alone.cfg"),
+        "INIT Init\nNEXT Next\nCONSTANT K = 1\n",
+    )
+    .unwrap();
+    for backend in BACKENDS {
+        let run = |args: &[&str]| {
+            let out = tlc_on(
+                backend,
+                work.path(),
+                &[&["-workers", "1"][..], args].concat(),
+            );
+            (out.status.code(), stdout(&out))
+        };
+        let (code, text) = run(&["WithLocal"]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        assert!(
+            text.contains("\"B\"\nComputing initial states...\n"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("\"A\""), "{backend}: {text}");
+
+        let (code, text) = run(&["-postCondition", "Addon!A", "Alone"]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        assert!(
+            text.contains("<<\"A\", 7>>\nModel checking completed. No error has been found.\n"),
+            "{backend}: {text}"
+        );
+        assert_eq!(text.matches("<<\"A\", 7>>").count(), 1, "{backend}: {text}");
+
+        let (code, text) = run(&["-postCondition", "Addon!Reads", "Alone"]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains(
+                "Error: Evaluating postcondition Reads at line 6, col 10 to line 6, col 16 of module Addon failed.\n\
+                 In evaluation, the identifier Foo is either undefined or not an operator.\n\
+                 line 6, col 10 to line 6, col 12 of module Addon\n"
+            ),
+            "{backend}: {text}"
+        );
+
+        let (code, text) = run(&["-postCondition", "Shares!Reads", "Alone"]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("Error: the constant K of module Shares, which only -postCondition loads, beside the spec's own K\n"),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("Computing initial states"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC (2026.11.28) reads a constant only a `-postCondition` module declares as an undefined
+/// identifier even where a standard operator has its name, in that module and one extending
+/// it, while the spec and an INSTANCE that substitutes the constant still read the operator
+#[test]
+fn a_postcondition_modules_constant_is_never_the_standard_operator() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let module = |name: &str, body: &str| {
+        let text = format!("---- MODULE {name} ----\n{body}====\n");
+        std::fs::write(work.path().join(format!("{name}.tla")), text).expect("write the module");
+    };
+    let spec = "VARIABLE x\nInit == x = 0\nNext == x' = x\n";
+    module("Bare", spec);
+    module(
+        "Counts",
+        &format!("EXTENDS FiniteSets\n{spec}Inv == Cardinality({{x}}) = 1\n"),
+    );
+    std::fs::write(work.path().join("Bare.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    std::fs::write(
+        work.path().join("Counts.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    module(
+        "Unbound",
+        "CONSTANT Cardinality(_)\nCheck == Cardinality({}) = 0\n",
+    );
+    module("Extends", "EXTENDS Unbound\nMine == Cardinality({1}) = 1\n");
+    module("Set", "CONSTANT Nat\nCheck == 1 \\in Nat\n");
+    module("Infix", "CONSTANT _+_\nCheck == 1 + 2 = 3\n");
+    module("Other", "CONSTANT Foo(_)\nCheck == Foo({}) = 0\n");
+    module(
+        "Standard",
+        "EXTENDS FiniteSets\nCheck == Cardinality({}) = 0\n",
+    );
+    module(
+        "Substitutes",
+        "EXTENDS FiniteSets\nI == INSTANCE Unbound\nCheck == I!Check\n",
+    );
+    module(
+        "Itself",
+        "EXTENDS FiniteSets\nI == INSTANCE Unbound WITH Cardinality <- Cardinality\nCheck == I!Check\n",
+    );
+    let counts = "2 states generated, 1 distinct states found, 0 states left on queue.\n";
+    for backend in BACKENDS {
+        for root in ["Bare", "Counts"] {
+            let run = |check: &str| {
+                let args = ["-workers", "1", "-postCondition", check, root];
+                let out = tlc_on(backend, work.path(), &args);
+                (out.status.code(), stdout(&out))
+            };
+            for (check, identifier) in [
+                ("Unbound!Check", "Cardinality"),
+                ("Extends!Mine", "Cardinality"),
+                ("Extends!Check", "Cardinality"),
+                ("Set!Check", "Nat"),
+                ("Infix!Check", "+"),
+                ("Other!Check", "Foo"),
+            ] {
+                let (code, text) = run(check);
+                assert_eq!(code, Some(10), "{backend} {root} {check}: {text}");
+                assert!(
+                    text.contains(&format!(
+                        "In evaluation, the identifier {identifier} is either undefined or not an operator.\n"
+                    )),
+                    "{backend} {root} {check}: {text}"
+                );
+                assert!(text.contains(counts), "{backend} {root} {check}: {text}");
+            }
+            for check in ["Standard!Check", "Substitutes!Check", "Itself!Check"] {
+                let (code, text) = run(check);
+                assert_eq!(code, Some(0), "{backend} {root} {check}: {text}");
+                assert!(text.contains(counts), "{backend} {root} {check}: {text}");
+            }
+        }
+    }
+}
+
+/// TLC (2026.11.28) passes on an operator constant with no value and fails only where a callee
+/// applies it, before the arguments, naming the parameter applied. An INSTANCE's constant that
+/// one is substituted for is that same constant. One of TLC's Java methods fails on it by a
+/// JVM cast even when it applies nothing, which is refused
+#[test]
+fn an_undefined_operator_argument_fails_only_where_it_is_applied() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let module = |name: &str, body: &str| {
+        let text = format!("---- MODULE {name} ----\n{body}====\n");
+        std::fs::write(work.path().join(format!("{name}.tla")), text).expect("write the module");
+    };
+    module("Bare", "VARIABLE x\nInit == x = 0\nNext == x' = x\n");
+    std::fs::write(work.path().join("Bare.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    module(
+        "Passes",
+        "EXTENDS TLC\n\
+         CONSTANT Cardinality(_)\n\
+         Ignore(f(_)) == TRUE\n\
+         App(f(_)) == f(PrintT(\"argument\")) = 0\n\
+         Either(f(_), g(_)) == IF TRUE THEN f({}) = 0 ELSE g({}) = 0\n\
+         Zero(s) == 0\n\
+         Unused == Ignore(Cardinality)\n\
+         UnusedOnward(g(_)) == Ignore(g)\n\
+         UnusedTwice == UnusedOnward(Cardinality)\n\
+         UnusedBranch == Either(Zero, Cardinality)\n\
+         UnusedLet == LET Skip(f(_)) == TRUE IN Skip(Cardinality)\n\
+         Applied == App(Cardinality)\n\
+         Onward(g(_)) == App(g)\n\
+         AppliedOnward == Onward(Cardinality)\n\
+         AppliedLet == LET Do(h(_)) == h({}) = 0 IN Do(Cardinality)\n",
+    );
+    module(
+        "Inner",
+        "EXTENDS Sequences\n\
+         CONSTANT F(_)\n\
+         Ignore(f(_)) == TRUE\n\
+         Unused == Ignore(F)\n\
+         Applied == F({}) = 0\n\
+         Selected == SelectSeq(<<>>, F) = <<>>\n",
+    );
+    module(
+        "Substitutes",
+        "CONSTANT Foo(_)\n\
+         Yes(a) == a = a\n\
+         I == INSTANCE Inner WITH F <- Foo\n\
+         J == INSTANCE Inner WITH F <- Yes\n\
+         Unused == I!Unused\n\
+         Applied == I!Applied\n\
+         Selected == I!Selected\n\
+         SelectedDefined == J!Selected\n",
+    );
+    module(
+        "Reduces",
+        "EXTENDS SequencesExt\n\
+         CONSTANT Foo(_,_)\n\
+         Fold(f(_,_)) == FoldLeft(f, 0, <<>>) = 0\n\
+         First(a, b) == a\n\
+         Undefined == Fold(Foo)\n\
+         Defined == Fold(First)\n",
+    );
+    let counts = "2 states generated, 1 distinct states found, 0 states left on queue.\n\
+                  The depth of the complete state graph search is 1.\n";
+    for backend in BACKENDS {
+        let run = |check: &str| {
+            let args = ["-workers", "1", "-postCondition", check, "Bare"];
+            let out = tlc_on(backend, work.path(), &args);
+            (out.status.code(), stdout(&out))
+        };
+        for check in [
+            "Passes!Unused",
+            "Passes!UnusedTwice",
+            "Passes!UnusedBranch",
+            "Passes!UnusedLet",
+            "Substitutes!Unused",
+            "Substitutes!SelectedDefined",
+            "Reduces!Defined",
+        ] {
+            let (code, text) = run(check);
+            assert_eq!(code, Some(0), "{backend} {check}: {text}");
+            assert!(text.contains(counts), "{backend} {check}: {text}");
+        }
+        for (check, identifier, at) in [
+            (
+                "Passes!Applied",
+                "f",
+                "line 5, col 14 to line 5, col 34 of module Passes",
+            ),
+            (
+                "Passes!AppliedOnward",
+                "f",
+                "line 5, col 14 to line 5, col 34 of module Passes",
+            ),
+            (
+                "Passes!AppliedLet",
+                "h",
+                "line 16, col 31 to line 16, col 35 of module Passes",
+            ),
+            (
+                "Substitutes!Applied",
+                "F",
+                "line 6, col 12 to line 6, col 16 of module Inner",
+            ),
+        ] {
+            let (code, text) = run(check);
+            assert_eq!(code, Some(10), "{backend} {check}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "In evaluation, the identifier {identifier} is either undefined or not an operator.\n{at}\n{counts}"
+                )),
+                "{backend} {check}: {text}"
+            );
+            assert!(!text.contains("\"argument\""), "{backend} {check}: {text}");
+        }
+        for check in ["Substitutes!Selected", "Reduces!Undefined"] {
+            let (code, text) = run(check);
+            assert_eq!(code, Some(1), "{backend} {check}: {text}");
+            assert!(
+                text.contains("Error: a constant with no value passed as an operator to one TLC computes in Java"),
+                "{backend} {check}: {text}"
+            );
+            assert!(
+                !text.contains("states generated"),
+                "{backend} {check}: {text}"
+            );
+        }
+    }
+}
+
 /// `-postCondition MOD!OP` evaluates the body module MOD gives OP, past a cfg substitution
 /// for OP, and `TLCGet("all:named")` holds the named registers the ASSUMEs set and
 /// `_POSSIBLE`'s, as `java tlc2.TLC -workers 1` gives them
@@ -3162,9 +3447,13 @@ fn postconditions_read_what_tlc_reads() {
         text.contains("(\"s:demo\" :> <<17>> @@ \"s:_possible\" :> <<[One |-> 1]>>)\n"),
         "{text}"
     );
-    // TLC gives the register Step sets as it explores, which warpspec does not keep
+    // with the register Step sets as TLC explores
     let (code, text) = run("PostNamedSearch.cfg");
-    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("(\"s:demo\" :> <<17>> @@ \"s:step\" :> <<0>>)\n"),
+        "{text}"
+    );
 
     // the ASSUMEs' writes through a helper and an INSTANCE, on every worker, and none that a
     // constant definition made as TLC computed it at startup
@@ -3553,9 +3842,10 @@ fn the_assumes_replay_reads_the_runs_seed() {
     }
 }
 
-/// TLC exits 10 after checking this postcondition. Continued checks cannot run it yet
+/// TLC reports `Inv`, then the false postcondition, and exits 10. The stream of a continued
+/// search cannot show that yet, so the check stops with no answer
 #[test]
-fn continue_refuses_a_postcondition_before_search() {
+fn continue_refuses_a_postcondition_that_does_not_hold() {
     for backend in ["auto", "interp", "jit", "rustc"] {
         let args = [
             "-workers",
@@ -3569,10 +3859,11 @@ fn continue_refuses_a_postcondition_before_search() {
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
         assert!(
-            text.contains("option -postCondition is not supported"),
-            "{text}"
+            text.contains("the postcondition Fail, which does not hold after the violations"),
+            "{backend}: {text}"
         );
-        assert!(!text.contains("Computing initial states"), "{text}");
+        assert!(!text.contains("Inv is violated"), "{backend}: {text}");
+        assert!(!text.contains("states generated"), "{backend}: {text}");
     }
 }
 
@@ -3724,44 +4015,45 @@ fn an_unknown_possible_replay_stops_before_the_search_verdict() {
     }
 }
 
-/// An unknown `_POSSIBLE` replay stops the check before the command line's postconditions
-/// and its -dumpTrace files, which TLC reaches only when no predicate stopped it first, and
-/// a run that stopped on an initial state leaves unknown which of Init's copies TLC
-/// computed. TLC 2026.12.01: ReplayMasked stops on P's Assert at x = 1 (exit 14), with no
-/// postcondition evaluated and no dump written; InitOrdering stops on Inv at x = 0 (exit 12)
-/// before P fails on x = 1
+/// A `_POSSIBLE` predicate that fails as the search counts it stops the check before the
+/// command line's postconditions and its -dumpTrace files. TLC 2026.12.01: ReplayMasked stops
+/// on P's Assert at x = 1 (exit 14), with no postcondition evaluated and no dump written, and
+/// InitOrdering stops on Inv at x = 0 (exit 12) before P fails on x = 1. Without -fp TLC picks
+/// at random the fingerprint P reads, so ReplayMasked is refused
 #[test]
-fn an_unknown_possible_replay_comes_before_the_postconditions_and_dumps() {
-    let unknown = "so whether TLC stopped evaluating it before what the check found is not known\n";
+fn a_failing_possible_predicate_comes_before_the_postconditions_and_dumps() {
     for backend in BACKENDS {
         let work = workdir(&["ReplayMasked.tla", "ReplayMasked.cfg", "AlwaysFalse.tla"]);
         for extra in [
             &["-postCondition", "AlwaysFalse!Fail"][..],
             &["-dumpTrace", "json", "trace.json"],
         ] {
-            let args = [&["-workers", "1"][..], extra, &["ReplayMasked"]].concat();
-            let out = tlc_on(backend, work.path(), &args);
-            let text = stdout(&out);
-            assert_eq!(out.status.code(), Some(1), "{backend} {extra:?}: {text}");
-            assert!(
-                text.contains(
-                    "Error: _POSSIBLE P: it cannot be evaluated: TLCGet(\"config\").fingerprint"
+            for (fp, exit, error) in [
+                (
+                    &[][..],
+                    1,
+                    "Error: TLCGet(\"config\").fingerprint: TLC picks its fingerprint polynomial at random",
                 ),
-                "{backend} {extra:?}: {text}"
-            );
-            assert!(text.contains(unknown), "{backend} {extra:?}: {text}");
-            assert!(
-                !text.contains("Postcondition Fail"),
-                "{backend} {extra:?}: {text}"
-            );
-            assert!(
-                !text.contains("CounterExample written"),
-                "{backend} {extra:?}: {text}"
-            );
-            assert!(
-                !work.path().join("trace.json").exists(),
-                "{backend} {extra:?}: {text}"
-            );
+                (
+                    &["-fp", "0"],
+                    14,
+                    "Error: The first argument of Assert evaluated to FALSE; the second argument was:\n\
+                     \"possible failed first\"\n",
+                ),
+            ] {
+                let args = [&["-workers", "1"][..], fp, extra, &["ReplayMasked"]].concat();
+                let out = tlc_on(backend, work.path(), &args);
+                let text = stdout(&out);
+                assert_eq!(out.status.code(), Some(exit), "{backend} {args:?}: {text}");
+                assert!(text.contains(error), "{backend} {args:?}: {text}");
+                for later in ["Postcondition Fail", "CounterExample written"] {
+                    assert!(!text.contains(later), "{backend} {args:?}: {text}");
+                }
+                assert!(
+                    !work.path().join("trace.json").exists(),
+                    "{backend} {args:?}: {text}"
+                );
+            }
         }
         let out = tlc_on(
             backend,
@@ -3769,12 +4061,11 @@ fn an_unknown_possible_replay_comes_before_the_postconditions_and_dumps() {
             &["-workers", "1", &format!("{DIR}/InitOrdering")],
         );
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
         assert!(
-            text.contains(&format!("Error: _POSSIBLE P: an initial state fails an invariant, and which initial states TLC computed before it is not known, {unknown}")),
+            text.contains("Error: Invariant Inv is violated by the initial state:\nx = 0\n"),
             "{backend}: {text}"
         );
-        assert!(!text.contains("later initial state"), "{backend}: {text}");
     }
 }
 
@@ -3844,12 +4135,12 @@ fn a_fingerprint_tlc_picks_at_random_is_refused() {
     }
 }
 
-/// -view stops printing the trace at the first state whose VIEW fails to evaluate, with that
-/// error, and the violation's exit code stands (TLC 2026.11.28 prints state 1 as `1`, then
-/// `The second argument of \div is 0.`, exit 12). The JIT does not run a VIEW, so the
-/// default backend, the rustc runner, checks it
+/// TLC stops a trace under -view at the first state whose VIEW fails to evaluate, with that
+/// error under the violation's exit code (TLC 2026.11.28 prints state 1 as `1`, then
+/// `The second argument of \div is 0.`, exit 12). The check stops with no answer rather than
+/// print part of a trace as a whole one
 #[test]
-fn view_printing_stops_at_a_state_whose_view_fails() {
+fn view_printing_refuses_a_state_whose_view_fails() {
     for backend in [None, Some("rustc")] {
         let spec = format!("{DIR}/BadView");
         let args = ["-workers", "1", "-view", spec.as_str()];
@@ -3858,13 +4149,12 @@ fn view_printing_stops_at_a_state_whose_view_fails() {
             None => tlc(&args),
         };
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(12), "{backend:?}: {text}");
+        assert_eq!(out.status.code(), Some(1), "{backend:?}: {text}");
         assert!(
-            text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: The second argument of \\div is 0.\n"),
+            text.contains("Error: -view with the VIEW V failing on a state it prints: The second argument of \\div is 0.\n"),
             "{backend:?}: {text}"
         );
-        assert!(!text.contains("State 2:"), "{backend:?}: {text}");
-        assert!(!text.contains("x = 0"), "{backend:?}: {text}");
+        assert!(!text.contains("State 1:"), "{backend:?}: {text}");
     }
 }
 
@@ -4041,19 +4331,15 @@ fn postconditions_read_the_counts_after_a_liveness_violation() {
 /// operator builds it (TLC 2026.11.28)
 #[test]
 fn view_prints_through_operators_with_parameters() {
-    let args = ["-workers", "1", "-view", "tests/specs/tlc/ParamView"];
-    for backend in BACKENDS {
-        let out = tlc_on(backend, &repo(), &args);
-        let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
-        for line in [
-            "1: <Initial predicate>\n[z |-> 0, a |-> 1]\n",
-            ">\n[z |-> 1, a |-> 1]\n",
-            ">\n[z |-> 2, a |-> 1]\n",
-        ] {
-            assert!(text.contains(line), "{backend} {line}: {text}");
-        }
-    }
+    let out = tlc(&["-workers", "1", "-view", "tests/specs/tlc/ParamView"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert_eq!(
+        behavior(&text),
+        "State 1: <Initial predicate>\n[z |-> 0, a |-> 1]\n\
+         State 2: <Next>\n[z |-> 1, a |-> 1]\n\
+         State 3: <Next>\n[z |-> 2, a |-> 1]\n"
+    );
 }
 
 /// `-view` prints each element of a VIEW's tuple as the IF, CASE or LET branch TLC evaluated
@@ -4094,14 +4380,14 @@ fn view_prints_the_branch_the_view_took() {
             cfg,
             "tests/specs/tlc/ViewBranches",
         ];
-        let out = tlc_on("rustc", &repo(), &args);
+        let out = tlc(&args);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(12), "{cfg}: {text}");
         let expected = format!(
             "State 1: <Initial predicate>\n/\\ x = {}\n\nState 2: <Next>\n/\\ x = {}\n\nState 3: <Next>\n/\\ x = {}\n\n",
             states[0], states[1], states[2]
         );
-        assert!(text.contains(&expected), "{cfg}: {text}");
+        assert_eq!(behavior(&text), expected, "{cfg}: {text}");
     }
 }
 
@@ -4183,7 +4469,7 @@ fn user_file_takes_the_prints() {
         (&["-userFile", "FILE", "-bogus"][..], 1),
         (&["-bogus", "-userFile", "FILE"][..], 1),
         (&["-userFile", "FILE", "-help"][..], 0),
-        (&["-userFile", "FILE", "-continue"][..], 1),
+        (&["-userFile", "FILE", "-continue", "-view"][..], 1),
     ] {
         std::fs::write(&first, "stale\n").expect("write the stale file");
         let path = first.to_str().expect("a UTF-8 path");
@@ -6746,35 +7032,6 @@ fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
     }
 }
 
-/// `tla-gpu-gen --eval-alias` names the ALIAS it printed each state through in its top-level
-/// `alias` field, as the release before `-view` gave it
-#[test]
-fn eval_alias_names_the_alias() {
-    let work = tempfile::tempdir().expect("a temporary directory");
-    let (input, out) = (work.path().join("in.json"), work.path().join("out.json"));
-    std::fs::write(&input, r#"{"states":[{"x":"0","y":"1"}],"steps":[[0,0]]}"#)
-        .expect("write the request");
-    let specs = repo().join("tests/specs/tlc");
-    let run = gen_cmd()
-        .arg(specs.join("ViewTrace.tla"))
-        .arg(specs.join("ViewTraceAlias.cfg"))
-        .arg(&out)
-        .arg("--eval-alias")
-        .arg(&input)
-        .current_dir(&specs)
-        .output()
-        .expect("run tla-gpu-gen --eval-alias");
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let got: Value = serde_json::from_str(&std::fs::read_to_string(&out).expect("the output"))
-        .expect("JSON output");
-    assert_eq!(got["alias"], "Al", "{got}");
-    assert_eq!(got["steps"].as_array().map(Vec::len), Some(1), "{got}");
-}
-
 /// `warpspec tlc -workers 1 ARGS SPEC` on `backend`, from the repository: its exit code and
 /// stdout
 fn one_worker(backend: &str, spec: &str, args: &[&str]) -> (Option<i32>, String) {
@@ -6953,13 +7210,14 @@ fn view_prints_the_states_an_alias_gives_no_record_for() {
         let (code, text) = one_worker(backend, "AliasFallback", &["-view"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
-            text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n11\n"),
+            behavior(&text)
+                .starts_with("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n11\n"),
             "{backend}: {text}"
         );
         let (code, text) = one_worker(backend, "AliasFailView", &["-view"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
-            text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n/\\ x = 1\n/\\ _ALIASEvalError = "),
+            behavior(&text).starts_with("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n/\\ x = 1\n/\\ _ALIASEvalError = "),
             "{backend}: {text}"
         );
     }

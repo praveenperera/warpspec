@@ -1516,6 +1516,7 @@ fn fresh_frame<'p>(f: &Rc<Frame<'p>>) -> Rc<Frame<'p>> {
             Binding::Arg(x, e, _) => Binding::Arg(x, fresh(e), Memo::default()),
             Binding::Op(c) => Binding::Op(match c {
                 Closure::Global(id) => Closure::Global(*id),
+                Closure::Undefined => Closure::Undefined,
                 Closure::Lambda(l, e) => Closure::Lambda(l, fresh(e)),
                 Closure::Let(d, fr) => Closure::Let(d, fresh_frame(fr)),
             }),

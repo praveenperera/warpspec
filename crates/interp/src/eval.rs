@@ -832,6 +832,16 @@ pub(crate) enum Closure<'p> {
     Lambda(&'p Lambda, Env<'p>),
     /// A LET definition, with the LET's frame
     Let(&'p LetDef, Rc<Frame<'p>>),
+    /// An operator constant no cfg value reaches, which fails only where it is applied
+    Undefined,
+}
+
+/// The refusal of an undefined operator passed to an operator TLC computes in Java: the JVM
+/// fails to cast it to a value before the method runs, applied or not
+pub(crate) fn undefined_java_operand() -> Fault {
+    Fault::unsupported(
+        "a constant with no value passed as an operator to one TLC computes in Java, which fails on it by a Java cast",
+    )
 }
 
 /// A state, or the next state being built
@@ -1814,7 +1824,7 @@ impl<'p> Machine<'p> {
         match &e.kind {
             ExprKind::Lit(l) => Ok(self.prog.literal(l)),
             ExprKind::Const(c) => Ok(self.prog.constant(*c).clone()),
-            ExprKind::EvalError(m) => Err(Fault::eval(m.to_string())),
+            ExprKind::EvalError(m) => Err(self.eval_error(m, e)),
             ExprKind::Unsupported(m) => Err(Fault::unsupported(m.to_string())),
             ExprKind::Local(s) => self.local(*s, env, cx),
             ExprKind::Var(i) | ExprKind::Primed(i) => {
@@ -1861,11 +1871,11 @@ impl<'p> Machine<'p> {
                 match b {
                     Binding::Op(c) => {
                         let c = c.clone();
-                        self.call_closure(&c, args, env, cx)
+                        self.call_closure(&c, e, args, env, cx)
                     }
                     Binding::Let(d, ..) => {
                         let c = Closure::Let(d, frame.clone());
-                        self.call_closure(&c, args, env, cx)
+                        self.call_closure(&c, e, args, env, cx)
                     }
                     Binding::Val(v) if args.is_empty() => Ok(v.clone()),
                     _ => Err(Fault::unsupported("applying a value as an operator")),
@@ -3249,11 +3259,11 @@ impl<'p> Machine<'p> {
                 match b {
                     Binding::Op(c) => {
                         let c = c.clone();
-                        self.call_closure_lazy(&c, args, env, cx, mode)
+                        self.call_closure_lazy(&c, e, args, env, cx, mode)
                     }
                     Binding::Let(d, ..) => {
                         let c = Closure::Let(d, frame.clone());
-                        self.call_closure_lazy(&c, args, env, cx, mode)
+                        self.call_closure_lazy(&c, e, args, env, cx, mode)
                     }
                     Binding::Val(v) if args.is_empty() => {
                         Ok(Callable::Val(v.clone(), ValueSource::Unknown))
@@ -3688,15 +3698,7 @@ impl<'p> Machine<'p> {
             let entry = self.saved_entry(op, owner, args, env, cx)?;
             return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
         }
-        let slots = args
-            .iter()
-            .zip(&op.params)
-            .zip(&op.read_once)
-            .map(|((a, &k), &once)| {
-                let defer = Defer::value(once);
-                self.arg_binding(a, k, env, cx, defer)
-            })
-            .collect::<R<Vec<_>>>()?;
+        let slots = self.global_args(id, args, env, cx)?;
         let fenv = push(&None, slots);
         let mode = if op.rec_fn {
             FunctionTarget::KeepLazy
@@ -3706,9 +3708,11 @@ impl<'p> Machine<'p> {
         self.eval_lazy_mode(&op.body, &fenv, cx, mode)
     }
 
+    /// [`Machine::call_closure`], leaving a function the call gives unbuilt
     fn call_closure_lazy(
         &self,
         c: &Closure<'p>,
+        applied: &'p Expr,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -3740,6 +3744,7 @@ impl<'p> Machine<'p> {
                 let fenv = push(&fenv, slots);
                 self.eval_lazy_mode(&d.body, &fenv, cx, mode)
             }
+            Closure::Undefined => Err(self.undefined_application(applied)),
         }
     }
 
@@ -3862,6 +3867,31 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// The bindings of the arguments `args` of the global operator `id`
+    fn global_args(
+        &self,
+        id: OpId,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Vec<Binding<'p>>> {
+        let op = &self.prog.hir.ops[id];
+        args.iter()
+            .zip(&op.params)
+            .zip(&op.read_once)
+            .map(|((a, &k), &once)| {
+                let b = self.arg_binding(a, k, env, cx, Defer::value(once))?;
+                // the method fails before it runs, though the body here may never apply it
+                if matches!(b, Binding::Op(Closure::Undefined))
+                    && self.prog.java_operators.contains(&id)
+                {
+                    return Err(undefined_java_operand());
+                }
+                Ok(b)
+            })
+            .collect()
+    }
+
     /// The binding an argument expression passes for a parameter of arity `arity`
     pub(crate) fn arg_binding(
         &self,
@@ -3872,7 +3902,7 @@ impl<'p> Machine<'p> {
         defer: Defer,
     ) -> R<Binding<'p>> {
         if arity > 0 {
-            return self.closure_of(a, env).map(Binding::Op);
+            return self.operator_argument(a, env).map(Binding::Op);
         }
         Ok(match (defer, &a.kind) {
             (Defer::EachUse | Defer::Once, _) => Binding::Thunk(a, env.clone()),
@@ -4026,15 +4056,7 @@ impl<'p> Machine<'p> {
             let entry = self.saved_entry(op, owner, args, env, cx)?;
             return self.eval(entry.body, &entry.env, entry.state.context(cx));
         }
-        let slots = args
-            .iter()
-            .zip(&op.params)
-            .zip(&op.read_once)
-            .map(|((a, &k), &once)| {
-                let defer = Defer::value(once);
-                self.arg_binding(a, k, env, cx, defer)
-            })
-            .collect::<R<Vec<_>>>()?;
+        let slots = self.global_args(id, args, env, cx)?;
         let fenv = push(&None, slots);
         self.eval(&op.body, &fenv, cx)
     }
@@ -4207,9 +4229,11 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// The value of the application `applied` of the operator value `c` to `args`
     pub(crate) fn call_closure(
         &self,
         c: &Closure<'p>,
+        applied: &'p Expr,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -4240,7 +4264,34 @@ impl<'p> Machine<'p> {
                 let fenv = push(&fenv, slots);
                 self.eval(&d.body, &fenv, cx)
             }
+            Closure::Undefined => Err(self.undefined_application(applied)),
         }
+    }
+
+    /// TLC's error for the application `applied` of an operator nothing defines, raised before
+    /// any argument is evaluated: it names the parameter applied, whatever was passed for it
+    fn undefined_application(&self, applied: &Expr) -> Fault {
+        match self.prog.applied_parameters.get(&applied.id()) {
+            Some(f) => self.eval_error(
+                &format!(
+                    "In evaluation, the identifier {f} is either undefined or not an operator."
+                ),
+                applied,
+            ),
+            None => Fault::Internal("an applied operator parameter without a name".into()),
+        }
+    }
+
+    /// TLC's evaluation error `m` at `e`, which it shows where `m` names an undefined identifier
+    fn eval_error(&self, m: &str, e: &Expr) -> Fault {
+        let mut reason = m.to_string();
+        if warpspec_value::error::undefined_identifier(m).is_some()
+            && let Some(at) = self.prog.locations.get(&e.id())
+        {
+            reason.push('\n');
+            reason.push_str(&at.location());
+        }
+        Fault::eval(reason)
     }
 
     /// Calls an operator value on argument values
@@ -4276,6 +4327,7 @@ impl<'p> Machine<'p> {
                 let fenv = push(&Some(frame.clone()), slots);
                 self.eval(&d.body, &fenv, cx)
             }
+            Closure::Undefined => Err(undefined_java_operand()),
         }
     }
 

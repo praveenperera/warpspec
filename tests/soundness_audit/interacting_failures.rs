@@ -76,6 +76,19 @@ fn assert_stop_after(
     }
 }
 
+/// A forced compiled backend refuses, before searching, a continued check whose search has
+/// runtime effects; automatic selection gives it to the interpreter
+const EFFECTS_REFUSED: &str =
+    "continued checks with properties or runtime effects require the interpreter";
+
+/// Whether `run` forces a compiled backend
+fn compiled(run: Run) -> bool {
+    match run {
+        Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => true,
+        Run::Interp | Run::AutoCold | Run::AutoWarm => false,
+    }
+}
+
 /// `--continue` keeps its visited set in the fingerprint table, so the compact and spilled
 /// runs refuse it before searching
 const CONTINUE_REFUSED: &str = "--continue keeps the visited set in the fingerprint table";
@@ -282,11 +295,9 @@ fn alias_trace() -> Option<Vec<Value>> {
 
 /// TLC's `-continue` stops at a deadlock (exit 11; 3 generated, 3 distinct, 1 left), prints
 /// the trace through the `ALIAS` and then runs the POSTCONDITION (`<<"POST", 0>>`), which
-/// every run that takes `--continue` gives too, the interpreter included, since it stops
-/// there before the effect it refuses, with `--no-trace` dropping only the trace. A replay
-/// too short to reach the deadlock names no failure order and no counts. The compiled runs
-/// refuse the cfg's VIEW under `--continue` before the search, while the interpreter gives
-/// TLC's answer under it (the same totals, the trace 0, 1)
+/// the interpreter gives too, and automatic selection with it. `--no-trace` and a
+/// `--trace-limit` the trace passes drop only the trace. Under the cfg's VIEW TLC gives the
+/// same totals over the trace 0, 1. A forced compiled backend refuses each before the search
 #[test]
 fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Late\nALIAS Alias\nPOSTCONDITION Post\n";
@@ -294,79 +305,39 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
         let extra = [&["--continue", "--threads", "1"][..], flags].concat();
         for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &extra) {
             let at = format!("{flags:?} on {run:?}: {v}");
-            match run {
-                Run::JitCompact | Run::JitSpill => {
-                    assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false)
-                }
-                // the interpreter stops at the deadlock too, before the effect it refuses
-                Run::Interp | Run::AutoCold | Run::Jit | Run::Rustc | Run::AutoWarm => {
-                    assert_eq!(code, Some(11), "{at}");
-                    assert_eq!(v["result"], "deadlock", "{at}");
-                    assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
-                    assert_eq!(v["invariants_before_stop"], json!([]), "{at}");
-                    let want = if traced { alias_trace() } else { None };
-                    assert_eq!(trace(&v), want, "{at}");
-                    assert_eq!(
-                        v["postcondition"]["printed"],
-                        json!(["<<\"POST\", 0>>"]),
-                        "{at}"
-                    );
-                }
+            if compiled(run) {
+                assert_stop(&at, code, &v, "runner", EFFECTS_REFUSED, false);
+                continue;
             }
-        }
-    }
-
-    let unordered = ["--continue", "--threads", "1", "--trace-limit", "1"];
-    for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &unordered) {
-        let at = format!("trace limit on {run:?}: {v}");
-        match run {
-            // the interpreter reaches the deadlock but holds more states than the limit, so
-            // it gives no trace to the stop, which stops the run as the compiled search does
-            Run::Interp => {
-                let untraced = "The search could not give the requested trace to where TLC's -continue stops within --trace-limit";
-                assert_stop(&at, code, &v, "runner", untraced, false)
-            }
-            Run::JitCompact | Run::JitSpill => {
-                assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false)
-            }
-            Run::AutoCold | Run::Jit | Run::Rustc | Run::AutoWarm => {
-                let unknown = "The search could not establish the order of failures";
-                assert_stop(&at, code, &v, "runner", unknown, false);
-            }
+            assert_eq!(code, Some(11), "{at}");
+            assert_eq!(v["result"], "deadlock", "{at}");
+            assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
+            assert_eq!(v["invariants_before_stop"], json!([]), "{at}");
+            let want = if traced { alias_trace() } else { None };
+            assert_eq!(trace(&v), want, "{at}");
+            let printed = json!(["<<\"POST\", 0>>"]);
+            assert_eq!(v["postcondition"]["printed"], printed, "{at}");
         }
     }
 
     let viewed = "INIT Init\nNEXT Next\nINVARIANT Late\nVIEW View\nPOSTCONDITION Post\n";
-    for (run, code, v) in check_every_run(
-        DEADLOCK_FIRST,
-        viewed,
-        &[],
-        &["--continue", "--threads", "1"],
-    ) {
-        let at = format!("VIEW on {run:?}: {v}");
-        match run {
-            // TLC's answer, which the interpreter gives under the VIEW too, before the effect
-            Run::Interp => {
-                assert_eq!(code, Some(11), "{at}");
-                assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
-                assert_eq!(
-                    trace(&v),
-                    Some(vec![json!({"x": 0}), json!({"x": 1})]),
-                    "{at}"
-                );
-                assert_eq!(
-                    v["postcondition"]["printed"],
-                    json!(["<<\"POST\", 0>>"]),
-                    "{at}"
-                );
+    let states = Some(vec![json!({"x": 0}), json!({"x": 1})]);
+    for (what, cfg, flags, want) in [
+        ("trace limit", cfg, &["--trace-limit", "1"][..], None),
+        ("VIEW", viewed, &[][..], states),
+    ] {
+        let extra = [&["--continue", "--threads", "1"][..], flags].concat();
+        for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &extra) {
+            let at = format!("{what} on {run:?}: {v}");
+            if compiled(run) {
+                assert_stop(&at, code, &v, "runner", EFFECTS_REFUSED, false);
+                continue;
             }
-            Run::JitCompact | Run::JitSpill => {
-                assert_stop(&at, code, &v, "runner", CONTINUE_REFUSED, false)
-            }
-            Run::AutoCold | Run::Jit | Run::Rustc | Run::AutoWarm => {
-                let view = "--continue under the cfg's VIEW is not supported";
-                assert_stop(&at, code, &v, "runner", view, false);
-            }
+            assert_eq!(code, Some(11), "{at}");
+            assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
+            assert_eq!(trace(&v), want, "{at}");
+            let printed = json!(["<<\"POST\", 0>>"]);
+            assert_eq!(v["postcondition"]["printed"], printed, "{at}");
         }
     }
 
@@ -391,7 +362,7 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
         out.status.code(),
         &v,
         "usage",
-        "the argument '--continue' cannot be used with '--dump-trace-json",
+        "error: the argument '--continue' cannot be used with '--dump-trace-json",
         false,
     );
     assert!(!dump.exists());
@@ -457,7 +428,8 @@ Post == PrintT(<<"POST", TLCGet("level")>>)
 /// `_POSSIBLE` witnesses nor runs the POSTCONDITION. With it on, `-continue` goes on from the
 /// error to find the state deadlocked, since Next generated nothing from it, and stops there
 /// (exit 11, same totals and trace) after printing the error, then runs the POSTCONDITION
-/// (`<<"POST", 0>>`). `--continue` refuses `_POSSIBLE`, which only the plain search counts
+/// (`<<"POST", 0>>`). A forced compiled backend refuses the continued checks before the
+/// search. `--continue` refuses `_POSSIBLE`, which only the plain search counts
 #[test]
 fn an_error_before_a_runtime_effect_runs_no_finalizers() {
     let on = "INIT Init\nNEXT Next\nINVARIANT Late\nALIAS Alias\nPOSTCONDITION Post\n";
@@ -470,13 +442,13 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
             off.as_str(),
             &["--continue", "--threads", "1"][..],
         ),
-        ("_POSSIBLE", possible.as_str(), &["--threads", "1"][..]),
         ("deadlock", on, &["--continue", "--threads", "1"][..]),
         (
             "deadlock without a trace",
             on,
             &["--continue", "--threads", "1", "--no-trace"][..],
         ),
+        ("_POSSIBLE", possible.as_str(), &["--threads", "1"][..]),
     ] {
         let deadlock = what.starts_with("deadlock");
         for (run, code, v) in check_every_run(ERROR_FIRST, cfg, &[], extra) {
@@ -485,8 +457,8 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
                 Run::JitCompact | Run::JitSpill if what == "_POSSIBLE" => {
                     assert_stop(&at, code, &v, "usage", only, false);
                 }
-                Run::JitCompact | Run::JitSpill => {
-                    assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
+                _ if compiled(run) && what != "_POSSIBLE" => {
+                    assert_stop(&at, code, &v, "runner", EFFECTS_REFUSED, false);
                 }
                 _ if deadlock => {
                     assert_eq!(code, Some(11), "{at}");
@@ -1037,10 +1009,6 @@ fn no_trace_hides_every_continued_violation_trace() {
     let extra = ["--continue", "--threads", "1", "--no-trace"];
     for (run, code, v) in check_every_run(HIDDEN_TRACES, cfg, &[], &extra) {
         let at = format!("{run:?}: {v}");
-        if matches!(run, Run::JitCompact | Run::JitSpill) {
-            assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
-            continue;
-        }
         assert_eq!(code, Some(12), "{at}");
         assert_eq!(totals(&at, &v), [4, 4, 0], "{at}");
         assert!(v["trace"].is_null(), "{at}");
@@ -1087,10 +1055,6 @@ fn continued_traces_go_through_the_alias() {
             &["--continue", "--threads", "1"],
         ) {
             let at = format!("{run:?}: {v}");
-            if matches!(run, Run::JitCompact | Run::JitSpill) {
-                assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
-                continue;
-            }
             assert_eq!(code, Some(exit), "{at}");
             assert_eq!(totals(&at, &v), [4, 4, 0], "{at}");
             assert_eq!(trace(&v), Some(aliased.clone()), "{at}");
@@ -1284,53 +1248,16 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         );
     }
 
-    // With --trace-limit 1, the interpreter still keeps the path it searched, so it hands the
-    // POSTCONDITION TLC's whole CounterExample and only the report leaves the trace out. The
-    // compiled backends keep no trace past the limit, so they cannot supply it and must stop
-    // without a verdict. Spread and CHECK_DEADLOCK FALSE never run the POSTCONDITION and keep
-    // exit 255
-    for (run, code, v) in check_every_run(
-        RAISED_FIRST,
-        cfg,
-        &[],
-        &["--threads", "1", "--trace-limit", "1"],
-    ) {
-        let at = format!("Next --trace-limit 1 on {run:?}: {v}");
-        match run {
-            Run::Interp | Run::AutoCold => {
-                assert_eq!(code, Some(255), "{at}");
-                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
-                assert_eq!(totals(&at, &v), [2, 2, 0], "{at}");
-                assert_eq!(trace(&v), None, "{at}");
-                assert_eq!(
-                    v["postcondition"]["printed"],
-                    json!(RAISED_FIRST_POST),
-                    "{at}"
-                );
-                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{at}");
-            }
-            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc | Run::AutoWarm => assert_stop(
-                &at,
-                code,
-                &v,
-                "generation",
-                "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample",
-                false,
-            ),
-        }
-    }
+    // Spread and CHECK_DEADLOCK FALSE never run the POSTCONDITION and keep exit 255
     for (next, extra, counts) in [
         ("Next", "CHECK_DEADLOCK FALSE\n", [2, 2, 0]),
         ("Spread", "", [3, 4, 1]),
     ] {
         let cfg = format!("INIT Init\nNEXT {next}\nPOSTCONDITION Post\n{extra}");
-        for (run, code, v) in check_every_run(
-            RAISED_FIRST,
-            &cfg,
-            &[],
-            &["--threads", "1", "--trace-limit", "1"],
-        ) {
-            let at = format!("{next} {extra:?} --trace-limit 1 on {run:?}: {v}");
+        for (run, code, v) in
+            check_every_run(RAISED_FIRST, &cfg, &[], &["--threads", "1", "--no-trace"])
+        {
+            let at = format!("{next} {extra:?} --no-trace on {run:?}: {v}");
             assert_eq!(code, Some(255), "{at}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
             assert_eq!(totals(&at, &v), counts, "{at}");
@@ -1662,9 +1589,6 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
         &[],
         &["--continue", "--tlc-ints", "--threads", "1"],
     ) {
-        if matches!(run, Run::JitCompact | Run::JitSpill) {
-            continue;
-        }
         let at = format!("Next overflow --continue on {run:?}: {v}");
         assert_eq!(code, Some(11), "{at}");
         assert_eq!(v["postcondition"]["printed"], json!([expected]), "{at}");
@@ -1705,6 +1629,13 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
     for backend in ["interp", "jit", "rustc", AUTO_COLD] {
         let (code, text) = tlc(print_dir.path(), backend, &["-continue", "M"]);
         let at = format!("PrintT before overflow {backend}: {text}");
+        // a forced compiled backend refuses the print before the search
+        if matches!(backend, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{at}");
+            assert!(text.contains(EFFECTS_REFUSED), "{at}");
+            assert!(!text.contains("STEP") && !text.contains("POST"), "{at}");
+            continue;
+        }
         assert_eq!(code, Some(11), "{at}");
         assert_eq!(text.matches("<<\"STEP\", 1>>").count(), 1, "{at}");
         let mut from = 0;
@@ -1757,6 +1688,11 @@ Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
         }
         let (code, text) = tlc(lazy_dir.path(), backend, &["-continue", "M"]);
         let at = format!("Lazy PrintT before overflow continue {backend}: {text}");
+        if matches!(backend, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{at}");
+            assert!(text.contains(EFFECTS_REFUSED), "{at}");
+            continue;
+        }
         assert_eq!(code, Some(11), "{at}");
         assert!(!text.contains("Overflow when computing"), "{at}");
         let mut from = 0;
@@ -1793,8 +1729,248 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct>>)
         &["--tlc-ints", "--threads", "1"],
     ) {
         let at = format!("Constraint overflow on {run:?}: {v}");
+        // the compiled runs hold no evidence of the constraint's error and give no answer
+        if compiled(run) {
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            let why = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(why.contains("missing constraint fault evidence"), "{at}");
+            continue;
+        }
         assert_eq!(code, Some(255), "{at}");
         assert!(v["postcondition"].is_null(), "{at}");
+    }
+}
+
+/// `Small` and `Low` fail at `x = 2` and `x = 1`, whose traces go through an ALIAS that
+/// prints, and the search then ends, or deadlocks at `x = 3`
+const FINALIZED: &str = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, TLCExt, FiniteSets
+VARIABLES x, y
+Init == x = 0 /\ y = 7
+First == x \in {0, 1} /\ y = 7
+Next == x < 3 /\ x' = x + 1 /\ y' = y
+Low == x # 1
+Small == x # 2
+RaisedInit == IF x = 1 THEN Assert(FALSE, "raised") ELSE x # 0
+Shown == [total |-> x + y, printed |-> PrintT(<<"ALIAS", x>>)]
+Formatted == [total |-> x + y, _format |-> "%1$s is %2$s;\n"]
+Listed == [total |-> x + y]
+Post == PrintT(<<"POST", TLCGet("distinct"), Cardinality(CounterExample.state)>>)
+False == PrintT(<<"FALSE", TLCGet("distinct")>>) /\ TLCGet("distinct") = 0
+====
+"#;
+
+/// The lines of `text` that `FINALIZED` decides: its errors, ALIAS rows and prints
+fn finalized_lines(text: &str) -> Vec<&str> {
+    let ours = ["Error: ", "/\\ total", "total = ", "<<\""];
+    text.lines()
+        .filter(|l| ours.iter().any(|start| l.starts_with(start)))
+        .filter(|l| *l != "Error: The behavior up to this point is:")
+        .collect()
+}
+
+/// TLC's `-continue` evaluates the ALIAS as it prints each trace, before an initial state's
+/// error and after a successor's. A violation it goes on from runs no POSTCONDITION: one runs
+/// once the search ends, over an empty counterexample (exit 0), or at the deadlock the search
+/// stops at, after the ALIAS runs again on its trace (exit 11). `-postCondition` runs with the
+/// cfg's. `check --continue` gives the same prints and rows with its own exit code
+#[test]
+fn a_continued_search_finalizes_only_where_it_ends() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = "---- MODULE Extra ----\nEXTENDS TLC\nMore == PrintT(<<\"MORE\", TLCGet(\"distinct\")>>)\n====\n";
+    std::fs::write(dir.path().join("Extra.tla"), module).expect("write module");
+    let base = "NEXT Next\nINVARIANT Low Small\nALIAS Shown\nPOSTCONDITION Post\n";
+    let quiet = "CHECK_DEADLOCK FALSE\n";
+    let low = [
+        "Error: Invariant Low is violated.",
+        "<<\"ALIAS\", 0>>",
+        "/\\ total = 7",
+        "<<\"ALIAS\", 1>>",
+        "/\\ total = 8",
+    ];
+    let small = [
+        "Error: Invariant Small is violated.",
+        "<<\"ALIAS\", 0>>",
+        "/\\ total = 7",
+        "<<\"ALIAS\", 1>>",
+        "/\\ total = 8",
+        "<<\"ALIAS\", 2>>",
+        "/\\ total = 9",
+    ];
+    let deadlock = [
+        "Error: Deadlock reached.",
+        "<<\"ALIAS\", 0>>",
+        "/\\ total = 7",
+        "<<\"ALIAS\", 1>>",
+        "/\\ total = 8",
+        "<<\"ALIAS\", 2>>",
+        "/\\ total = 9",
+        "<<\"ALIAS\", 3>>",
+        "/\\ total = 10",
+        "<<\"ALIAS\", 0>>",
+        "<<\"ALIAS\", 1>>",
+        "<<\"ALIAS\", 2>>",
+        "<<\"ALIAS\", 3>>",
+        "<<\"POST\", 4, 4>>",
+    ];
+    let initial = [
+        "<<\"ALIAS\", 1>>",
+        "Error: Invariant Low is violated by the initial state:",
+        "/\\ total = 8",
+        "Error: Invariant Small is violated.",
+        "<<\"ALIAS\", 1>>",
+        "/\\ total = 8",
+        "<<\"ALIAS\", 2>>",
+        "/\\ total = 9",
+        "<<\"POST\", 4, 0>>",
+    ];
+    let ended = [&low[..], &small, &["<<\"POST\", 4, 0>>"]].concat();
+    let more = [&low[..], &small, &["<<\"MORE\", 4>>", "<<\"POST\", 4, 0>>"]].concat();
+    let stopped = [&low[..], &small, &deadlock].concat();
+    for (what, init, tail, flags, exits, want) in [
+        ("ended", "Init", quiet, &[][..], [0, 12], &ended[..]),
+        (
+            "command line",
+            "Init",
+            quiet,
+            &["-postCondition", "Extra!More"],
+            [0, 12],
+            &more,
+        ),
+        ("deadlock", "Init", "", &[], [11, 11], &stopped),
+        ("initial", "First", quiet, &[], [0, 12], &initial),
+    ] {
+        let cfg = format!("INIT {init}\n{base}{tail}");
+        let (spec, conf) = write_spec(dir.path(), "M", FINALIZED, &cfg);
+        for backend in ["interp", "jit", AUTO_COLD] {
+            let args = [&["-continue"][..], flags, &["M"]].concat();
+            let (code, text) = tlc(dir.path(), backend, &args);
+            let at = format!("{what} on {backend}: {text}");
+            assert_eq!(code, Some(exits[0]), "{at}");
+            assert_eq!(finalized_lines(&text), want, "{at}");
+            if !flags.is_empty() {
+                continue;
+            }
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu-backend",
+                if backend == AUTO_COLD {
+                    "auto"
+                } else {
+                    backend
+                },
+                "--cpu",
+                "--threads",
+                "1",
+                "--continue",
+                "--json",
+            ]);
+            let v = parse(&out);
+            let at = format!("{what} on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(exits[1]), "{at}");
+            let prints: Vec<&&str> = want.iter().filter(|l| l.starts_with("<<")).collect();
+            assert_eq!(v["prints"], json!(prints), "{at}");
+            let last = &want[want.len() - 1..];
+            assert_eq!(v["postcondition"]["printed"], json!(last), "{at}");
+            let lists = ["violations", "failures_before_stop"];
+            let found = lists.iter().find_map(|k| v[*k].as_array()).expect(&at);
+            let row = |s: &Value| (s["vars"]["total"].clone(), s["unaliased"]["vars"].clone());
+            let first = found[0]["trace"].as_array().expect(&at);
+            let start = if init == "First" { 1 } else { 0 };
+            let states: Vec<_> = (start..=1)
+                .map(|x| (json!(x + 7), json!({"x": x, "y": 7})))
+                .collect();
+            assert_eq!(first.iter().map(row).collect::<Vec<_>>(), states, "{at}");
+        }
+    }
+}
+
+/// A false POSTCONDITION after continued violations makes TLC exit 10, or keeps a deadlock's
+/// 11, and TLC writes an ALIAS's `_format` text in place of a trace row. `warpspec tlc` stops
+/// with no answer for each, since its stream cannot show them after a continued violation.
+/// `check --continue` reports them, keeping the violation's exit 12 or the deadlock's 11.
+/// Neither command shows a violation of an initial state again, as TLC does once another
+/// raises, so `-continue` with an ALIAS stops there too. Without `_format`, with a
+/// POSTCONDITION that holds or with no ALIAS each has an answer
+#[test]
+fn a_continued_stream_refuses_what_it_cannot_show() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let quiet = "CHECK_DEADLOCK FALSE\n";
+    let post = "which does not hold after the violations -continue went on from";
+    let format = "the ALIAS Formatted, whose _format prints a trace -continue goes on from";
+    let again = "the ALIAS of a violation TLC prints again once an invariant raised";
+    for (cfg, refused, checked) in [
+        (
+            format!("INVARIANT Low\nPOSTCONDITION False\n{quiet}"),
+            Some(post),
+            12,
+        ),
+        (
+            "INVARIANT Low\nPOSTCONDITION False\n".into(),
+            Some(post),
+            11,
+        ),
+        (
+            format!("INVARIANT Low\nALIAS Formatted\n{quiet}"),
+            Some(format),
+            12,
+        ),
+        (
+            format!("INVARIANT Low\nALIAS Listed\nPOSTCONDITION Post\n{quiet}"),
+            None,
+            12,
+        ),
+        (
+            "INVARIANT RaisedInit\nALIAS Listed\n".into(),
+            Some(again),
+            75,
+        ),
+        ("INVARIANT RaisedInit\n".into(), None, 75),
+    ] {
+        let init = if cfg.contains("RaisedInit") {
+            "First"
+        } else {
+            "Init"
+        };
+        let cfg = format!("INIT {init}\nNEXT Next\n{cfg}");
+        let (spec, conf) = write_spec(dir.path(), "M", FINALIZED, &cfg);
+        let (code, text) = tlc(dir.path(), "interp", &["-continue", "M"]);
+        let at = format!("{cfg}: {text}");
+        match refused {
+            Some(why) => {
+                assert_eq!(code, Some(1), "{at}");
+                assert!(text.contains(why), "{at}");
+                assert!(!text.contains("is violated"), "{at}");
+            }
+            None if checked == 75 => assert_eq!(code, Some(75), "{at}"),
+            None => assert_eq!(code, Some(0), "{at}"),
+        }
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            "1",
+            "--continue",
+            "--json",
+        ]);
+        let v = parse(&out);
+        assert_eq!(out.status.code(), Some(checked), "{cfg}: {v}");
+        let outcome = &v["postcondition"]["checked"][0]["outcome"];
+        if cfg.contains("False") {
+            assert_eq!(outcome, "false", "{cfg}: {v}");
+            assert_eq!(v["prints"], json!(["<<\"FALSE\", 4>>"]), "{cfg}: {v}");
+        }
+        if cfg.contains("Formatted") {
+            let rows = v["violations"][0]["trace"].as_array().expect("trace");
+            let tla: Vec<&Value> = rows.iter().map(|s| &s["tla"]).collect();
+            assert_eq!(tla, [&json!({"total": "7"}), &json!({"total": "8"})], "{v}");
+        }
     }
 }
 

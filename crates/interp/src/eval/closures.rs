@@ -260,7 +260,7 @@ impl Reachable<'_> {
                     Binding::Let(_, _, memo) => self.memo(memo)?,
                     Binding::Thunk(_, e) | Binding::Op(Closure::Lambda(_, e)) => self.env(e)?,
                     Binding::Op(Closure::Let(_, f)) => self.env(&Some(f.clone()))?,
-                    Binding::Op(Closure::Global(_)) => {}
+                    Binding::Op(Closure::Global(_) | Closure::Undefined) => {}
                 }
             }
             current = &frame.next;

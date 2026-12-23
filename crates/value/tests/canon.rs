@@ -335,7 +335,7 @@ fn an_untyped_model_value_never_erases_a_constraint() {
 }
 
 #[test]
-fn tuples_records_and_other_functions_stay_apart_but_join_the_empty_function() {
+fn tuples_records_and_other_functions_stay_apart_and_only_records_from_the_empty_function() {
     let t = tree();
     let v = V(&t);
     let tup = v.seq(vec![v.int(1), v.int(2)]);
@@ -358,11 +358,20 @@ fn tuples_records_and_other_functions_stay_apart_but_join_the_empty_function() {
             "{y} = {x}"
         );
     }
-    for x in [&tup, &rec, &fun] {
+    for x in [&tup, &fun] {
         assert_eq!(t.eq(x, &empty), Ok(false));
         assert_eq!(t.eq(&empty, x), Ok(false));
         assert!(t.set(vec![x.clone(), empty.clone()]).is_ok());
     }
+    // TLC finds a record unequal to `<<>>` but raises an error against `[i \in 1..0 |-> e]`,
+    // which is the same canonical value
+    for (x, y) in [(&rec, &empty), (&empty, &rec)] {
+        assert!(matches!(
+            t.eq(x, y),
+            Err(CheckError::Decline(Decline::Incomparable { .. }))
+        ));
+    }
+    assert!(t.set(vec![rec.clone(), empty.clone()]).is_err());
     // tuples of other lengths, and records on other fields, compare
     assert_eq!(t.cmp(&tup, &v.seq(vec![v.int(9)])), Ok(Ordering::Greater));
     assert_eq!(t.eq(&rec, &v.rec(vec![("b", v.str("a"))])), Ok(false));

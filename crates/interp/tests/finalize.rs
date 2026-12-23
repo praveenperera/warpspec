@@ -1433,21 +1433,8 @@ mod compiled {
     }
 
     #[test]
-    fn continue_rejects_named_finalizers_and_a_pass_with_violations() {
+    fn continue_rejects_a_pass_with_violations() {
         use warpspec_abi::{check_order::Fate, wire::claim::Event};
-        for cfg in [
-            "INIT Init NEXT Next ALIAS Show",
-            "INIT Init NEXT Next POSTCONDITION Post",
-        ] {
-            let result = run(
-                "NoFinalizers",
-                "Init == x = 0\nNext == x' = x\nShow == [a |-> x]\nPost == x = 0",
-                cfg,
-                true,
-                |_| panic!("load should refuse"),
-            );
-            assert!(matches!(result, Err(Stop::Unsupported(_))));
-        }
         let inv_event = || Event::Initial {
             ordinal: 0,
             failure: InitialCheck::Invariant {

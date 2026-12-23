@@ -837,6 +837,8 @@ impl<'m, 'p> Host<'m, 'p> {
                     (&d.body, push(&fenv, bind(&d.params)?))
                 }
             }
+            // no body to unfold, so evaluating the application raises its error
+            Closure::Undefined => return Ok(None),
         }))
     }
 
@@ -950,7 +952,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                         let is_rec = match &c {
                             Closure::Global(id) => prog.hir.ops[*id].recursive,
                             Closure::Let(d, _) => d.recursive,
-                            Closure::Lambda(..) => false,
+                            Closure::Lambda(..) | Closure::Undefined => false,
                         };
                         if is_rec && self.level(e, env, LevelSemantics::TlcBound) < Level::Temporal
                         {

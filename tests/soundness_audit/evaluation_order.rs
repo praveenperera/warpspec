@@ -629,14 +629,17 @@ Next == x' = BagCardinality(IF x = 0 THEN
     }
 }
 
+/// `RandomSubset(0, S)` still builds `S`'s enumerator, which fails where `S` does not
+/// normalize. The size of `SUBSET (1..50)` overflows only TLC's 32-bit integers, so the default
+/// 64-bit ones draw the empty sample
 #[test]
 fn empty_sample_still_constructs_the_set_enumerator() {
-    for set in [
-        "SUBSET {1, TRUE}",
-        "SUBSET (1..50)",
-        r"{1, TRUE} \X {1}",
-        "[a : {1, TRUE}]",
-        "[{1, TRUE} -> {1}]",
+    for (set, math) in [
+        ("SUBSET {1, TRUE}", 10),
+        ("SUBSET (1..50)", 0),
+        (r"{1, TRUE} \X {1}", 10),
+        ("[a : {1, TRUE}]", 10),
+        ("[{1, TRUE} -> {1}]", 10),
     ] {
         let tla = format!(
             "---- MODULE M ----
@@ -648,12 +651,19 @@ ASSUME RandomSubset(0, {set}) = {{}}
 ====
 "
         );
-        breadth_first(&tla, "INIT Init\nNEXT Next\n", &[], |v, code| {
-            assert_eq!(code, Some(10), "{set}: {v}");
-            assert_eq!(v["result"], "error");
-            assert_eq!(v["error"]["kind"], "assumption");
-            assert!(v["stats"].is_null() && v["trace"].is_null());
-        });
+        for (flags, want) in [(&["--tlc-ints"][..], 10), (&[][..], math)] {
+            breadth_first(&tla, "INIT Init\nNEXT Next\n", flags, |v, code| {
+                assert_eq!(code, Some(want), "{set} {flags:?}: {v}");
+                if want == 0 {
+                    assert_eq!(v["result"], "ok");
+                    assert_eq!(v["stats"]["distinct"], 1);
+                    return;
+                }
+                assert_eq!(v["result"], "error");
+                assert_eq!(v["error"]["kind"], "assumption");
+                assert!(v["stats"].is_null() && v["trace"].is_null());
+            });
+        }
     }
 }
 

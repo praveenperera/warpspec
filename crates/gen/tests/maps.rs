@@ -40,7 +40,8 @@ Inv == DOMAIN net[0] = {} /\ DOMAIN net[1] = {}",
 
 #[test]
 fn bags_take_keys_from_next() {
-    Case::regress("MapBag", "MapBag").declines(End::Pass, (85, 277, 7), Decline::Feature);
+    // its keys are records, and its bag can empty into the `<<>>` a record does not compare with
+    Case::regress("MapBag", "MapBag").declines(End::Pass, (85, 277, 7), Decline::Identity);
     Case::regress("MapBagArith", "MapBagArith").compiles(End::Pass, (36, 85, 9));
 }
 

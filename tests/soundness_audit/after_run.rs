@@ -892,7 +892,8 @@ Post == PrintT(<<\"post\", TLCGet(\"distinct\")>>)
 
 /// TLC's -continue that stops past a violated invariant runs its POSTCONDITION only as it does
 /// without -continue: after a deadlock, never after an error. TLC (2026.11.28): exit 14 with
-/// no `<<"post", 3>>` for the pruned invariant's error, exit 11 printing it for the deadlock
+/// no `<<"post", 3>>` for the pruned invariant's error, exit 11 printing it for the deadlock.
+/// The compiled runs hold no evidence of the pruned error's order and stop with no answer
 #[test]
 fn a_continue_stop_runs_postconditions_as_its_failure_allows() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -914,6 +915,14 @@ fn a_continue_stop_runs_postconditions_as_its_failure_allows() {
         write_spec(dir.path(), name, &tla, cfg);
         for b in BACKENDS {
             let (got, text) = tlc(dir.path(), b, &["-continue", name]);
+            if name == "PrunedStop" && matches!(b, "jit" | "rustc") {
+                assert_eq!(got, Some(1), "{b} {name}: {text}");
+                let why = "missing pruned invariant fault evidence";
+                assert!(text.contains(why), "{b} {name}: {text}");
+                assert!(!text.contains("violated"), "{b} {name}: {text}");
+                assert!(!text.contains("<<\"post\""), "{b} {name}: {text}");
+                continue;
+            }
             assert_eq!(got, Some(code), "{b} {name}: {text}");
             assert!(
                 text.contains("Invariant Inv is violated."),

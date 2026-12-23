@@ -1113,6 +1113,10 @@ pub struct OpDef {
     /// The least level of its body (0 constant, 1 state, 2 action, 3 temporal), including
     /// unexpanded instances and operands a cfg value removes from the resolved expression
     pub least_level: u8,
+    /// Whether the definition was written with a state variable's name, in a module that does
+    /// not see the variable. TLC bounds a use's level by the name alone, so it takes one for a
+    /// read of the state and never computes it at startup
+    pub named_as_variable: bool,
     /// For each parameter, whether evaluating the body reads it at most once
     pub read_once: Vec<bool>,
     /// Whether resolving this operator's body followed any cfg `CONSTANT X <- Y` replacement
@@ -1259,6 +1263,7 @@ mod tests {
             startup: Startup::PerUse,
             startup_reads_state: false,
             least_level: 0,
+            named_as_variable: false,
             read_once: vec![],
             uses_cfg_replace: false,
             recursive: false,

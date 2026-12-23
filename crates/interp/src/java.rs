@@ -2134,7 +2134,7 @@ impl<'p> Machine<'p> {
             .zip(params)
             .map(|(a, &k)| match k {
                 0 => Some(Binding::Arg(a, env.clone(), crate::eval::Memo::default())),
-                _ => self.closure_of(a, env).ok().map(Binding::Op),
+                _ => self.operator_argument(a, env).ok().map(Binding::Op),
             })
             .collect()
     }

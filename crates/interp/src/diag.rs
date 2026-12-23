@@ -86,6 +86,27 @@ pub struct TraceDump {
     pub announce: bool,
 }
 
+/// A check the command line adds to those TLC makes once its search ended, which come before
+/// the cfg's in the order the command gives them
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandCheck {
+    /// `-dumpTrace`: writes a counterexample file
+    TraceDump(TraceDump),
+    /// `-postCondition MODULE!OPERATOR`: evaluates an operator of a module the spec need not
+    /// extend
+    Postcondition { module: String, operator: String },
+}
+
+impl CommandCheck {
+    /// The counterexample file it writes
+    pub fn trace_dump(&self) -> Option<&TraceDump> {
+        match self {
+            CommandCheck::TraceDump(dump) => Some(dump),
+            CommandCheck::Postcondition { .. } => None,
+        }
+    }
+}
+
 /// What a search's dump holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DumpReport {
@@ -792,12 +813,14 @@ impl ContinueTracker {
                 self.index.insert(name.clone(), idx);
             }
             self.entries.push(ContinueFailure {
-                display,
                 diagnostics: std::mem::take(&mut self.diagnostics),
                 kind,
                 states: 1,
                 depth,
                 trace: trace.map(|mut trace| {
+                    if let Some(alias) = display.as_ref().and_then(|d| d.first.alias()) {
+                        trace.show(alias);
+                    }
                     // the TLC stream renders structured rows, never the native text copy
                     if self.every_occurrence {
                         trace.text = String::new();
@@ -807,6 +830,7 @@ impl ContinueTracker {
                 first,
                 first_seq: seq,
                 stop_totals,
+                display,
             });
         }
     }

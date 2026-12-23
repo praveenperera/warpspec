@@ -717,6 +717,19 @@ impl LoadedModules {
         self.modules.iter().map(|m| m.name.as_str())
     }
 
+    /// Every constant the modules declare, with the first module that lists it, which wrote it
+    pub fn constants(&self) -> impl Iterator<Item = (&str, DeclKey, &str)> {
+        let mut seen = HashSet::new();
+        self.modules
+            .iter()
+            .flat_map(|m| {
+                m.constants
+                    .iter()
+                    .map(|c| (m.name.as_str(), c.key, lowered(&c.name)))
+            })
+            .filter(move |(_, key, _)| seen.insert(*key))
+    }
+
     /// First module whose constant table contains this exact declaration
     pub fn constant_owner(&self, key: DeclKey) -> Option<&str> {
         self.modules

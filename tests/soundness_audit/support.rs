@@ -220,16 +220,13 @@ pub fn check_fixture(module: &str, backend: &str) -> (Option<i32>, Value) {
 /// backend, with tier 0 enabled for the default backend. Its exit
 /// code and what it printed
 pub fn tlc_fixture(module: &str, backend: &str) -> (Option<i32>, String) {
-    assert!(
-        matches!(backend, "auto" | AUTO_COLD),
-        "warpspec tlc ignores WARPSPEC_CPU_BACKEND; cannot select {backend:?}"
-    );
     let (s, c) = (
         format!("{TIER0_SPECS}/{module}.tla"),
         format!("{TIER0_SPECS}/{module}.cfg"),
     );
-    let out = crate::harness::tier0(&["tlc", "-workers", "1", "-config", &c, &s])
-        .cpu_backend_env(backend)
+    let out = crate::harness::tier0(&["tlc", "-workers", "1", "-config", &c])
+        .cpu_backend_arg(backend)
+        .arg(&s)
         .env("WARPSPEC_NO_GPU", "1")
         .output()
         .expect("run warpspec tlc");
@@ -880,20 +877,27 @@ pub fn assert_spill_refuses_prints(at: &str, code: Option<i32>, v: &Value) {
     );
 }
 
-/// Placeholder for the direct host runner protocol used by `print_order` and `trace_rebuild`;
-/// always panics until the compiled-runner protocol returns
-pub fn run_bfs_files(
-    spec: &Path,
-    conf: &Path,
-    backend: &str,
-    extra: &[&str],
-) -> std::process::Output {
-    panic!(
-        "run_bfs_files has no host runner protocol implementation \
-         (backend={backend}, spec={}, conf={}, extra={extra:?})",
-        spec.display(),
-        conf.display()
-    );
+/// What the runner `--build-only` builds for the rustc backend gives for `gen-cpu-bfs` with
+/// `extra`: the search alone, whose summary says why it stopped where a `check` report drops
+/// it. The JIT runs in the checker's own process and has no runner
+pub fn run_bfs_files(spec: &Path, conf: &Path, extra: &[&str]) -> std::process::Output {
+    let (code, v) = check(spec, conf, "rustc", &["--build-only".to_owned()]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["result"], "built", "{v}");
+    let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let bfs = |model: &str, extra: &[&str]| {
+        std::process::Command::new(&runner)
+            .args(["gen-cpu-bfs", "--model", model])
+            .args(extra)
+            .output()
+            .expect("run the runner")
+    };
+    // the runner lists its one model's name when asked for one it does not have
+    let unknown = bfs("?", &[]);
+    let said = String::from_utf8_lossy(&unknown.stderr).into_owned();
+    let (_, names) = said.split_once("; have ").expect(&said);
+    let model = names.split(['\u{1b}', '\n']).next().expect("a model");
+    bfs(model.trim(), extra)
 }
 
 /// How one check ends

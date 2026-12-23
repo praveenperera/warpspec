@@ -17,7 +17,9 @@ use std::{
     process::ExitCode,
     sync::Arc,
 };
-use warpspec_interp::{AfterAssigned, DumpFormat, Options, TraceDump, TraceFormat};
+use warpspec_interp::{
+    AfterAssigned, CommandCheck, DumpFormat, Options, TraceDump, TraceFormat, ViewTraceOption,
+};
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
 const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
@@ -31,10 +33,12 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   --cpu-backend auto|interp|jit|rustc
   --max-code-mb N  --max-temps N  (0 removes the limit)
   -coverage MIN  -dump FILE  -dump dot[,actionlabels][,colorize] FILE
+  -postCondition MOD!OP  (evaluated after the check; repeatable)
   -dumpTrace json|tla FILE  -difftrace
+  -view  (print the states of a counterexample as the cfg's VIEW)
 Recognized but not available:
   -lncheck off
-  -checkpoint MIN  -recover DIR  -metadir DIR  -view  -postCondition MOD!OP";
+  -checkpoint MIN  -recover DIR  -metadir DIR";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Takes {
@@ -233,6 +237,7 @@ fn parse(
     };
     let mut features = Features::default();
     let mut dumps = Dumps::default();
+    let mut view = false;
     let mut cpu = None;
     let (mut max_code_mb, mut max_temps) = (None, None);
     let mut warnings = vec![];
@@ -338,7 +343,7 @@ fn parse(
             "-recover" => features.recover = Some(PathBuf::from(value("-recover")?)),
             "-userFile" => {
                 let v = args.next().ok_or_else(|| {
-                    ArgError::Tlc("need to specify the full qualified file.".into())
+                    ArgError::Tlc("Error: need to specify the full qualified file.".into())
                 })?;
                 let v = PathBuf::from(v);
                 // created only once the command passes its checks, so a refused one leaves it
@@ -371,7 +376,7 @@ fn parse(
             }
             "--max-temps" => max_temps = Some(limit("--max-temps", &value("--max-temps")?)?),
             "-difftrace" => dumps.diff_trace = true,
-            "-view" => return Err(unsupported("-view")),
+            "-view" => view = true,
             "-coverage" => {
                 let v = value("-coverage")?;
                 let ok = v
@@ -408,24 +413,12 @@ fn parse(
             // TLC reads this option's name in any case
             flag if flag.eq_ignore_ascii_case("-postCondition") => {
                 let v = args.next().ok_or_else(|| {
-                    ArgError::Tlc("Module!Operator for postCondition required.".into())
+                    ArgError::Tlc("Error: Module!Operator for postCondition required.".into())
                 })?;
 
-                if !v
-                    .trim_end_matches('!')
-                    .split_once('!')
-                    .is_some_and(|(m, o)| {
-                        !m.is_empty()
-                            && !o.is_empty()
-                            && !m.contains('.')
-                            && !o.contains(['.', '!'])
-                    })
-                {
-                    return Err(ArgError::Tlc(format!(
-                        "Module!Operator for postCondition required. Encountered: {v}"
-                    )));
-                }
-                return Err(unsupported("-postCondition"));
+                dumps
+                    .command
+                    .push(postcondition(&v).map_err(ArgError::Tlc)?);
             }
             // TLC reads this option's name in any case
             flag if flag.eq_ignore_ascii_case("-dumpTrace") => {
@@ -450,10 +443,12 @@ fn parse(
                 // TLC holds a format's file in one CONSTANT, which its last -dumpTrace sets,
                 // and writes it once for each of them
                 let same = |d: &TraceDump| discriminant(&d.format) == discriminant(&dump.format);
-                for earlier in dumps.traces.iter_mut().filter(|d| same(d)) {
-                    *earlier = dump.clone();
+                for earlier in &mut dumps.command {
+                    if earlier.trace_dump().is_some_and(same) {
+                        *earlier = CommandCheck::TraceDump(dump.clone());
+                    }
                 }
-                dumps.traces.push(dump);
+                dumps.command.push(CommandCheck::TraceDump(dump));
             }
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 if let Some(&(name, takes, why)) = IGNORED.iter().find(|(name, ..)| *name == flag) {
@@ -502,23 +497,49 @@ fn parse(
     }
     if let Some(with) = search.flag() {
         // TLC writes no counterexample file under -dfid
-        if matches!(search, Search::Dfid(_)) && !dumps.traces.is_empty() {
-            dumps.traces.clear();
+        if matches!(search, Search::Dfid(_)) && dumps.traces().next().is_some() {
+            dumps.drop_traces();
             warnings.push((
                 "-dumpTrace".into(),
                 "TLC writes no counterexample file under -dfid",
+            ));
+        }
+        if matches!(search, Search::Dfid(_)) && !dumps.command.is_empty() {
+            warnings.push((
+                "-postCondition".into(),
+                "TLC checks no postcondition under -dfid",
             ));
         }
         // under -continue TLC writes one where a deadlock stops it, which warpspec does not
         for (given, flag) in [
             (dumps.state.is_some(), "-dump"),
             (dumps.coverage, "-coverage"),
-            (!dumps.traces.is_empty(), "-dumpTrace"),
+            (dumps.traces().next().is_some(), "-dumpTrace"),
         ] {
             if given {
                 return Err(ArgError::Conflict { flag, with });
             }
         }
+        // TLC prints these states by the VIEW too
+        if view {
+            return Err(ArgError::Conflict {
+                flag: "-view",
+                with,
+            });
+        }
+    }
+    if view {
+        // TLC writes the VIEW of each state to the dump
+        if dumps.state.is_some() {
+            return Err(ArgError::Conflict {
+                flag: "-view",
+                with: "-dump",
+            });
+        }
+        // the interpreter gives the rows, diffed where TLC diffs the states' variables
+        opts.view_trace = Some(ViewTraceOption {
+            diff: std::mem::take(&mut dumps.diff_trace),
+        });
     }
     let saved = features.checkpoint_interval.is_some() || features.recover.is_some();
     if let Some(flag) = dumps.graph_flag().filter(|_| saved) {
@@ -693,6 +714,37 @@ fn unsupported(flag: &str) -> ArgError {
         why: "not available with this search engine",
     }
 }
+
+/// The check `-postCondition` names, or TLC's message for a value it rejects
+fn postcondition(value: &str) -> Result<CommandCheck, String> {
+    // TLC splits with Java's `split`, which drops the empty parts at the end
+    let parts: Vec<&str> = value.trim_end_matches('!').split('!').collect();
+    let &[module, operator] = parts.as_slice() else {
+        return Err(format!(
+            "Module!Operator for postCondition required. Encountered: {value}"
+        ));
+    };
+
+    if module.is_empty() {
+        return Err(format!(
+            "Module name for postCondition required. Encountered: {value}"
+        ));
+    }
+
+    for (part, name) in [("Module", module), ("Operator", operator)] {
+        if name.contains('.') {
+            return Err(format!(
+                "{part} name for postCondition must not contain a dot. Encountered: {name}"
+            ));
+        }
+    }
+
+    Ok(CommandCheck::Postcondition {
+        module: module.into(),
+        operator: operator.into(),
+    })
+}
+
 /// `-dump dot,...` to `file`: the options after `dot` and the file with `.dot` added, as TLC
 /// adds it
 fn dot_dump(format: &str, file: &str) -> Result<StateDump, ArgError> {

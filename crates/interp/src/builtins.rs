@@ -2,7 +2,7 @@
 
 use warpspec_abi::effect_gate::EffectEvent;
 use warpspec_abi::finalization::{SlotWriter, narrow_stat_u64};
-use warpspec_sema::evaluation::{JavaOperator, OperatorSource};
+use warpspec_sema::evaluation::{JavaOperator, OperatorSource, undefined_operator};
 use warpspec_tlc_value::LazySet;
 use warpspec_tlc_value::bags;
 use warpspec_tlc_value::draw::DrawCall;
@@ -13,7 +13,9 @@ use warpspec_value::integer::Division;
 
 use crate::check::POSSIBLE_REGISTER;
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
+use crate::eval::{
+    Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup, undefined_java_operand,
+};
 use crate::execution::Context;
 use crate::value::Atom;
 use crate::value::{
@@ -591,8 +593,16 @@ impl Machine<'_> {
 }
 
 impl<'p> Machine<'p> {
-    /// The operator an argument expression passes
+    /// The operator an argument expression passes to an operator TLC computes in Java
     pub(crate) fn closure_of(&self, a: &'p Expr, env: &Env<'p>) -> R<Closure<'p>> {
+        match self.operator_argument(a, env)? {
+            Closure::Undefined => Err(undefined_java_operand()),
+            c @ (Closure::Global(_) | Closure::Lambda(..) | Closure::Let(..)) => Ok(c),
+        }
+    }
+
+    /// The operator an argument expression passes, which may be one nothing defines
+    pub(crate) fn operator_argument(&self, a: &'p Expr, env: &Env<'p>) -> R<Closure<'p>> {
         match OperatorSource::of(a) {
             Some(OperatorSource::Lambda(l)) => Ok(Closure::Lambda(l, env.clone())),
             Some(OperatorSource::Global(id)) => Ok(Closure::Global(id)),
@@ -604,6 +614,7 @@ impl<'p> Machine<'p> {
                     _ => Err(Fault::unsupported("a value passed for an operator")),
                 }
             }
+            None if undefined_operator(a) => Ok(Closure::Undefined),
             None => match &a.kind {
                 ExprKind::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
                 _ => Err(Fault::unsupported("an expression passed for an operator")),
@@ -1592,6 +1603,7 @@ impl<'p> Machine<'p> {
             }
             Closure::Let(d, _) => (d.literal_body, &d.body),
             Closure::Lambda(l, _) => (l.literal_body, &l.body),
+            Closure::Undefined => return None,
         };
         match JavaOperator::of(literal) {
             JavaOperator::Callable => None,

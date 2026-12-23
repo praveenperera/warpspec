@@ -6,7 +6,7 @@
 //! [`ExprKind::Unsupported`], which fails only when evaluated, so a spec whose unused
 //! definitions hold such things still checks
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,8 +17,8 @@ use warpspec_syntax::lower::{
 
 use crate::binding::{Meaning, TableId};
 use crate::hir::{
-    Bind, BuiltinId, ConstId, Expr, ExprKind, FreshVar, JavaNative, Lambda, LetDef, LetGroup,
-    Literal, LocalSlot, NameTable, OpId, PathEl, Temporal, VarId,
+    Bind, BuiltinId, ConstId, Expr, ExprId, ExprKind, FreshVar, JavaNative, Lambda, LetDef,
+    LetGroup, Literal, LocalSlot, NameTable, OpId, PathEl, Temporal, VarId,
 };
 use crate::order::Interner;
 use crate::overrides::{
@@ -100,6 +100,8 @@ impl SiteBinding {
 enum Reference {
     Bound(SiteBinding),
     LocalOnly(ReferenceError),
+    Undefined,
+    Written,
 }
 
 /// What one occurrence of the lowered trees reads, beneath the lexical frames around it
@@ -109,6 +111,9 @@ pub enum Occurrence {
     Bound(SiteBinding),
     /// A state variable of the root module
     Variable(VarId),
+    /// A constant no cfg value reaches, whose every read is TLC's undefined identifier error,
+    /// whatever else the loaded namespace names so
+    Undefined,
     /// The declaration as its module wrote it, which the loaded namespace implements: no cfg
     /// binding or Java method changes it
     Global,
@@ -122,6 +127,9 @@ pub enum ReferenceError {
     /// An occurrence the binding pass never saw of a name the cfg binds, whose global lookup
     /// could read the written definition in the cfg's place
     UnboundOverride { name: String },
+    /// An occurrence the binding pass never saw of a name some module leaves undefined, whose
+    /// global lookup could read another module's operator in its place
+    UnseenUndefined { name: String },
     /// One occurrence the binding pass met twice, in places that give it different meanings
     Conflicting { name: String },
 }
@@ -135,6 +143,10 @@ impl std::fmt::Display for ReferenceError {
             Self::UnboundOverride { name } => write!(
                 f,
                 "a reference to {name}, which the cfg overrides, that the loader did not bind to its declaration"
+            ),
+            Self::UnseenUndefined { name } => write!(
+                f,
+                "a reference to {name}, a constant no cfg value reaches, that the loader did not bind to its declaration"
             ),
             Self::Conflicting { name } => write!(
                 f,
@@ -152,6 +164,9 @@ pub struct References {
     /// The names, by their unqualified spelling, the cfg binds, so that every occurrence must
     /// be one the binding pass saw
     required: HashSet<String>,
+    /// The names, by their unqualified spelling, that some module declares a constant no cfg
+    /// value reaches, so that every occurrence must be one the binding pass saw
+    undefined: HashSet<String>,
     /// The root module's state variables, which an occurrence the binding pass did not settle
     /// reads before any definition
     vars: HashMap<String, VarId>,
@@ -189,6 +204,28 @@ impl References {
         self.required.contains(unqualified(name))
     }
 
+    /// Require every occurrence of `name`, which some module declares a constant no cfg value
+    /// reaches, to be one the binding pass saw
+    pub fn require_seen(&mut self, name: &str) {
+        self.undefined.insert(unqualified(name).to_owned());
+    }
+
+    /// Whether some module leaves this terminal name undefined
+    pub fn requires_seen(&self, name: &str) -> bool {
+        self.undefined.contains(unqualified(name))
+    }
+
+    /// Record that the occurrence `name` reads a constant no cfg value reaches
+    pub fn leave_undefined(&mut self, name: &Name) -> Result<(), ReferenceError> {
+        self.record(name, Reference::Undefined)
+    }
+
+    /// Record that the occurrence `name`, of a spelling another module leaves undefined, reads
+    /// its declaration as written
+    pub fn read_as_written(&mut self, name: &Name) -> Result<(), ReferenceError> {
+        self.record(name, Reference::Written)
+    }
+
     /// Bind the occurrence `name`
     pub fn bind(&mut self, name: &Name, bound: SiteBinding) -> Result<(), ReferenceError> {
         self.record(name, Reference::Bound(bound))
@@ -224,10 +261,12 @@ impl References {
     }
 
     fn find(&self, name: &str, site: Option<SiteId>) -> Result<Occurrence, ReferenceError> {
-        let local_only = match site.and_then(|s| self.sites.get(&s)) {
+        let (local_only, seen) = match site.and_then(|s| self.sites.get(&s)) {
             Some(Reference::Bound(b)) => return Ok(Occurrence::Bound(*b)),
-            Some(Reference::LocalOnly(why)) => Some(why),
-            None => None,
+            Some(Reference::Undefined) => return Ok(Occurrence::Undefined),
+            Some(Reference::LocalOnly(why)) => (Some(why), true),
+            Some(Reference::Written) => (None, true),
+            None => (None, false),
         };
         if let Some(&i) = self.vars.get(name) {
             return Ok(Occurrence::Variable(i));
@@ -237,6 +276,11 @@ impl References {
         }
         if self.requires_bound(name) {
             return Err(ReferenceError::UnboundOverride {
+                name: name.to_owned(),
+            });
+        }
+        if !seen && self.requires_seen(name) {
+            return Err(ReferenceError::UnseenUndefined {
                 name: name.to_owned(),
             });
         }
@@ -278,6 +322,20 @@ pub struct Globals<'a> {
     pub names: &'a NameTable,
     /// The variables the instances' ENABLEDs prime apart, and where
     pub fresh: &'a FreshScopes,
+    /// The operator parameter each application names, recorded as the resolver meets it
+    pub applied: &'a AppliedParameters,
+}
+
+/// The name of the operator parameter each `f(...)` applies, by the application's id, as TLC
+/// names an undefined operator by the parameter that holds it where it is applied
+#[derive(Debug, Default)]
+pub struct AppliedParameters(RefCell<HashMap<ExprId, Arc<str>>>);
+
+impl AppliedParameters {
+    /// The names recorded so far, for the resolved program to keep
+    pub fn into_names(self) -> HashMap<ExprId, Arc<str>> {
+        self.0.into_inner()
+    }
 }
 
 /// The variables an ENABLED stated in an instantiated module's definition primes as its own:
@@ -419,6 +477,15 @@ pub struct Resolver<'a> {
 
 fn mk(kind: ExprKind) -> Expr {
     Expr::new(kind)
+}
+
+/// TLC's error for reading `name`, a constant no cfg value reaches, or what an INSTANCE
+/// substitutes with one, which TLC names by the constant the instance's module declares
+fn undefined(name: &str) -> Expr {
+    let name = name.rsplit_once("!__sub_").map_or(name, |(_, x)| x);
+    mk(ExprKind::EvalError(Arc::from(format!(
+        "In evaluation, the identifier {name} is either undefined or not an operator."
+    ))))
 }
 
 fn unsupported(why: impl Into<String>) -> Expr {
@@ -717,7 +784,7 @@ impl<'a> Resolver<'a> {
                 self.hit_replace.set(self.hit_replace.get() || b.rebound);
                 Ok(Some(b.target))
             }
-            Occurrence::Variable(_) => Ok(None),
+            Occurrence::Variable(_) | Occurrence::Undefined => Ok(None),
             Occurrence::Global => self.global(name),
         }
     }
@@ -775,6 +842,7 @@ impl<'a> Resolver<'a> {
         }
         let found = match read(self.g.references) {
             Ok(Occurrence::Variable(i)) => return mk(ExprKind::Var(i)),
+            Ok(Occurrence::Undefined) => return undefined(name),
             Ok(found) => found,
             Err(why) => return self.refuse(why),
         };
@@ -826,9 +894,23 @@ impl<'a> Resolver<'a> {
             return self.expr(a);
         }
         match a {
+            // a parameterized instance passes its own operator `n` as `LAMBDA a : n(x, a)`
+            Ast::Lambda(ps, body)
+                if let Ast::Apply(n, _) = &**body
+                    && ps.iter().all(|p| {
+                        p.strip_prefix(n.as_str())
+                            .is_some_and(|p| p.starts_with("!/"))
+                    })
+                    && self.g.references.occurrence(n) == Ok(Occurrence::Undefined) =>
+            {
+                undefined(n)
+            }
             Ast::Lambda(ps, body) => self.lambda(ps, body),
             Ast::Ident(n) => {
                 if let Some((slot, e)) = self.lookup(n) {
+                    if self.passes_undefined(n, &e) {
+                        return undefined(n);
+                    }
                     return match e {
                         Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal) => {
                             mk(ExprKind::Unsupported(refusal))
@@ -849,6 +931,8 @@ impl<'a> Resolver<'a> {
                         .collect()
                 };
                 let found = match self.found(n) {
+                    // an undefined operator fails where a callee applies it, not here
+                    Ok(Occurrence::Undefined) => return undefined(n),
                     Ok(found) => found,
                     Err(refused) => return refused,
                 };
@@ -983,8 +1067,18 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Whether the occurrence `name`, which finds the local `e`, only passes on a constant no
+    /// cfg value reaches, as a LET INSTANCE's substitution does
+    fn passes_undefined(&self, name: &Name, e: &Entry) -> bool {
+        matches!(e, Entry::LetDef(_))
+            && self.g.references.occurrence(name) == Ok(Occurrence::Undefined)
+    }
+
     fn apply(&mut self, name: &Name, args: &[Ast]) -> Expr {
         if let Some((slot, e)) = self.lookup(name) {
+            if self.passes_undefined(name, &e) {
+                return undefined(name);
+            }
             match e {
                 Entry::LetNative {
                     bi,
@@ -1007,11 +1101,20 @@ impl<'a> Resolver<'a> {
                 }
                 _ => {
                     let args = args.iter().map(|a| self.arg_guess(a)).collect();
-                    return mk(ExprKind::CallLocal(slot, args));
+                    let applied = mk(ExprKind::CallLocal(slot, args));
+                    if matches!(e, Entry::OpParam) {
+                        self.g
+                            .applied
+                            .0
+                            .borrow_mut()
+                            .insert(applied.id(), Arc::from(name.as_str()));
+                    }
+                    return applied;
                 }
             }
         }
         let found = match self.found(name) {
+            Ok(Occurrence::Undefined) => return undefined(name),
             Ok(found) => found,
             Err(refused) => return refused,
         };
@@ -1089,6 +1192,7 @@ impl<'a> Resolver<'a> {
             Ast::Lambda(ps, body) => self.lambda(ps, body),
             Ast::Ident(n) => {
                 match self.lookup(n) {
+                    Some((_, e)) if self.passes_undefined(n, &e) => return undefined(n),
                     Some((slot, Entry::OpParam)) => return mk(ExprKind::Local(slot)),
                     Some((slot, Entry::LetDef(ar))) if !ar.is_empty() => {
                         return mk(ExprKind::Local(slot));
@@ -1695,8 +1799,8 @@ mod tests {
     use warpspec_syntax::lower::{Ast, Def, Name, children, parse_module};
 
     use super::{
-        DefScope, FreshScopes, Globals, Occurrence, ReferenceError, References, Resolver,
-        SiteBinding, Target,
+        AppliedParameters, DefScope, FreshScopes, Globals, Occurrence, ReferenceError, References,
+        Resolver, SiteBinding, Target,
     };
     use crate::binding::Meaning;
     use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
@@ -1793,6 +1897,7 @@ mod tests {
         interner: Interner,
         names: NameTable,
         fresh: FreshScopes,
+        applied: AppliedParameters,
     }
 
     impl Namespace {
@@ -1810,6 +1915,7 @@ mod tests {
                 interner: &self.interner,
                 names: &self.names,
                 fresh: &self.fresh,
+                applied: &self.applied,
             }
         }
     }
@@ -2078,6 +2184,31 @@ Uses == Written + N
             assert_eq!(refs.occurrence(&named), unbound("I!!!"));
             assert_eq!(refs.occurrence(&other), Ok(Occurrence::Global));
         }
+    }
+
+    /// A constant one module leaves undefined is no other module's: its own occurrence reads as
+    /// undefined, another module's recorded one as written, and one no pass saw refuses
+    #[test]
+    fn an_undefined_constant_belongs_to_the_occurrences_that_read_it() {
+        let [own, other, unseen] = std::array::from_fn(|_| Name::new("Cardinality"));
+        let mut refs = References::default();
+        refs.require_seen("Cardinality");
+        refs.leave_undefined(&own).expect("one record");
+        refs.read_as_written(&other).expect("one record");
+        assert_eq!(refs.occurrence(&own), Ok(Occurrence::Undefined));
+        assert_eq!(refs.occurrence(&other), Ok(Occurrence::Global));
+        assert_eq!(
+            refs.occurrence(&unseen),
+            Err(ReferenceError::UnseenUndefined {
+                name: "Cardinality".to_owned(),
+            })
+        );
+        assert_eq!(
+            refs.read_as_written(&own),
+            Err(ReferenceError::Conflicting {
+                name: "Cardinality".to_owned(),
+            })
+        );
     }
 
     /// A clone of a lowered tree keeps its occurrences: every name in the copy reads what the

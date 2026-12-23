@@ -370,6 +370,8 @@ impl<'p> Machine<'p> {
                                 }
                                 Arg::Op(Closure::Lambda(..)) => "LAMBDA".into(),
                                 Arg::Op(Closure::Let(d, _)) => src.display(&d.name),
+                                // only a -postCondition module passes one, and it has no actions
+                                Arg::Op(Closure::Undefined) => "with no definition".into(),
                             };
                             format!("<Operator {name}>")
                         })

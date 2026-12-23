@@ -6278,13 +6278,14 @@ impl<'m, 'p> Search<'m, 'p> {
         let f = self.finalizing.as_ref()?;
         let done = f.done.take()?;
         f.interrupted.set(None);
-        let mut first = done.finalized.transcript;
-        let repeated = first.split_repeat();
-        Some(crate::ContinueDisplay {
-            before: done.before,
-            first,
-            repeated,
-        })
+        let (display, stopped) = done.finalized.continued(self.m, done.before);
+        // the checks of the failure the search stops at end the run
+        *f.done.borrow_mut() = stopped.map(|finalized| CompletedDisplay {
+            before: display.before,
+            finalized,
+            labels: BTreeMap::new(),
+        });
+        Some(display)
     }
 
     fn initial_result(&mut self, result: (Verdict, Option<Trace>)) -> R<(Verdict, Option<Trace>)> {
@@ -7817,12 +7818,32 @@ impl<'m, 'p> Search<'m, 'p> {
         partial: Option<(&[Option<Value>], &Label)>,
         end: CheckEnd,
     ) -> R<RecoveredTrace> {
-        if let Some(a) = &self.replay {
-            require(
-                a.verified.get()
-                    || (a.continued.is_some() && matches!(failure, TraceFailure::Invariant(_))),
-            )?;
+        let verified = self.replay.as_deref().is_none_or(|a| a.verified.get());
+        if verified {
+            return self.recover_verified(path, failure, partial, end);
         }
+        let goes_on = matches!(failure, TraceFailure::Invariant(_))
+            && self
+                .replay
+                .as_deref()
+                .is_some_and(|a| a.continued.is_some());
+        require(goes_on)?;
+        // the ALIAS prints with a continued violation's trace, before the rest of the claim is
+        // checked. A claim that fails later drops the report with the prints
+        let was = self.m.effects.replace(Effects::Run);
+        let recovered = self.recover_verified(path, failure, partial, end);
+        self.m.effects.set(was);
+        recovered
+    }
+
+    /// [`Self::recover_path`] once the effects its steps make may run
+    fn recover_verified(
+        &self,
+        path: &[Step],
+        failure: TraceFailure,
+        partial: Option<(&[Option<Value>], &Label)>,
+        end: CheckEnd,
+    ) -> R<RecoveredTrace> {
         let finalizing = self
             .finalizing
             .as_ref()
@@ -7845,8 +7866,11 @@ impl<'m, 'p> Search<'m, 'p> {
         } else {
             CheckMode::Bfs
         };
-        let follow =
-            fin.is_some_and(Finalizers::has_checks) && finalization::finalizers_follow(mode, end);
+        // -continue goes on from a false invariant and runs the finalizers only where it stops
+        let stops = mode != CheckMode::Continue || !matches!(failure, TraceFailure::Invariant(_));
+        let follow = stops
+            && fin.is_some_and(Finalizers::has_checks)
+            && finalization::finalizers_follow(mode, end);
         let states: Vec<List<Value>> = path.iter().map(|step| step.0.clone()).collect();
         let actions: Vec<Option<Label>> = path.iter().skip(1).map(|step| step.1.clone()).collect();
         let steps = TraceSteps {

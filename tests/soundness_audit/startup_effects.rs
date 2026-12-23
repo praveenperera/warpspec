@@ -124,8 +124,7 @@ fn a_postcondition_reads_what_an_assume_wrote() {
 }
 
 /// `--build-only` builds the model without the constants' prints and writes, so building and
-/// then checking writes the row once, as one TLC run does; constants that need a process's
-/// output to generate still run it, as the build needs it
+/// then checking writes the row once, as one TLC run does
 #[test]
 fn build_only_makes_no_writes_the_check_makes() {
     let tla = "---- MODULE G1 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nC == PrintT(\"const\") /\\ CSVWrite(\"%1$s\", <<\"c\">>, \"G1.csv\")\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n";
@@ -148,6 +147,37 @@ fn build_only_makes_no_writes_the_check_makes() {
         assert_eq!(code, Some(0), "{b}: {v}");
         assert_eq!(v["prints"], serde_json::json!(["\"const\""]), "{b}: {v}");
         assert_eq!(rows(dir.path(), "G1.csv"), 1, "{b}");
+    }
+}
+
+/// A build makes none of startup's writes, so what a later read finds stands for no check: the
+/// build stops with no answer where the ASSUME would fail on the row it did not write, and a
+/// read of a file nothing wrote still builds
+#[test]
+fn build_only_stops_at_a_read_of_a_write_it_did_not_make() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for (assume, want) in [
+        (
+            "CSVWrite(\"%1$s\", <<\"row\">>, \"BR1.csv\") /\\ CSVRecords(\"BR1.csv\") = 1",
+            1,
+        ),
+        ("CSVRecords(\"BR1.csv\") = 0", 0),
+    ] {
+        let tla = format!(
+            "---- MODULE BR1 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nASSUME {assume}\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n"
+        );
+        for b in BACKENDS {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), "BR1", &tla, cfg);
+            std::fs::write(dir.path().join("BR1.csv"), "").unwrap();
+            let (code, v) = check_in(dir.path(), "BR1", b, &["--build-only"]);
+            assert_eq!(code, Some(want), "{b} {assume}: {v}");
+            let result = if want == 0 { "built" } else { "stopped" };
+            assert_eq!(v["result"], result, "{b} {assume}: {v}");
+            assert_eq!(rows(dir.path(), "BR1.csv"), 0, "{b}");
+            let (code, v) = check_in(dir.path(), "BR1", b, &[]);
+            assert_eq!(code, Some(0), "{b} {assume}: {v}");
+        }
     }
 }
 

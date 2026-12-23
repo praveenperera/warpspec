@@ -281,11 +281,11 @@ fn every_kind_of_report_matches_the_schema() {
             "--dump-dot",
             dot.to_str().unwrap(),
         ],
-        1,
-        "stopped",
+        0,
+        "ok",
     );
-    assert_closed_stop(&diagnosed, 0);
-    assert_eq!(diagnosed["error"]["reason"], "unsupported");
+    assert_eq!(diagnosed["cpu_backend"], "interp");
+    assert!(diagnosed["coverage"].is_array(), "{diagnosed}");
 
     let dfid = check(
         &v,
@@ -506,11 +506,11 @@ fn every_kind_of_report_matches_the_schema() {
             &format!("{tlc}/InvalidInvariant.cfg"),
             "--cpu",
         ],
-        1,
-        "stopped",
+        76,
+        "error",
     );
-    assert_closed_stop(&level, 0);
-    assert_eq!(level["error"]["reason"], "unsupported");
+    assert_eq!(level["error"]["kind"], "invariant_level");
+    assert_eq!(level["error"]["invariant"], "Primed");
     let tautology = check(
         &v,
         &[
@@ -536,9 +536,21 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(temporal["error"]["kind"], "temporal_evaluation");
     assert_eq!(temporal["error"]["property"], "Failing");
 
-    let built = check(&v, &[live, "--cpu", "--build-only"], 1, "stopped");
-    assert_closed_stop(&built, 0);
-    assert_eq!(built["error"]["reason"], "unsupported");
+    let safe = "tests/specs/WidenCount.tla";
+    let built = check(&v, &[safe, "--cpu", "--build-only"], 0, "built");
+    assert_eq!(built["cpu_backend"], "jit");
+    assert!(built["cache"]["key"].is_string(), "{built}");
+    for key in ["stats", "trace", "violation", "error"] {
+        assert!(built[key].is_null(), "{key}: {built}");
+    }
+    let unbuilt = check(
+        &v,
+        &[safe, "--cpu-backend", "interp", "--build-only"],
+        1,
+        "stopped",
+    );
+    assert_closed_stop(&unbuilt, 0);
+    assert_eq!(unbuilt["error"]["reason"], "unsupported");
 
     let widened = check(&v, &["tests/specs/WidenCount.tla", "--cpu"], 0, "ok");
     assert_eq!(harness::counts(&widened), (101, 101, 101));
@@ -729,10 +741,10 @@ Post == PrintT(<<"POST", Pick>>)
     }
 }
 
-/// A continued search stops on a deadlock after a Next error. A named postcondition
-/// prevents this search from starting, independent of trace display limits
+/// A continued search stops on a deadlock after a Next error. The postcondition TLC runs there
+/// is part of the report, whatever hides the trace
 #[test]
-fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
+fn a_continued_stop_and_its_postcondition_match_the_schema() {
     let v = validator();
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Raise.tla");
@@ -740,7 +752,7 @@ fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
     std::fs::write(
         &spec,
         r#"---- MODULE Raise ----
-EXTENDS Naturals, TLC, FiniteSets, TLCExt
+EXTENDS Naturals, TLC
 ASSUME PrintT("startup")
 VARIABLE x
 Init == x = 0
@@ -748,7 +760,8 @@ Next == \/ x = 0 /\ x' \in {1, 10}
         \/ x = 1 /\ x' = 1 \div (x - 1)
         \/ x = 10 /\ x' = 11
 Early == x # 10
-Post == Cardinality(CounterExample.state) = 2
+Shown == [double |-> 2 * x]
+Post == PrintT(<<"POST", TLCGet("distinct")>>)
 ====
 "#,
     )
@@ -797,7 +810,7 @@ Post == Cardinality(CounterExample.state) = 2
 
     std::fs::write(
         &cfg,
-        "INIT Init NEXT Next INVARIANT Early POSTCONDITION Post",
+        "INIT Init NEXT Next INVARIANT Early ALIAS Shown POSTCONDITION Post",
     )
     .unwrap();
     for backend in ["interp", "jit"] {
@@ -807,12 +820,28 @@ Post == Cardinality(CounterExample.state) = 2
             &["--no-trace", "--trace-limit", "1"],
         ] {
             let args = [&base[..], &[backend], extra].concat();
-            let report = check_tier0(&v, &args, &[], 1, "stopped");
-            assert_closed_stop(&report, 0);
-            assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
-            assert!(report["compiled_bfs"].is_null());
-            assert!(report.get("invariants_before_stop").is_none());
-            assert!(report.get("error_before_stop").is_none());
+            let report = check_tier0(&v, &args, &[], 11, "deadlock");
+            assert_eq!(
+                report["postcondition"]["printed"],
+                serde_json::json!([r#"<<"POST", 3>>"#]),
+                "{report:#}"
+            );
+            assert_eq!(
+                report["postcondition"]["checked"][0]["outcome"], "true",
+                "{report:#}"
+            );
+            assert_eq!(
+                report["prints"],
+                serde_json::json!(["\"startup\"", r#"<<"POST", 3>>"#]),
+                "{report:#}"
+            );
+            let rows = report["trace"].as_array();
+            let doubles = rows.map(|t| t.iter().map(|s| &s["vars"]["double"]).collect::<Vec<_>>());
+            if extra.is_empty() {
+                assert_eq!(doubles, Some(vec![&0.into(), &2.into()]), "{report:#}");
+            } else {
+                assert_eq!(doubles, None, "{report:#}");
+            }
         }
     }
 }

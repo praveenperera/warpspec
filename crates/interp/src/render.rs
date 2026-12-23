@@ -1,10 +1,11 @@
 //! A trace row keeps TLC's text and the corresponding JSON from the same concrete values
 
-use serde_json::{Map, Value as Json};
+use serde_json::{Map, Value as Json, json};
 use warpspec_tlc_value::formats::java_format;
 
+use crate::check::Trace;
 use crate::error::{Fault, R};
-use crate::finalize::{DisplayKind, DisplayRow};
+use crate::finalize::{AliasedTrace, DisplayKind, DisplayRow};
 use crate::load::Program;
 use crate::value::{Atom, Value};
 
@@ -17,6 +18,31 @@ pub struct ShownState {
     pub vars: Json,
     /// Each variable's TLA+ text
     pub tla: Json,
+}
+
+impl ShownState {
+    /// A state TLC prints as `text` alone, with no value of its own for each variable
+    pub(crate) fn text(text: String) -> Self {
+        ShownState {
+            text,
+            vars: Json::Object(Map::new()),
+            tla: Json::Object(Map::new()),
+        }
+    }
+
+    /// Whether `text` lists the fields as TLC lays them out by default, so that a report can
+    /// print the state from [`Self::tla`]
+    pub(crate) fn listed(&self) -> bool {
+        let Some(fields) = self.tla.as_object() else {
+            return false;
+        };
+        let and = if fields.len() > 1 { "/\\ " } else { "" };
+        let lines: Vec<String> = fields
+            .iter()
+            .map(|(k, v)| format!("{and}{k} = {}", v.as_str().unwrap_or_default()))
+            .collect();
+        lines.join("\n") == self.text.trim_end_matches('\n')
+    }
 }
 
 /// The number of values is independent of how many of them Next assigned
@@ -38,6 +64,56 @@ pub(crate) fn show_state<'v>(
     check_width(prog, s.len())?;
     let shown = render(prog, prog.hir.vars.iter().map(String::as_str).zip(s), None)?;
     Ok((shown.text, shown.vars, shown.tla))
+}
+
+impl Trace {
+    /// Shows the states by the rows the cfg's ALIAS gave them, keeping their variables under
+    /// `unaliased`. Changes nothing where the rows are not the states'
+    pub(crate) fn show(&mut self, alias: &AliasedTrace) {
+        let Some(steps) = self.json["trace"].as_array_mut() else {
+            return;
+        };
+        if steps.len() != alias.rows.len() {
+            return;
+        }
+        // an initial state's error shows the state in its header, with no number
+        let first = [
+            ("State 1: <", false),
+            (" by the initial state:\n", true),
+            ("While working on the initial state:\n", true),
+        ]
+        .into_iter()
+        .filter_map(|(start, whole)| Some((self.text.find(start)?, start, whole)))
+        .min_by_key(|(at, ..)| *at);
+        let mut text = String::new();
+        for (i, (step, row)) in steps.iter_mut().zip(&alias.rows).enumerate() {
+            match first {
+                Some((at, start, true)) if i == 0 => text.push_str(&self.text[..at + start.len()]),
+                Some((at, _, false)) if i == 0 => text.push_str(&self.text[..at]),
+                _ => {}
+            }
+            if i > 0 || matches!(first, Some((_, _, false))) {
+                let action = step["action"].as_str().unwrap_or_default();
+                text.push_str(&format!("State {}: <{action}>\n", i + 1));
+            }
+            text.push_str(row.shown.text.trim_end_matches('\n'));
+            text.push_str("\n\n");
+            let raw = json!({
+                "vars": std::mem::replace(&mut step["vars"], row.shown.vars.clone()),
+                "tla": std::mem::replace(&mut step["tla"], row.shown.tla.clone()),
+            });
+            step["unaliased"] = raw;
+        }
+        self.text = text.trim_end().to_string();
+    }
+
+    /// Whether the states are shown by `alias`'s rows
+    pub(crate) fn shows(&self, alias: &AliasedTrace) -> bool {
+        self.json["trace"].as_array().is_some_and(|steps| {
+            steps.len() == alias.rows.len()
+                && (steps.iter().zip(&alias.rows)).all(|(s, r)| s["tla"] == r.shown.tla)
+        })
+    }
 }
 
 /// A record in TLC field order, with the optional format applied only to the printed fields

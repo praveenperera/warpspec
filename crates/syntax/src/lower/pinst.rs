@@ -98,6 +98,12 @@ fn param_name(inst: &Instance, p: &str, taken: &HashSet<&str>) -> String {
     name
 }
 
+/// How many arguments `d` takes as its module wrote it, without those a parameterized
+/// instance passes it first ([`param_name`])
+pub fn written_arity(d: &Def) -> usize {
+    d.params.iter().filter(|p| !p.contains("!/")).count()
+}
+
 /// `P(v) == INSTANCE M` for a variable `v` of M substitutes `v` by the parameter, as TLA+'s
 /// implicit substitution does: the parameter is renamed to `v!`, which no TLA+ source can
 /// write, in the parameter list and in the WITH expressions, and `v <- v!` joins the substitutions, so `v`

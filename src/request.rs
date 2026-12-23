@@ -689,7 +689,7 @@ impl Check {
             Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(&err)?;
         let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(&err)?;
         if self.no_trace {
-            dumps.traces.clear();
+            dumps.drop_traces();
         }
         let g = self.generator;
         Ok(Request {
@@ -1011,7 +1011,7 @@ mod tests {
         let auto_threads = request(&["--threads", "auto"]);
         assert!(auto_threads.options.workers >= 1);
         let trace_tla = request(&["--dump-trace-tla", "Trace_1.tla"]);
-        assert_eq!(trace_tla.dumps.traces[0].path, "Trace_1.tla");
+        assert_eq!(trace_tla.dumps.traces().next().unwrap().path, "Trace_1.tla");
         for bad in [
             &["--dump-trace-tla", "123.tla"][..],
             &["--simulate", "--generate"],

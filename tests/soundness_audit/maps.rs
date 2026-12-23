@@ -801,19 +801,23 @@ Next == UNCHANGED x"
 
 /// Staging never mutates an insertion-order function whose normalization is observable: compiled
 /// backends refuse cleanly and cold auto falls back to the interpreter, while canonical small
-/// merges, mixed-form empty keys, and SelectSeq runtime classes match TLC on all six CPU modes
+/// merges match TLC on all six CPU modes. No mode answers where TLC's record fails on an empty
+/// function over an interval, whose canonical form is also that of `<<>>`
 #[test]
 fn insertion_order_immutability_and_runtime_class_parity() {
     enum Expected {
         Pass((u64, u64, u64)),
-        Error(&'static str),
+        /// Every backend stops with no answer: a compiled one cannot tell the values' Java
+        /// classes apart, and the interpreter does not know TLC's count of the initial states
+        /// after an error on a value whose source it does not track
+        Unanswered,
         CompiledRefuses {
             tlc_code: i32,
             counts: Option<(u64, u64, u64)>,
             error_kind: Option<&'static str>,
         },
     }
-    use Expected::{CompiledRefuses, Error, Pass};
+    use Expected::{CompiledRefuses, Pass, Unanswered};
     let refuse_pass = |counts: (u64, u64, u64)| CompiledRefuses {
         tlc_code: 0,
         counts: Some(counts),
@@ -865,7 +869,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            Error("evaluation"),
+            Unanswered,
         ),
         // SelectSeq and operator call memoization must distinguish structurally equal values
         // with different TLC runtime classes ([i \in {1} |-> 0] vs <<0>>)
@@ -884,7 +888,7 @@ Inv == SelectSeq(<< [i \in {1} |-> 0], <<0>> >>, Check)
 "
             .to_string(),
             cfg_const_inv,
-            Error("evaluation"),
+            Unanswered,
         ),
         // runtime-image out-of-order merge compared for equality must refuse rather than skip norm
         (
@@ -940,7 +944,7 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"IF x = 1 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE DOMAIN f /= {}",
             ),
             cfg_inv,
-            refuse_err("evaluation"),
+            Unanswered,
         ),
         (
             "BothArmsNormalize",
@@ -990,7 +994,7 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(\A y \in 1..x : DOMAIN f /= {}) /\ f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            refuse_err("evaluation"),
+            Unanswered,
         ),
         (
             "NextBranchNorm",
@@ -1186,7 +1190,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_err("evaluation"),
+            Unanswered,
         ),
         (
             "UncondNormAfterCondNorm",
@@ -1221,6 +1225,79 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
             cfg_inv,
             refuse_pass((4, 8, 1)),
         ),
+        (
+            "MixedEmptyMapKeyOneInit",
+            r"---- MODULE MixedEmptyMapKeyOneInit ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+       IN f[[i \in 1..0 |-> x]] = 2
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "MixedTupleMapKey",
+            r"---- MODULE MixedTupleMapKey ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
+           k == IF x = 0 THEN SubSeq(<<x>>, 2, 1) ELSE <<>>
+       IN f[k] = 2
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_pass((2, 4, 1)),
+        ),
+        (
+            "RecordAgainstEmptyInterval",
+            r"---- MODULE RecordAgainstEmptyInterval ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == [a |-> 1] # [i \in 1..0 |-> 0]
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "EmptyIntervalInMixedSet",
+            r"---- MODULE EmptyIntervalInMixedSet ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET s == {[a |-> 1], <<>>} IN [i \in 1..0 |-> x] \in s
+====
+"
+            .to_string(),
+            cfg_inv,
+            refuse_err("evaluation"),
+        ),
+        (
+            "EmptyIntervalAgainstTuple",
+            r"---- MODULE EmptyIntervalAgainstTuple ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Inv == <<1>> # [i \in 1..0 |-> 0] /\ <<>> = [i \in 1..0 |-> 0]
+====
+"
+            .to_string(),
+            cfg_inv,
+            Pass((2, 4, 1)),
+        ),
     ];
     for (name, tla, cfg, expected) in cases {
         let (spec, cfg_path) = write_spec(dir.path(), name, &tla, cfg);
@@ -1254,10 +1331,11 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
                     assert_eq!(counts(&v), want, "{}", ctx());
                     assert!(v["trace"].is_null(), "{}", ctx());
                 }
-                Error(kind) => {
-                    assert_eq!(out.status.code(), Some(75), "{}", ctx());
-                    assert_eq!(v["result"], "error", "{}", ctx());
-                    assert_eq!(v["error"]["kind"], kind, "{}", ctx());
+                Unanswered => {
+                    assert_eq!(out.status.code(), Some(1), "{}", ctx());
+                    assert_eq!(v["result"], "stopped", "{}", ctx());
+                    assert_eq!(v["error"]["reason"], "unsupported", "{}", ctx());
+                    assert!(v["trace"].is_null() && v["stats"].is_null(), "{}", ctx());
                 }
                 CompiledRefuses {
                     tlc_code,
@@ -1267,7 +1345,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
                     if matches!(backend, "jit" | "rustc") {
                         assert_eq!(out.status.code(), Some(1), "{}", ctx());
                         assert_eq!(v["result"], "stopped", "{}", ctx());
-                        assert_eq!(v["error"]["kind"], "generation", "{}", ctx());
+                        assert_eq!(v["error"]["reason"], "unsupported", "{}", ctx());
                         assert!(v["trace"].is_null() && v["stats"].is_null(), "{}", ctx());
                     } else {
                         assert_eq!(out.status.code(), Some(tlc_code), "{}", ctx());

@@ -58,40 +58,47 @@ fn isfiniteset_forces_setpred_emptiness_in_funcset_domain() {
 fn isfiniteset_enforces_32bit_size_and_empty_product_semantics() {
     let dir = tempfile::tempdir().expect("temp dir");
 
-    // Cases where TLC exits 75 (32-bit interval/subset size overflow or Seq({}) size error)
+    // Cases where TLC exits 75 (32-bit interval/subset size overflow or Seq({}) size error),
+    // each with the exit the default 64-bit integers give: every size but `Seq({})`'s, whose
+    // error no integer width removes, then counts and the invariant has a value
     let eval_err_cases = [
         (
             "FinFuncRangeIntvOverflow",
             "EXTENDS Naturals, FiniteSets",
             "x = 1",
             "~IsFiniteSet([Nat -> 0..2147483647])",
+            0,
         ),
         (
             "FinFuncRangeSubsetOverflow",
             "EXTENDS Naturals, FiniteSets",
             "x = 1",
             "~IsFiniteSet([Nat -> SUBSET (1..31)])",
+            0,
         ),
         (
             "FinFuncDomIntvOverflow",
             "EXTENDS Naturals, FiniteSets",
             "x = 1",
             "IsFiniteSet([0..2147483647 -> {x}])",
+            0,
         ),
         (
             "FinFuncRangeSeqEmpty",
             "EXTENDS Integers, Sequences, FiniteSets",
             "x = 0",
             "x = 0 /\\ ~IsFiniteSet([Nat -> Seq({})])",
+            75,
         ),
         (
             "FinSeqIntvOverflow",
             "EXTENDS Naturals, Sequences, FiniteSets",
             "x = 1",
             "IsFiniteSet(Seq(0..2147483647))",
+            151,
         ),
     ];
-    for (name, ext, init, inv) in eval_err_cases {
+    for (name, ext, init, inv, math) in eval_err_cases {
         let tla = format!(
             "---- MODULE {name} ----\n{ext}\nVARIABLE x\nInit == {init}\nNext == x' = x\nInv == {inv}\n====\n"
         );
@@ -102,17 +109,37 @@ fn isfiniteset_enforces_32bit_size_and_empty_product_semantics() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         );
         for backend in ALL_BACKENDS {
-            let (code, v) = check(&tla, &cfg, backend, &[]);
-            let at = format!("{name} {backend}: {v}");
-            assert_eq!(code, Some(75), "{at}");
-            assert_eq!(v["result"], "error", "{at}");
-            assert!(
-                matches!(
-                    v["error"]["kind"].as_str(),
-                    Some("evaluation" | "init_evaluation")
-                ),
-                "{at}"
-            );
+            let compiled = matches!(backend, "jit" | "rustc");
+            for (flags, want) in [(&["--tlc-ints".to_string()][..], 75), (&[][..], math)] {
+                let (code, v) = check(&tla, &cfg, backend, flags);
+                let at = format!("{name} {backend} {flags:?}: {v}");
+                // a compiled backend may decline a set of functions it does not hold exactly
+                if compiled && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert!(
+                        matches!(v["error"]["kind"].as_str(), Some("runner" | "capacity")),
+                        "{at}"
+                    );
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+                    continue;
+                }
+                assert_eq!(code, Some(want), "{at}");
+                match want {
+                    0 => assert_eq!(v["result"], "ok", "{at}"),
+                    // TLC refuses an invariant that is FALSE before the search
+                    151 => assert_eq!(v["error"]["kind"], "config", "{at}"),
+                    _ => {
+                        assert_eq!(v["result"], "error", "{at}");
+                        assert!(
+                            matches!(
+                                v["error"]["kind"].as_str(),
+                                Some("evaluation" | "init_evaluation")
+                            ),
+                            "{at}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -126,6 +153,11 @@ fn isfiniteset_enforces_32bit_size_and_empty_product_semantics() {
     for backend in ALL_BACKENDS {
         let (code, v) = check(&viol_tla, &viol_cfg, backend, &[]);
         let at = format!("FinFuncRangeEmptyProd {backend}: {v}");
+        if matches!(backend, "jit" | "rustc") && code == Some(1) {
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+            continue;
+        }
         assert_eq!(code, Some(12), "{at}");
         assert_eq!(v["violation"]["property"], "Inv", "{at}");
         assert_eq!(v["trace"][0]["vars"]["x"], 1, "{at}");

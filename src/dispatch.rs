@@ -30,6 +30,7 @@ use warpspec_interp::{
     ReadyRun, RunConfig, StartupOutcome, Stats, Stop,
 };
 
+mod build;
 mod effects;
 mod gpu_report;
 mod simulate;
@@ -130,7 +131,7 @@ impl Plan {
     fn probed(&self, r: &Request) -> bool {
         matches!(r.mode, Mode::Bfs)
             && self.graph.is_none()
-            && r.options.trace_dumps.is_empty()
+            && r.dumps.traces().next().is_none()
             && !self.storage.checkpoint.active()
             && self.interpreter(None).is_ok()
     }
@@ -165,11 +166,10 @@ fn preflight(r: &Request) -> Result<Plan, Refusal> {
         checkpoint_interval,
         recover,
         trace_limit,
-        build_only,
+        build_only: _,
         gpu_report: _,
     } = &r.features;
     for (requested, flag) in [
-        (*build_only, "--build-only"),
         (*install_nvrtc, "--install-nvrtc"),
         (gpu_device.is_some(), "--gpu-device"),
         (
@@ -296,6 +296,12 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     if r.features.gpu_report {
         return gpu_report::run(r, &plan, output);
     }
+    if r.features.build_only {
+        return match crate::cache::Store::for_check(&r, &pinned) {
+            Ok(store) => build::run(r, &plan, store.as_ref(), output),
+            Err(e) => output.stop(Stop::Fault(e.to_string())),
+        };
+    }
     // nothing shares the printer before its search starts
     if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
         match tlc.create_user_files() {
@@ -307,7 +313,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     }
     let dumps = std::mem::take(&mut r.dumps);
     r.options.coverage = dumps.coverage;
-    r.options.trace_dumps = dumps.traces;
+    r.options.command_checks = dumps.command;
     output.diff_trace = dumps.diff_trace;
     if let Some(dump) = dumps.state {
         match report::Staged::new(dump) {
