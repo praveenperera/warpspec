@@ -4,10 +4,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::support::{
-    BACKENDS, Verdict, assert_verdict_past, check, check_all_modes, check_modes, modes, tier0_on,
-    write_spec,
-};
+use crate::support::{BACKENDS, check, check_all_modes, check_modes, modes, tier0_on, write_spec};
 
 /// Why the compiled search declines a check whose answer rests on TLC's Java state. A forced
 /// compiled backend stops with one of these reasons and gives no part of an answer, while the
@@ -78,6 +75,123 @@ impl Decline {
     }
 }
 
+/// TLC's whole answer to a check: how it ends, its totals, its prints and its trace. Where the
+/// forced compiled backends decline, the default backend must give every part of it
+#[derive(Clone, Copy, Debug)]
+pub struct Answer<'a> {
+    end: End<'a>,
+    /// Distinct states, generated states and depth. TLC gives none where an initial state
+    /// violates an invariant
+    totals: Option<(u64, u64, u64)>,
+    prints: &'a [&'a str],
+    /// Each state by the value TLC prints for each variable
+    trace: &'a [Value],
+}
+
+/// How a check ends
+#[derive(Clone, Copy, Debug)]
+enum End<'a> {
+    /// Exit 0
+    Passed,
+    /// Exit 12 for the invariant of this name
+    Violated(&'a str),
+    /// An evaluation error: its exit code, the report's error kind, and the invariant whose
+    /// evaluation raised it
+    Error(i32, &'a str, Option<&'a str>),
+}
+
+impl<'a> Answer<'a> {
+    fn new(end: End<'a>, totals: Option<(u64, u64, u64)>, trace: &'a [Value]) -> Self {
+        Answer {
+            end,
+            totals,
+            prints: &[],
+            trace,
+        }
+    }
+
+    /// No error
+    pub fn passed(totals: (u64, u64, u64)) -> Self {
+        Self::new(End::Passed, Some(totals), &[])
+    }
+
+    /// `invariant` violated on a successor
+    pub fn violated(invariant: &'a str, totals: (u64, u64, u64), trace: &'a [Value]) -> Self {
+        Self::new(End::Violated(invariant), Some(totals), trace)
+    }
+
+    /// `invariant` violated on an initial state, the one state of `trace`
+    pub fn violated_initially(invariant: &'a str, trace: &'a [Value]) -> Self {
+        Self::new(End::Violated(invariant), None, trace)
+    }
+
+    /// An error of `kind` computing the initial states or a successor
+    pub fn error(exit: i32, kind: &'a str, totals: (u64, u64, u64), trace: &'a [Value]) -> Self {
+        Self::new(End::Error(exit, kind, None), Some(totals), trace)
+    }
+
+    /// An error evaluating `invariant`
+    pub fn invariant_error(
+        exit: i32,
+        invariant: &'a str,
+        totals: (u64, u64, u64),
+        trace: &'a [Value],
+    ) -> Self {
+        let end = End::Error(exit, "evaluation", Some(invariant));
+        Self::new(end, Some(totals), trace)
+    }
+
+    /// The same answer with `prints` in TLC's order, where it otherwise prints nothing
+    pub fn printing(self, prints: &'a [&'a str]) -> Self {
+        Answer { prints, ..self }
+    }
+}
+
+/// The report's prints in order
+fn printed(v: &Value) -> Vec<&str> {
+    let prints = v["prints"].as_array().expect("prints");
+    prints
+        .iter()
+        .map(|p| p.as_str().expect("a print"))
+        .collect()
+}
+
+/// Asserts the run `at` gives every part of TLC's `want`
+pub fn assert_answer(at: &str, code: Option<i32>, v: &Value, want: &Answer) {
+    let totals = match want.end {
+        End::Passed => {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            &v["stats"]
+        }
+        End::Violated(invariant) => {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], invariant, "{at}: {v}");
+            &v["stats"]
+        }
+        End::Error(exit, kind, invariant) => {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+            assert_eq!(v["error"]["invariant"].as_str(), invariant, "{at}: {v}");
+            assert!(v["violation"].is_null(), "{at}: {v}");
+            // an interrupted search has no final statistics
+            &v["stopped_bfs"]
+        }
+    };
+    let states = v["trace"].as_array().into_iter().flatten();
+    let trace: Vec<&Value> = states.map(|s| &s["tla"]).collect();
+    assert_eq!(trace, want.trace.iter().collect::<Vec<_>>(), "{at}: {v}");
+    assert_eq!(printed(v), want.prints, "{at}: {v}");
+    // last, so a report that fails here has every other part right
+    let totals = totals
+        .as_object()
+        .map(|t| ["distinct", "generated", "depth"].map(|k| t[k].as_u64()));
+    let want = want.totals.map(|(d, g, depth)| [d, g, depth].map(Some));
+    assert_eq!(totals, want, "distinct, generated, depth: {at}: {v}");
+}
+
 /// Whether `backend` forces the compiled search, which may decline a check
 pub fn forces_compiled(backend: &str) -> bool {
     matches!(backend, "jit" | "rustc")
@@ -101,35 +215,43 @@ pub fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
     }
 }
 
-/// Asserts checking module `M` with `tla` and `cfg` gives TLC's `want` on the default backend,
-/// while the forced compiled backends decline for `why` in every storage mode
-pub fn assert_verdict_declined(what: &str, tla: &str, cfg: &str, why: Decline, want: Verdict) {
-    assert_verdict_past(what, tla, cfg, &[], Verdict::Refused, want);
-    for backend in ["jit", "rustc"] {
+/// Asserts checking module `M` with `tla` and `cfg` gives TLC's `want` on the default backend
+/// and the interpreter, while the forced compiled backends decline for `why` in every storage
+/// mode
+pub fn assert_verdict_declined(what: &str, tla: &str, cfg: &str, why: Decline, want: Answer) {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
-            assert_declined(&format!("{what} on {mode}"), code, &v, why);
+            let at = format!("{what} on {mode}");
+            if forces_compiled(backend) {
+                assert_declined(&at, code, &v, why);
+            } else {
+                assert_answer(&at, code, &v, &want);
+            }
         }
     }
 }
 
-/// Checks `tla` with `cfg` as [`check_all_modes`] does, asserting TLC's answer with
-/// `assert_tlc` on the default backend, while the forced compiled backends decline for `why`
-/// in every storage mode
+/// Checks `tla` with `cfg` as [`check_all_modes`] does, asserting TLC's `want` on the default
+/// backend, while the forced compiled backends decline for `why` in every storage mode.
+/// Returns the default backend's report
 pub fn check_all_modes_declined(
     dir: &Path,
     name: &str,
     tla: &str,
     cfg: &str,
     why: Decline,
-    mut assert_tlc: impl FnMut(&str, Option<i32>, &Value),
-) {
+    want: Answer,
+) -> Value {
+    let mut answered = None;
     check_all_modes(dir, name, tla, cfg, |at, code, v| {
         if tier0_on(at) {
-            assert_tlc(at, code, v);
+            assert_answer(at, code, v, &want);
+            answered = Some(v.clone());
         } else {
             assert_declined(at, code, v, why);
         }
     });
+    answered.expect("the default backend ran")
 }
 
 /// An expression with the exit code TLC gives it, and why the compiled search declines it
@@ -169,7 +291,8 @@ fn breadth_first(tla: &str, cfg: &str, extra: &[&str], assert_run: impl Fn(&Valu
     breadth_first_past(tla, cfg, extra, None, assert_run);
 }
 
-/// Runs [`breadth_first`], where the forced compiled backends decline for `declined`
+/// Runs [`breadth_first`], where the forced compiled backends decline for `declined` and the
+/// others print nothing, as TLC does
 fn breadth_first_past(
     tla: &str,
     cfg: &str,
@@ -184,7 +307,11 @@ fn breadth_first_past(
         let (code, v) = check(&p, &f, backend, &flags);
         match declined {
             Some(why) if forces_compiled(backend) => assert_declined(backend, code, &v, why),
-            _ => assert_run(&v, code),
+            Some(_) => {
+                assert!(printed(&v).is_empty(), "{backend}: {v}");
+                assert_run(&v, code);
+            }
+            None => assert_run(&v, code),
         }
     }
 }
@@ -704,6 +831,9 @@ Next == x' = {expr}
             } else {
                 assert_eq!(code, Some(exit), "{mode}: {v}");
                 assert_eq!(v["error"]["kind"], "next_evaluation");
+                if declined.is_some() {
+                    assert!(printed(&v).is_empty(), "{mode}: {v}");
+                }
                 assert_eq!(interrupted(&v), [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
@@ -762,10 +892,12 @@ Next == x' = {expr}
                 continue;
             }
             assert_eq!(code, Some(exit), "{mode}: {v}");
+            assert!(printed(&v).is_empty(), "{mode}: {v}");
             if exit == 0 {
                 assert_eq!(v["result"], "ok");
                 assert_eq!(v["stats"]["generated"], 3);
                 assert_eq!(v["stats"]["distinct"], 2);
+                assert_eq!(v["stats"]["depth"], 2);
                 assert!(v["trace"].is_null());
             } else {
                 assert_eq!(v["error"]["kind"], "next_evaluation");
@@ -1102,6 +1234,7 @@ fn all_sub_seqs_rejects_a_record_in_the_initial_invariant() {
             assert_eq!(code, Some(75), "{mode}: {v}");
             assert_eq!(v["result"], "error", "{mode}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv");
+            assert!(printed(&v).is_empty(), "{mode}: {v}");
             assert_eq!(interrupted(&v), [1, 1, 1, 1]);
             assert_eq!(trace(&v), json!([{"x":"0"}]));
         }

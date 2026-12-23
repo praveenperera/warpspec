@@ -7,7 +7,9 @@
 //! continuation, while membership/intersection/difference test only the candidate at hand.
 //! Unknown, recursive, or opaque set forms refuse cleanly instead of losing repeats or order
 
-use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
+use serde_json::json;
+
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, run};
 use crate::support::{
     BACKENDS, Ends, arg, assert_spill_refuses_prints, check, ends_as, modes, stopped_counts,
@@ -529,8 +531,9 @@ fn a_union_operand_is_evaluated_once() {
                 assert_eq!(code, Some(1), "mode {i} {backend}: {v}");
                 continue;
             }
-            assert_eq!(code, Some(12), "{backend}: {v}");
-            assert_eq!(v["trace"][0]["tla"]["x"], "<<0, 0>>", "{backend}: {v}");
+            let trace = [json!({"x": "<<0, 0>>"})];
+            let want = Answer::violated_initially("Inv", &trace);
+            assert_answer(backend, code, &v, &want);
         }
     }
     let (tla, cfg) = write_spec(
@@ -545,8 +548,7 @@ fn a_union_operand_is_evaluated_once() {
             assert_declined(backend, code, &v, Decline::Registers);
             continue;
         }
-        assert_eq!(code, Some(0), "{backend}: {v}");
-        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        assert_answer(backend, code, &v, &Answer::passed((1, 2, 1)));
     }
 }
 
@@ -1716,9 +1718,7 @@ fn view_refuses_enumerating_unflat_state_variable() {
             Decline::Identity("an assignment from a set TLC may hold unbuilt"),
         );
         let (code, v) = check(&tla, &cfg, AUTO_COLD, &[]);
-        assert_eq!(code, Some(0), "{name}: {v}");
-        assert_eq!(v["result"], "ok", "{name}: {v}");
-        assert_eq!(counts(&v), want, "{name}: {v}");
+        assert_answer(name, code, &v, &Answer::passed(want));
     }
 }
 

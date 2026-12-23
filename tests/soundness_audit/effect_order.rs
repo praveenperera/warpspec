@@ -9,9 +9,9 @@ use std::process::Command;
 
 use serde_json::{Value, json as value};
 
-use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, gen_cmd, json, repo, run, stdout};
-use crate::support::{BACKENDS, arg, stopped_counts, write_spec};
+use crate::support::{BACKENDS, arg, write_spec};
 
 /// B fails on x = 1, Init's first state, and A on x = 2: TLC 2026.11.28 with one worker
 /// reports B's violation on x = 1 and exits 12
@@ -75,9 +75,8 @@ fn prints(v: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The report of the default check of `tla` on four workers, which must exit with `want`
-/// having counted TLC's `(distinct, generated, depth)`
-fn default_check(at: &str, tla: &Path, cfg: &Path, want: i32, counts: (u64, u64, u64)) -> Value {
+/// Asserts the default check of `tla` on four workers gives TLC's `want`
+fn default_check(at: &str, tla: &Path, cfg: &Path, want: &Answer) {
     let out = run(&[
         "check",
         arg(tla),
@@ -89,10 +88,12 @@ fn default_check(at: &str, tla: &Path, cfg: &Path, want: i32, counts: (u64, u64,
         "4",
         "--json",
     ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(want), "{at}: {v}");
-    assert_eq!(stopped_counts(&v), counts, "{at}: {v}");
-    v
+    assert_answer(at, out.status.code(), &json(&out), want);
+}
+
+/// A trace of the variable `x` alone, by the values TLC prints
+fn x_trace(xs: &[&str]) -> Vec<Value> {
+    xs.iter().map(|x| value!({"x": x})).collect()
 }
 
 /// Asserts `backend` declined for `why` before it printed anything
@@ -362,15 +363,14 @@ fn a_table_short_of_room_keeps_tlcs_print_order() {
 /// because the later action is not reached. `LaterError` raises an Assert there (exit 14); `LaterInv`
 /// reaches x = 7, which violates `Inv` (exit 12), and `LaterPruned` reaches it past the
 /// CONSTRAINT, where TLC still checks `Inv` (exit 12)
-const LATER_DISJUNCT: [(&str, &str, &str, i32); 3] = [
+const LATER_DISJUNCT: [(&str, &str, &str); 3] = [
     (
         "LaterError",
         "(x = 1 /\\ Assert(FALSE, \"boom\") /\\ x' = x)",
         "",
-        14,
     ),
-    ("LaterInv", "(x = 1 /\\ x' = 7)", "", 12),
-    ("LaterPruned", "(x = 1 /\\ x' = 7)", "CONSTRAINT Keep\n", 12),
+    ("LaterInv", "(x = 1 /\\ x' = 7)", ""),
+    ("LaterPruned", "(x = 1 /\\ x' = 7)", "CONSTRAINT Keep\n"),
 ];
 
 /// A search on several workers checks no fixed order of a level's states, but no worker runs
@@ -381,7 +381,15 @@ const LATER_DISJUNCT: [(&str, &str, &str, i32); 3] = [
 #[test]
 fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
     let dir = tempfile::tempdir().expect("temp dir");
-    for (name, first, constraint, want) in LATER_DISJUNCT {
+    let (asserted, violated) = (x_trace(&["0", "1"]), x_trace(&["0", "1", "7"]));
+    // the search prints the line once and each recovery walk again
+    let later = [r#"<<"later", 0>>"#; 3];
+    for (name, first, constraint) in LATER_DISJUNCT {
+        let want = match name {
+            "LaterError" => Answer::error(14, "assert", (2, 2, 2), &asserted).printing(&later[..2]),
+            "LaterInv" => Answer::violated("Inv", (3, 3, 3), &violated).printing(&later),
+            _ => Answer::violated("Inv", (2, 3, 2), &violated).printing(&later),
+        };
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == \\/ {first}\n        \\/ (x < 3 /\\ PrintT(<<\"later\", x>>) /\\ x' = x + 1)\nInv == x # 7\nKeep == x < 5\n====\n"
         );
@@ -413,16 +421,7 @@ fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
                     assert_declined_silently(&at, out.status.code(), &v, Decline::PrintedText);
                     continue;
                 }
-                assert_eq!(out.status.code(), Some(want), "{at}: {v}");
-                if want == 12 {
-                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-                }
-                let walks = if want == 14 { 1 } else { 2 };
-                assert_eq!(
-                    prints(&v),
-                    vec![r#"<<"later", 0>>"#; 1 + walks],
-                    "{at}: {v}"
-                );
+                assert_answer(&at, out.status.code(), &v, &want);
             }
         }
     }
@@ -436,27 +435,33 @@ fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
 #[test]
 fn compact_prints_each_invariant_check_once() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let stop = [
+        value!({"x": "0", "y": "0"}),
+        value!({"x": "8", "y": "0"}),
+        value!({"x": "8", "y": "20"}),
+    ];
     let cases = [
         (
             "LevelPrint",
             "---- MODULE LevelPrint ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ x' = x + 1 /\\ y' = TLCGet(\"level\")' * 10 + TLCGet(\"level\")\nInv == PrintT(<<x, y>>)\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            0,
-            (4, 4, 4),
-            vec!["<<0, 0>>", "<<1, 21>>", "<<2, 32>>", "<<3, 43>>"],
             Decline::PrintedText,
+            Answer::passed((4, 4, 4)).printing(&[
+                "<<0, 0>>",
+                "<<1, 21>>",
+                "<<2, 32>>",
+                "<<3, 43>>",
+            ]),
         ),
         (
             "Stop",
             "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == \\/ x = 0 /\\ x' \\in 1..8 /\\ y' = 0\n        \\/ x \\in 1..8 /\\ y = 0 /\\ x' = x /\\ y' \\in 1..20\n        \\/ x = 8 /\\ y = 0 /\\ PrintT(\"later\") /\\ UNCHANGED <<x, y>>\nInv == (x = 8 /\\ y = 20) => (PrintT(\"invariant stopping\") /\\ FALSE)\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            12,
-            (169, 169, 3),
-            vec!["\"invariant stopping\""],
             Decline::Effects,
+            Answer::violated("Inv", (169, 169, 3), &stop).printing(&["\"invariant stopping\""]),
         ),
     ];
-    for (name, tla, cfg, want, counts, printed, why) in cases {
+    for (name, tla, cfg, why, want) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
         for backend in ["jit", "rustc"] {
             let out = run(&[
@@ -475,18 +480,7 @@ fn compact_prints_each_invariant_check_once() {
             let v = json(&out);
             assert_declined_silently(&format!("{name} {backend}"), out.status.code(), &v, why);
         }
-        let v = default_check(name, &tla, &cfg, want, counts);
-        assert_eq!(prints(&v), printed, "{name}: {v}");
-        if want == 12 {
-            assert_eq!(v["violation"]["property"], "Inv", "{name}: {v}");
-            let trace = v["trace"].as_array().expect("a trace");
-            assert_eq!(trace.len(), 3, "{name}: {v}");
-            assert_eq!(
-                trace[2]["tla"],
-                value!({"x": "8", "y": "20"}),
-                "{name}: {v}"
-            );
-        }
+        default_check(name, &tla, &cfg, &want);
     }
 }
 
@@ -500,30 +494,35 @@ fn compact_prints_each_invariant_check_once() {
 fn the_spill_tier_refuses_a_model_that_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
+    let rerun: Vec<String> = std::iter::once((0, 0))
+        .chain((1..=20).map(|y| (1, y)))
+        .chain((21..=420).map(|y| (2, y)))
+        .map(|(x, y)| format!("<<\"from\", {x}, {y}>>"))
+        .collect();
+    let rerun: Vec<&str> = rerun.iter().map(String::as_str).collect();
+    let violated = x_trace(&["0", "1", "7"]);
     let specs = [
         (
             "Rerun",
             "---- MODULE Rerun ----\nEXTENDS Integers, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ PrintT(<<\"from\", x, y>>) /\\ x' = x + 1 /\\ \\E k \\in 1..20 : y' = y * 20 + k\n====\n".to_string(),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n".to_string(),
-            0,
-            (8421, 8421, 4),
+            Answer::passed((8421, 8421, 4)).printing(&rerun),
         ),
         (
             "LaterInv",
             "---- MODULE LaterInv ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == \\/ (x = 1 /\\ x' = 7)\n        \\/ (x < 3 /\\ PrintT(<<\"later\", x>>) /\\ x' = x + 1)\nInv == x # 7\n====\n".to_string(),
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n".to_string(),
-            12,
-            (3, 3, 3),
+            // the search prints the line once and each of the two recovery walks again
+            Answer::violated("Inv", (3, 3, 3), &violated).printing(&[r#"<<"later", 0>>"#; 3]),
         ),
         (
             "SymPrint",
             SYM_PRINT_TLA.to_string(),
             SYM_PRINT_CFG.to_string(),
-            0,
-            (2, 4, 2),
+            sym_print_tlc(),
         ),
     ];
-    for (name, tla, cfg, want, counts) in specs {
+    for (name, tla, cfg, want) in specs {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, &cfg);
         for backend in ["jit", "rustc"] {
             let _ = std::fs::remove_dir_all(&spill);
@@ -556,34 +555,18 @@ fn the_spill_tier_refuses_a_model_that_prints() {
                 Decline::PrintedText,
             );
         }
-        let v = default_check(name, &tla, &cfg, want, counts);
-        let printed: Vec<String> = match name {
-            "Rerun" => std::iter::once((0, 0))
-                .chain((1..=20).map(|y| (1, y)))
-                .chain((21..=420).map(|y| (2, y)))
-                .map(|(x, y)| format!("<<\"from\", {x}, {y}>>"))
-                .collect(),
-            // the search prints the line once and each of the two recovery walks again
-            "LaterInv" => vec![r#"<<"later", 0>>"#.to_string(); 3],
-            _ => vec![r#"<<"after", a>>"#.to_string()],
-        };
-        assert_eq!(prints(&v), printed, "{name}: {v}");
-        if want == 12 {
-            assert_eq!(v["violation"]["property"], "Inv", "{name}: {v}");
-            let xs: Vec<_> = v["trace"]
-                .as_array()
-                .expect("a trace")
-                .iter()
-                .map(|s| s["vars"]["x"].clone())
-                .collect();
-            assert_eq!(xs, [0, 1, 7].map(Value::from), "{name}: {v}");
-        }
+        default_check(name, &tla, &cfg, &want);
     }
 }
 
 /// `b` is a copy of the visited `a` under the SYMMETRY: TLC never checks `Inv` on it
 const SYM_PRINT_TLA: &str = "---- MODULE SymPrint ----\nEXTENDS TLC\nCONSTANTS a, b\nVARIABLE p\nInit == p = \"x\"\nNext == \\/ (p = \"x\" /\\ p' = a)\n        \\/ (p = a /\\ p' = b)\n        \\/ (p = a /\\ PrintT(<<\"after\", p>>) /\\ p' = p)\nInv == p # b\nSym == Permutations({a, b})\n====\n";
 const SYM_PRINT_CFG: &str = "CONSTANTS a = a\n b = b\nINIT Init\nNEXT Next\nINVARIANT Inv\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+
+/// TLC's answer on `SymPrint`
+fn sym_print_tlc() -> Answer<'static> {
+    Answer::passed((2, 4, 2)).printing(&[r#"<<"after", a>>"#])
+}
 
 /// `b` is a copy of the visited `a` under the SYMMETRY, so TLC 2026.11.28 never checks `Inv`
 /// on it and prints `<<"after", a>>` from the later action (exit 0, 2 distinct states). The
@@ -610,8 +593,7 @@ fn a_symmetric_copy_stops_no_compact_print() {
         let v = json(&out);
         assert_declined_silently(backend, out.status.code(), &v, Decline::PrintedText);
     }
-    let v = default_check("SymPrint", &tla, &cfg, 0, (2, 4, 2));
-    assert_eq!(prints(&v), ["<<\"after\", a>>"], "{v}");
+    default_check("SymPrint", &tla, &cfg, &sym_print_tlc());
 }
 
 /// `Budget`'s invariant prints each of up to 512 waiting successors and fails at `x = 130`,
@@ -628,6 +610,7 @@ fn a_failing_waiting_state_stops_the_prints() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
     let tlc: Vec<String> = (0..=130).map(|i| i.to_string()).collect();
+    let tlc: Vec<&str> = tlc.iter().map(String::as_str).collect();
     for backend in ["jit", "rustc"] {
         let out = run(&[
             "check",
@@ -647,8 +630,7 @@ fn a_failing_waiting_state_stops_the_prints() {
         let at = format!("Budget {backend}");
         assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
     }
-    let v = default_check("Budget", &budget_tla, &budget_cfg, 12, (131, 131, 2));
-    assert_eq!(v["violation"]["property"], "Inv", "{v}");
-    assert_eq!(v["trace"][1]["vars"]["x"], 130, "{v}");
-    assert_eq!(prints(&v), tlc, "{v}");
+    let trace = x_trace(&["0", "130"]);
+    let want = Answer::violated("Inv", (131, 131, 2), &trace).printing(&tlc);
+    default_check("Budget", &budget_tla, &budget_cfg, &want);
 }

@@ -3,7 +3,9 @@
 //! where they do not compare, `Seq(S)` against `Seq(T)` compares their bases, and a typed
 //! model value tested against `Nat`, `Int` or `STRING` is an error
 
-use crate::evaluation_order::{Decline, assert_verdict_declined};
+use serde_json::json;
+
+use crate::evaluation_order::{Answer, Decline, assert_verdict_declined};
 use crate::support::{Verdict, assert_verdict};
 
 /// The module `M` checking `Inv == x = 0 /\ inv`, with the constants `a_A` and `u`
@@ -322,7 +324,7 @@ fn empty_set_in_subset_of_mixed_set_matches_tlc() {
         &spec(reached),
         cfg,
         Decline::Incomparable,
-        Verdict::Ok(1, 2),
+        Answer::passed((1, 2, 1)),
     );
     // TLC searches a literal as it was written, meeting `{}` or `1` first
     for inv in [
@@ -339,7 +341,7 @@ fn empty_set_in_subset_of_mixed_set_matches_tlc() {
             &spec(inv),
             cfg,
             Decline::Incomparable,
-            Verdict::Error(75),
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x": "0"})]),
         );
     }
 }
@@ -465,7 +467,7 @@ fn a_union_through_an_operator_or_name_stays_lazy() {
             &r20_model(extra, inv),
             R20_CFG,
             Decline::Receiver(r"\cup"),
-            Verdict::Ok(2, 3),
+            Answer::passed((2, 3, 2)),
         );
     }
 }
@@ -603,7 +605,7 @@ fn nested_model_values_keep_their_comparison_kind() {
         &module("a_A"),
         CFG,
         Decline::Receiver("test membership of"),
-        Verdict::ErrorTrace(75, "x", &["0"]),
+        Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x": "0"})]),
     );
 }
 

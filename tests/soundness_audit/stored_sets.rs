@@ -7,7 +7,9 @@
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline, assert_declined, check_all_modes_declined};
+use crate::evaluation_order::{
+    Answer, Decline, assert_answer, assert_declined, check_all_modes_declined,
+};
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{
     BACKENDS, between, check, check_all_modes, modes, stopped_counts, tier0_on, tlc, write_module,
@@ -125,7 +127,7 @@ Inv == IF v = 0 THEN TRUE ELSE ({1} \in f) /\ m \notin f",
             &module(name, body),
             CFG,
             Decline::LazyMembership,
-            |at, code, v| holds(at, code, v, (2, 2, 2)),
+            Answer::passed((2, 2, 2)),
         );
     }
 }
@@ -195,19 +197,11 @@ fn a_lazy_difference_is_listed_into_a_sparse_set() {
         ),
     ] {
         let tla = tla.replace("MODULE LazyDiffSparse", &format!("MODULE {name}"));
-        check_all_modes_declined(
-            dir.path(),
-            name,
-            &tla,
-            &cfg,
-            POWERSET_TEST,
-            |at, code, v| {
-                holds(at, code, v, want);
-                assert!(
-                    !v["notes"].to_string().contains("held as handles"),
-                    "{at}: {v}"
-                );
-            },
+        let want = Answer::passed(want);
+        let v = check_all_modes_declined(dir.path(), name, &tla, &cfg, POWERSET_TEST, want);
+        assert!(
+            !v["notes"].to_string().contains("held as handles"),
+            "{name}: {v}"
         );
     }
 }
@@ -449,19 +443,9 @@ Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
         // tier 0 holds the lazy union as TLC does and gives TLC's answer: the error, the
         // trace to v = 1, and 3 states generated, 2 distinct, depth 2
         if tier0_on(at) {
-            assert_eq!(code, Some(75), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("trace");
-            let shown: Vec<(&Value, &Value)> = trace
-                .iter()
-                .map(|s| (&s["tla"]["v"], &s["tla"]["s"]))
-                .collect();
-            let s = json!("{{}, {1}, {2}}");
-            assert_eq!(shown, [(&json!("0"), &s), (&json!("1"), &s)], "{at}: {v}");
-            assert_eq!(stopped_counts(v), (3, 2, 2), "{at}: {v}");
-            return;
+            let trace = ["0", "1"].map(|v| json!({"v": v, "s": "{{}, {1}, {2}}"}));
+            let want = Answer::invariant_error(75, "Inv", (3, 2, 2), &trace);
+            return assert_answer(at, code, v, &want);
         }
         assert_declined(at, code, v, Decline::LazyMembership);
     });
@@ -929,54 +913,56 @@ Inv == TRUE";
 #[test]
 fn sets_inside_stored_values_keep_their_form() {
     let dir = tempfile::tempdir().expect("temp dir");
+    // each case with `f` in its two states
     let errs = [
         (
             "NestedSubsetRecord",
             r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
+            ["[a |-> {{}, {1}}]"; 2],
         ),
         (
             "NestedSubsetTuple",
             r"Init == v = 0 /\ f = <<SUBSET {1}>>
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+            ["<<{{}, {1}}>>"; 2],
         ),
         (
             "NestedSubsetImage",
             r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+            ["<<{{}, {1}}, {{}, {2}}>>"; 2],
         ),
         (
             "NestedSubsetMixedImage",
             r"Init == v = 0 /\ f = [i \in {1, 2} |-> IF i = 1 THEN SUBSET {1} ELSE {{}}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[1]",
+            ["<<{{}, {1}}, {{}}>>"; 2],
         ),
         (
             "NestedSubsetExcept",
             r"Init == v = 0 /\ f = [a |-> SUBSET {1}, b |-> {1}]
 Next == v = 0 /\ v' = 1 /\ f' = [f EXCEPT !.b = {2}]
 Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
+            [
+                "[a |-> {{}, {1}}, b |-> {1}]",
+                "[a |-> {{}, {1}}, b |-> {2}]",
+            ],
         ),
     ];
-    for (name, body) in errs {
+    for (name, body, [first, last]) in errs {
+        let trace = [json!({"v": "0", "f": first}), json!({"v": "1", "f": last})];
         check_all_modes_declined(
             dir.path(),
             name,
             &module(name, body),
             CFG,
             Decline::LazyMembership,
-            |at, code, v| {
-                assert_eq!(code, Some(76), "{at}: {v}");
-                assert_eq!(v["result"], "error", "{at}: {v}");
-                assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-                let trace = v["trace"].as_array().expect("a trace");
-                assert_eq!(trace.len(), 2, "{at}: {v}");
-                assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-            },
+            Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
         );
     }
     let name = "NestedListedImage";
@@ -989,7 +975,7 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f[2]";
         &module(name, body),
         CFG,
         Decline::LazyMembership,
-        |at, code, v| holds(at, code, v, (2, 2, 2)),
+        Answer::passed((2, 2, 2)),
     );
     let name = "NestedSubsetSetQuery";
     let body = r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
@@ -1006,14 +992,9 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
         if !tier0_on(at) {
             return assert_declined(at, code, v, Decline::LazyMembership);
         }
-        let (exit, result, kind) = unsure(at);
-        assert_eq!(code, Some(exit), "{at}: {v}");
-        assert_eq!(v["result"], result, "{at}: {v}");
-        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+        let trace = ["0", "1"].map(|v| json!({"v": v, "f": "<<{{}, {1}}, {{}, {2}}>>"}));
+        let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+        assert_answer(at, code, v, &want);
     });
 }
 
@@ -1068,7 +1049,7 @@ Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
         // TLC 2026.11.28 (-workers 1) passes
         if tier0_on(at) {
-            return holds(at, code, v, (2, 2, 2));
+            return assert_answer(at, code, v, &Answer::passed((2, 2, 2)));
         }
         assert_declined(at, code, v, Decline::LazyMembership);
     });
@@ -1083,11 +1064,7 @@ Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
         }
         // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of
         // 3 generated
-        assert_eq!(code, Some(12), "{at}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["f"], "[a |-> {<<3>>}]", "{at}: {v}");
+        let trace = ["0", "1"].map(|v| json!({"v": v, "f": "[a |-> {<<3>>}]"}));
+        assert_answer(at, code, v, &Answer::violated("Inv", (3, 3, 2), &trace));
     });
 }

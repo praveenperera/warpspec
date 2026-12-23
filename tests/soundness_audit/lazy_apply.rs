@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{
-    Decline, assert_declined, check_all_modes_declined, forces_compiled,
+    Answer, Decline, assert_answer, assert_declined, check_all_modes_declined, forces_compiled,
 };
 use crate::harness::{counts, json, run};
 use crate::support::{
@@ -649,11 +649,7 @@ fn lazy_apply_mixed_domain_follows_written_order() {
         pass_tla,
         cfg,
         Decline::Incomparable,
-        |at, code, v| {
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(v["result"], "ok", "{at}: {v}");
-            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
-        },
+        Answer::passed((1, 2, 1)),
     );
     let err_tla = "---- MODULE LazyMixedDomRev ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {TRUE, 1} |-> i][1] = v\n====\n";
     check_all_modes_declined(
@@ -662,11 +658,7 @@ fn lazy_apply_mixed_domain_follows_written_order() {
         err_tla,
         cfg,
         Decline::Incomparable,
-        |at, code, v| {
-            assert_eq!(code, Some(75), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-        },
+        Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v": "1"})]),
     );
 }
 
@@ -1823,9 +1815,7 @@ Inv ==
                 assert_declined(&at, code, &v, Decline::Incomparable);
                 continue;
             }
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
-            assert!(v["trace"].is_null(), "{at}: {v}");
+            assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
         }
     }
 }
@@ -1881,9 +1871,7 @@ Inv == /\ <<DOMAIN [x \in {0, "a"} |-> 1], 2>>[2] = 2
                 assert_declined(&at, code, &v, Decline::Incomparable);
                 continue;
             }
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
-            assert!(v["trace"].is_null(), "{at}: {v}");
+            assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
         }
     }
 }
@@ -1927,21 +1915,15 @@ Inv == {inv}
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
         for b in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                let at = format!("{inv} on {at}");
                 if forces_compiled(b) {
-                    let at = format!("{inv} on {at}");
                     assert_declined(&at, code, &v, Decline::Incomparable);
                     continue;
                 }
-                assert_eq!(code, Some(75), "{inv} on {at}: {v}");
-                assert_eq!(v["result"], "error", "{inv} on {at}: {v}");
-                assert!(
-                    v["violation"].is_null() && v["stats"].is_null(),
-                    "{inv} on {at}: {v}"
-                );
-                if v["trace"].is_array() {
-                    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{inv} on {at}: {v}");
-                    assert_eq!(v["stopped_bfs"]["generated"], 1, "{inv} on {at}: {v}");
-                }
+                let trace = [json!({"x": "0"})];
+                let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+                assert_answer(&at, code, &v, &want);
+                assert!(v["stats"].is_null(), "{at}: {v}");
             }
         }
     }
@@ -1978,10 +1960,8 @@ Inv ==
                 assert_declined(&at, code, &v, Decline::UnnamedJavaMethod);
                 continue;
             }
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
-            assert_eq!(v["prints"], json!(["3  3"]), "{at}: {v}");
-            assert!(v["trace"].is_null(), "{at}: {v}");
+            let want = Answer::passed((1, 2, 1)).printing(&["3  3"]);
+            assert_answer(&at, code, &v, &want);
         }
     }
 }
