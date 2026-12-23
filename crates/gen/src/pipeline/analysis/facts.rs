@@ -503,6 +503,93 @@ impl Keys {
     }
 }
 
+/// The functions a value may be or hold, at any depth, that TLC may keep unbuilt
+/// (`FcnLambdaValue`), told apart by the kinds of their keys. TLC keeps one over a set it holds
+/// lazily, such as a powerset, whose keys are sets. An action that applies one walks the body
+/// as an action, a step for each way it holds, where a record, tuple or function TLC built
+/// gives one value
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Unbuilt(u8);
+
+impl Unbuilt {
+    /// Every function is built
+    const NONE: Unbuilt = Unbuilt(0);
+    /// Any function may be unbuilt
+    const ANY: Unbuilt = Unbuilt(u8::MAX);
+    const BOOL: Unbuilt = Unbuilt(1);
+    const INT: Unbuilt = Unbuilt(1 << 1);
+    const STR: Unbuilt = Unbuilt(1 << 2);
+    const MODEL: Unbuilt = Unbuilt(1 << 3);
+    const SET: Unbuilt = Unbuilt(1 << 4);
+    /// A record, tuple, sequence or function, which may equal one another
+    const FUNCTION: Unbuilt = Unbuilt(1 << 5);
+
+    fn or(self, o: Unbuilt) -> Unbuilt {
+        Unbuilt(self.0 | o.0)
+    }
+
+    fn all(parts: impl IntoIterator<Item = Unbuilt>) -> Unbuilt {
+        parts.into_iter().fold(Unbuilt::NONE, Unbuilt::or)
+    }
+
+    /// The kind of the key `k`
+    fn key(k: &CanonValue) -> Unbuilt {
+        match k.node() {
+            Node::Bool(_) => Unbuilt::BOOL,
+            Node::Int(_) => Unbuilt::INT,
+            Node::Str(_) => Unbuilt::STR,
+            Node::Model(_) => Unbuilt::MODEL,
+            Node::Set(_) => Unbuilt::SET,
+            Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Unbuilt::FUNCTION,
+        }
+    }
+
+    /// The kinds of the keys of `v` itself, none where it is no function
+    fn own(v: &Val) -> Unbuilt {
+        match v {
+            Val::Canon(c) => Unbuilt::keys(c),
+            Val::Seq { .. } => Unbuilt::INT,
+            Val::Int(_) | Val::Set { .. } | Val::Lazy(_) => Unbuilt::NONE,
+        }
+    }
+
+    /// The kinds of the keys of `c` itself, none where it is no function
+    fn keys(c: &CanonValue) -> Unbuilt {
+        match c.node() {
+            Node::Fun(graph) => Unbuilt::all(graph.iter().map(|(k, _)| Unbuilt::key(k))),
+            Node::Seq(_) => Unbuilt::INT,
+            Node::Rec(_) => Unbuilt::STR,
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => {
+                Unbuilt::NONE
+            }
+        }
+    }
+
+    /// `c` as a function TLC keeps unbuilt. It evaluates an entry on each use, under the
+    /// control of that use, so any function inside an entry may be unbuilt too
+    fn kept(c: &CanonValue) -> Unbuilt {
+        let inside = |c: &CanonValue| match c.node() {
+            Node::Fun(graph) => Unbuilt::all(graph.iter().map(|(_, x)| Unbuilt::kept(x))),
+            Node::Seq(xs) => Unbuilt::all(xs.iter().map(Unbuilt::kept)),
+            Node::Set(xs) => Unbuilt::all(xs.iter().map(Unbuilt::kept)),
+            Node::Rec(fields) => Unbuilt::all(fields.iter().map(|(_, x)| Unbuilt::kept(x))),
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => Unbuilt::NONE,
+        };
+        Unbuilt::keys(c).or(inside(c))
+    }
+}
+
+/// What TLC fingerprints of a state it explores
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fingerprinted {
+    /// The state's values, or a permutation of them all, either of which builds every function
+    /// they hold
+    State,
+    /// The VIEW alone. Under a SYMMETRY TLC normalizes the state's values as well, but builds
+    /// only the functions its comparison of the permutations reaches
+    View,
+}
+
 /// How TLC holds one value and what building it charges: for a set, its class, listing and
 /// counts; for any value, the sets inside it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -519,6 +606,9 @@ pub(crate) struct SetFacts {
     /// included, whether or not TLC has normalized it since: what it copies as the receiver
     /// of an eager `\cup`
     pub stored: Count,
+    /// The entries of that vector past its distinct members: the repeats the operations that
+    /// built the value left in it, however many members it has
+    pub repeats: Count,
     /// The entries enumerating the value yields, repeats included
     pub enumerated: Count,
     /// The entries a growing vector holds while TLC builds the value: when the operation
@@ -533,6 +623,8 @@ pub(crate) struct SetFacts {
     /// member's member) lists in an order of its own ([`Listing::Unordered`]), so walking it
     /// canonically may meet its members in another order than TLC
     pub deep_unordered: bool,
+    /// The functions in the value that TLC may keep unbuilt
+    pub unbuilt: Unbuilt,
     /// Membership in the value, or a comparison with it, may enter a powerset
     /// (`SubsetValue.member`), which walks the candidate's members in the order TLC lists
     /// them: the value is `SUBSET`, or holds or combines one anywhere. With it, whether the
@@ -551,11 +643,13 @@ impl SetFacts {
         distinct: Count::Unknown,
         least: 0,
         stored: Count::Unknown,
+        repeats: Count::Unknown,
         enumerated: Count::Unknown,
         construction: Count::Unknown,
         record_fields: true,
         deep_record_fields: true,
         deep_unordered: true,
+        unbuilt: Unbuilt::ANY,
         delegates: Delegates::UNKNOWN,
         members: Members::UNKNOWN,
         keys: Keys::Unknown,
@@ -568,11 +662,13 @@ impl SetFacts {
         distinct: Count::ZERO,
         least: 0,
         stored: Count::ZERO,
+        repeats: Count::ZERO,
         enumerated: Count::ZERO,
         construction: Count::ZERO,
         record_fields: false,
         deep_record_fields: false,
         deep_unordered: false,
+        unbuilt: Unbuilt::NONE,
         delegates: Delegates::NONE,
         members: Members::NONE,
         keys: Keys::Unknown,
@@ -592,7 +688,7 @@ impl SetFacts {
             listing: self.listing,
             enumerated: self.enumerated,
             stored: self.stored,
-            repeats: excess(self.stored, self.least),
+            repeats: self.excess(),
             record_fields: self.record_fields,
             delegates: self.delegates,
             keys: self.keys,
@@ -617,12 +713,14 @@ impl SetFacts {
             distinct: Count::ZERO,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: Count::ZERO,
             construction: Count::ZERO,
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: parts.iter().any(SetFacts::has_unordered)
                 || kept.iter().any(|k| k.deep_unordered),
+            unbuilt: Unbuilt::all(parts.iter().chain(kept).map(|p| p.unbuilt)),
             delegates: Delegates::all(sorts, parts.iter().chain(kept).map(|p| p.delegates)),
             members,
             keys,
@@ -648,6 +746,7 @@ impl SetFacts {
             deep_record_fields: f.deep_record_fields
                 || key.is_some_and(SetFacts::compares_record_fields),
             deep_unordered: f.deep_unordered || key.is_some_and(SetFacts::has_unordered),
+            unbuilt: f.unbuilt.or(key.map_or(Unbuilt::NONE, |k| k.unbuilt)),
             delegates: Delegates::all(sorts, key.map(|k| k.delegates)).join(f.delegates, sorts),
             ..f
         }
@@ -656,7 +755,8 @@ impl SetFacts {
     /// `[x \in S |-> e]` of the body values `body`, which TLC keeps unbuilt
     /// (`FcnLambdaValue`) with its one bound set `bound` as its domain, or a product of its
     /// bound sets `bounds` where it binds several names. That domain lists each key once where
-    /// `S` is an interval or an enumeration holding no repeat
+    /// `S` is an interval or an enumeration holding no repeat. Where TLC may keep the function
+    /// unbuilt, [`Self::unbuilt_itself`] and [`Self::kept_unbuilt`] say so
     pub fn lambda(
         sorts: &Sorts,
         bound: Option<&SetFacts>,
@@ -682,10 +782,38 @@ impl SetFacts {
             deep_record_fields: f.deep_record_fields || keyed,
             // the bound sets are its domain, listed as TLC holds them
             deep_unordered: f.deep_unordered || bounds.iter().any(SetFacts::has_unordered),
+            unbuilt: f.unbuilt.or(Unbuilt::all(bounds.iter().map(|b| b.unbuilt))),
             delegates: Delegates::all(sorts, bounds.iter().map(|b| b.delegates))
                 .join(f.delegates, sorts),
             ..f
         }
+    }
+
+    /// These facts of the function `v`, which TLC keeps unbuilt although it builds any other
+    /// it may as it evaluates an entry
+    pub fn unbuilt_itself(self, v: &Val) -> SetFacts {
+        SetFacts {
+            unbuilt: self.unbuilt.or(Unbuilt::own(v)),
+            ..self
+        }
+    }
+
+    /// These facts of `v`, made where TLC may keep every function it constructs unbuilt
+    pub fn kept_unbuilt(self, v: &Val) -> SetFacts {
+        let kept = match v {
+            Val::Canon(c) => Unbuilt::kept(c),
+            Val::Int(_) => Unbuilt::NONE,
+            Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => Unbuilt::ANY,
+        };
+        SetFacts {
+            unbuilt: self.unbuilt.or(kept),
+            ..self
+        }
+    }
+
+    /// Whether TLC may keep the value `v` itself unbuilt, a function an action applies
+    pub fn may_be_unbuilt(&self, v: &Val) -> bool {
+        self.unbuilt.0 & Unbuilt::own(v).0 != 0
     }
 
     /// A value EXCEPT builds from this one, `new` (as [`SetFacts::element`] gives it, none
@@ -717,11 +845,13 @@ impl SetFacts {
             distinct: Count::Unknown,
             least: 0,
             stored: self.members.stored,
+            repeats: self.members.repeats,
             enumerated: self.members.enumerated,
             construction,
             record_fields,
             deep_record_fields: self.deep_record_fields,
             deep_unordered: self.deep_unordered,
+            unbuilt: self.unbuilt,
             // a member of `SUBSET S` is a fresh enumeration, whatever a test of the powerset
             // delegates to
             delegates: self.members.delegates,
@@ -744,6 +874,7 @@ impl SetFacts {
             listing: Listing::Canonical,
             enumerated: Count::ZERO,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             ..self.settle(v)
         };
         match v {
@@ -772,11 +903,13 @@ impl SetFacts {
                     distinct,
                     least: floor(v),
                     stored: distinct,
+                    repeats: Count::ZERO,
                     enumerated: distinct,
                     construction: Count::ZERO,
                     record_fields,
                     deep_record_fields: self.deep_record_fields,
                     deep_unordered: self.deep_unordered,
+                    unbuilt: self.unbuilt,
                     delegates: self.delegates.inside(),
                     members: Members {
                         class: SetClass::Unknown,
@@ -798,6 +931,7 @@ impl SetFacts {
                     delegates: self.delegates.deeper(),
                     ..Members::UNKNOWN
                 },
+                unbuilt: self.unbuilt,
                 ..SetFacts::UNKNOWN
             }
             .settle(v),
@@ -805,13 +939,20 @@ impl SetFacts {
     }
 
     /// These facts of the value `v`: no set has more distinct members than `v` holds, nor
-    /// fewer than it surely holds
+    /// fewer than it surely holds, and its vector holds no entry past them but its repeats
     pub fn settle(self, v: &Val) -> SetFacts {
+        let distinct = self.distinct.meet(size(v));
         SetFacts {
-            distinct: self.distinct.meet(size(v)),
+            distinct,
             least: self.least.max(floor(v)),
+            stored: self.stored.meet(distinct.plus(self.repeats)),
             ..self
         }
+    }
+
+    /// The entries the value's own vector may hold past its distinct members
+    fn excess(&self) -> Count {
+        self.repeats.meet(excess(self.stored, self.least))
     }
 
     /// `{a, b, ...}` of `entries` operands, whose own facts are `elems`: a preallocated
@@ -830,11 +971,13 @@ impl SetFacts {
             distinct,
             least: floor(v),
             stored: Count::of(entries),
+            repeats: excess(Count::of(entries), floor(v)),
             enumerated: distinct,
             construction: Count::ZERO,
             record_fields: false,
             deep_record_fields: elems.iter().any(SetFacts::compares_record_fields),
             deep_unordered: elems.iter().any(SetFacts::has_unordered),
+            unbuilt: Unbuilt::all(elems.iter().map(|e| e.unbuilt)),
             delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
@@ -843,8 +986,10 @@ impl SetFacts {
 
     /// A value startup admitted as canonical, as TLC holds it: admission refuses a lazy set,
     /// an unbuilt function or an order TLC has yet to normalize anywhere inside the value, so
-    /// every set inside is a normalized `SetEnumValue` and every function, record and tuple
-    /// is built, whatever its definition's form
+    /// every set inside is a normalized `SetEnumValue` or an `IntervalValue` and every
+    /// function, record and tuple is built, whatever its definition's form. The canonical set
+    /// `{1, 2}` is both `{1, 2}` and `1..2` as TLC holds them, so a set that is some interval
+    /// has the class [`SetClass::Reducible`], which claims neither
     pub fn admitted(sorts: &Sorts, c: &CanonValue) -> SetFacts {
         let parts = |xs: &mut dyn Iterator<Item = &CanonValue>| -> Vec<SetFacts> {
             xs.filter_map(|x| SetFacts::admitted(sorts, x).element(&Val::Canon(x.clone())))
@@ -852,12 +997,18 @@ impl SetFacts {
         };
         match c.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => SetFacts::SCALAR,
-            Node::Set(xs) => SetFacts::listed(
-                sorts,
-                xs.len(),
-                &parts(&mut xs.iter()),
-                &Val::Canon(c.clone()),
-            ),
+            Node::Set(xs) => SetFacts {
+                class: match is_interval(xs) {
+                    true => SetClass::Reducible,
+                    false => SetClass::Enumerated,
+                },
+                ..SetFacts::listed(
+                    sorts,
+                    xs.len(),
+                    &parts(&mut xs.iter()),
+                    &Val::Canon(c.clone()),
+                )
+            },
             Node::Seq(xs) => SetFacts::built(sorts, &parts(&mut xs.iter())),
             Node::Rec(fs) => SetFacts::built(sorts, &parts(&mut fs.iter().map(|(_, x)| x))),
             // a key that is or holds a set is compared like a value, so it counts as a part
@@ -876,11 +1027,13 @@ impl SetFacts {
             distinct: n,
             least: floor(v),
             stored: n,
+            repeats: Count::ZERO,
             enumerated: n,
             construction: Count::ZERO,
             record_fields: false,
             deep_record_fields: false,
             deep_unordered: false,
+            unbuilt: Unbuilt::NONE,
             delegates: Delegates::NONE,
             members: Members {
                 class: SetClass::Unknown,
@@ -901,11 +1054,13 @@ impl SetFacts {
             distinct: n,
             least: 0,
             stored: n,
+            repeats: Count::ZERO,
             enumerated: n,
             construction: Count::ZERO,
             record_fields: false,
             deep_record_fields: false,
             deep_unordered: false,
+            unbuilt: Unbuilt::NONE,
             delegates: Delegates::NONE,
             members: Members {
                 enumerated: member_sizes(v),
@@ -928,6 +1083,7 @@ impl SetFacts {
             distinct: n,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: n,
             construction: Count::ZERO,
             record_fields: base.record_fields,
@@ -935,6 +1091,7 @@ impl SetFacts {
             // its members are fresh enumerations, listed canonically, of the base's members as
             // the base holds them
             deep_unordered: base.deep_unordered,
+            unbuilt: base.unbuilt,
             delegates: base.delegates.subset(tested),
             members: Members {
                 enumerated: member_sizes(v),
@@ -964,11 +1121,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: contexts,
+            repeats: contexts,
             enumerated: distinct,
             construction: contexts,
             record_fields: false,
             deep_record_fields: elems.iter().any(SetFacts::compares_record_fields),
             deep_unordered: elems.iter().any(SetFacts::has_unordered),
+            unbuilt: Unbuilt::all(elems.iter().map(|e| e.unbuilt)),
             delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
@@ -994,17 +1153,20 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: a.enumerated.plus(b.enumerated),
             construction: a.enumerated.plus(b.enumerated),
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
+            unbuilt: a.unbuilt.or(b.unbuilt),
             delegates: delegates.lazy(delegates.merged(), tested),
             members,
             keys: Keys::Unknown,
         };
-        // the receiver's entries are copied and only the right operand's members it lacks
-        // are added, which no more than the union holds beyond the receiver's members
+        // the receiver's entries are copied, repeats included, and only the right operand's
+        // members it lacks are added, which no more than the union holds beyond the receiver's
+        // members
         let added = match size(v) {
             Count::AtMost(n) => Count::AtMost(n.saturating_sub(a.least)),
             Count::Unknown => Count::Unknown,
@@ -1016,11 +1178,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: built,
+            repeats: a.excess(),
             enumerated: distinct,
             construction: built,
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
+            unbuilt: a.unbuilt.or(b.unbuilt),
             delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
@@ -1055,11 +1219,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: receiver.kept(distinct),
+            repeats: receiver.excess(),
             enumerated: distinct,
             construction: receiver.kept(distinct),
             record_fields: false,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
+            unbuilt: a.unbuilt.or(b.unbuilt),
             delegates: receiver.members.delegates.inside(),
             members: receiver.members,
             keys: Keys::Unknown,
@@ -1071,11 +1237,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: a.enumerated,
             construction: a.enumerated,
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: deep,
             deep_unordered: a.deep_unordered || b.deep_unordered,
+            unbuilt: a.unbuilt.or(b.unbuilt),
             delegates: delegates.lazy(delegates.surviving(v), tested),
             members: a.members,
             keys: Keys::Unknown,
@@ -1106,11 +1274,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: a.kept(distinct),
+            repeats: a.excess(),
             enumerated: distinct,
             construction: a.kept(distinct),
             record_fields: false,
             deep_record_fields: a.deep_record_fields,
             deep_unordered: a.deep_unordered,
+            unbuilt: a.unbuilt,
             delegates: a.members.delegates.inside(),
             members: a.members,
             keys: Keys::Unknown,
@@ -1122,11 +1292,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: a.enumerated,
             construction: a.enumerated,
             record_fields: a.record_fields || b.record_fields,
             deep_record_fields: a.deep_record_fields,
             deep_unordered: a.deep_unordered,
+            unbuilt: a.unbuilt,
             delegates: delegates.lazy(delegates.surviving(v), tested),
             members: a.members,
             keys: Keys::Unknown,
@@ -1147,11 +1319,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: distinct,
+            repeats: distinct,
             enumerated: distinct,
             construction: distinct,
             record_fields: false,
             deep_record_fields: base.deep_record_fields,
             deep_unordered: base.deep_unordered,
+            unbuilt: base.unbuilt,
             delegates: base.members.delegates.inside(),
             members: base.members,
             keys: Keys::Unknown,
@@ -1162,11 +1336,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: base.enumerated,
             construction: base.enumerated,
             record_fields: base.record_fields,
             deep_record_fields: base.deep_record_fields,
             deep_unordered: base.deep_unordered,
+            unbuilt: base.unbuilt,
             delegates: base.delegates.lazy(base.delegates.surviving(v), tested),
             members: base.members,
             keys: Keys::Unknown,
@@ -1193,11 +1369,13 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: distinct,
+            repeats: distinct,
             enumerated: distinct,
             construction: distinct,
             record_fields: false,
             deep_record_fields: outer.deep_record_fields,
             deep_unordered: outer.deep_unordered,
+            unbuilt: outer.unbuilt,
             delegates: members.delegates.inside(),
             members,
             keys: Keys::Unknown,
@@ -1209,6 +1387,7 @@ impl SetFacts {
             distinct,
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: outer.members.enumerated,
             construction: outer.members.enumerated,
             // UnionValue.member tests the candidate in each member, a record product's fields
@@ -1216,6 +1395,7 @@ impl SetFacts {
             record_fields: outer.members.record_fields,
             deep_record_fields: outer.deep_record_fields,
             deep_unordered: outer.deep_unordered,
+            unbuilt: outer.unbuilt,
             // each member set lists its members here or is covered by what is known of it
             delegates: Delegates {
                 shown: tests.merged(),
@@ -1267,12 +1447,14 @@ impl SetFacts {
             distinct: size(v),
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: entries,
             construction: entries,
             record_fields: fields || parts.iter().any(|p| p.record_fields),
             deep_record_fields: parts.iter().any(|p| p.compares_record_fields()),
             // its members hold the parts' members, as the parts hold them
             deep_unordered: parts.iter().any(|p| p.deep_unordered),
+            unbuilt: Unbuilt::all(parts.iter().map(|p| p.unbuilt)),
             delegates: delegates.lazy(delegates.multiplied(v), tested),
             members: Members {
                 delegates: Delegates::all(sorts, parts.iter().map(|p| p.members.delegates)),
@@ -1304,12 +1486,14 @@ impl SetFacts {
             distinct: size(v),
             least: 0,
             stored: Count::ZERO,
+            repeats: Count::ZERO,
             enumerated: entries,
             construction: entries,
             record_fields: range.record_fields,
             deep_record_fields: [domain, range].iter().any(|p| p.compares_record_fields()),
             // each member's domain is the domain set itself, as TLC holds it
             deep_unordered: domain.has_unordered() || range.deep_unordered,
+            unbuilt: domain.unbuilt.or(range.unbuilt),
             delegates: delegates.lazy(delegates.multiplied(v), tested),
             members: Members {
                 delegates: domain.delegates.join(range.members.delegates, sorts),
@@ -1326,6 +1510,7 @@ impl SetFacts {
             record_fields: of.is_some_and(|s| s.record_fields),
             deep_record_fields: of.is_some_and(SetFacts::compares_record_fields),
             deep_unordered: of.is_some_and(SetFacts::has_unordered),
+            unbuilt: of.map_or(Unbuilt::NONE, |s| s.unbuilt),
             delegates: of.map_or(Delegates::NONE, |s| s.delegates),
             members: Members {
                 delegates: of.map_or(Delegates::NONE, |s| s.members.delegates),
@@ -1434,11 +1619,13 @@ impl SetFacts {
             distinct: self.distinct.join(o.distinct),
             least: self.least.min(o.least),
             stored: self.stored.join(o.stored),
+            repeats: self.repeats.join(o.repeats),
             enumerated: self.enumerated.join(o.enumerated),
             construction: self.construction.join(o.construction),
             record_fields: self.record_fields || o.record_fields,
             deep_record_fields: self.deep_record_fields || o.deep_record_fields,
             deep_unordered: self.deep_unordered || o.deep_unordered,
+            unbuilt: self.unbuilt.or(o.unbuilt),
             delegates: self.delegates.join(o.delegates, sorts),
             members: self.members.join(o.members, sorts),
             keys: self.keys.join(o.keys),
@@ -1472,6 +1659,8 @@ impl SetFacts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct StateFacts {
     plain: Option<Plain>,
+    /// As the assignments gave it, before TLC fingerprinted the state
+    unbuilt: Unbuilt,
     record_fields: bool,
     deep_record_fields: bool,
     delegates: Delegates,
@@ -1511,7 +1700,7 @@ impl Plain {
             keys: f.keys,
             members_class: f.members.class,
             members_keys: f.members.keys,
-            repeats: excess(f.stored, f.least),
+            repeats: f.excess(),
             members_repeats: f.members.repeats,
         })
     }
@@ -1541,6 +1730,7 @@ impl StateFacts {
     pub fn assigned(f: &SetFacts) -> StateFacts {
         StateFacts {
             plain: Plain::of(f),
+            unbuilt: f.unbuilt,
             record_fields: f.record_fields,
             deep_record_fields: f.deep_record_fields,
             delegates: f.delegates,
@@ -1553,6 +1743,7 @@ impl StateFacts {
     pub fn join(self, o: StateFacts, sorts: &Sorts) -> StateFacts {
         StateFacts {
             plain: self.plain.zip(o.plain).map(|(a, b)| a.join(b)),
+            unbuilt: self.unbuilt.or(o.unbuilt),
             record_fields: self.record_fields || o.record_fields,
             deep_record_fields: self.deep_record_fields || o.deep_record_fields,
             delegates: self.delegates.join(o.delegates, sorts),
@@ -1572,9 +1763,14 @@ impl StateFacts {
         }
     }
 
-    /// The value `v` the variable holds in a state the search explores
-    pub fn explored(&self, v: &Val) -> SetFacts {
+    /// The value `v` the variable holds in a state the search explores, once TLC has
+    /// fingerprinted `of`
+    pub fn explored(&self, v: &Val, of: Fingerprinted) -> SetFacts {
         let distinct = size(v);
+        let unbuilt = match of {
+            Fingerprinted::State => Unbuilt::NONE,
+            Fingerprinted::View => self.unbuilt,
+        };
         let Some(p) = self.plain else {
             return SetFacts {
                 distinct,
@@ -1587,6 +1783,7 @@ impl StateFacts {
                     delegates: self.members_delegates,
                     ..Members::UNKNOWN
                 },
+                unbuilt,
                 ..SetFacts::UNKNOWN
             }
             .of_value(v);
@@ -1597,12 +1794,14 @@ impl StateFacts {
             distinct,
             least: floor(v),
             stored: distinct.plus(p.repeats),
+            repeats: p.repeats,
             // an enumeration or an interval lists each member once
             enumerated: distinct,
             construction: Count::ZERO,
             record_fields: self.record_fields,
             deep_record_fields: self.deep_record_fields,
             deep_unordered: false,
+            unbuilt,
             delegates: self.delegates,
             members: Members {
                 class: p.members_class,
@@ -1688,6 +1887,16 @@ fn member_sizes(v: &Val) -> Count {
     }
 }
 
+/// Whether the members `xs` of a canonical set are those of some interval, the empty one
+/// included
+fn is_interval(xs: &[CanonValue]) -> bool {
+    xs.iter().all(|x| matches!(x.node(), Node::Int(_)))
+        && xs.windows(2).all(|w| match (w[0].node(), w[1].node()) {
+            (Node::Int(a), Node::Int(b)) => i64::from(a) + 1 == i64::from(b),
+            _ => false,
+        })
+}
+
 /// Whether `v` is a set, of any form
 pub(crate) fn is_set(v: &Val) -> bool {
     match v {
@@ -1714,7 +1923,7 @@ mod tests {
     /// A state variable assigned once from a value held as `f`, read back where the search
     /// explores the state
     fn state(f: &SetFacts, v: &Val) -> SetFacts {
-        StateFacts::assigned(&f.settle(v)).explored(v)
+        StateFacts::assigned(&f.settle(v)).explored(v, Fingerprinted::State)
     }
 
     #[test]
@@ -1964,6 +2173,30 @@ mod tests {
         assert_eq!(plain.stored, Count::AtMost(2));
     }
 
+    /// A part taken out of a function whose values differ in size stores no more than its own
+    /// members where none repeats, so moving members between two values of a function gives
+    /// the same facts however often a step does it
+    #[test]
+    fn members_moved_between_parts_gain_no_repeats() {
+        let tree = Tree::new(NameTable::new([]));
+        let sorts = tree.sorts();
+        let (none, all) = (ints(&tree, &[]), ints(&tree, &[1, 2, 3]));
+        let set = |v: &Val| SetFacts::normalized(v).settle(v);
+        let f = SetFacts::built(sorts, &[set(&all), set(&none)]);
+        assert_eq!(f.members.stored, Count::AtMost(3));
+        let west = f.taken().settle(&none);
+        assert_eq!(west.stored, Count::ZERO);
+        let one = ints(&tree, &[1]);
+        let moved = SetFacts::union(sorts, &west, &set(&one), None, &one);
+        let kept = ints(&tree, &[2, 3]);
+        let east = SetFacts::difference(sorts, &f.taken().settle(&all), &set(&one), None, &kept);
+        let next = SetFacts::built(
+            sorts,
+            &[moved.element(&one).unwrap(), east.element(&kept).unwrap()],
+        );
+        assert_eq!(next.members.repeats, Count::ZERO);
+    }
+
     /// Joining members keeps each one's repeats rather than reading them off the joined
     /// bounds, which may come from different members
     #[test]
@@ -2049,7 +2282,7 @@ mod tests {
         assert_eq!(before.domain(&keys).listing, Listing::Unordered);
         // a configured set lists canonically, each entry once
         let set = SetFacts::admitted(tree.sorts(), c3);
-        assert_eq!(set.class, SetClass::Enumerated);
+        assert_eq!(set.class, SetClass::Reducible);
         assert_eq!(set.listing, Listing::Canonical);
         assert_eq!((set.stored, set.least), (Count::AtMost(3), 3));
     }

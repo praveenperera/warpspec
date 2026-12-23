@@ -327,6 +327,24 @@ impl Case {
     }
 }
 
+/// Each case gives its answer. Every case runs, so one failure names all that fail
+#[track_caller]
+pub fn each_gives(cases: impl IntoIterator<Item = (Case, Answer)>) {
+    let failed: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(case, answer)| {
+            let ran = std::panic::AssertUnwindSafe(|| drop(case.gives(answer)));
+            let e = std::panic::catch_unwind(ran).err()?;
+            let why = match e.downcast_ref::<String>() {
+                Some(s) => s.as_str(),
+                None => e.downcast_ref::<&str>().copied().unwrap_or("panicked"),
+            };
+            Some(format!("{}: {why}", case.name))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// The reference interpreter's answer
 #[derive(Debug)]
 pub struct Reference {

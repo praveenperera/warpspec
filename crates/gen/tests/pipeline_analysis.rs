@@ -2759,6 +2759,222 @@ fn a_view_explores_each_class_a_state_is_held_in() {
     });
 }
 
+/// An action that applies a function TLC keeps unbuilt walks its body as an action, one step
+/// for each way it holds, where a function TLC built gives one value. TLC generates 3 states
+/// on each of these against 2 with the function built, so the analysis declines unless it
+/// proves the function built
+#[test]
+fn an_action_applies_only_a_function_tlc_has_built() {
+    let two = r"TRUE \/ TRUE";
+    let lazy = format!(r"[S \in SUBSET {{1}} |-> {two}]");
+    let declared = |defs: &str, applied: &str| {
+        format!("{defs}\nVARIABLE x\nInit == x = 0\nNext == {applied} /\\ UNCHANGED x")
+    };
+    let stepped = [
+        declared(&format!("F == {lazy}"), "F[{}]"),
+        declared(&format!("F == {lazy}\nG == F"), "G[{}]"),
+        declared(&format!("F[S \\in SUBSET {{1}}] == {two}"), "F[{}]"),
+        declared(
+            &format!(r"F == [a \in (1..2) \X (1..2) |-> {two}]"),
+            "F[<<1, 1>>]",
+        ),
+        declared(&format!(r"F == [{lazy} EXCEPT ![{{1}}] = FALSE]"), "F[{}]"),
+        declared(&format!(r"G == [s \in 1..2 |-> {lazy}]"), "G[1][{}]"),
+        declared(&format!("G == [a |-> {lazy}]"), "G.a[{}]"),
+        declared(&format!("F == {lazy}\nA(f) == f[{{}}]"), "A(F)"),
+        declared(
+            &format!("F == {lazy}\nPick == CHOOSE f \\in {{F}} : TRUE"),
+            "Pick[{}]",
+        ),
+        declared(
+            &format!(r"F == [S \in SUBSET {{1}} |-> [b \in 1..2 |-> {two}]]"),
+            "F[{}][1]",
+        ),
+        // TLC evaluates the set a target is chosen from under the target's control
+        declared(
+            "",
+            &format!(r"(CHOOSE f \in {{[b \in 1..2 |-> {two}]}} : TRUE)[1]"),
+        ),
+        declared(
+            "",
+            &format!(r"(CHOOSE f \in {{g \in {{[b \in 1..2 |-> {two}]}} : TRUE}} : TRUE)[1]"),
+        ),
+        declared(
+            "",
+            &format!(r"(CHOOSE f \in {{[b \in 1..2 |-> {two}] : i \in {{1}}}} : TRUE)[1]"),
+        ),
+        declared(
+            &format!("VARIABLE y\nF == {lazy}"),
+            "UNCHANGED y /\\ (IF x = 0 THEN F ELSE F)[{}]",
+        )
+        .replace("Init == x = 0", "Init == x = 0 /\\ y = 0"),
+    ];
+    let cases = stepped
+        .into_iter()
+        .map(|body| (body, PLAIN, "Next"))
+        .chain([
+            (
+                format!("F == {lazy}\nVARIABLE x\nInit == F[{{}}] /\\ x = 0\nNext == UNCHANGED x"),
+                PLAIN,
+                "Init",
+            ),
+            // a VIEW is fingerprinted in place of the state, which leaves the function unbuilt
+            (
+                format!("VARIABLE x\nInit == x = {lazy}\nNext == x[{{}}] /\\ UNCHANGED x\nV == 1"),
+                "INIT Init\nNEXT Next\nVIEW V\n",
+                "Next",
+            ),
+            // so does a VIEW under a SYMMETRY, whose comparison of the permutations may end at
+            // a variable before the one holding the function
+            (
+                format!(
+                    "CONSTANTS A, B\nVARIABLES a, x\nSym == Permutations({{A, B}})\n\
+                     Init == a = A /\\ x = {lazy}\nNext == x[{{}}] /\\ UNCHANGED <<a, x>>\n\
+                     V == a"
+                ),
+                "CONSTANTS A = A B = B\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\n",
+                "Next",
+            ),
+            (
+                format!(
+                    "VARIABLE x\nInit == x = <<[yes |-> TRUE, f |-> {lazy}]>>\n\
+                     Next == x[1].f[{{}}] /\\ UNCHANGED x\nV == 1"
+                ),
+                "INIT Init\nNEXT Next\nVIEW V\n",
+                "Next",
+            ),
+        ]);
+    for (body, cfg, owner) in cases {
+        declines_as_unbuilt(&body, cfg, owner);
+    }
+}
+
+/// `Tool` evaluates everything a function target reads with `KeepLazy` set, whatever forms it
+/// is written with, so a function constructed anywhere in it is unbuilt. `getInitStatesAppl`
+/// alone leaves the flag clear, and an application inside the target sets it there too. A
+/// value TLC keeps from its first use (`LazyValue`) stays as that use left it. TLC 2026.11.28
+/// takes two steps through each of these actions and gives each initial predicate two states
+#[test]
+fn a_function_target_keeps_every_function_it_constructs_unbuilt() {
+    let f = r"[b \in 1..2 |-> TRUE \/ TRUE]";
+    let lazy = r"[S \in SUBSET {1} |-> TRUE \/ TRUE]";
+    let next =
+        |applied: &str| format!("VARIABLE x\nInit == x = 0\nNext == {applied} /\\ UNCHANGED x");
+    let targets = [
+        format!(r"(CHOOSE r \in [a : {{{f}}}, unused : {{{lazy}}}] : TRUE).a[1]"),
+        format!(r"(CHOOSE t \in {{{f}}} \X {{0}} : TRUE)[1][1]"),
+        format!(r"(CHOOSE g \in [{{7}} -> {{{f}}}] : TRUE)[7][1]"),
+        format!(r"(CHOOSE g \in {{{f}}} \cup {{}} : TRUE)[1]"),
+        format!(r"(CHOOSE g \in {{{f}}} \ {{}} : TRUE)[1]"),
+        format!(r"(CHOOSE g \in UNION {{{{{f}}}}} : TRUE)[1]"),
+        format!(r"(CHOOSE g \in (CHOOSE s \in SUBSET {{{f}}} : s # {{}}) : TRUE)[1]"),
+        format!(r"(CHOOSE t \in {{<<{f}>>}} : TRUE)[1][1]"),
+        format!(r"(CHOOSE r \in {{[a |-> {f}]}} : TRUE).a[1]"),
+        format!("<<{f}>>[1][1]"),
+        format!("[a |-> {f}].a[1]"),
+        format!("[[a |-> 0] EXCEPT !.a = {f}].a[1]"),
+        format!("[{f} EXCEPT ![2] = FALSE][1]"),
+        format!("(IF x = 0 THEN {f} ELSE <<TRUE>>)[1]"),
+        format!("(CASE x = 0 -> {f})[1]"),
+        format!(r"[q \in {{1}} |-> {f}][1][1]"),
+        format!("Head(<<{f}>>)[1]"),
+        // an application read for its value sets the flag for its own target
+        format!(r"(\E g \in {{<<{f}>>[1]}} : g[1])"),
+        format!(r"(\E s \in {{<<[a : {{{f}}}]>>[1]}} : \E g \in s : g.a[1])"),
+        // an unbuilt function evaluates an entry with the flag its use gives it
+        format!(r"(\E g \in {{[S \in SUBSET {{1}} |-> {f}]}} : g[{{1}}][1])"),
+        // the first use leaves the value unbuilt for the next, which is no target
+        format!(r"(\E g \in {{LET h == {f} IN IF h[2] THEN h ELSE h}} : g[1])"),
+    ];
+    for target in &targets {
+        declines_as_unbuilt(&next(target), PLAIN, "Next");
+    }
+    let kept = [
+        r"f[2] = TRUE /\ \E g \in {f} : g[1]",
+        r"\E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][1]",
+        r"\A i \in 1..2 : IF i = 2 THEN \E g \in {f} : g[1] ELSE f[1] = TRUE",
+    ];
+    for body in kept {
+        let body = next(&format!("A({f})")).replace("Init", &format!("A(f) == {body}\nInit"));
+        declines_as_unbuilt(&body, PLAIN, "Next");
+    }
+    // a read inside an unbuilt function's entry, or of the set a membership test names, may be
+    // the first
+    let shared = [
+        r"(\E h \in {[S \in SUBSET {1} |-> f]} : h[{1}][1] = TRUE) /\ \E g \in {f} : g[1]",
+        r"(\E h \in {[S \in SUBSET {1}, i \in {1} |-> f]} : h[{1}, 1][1] = TRUE) /\ \E g \in {f} : g[1]",
+        r"<<DOMAIN f>>[1] = {1, 2} /\ \E g \in {f} : g[1]",
+    ];
+    for body in shared {
+        let body = next(&format!("A({f})")).replace("Init", &format!("A(f) == {body}\nInit"));
+        declines_as_unbuilt(&body, PLAIN, "Next");
+    }
+    let kept_in_init = [
+        format!("A(f) == (f[1] = TRUE) /\\ f[1] /\\ x = 0\nInit == A({f})"),
+        format!("B(g) == g[1] = TRUE\nA(f) == B(f) /\\ f[1] /\\ x = 0\nInit == A({f})"),
+        format!("A(f) == (IF f[1] THEN f[1] ELSE f[2]) /\\ x = 0\nInit == A({f})"),
+        format!(
+            "A(f) == <<([a |-> <<TRUE, TRUE>>, b |-> 2] \\in f)>>[1] = FALSE\n\
+             \x20       /\\ (\\E g \\in f : g.a[1]) /\\ x = 0\n\
+             Init == A([b : {{1}}, a : {{{f}}}])"
+        ),
+    ];
+    for init in kept_in_init {
+        let body = format!("VARIABLE x\n{init}\nNext == UNCHANGED x");
+        declines_as_unbuilt(&body, PLAIN, "Init");
+    }
+    let applied_twice = [
+        format!("<<{f}>>[1][1]"),
+        format!(r"(CHOOSE t \in {{{f}}} \X {{0}} : TRUE)[1][1]"),
+        format!(r"(CHOOSE t \in {{<<{f}>>}} : TRUE)[1][1]"),
+        format!(r"(CHOOSE g \in [{{7}} -> {{{f}}}] : TRUE)[7][1]"),
+    ];
+    for target in applied_twice {
+        let body = format!("VARIABLE x\nInit == {target} /\\ x = 0\nNext == UNCHANGED x");
+        declines_as_unbuilt(&body, PLAIN, "Init");
+    }
+}
+
+/// A Java method runs its operator with the flag clear, so a function whose domain alone the
+/// operator reads is built there, and TLC stops at the entry that fails. A value TLC keeps
+/// from its first use fails or not by that use, which the analysis does not follow
+#[test]
+fn an_entry_that_may_fail_declines_where_tlc_may_or_may_not_build_it() {
+    let f = r"[i \in 1..2 |-> IF i = 1 THEN CHOOSE z \in {} : TRUE ELSE 5]";
+    let values = [
+        format!("LET f == {f} IN IF f[2] = 5 THEN Cardinality({{f}}) ELSE 7"),
+        format!("SelectSeq(<<1>>, LAMBDA e : Cardinality(DOMAIN {f}) = 2)[1]"),
+    ];
+    for value in values {
+        let body = format!(
+            "EXTENDS Naturals, Sequences, FiniteSets\nVARIABLE x\nInit == x = 0\n\
+             Next == x = 0 /\\ x' = {value}"
+        );
+        declines_with("Fails", &body, PLAIN, unsupported);
+    }
+}
+
+/// Asserts that the analysis declines `body` at `owner`, or at the operator `A` it passes a
+/// function to, for a function TLC may keep unbuilt
+fn declines_as_unbuilt(body: &str, cfg: &str, owner: &str) {
+    let tla = module(
+        "Unbuilt",
+        &format!("EXTENDS Naturals, Sequences, TLC\n{body}"),
+    );
+    with_input(&tla, cfg, |input| match analyze(input, probe()) {
+        Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
+            let at = at.expect("the decline names its operator");
+            assert!(
+                at == op(input, owner) || tla.contains("\nA(f)") && at == op(input, "A"),
+                "{tla}"
+            );
+            assert!(expr.is_some(), "{tla}");
+        }
+        Err(other) => panic!("{tla}: expected an identity-sensitive decline, got {other:?}"),
+        Ok(_) => panic!("{tla}: expected an identity-sensitive decline"),
+    });
+}
+
 /// A value holding a record product compares the product field by field in TLC's intern
 /// order, which canonical comparison does not follow, wherever it sits; TLC 2026.11.28 raises
 /// exit 76 on each, so the analysis declines at the comparison
@@ -3288,4 +3504,80 @@ Inv == x \in {{0, 1}}"
             assert_eq!(var(&plan, "x").bounds, closed(0, 1), "{next}");
         });
     }
+}
+
+/// A comparison bounds the variable it reads on every path past it, so a counter with more
+/// values than the analysis lists keeps the limit its guard gives it, also where another step
+/// leaves it unchanged
+#[test]
+fn a_guard_bounds_a_counter_past_the_exact_limit() {
+    let guards = ["y < 600", "600 > y", "~(y >= 600)", "y <= 599"];
+    for guard in guards {
+        let tla = module(
+            "Guarded",
+            &format!(
+                r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ {guard} /\ y' = y + 1 /\ x' = x
+        \/ y = 600 /\ y' = 0 /\ x' = 1 - x
+        \/ x' = 1 - x /\ UNCHANGED y"
+            ),
+        );
+        with_input(&tla, "INIT Init\nNEXT Next\n", |input| {
+            let (_, plan) = compile(input, &probe());
+            assert_eq!(var(&plan, "y").bounds, closed(0, 600), "{guard}");
+        });
+    }
+}
+
+/// A constraint that keeps every other value leaves a list of kept values that grows by one
+/// a round, which the solve holds by its bounds rather than following forever
+#[test]
+fn a_thinned_unbounded_counter_settles() {
+    let tla = module(
+        "Thinned",
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x + 3 \/ x' = x + 2
+Keep == x % 2 = 0",
+    );
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\n";
+    with_input(&tla, cfg, |input| {
+        let (_, plan) = compile(input, &probe());
+        let bounds = &var(&plan, "x").bounds;
+        assert!(
+            matches!(
+                bounds,
+                Bounds::IntRange {
+                    min: 0,
+                    open_low: false,
+                    open_high: true,
+                    ..
+                }
+            ),
+            "{bounds:?}"
+        );
+    });
+}
+
+/// A LET definition is evaluated once for every path that reads it, so no path's guard bounds
+/// the value the others read
+#[test]
+fn a_guard_never_bounds_a_let_value_another_path_reads() {
+    let tla = module(
+        "Shared",
+        r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == LET z == y IN
+        \/ y < 600 /\ z >= 0 /\ y' = y + 1 /\ x' = x
+        \/ y >= 600 /\ y' = 0 /\ x' = z",
+    );
+    with_input(&tla, "INIT Init\nNEXT Next\n", |input| {
+        let (_, plan) = compile(input, &probe());
+        assert_eq!(var(&plan, "y").bounds, closed(0, 600));
+        assert_eq!(var(&plan, "x").bounds, closed(0, 600));
+    });
 }

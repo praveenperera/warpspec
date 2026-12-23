@@ -1520,7 +1520,7 @@ impl Value {
     }
 
     /// The ends of an interval
-    fn interval(&self) -> Option<(i64, i64)> {
+    pub(crate) fn interval(&self) -> Option<(i64, i64)> {
         match self {
             Value::Lazy(l) => match **l {
                 Lazy::Interval(a, b) => Some((a, b)),

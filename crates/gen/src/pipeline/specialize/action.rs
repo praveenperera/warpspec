@@ -41,11 +41,6 @@ fn unsupported(why: &str) -> A {
     Err(DeclineReason::UnsupportedFeature { why: why.into() })
 }
 
-/// The region a value walk that stopped ends its path with
-fn halted(h: Halt) -> A {
-    h.fails().map(Fails::action)
-}
-
 /// One alternative, none, or a choice between several in order
 fn choose(mut alts: Vec<Action>) -> Action {
     match alts.len() {
@@ -62,6 +57,11 @@ enum Cont<'a> {
 }
 
 impl<'a> Spec<'a> {
+    /// The region a value walk that stopped ends its path with
+    fn halted(&mut self, h: Halt) -> A {
+        self.fails(h).map(Fails::action)
+    }
+
     /// Init or one predicate in the scope frozen when startup split Next
     pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St) -> A {
         let mut cases = Vec::new();
@@ -133,7 +133,7 @@ impl<'a> Spec<'a> {
                 } else {
                     match self.eq(read.clone(), CoreVal::Static(value.clone()), Some(e.id())) {
                         Ok(c) => c,
-                        Err(h) => return halted(h),
+                        Err(h) => return self.halted(h),
                     }
                 };
                 action = Action::If {
@@ -159,7 +159,7 @@ impl<'a> Spec<'a> {
     fn unfold_act(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
         match self.unfold(|s| f(s).map_err(Halt::Decline)) {
             Ok(a) => Ok(a),
-            Err(h) => halted(h),
+            Err(h) => self.halted(h),
         }
     }
 
@@ -181,6 +181,10 @@ impl<'a> Spec<'a> {
                 return unsupported("action outside a state walk");
             }
         };
+        // no step the search takes evaluates it, as where a conjunct before it always fails
+        if !self.applications.demanded(e.id()) {
+            return self.halted(Halt::Unreached(e.id()));
+        }
         let entry = walk.entry(&st.primed, Option::is_some);
         let plan = self.applications.get(e.id(), entry)?;
         match plan {
@@ -190,7 +194,7 @@ impl<'a> Spec<'a> {
             Application::Selected(selection) => {
                 let (body, inner) = match self.selected(e, selection, env, &st) {
                     Ok(frame) => frame,
-                    Err(h) => return halted(h),
+                    Err(h) => return self.halted(h),
                 };
                 return self.unfold_act(|s| s.act(body, &inner, k, st));
             }
@@ -200,7 +204,7 @@ impl<'a> Spec<'a> {
                     .and_then(|v| self.boolean(v, "an action", id));
                 return match result {
                     Ok(v) => self.guarded(v, k, st),
-                    Err(h) => halted(h),
+                    Err(h) => self.halted(h),
                 };
             }
             Application::Walk => {}
@@ -210,14 +214,14 @@ impl<'a> Spec<'a> {
                         let (body, fenv) = match self.call_frame(&Callable::Global(*op), args, env)
                         {
                             Ok(f) => f,
-                            Err(h) => return halted(h),
+                            Err(h) => return self.halted(h),
                         };
                         self.unfold_act(|s| s.act(body, &fenv, k, st))
                     }
                     OperatorCall::Local(slot, args) => match lookup(env, *slot) {
                         Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
                             if let Err(h) = self.no_let_effects(def) {
-                                return halted(h);
+                                return self.halted(h);
                             }
                             self.unfold_act(|s| s.act(&def.body, &at, k, st))
                         }
@@ -225,14 +229,14 @@ impl<'a> Spec<'a> {
                             let (body, fenv) =
                                 match self.call_frame(&Callable::Let(def, at), args, env) {
                                     Ok(f) => f,
-                                    Err(h) => return halted(h),
+                                    Err(h) => return self.halted(h),
                                 };
                             self.unfold_act(|s| s.act(body, &fenv, k, st))
                         }
                         Some((Bound::Op(c), _)) => {
                             let (body, fenv) = match self.call_frame(&c, args, env) {
                                 Ok(f) => f,
-                                Err(h) => return halted(h),
+                                Err(h) => return self.halted(h),
                             };
                             self.unfold_act(|s| s.act(body, &fenv, k, st))
                         }
@@ -278,7 +282,7 @@ impl<'a> Spec<'a> {
             ExprKind::If(c, a, b) => {
                 let c = match self.truth(c, env, &st, "an IF condition") {
                     Ok(c) => c,
-                    Err(h) => return halted(h),
+                    Err(h) => return self.halted(h),
                 };
                 match static_bool(&c) {
                     Some(true) => self.act(a, env, k, st),
@@ -300,7 +304,7 @@ impl<'a> Spec<'a> {
                 // the path where it does not
                 let c = match self.truth(a, env, &st, "an implication") {
                     Ok(c) => c,
-                    Err(h) => return halted(h),
+                    Err(h) => return self.halted(h),
                 };
                 match static_bool(&c) {
                     Some(true) => self.act(b, env, k, st),
@@ -325,7 +329,7 @@ impl<'a> Spec<'a> {
                 Some((Bound::Lazy(x, xenv), _)) => self.act(x, &xenv, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     if let Err(h) = self.no_let_effects(def) {
-                        return halted(h);
+                        return self.halted(h);
                     }
                     self.unfold_act(|s| s.act(&def.body, &at, k, st))
                 }
@@ -337,7 +341,7 @@ impl<'a> Spec<'a> {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let x = match self.value(rhs, env, &st) {
                         Ok(x) => x,
-                        Err(h) => return halted(h),
+                        Err(h) => return self.halted(h),
                     };
                     self.assign(v, x, k, st)
                 }
@@ -347,7 +351,7 @@ impl<'a> Spec<'a> {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let s = match self.stream(set, env, &st) {
                         Ok(s) => s,
-                        Err(h) => return halted(h),
+                        Err(h) => return self.halted(h),
                     };
                     self.assign_in(v, s, k, st)
                 }
@@ -359,7 +363,7 @@ impl<'a> Spec<'a> {
                     Some(v) if st.primed[v.index()].is_none() => {
                         let s = match self.subsets(&args[1], env, &st, id) {
                             Ok(s) => s,
-                            Err(h) => return halted(h),
+                            Err(h) => return self.halted(h),
                         };
                         self.assign_in(v, s, k, st)
                     }
@@ -370,7 +374,7 @@ impl<'a> Spec<'a> {
             ExprKind::Unchanged(x) => {
                 let vars = match self.unchanged_vars(x, env) {
                     Ok(v) => v,
-                    Err(h) => return halted(h),
+                    Err(h) => return self.halted(h),
                 };
                 self.unchanged(vars, k, st, e)
             }
@@ -378,7 +382,7 @@ impl<'a> Spec<'a> {
                 // `[A]_v` is `A \/ UNCHANGED v`
                 let vars = match self.unchanged_vars(v, env) {
                     Ok(v) => v,
-                    Err(h) => return halted(h),
+                    Err(h) => return self.halted(h),
                 };
                 let first = self.region(|s| s.act(a, env, k.clone(), st.clone()))?;
                 let second = self.region(|s| s.unchanged(vars, k, st, e))?;
@@ -500,16 +504,19 @@ impl<'a> Spec<'a> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
                 Some(o) => self.act(o, env, k, st),
-                None => halted(self.raise(
-                    FaultCause::EvalError,
-                    "Attempted to evaluate a CASE with no conditions true".into(),
-                    Some(e.id()),
-                )),
+                None => {
+                    let h = self.raise(
+                        FaultCause::EvalError,
+                        "Attempted to evaluate a CASE with no conditions true".into(),
+                        Some(e.id()),
+                    );
+                    self.halted(h)
+                }
             };
         };
         let c = match self.truth(p, env, &st, "a CASE guard") {
             Ok(c) => c,
-            Err(h) => return halted(h),
+            Err(h) => return self.halted(h),
         };
         match static_bool(&c) {
             Some(true) => self.act(x, env, k, st),
@@ -546,7 +553,7 @@ impl<'a> Spec<'a> {
     fn guard_value(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
         match self.truth(e, env, &st, "an action") {
             Ok(v) => self.guarded(v, k, st),
-            Err(h) => halted(h),
+            Err(h) => self.halted(h),
         }
     }
 
@@ -609,20 +616,20 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let sets = match self.bind_sets(binds, env, &st, id) {
             Ok(s) => s,
-            Err(h) => return halted(h),
+            Err(h) => return self.halted(h),
         };
         match super::value::all_static(&sets) {
             Some(statics) => {
                 let contexts = match self.contexts(&statics) {
                     Ok(c) => c,
-                    Err(h) => return halted(h),
+                    Err(h) => return self.halted(h),
                 };
                 let mut alts = Vec::with_capacity(contexts.len());
                 for ctx in contexts {
                     alts.push(self.region(|s| {
                         let frames = match s.bind_frames(binds, &ctx, id) {
                             Ok(f) => f,
-                            Err(h) => return halted(h),
+                            Err(h) => return s.halted(h),
                         };
                         let benv = push_frames(env, frames);
                         s.act(body, &benv, k.clone(), st.clone())
@@ -660,20 +667,20 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let sets = match self.bind_sets(binds, env, &st, id) {
             Ok(s) => s,
-            Err(h) => return halted(h),
+            Err(h) => return self.halted(h),
         };
         let Some(statics) = super::value::all_static(&sets) else {
             return unsupported("a universal action over a set known only at run time");
         };
         let contexts = match self.contexts(&statics) {
             Ok(c) => c,
-            Err(h) => return halted(h),
+            Err(h) => return self.halted(h),
         };
         let mut envs = Vec::with_capacity(contexts.len());
         for ctx in &contexts {
             match self.bind_frames(binds, ctx, id) {
                 Ok(frames) => envs.push(push_frames(env, frames)),
-                Err(h) => return halted(h),
+                Err(h) => return self.halted(h),
             }
         }
         let Some((first, rest)) = envs.split_first() else {
@@ -775,7 +782,7 @@ impl<'a> Spec<'a> {
                 Some(x) => {
                     let eq = match self.eq(x, cur, Some(e.id())) {
                         Ok(eq) => eq,
-                        Err(h) => return halted(h),
+                        Err(h) => return self.halted(h),
                     };
                     ok = self.connect(true, ok, eq);
                 }
@@ -791,11 +798,14 @@ impl<'a> Spec<'a> {
         if let Some(v) = st.primed.iter().position(Option::is_none) {
             let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
             return match st.mode {
-                Mode::Init => halted(self.raise(
-                    FaultCause::EvalError,
-                    format!("The variable {name} was not initialized by the initial predicate"),
-                    None,
-                )),
+                Mode::Init => {
+                    let h = self.raise(
+                        FaultCause::EvalError,
+                        format!("The variable {name} was not initialized by the initial predicate"),
+                        None,
+                    );
+                    self.halted(h)
+                }
                 Mode::Next | Mode::State | Mode::Candidate | Mode::Step | Mode::Primed => {
                     let site = self.site(
                         FaultCause::EvalError,
@@ -856,7 +866,11 @@ impl<'a> Spec<'a> {
         };
         self.b.open();
         let before = std::mem::replace(&mut self.stage, *stage);
-        let r = self.truth(c, &None, &st, "a constraint");
+        // a path that stops belongs to the constraint's stage, so its site is made in it
+        let r = match self.truth(c, &None, &st, "a constraint") {
+            Ok(v) => Ok(v),
+            Err(h) => Err(self.fails(h)),
+        };
         self.stage = before;
         let j = match r {
             Ok(v) => match static_bool(&v) {
@@ -873,7 +887,7 @@ impl<'a> Spec<'a> {
                     })
                 }
             },
-            Err(h) => h.fails().map(Fails::judge),
+            Err(f) => f.map(Fails::judge),
         };
         let stmts = self.b.close();
         j.map(|j| judge_prefix(stmts, j))

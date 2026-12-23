@@ -20,27 +20,27 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_lir::budget::NodeBudget;
-use warpspec_sema::evaluation::{Entry, FunctionTarget, JavaOperator};
+use warpspec_sema::evaluation::{Constructor, Entry, FunctionTarget, JavaOperator};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
 };
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::plan::ResolvedProgram;
 use warpspec_sema::startup::CompilerInput;
-use warpspec_value::canon::{CanonValue, Node, Sorts, Store};
+use warpspec_value::canon::{CanonValue, Node, Sorts, Store, ops};
 
 use super::callgraph::kept;
-use super::domain::{Lazy, Val};
+use super::domain::{Lazy, Limits, Val};
 use super::facts::{Listing, SetFacts};
 use super::proof::{Operation, converted};
 use super::transfer::{
     AsSequence, Binding, BooleanResult, Closure, Cx, Env, Flow, Halt, IntCmp, IntOp, Kit,
-    MEMBER_LIMIT, NormalizedMembers, Operand, R, SetOp, SetUnary, Summary, Target, Tested, gap,
-    identity, proven, too_large,
+    MEMBER_LIMIT, NormalizedMembers, Operand, R, SetOp, SetUnary, Summary, Target, Tested, Uses,
+    gap, identity, proven, too_large,
 };
 use super::{
     Application, Applications, Cover, FoldMethod, FoldProof, FoldWalk, MemberShape, OperatorCall,
@@ -103,11 +103,30 @@ enum Step<'p> {
     Applied(Flow<'p, Val>),
 }
 
+/// The `KeepLazy` flag of TLC's `EvalControl`, which decides whether a constructor over sets
+/// TLC computes at once builds its function. `Tool` hands the control it was given to every
+/// operand of every form, and sets the flag in one place, on the function an application
+/// applies. An application's key and the body it enters take the control of the application
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
-    Value,
-    Target(FunctionTarget),
+    /// The flag is clear, as at the start of every action, predicate and constant
+    Build,
+    /// The flag is set
+    KeepLazy,
+    /// A value read with the flag clear that TLC keeps from its first use (`LazyValue`). TLC
+    /// ignores the flag when it reuses one, so an earlier use may have set it
+    Cached,
+    /// The flag is set, and of the function the expression ends on only the domain is read
     Domain,
+}
+
+impl From<FunctionTarget> for Control {
+    fn from(target: FunctionTarget) -> Self {
+        match target {
+            FunctionTarget::Reduce => Control::Build,
+            FunctionTarget::KeepLazy => Control::KeepLazy,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +136,13 @@ enum Reads {
     Domain(ExprId),
     Constraint,
     Length,
+}
+
+/// What TLC's constant processing makes of a definition
+#[derive(Clone, Copy)]
+enum ConstantEnd {
+    Value,
+    Error,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +160,32 @@ struct FoldCall<'p> {
     op: Closure<'p>,
 }
 
+/// The function constructors whose errors depend on whether TLC built the function
+#[derive(Default)]
+struct Constructors {
+    /// Read without evaluating every entry, for one entry or for the domain
+    entered: HashSet<ExprId>,
+    /// Built with an entry that may fail, in a value TLC keeps from its first use
+    failing: HashSet<ExprId>,
+}
+
+/// How the values TLC keeps from their first use (`LazyValue`), an operator's arguments and
+/// the definitions of a LET it evaluates for a value, were read, each by its expression
+#[derive(Default)]
+struct KeptReads {
+    /// Read where `KeepLazy` may be set, which leaves a function TLC makes in it unbuilt
+    lazily: HashSet<ExprId>,
+    /// Read with the flag clear, making a function whose form the flag decides
+    built: HashSet<ExprId>,
+    /// Those of both kinds an earlier walk met. Any use of one may find the other's value
+    shared: HashSet<ExprId>,
+    /// Those being evaluated now, outermost first
+    open: Vec<ExprId>,
+    /// Whether an entry of a function made unbuilt is being evaluated, which TLC evaluates
+    /// under the control of a later use
+    entry: bool,
+}
+
 /// The evaluator, and the proof of every expression it has evaluated
 pub(crate) struct Rules<'p> {
     pub kit: Kit<'p>,
@@ -142,12 +194,18 @@ pub(crate) struct Rules<'p> {
     proofs: HashMap<ExprId, Summary>,
     applications: Applications<'p>,
     control: Control,
+    constructors: Constructors,
+    kept_reads: KeptReads,
     reads: Reads,
     depth: usize,
     steps: u64,
     expansion: NodeBudget,
     /// How TLC holds each kept definition's value, read once from the value startup admitted
     kept_facts: HashMap<OpId, SetFacts>,
+    /// How TLC's constant processing ends on each definition used as a function target
+    constant_ends: HashMap<OpId, ConstantEnd>,
+    /// The integers a comparison held against one known only by its bounds
+    pub(super) limits: Limits,
 }
 
 impl<'p> ShapeFrames<'p> for Env<'p> {
@@ -156,12 +214,12 @@ impl<'p> ShapeFrames<'p> for Env<'p> {
     }
 
     fn let_group(&self, g: &'p LetGroup) -> Self {
-        let_frame(g, self)
+        let_frame(g, self, Uses::Shared)
     }
 
     fn alias(&self, slot: LocalSlot) -> Option<(&'p Expr, Self)> {
         match self.lookup(slot)? {
-            (Binding::Def { group, idx }, frame) => {
+            (Binding::Def { group, idx, .. }, frame) => {
                 let def = &group.defs[idx];
                 def.params.is_empty().then_some((&def.body, frame))
             }
@@ -183,13 +241,36 @@ impl<'p> Rules<'p> {
             program: input.program,
             proofs: HashMap::new(),
             applications: Applications::default(),
-            control: Control::Value,
+            control: Control::Build,
+            constructors: Constructors::default(),
+            kept_reads: KeptReads::default(),
             reads: Reads::Value,
             depth: 0,
             steps: 0,
             expansion: NodeBudget::default(),
             kept_facts: HashMap::new(),
+            constant_ends: HashMap::new(),
+            limits: Limits::default(),
         }
+    }
+
+    /// Reads the values TLC keeps from their first use as either use of one in `shared` left it
+    pub fn sharing(mut self, shared: HashSet<ExprId>) -> Self {
+        self.kept_reads.shared = shared;
+        self
+    }
+
+    /// The kept values some use may read as another use left them, where this walk met one it
+    /// did not know of and so may have taken an unbuilt function for a built one
+    pub fn newly_shared(&self) -> Option<HashSet<ExprId>> {
+        let KeptReads {
+            lazily,
+            built,
+            shared,
+            ..
+        } = &self.kept_reads;
+        let met: HashSet<ExprId> = lazily.intersection(built).copied().collect();
+        (!met.is_subset(shared)).then(|| met.union(shared).copied().collect())
     }
 
     /// Joins `s` into `e`'s proof, for a step the caller completed past `e` itself
@@ -207,7 +288,7 @@ impl<'p> Rules<'p> {
             && let ExprKind::Builtin(BuiltinId::Domain, args) = &e.kind
             && let [operand] = args.as_slice()
         {
-            let plan = if self.control == Control::Target(FunctionTarget::KeepLazy) {
+            let plan = if self.control == Control::KeepLazy {
                 Application::LazyDomain(operand)
             } else {
                 Application::EagerOperands(BuiltinId::Domain, args)
@@ -295,6 +376,9 @@ impl<'p> Rules<'p> {
             if bind.tuple || bind.n != 1 {
                 return gap(at, "a constructor without one scalar bound");
             }
+            if scope.is_some() {
+                self.kept_reads.lazily.insert(target.id());
+            }
             Application::Selected(Selection::Constructor {
                 scope,
                 target,
@@ -304,15 +388,28 @@ impl<'p> Rules<'p> {
             })
         } else {
             let values = self
-                .target_value(f, cx.clone(), control)?
-                .built_function(at)?;
+                .controlled(control.into(), |this| this.eval(f, cx.clone()))?
+                .proven_function(at)?;
             self.prove_application(at, entry, Application::EagerFunction(f, args))?;
             return values
                 .bind_with(|fv, facts, c| {
+                    if entry != Entry::Value && facts.may_be_unbuilt(&fv) {
+                        return identity(
+                            at,
+                            "an action applies a function TLC may keep unbuilt, whose body it \
+                             walks as an action until something has built the function",
+                        );
+                    }
                     let taken = facts.taken();
-                    let ks = self.without_target(|this| this.each_with(args, c))?;
+                    // an unbuilt function evaluates its entry under the control of this use
+                    let unbuilt = facts.may_be_unbuilt(&fv);
+                    if unbuilt {
+                        self.makes_function();
+                    }
+                    let entered = unbuilt && self.control != Control::Build;
+                    let ks = self.operand(|this| this.each_with(args, c))?;
                     let ks = ks.bind(|ks, c| {
-                        Self::key_compared(at, facts, &ks)?;
+                        Self::key_compared(at, &fv, facts, &ks)?;
                         let ks: Vec<Val> = ks.into_iter().map(|(k, _)| k).collect();
                         Ok(self.kit.pass(c).map(|()| ks.clone()))
                     })?;
@@ -323,7 +420,10 @@ impl<'p> Rules<'p> {
                             key.bind(|k, c| self.kit.apply(at, &fv, &k, c))
                         }
                     })?;
-                    Ok(applied.with_facts(|_| taken))
+                    Ok(applied.with_facts(|v| match entered {
+                        true => taken.kept_unbuilt(v),
+                        false => taken,
+                    }))
                 })
                 .map(Step::Applied);
         };
@@ -331,19 +431,103 @@ impl<'p> Rules<'p> {
         Ok(Step::Enter(plan))
     }
 
-    /// Propagate the control through calls and composite operands, but not to the key
-    fn target_value(
-        &mut self,
-        e: &'p Expr,
-        cx: Cx<'p>,
-        control: FunctionTarget,
-    ) -> R<Flow<'p, Val>> {
-        self.controlled(Control::Target(control), |this| this.eval(e, cx))
+    /// Evaluate an operand of an expression whose domain alone may be read, which passes that
+    /// demand only to the expression it ends on
+    fn operand<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let control = match self.control {
+            Control::Domain => Control::KeepLazy,
+            Control::Build | Control::KeepLazy | Control::Cached => self.control,
+        };
+        self.controlled(control, f)
     }
 
-    /// Evaluate a subexpression outside any enclosing function-target control
-    fn without_target<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        self.controlled(Control::Value, f)
+    /// Evaluate with the flag clear whatever the use, as startup computes a constant and a
+    /// Java method runs an operator (`EvalControl.Clear`)
+    fn cleared<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let open = std::mem::take(&mut self.kept_reads.open);
+        let entry = std::mem::replace(&mut self.kept_reads.entry, false);
+        let result = self.controlled(Control::Build, f);
+        self.kept_reads.open = open;
+        self.kept_reads.entry = entry;
+        result
+    }
+
+    /// Reads the value `e` TLC keeps from its first use, under the control `f` evaluates it
+    fn kept_value<T>(&mut self, e: &Expr, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let reads = &mut self.kept_reads;
+        // under `Cached` the flag may be set, by the use that left the value being read
+        if self.control != Control::Build || reads.entry {
+            reads.lazily.insert(e.id());
+        }
+        let control = match self.control {
+            Control::Build if reads.shared.contains(&e.id()) => Control::Cached,
+            Control::Build | Control::Cached | Control::KeepLazy | Control::Domain => self.control,
+        };
+        reads.open.push(e.id());
+        let result = self.controlled(control, f);
+        self.kept_reads.open.pop();
+        result
+    }
+
+    /// Evaluates an entry of a function TLC makes, `unbuilt` where it evaluates the entry only
+    /// as a use asks for it
+    fn entry<T>(&mut self, unbuilt: bool, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let outer = self.kept_reads.entry;
+        self.kept_reads.entry = outer || unbuilt;
+        let result = f(self);
+        self.kept_reads.entry = outer;
+        result
+    }
+
+    /// Records that the flag decides how TLC makes a function here, where it may be clear
+    fn makes_function(&mut self) {
+        if self.control == Control::Build {
+            let KeptReads { built, open, .. } = &mut self.kept_reads;
+            built.extend(open.iter().copied());
+        }
+    }
+
+    /// Records the kept values whose text a membership test in the set `e` reads in place of
+    /// their value ([`member_shape`])
+    fn reads_shape(&mut self, e: &'p Expr, env: &Env<'p>) {
+        if self.control == Control::Build && !self.kept_reads.entry {
+            return;
+        }
+        if let ExprKind::Local(s) = &e.kind {
+            if let Some((x, at)) = env.alias(*s) {
+                self.kept_reads.lazily.insert(x.id());
+                self.reads_shape(x, &at);
+            }
+        } else if let ExprKind::Let(g, body) = &e.kind {
+            self.reads_shape(body, &let_frame(g, env, Uses::Shared));
+        } else if matches!(
+            e.kind,
+            ExprKind::Label(_)
+                | ExprKind::RecordSet(_)
+                | ExprKind::FuncSet(..)
+                | ExprKind::Builtin(BuiltinId::Union | BuiltinId::Subset, _)
+        ) {
+            e.each_child(&mut |x| self.reads_shape(x, env));
+        }
+    }
+
+    /// Records that `target` is read without evaluating every entry
+    fn enter_constructor(&mut self, target: &Expr) -> R<()> {
+        self.constructors.entered.insert(target.id());
+        self.one_failure(target)
+    }
+
+    /// TLC raises the error of a failing entry where it builds the function, which it need not
+    /// where a use of the same kept value entered it unbuilt first
+    fn one_failure(&self, target: &Expr) -> R<()> {
+        let Constructors { entered, failing } = &self.constructors;
+        match entered.contains(&target.id()) && failing.contains(&target.id()) {
+            true => gap(
+                target,
+                "a function TLC may keep unbuilt from its first use, with an entry that may fail",
+            ),
+            false => Ok(()),
+        }
     }
 
     fn controlled<T>(&mut self, control: Control, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
@@ -468,10 +652,11 @@ impl<'p> Rules<'p> {
                     | ExprKind::FuncCons(..)
             )
         {
-            let values = self.target_value(e, cx, FunctionTarget::KeepLazy)?;
+            let values = self.operand(|this| this.eval(e, cx))?;
             return self.materialized(e, values);
         }
         self.tick(e)?;
+        let guards = cx.guards();
         let (cx, before) = cx.split();
         let f = if let ExprKind::Builtin(BuiltinId::SelectSeq, args) = &e.kind {
             self.select_seq(e, args, cx)?
@@ -498,6 +683,10 @@ impl<'p> Rules<'p> {
             }
         }
         self.record(e, f.summary());
+        let f = match keeps_guards(e) {
+            true => f,
+            false => f.guarded_by(&guards),
+        };
         Ok(f.after(before))
     }
 
@@ -576,13 +765,15 @@ impl<'p> Rules<'p> {
     /// function held as `f` says by comparing it with them (`FcnRcdValue.lookupIndex`,
     /// membership in an unbuilt function's bound set): a key that is or holds a record
     /// product, or a function that holds one anywhere, compares as
-    /// [`Self::fields_compared`] says. A string key of a record only matches its names
-    fn key_compared(at: &Expr, f: SetFacts, ks: &[Facted]) -> R<()> {
+    /// [`Self::fields_compared`] says. A string key of a record only matches its names, and
+    /// an atom among the atoms `f` is defined on meets no record
+    fn key_compared(at: &Expr, f: &Val, facts: SetFacts, ks: &[Facted]) -> R<()> {
         let named = matches!(ks, [(Val::Canon(c), _)] if matches!(c.node(), Node::Str(_)));
+        let plain = matches!(ks, [(k, _)] if is_atom(k)) && is_keyed_by_atoms(f);
         let keyed = ks
             .iter()
             .any(|(k, f)| f.of_value(k).compares_record_fields());
-        Self::declines_fields(at, keyed || (f.deep_record_fields && !named))
+        Self::declines_fields(at, keyed || (facts.deep_record_fields && !named && !plain))
     }
 
     /// How TLC holds a definition startup kept, read from the value startup admitted
@@ -598,10 +789,14 @@ impl<'p> Rules<'p> {
             .or_insert_with(|| SetFacts::admitted(sorts, v))
     }
 
-    /// A stored function has no constructor left to defer
+    /// A stored function has no constructor left to defer, and its domain is held as the
+    /// function's own facts say
     fn materialized(&self, at: &Expr, values: Flow<'p, Val>) -> R<Flow<'p, Val>> {
         if self.control == Control::Domain {
-            values.bind(|v, c| self.kit.set_unary(at, SetUnary::Domain, &v, c))
+            values.bind_with(|v, facts, c| {
+                let domain = self.kit.set_unary(at, SetUnary::Domain, &v, c)?;
+                Ok(domain.with_facts(|d| facts.domain(d)))
+            })
         } else {
             Ok(values)
         }
@@ -635,6 +830,7 @@ impl<'p> Rules<'p> {
     /// Every path the action `e` may take from `cx`, recorded as `e`'s proof
     pub fn act(&mut self, e: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, ()>> {
         self.tick(e)?;
+        let guards = cx.guards();
         let (cx, before) = cx.split();
         let entry = cx.entry(self.input.config.after_assigned);
         let f = match self.plan(e, entry, &cx)? {
@@ -663,6 +859,10 @@ impl<'p> Rules<'p> {
         };
         Self::bounded(e, &f)?;
         self.record(e, f.summary());
+        let f = match keeps_guards(e) {
+            true => f,
+            false => f.guarded_by(&guards),
+        };
         Ok(f.after(before))
     }
 
@@ -677,10 +877,7 @@ impl<'p> Rules<'p> {
 
     fn truth(&mut self, x: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, BooleanResult>> {
         // only a selected arm inherits the domain demand, not its guard
-        let f = match self.control {
-            Control::Domain => self.target_value(x, cx, FunctionTarget::KeepLazy)?,
-            Control::Value | Control::Target(_) => self.eval(x, cx)?,
-        };
+        let f = self.operand(|this| this.eval(x, cx))?;
         f.bind(|v, c| Ok(self.kit.as_bool(x, &v, c)))
     }
 
@@ -809,7 +1006,7 @@ impl<'p> Rules<'p> {
         cx: Cx<'p>,
     ) -> R<Flow<'p, Tested>> {
         let (inner, before) = cx.split();
-        let f = self.without_target(|this| this.shape_parts(at, shape, inner))?;
+        let f = self.shape_parts(at, shape, inner)?;
         if f.summary().effects != EffectSummary::default() {
             return identity(
                 at,
@@ -926,6 +1123,12 @@ impl<'p> Rules<'p> {
             }
             Application::Selected(selection) => return self.selected(e, selection, cx, Self::eval),
             Application::LazyOperator(OperatorCall::Global(id, args)) => {
+                if args.is_empty()
+                    && self.program.ops[id].startup.keeps_value()
+                    && self.control != Control::Build
+                {
+                    return self.computed_constant(e, id, cx);
+                }
                 return self.call(e, id, args, cx);
             }
             Application::LazyOperator(OperatorCall::Local(slot, args)) => {
@@ -940,8 +1143,92 @@ impl<'p> Rules<'p> {
                 return gap(e, "invalid value entry");
             }
         }
+        // the forms definitions nest through keep a small frame of their own, so a deep chain
+        // of them reaches the analysis's budgets before it runs out of stack
+        match &e.kind {
+            ExprKind::Local(s) => self.local(e, *s, cx),
+            ExprKind::Label(x) => self.eval_as(x, cx, usage),
+            ExprKind::If(c, a, b) => self.branch(c, a, b, cx),
+            ExprKind::Let(g, body) => self.scoped(g, body, cx),
+            ExprKind::Eq(a, b) => self.equality(e, a, b, cx),
+            ExprKind::Neq(a, b) => {
+                let eq = self.equality(e, a, b, cx)?;
+                self.negate(eq, e)
+            }
+            ExprKind::Lit(_)
+            | ExprKind::Const(_)
+            | ExprKind::EvalError(_)
+            | ExprKind::Unsupported(_)
+            | ExprKind::Var(_)
+            | ExprKind::Primed(_)
+            | ExprKind::Prime(_)
+            | ExprKind::Fresh(_)
+            | ExprKind::Call(..)
+            | ExprKind::CallLocal(..)
+            | ExprKind::Lambda(_)
+            | ExprKind::OpRef(_)
+            | ExprKind::Builtin(..)
+            | ExprKind::And(_)
+            | ExprKind::Or(_)
+            | ExprKind::Not(_)
+            | ExprKind::Implies(..)
+            | ExprKind::Equiv(..)
+            | ExprKind::In(..)
+            | ExprKind::NotIn(..)
+            | ExprKind::Case(..)
+            | ExprKind::Quant(..)
+            | ExprKind::Choose(..)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetFilter(..)
+            | ExprKind::SetMap(..)
+            | ExprKind::FuncCons(..)
+            | ExprKind::FuncSet(..)
+            | ExprKind::Record(_)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Except(..)
+            | ExprKind::App(..)
+            | ExprKind::Field(..)
+            | ExprKind::Tuple(_)
+            | ExprKind::Product(_)
+            | ExprKind::Unchanged(_)
+            | ExprKind::SquareAct(..)
+            | ExprKind::AngleAct(..)
+            | ExprKind::Compose(..)
+            | ExprKind::Enabled(_)
+            | ExprKind::Temporal(..) => self.form(e, cx, usage),
+        }
+    }
+
+    fn branch(&mut self, c: &'p Expr, a: &'p Expr, b: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        self.truth(c, cx)?.bind(|t, c| match t.holds() {
+            true => self.eval(a, c),
+            false => self.eval(b, c),
+        })
+    }
+
+    fn scoped(&mut self, g: &'p LetGroup, body: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        let caller = cx.env.clone();
+        let env = let_frame(g, &caller, Uses::Shared);
+        Ok(self.eval(body, cx.with_env(env))?.rescope(&caller))
+    }
+
+    fn equality(&mut self, e: &'p Expr, a: &'p Expr, b: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        self.pair_with(a, b, cx)?.bind(|((x, fx), (y, fy)), c| {
+            Self::fields_compared(e, &[fx.of_value(&x), fy.of_value(&y)])?;
+            self.kit.equal(e, &x, &y, c)
+        })
+    }
+
+    /// Every other form [`Self::value`] evaluates in place
+    fn form(&mut self, e: &'p Expr, cx: Cx<'p>, usage: SetUse) -> R<Flow<'p, Val>> {
         let program = self.program;
         match &e.kind {
+            ExprKind::Local(_)
+            | ExprKind::Label(_)
+            | ExprKind::If(..)
+            | ExprKind::Let(..)
+            | ExprKind::Eq(..)
+            | ExprKind::Neq(..) => gap(e, "a form its own rule evaluates"),
             ExprKind::Lit(Literal::Int(i)) => self.kit.int_lit(e, *i, cx),
             ExprKind::Lit(Literal::Bool(b)) => Ok(self.kit.bool_lit(*b, cx)),
             ExprKind::Lit(Literal::Str(n)) => self.kit.str_lit(e, program.names.text(*n), cx),
@@ -953,8 +1240,6 @@ impl<'p> Rules<'p> {
             },
             ExprKind::EvalError(_) => Ok(self.kit.eval_error(e, cx)),
             ExprKind::Unsupported(why) => gap(e, why.to_string()),
-            ExprKind::Local(s) => self.local(e, *s, cx),
-            ExprKind::Label(x) => self.eval_as(x, cx, usage),
             ExprKind::Var(v) => {
                 match self.reads {
                     Reads::Successor(root) if cx.target() == Target::Next => {
@@ -993,7 +1278,7 @@ impl<'p> Rules<'p> {
             ExprKind::And(xs) => self.junction(xs, true, cx),
             ExprKind::Or(xs) => self.junction(xs, false, cx),
             ExprKind::Not(x) => {
-                let f = self.without_target(|this| this.eval(x, cx))?;
+                let f = self.eval(x, cx)?;
                 self.negate(f, x)
             }
             ExprKind::Implies(a, b) => {
@@ -1013,23 +1298,9 @@ impl<'p> Rules<'p> {
                     fb.bind(|u, c| Ok(self.kit.bool_lit(t.holds() == u.holds(), c)))
                 })
             }
-            ExprKind::Eq(a, b) => {
-                let f = self.pair_with(a, b, cx)?;
-                f.bind(|((x, fx), (y, fy)), c| {
-                    Self::fields_compared(e, &[fx.of_value(&x), fy.of_value(&y)])?;
-                    self.kit.equal(e, &x, &y, c)
-                })
-            }
-            ExprKind::Neq(a, b) => {
-                let f = self.pair_with(a, b, cx)?;
-                let eq = f.bind(|((x, fx), (y, fy)), c| {
-                    Self::fields_compared(e, &[fx.of_value(&x), fy.of_value(&y)])?;
-                    self.kit.equal(e, &x, &y, c)
-                })?;
-                self.negate(eq, e)
-            }
             ExprKind::In(a, b) | ExprKind::NotIn(a, b) => {
                 let shape = member_shape(self.input, b, cx.env.clone());
+                self.reads_shape(b, &cx.env);
                 let m = self
                     .eval(a, cx)?
                     .bind_with(|x, fx, c| self.membership(e, b, &shape, &x, fx, c))?;
@@ -1039,23 +1310,9 @@ impl<'p> Rules<'p> {
                     Ok(m)
                 }
             }
-            ExprKind::If(c, a, b) => {
-                let f = self.truth(c, cx)?;
-                f.bind(|t, c| match t.holds() {
-                    true => self.eval(a, c),
-                    false => self.eval(b, c),
-                })
-            }
             ExprKind::Case(arms, other) => self.case_value(e, arms, other.as_deref(), cx),
-            ExprKind::Let(g, body) => {
-                let caller = cx.env.clone();
-                let env = let_frame(g, &caller);
-                Ok(self.eval(body, cx.with_env(env))?.rescope(&caller))
-            }
-            ExprKind::Quant(forall, binds, body) => {
-                self.without_target(|this| this.quant_value(e, *forall, binds, body, cx))
-            }
-            ExprKind::Choose(b, body) => self.without_target(|this| this.choose(e, b, body, cx)),
+            ExprKind::Quant(forall, binds, body) => self.quant_value(e, *forall, binds, body, cx),
+            ExprKind::Choose(b, body) => self.choose(e, b, body, cx),
             ExprKind::SetEnum(xs) => {
                 let f = self.each_with(xs, cx)?;
                 f.bind(|vs, c| {
@@ -1074,15 +1331,14 @@ impl<'p> Rules<'p> {
                         .with_facts(|v| SetFacts::listed(self.sorts(), n, &elems, v)))
                 })
             }
-            ExprKind::SetFilter(b, body) => self.without_target(|this| this.filter(e, b, body, cx)),
-            ExprKind::SetMap(body, binds) => {
-                self.without_target(|this| this.set_map(e, body, binds, cx))
-            }
+            ExprKind::SetFilter(b, body) => self.filter(e, b, body, cx),
+            ExprKind::SetMap(body, binds) => self.set_map(e, body, binds, cx),
             ExprKind::FuncCons(binds, _) if self.control == Control::Domain => {
                 let [b] = binds.as_slice() else {
                     return gap(e, "a lazy domain of several bounds");
                 };
-                self.target_value(&b.set, cx, FunctionTarget::KeepLazy)
+                self.enter_constructor(e)?;
+                self.operand(|this| this.eval(&b.set, cx))
             }
             ExprKind::FuncCons(binds, body) => self.func_cons(e, binds, body, cx),
             ExprKind::FuncSet(a, b) => {
@@ -1113,7 +1369,7 @@ impl<'p> Rules<'p> {
                 })
             }
             ExprKind::RecordSet(fields) => {
-                let f = self.without_target(|this| this.fields(fields, cx))?;
+                let f = self.fields(fields, cx)?;
                 f.bind(|fs, c| {
                     let parts: Vec<SetFacts> =
                         fields.iter().map(|(_, x)| self.facts_of(x)).collect();
@@ -1152,7 +1408,7 @@ impl<'p> Rules<'p> {
                 })
             }
             ExprKind::Product(xs) => {
-                let f = self.without_target(|this| this.each(xs, cx))?;
+                let f = self.each(xs, cx)?;
                 f.bind(|vs, c| {
                     let parts: Vec<SetFacts> = xs.iter().map(|x| self.facts_of(x)).collect();
                     let factors: Vec<_> = vs.iter().zip(parts.iter().copied()).collect();
@@ -1212,13 +1468,11 @@ impl<'p> Rules<'p> {
 
     /// `v = v'`, as UNCHANGED or the stuttering half of `[A]_v` reads where it assigns nothing
     fn same_value(&mut self, at: &'p Expr, x: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        self.without_target(|this| {
-            let now = this.eval(x, cx)?;
-            now.bind(|a, c| {
-                let next = c.primed(at)?;
-                let then = this.eval(x, next)?.unprime(&c);
-                then.bind(|b, c| this.kit.equal(at, &a, &b, c))
-            })
+        let now = self.eval(x, cx)?;
+        now.bind(|a, c| {
+            let next = c.primed(at)?;
+            let then = self.eval(x, next)?.unprime(&c);
+            then.bind(|b, c| self.kit.equal(at, &a, &b, c))
         })
     }
 
@@ -1273,9 +1527,15 @@ impl<'p> Rules<'p> {
             Binding::Val(v, facts) => self.materialized(at, self.kit.bound(&v, facts, cx)),
             Binding::Deferred { e, env } => {
                 let caller = cx.env.clone();
-                Ok(self.eval(e, cx.with_env(env))?.rescope(&caller))
+                let f = self.kept_value(e, |this| this.eval(e, cx.with_env(env)))?;
+                Ok(f.rescope(&caller))
             }
-            Binding::Def { group, idx } => self.def_value(at, group, idx, frame, cx),
+            Binding::Def { group, idx, uses } => match uses {
+                Uses::Own => self.def_value(at, group, idx, frame, cx),
+                Uses::Shared => self.kept_value(&group.defs[idx].body, |this| {
+                    this.def_value(at, group, idx, frame, cx)
+                }),
+            },
             Binding::Op(c) => {
                 let c = self.applied(at, c, 0)?;
                 self.apply_value(at, c, Vec::new(), cx)
@@ -1283,7 +1543,8 @@ impl<'p> Rules<'p> {
         }
     }
 
-    /// A zero-argument LET definition's value, kept in its frame where it reads one state
+    /// A zero-argument LET definition's value, kept in its frame where it reads one state and
+    /// every use finds it made alike
     fn def_value(
         &mut self,
         at: &'p Expr,
@@ -1297,12 +1558,17 @@ impl<'p> Rules<'p> {
             return gap(at, "a LET operator used as a value");
         }
         let caller = cx.env.clone();
-        if frame.stable(idx) && cx.fixed() && self.control == Control::Value {
+        if frame.stable(idx)
+            && cx.fixed()
+            && (self.control == Control::Build
+                || self.control == Control::Cached && self.kept_reads.shared.contains(&d.body.id()))
+        {
             if let Some(m) = frame.memo(idx) {
                 return Ok(Flow::replay(&m, &cx));
             }
             self.enter(at)?;
-            let (inner, _) = cx.with_env(frame.clone()).split();
+            // every path that uses the frame reads the value kept here
+            let (inner, _) = cx.unguarded().with_env(frame.clone()).split();
             let f = self.eval(&d.body, inner)?;
             self.leave();
             let m = Rc::new(f.memo());
@@ -1320,6 +1586,52 @@ impl<'p> Rules<'p> {
         let op = &self.program.ops[id];
         let binds = self.bind_args(at, &op.params, args, &cx)?;
         self.apply_value(at, Closure::Global(id), binds, cx)
+    }
+
+    /// A constant definition read where TLC may keep a function unbuilt, whose value startup has
+    /// yet to compute: TLC computes it once in its constant processing, outside any target, and
+    /// hands each use that one value, whose facts say whether TLC may keep a function
+    /// in it unbuilt. Where that computation fails, TLC keeps the definition's body instead
+    /// and evaluates it on each use
+    fn computed_constant(&mut self, at: &'p Expr, id: OpId, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        match self.constant_ends(at, id)? {
+            ConstantEnd::Value => {
+                let values = self.cleared(|this| this.call(at, id, &[], cx))?;
+                self.materialized(at, values)
+            }
+            ConstantEnd::Error => self.call(at, id, &[], cx),
+        }
+    }
+
+    /// How TLC's constant processing ends on the definition `id`. TLC drops a computation
+    /// that fails, so an evaluator of its own makes it and proves nothing of the uses here
+    fn constant_ends(&mut self, at: &'p Expr, id: OpId) -> R<ConstantEnd> {
+        if let Some(end) = self.constant_ends.get(&id) {
+            return Ok(*end);
+        }
+        // a definition that names itself stays within this evaluator's bounds
+        let mut trial = Rules {
+            depth: self.depth,
+            steps: self.steps,
+            ..Rules::new(self.input)
+        };
+        trial.enter(at)?;
+        let f = trial.call(at, id, &[], Cx::state(Vec::new()))?;
+        self.steps = trial.steps;
+        let s = f.summary();
+        let end = match (s.effects.any(), f.len(), s.may_fault) {
+            (false, 1, false) => ConstantEnd::Value,
+            // its one outcome is the error
+            (false, 1, true) => ConstantEnd::Error,
+            (true, _, _) | (false, _, _) => {
+                return gap(
+                    at,
+                    "a constant function whose computation at startup may fail or act",
+                );
+            }
+        };
+        self.constant_ends.insert(id, end);
+        Ok(end)
     }
 
     /// A function's key is a value even when the selected body is an action
@@ -1347,12 +1659,11 @@ impl<'p> Rules<'p> {
                     }
                     None => cx.env.clone(),
                 };
+                self.enter_constructor(target)?;
                 let domains = self
-                    .target_value(
-                        &bind.set,
-                        cx.with_env(base.clone()),
-                        FunctionTarget::KeepLazy,
-                    )?
+                    .controlled(Control::KeepLazy, |this| {
+                        this.eval(&bind.set, cx.with_env(base.clone()))
+                    })?
                     .rescope(&cx.env);
                 self.record(target, domains.summary());
                 (domains, key, body, base, None)
@@ -1387,7 +1698,7 @@ impl<'p> Rules<'p> {
             {
                 return gap(at, "an application without a finite set domain");
             }
-            self.without_target(|this| this.eval(arg, c))?
+            self.operand(|this| this.eval(arg, c))?
                 .bind_with(|a, fa, c| {
                     // the key is tested in the bound set as `\in` tests it, record fields and
                     // powerset walks alike
@@ -1433,9 +1744,9 @@ impl<'p> Rules<'p> {
                 let binds = self.bind_args(at, &self.params_of(&c), args, &cx)?;
                 self.apply_value(at, c, binds, cx)
             }
-            Binding::Def { group, idx } => {
+            Binding::Def { group, idx, .. } => {
                 if args.is_empty() {
-                    return self.def_value(at, group, idx, frame, cx);
+                    return self.local(at, s, cx);
                 }
                 let binds = self.bind_args(at, &group.defs[idx].params, args, &cx)?;
                 self.apply_value(at, Closure::Def { group, idx, frame }, binds, cx)
@@ -1501,7 +1812,9 @@ impl<'p> Rules<'p> {
         };
         match cx.env.lookup(slot) {
             Some((Binding::Op(c), _)) => Ok(c),
-            Some((Binding::Def { group, idx }, frame)) => Ok(Closure::Def { group, idx, frame }),
+            Some((Binding::Def { group, idx, .. }, frame)) => {
+                Ok(Closure::Def { group, idx, frame })
+            }
             Some((Binding::Val(..) | Binding::Deferred { .. }, _)) | None => {
                 gap(a, "a value passed where an operator is needed")
             }
@@ -1579,13 +1892,11 @@ impl<'p> Rules<'p> {
                         s.push(prev.clone());
                         s
                     })),
-                    (true, None) | (false, _) => {
-                        Ok(self.without_target(|this| this.eval(&b.set, c))?.map(|v| {
-                            let mut s = sets.clone();
-                            s.push(v);
-                            s
-                        }))
-                    }
+                    (true, None) | (false, _) => Ok(self.eval(&b.set, c)?.map(|v| {
+                        let mut s = sets.clone();
+                        s.push(v);
+                        s
+                    })),
                 },
             )?;
         }
@@ -1794,24 +2105,24 @@ impl<'p> Rules<'p> {
                 tuple_proven(b)?;
             }
         }
-        let (sets, lazy) = if let [bind] = binds {
+        self.makes_function();
+        let control = self.control;
+        if control == Control::Domain {
+            return gap(at, "a domain used as a function");
+        }
+        let (sets, reduced) = if let [bind] = binds {
             let domain = self.eval(&bind.set, cx)?;
-            let domain = match self.control {
-                Control::Target(control) => domain.constructor_domain(at, control)?,
-                Control::Value => domain,
-                Control::Domain => return gap(at, "a domain used as a function"),
-            };
-            let lazy = !domain.builds_entries();
+            let reduced = domain.builds_entries();
             let domain = domain.map_with(|set, facts| {
                 let facts = facts.settle(&set);
                 (vec![set], Some(facts))
             });
-            (domain, lazy)
-        } else if self.control != Control::Value {
-            return gap(at, "a target constructor with multiple bounds");
+            (domain, Some(reduced))
         } else {
-            (self.bind_sets(binds, cx)?.map(|sets| (sets, None)), true)
+            (self.bind_sets(binds, cx)?.map(|sets| (sets, None)), None)
         };
+        // an entry TLC may never evaluate must not fail
+        let lazy = control == Control::KeepLazy || reduced != Some(true);
         sets.bind(|(sets, own), c| {
             if sets.iter().any(matches_lazy) {
                 return identity(
@@ -1843,24 +2154,28 @@ impl<'p> Rules<'p> {
                     .entry(at.id())
                     .or_default()
                     .extend(keys.iter().cloned());
+                let bounds = self.bound_facts(binds);
+                let reduced = reduced.unwrap_or_else(|| {
+                    let bounds = bounds.iter().map(|b| b.class.reduces() == Some(true));
+                    Constructor::of(false, bounds).builds(FunctionTarget::Reduce)
+                });
                 let mut parts = Vec::new();
                 for combo in &all {
                     let envs = self.frames(at, binds, combo, c.clone())?;
                     parts.push(envs.bind(|env, c| {
-                        self.without_target(|this| this.eval(body, c.with_env(env)))
+                        self.entry(!reduced, |this| this.eval(body, c.with_env(env)))
                     })?);
                 }
                 // TLC's domain of the unbuilt function is its one bound set itself, held as
                 // this evaluation made it: facts joined over every evaluation no longer say
                 // that each listed its members once
                 let body: Vec<SetFacts> = parts.iter().flat_map(Flow::elements).collect();
-                let bounds = self.bound_facts(binds);
                 let bound = match binds {
                     [b] if b.n == 1 && !b.tuple => own.as_ref(),
                     _ => None,
                 };
                 let facts = SetFacts::lambda(self.sorts(), bound, &bounds, &body);
-                let built = self.kit.each_member(at, lazy, parts, c, |vals, c| {
+                let f = self.kit.each_member(at, lazy, parts, c, |vals, c| {
                     let graph = keys
                         .iter()
                         .cloned()
@@ -1869,7 +2184,17 @@ impl<'p> Rules<'p> {
                         .collect::<R<Vec<_>>>()?;
                     self.kit.function(at, graph, c)
                 })?;
-                Ok(built.with_facts(|_| facts))
+                if control == Control::Cached && f.summary().may_fault {
+                    self.constructors.failing.insert(at.id());
+                    self.one_failure(at)?;
+                }
+                Ok(f.with_facts(|f| match (control, reduced) {
+                    (Control::Build, true) => facts,
+                    (Control::Build, false) => facts.unbuilt_itself(f),
+                    (Control::KeepLazy | Control::Cached | Control::Domain, _) => {
+                        facts.kept_unbuilt(f)
+                    }
+                }))
             })
         })
     }
@@ -1892,9 +2217,9 @@ impl<'p> Rules<'p> {
                 let k = match el {
                     PathEl::Field(n) => self.kit.str_lit(at, program.names.text(*n), c)?,
                     PathEl::Idx(ix) => {
-                        let vs = self.without_target(|this| this.each_with(ix, c))?;
+                        let vs = self.each_with(ix, c)?;
                         vs.bind(|vs, c| {
-                            Self::key_compared(at, facts, &vs)?;
+                            Self::key_compared(at, &f, facts, &vs)?;
                             let vs: Vec<Val> = vs.into_iter().map(|(k, _)| k).collect();
                             Ok(self.kit.pass(c).map(|()| vs.clone()))
                         })?
@@ -1962,6 +2287,7 @@ impl<'p> Rules<'p> {
     ) -> R<Flow<'p, Val>> {
         if let (BuiltinId::Subseteq, [left, right]) = (b, args) {
             let shape = member_shape(self.input, right, cx.env.clone());
+            self.reads_shape(right, &cx.env);
             // TLC walks the left set in the order it lists it, each member tested by the
             // parts of a set tested by its parts: a powerset walks each member in turn
             if shape.walks_fields() || matches!(shape, MemberShape::Subsets(_)) {
@@ -2092,7 +2418,20 @@ impl<'p> Rules<'p> {
                     self.input.config.max_set_size,
                 )?;
             }
+            if let (Prim::Range, [lo, hi]) = (&prim, vals.as_slice())
+                && let Some((lo, hi)) = Kit::span(lo, hi)
+            {
+                let spans = self.applications.interval_spans.entry(at.id());
+                let span = spans.or_insert((lo, hi));
+                *span = (span.0.min(lo), span.1.max(hi));
+            }
             let out = self.prim(at, &prim, &vals, &facts, c)?;
+            if let (Prim::Cmp(op), [a, b], [x, y]) = (&prim, args, vals.as_slice()) {
+                if let Some(n) = Kit::limit(x, y).or_else(|| Kit::limit(y, x)) {
+                    self.limits.compared(n);
+                }
+                return Ok(Kit::guarded(out, *op, (variable(a), x), (variable(b), y)));
+            }
             Ok(self.built(&prim, &vals, &facts, out))
         })
     }
@@ -2543,7 +2882,7 @@ impl<'p> Rules<'p> {
                     for _ in 0..copies {
                         flow = flow.bind_with(|a, fa, c| {
                             let args = method.arguments(Binding::Val(a, fa), item.clone());
-                            self.apply_value(at, call.op.clone(), args, c)
+                            self.cleared(|this| this.apply_value(at, call.op.clone(), args, c))
                         })?;
                         Self::bounded(at, &flow)?;
                         flow.join_accumulator(at, &mut cover)?;
@@ -2617,7 +2956,7 @@ impl<'p> Rules<'p> {
         for x in xs {
             kept = kept.bind(|ks: Vec<Val>, c| {
                 let arg = vec![Binding::Val(Val::Canon(x.clone()), facts)];
-                let r = self.apply_value(at, test.clone(), arg, c)?;
+                let r = self.cleared(|this| this.apply_value(at, test.clone(), arg, c))?;
                 let t = r.bind(|v, c| Ok(self.kit.as_bool(at, &v, c)))?;
                 t.bind(|t, c| {
                     let mut ks = ks.clone();
@@ -2675,7 +3014,8 @@ impl<'p> Rules<'p> {
             ExprKind::Case(arms, other) => self.case_action(e, arms, other.as_deref(), cx),
             ExprKind::Let(g, body) => {
                 let caller = cx.env.clone();
-                let env = let_frame(g, &caller);
+                // TLC walks a LET an action holds without keeping its definitions' values
+                let env = let_frame(g, &caller, Uses::Own);
                 Ok(self.act(body, cx.with_env(env))?.rescope(&caller))
             }
             ExprKind::Quant(false, binds, body) => self.exists_action(e, binds, body, cx),
@@ -2777,7 +3117,7 @@ impl<'p> Rules<'p> {
                 let caller = cx.env.clone();
                 Ok(self.act(e, cx.with_env(env))?.rescope(&caller))
             }
-            Binding::Def { group, idx } => {
+            Binding::Def { group, idx, .. } => {
                 if !group.defs[idx].params.is_empty() {
                     return gap(at, "a LET operator used as an action");
                 }
@@ -2807,7 +3147,7 @@ impl<'p> Rules<'p> {
                 let binds = self.bind_args(at, &self.params_of(&c), args, &cx)?;
                 self.apply_action(at, c, binds, cx)
             }
-            Binding::Def { group, idx } => {
+            Binding::Def { group, idx, .. } => {
                 let binds = self.bind_args(at, &group.defs[idx].params, args, &cx)?;
                 self.apply_action(at, Closure::Def { group, idx, frame }, binds, cx)
             }
@@ -2876,12 +3216,6 @@ impl<'p> Rules<'p> {
         body: &'p Expr,
         cx: Cx<'p>,
     ) -> R<Flow<'p, ()>> {
-        if binds.len() != 1 {
-            return gap(
-                at,
-                "an action \\A of several bounds, whose order TLC's walk fixes otherwise",
-            );
-        }
         let doms = self.bind_members(at, binds, Demand::Eager, cx)?;
         doms.bind(|ms, c| {
             let all = combos(at, &ms)?;
@@ -3006,7 +3340,7 @@ impl<'p> Rules<'p> {
         for _ in 0..CALL_DEPTH {
             let next = match &e.kind {
                 ExprKind::Label(x) => Some((&**x, env.clone())),
-                ExprKind::Let(g, body) => Some((&**body, let_frame(g, &env))),
+                ExprKind::Let(g, body) => Some((&**body, let_frame(g, &env, Uses::Shared))),
                 ExprKind::Call(id, args) if args.is_empty() => self.aliased_op(*id),
                 ExprKind::Local(s) => self.aliased_slot(*s, &env),
                 ExprKind::CallLocal(s, args) if args.is_empty() => self.aliased_slot(*s, &env),
@@ -3078,7 +3412,7 @@ impl<'p> Rules<'p> {
         let (b, frame) = env.lookup(s)?;
         match b {
             Binding::Deferred { e, env } => Some((e, env)),
-            Binding::Def { group, idx } => {
+            Binding::Def { group, idx, .. } => {
                 let d = &group.defs[idx];
                 d.params.is_empty().then_some((&d.body, frame))
             }
@@ -3265,11 +3599,15 @@ pub(crate) fn kept_domain<'p>(input: &'p CompilerInput<'p>, owner: OpId) -> Opti
     }
 }
 
-/// The frame of a LET's definitions
-fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>) -> Env<'p> {
+/// The frame of a LET's definitions, whose values TLC keeps as `uses` says
+fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, uses: Uses) -> Env<'p> {
     env.push(
         (0..g.defs.len())
-            .map(|idx| Binding::Def { group: g, idx })
+            .map(|idx| Binding::Def {
+                group: g,
+                idx,
+                uses,
+            })
             .collect(),
     )
 }
@@ -3383,6 +3721,146 @@ fn tuple_proven(b: &Bind) -> R<()> {
     }
 }
 
+/// The state variable `e` reads and nothing else
+fn variable(e: &Expr) -> Option<VarId> {
+    match e.kind {
+        ExprKind::Var(v) => Some(v),
+        ExprKind::Lit(_)
+        | ExprKind::Const(_)
+        | ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Local(_)
+        | ExprKind::Label(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::Call(..)
+        | ExprKind::CallLocal(..)
+        | ExprKind::Lambda(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::Builtin(..)
+        | ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::Not(_)
+        | ExprKind::Implies(..)
+        | ExprKind::Equiv(..)
+        | ExprKind::Eq(..)
+        | ExprKind::Neq(..)
+        | ExprKind::In(..)
+        | ExprKind::NotIn(..)
+        | ExprKind::If(..)
+        | ExprKind::Case(..)
+        | ExprKind::Let(..)
+        | ExprKind::Quant(..)
+        | ExprKind::Choose(..)
+        | ExprKind::SetEnum(_)
+        | ExprKind::SetFilter(..)
+        | ExprKind::SetMap(..)
+        | ExprKind::FuncCons(..)
+        | ExprKind::FuncSet(..)
+        | ExprKind::Record(_)
+        | ExprKind::RecordSet(_)
+        | ExprKind::Except(..)
+        | ExprKind::App(..)
+        | ExprKind::Field(..)
+        | ExprKind::Tuple(_)
+        | ExprKind::Product(_)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(..)
+        | ExprKind::AngleAct(..)
+        | ExprKind::Compose(..)
+        | ExprKind::Enabled(_)
+        | ExprKind::Temporal(..) => None,
+    }
+}
+
+/// A Boolean, integer, string or model value
+fn is_atom(v: &Val) -> bool {
+    match v {
+        Val::Canon(c) => match c.node() {
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => true,
+            Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
+        },
+        Val::Int(_) => true,
+        Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => false,
+    }
+}
+
+/// A function on at least one key, every key an atom
+fn is_keyed_by_atoms(f: &Val) -> bool {
+    match f {
+        Val::Canon(c) => match c.node() {
+            Node::Seq(xs) => !xs.is_empty(),
+            Node::Rec(fs) => !fs.is_empty(),
+            Node::Fun(kv) => {
+                !kv.is_empty() && kv.iter().all(|(k, _)| is_atom(&Val::Canon(k.clone())))
+            }
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => false,
+        },
+        Val::Seq { len, .. } => len.lo > 0,
+        Val::Int(_) | Val::Set { .. } | Val::Lazy(_) => false,
+    }
+}
+
+/// Whether what a path through `e` compared still bounds the variables read after `e`: a
+/// comparison itself, or a connective, branch or definition whose every path evaluated the
+/// comparisons it took. An operator that stands one evaluation for several, such as a
+/// quantifier over members known by their bounds, keeps none
+fn keeps_guards(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Builtin(op, _) => matches!(
+            op,
+            BuiltinId::Lt | BuiltinId::Le | BuiltinId::Gt | BuiltinId::Ge
+        ),
+        ExprKind::Label(_)
+        | ExprKind::Call(..)
+        | ExprKind::CallLocal(..)
+        | ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::Not(_)
+        | ExprKind::Implies(..)
+        | ExprKind::If(..)
+        | ExprKind::Let(..) => true,
+        ExprKind::Var(_)
+        | ExprKind::Lit(_)
+        | ExprKind::Const(_)
+        | ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Local(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::Lambda(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::Equiv(..)
+        | ExprKind::Eq(..)
+        | ExprKind::Neq(..)
+        | ExprKind::In(..)
+        | ExprKind::NotIn(..)
+        | ExprKind::Case(..)
+        | ExprKind::Quant(..)
+        | ExprKind::Choose(..)
+        | ExprKind::SetEnum(_)
+        | ExprKind::SetFilter(..)
+        | ExprKind::SetMap(..)
+        | ExprKind::FuncCons(..)
+        | ExprKind::FuncSet(..)
+        | ExprKind::Record(_)
+        | ExprKind::RecordSet(_)
+        | ExprKind::Except(..)
+        | ExprKind::App(..)
+        | ExprKind::Field(..)
+        | ExprKind::Tuple(_)
+        | ExprKind::Product(_)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(..)
+        | ExprKind::AngleAct(..)
+        | ExprKind::Compose(..)
+        | ExprKind::Enabled(_)
+        | ExprKind::Temporal(..) => false,
+    }
+}
+
 fn matches_lazy(v: &Val) -> bool {
     match v {
         Val::Lazy(_) => true,
@@ -3390,31 +3868,17 @@ fn matches_lazy(v: &Val) -> bool {
     }
 }
 
-/// Every choice of one member from each list, the first list outermost, none past
-/// [`MEMBER_LIMIT`]
+/// Every choice of one member from each list, in the order TLC's enumerator gives them, none
+/// past [`MEMBER_LIMIT`]
 fn combos(at: &Expr, lists: &[Rc<NormalizedMembers>]) -> R<Vec<Vec<CanonValue>>> {
-    let mut out: Vec<Vec<CanonValue>> = vec![Vec::new()];
-    for l in lists {
-        let ms = l.members();
-        if out.len().saturating_mul(ms.len()) > MEMBER_LIMIT {
-            return too_large(
-                at,
-                "the contexts of a bound",
-                out.len().saturating_mul(ms.len()),
-            );
-        }
-        out = out
-            .into_iter()
-            .flat_map(|prefix| {
-                ms.iter().map(move |m| {
-                    let mut p = prefix.clone();
-                    p.push(m.clone());
-                    p
-                })
-            })
-            .collect();
+    let factors = lists.iter().map(|l| l.members()).collect();
+    match ops::product_rows(factors, MEMBER_LIMIT, "the contexts of a bound") {
+        Ok(rows) => Ok(rows.collect()),
+        Err(stop) => Err(Halt::Resource {
+            expr: at.id(),
+            stop,
+        }),
     }
-    Ok(out)
 }
 
 struct ResolvedConstructor<'p> {
@@ -3438,7 +3902,7 @@ fn constructor<'p>(f: &'p Expr, env: &Env<'p>) -> Option<ResolvedConstructor<'p>
     let ExprKind::Local(slot) = f.kind else {
         return None;
     };
-    let (Binding::Def { group, idx }, _) = env.lookup(slot)? else {
+    let (Binding::Def { group, idx, .. }, _) = env.lookup(slot)? else {
         return None;
     };
     let def = &group.defs[idx];

@@ -4,6 +4,7 @@
 #[path = "support/pipeline_fixtures.rs"]
 pub mod fixtures;
 
+use warpspec_abi::BuildOutcome;
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 
@@ -39,8 +40,8 @@ impl Sink for Calls<'_> {
 }
 
 /// The visitor calls `pruned_var` makes for variable `i` of the successor slot `k` builds from
-/// the initial state, the cursor unused
-fn decode(name: &str, k: u32, i: usize) -> Vec<VisitOp> {
+/// the state the slots of `path` lead to from the initial state, the cursor unused
+fn decode(name: &str, path: &[u32], k: u32, i: usize) -> Vec<VisitOp> {
     let m = model(name);
     let t = m
         .pruned_trace
@@ -67,12 +68,26 @@ fn decode(name: &str, k: u32, i: usize) -> Vec<VisitOp> {
         warpspec_lir::ir::Ty::Int(it) => Value::Int(it, i128::from(v)),
         t => panic!("{t:?}"),
     };
-    let mut args = vec![
-        arr(0, &m.meta.init[..words]),
-        int(1, u64::from(k)),
-        arr(2, &[]),
-        int(3, i as u64),
-    ];
+    let mut state = arr(0, &m.meta.init[..words]);
+    for &slot in path {
+        let mut args = vec![
+            state.clone(),
+            arr(0, &[]),
+            Value::Int(Int::U32, slot.into()),
+            arr(2, &[]),
+        ];
+        let built = Interp::new(&run)
+            .expect("interp")
+            .call("build", &mut args, None)
+            .expect("builds");
+        let Value::Int(Int::U32, packed) = built else {
+            panic!("build gives {built:?}")
+        };
+        let packed = u32::try_from(packed).expect("a packed build");
+        assert_eq!(warpspec_abi::build_outcome(packed), BuildOutcome::Built);
+        state = args.swap_remove(1);
+    }
+    let mut args = vec![state, int(1, u64::from(k)), arr(2, &[]), int(3, i as u64)];
     let mut calls = Calls(Vec::new(), &t.strings);
     Interp::new(&run)
         .expect("interp")
@@ -84,23 +99,34 @@ fn decode(name: &str, k: u32, i: usize) -> Vec<VisitOp> {
 #[test]
 fn trace_pruned_decoders_run() {
     use VisitOp::*;
-    // Up(2) from x = 0: x' = 2, pair' = {2, 0}, r' = [a |-> 2, b |-> "lo"]
-    assert_eq!(decode("trace_pruned", 1, 0), [Int(2)]);
+    // Up(2) twice from x = 0: x' = 4, pair' = {4, 2}, r' = [a |-> 4, b |-> "hi"], which
+    // CONSTRAINT prunes
+    assert_eq!(decode("trace_pruned", &[1], 1, 0), [Int(4)]);
     assert_eq!(
-        decode("trace_pruned", 1, 1),
-        [Open(0), Int(0), Int(2), Close]
+        decode("trace_pruned", &[1], 1, 1),
+        [Open(0), Int(2), Int(4), Close]
     );
     assert_eq!(
-        decode("trace_pruned", 1, 2),
+        decode("trace_pruned", &[1], 1, 2),
         [
             Open(2),
             Field("a".into()),
-            Int(2),
+            Int(4),
             Field("b".into()),
-            String("lo".into()),
+            String("hi".into()),
             Close
         ]
     );
+}
+
+/// The successor `CONSTRAINT` keeps is no pruned one, so the decoder names a string past its
+/// table in its place, which a reader refuses
+#[test]
+fn a_kept_successor_has_no_pruned_decoding() {
+    let m = model("trace_pruned");
+    let decoder = warpspec_lir::pruned::Decoder::new(&m).expect("decoder");
+    let init = &m.meta.init[..m.meta.words as usize];
+    assert!(decoder.successor_var(init, 1, &[0], 0).is_err());
 }
 
 #[test]

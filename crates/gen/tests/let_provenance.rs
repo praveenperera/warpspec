@@ -133,12 +133,12 @@ fn an_unapplied_key_runs_no_java() {
     for (name, answer, unread) in [
         (
             "WideKeyPureEffectFallback",
-            Answer::Declines(End::Pass, (65, 130, 1), Decline::Feature),
+            Answer::Compiles(End::Pass, (65, 130, 1)),
             "FromCBOR(<<0>>)",
         ),
         (
             "WideKeyDeserializeFallback",
-            Answer::Declines(End::Pass, (65, 130, 1), Decline::Feature),
+            Answer::Compiles(End::Pass, (65, 130, 1)),
             "CBORDeserialize(\"nope.cbor\")",
         ),
     ] {
@@ -169,7 +169,25 @@ Next == LET a == ([i \in {1} |-> <<0>>] @@ (2 :> <<0>>))[1] IN
 TypeOK == y \in {0, 1}",
         TYPED,
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
+    Case::new(
+        "ConstructedInTarget",
+        r#"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Wrap(a) == <<0, a>>
+Op(f) == f[1]
+Init == x = 0
+Next == x' = IF x = 0
+             THEN [a |-> [i \in {0, 1} |-> i]].a[1] + Head(<<[i \in {0, 1} |-> i]>>)[1]
+                  + <<0, [i \in {0, 1} |-> i]>>[1] + [a |-> 0, b |-> [i \in {0, 1} |-> i]]["a"]
+                  + Wrap([i \in {0, 1} |-> i])[1]
+                  + (LET t == <<0, [i \in {0, 1} |-> i]>> IN t[1])
+                  + Op(<<x>>) + Op([i \in {1, 2} |-> i])
+             ELSE x
+TypeOK == x \in {0, 3}"#,
+        TYPED,
+    )
+    .compiles(End::Pass, (2, 3, 2));
     // 32 layers, which a classification by paths would take 2^32 steps over
     let deep = (0..32).fold("t".to_string(), |e, _| format!("<<({e})[1]>>"));
     Case::new(
@@ -216,7 +234,7 @@ fn an_effect_in_a_binding_is_never_run_again() {
         "",
         r"LET f == <<[i \in {0} |-> 1], PrintT(v)>>[1] IN f[0] = 1 /\ f[0] = 1",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Feature);
+    .declines(End::Pass, (1, 2, 1), Decline::Effect);
     holding(
         "VolatileSelectorLet",
         "Integers, TLC",
@@ -230,7 +248,7 @@ fn an_effect_in_a_binding_is_never_run_again() {
         register,
         r"LET f == [[i \in {0, 1} |-> TLCGet(1)] EXCEPT ![1] = @ + 1] IN f[1] = 1 /\ TLCSet(1, 1) /\ f[1] = 1",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Feature);
+    .declines(End::Pass, (1, 2, 1), Decline::Effect);
     holding(
         "FieldSiblingPrintLet",
         "Integers, TLC",
@@ -244,7 +262,7 @@ fn an_effect_in_a_binding_is_never_run_again() {
         "",
         r"LET f == [[i \in {0, 1} |-> 0] EXCEPT ![1] = [j \in {0} |-> TLCGet(99)]] IN f[0] = 0 /\ f[0] = 0",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Feature);
+    .declines(End::Pass, (1, 2, 1), Decline::Effect);
     Case::new(
         "IfWrappedSiblingFn",
         r"EXTENDS Integers, TLC
@@ -254,7 +272,7 @@ Next == UNCHANGED v
 Inv == LET f == <<[i \in {0} |-> 1], IF v = 1 THEN [j \in {0} |-> TLCGet(99)] ELSE [j \in {0} |-> 0]>>[1] IN f[0] = 1",
         CHECKED,
     )
-    .declines(End::Pass, (2, 4, 1), Decline::Feature);
+    .declines(End::Pass, (2, 4, 1), Decline::Effect);
 }
 
 /// A register read that reaches the binding through a captured argument, an operator argument

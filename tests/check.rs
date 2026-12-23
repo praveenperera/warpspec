@@ -7598,7 +7598,7 @@ mod continue_search {
         assert_eq!(out.status.code(), Some(255), "{v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
-        let bfs = &v["stopped_bfs"];
+        let bfs = &v["compiled_bfs"];
         let at = (
             &bfs["distinct"],
             &bfs["generated"],

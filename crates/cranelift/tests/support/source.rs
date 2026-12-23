@@ -100,7 +100,8 @@ fn compile_with(
         .map_err(Failure::Compile)
 }
 
-fn package(name: &str, request: CompileRequest) -> Result<CompiledPackage, Failure> {
+/// The catalog model `name` compiled for `request`
+pub fn package(name: &str, request: CompileRequest) -> Result<CompiledPackage, Failure> {
     let (spec, cfg) = files(name);
     let interp_options = Options {
         skip_liveness: matches!(

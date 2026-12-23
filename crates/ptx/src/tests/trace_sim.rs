@@ -115,14 +115,20 @@ fn interp_traced<P: Purpose>(m: &Verified<P>, it: &Interp, s: &[u64]) -> Option<
     let (generated, builds) = interp_builds(it, s)?;
     let mut sink_overflow = false;
     let mut stopped = None;
-    for (k, copies, _, from, t) in builds.0 {
+    for (k, copies, outcome, from, t) in builds.0 {
         // replay exactly the cursor the verified walk supplied, including nonzero cursors
         let mut args = vec![state(s), state(s), Value::Int(Int::U32, i128::from(k))];
         if shape.family {
             args.push(state(&from));
         }
         let r = u32::try_from(scalar(&call("build", &mut args)?)).unwrap();
-        assert_eq!(words(&args[1]), t);
+        let built = words(&args[1]);
+        // the walk gives a failed build's successor, whose first word the build itself leaves
+        // to the site
+        match outcome.operands() {
+            (o, _, site) if o == TracedBuild::Failed.as_wire() => assert_eq!(built[0], site),
+            _ => assert_eq!(built, t),
+        }
         let before = out.generated;
         let mut representative_failed = false;
         // a count past MULT_MAX packs as 0: one copy, and an overflow
@@ -145,7 +151,7 @@ fn interp_traced<P: Purpose>(m: &Verified<P>, it: &Interp, s: &[u64]) -> Option<
         // build no check of which failed names FORK_SITE
         if dec.stops_search() && out.over == warpspec_abi::NO_SLOT {
             out.over = k;
-            out.site = dec.overflow_site(t[0]);
+            out.site = dec.overflow_site(built[0]);
         }
         let mut pruned_stopped = false;
         if dec.outcome == warpspec_abi::BuildOutcome::Constrained && shape.pruned {
@@ -174,7 +180,7 @@ fn interp_traced<P: Purpose>(m: &Verified<P>, it: &Interp, s: &[u64]) -> Option<
         // enumerate the entire state, including the build that failed before generation
         if stopped.is_none() && (sink_overflow || pruned_stopped) {
             let mut prefix = out.clone();
-            let this_site = dec.overflow_site(t[0]);
+            let this_site = dec.overflow_site(built[0]);
             if dec.outcome == warpspec_abi::BuildOutcome::Overflow
                 && this_site != warpspec_abi::GENERATED_SITE
                 && this_site != warpspec_abi::INCOMPLETE_SITE
@@ -408,7 +414,7 @@ fn compare_builds(mc: &mut Machine, it: &Interp, family: bool, s: &[u64]) {
     let Some((_, builds)) = interp_builds(it, s) else {
         return;
     };
-    for (slot, _, _, cursor, t) in builds.0 {
+    for (slot, _, _, cursor, _) in builds.0 {
         let mut inputs = s.to_vec();
         inputs.push(u64::from(slot));
         let mut args = vec![state(s), state(s), Value::Int(Int::U32, i128::from(slot))];
@@ -418,7 +424,7 @@ fn compare_builds(mc: &mut Machine, it: &Interp, family: bool, s: &[u64]) {
         }
         let raw = it.call("build", &mut args, None).unwrap();
         let mut expected = vec![scalar(&raw)];
-        expected.extend(t);
+        expected.extend(words(&args[1]));
         if family {
             expected.extend(words(&args[3]));
         }
@@ -906,12 +912,11 @@ fn trace_count_saturates_kept_successors_past_a_u32() {
     assert_eq!(mc.mem.words(site, 1)[0], NO_SITE);
 }
 
-/// trace_familycut from Init: copy i = 0 of Next's `\E i` appends past s's CONSTRAINT cap,
-/// and copy i = 1 then divides by zero. The count kernel names the cut, the first build the
-/// walk meets, with TRUNCATED_SITE, as the CPU runner names it, so the host widens the cap's
-/// room rather than report the later error as TLC's
+/// trace_familycut from Init: copy i = 0 of Next's `\E i` appends one past s's CONSTRAINT
+/// cap, which the layout holds, so the kernels record the pruned successor's failure, and copy
+/// i = 1 then divides by zero. TLC stops at the first, which the records order first
 #[test]
-fn trace_kernels_name_a_cut_before_a_later_error() {
+fn trace_kernels_record_a_pruned_failure_before_a_later_error() {
     let m = model("trace_familycut");
     let it = Interp::new(&m).expect("an interpreter");
     let famw = match it.constant("FAM") {
@@ -921,7 +926,14 @@ fn trace_kernels_name_a_cut_before_a_later_error() {
     let s = m.meta.init[..m.meta.words as usize].to_vec();
     let got = ptx_traced(&ptx(&m), m.meta.words, famw, &s).expect("no trap");
     assert_eq!(Some(&got), interp_traced(&m, &it, &s).as_ref());
-    assert_eq!((got.over, got.site), (0, TRUNCATED_SITE), "{got:?}");
+    assert_eq!((got.over, got.site), (0, 0), "{got:?}");
+    let pruned = PrunedRec {
+        code: 2,
+        slot: 0,
+        after_kids: 0,
+        from: vec![0],
+    };
+    assert_eq!(got.pruned, [pruned]);
     assert!(got.kept.is_empty(), "{got:?}");
 }
 
@@ -1334,7 +1346,11 @@ fn simulation_matches_the_interpreter() {
     let mut ends = std::collections::BTreeSet::new();
     // few traces and steps keep the simulated launches short, over every compiled model
     let (traces, depth, seed) = (30, 12, 3);
-    for (name, m, _) in packed::compiled_models() {
+    // the host starts no walk where the CONSTRAINT prunes every initial state
+    let walked = packed::compiled_models()
+        .iter()
+        .filter(|(_, m, _)| !m.meta.init.is_empty());
+    for (name, m, _) in walked {
         let it = Interp::new(m).expect("an interpreter");
         for rule in [by_action(m), StepRule::Successor] {
             let p = sim_ptx(m, rule);

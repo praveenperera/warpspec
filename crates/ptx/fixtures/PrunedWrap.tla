@@ -1,15 +1,14 @@
 ---- MODULE PrunedWrap ----
-\* Each action appends an element past the Seq(0..1) the packed layout holds: A's successor
-\* is one the CONSTRAINT reads the wrapped element of, B's one the ACTION_CONSTRAINT prunes
-\* and TLC checks TypeOK on. Each slot stops on the encoding (a Next fault, with no
-\* constraint flag) before either constraint reads the value.
-EXTENDS Integers, Sequences
-VARIABLE s, z
-TypeOK == s \in Seq(0..1) /\ Len(s) <= 2 /\ z \in 0..3
-Init == s = <<>> /\ z = 0
-A == z = 0 /\ z' = 1 /\ s' = Append(s, z + 2)
-B == z = 0 /\ z' = 3 /\ s' = Append(s, z + 3)
-Next == A \/ B
-Keep == s = <<>> \/ s[1] # 1
-AC == z' # 3
+\* x has no bound, so the packed layout gives it room past the last value the analysis
+\* followed. Odd's successor is one both constraints prune, and near the end of that room it
+\* leaves the encoding: its slot stops on the encoding (a Next fault, with no constraint
+\* flag) before either constraint reads the value
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Odd == x' = x + 3
+Even == x' = x + 2
+Next == Odd \/ Even
+Keep == x % 2 = 0
+AC == x' # x + 3
 ====

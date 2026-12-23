@@ -404,6 +404,9 @@ pub(super) struct Applications<'p> {
     pub(super) folds: HashMap<ExprId, FoldProof>,
     /// Maximum number of elements reached by each eager sequence walk
     pub(super) sequence_walks: HashMap<ExprId, u32>,
+    /// The least and the greatest member each `lo..hi` may have, joined over every evaluation:
+    /// the members an interval whose bounds a run computes is chosen from
+    pub(super) interval_spans: HashMap<ExprId, (i64, i64)>,
     /// Every key each function constructor's bound sets gave it, joined over every evaluation:
     /// the keys a constructor whose domain a run computes unrolls over
     pub(super) constructor_keys: HashMap<ExprId, HashSet<CanonValue>>,

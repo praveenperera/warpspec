@@ -27,7 +27,7 @@ use super::{
     Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Bound as PlanBound, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
+    Bound as PlanBound, Collect, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
 use crate::pipeline::schema::repr::{Maps, project};
@@ -116,23 +116,7 @@ impl<'a> Spec<'a> {
             B::Gt => self.compare(CoreBinOp::Gt, arg(0), arg(1), id),
             B::Le => self.compare(CoreBinOp::Le, arg(0), arg(1), id),
             B::Ge => self.compare(CoreBinOp::Ge, arg(0), arg(1), id),
-            B::Range => {
-                let lo = self.integer(arg(0), id)?;
-                let hi = self.integer(arg(1), id)?;
-                let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) else {
-                    return unsupported("an interval with bounds known only at run time");
-                };
-                // an empty interval has no members; a length past usize is past the cap too
-                let len = (i64::from(hi) - i64::from(lo) + 1).max(0);
-                match usize::try_from(len) {
-                    Ok(n) if n <= super::MAX_UNROLL => {}
-                    Ok(n) => return super::too_large("an interval", Some(n), id),
-                    Err(_) => return super::too_large("an interval", None, id),
-                }
-                let xs = (lo..=hi).map(|i| self.tree.int(i)).collect();
-                self.op(self.tree.set(xs), FaultCause::EvalError, id)
-                    .map(CoreVal::Static)
-            }
+            B::Range => self.interval(&arg(0), &arg(1), id),
             B::Boolean => {
                 let xs = vec![self.tree.bool(false), self.tree.bool(true)];
                 self.op(self.tree.set(xs), FaultCause::EvalError, id)
@@ -814,6 +798,69 @@ impl<'a> Spec<'a> {
             return unsupported("Head or Tail of a sequence of values of varying shape");
         }
         Ok(self.b.bind(CoreExpr::Unary(op, s), sort))
+    }
+
+    /// `lo..hi` as the set of its members. Bounds known only at run time choose them among the
+    /// integers the analysis proved the interval `id` may hold, in the ascending order TLC
+    /// lists an interval in
+    pub(super) fn interval(
+        &mut self,
+        lo: &CoreVal,
+        hi: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let lo = self.integer(lo.clone(), id)?;
+        let hi = self.integer(hi.clone(), id)?;
+        if let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) {
+            return self.span(lo.into(), hi.into(), id);
+        }
+        let span = id.and_then(|id| self.applications.interval_spans.get(&id));
+        let Some(&(least, most)) = span else {
+            return unsupported("an interval with bounds known only at run time");
+        };
+        let domain = self.span(least, most, id)?;
+        let elem = self.b.fresh_temp(Sort::Int);
+        let x = CoreVal::Dynamic(elem, Sort::Int);
+        let plan = IterPlan {
+            bounds: vec![PlanBound {
+                elem,
+                sort: Sort::Int,
+                domain,
+            }],
+        };
+        self.loops += 1;
+        let body = self.block(|s| {
+            let from = s.compare(CoreBinOp::Ge, x.clone(), lo, id)?;
+            s.short(true, from, |s| s.compare(CoreBinOp::Le, x, hi, id))
+        });
+        self.loops -= 1;
+        self.produce(
+            SetSource::Comprehension {
+                kind: Collect::Filter,
+                plan,
+                body: body?,
+            },
+            Sort::Set(Box::new(Sort::Int)),
+            id,
+        )
+    }
+
+    /// The set of the integers from `lo` to `hi`
+    fn span(&mut self, lo: i64, hi: i64, id: Option<ExprId>) -> R<CoreVal> {
+        // an empty interval has no members; a length past usize is past the cap too
+        match usize::try_from((hi - lo + 1).max(0)) {
+            Ok(n) if n <= super::MAX_UNROLL => {}
+            Ok(n) => return super::too_large("an interval", Some(n), id),
+            Err(_) => return super::too_large("an interval", None, id),
+        }
+        let xs = (lo..=hi)
+            .map(|i| i32::try_from(i).map(|i| self.tree.int(i)))
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(xs) = xs else {
+            return super::too_large("an interval", None, id);
+        };
+        self.op(self.tree.set(xs), FaultCause::EvalError, id)
+            .map(CoreVal::Static)
     }
 
     /// `Append(s, x)` (`append`) or `s \o t`

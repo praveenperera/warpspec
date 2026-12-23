@@ -44,10 +44,10 @@ use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{ActiveConstraint, CompilerInput};
 use warpspec_value::canon::{CanonValue, Node, Store};
 
-use super::domain::{Cover, Lost, Val};
-use super::facts::{SetFacts, StateFacts};
+use super::domain::{Cover, Limits, Lost, Val};
+use super::facts::{Fingerprinted, SetFacts, StateFacts};
 use super::rules::Rules;
-use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
+use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, Uses, gap};
 use super::{Applications, Capture, SearchPlan};
 use crate::pipeline::symmetry::Group;
 
@@ -56,6 +56,14 @@ const STATE_LIMIT: usize = 20_000;
 
 /// Rounds over covers before a growing bound is widened
 const WIDEN_AFTER: u32 = 3;
+
+/// Rounds over covers before a bound still growing is opened rather than taken to the next
+/// limit some comparison sets
+const LIMIT_AFTER: u32 = 16;
+
+/// Rounds over covers before integers still held one by one, and still growing, are held by
+/// their bounds, which leaves the rounds after it to settle them
+const OPEN_AFTER: u32 = 56;
 
 /// Rounds over covers before the solve gives up
 const MAX_ROUNDS: u32 = 64;
@@ -148,9 +156,10 @@ pub(super) fn solve<'p>(
     let nvars = input.program.vars.len();
     let mut held = vec![None; nvars];
     let mut explored = vec![None; nvars];
+    let mut shared = HashSet::new();
     for round in 0..FACT_ROUNDS {
         let mut s = Solver {
-            rules: Rules::new(input),
+            rules: Rules::new(input).sharing(shared.clone()),
             input,
             search,
             symmetry,
@@ -167,7 +176,9 @@ pub(super) fn solve<'p>(
         };
         let first = s.initial()?;
         s.walk(first)?;
-        if s.widened {
+        let newly_shared = s.rules.newly_shared();
+        if s.widened || newly_shared.is_some() {
+            shared = newly_shared.unwrap_or(shared);
             held = s.held;
             explored = s.explored;
             continue;
@@ -222,8 +233,13 @@ fn environment<'p>(frames: &[Capture<'p>]) -> Env<'p> {
                     Binding::Val(v, facts)
                 })
                 .collect(),
+            // TLC reads an action or a property through its LETs and keeps none of their values
             Capture::Definitions(group) => (0..group.defs.len())
-                .map(|idx| Binding::Def { group, idx })
+                .map(|idx| Binding::Def {
+                    group,
+                    idx,
+                    uses: Uses::Own,
+                })
                 .collect(),
         })
     })
@@ -277,11 +293,15 @@ impl<'p> Solver<'_, 'p> {
     /// variable says it reads whatever TLC did to it since
     fn normalized(&mut self, values: Vec<Val>) -> Vec<(Val, SetFacts)> {
         self.read_explored = true;
+        let of = match self.input.plan.view {
+            Some(_) => Fingerprinted::View,
+            None => Fingerprinted::State,
+        };
         values
             .into_iter()
             .zip(&self.explored)
             .map(|(v, explored)| {
-                let facts = explored.map_or(SetFacts::UNKNOWN, |e| e.explored(&v));
+                let facts = explored.map_or(SetFacts::UNKNOWN, |e| e.explored(&v, of));
                 (v, facts)
             })
             .collect()
@@ -390,16 +410,14 @@ impl<'p> Solver<'_, 'p> {
         })
     }
 
-    /// The invariants of a state TLC checks them on, held as `held` says, in order, each
-    /// where those before it may hold
+    /// The invariants of a state TLC checks them on, held as `held` says, in order. Each is
+    /// evaluated even past one that certainly fails, as a run that continues past a violation
+    /// does, so the proofs cover that run too
     fn invariants(&mut self, held: Vec<(Val, SetFacts)>) -> R<()> {
         for check in &self.search.invariants {
             let mut cx = Cx::state(held.clone());
             cx.env = environment(&check.frames);
-            let f = self.rules.root().predicate(check.root.expr, cx)?;
-            if !holds_somewhere(f) {
-                break;
-            }
+            let _ = self.rules.root().predicate(check.root.expr, cx)?;
         }
         Ok(())
     }
@@ -650,15 +668,25 @@ impl<'p> Solver<'_, 'p> {
                 }
             }
             let grown = self.viewable(grown)?;
+            let none = Limits::default();
+            let limits = match round > LIMIT_AFTER {
+                true => &none,
+                false => &self.rules.limits,
+            };
             let mut changed = false;
             for (old, new) in kept.iter_mut().zip(grown) {
                 let Some(new) = new else { continue };
                 if *old == new {
                     continue;
                 }
-                let settled = match round > WIDEN_AFTER {
-                    true => old.widen(&new).map_err(|l| lost(next, l))?,
-                    false => new,
+                let settled = if round > OPEN_AFTER {
+                    old.bounds()
+                        .widen(&new.bounds(), limits)
+                        .map_err(|l| lost(next, l))?
+                } else if round > WIDEN_AFTER {
+                    old.widen(&new, limits).map_err(|l| lost(next, l))?
+                } else {
+                    new
                 };
                 changed |= *old != settled;
                 *old = settled;
