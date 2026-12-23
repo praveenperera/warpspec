@@ -98,6 +98,7 @@ jobs:
           tools="$src/tlatools/org.lamport.tlatools"
           # dist packages classes compile-test writes
           "$RUNNER_TEMP/apache-ant-1.10.15/bin/ant" -q -f "$tools/customBuild.xml" \
+            -Dgit.revision="$TLAPLUS_REV" -Dgit.shortRevision="${TLAPLUS_REV:0:7}" \
             compile compile-test dist
           echo "TLA2TOOLS_JAR=$tools/dist/tla2tools.jar" >> "$GITHUB_ENV"
           echo "JAVA=$JAVA_HOME_21_X64/bin/java" >> "$GITHUB_ENV"
@@ -203,6 +204,7 @@ jobs:
           test "$(git -C "$src" rev-parse HEAD)" = "$TLAPLUS_REV"
           tools="$src/tlatools/org.lamport.tlatools"
           "$RUNNER_TEMP/apache-ant-1.10.15/bin/ant" -q -f "$tools/customBuild.xml" \
+            -Dgit.revision="$TLAPLUS_REV" -Dgit.shortRevision="${TLAPLUS_REV:0:7}" \
             compile compile-test dist
           echo "TLA2TOOLS_JAR=$tools/dist/tla2tools.jar" >> "$GITHUB_ENV"
           echo "JAVA=$JAVA_HOME_21_X64/bin/java" >> "$GITHUB_ENV"

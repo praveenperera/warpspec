@@ -28,8 +28,33 @@ const BAGS: [&str; 3] = [
     "[items |-> {<<FALSE>>, <<TRUE>>}, lookup |-> (0 :> TRUE)]",
 ];
 
+/// Whether an automatic check may answer from tier 0, which races the compile on a cold cache
+#[derive(Clone, Copy)]
+enum Tier0 {
+    /// Tier 0 is on and no compiled code is cached, so either engine may answer first
+    Cold,
+    /// Only the engine `auto` selects answers
+    Off,
+}
+
 fn check(engine: &str, args: &[&str], pause: bool, code: i32) -> Json {
+    check_with(engine, args, pause, code, Tier0::Off)
+}
+
+fn check_with(engine: &str, args: &[&str], pause: bool, code: i32, tier0: Tier0) -> Json {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    for name in [
+        "WARPSPEC_TIER0",
+        "WARPSPEC_TIER0_RACE",
+        "WARPSPEC_TIER0_MAX_STATES",
+        "WARPSPEC_TIER0_MAX_MS",
+    ] {
+        cmd.env_remove(name);
+    }
+    match tier0 {
+        Tier0::Cold => cmd.env("WARPSPEC_CODE_CACHE_MAX", "0"),
+        Tier0::Off => cmd.env("WARPSPEC_TIER0", "off"),
+    };
     cmd.args(["check", MODEL, "--cpu", "--cpu-backend", engine, "--json"])
         .args(args);
     if pause {
@@ -62,6 +87,9 @@ fn nested_state_replays_across_engines_and_requires_the_saved_arena() {
     let automatic = check("auto", &[], false, 12);
     assert_eq!(automatic["cpu_backend"], "jit");
     assert_eq!(automatic["trace"], expected["trace"]);
+    // the trace is the same whichever engine wins the race
+    let cold = check_with("auto", &[], false, 12, Tier0::Cold);
+    assert_eq!(cold["trace"], expected["trace"]);
     for (save, load) in [("jit", "rustc"), ("rustc", "jit")] {
         let direct = check(save, &[], false, 12);
         assert_eq!(direct["cpu_backend"], save);

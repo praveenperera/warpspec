@@ -2386,6 +2386,534 @@ fn subexpression_selectors_match_tlc() {
     assert_eq!(xs, ["0", "2", "4"], "{v}");
 }
 
+/// What TLC reported for one SPECIFICATION of [`spec_parts_inside_let_match_tlc`]
+#[derive(Clone, Copy)]
+enum SpecAnswer {
+    /// No error, with distinct and generated states and the depth
+    Holds(u64, u64, u64),
+    /// `Inv` fails on the second state, which the action of this name reaches
+    Fails(&'static str),
+    /// An exit code and a part of the message
+    Stops(i32, &'static str),
+    /// A refusal, with a part of its reason: TLC crashes, or answers only because it catches
+    /// its own exception
+    Refused(&'static str),
+}
+
+/// TLC's `SpecProcessor.processConfigSpec` sees through a LET, a name and an operator applied
+/// to arguments wherever one stands in a SPECIFICATION, and reads each part in the scope around
+/// it: Init, Next, its subscript, fairness and constant conjuncts. Each answer is what TLC at
+/// the pinned revision reported, with its prints in order
+#[test]
+fn spec_parts_inside_let_match_tlc() {
+    use SpecAnswer::{Fails, Holds, Refused, Stops};
+
+    struct Case {
+        name: &'static str,
+        /// The definitions after `Init`, `Next` and the ones every case shares
+        defs: &'static str,
+        /// The cfg lines after `SPECIFICATION Spec`
+        cfg: &'static str,
+        answer: SpecAnswer,
+        prints: &'static [&'static str],
+        /// Whether a compiled search answers it too, rather than leaving it to the interpreter
+        compiled: bool,
+    }
+    let case = |name, defs, cfg, answer| Case {
+        name,
+        defs,
+        cfg,
+        answer,
+        prints: &[],
+        compiled: true,
+    };
+    let interpreted = |name, defs, cfg, answer| Case {
+        compiled: false,
+        ..case(name, defs, cfg, answer)
+    };
+    let printing = |name, defs, answer, prints| Case {
+        prints,
+        ..interpreted(name, defs, "", answer)
+    };
+    const FAIR: &str = "PROPERTY Flips\n";
+    const INV: &str = "INVARIANT Inv\n";
+    const TWO: SpecAnswer = Holds(2, 3, 2);
+    const CAST: SpecAnswer = Refused("a parameter of an operator in the SPECIFICATION as its next");
+    let cases = [
+        // a LET around the whole formula
+        case("Next", r"Spec == LET N == Next IN Init /\ [][N]_x", "", TWO),
+        case("Init", r"Spec == LET I == Init IN I /\ [][Next]_x", "", TWO),
+        case(
+            "Both",
+            r"Spec == LET I == Init N == Next IN I /\ [][N]_x",
+            "",
+            TWO,
+        ),
+        case(
+            "Subscript",
+            r"Spec == LET v == <<x>> w == v IN Init /\ [][Next]_w",
+            "",
+            TWO,
+        ),
+        case(
+            "Whole",
+            r"Spec == LET P == Init /\ [][Next]_x IN P",
+            "",
+            TWO,
+        ),
+        case(
+            "Unused",
+            r"Spec == LET Q == 1 \div 0 IN Init /\ [][Next]_x",
+            "",
+            TWO,
+        ),
+        // inside a conjunction, and nested
+        case(
+            "Conjunct",
+            r"Spec == Init /\ (LET N == Next IN [][N]_x)",
+            "",
+            TWO,
+        ),
+        case(
+            "Nested",
+            r"Spec == LET N == Next IN LET M == N IN Init /\ [][M]_x",
+            INV,
+            Fails("Next"),
+        ),
+        // definitions with parameters, which name the action they split into
+        case(
+            "Param",
+            r"Spec == LET Step(a) == x' = a IN Init /\ [][Step(1 - x)]_x",
+            "",
+            TWO,
+        ),
+        case(
+            "Split",
+            r"Spec == LET St(i) == x' = (x + i) % 3 IN Init /\ [][\E i \in {1, 2} : St(i)]_x",
+            INV,
+            Fails("St"),
+        ),
+        // a name the module defines only later is the LET's
+        case(
+            "DefinedLater",
+            "Spec == LET Later == x = 0 IN Later /\\ [][Next]_x\nLater == x = 7",
+            "",
+            TWO,
+        ),
+        // fairness and other assumptions; without WF the spec may stutter
+        interpreted(
+            "Weak",
+            r"Spec == LET N == Next IN Init /\ [][N]_x /\ WF_x(N)",
+            FAIR,
+            TWO,
+        ),
+        interpreted(
+            "Strong",
+            r"Spec == LET N == Next v == x IN Init /\ [][N]_v /\ SF_v(N)",
+            FAIR,
+            TWO,
+        ),
+        interpreted(
+            "FairDefinition",
+            r"Spec == LET N == Next F == WF_x(N) IN Init /\ [][N]_x /\ F",
+            FAIR,
+            TWO,
+        ),
+        interpreted(
+            "FairQuantified",
+            r"Spec == LET N(i) == Next /\ i = 1 IN Init /\ [][N(1)]_x /\ \A i \in {1} : WF_x(N(i))",
+            FAIR,
+            TWO,
+        ),
+        interpreted(
+            "Unfair",
+            r"Spec == LET N == Next IN Init /\ [][N]_x",
+            FAIR,
+            Stops(13, ""),
+        ),
+        interpreted(
+            "Assumed",
+            r"Spec == LET P == x = 1 IN Init /\ [][Next]_x /\ []<>P",
+            FAIR,
+            TWO,
+        ),
+        // operators applied to arguments
+        case(
+            "Applied",
+            "F(a, v) == Init /\\ [][a /\\ x < 5]_v\nSpec == LET N == Next IN F(N, x)",
+            "",
+            TWO,
+        ),
+        // an argument is read in each state, and at the primes of its caller
+        case(
+            "StateArgument",
+            "F(a) == Init /\\ [][x' = a]_x\nSpec == F((x + 1) % 4)",
+            "",
+            Holds(4, 5, 4),
+        ),
+        case(
+            "PrimedArgument",
+            "F(a) == Init /\\ [][x' \\in 0..3 /\\ a]_x\nSpec == F(x' = (x + 1) % 4)",
+            "",
+            Holds(4, 5, 4),
+        ),
+        case(
+            "SameNames",
+            "G(a, b) == b /\\ [][x' = a - x]_x\nF(b, a) == G(b + 0, a)\nSpec == F(1, Init)",
+            "",
+            TWO,
+        ),
+        case(
+            "OperatorArgument",
+            "F(Op(_)) == Init /\\ [][Op(1)]_x\nSt(k) == x' = k - x\nSpec == F(St)",
+            INV,
+            Fails("St"),
+        ),
+        case(
+            "LambdaArgument",
+            "F(Op(_)) == Init /\\ [][Op(1)]_x\nSpec == F(LAMBDA k : x' = k - x)",
+            INV,
+            Fails("LAMBDA"),
+        ),
+        // an operator parameter applied, through the operators that pass it on
+        case(
+            "ParameterApplied",
+            "G(k) == Init /\\ [][x' = k - x]_x\nH(Op(_), k) == Op(k)\nF(Op(_), k) == H(Op, k)\n\
+             Spec == LET L(k) == G(k) IN F(L, 1)",
+            "",
+            TWO,
+        ),
+        case(
+            "ParameterFalse",
+            "F(Op(_)) == Op(FALSE)\nSpec == Init /\\ [][Next]_x /\\ F(LAMBDA k : k)",
+            "",
+            Stops(151, "The spec is trivially false because FALSE is false."),
+        ),
+        case(
+            "NestedApplication",
+            "F(Op(_), a) == LET k == a + 1 IN Op(k)\n\
+             G(m, j) == Init /\\ [][x' = (x + m - 1 + j - 2) % 4]_x\n\
+             Spec == F(LAMBDA m : F(LAMBDA j : G(m, j), m), 1)",
+            "",
+            TWO,
+        ),
+        // ENABLED is a state predicate whatever it holds
+        interpreted(
+            "Enabled",
+            r"Spec == LET N == Next IN Init /\ ENABLED N /\ [][N]_x",
+            "",
+            TWO,
+        ),
+        interpreted(
+            "NotEnabled",
+            r"Spec == LET N == x > 0 /\ Next IN Init /\ ENABLED N /\ [][N]_x",
+            "",
+            Holds(0, 0, 0),
+        ),
+        // instances
+        case(
+            "Instance",
+            r"Spec == LET I == INSTANCE Flip WITH y <- x IN I!FInit /\ [][I!FNext]_x",
+            "",
+            TWO,
+        ),
+        case(
+            "InstanceSpec",
+            r"Spec == LET I == INSTANCE Flip WITH y <- x IN I!FSpec",
+            "",
+            TWO,
+        ),
+        case(
+            "InstanceLocal",
+            r"Spec == LET LOCAL I == INSTANCE Flip WITH y <- x IN I!FSpec",
+            "",
+            TWO,
+        ),
+        case(
+            "InstanceApplied",
+            r"Spec == LET I == INSTANCE Flip WITH y <- x IN I!FOf(Next)",
+            "",
+            TWO,
+        ),
+        // TLC sees through an application of an instance's operator, and keeps one inside the
+        // substitutions whole
+        case(
+            "InstanceFalse",
+            "I == INSTANCE Flip WITH y <- x\nSpec == Init /\\ [][Next]_x /\\ I!FSame(FALSE)",
+            "",
+            Stops(151, "The spec is trivially false because FALSE is false."),
+        ),
+        interpreted(
+            "InstanceFalseWhole",
+            "I == INSTANCE Flip WITH y <- x\nSpec == Init /\\ [][Next]_x /\\ I!FSameOf(FALSE)",
+            "",
+            Holds(0, 0, 0),
+        ),
+        case(
+            "InstanceWhole",
+            r"Spec == LET I == INSTANCE Flip WITH y <- x IN I!FOfNext",
+            "",
+            Stops(151, "did not specify the initial state predicate"),
+        ),
+        // constant conjuncts run in order, up to the first that fails
+        printing(
+            "Prints",
+            r#"Spec == LET N == Next IN PrintT("a") /\ Init /\ PrintT("b") /\ [][N]_x"#,
+            TWO,
+            &["\"a\"", "\"b\""],
+        ),
+        printing(
+            "PrintsArgument",
+            "F(a) == Init /\\ a /\\ [][Next]_x\nSpec == F(PrintT(\"a\"))",
+            TWO,
+            &["\"a\""],
+        ),
+        case(
+            "False",
+            r"Spec == LET N == Next IN Init /\ FALSE /\ [][N]_x",
+            "",
+            Stops(151, "The spec is trivially false because FALSE is false."),
+        ),
+        case(
+            "FalseBeforeBox",
+            r"Spec == LET N == Next IN Init /\ Sane /\ [](x < 5) /\ [][N]_x",
+            "",
+            Stops(151, "The spec is trivially false because Sane is false."),
+        ),
+        interpreted(
+            "FalseLocal",
+            r"Spec == LET P == 1 > 2 N == Next IN Init /\ [][N]_x /\ P",
+            "",
+            Holds(0, 0, 0),
+        ),
+        case(
+            "Number",
+            r"Spec == LET P == 1 N == Next IN Init /\ [][N]_x /\ P",
+            "",
+            Stops(151, "The operator P, which equals 1,"),
+        ),
+        // []P is an error at the level SANY gives P, a parameter constant whatever it holds
+        case(
+            "Box",
+            r"Spec == LET P == x < 5 IN Init /\ [][Next]_x /\ []P",
+            "",
+            Stops(255, ""),
+        ),
+        case(
+            "BoxBeforeFalse",
+            r"Spec == LET N == Next IN Init /\ [](x < 5) /\ Sane /\ [][N]_x",
+            "",
+            Stops(255, ""),
+        ),
+        case(
+            "BoxParameter",
+            "F(a) == Init /\\ [][Next]_x /\\ []a\nSpec == F(<>(x = 1))",
+            "",
+            Stops(255, ""),
+        ),
+        // the parts TLC finds missing, and errors in the ones it finds
+        case(
+            "NoInit",
+            r"Spec == LET N == Next IN [][N]_x",
+            "",
+            Stops(151, "did not specify the initial state predicate"),
+        ),
+        interpreted(
+            "NoNext",
+            r"Spec == LET I == Init IN I",
+            "",
+            Stops(75, "No next state actions"),
+        ),
+        case(
+            "InitError",
+            r"Spec == LET I == x = 0 /\ 1 \div 0 = 1 IN I /\ [][Next]_x",
+            "",
+            Stops(75, ""),
+        ),
+        case(
+            "NextError",
+            r"Spec == LET N == x' = 1 \div x IN Init /\ [][N]_x",
+            "",
+            Stops(255, ""),
+        ),
+        // TLC overflows its stack on a cyclic subscript, and throws a ClassCastException on a
+        // parameter where it names an action
+        case(
+            "CyclicSubscript",
+            "Spec == LET RECURSIVE w\n  w == <<w, x>> IN Init /\\ [][Next]_w",
+            "",
+            Refused("cyclic action subscript"),
+        ),
+        case(
+            "CastParameter",
+            "F(a) == Init /\\ [][a]_x\nSpec == F(Next)",
+            "",
+            CAST,
+        ),
+        case(
+            "CastDisjunct",
+            "F(a) == Init /\\ [][a \\/ UNCHANGED x]_x\nSpec == LET N == Next IN F(N)",
+            "",
+            CAST,
+        ),
+        // TLC keeps one value of an argument, which a print would show
+        case(
+            "EffectArgument",
+            "F(a) == Init /\\ [][Next /\\ a]_x\nSpec == F(PrintT(\"a\"))",
+            "",
+            Refused("whose evaluation has an effect"),
+        ),
+        case(
+            "RandomArgument",
+            "F(a) == Init /\\ [][Next /\\ a = a]_x\nSpec == F(RandomElement(1..9))",
+            "",
+            Refused("whose evaluation has an effect"),
+        ),
+        // a LET's operator symbol keeps its name, which an applied operator's body may reuse
+        case(
+            "Symbol",
+            r"Spec == LET a \ominus b == a - b IN Init /\ [][x' = 1 \ominus x]_x",
+            "",
+            TWO,
+        ),
+        case(
+            "SymbolArgument",
+            "F(a) == Init /\\ [][x' = a]_x\nSpec == LET p \\ominus q == p - q IN F(1 \\ominus x)",
+            "",
+            Refused("the LET operator symbol"),
+        ),
+        // as an instance's operators do
+        case(
+            "InstanceTwice",
+            "F(Op(_), a) == LET I == INSTANCE Flip WITH y <- x IN Op(a + I!FOne)\n\
+             G(m) == Init /\\ [][x' = m - x]_x\nSpec == F(LAMBDA m : F(G, m - 2), 1)",
+            "",
+            Refused("two meanings of I!FOne"),
+        ),
+        case(
+            "UnexpandedInstance",
+            r"Spec == LET I == INSTANCE Flip WITH y <- x IN I!FFair",
+            FAIR,
+            Refused("which the interpreter does not expand"),
+        ),
+    ];
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(
+        dir.path().join("Flip.tla"),
+        r"---- MODULE Flip ----
+EXTENDS Integers
+VARIABLE y
+FInit == y = 0
+FNext == y' = 1 - y
+FSpec == FInit /\ [][FNext]_y
+FOf(a) == FInit /\ [][a]_y
+FOfNext == FOf(FNext)
+FOne == 1
+FSame(a) == a
+FSameOf(a) == FSame(a)
+FFair == FSpec /\ WF_y(FNext)
+====
+",
+    )
+    .unwrap();
+    for c in &cases {
+        // the instances that hold no fairness are read from a module without any
+        let flip = dir.path().join(c.name);
+        std::fs::create_dir(&flip).unwrap();
+        let module = std::fs::read_to_string(dir.path().join("Flip.tla")).unwrap();
+        let module = match c.name {
+            "UnexpandedInstance" => module,
+            _ => module.replace("FFair == FSpec /\\ WF_y(FNext)\n", ""),
+        };
+        std::fs::write(flip.join("Flip.tla"), module).unwrap();
+        std::fs::write(
+            flip.join("M.tla"),
+            format!(
+                r"---- MODULE M ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Flips == []<>(x = 1)
+Sane == 1 > 2
+Inv == x # 1
+{}
+====
+",
+                c.defs
+            ),
+        )
+        .unwrap();
+        std::fs::write(flip.join("M.cfg"), format!("SPECIFICATION Spec\n{}", c.cfg)).unwrap();
+    }
+
+    let check = |c: &Case, backend: &str| -> Option<String> {
+        let spec = dir.path().join(c.name).join("M.tla");
+        let spec = spec.to_str().expect("utf-8 path");
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        let message = || v["error"]["message"].as_str().unwrap_or_default();
+        let states = |n: usize| v["trace"].as_array().is_some_and(|t| t.len() == n);
+        let (code, matches) = match c.answer {
+            Holds(distinct, generated, depth) => (
+                0,
+                !v["stats"].is_null() && counts(&v) == (distinct, generated, depth),
+            ),
+            Fails(action) => (
+                12,
+                v["violation"]["property"] == "Inv"
+                    && states(2)
+                    && v["trace"][1]["vars"]["x"] == 1
+                    && v["trace"][1]["action"] == action,
+            ),
+            Stops(code, m) => (code, m.is_empty() || message().contains(m)),
+            Refused(m) => (
+                1,
+                v["result"] == "stopped"
+                    && v["error"]["reason"] == "unsupported"
+                    && v["stats"].is_null()
+                    && message().contains(m),
+            ),
+        };
+        let right = out.status.code() == Some(code)
+            && matches
+            && v["prints"] == serde_json::json!(c.prints);
+        (!right).then(|| format!("{} on {backend}: {v}", c.name))
+    };
+    // cargo builds each model of the rustc runner, so it takes one case of each part
+    let built = ["Both", "Subscript", "Split", "SameNames", "InstanceApplied"];
+    let checks: Vec<_> = cases
+        .iter()
+        .flat_map(|c| {
+            let backends = [
+                ("interp", true),
+                (AUTO_COLD, true),
+                ("jit", c.compiled),
+                ("rustc", built.contains(&c.name)),
+            ];
+            backends
+                .into_iter()
+                .filter_map(move |(b, on)| on.then_some((c, b)))
+        })
+        .collect();
+    let failures: Vec<String> = checks
+        .chunks(4)
+        .flat_map(|chunk| {
+            std::thread::scope(|scope| {
+                let runs: Vec<_> = chunk
+                    .iter()
+                    .map(|&(c, b)| scope.spawn(move || check(c, b)))
+                    .collect();
+                runs.into_iter()
+                    .filter_map(|r| r.join().expect("a check"))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// What TLC 2026.12.01 (faafd17, one worker, `-Dtlc2.tool.impl.Tool.cdot=true`) gives for a
 /// SPECIFICATION it splits without a top-level `[][Next]_v`, with or without checks that need
 /// one, an action-level PROPERTY, a `\cdot` followed by more conjuncts, the states and levels

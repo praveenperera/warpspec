@@ -108,6 +108,7 @@ jobs:
           test "$(git -C "$src" rev-parse HEAD)" = "$TLAPLUS_REV"
           tools="$src/tlatools/org.lamport.tlatools"
           "$RUNNER_TEMP/apache-ant-1.10.15/bin/ant" -q -f "$tools/customBuild.xml" \
+            -Dgit.revision="$TLAPLUS_REV" -Dgit.shortRevision="${TLAPLUS_REV:0:7}" \
             compile compile-test dist
           cp "$tools/dist/tla2tools.jar" "$RUNNER_TEMP/tla2tools.jar"
 
