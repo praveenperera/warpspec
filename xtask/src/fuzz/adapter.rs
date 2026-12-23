@@ -529,6 +529,38 @@ pub enum Stopped {
     Fault,
 }
 
+impl Stopped {
+    /// What a stop tag says beside the process's exit status: the one reading of a tag that
+    /// the fuzz, conformance and TLC suite comparisons share. A stop exits with its kind's
+    /// code, so a tag beside any other exit is a fault
+    pub(crate) fn of(tag: warpspec_abi::wire::StopTag, exit: i32) -> Self {
+        use warpspec_abi::{
+            StopKind,
+            wire::{StopDisposition, StopTag},
+        };
+        if exit != i32::from(tag.kind().exit_code()) {
+            return Self::Fault;
+        }
+        match tag {
+            StopTag::Kind(StopKind::Spec | StopKind::Config) => Self::Rejected,
+            StopTag::Kind(StopKind::EncodingOverflow) => Self::Encoding,
+            StopTag::Kind(StopKind::Capacity | StopKind::RecountLimit) => Self::Capacity,
+            StopTag::Kind(
+                StopKind::Usage
+                | StopKind::InvariantLevel
+                | StopKind::Generation
+                | StopKind::Build
+                | StopKind::GpuUnavailable
+                | StopKind::Runner,
+            )
+            | StopTag::Reason(StopDisposition::Fault) => Self::Fault,
+            StopTag::Reason(StopDisposition::InitEncoding) => Self::InitEncoding,
+            StopTag::Reason(StopDisposition::Unsupported) => Self::Unsupported,
+            StopTag::Reason(StopDisposition::Unsettled) => Self::Unsettled,
+        }
+    }
+}
+
 impl ReportError {
     /// The stop `warpspec check` and `warpspec tlc` print on stderr without `--json`: a
     /// `<tag>: <message>` line, where the tag is a runner stop's reason or else the stop's
@@ -564,38 +596,15 @@ impl ReportError {
         })
     }
 
-    /// What the stop is, given the process's exit status. A stop exits with its kind's code
-    /// so a stop line or report beside any other exit is a crash
+    /// What the stop is, given the process's exit status (see [`Stopped::of`])
     pub(crate) fn stopped(&self, exit: i32) -> Stopped {
-        use warpspec_abi::{
-            StopKind,
-            wire::{StopDisposition, StopTag},
-        };
+        use warpspec_abi::wire::{StopDisposition, StopTag};
         // a reason beside a kind it does not belong to is no stop warpspec writes
         let Some(tag) = StopTag::from_error(&self.kind, self.reason.map(StopDisposition::as_wire))
         else {
             return Stopped::Fault;
         };
-        if exit != i32::from(tag.kind().exit_code()) {
-            return Stopped::Fault;
-        }
-        match tag {
-            StopTag::Kind(StopKind::Spec | StopKind::Config) => Stopped::Rejected,
-            StopTag::Kind(StopKind::EncodingOverflow) => Stopped::Encoding,
-            StopTag::Kind(StopKind::Capacity | StopKind::RecountLimit) => Stopped::Capacity,
-            StopTag::Kind(
-                StopKind::Usage
-                | StopKind::InvariantLevel
-                | StopKind::Generation
-                | StopKind::Build
-                | StopKind::GpuUnavailable
-                | StopKind::Runner,
-            )
-            | StopTag::Reason(StopDisposition::Fault) => Stopped::Fault,
-            StopTag::Reason(StopDisposition::InitEncoding) => Stopped::InitEncoding,
-            StopTag::Reason(StopDisposition::Unsupported) => Stopped::Unsupported,
-            StopTag::Reason(StopDisposition::Unsettled) => Stopped::Unsettled,
-        }
+        Stopped::of(tag, exit)
     }
 }
 
