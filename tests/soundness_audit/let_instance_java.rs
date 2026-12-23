@@ -2025,3 +2025,252 @@ R == J!U
         }
     }
 }
+
+/// Nested `WITH` substitutions retain the enclosing substitution chain (`Context`) when
+/// unfolding through `LOCAL INSTANCE` and transitive non-local `INSTANCE`s, and repeated
+/// sibling imports of the same module (`A == INSTANCE Inner; B == INSTANCE Inner`) each keep
+/// their own qualified names and substitutions. Confirmed against TLC (`-workers 1`)
+#[test]
+fn let_instance_nested_with_chains_and_repeated_imports() {
+    use crate::harness::{counts, json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+
+    let inner_param = "\
+---- MODULE Inner ----
+CONSTANT P
+Q == P
+====
+";
+    let middle_nested_local = "\
+---- MODULE Middle ----
+CONSTANT K
+LOCAL J == INSTANCE Inner WITH P <- K
+R == J!Q
+====
+";
+    let helper_nested_local = "\
+---- MODULE Helper ----
+LOCAL x == 1
+LOCAL J == INSTANCE Middle WITH K <- x
+R == J!R
+====
+";
+    let middle_transitive = "\
+---- MODULE Middle ----
+CONSTANT K
+A == INSTANCE Inner WITH P <- K
+====
+";
+    let helper_transitive = "\
+---- MODULE Helper ----
+LOCAL x == 1
+LOCAL J == INSTANCE Middle WITH K <- x
+R == J!A!Q
+====
+";
+    let inner_local_x = "\
+---- MODULE Inner ----
+LOCAL x == 1
+Q == x
+====
+";
+    let middle_ab = "\
+---- MODULE Middle ----
+A == INSTANCE Inner
+B == INSTANCE Inner
+====
+";
+    let middle_ba = "\
+---- MODULE Middle ----
+B == INSTANCE Inner
+A == INSTANCE Inner
+====
+";
+    let helper_jbq = "\
+---- MODULE Helper ----
+LOCAL J == INSTANCE Middle
+R == J!B!Q
+====
+";
+    let helper_jaq = "\
+---- MODULE Helper ----
+LOCAL J == INSTANCE Middle
+R == J!A!Q
+====
+";
+    let middle_diff_with = "\
+---- MODULE Middle ----
+CONSTANT K
+A == INSTANCE Inner WITH P <- 1
+B == INSTANCE Inner WITH P <- K
+====
+";
+    let helper_diff_with_a = "\
+---- MODULE Helper ----
+LOCAL x == 1
+LOCAL J == INSTANCE Middle WITH K <- x
+R == J!A!Q
+====
+";
+    let helper_diff_with_b = "\
+---- MODULE Helper ----
+LOCAL x == 1
+LOCAL J == INSTANCE Middle WITH K <- x
+R == J!B!Q
+====
+";
+
+    let state_level_cases = [
+        (
+            "nested LOCAL INSTANCE WITH chain (K <- x, P <- K)",
+            inner_param,
+            middle_nested_local,
+            helper_nested_local,
+            "x",
+        ),
+        (
+            "transitive non-local INSTANCE WITH under LOCAL INSTANCE (K <- x, P <- K)",
+            inner_param,
+            middle_transitive,
+            helper_transitive,
+            "x",
+        ),
+        (
+            "repeated sibling INSTANCE imports: second import J!B!Q",
+            inner_local_x,
+            middle_ab,
+            helper_jbq,
+            "x",
+        ),
+        (
+            "repeated sibling INSTANCE imports: first import J!A!Q",
+            inner_local_x,
+            middle_ab,
+            helper_jaq,
+            "x",
+        ),
+        (
+            "repeated sibling INSTANCE imports reversed (B then A): J!A!Q",
+            inner_local_x,
+            middle_ba,
+            helper_jaq,
+            "x",
+        ),
+        (
+            "repeated sibling INSTANCE with distinct WITH: J!B!Q resolves P <- K <- x",
+            inner_param,
+            middle_diff_with,
+            helper_diff_with_b,
+            "x",
+        ),
+    ];
+
+    for (what, inner, middle, helper, var) in state_level_cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE {var}\nInit == {var} = 0\nNext == UNCHANGED {var}\nC == PrintT(\"hi\") /\\ (LET I == INSTANCE Helper IN I!R) = 1\nInv == (LET I == INSTANCE Helper IN I!R) = 0\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            std::fs::write(d.join("Inner.tla"), inner).unwrap();
+            std::fs::write(d.join("Middle.tla"), middle).unwrap();
+            std::fs::write(d.join("Helper.tla"), helper).unwrap();
+            write_spec(d, "M", &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            if out.status.code() == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}");
+            } else {
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                let trace = v["trace"].as_array().expect("initial-state trace");
+                assert_eq!(trace.len(), 1, "{at}");
+                assert_eq!(trace[0]["vars"], serde_json::json!({var: 0}), "{at}");
+                if !v["stats"].is_null() {
+                    assert_eq!(counts(&v), (1, 1, 1), "{at}");
+                }
+            }
+        }
+    }
+
+    let constant_cases = [
+        (
+            "nested LOCAL INSTANCE WITH chain control with VARIABLE state",
+            inner_param,
+            middle_nested_local,
+            helper_nested_local,
+            "state",
+        ),
+        (
+            "transitive non-local INSTANCE WITH control with VARIABLE state",
+            inner_param,
+            middle_transitive,
+            helper_transitive,
+            "state",
+        ),
+        (
+            "repeated sibling INSTANCE J!B!Q control with VARIABLE state",
+            inner_local_x,
+            middle_ab,
+            helper_jbq,
+            "state",
+        ),
+        (
+            "repeated sibling INSTANCE with distinct WITH: J!A!Q uses P <- 1 (constant)",
+            inner_param,
+            middle_diff_with,
+            helper_diff_with_a,
+            "x",
+        ),
+    ];
+
+    for (what, inner, middle, helper, var) in constant_cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE {var}\nInit == {var} = 0\nNext == UNCHANGED {var}\nC == PrintT(\"hi\") /\\ (LET I == INSTANCE Helper IN I!R) = 1\nInv == (LET I == INSTANCE Helper IN I!R) = 0\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            std::fs::write(d.join("Inner.tla"), inner).unwrap();
+            std::fs::write(d.join("Middle.tla"), middle).unwrap();
+            std::fs::write(d.join("Helper.tla"), helper).unwrap();
+            write_spec(d, "M", &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(151), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert_eq!(v["error"]["kind"], "config", "{at}");
+            assert_eq!(
+                v["error"]["message"], "The invariant of Inv is equal to FALSE",
+                "{at}"
+            );
+            assert!(v["stats"].is_null(), "{at}");
+            assert!(v["trace"].is_null(), "{at}");
+            assert_eq!(v["prints"], serde_json::json!(["\"hi\""]), "{at}");
+        }
+    }
+}

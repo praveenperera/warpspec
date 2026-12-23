@@ -2200,22 +2200,32 @@ fn collect_exported_module_names(
     out: &mut HashSet<String>,
 ) {
     #[derive(Clone)]
-    struct InstSubst<'s> {
+    struct InstSubstSpec<'a> {
         caller_mod: String,
-        params: &'s [(String, usize)],
-        subs: &'s [(String, Ast)],
+        params: &'a [(String, usize)],
+        subs: &'a [(String, Ast)],
+    }
+
+    struct SubstFrame<'a> {
+        id: usize,
+        depth: usize,
+        caller_mod: String,
+        params: &'a [(String, usize)],
+        subs: &'a [(String, Ast)],
+        parent: Option<Rc<SubstFrame<'a>>>,
     }
 
     #[derive(Clone)]
-    struct CallTarget<'s> {
+    struct CallTarget<'a> {
         owner_mod: String,
-        def: &'s Def,
-        subst: Option<InstSubst<'s>>,
+        def: &'a Def,
+        substs: Vec<InstSubstSpec<'a>>,
     }
 
-    struct ModuleEnv<'s> {
+    struct ModuleEnv<'a> {
         mod_op_names: HashSet<String>,
-        callable: HashMap<String, CallTarget<'s>>,
+        own_defs: HashSet<String>,
+        callable: HashMap<String, CallTarget<'a>>,
     }
 
     #[derive(Clone)]
@@ -2276,9 +2286,37 @@ fn collect_exported_module_names(
     struct WalkState<'a, 'b, 's> {
         scope: &'a LoadScope<'s>,
         envs: HashMap<String, ModuleEnv<'a>>,
+        subst_intern: HashMap<(usize, usize), Rc<SubstFrame<'a>>>,
+        next_subst_id: usize,
         visited_mods: &'b mut HashSet<String>,
         visited_defs: HashSet<(String, String, usize)>,
         out: &'b mut HashSet<String>,
+    }
+
+    impl<'a> WalkState<'a, '_, '_> {
+        fn push_subst(
+            &mut self,
+            spec: &InstSubstSpec<'a>,
+            parent: Option<Rc<SubstFrame<'a>>>,
+        ) -> Rc<SubstFrame<'a>> {
+            let parent_id = parent.as_ref().map_or(0, |f| f.id);
+            let key = (parent_id, spec.subs.as_ptr() as usize);
+            if let Some(existing) = self.subst_intern.get(&key) {
+                return existing.clone();
+            }
+            self.next_subst_id += 1;
+            let depth = parent.as_ref().map_or(1, |f| f.depth + 1);
+            let frame = Rc::new(SubstFrame {
+                id: self.next_subst_id,
+                depth,
+                caller_mod: spec.caller_mod.clone(),
+                params: spec.params,
+                subs: spec.subs,
+                parent,
+            });
+            self.subst_intern.insert(key, frame.clone());
+            frame
+        }
     }
 
     fn lookup_module<'a>(scope: &'a LoadScope<'_>, module: &str) -> Option<&'a Module> {
@@ -2292,65 +2330,64 @@ fn collect_exported_module_names(
         scope: &'a LoadScope<'_>,
         module: &str,
         prefix: &str,
-        subst: Option<&InstSubst<'a>>,
-        seen: &mut HashSet<String>,
+        substs: &[InstSubstSpec<'a>],
+        path: &mut HashSet<String>,
         callable: &mut HashMap<String, CallTarget<'a>>,
     ) {
-        if !seen.insert(module.to_string()) {
+        if !path.insert(module.to_string()) {
             return;
         }
-        let Some(m) = lookup_module(scope, module) else {
-            return;
-        };
-        for ext in &m.extends {
-            collect_exported_defs(scope, ext, prefix, subst, seen, callable);
-        }
-        for inst in &m.instances {
-            if !inst.local {
-                let next_prefix = if inst.name.is_empty() {
-                    prefix.to_string()
-                } else {
-                    format!("{prefix}{}!", inst.name)
-                };
-                let next_subst = if inst.subs.is_empty() {
-                    subst.cloned()
-                } else {
-                    Some(InstSubst {
-                        caller_mod: m.name.clone(),
-                        params: &inst.params,
-                        subs: &inst.subs,
-                    })
-                };
-                collect_exported_defs(
-                    scope,
-                    &inst.module,
-                    &next_prefix,
-                    next_subst.as_ref(),
-                    seen,
-                    callable,
-                );
+        if let Some(m) = lookup_module(scope, module) {
+            for ext in &m.extends {
+                collect_exported_defs(scope, ext, prefix, substs, path, callable);
+            }
+            for inst in &m.instances {
+                if !inst.local {
+                    let next_prefix = if inst.name.is_empty() {
+                        prefix.to_string()
+                    } else {
+                        format!("{prefix}{}!", inst.name)
+                    };
+                    let mut next_substs = substs.to_vec();
+                    if !inst.subs.is_empty() {
+                        next_substs.push(InstSubstSpec {
+                            caller_mod: m.name.clone(),
+                            params: &inst.params,
+                            subs: &inst.subs,
+                        });
+                    }
+                    collect_exported_defs(
+                        scope,
+                        &inst.module,
+                        &next_prefix,
+                        &next_substs,
+                        path,
+                        callable,
+                    );
+                }
+            }
+            for d in &m.defs {
+                let exported = scope
+                    .bindings
+                    .plan
+                    .symbol(&m.name, &d.name)
+                    .is_none_or(|s| s.is_exported());
+                let arity = lower::pinst::written_arity(d);
+                // Java-overridden operators resolve to MethodValue in getLevelBoundAppl and do
+                // not walk their TLA+ body when called through an import
+                if exported && !warpspec_sema::overrides::installed(&m.name, &d.name, arity) {
+                    callable.insert(
+                        format!("{prefix}{}", d.name),
+                        CallTarget {
+                            owner_mod: m.name.clone(),
+                            def: d.as_ref(),
+                            substs: substs.to_vec(),
+                        },
+                    );
+                }
             }
         }
-        for d in &m.defs {
-            let exported = scope
-                .bindings
-                .plan
-                .symbol(&m.name, &d.name)
-                .is_none_or(|s| s.is_exported());
-            let arity = lower::pinst::written_arity(d);
-            // Java-overridden operators resolve to MethodValue in getLevelBoundAppl and do
-            // not walk their TLA+ body when called through an import
-            if exported && !warpspec_sema::overrides::installed(&m.name, &d.name, arity) {
-                callable.insert(
-                    format!("{prefix}{}", d.name),
-                    CallTarget {
-                        owner_mod: m.name.clone(),
-                        def: d.as_ref(),
-                        subst: subst.cloned(),
-                    },
-                );
-            }
-        }
+        path.remove(module);
     }
 
     fn ensure_env(state: &mut WalkState<'_, '_, '_>, module: &str) -> bool {
@@ -2361,13 +2398,14 @@ fn collect_exported_module_names(
             return false;
         };
         let mod_op_names = collect_module_scope_op_names(state.scope, m);
+        let own_defs = m.defs.iter().map(|d| d.name.clone()).collect();
         let mut callable = HashMap::new();
         for ext in &m.extends {
             collect_exported_defs(
                 state.scope,
                 ext,
                 "",
-                None,
+                &[],
                 &mut HashSet::new(),
                 &mut callable,
             );
@@ -2378,16 +2416,20 @@ fn collect_exported_module_names(
             } else {
                 format!("{}!", inst.name)
             };
-            let subst = (!inst.subs.is_empty()).then(|| InstSubst {
-                caller_mod: m.name.clone(),
-                params: &inst.params,
-                subs: &inst.subs,
-            });
+            let substs = if inst.subs.is_empty() {
+                Vec::new()
+            } else {
+                vec![InstSubstSpec {
+                    caller_mod: m.name.clone(),
+                    params: &inst.params,
+                    subs: &inst.subs,
+                }]
+            };
             collect_exported_defs(
                 state.scope,
                 &inst.module,
                 &prefix,
-                subst.as_ref(),
+                &substs,
                 &mut HashSet::new(),
                 &mut callable,
             );
@@ -2400,7 +2442,7 @@ fn collect_exported_module_names(
                     CallTarget {
                         owner_mod: m.name.clone(),
                         def: d.as_ref(),
-                        subst: None,
+                        substs: Vec::new(),
                     },
                 );
             }
@@ -2409,6 +2451,7 @@ fn collect_exported_module_names(
             module.to_string(),
             ModuleEnv {
                 mod_op_names,
+                own_defs,
                 callable,
             },
         );
@@ -2418,15 +2461,22 @@ fn collect_exported_module_names(
     fn unfold_target<'a>(
         state: &mut WalkState<'a, '_, '_>,
         target: &CallTarget<'a>,
-        active_subst: Option<&InstSubst<'a>>,
+        active_subst: Option<&Rc<SubstFrame<'a>>>,
     ) {
-        let next_subst = target.subst.as_ref().or(active_subst);
-        let subst_key = next_subst.map_or(0, |s| s.subs.as_ptr() as usize);
-        if !state.visited_defs.insert((
-            target.owner_mod.clone(),
-            target.def.name.clone(),
-            subst_key,
-        )) {
+        const MAX_SUBST_DEPTH: usize = 64;
+        let mut next_subst = active_subst.cloned();
+        for spec in &target.substs {
+            let next_depth = next_subst.as_ref().map_or(1, |f| f.depth + 1);
+            if next_depth > MAX_SUBST_DEPTH {
+                return;
+            }
+            next_subst = Some(state.push_subst(spec, next_subst));
+        }
+        let subst_id = next_subst.as_ref().map_or(0, |f| f.id);
+        if !state
+            .visited_defs
+            .insert((target.owner_mod.clone(), target.def.name.clone(), subst_id))
+        {
             return;
         }
         if !ensure_env(state, &target.owner_mod) {
@@ -2439,38 +2489,52 @@ fn collect_exported_module_names(
             &target.owner_mod,
             &target.def.body,
             &ld_lex,
-            next_subst,
+            next_subst.as_ref(),
         );
     }
 
     fn walk_subst_ref<'a>(
         state: &mut WalkState<'a, '_, '_>,
+        owner_mod: &str,
         name: &str,
         applied: bool,
-        active_subst: Option<&InstSubst<'a>>,
+        active_subst: Option<&Rc<SubstFrame<'a>>>,
     ) {
-        let Some(subst) = active_subst else {
+        let Some(frame) = active_subst else {
             return;
         };
-        let Some((_, expr)) = subst.subs.iter().find(|(k, _)| k == name) else {
-            return;
-        };
-        if !ensure_env(state, &subst.caller_mod) {
+        if state
+            .envs
+            .get(owner_mod)
+            .is_some_and(|env| env.own_defs.contains(name))
+        {
             return;
         }
-        let mut sub_lex = LexScope::for_module(&state.envs[&subst.caller_mod].mod_op_names);
-        sub_lex.bind_inst_params(subst.params);
+        let Some((_, expr)) = frame.subs.iter().find(|(k, _)| k == name) else {
+            return;
+        };
+        if !ensure_env(state, &frame.caller_mod) {
+            return;
+        }
+        let mut sub_lex = LexScope::for_module(&state.envs[&frame.caller_mod].mod_op_names);
+        sub_lex.bind_inst_params(frame.params);
         if applied
             && let Ast::Ident(op_name) = expr
             && !sub_lex.local_bound.contains(op_name.as_str())
-            && let Some(target) = state.envs[&subst.caller_mod]
+            && let Some(target) = state.envs[&frame.caller_mod]
                 .callable
                 .get(op_name.as_str())
                 .cloned()
         {
-            unfold_target(state, &target, None);
+            unfold_target(state, &target, frame.parent.as_ref());
         }
-        walk_body(state, &subst.caller_mod, expr, &sub_lex, None);
+        walk_body(
+            state,
+            &frame.caller_mod,
+            expr,
+            &sub_lex,
+            frame.parent.as_ref(),
+        );
     }
 
     fn walk_body<'a>(
@@ -2478,7 +2542,7 @@ fn collect_exported_module_names(
         owner_mod: &str,
         a: &Ast,
         lex: &LexScope,
-        active_subst: Option<&InstSubst<'a>>,
+        active_subst: Option<&Rc<SubstFrame<'a>>>,
     ) {
         match a {
             // SANY represents LAMBDA as an OpArgNode, whose getLevelBound is 0
@@ -2491,7 +2555,7 @@ fn collect_exported_module_names(
                     if !raw.contains('!') {
                         state.out.insert(raw.to_string());
                         if !lex.local_bound.contains(n.as_str()) {
-                            walk_subst_ref(state, raw, false, active_subst);
+                            walk_subst_ref(state, owner_mod, raw, false, active_subst);
                         }
                     }
                     // Only unfold 0-arity targets on bare Ast::Ident; a qualified arity >= 1
@@ -2513,7 +2577,7 @@ fn collect_exported_module_names(
                 if !raw.contains('!') {
                     state.out.insert(raw.to_string());
                     if !lex.local_bound.contains(n.as_str()) {
-                        walk_subst_ref(state, raw, true, active_subst);
+                        walk_subst_ref(state, owner_mod, raw, true, active_subst);
                     }
                 }
                 if !lex.local_bound.contains(n.as_str())
@@ -2617,6 +2681,8 @@ fn collect_exported_module_names(
     let mut state = WalkState {
         scope,
         envs: HashMap::new(),
+        subst_intern: HashMap::new(),
+        next_subst_id: 0,
         visited_mods,
         visited_defs: HashSet::new(),
         out,
