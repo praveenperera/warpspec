@@ -261,9 +261,8 @@ pub struct FrozenProgram {
     pub(crate) coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub(crate) dump: Option<crate::diag::DumpOption>,
-    /// The counterexample files TLC writes among its POSTCONDITIONs (`--dump-trace-json`,
-    /// `--dump-trace-tla`)
-    pub(crate) trace_dumps: Vec<crate::diag::TraceDump>,
+    /// The checks the command line adds, which TLC makes before the cfg's
+    pub(crate) command_checks: Vec<ProgramCheck>,
     /// Where the spec writes its actions, kept for a run whose coverage or trace dumps name
     /// them
     pub(crate) sites: Option<sites::Sites>,
@@ -589,9 +588,9 @@ pub struct Options {
     pub coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub dump: Option<crate::diag::DumpOption>,
-    /// Counterexample files to write, in the order TLC writes them (`--dump-trace-json`,
-    /// `--dump-trace-tla`)
-    pub trace_dumps: Vec<crate::diag::TraceDump>,
+    /// The checks the command line adds once the search ends, in its order: counterexample
+    /// files to write (`--dump-trace-json`, `--dump-trace-tla`) and TLC's `-postCondition`s
+    pub command_checks: Vec<crate::diag::CommandCheck>,
     /// Continue searching past invariant/deadlock violations (`--continue`)
     pub continue_search: bool,
     /// How to group continued failures and choose the exit code
@@ -629,7 +628,7 @@ impl Default for Options {
             workers: 1,
             coverage: false,
             dump: None,
-            trace_dumps: Vec::new(),
+            command_checks: Vec::new(),
             continue_search: false,
             continue_policy: warpspec_abi::check_order::ContinueExitPolicy::RankedPrimary,
             simulate_mode: false,
@@ -784,11 +783,24 @@ fn load_inner(
             lib.with_module(n, src)
         })
     };
+    let mut option_modules: Vec<&str> = Vec::new();
+    for check in &opts.command_checks {
+        if let crate::diag::CommandCheck::Postcondition { module, .. } = check
+            && !option_modules.contains(&module.as_str())
+        {
+            option_modules.push(module);
+        }
+    }
+    // the library TLC loads the spec from: the module of each `-postCondition` loads beside
+    // the root module, before it
+    let spec_library = option_modules
+        .iter()
+        .fold(base_library.clone(), |lib, m| lib.beside(*m));
     // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
     // extending the root module and `_Possible`, whose operators wrap them
     let library = match cfg.possible.is_empty() {
-        true => base_library.clone(),
-        false => base_library.clone().beside(POSSIBLE_MODULE),
+        true => spec_library.clone(),
+        false => spec_library.clone().beside(POSSIBLE_MODULE),
     };
     // load the trace dependency in the same graph, but do not extend it into the root
     let graph = if opts.generate_spec_te {
@@ -918,7 +930,6 @@ fn load_inner(
         sources.entry(file.name.to_string()).or_insert(lowered);
     }
 
-    let clashes = locals::Clashes::of(&sources, checked.root());
     let mut out = Vec::new();
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // TLC checks the cfg against the spec once, in its own order, before anything reads it
@@ -935,11 +946,28 @@ fn load_inner(
         PlanError::Refusal(m) => unsupported(m.to_string()),
     };
     // the modules TLC processes the cfg against, those it loads to write a trace included
-    let loaded = warpspec_syntax::tlc_loaded_modules(spec, &base_library, opts.generate_spec_te)
-        .map_err(|errors| {
-            let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-            Stop::Spec(errors.join("\n"))
-        })?;
+    let load_order = |library: &Library| {
+        warpspec_syntax::tlc_loaded_modules(spec, library, opts.generate_spec_te).map_err(
+            |errors| {
+                let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                Stop::Spec(errors.join("\n"))
+            },
+        )
+    };
+    let loaded = load_order(&spec_library)?;
+    // the modules only a `-postCondition` loads, which the spec cannot name
+    let option_only: HashSet<String> = match option_modules.is_empty() {
+        true => HashSet::new(),
+        false => {
+            let of_spec = load_order(&base_library)?;
+            loaded
+                .iter()
+                .filter(|m| !of_spec.contains(m) && !STANDARD.contains(&m.as_str()))
+                .cloned()
+                .collect()
+        }
+    };
+    let clashes = locals::Clashes::of(&sources, checked.root(), &option_only);
     let resolved = checked
         .spec()
         .ok_or_else(|| Stop::Spec("the spec SANY accepted has no resolved graph".to_string()))?;
@@ -962,7 +990,10 @@ fn load_inner(
         sources: &sources,
         standard: &standard_mods,
         clashes: &clashes,
-        scoping: Scoping::default(),
+        scoping: Scoping {
+            option_only: option_only.clone(),
+            ..Scoping::default()
+        },
         apart: Apart::new(),
         substitutions: HashSet::new(),
         substituted_copies: HashSet::new(),
@@ -970,7 +1001,37 @@ fn load_inner(
     if !cfg.possible.is_empty() {
         load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
     }
+    for m in &option_modules {
+        load_module(&mut scope, m, &mut out)?;
+    }
     load_module(&mut scope, checked.root(), &mut out)?;
+    if let Some(m) = out
+        .iter()
+        .find(|m| option_only.contains(&m.name) && !m.variables.is_empty())
+    {
+        return Err(unsupported(format!(
+            "the module {}, which only -postCondition loads and which declares variables",
+            m.name
+        )));
+    }
+    // one namespace holds a constant of each name, and only the spec's has a cfg value
+    let (apart, of_spec): (Vec<&Module>, Vec<&Module>) =
+        out.iter().partition(|m| option_only.contains(&m.name));
+    for m in apart {
+        let shared = m.constants.iter().find(|&c| {
+            of_spec.iter().any(|s| {
+                s.constants.contains(c)
+                    || s.variables.contains(c)
+                    || s.defs.iter().any(|d| d.name == *c)
+            })
+        });
+        if let Some(c) = shared {
+            return Err(unsupported(format!(
+                "the constant {c} of module {}, which only -postCondition loads, beside the spec's own {c}",
+                m.name
+            )));
+        }
+    }
     scope.let_overrides.install(&mut out, checked.root());
     let scoping = scope.scoping;
     let apart = scope.apart;
@@ -983,7 +1044,7 @@ fn load_inner(
         // names must come after the spec's own interned strings
         let spec_names = warpspec_syntax::tlc_interned_names_with_spec_te(
             spec,
-            &base_library,
+            &spec_library,
             opts.generate_spec_te,
         );
         let possible_names = (!cfg.possible.is_empty())
@@ -1136,6 +1197,8 @@ struct Scoping {
     /// The definitions of the modules around each nested module that were renamed apart, by the
     /// nested module's name: each name it reads one by, and the new one
     nested: HashMap<String, Vec<(String, String)>>,
+    /// The modules only a `-postCondition` loads, which the spec cannot name
+    option_only: HashSet<String>,
 }
 
 /// Loads module `name` and those it extends into `out`, expanding its instances; one that
@@ -1648,6 +1711,9 @@ struct Loader<'a> {
     defs: Vec<Arc<Def>>,
     /// Each definition's module of origin and its name there
     origins: Vec<(String, String)>,
+    /// The modules only a `-postCondition` loads, whose ASSUMEs TLC does not check and whose
+    /// constants no cfg value reaches
+    option_only: HashSet<String>,
     /// Whether each definition is an INSTANCE's copy, which TLC keeps once computed whatever
     /// module it came from
     copied: Vec<bool>,
@@ -1728,11 +1794,15 @@ impl<'a> Loader<'a> {
         integers: crate::IntegerPolicy,
     ) -> L<Self> {
         let Scoping {
-            skipped, renamed, ..
+            skipped,
+            renamed,
+            option_only,
+            ..
         } = scoping;
         let cfg_overrides = bindings.let_overrides();
         let mut l = Loader {
             modules,
+            option_only,
             defs: Vec::new(),
             origins: Vec::new(),
             copied: Vec::new(),
@@ -2853,6 +2923,12 @@ impl<'a> Loader<'a> {
             .iter()
             .map(|(n, &i)| (n.clone(), VarId::from_index(i as usize)))
             .collect();
+        let unbound: HashSet<String> = self
+            .modules
+            .iter()
+            .filter(|m| self.option_only.contains(&m.name))
+            .flat_map(|m| m.constants.iter().cloned())
+            .collect();
         let empty_cfg_overrides: HashSet<(Option<String>, String)> = HashSet::new();
         // the Java helpers read their modules' text, which no cfg binding changes
         let java_refs = References::new(var_ids);
@@ -2864,6 +2940,7 @@ impl<'a> Loader<'a> {
             ops: &java_index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
+            unbound: &unbound,
             natives: &natives,
             skipped: &self.skipped,
             interner: &self.interner,
@@ -2878,6 +2955,7 @@ impl<'a> Loader<'a> {
             ops: &self.index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
+            unbound: &unbound,
             natives: &natives,
             skipped: &self.skipped,
             interner: &self.interner,
@@ -2952,6 +3030,7 @@ impl<'a> Loader<'a> {
                     startup: Default::default(),
                     startup_reads_state: false,
                     least_level,
+                    named_as_variable: self.vars.contains_key(on) && !d.name.contains('!'),
                     uses_cfg_replace,
                     recursive,
                     library,
@@ -3581,6 +3660,15 @@ impl<'a> Loader<'a> {
             })
         };
         let alias = cfg.alias.as_ref().map(cfg_op).transpose()?;
+        // TLC's depth-first checker looks up and evaluates none of the command line's
+        let command_checks = match opts.dfid {
+            Some(_) => Vec::new(),
+            None => opts
+                .command_checks
+                .iter()
+                .map(|c| self.command_check(c, &ops, body_location))
+                .collect::<L<Vec<_>>>()?,
+        };
         // TLC loads the definitions but its depth-first checker never schedules postconditions
         let resolved_postconditions: Vec<CfgOp> =
             cfg.postconditions.iter().map(cfg_op).collect::<L<_>>()?;
@@ -3599,13 +3687,18 @@ impl<'a> Loader<'a> {
             .chain(&postconditions)
             .filter_map(CfgOp::op)
             .chain(possible_checks.as_ref().map(|p| p.check))
+            .chain(command_checks.iter().filter_map(ProgramCheck::op))
             .collect();
         // TLC does not reject a temporal-level NEXT at config load time (`SpecProcessor.processConfigInitAndNext`):
         // if Init yields no states or Next short-circuits before evaluating a temporal operator, TLC succeeds;
         // otherwise reaching `ExprKind::Temporal` at runtime raises `EC.TLC_ENCOUNTERED_FORMULA_IN_PREDICATE` (exit 75).
 
         let mut assumes = Vec::new();
-        for m in self.modules {
+        for m in self
+            .modules
+            .iter()
+            .filter(|m| !self.option_only.contains(&m.name))
+        {
             // TLC's `Tool.checkAssumptions()` skips `AXIOM` statements (`!isAxiom[i]`).
             for a in m.assumes.iter().filter(|a| !a.is_axiom) {
                 assumes.push((format!("{} of module {}", a.range, m.name), top(&a.expr)?));
@@ -3620,7 +3713,9 @@ impl<'a> Loader<'a> {
             ));
         } else if mode == LoadMode::Finalized
             && opts.continue_search
-            && (alias.is_some() || !postconditions.is_empty())
+            && (alias.is_some()
+                || !postconditions.is_empty()
+                || command_checks.iter().any(|c| c.op().is_some()))
         {
             fields.mode_error = Some(StartupError::Unsupported(
                 "an ALIAS or POSTCONDITION after a search that continues past its failures".into(),
@@ -3750,7 +3845,10 @@ impl<'a> Loader<'a> {
             let WrittenConstraints { state, action } = &constraints;
             state.lowered().chain(action.lowered())
         };
-        let sites = (opts.coverage || !opts.trace_dumps.is_empty())
+        let dumps_trace = command_checks
+            .iter()
+            .any(|c| matches!(c, ProgramCheck::TraceDump(_)));
+        let sites = (opts.coverage || dumps_trace)
             .then(|| {
                 let init = spec_init_names.as_ref().and_then(|names| names.first());
                 let init = init.map(|n| {
@@ -3915,7 +4013,7 @@ impl<'a> Loader<'a> {
             let walk = init.iter().chain(&next).chain(&view).any(observed);
             // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION;
             // without any named finalizer or printing walk, nothing observes the witness walk
-            let finalizer = (finalizes && (named || !opts.trace_dumps.is_empty()))
+            let finalizer = (finalizes && (named || !command_checks.is_empty()))
                 || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
@@ -4031,7 +4129,7 @@ impl<'a> Loader<'a> {
             finalizes,
             coverage: opts.coverage,
             dump: opts.dump.clone(),
-            trace_dumps: opts.trace_dumps.clone(),
+            command_checks,
             sites,
             continue_search: opts.continue_search.then_some(opts.continue_policy),
             simulate_mode: opts.simulate_mode,
@@ -4117,6 +4215,85 @@ impl<'a> Loader<'a> {
             _ => None,
         }
         .unwrap_or_else(|| level::from_rank(self.sany_level(id.index())))
+    }
+
+    /// The check `check` of the command line, whose operator TLC finds as its own module sees
+    /// it (`ModuleNode.getOpDef`): the definition that module or one it extends wrote, past
+    /// whatever the cfg puts in its place
+    fn command_check(
+        &self,
+        check: &crate::diag::CommandCheck,
+        ops: &[OpDef],
+        location: impl Fn(OpId) -> Option<String>,
+    ) -> L<ProgramCheck> {
+        let (module, operator) = match check {
+            crate::diag::CommandCheck::TraceDump(dump) => {
+                return Ok(ProgramCheck::TraceDump(dump.clone()));
+            }
+            crate::diag::CommandCheck::Postcondition { module, operator } => (module, operator),
+        };
+        let missing = || {
+            unsupported(format!(
+                "Could not find operator: {operator} in module: {module}"
+            ))
+        };
+        let written = self
+            .plan
+            .symbol(module, operator)
+            .and_then(|s| self.plan.declaration(s.key()).written())
+            .ok_or_else(missing)?;
+        let unread = || {
+            unsupported(format!(
+                "-postCondition {module}!{operator}, which no definition the check loads computes"
+            ))
+        };
+        // an INSTANCE in the module copies the definition with what it substitutes, so the
+        // module's own copy comes before the one it was made from
+        let id = [module.as_str(), written.0]
+            .into_iter()
+            .find_map(|m| {
+                let home = self.modules.iter().position(|x| x.name == *m)?;
+                let id = (0..self.origins.len()).find(|&i| {
+                    self.homes[i] == Some(home)
+                        && self.origins[i].0 == written.0
+                        && self.origins[i].1 == written.1
+                });
+                let hidden = self
+                    .dropped
+                    .iter()
+                    .any(|(at, d)| *at == home && d.name == bindings::lowered(operator));
+                match (id, hidden) {
+                    (Some(id), false) => Some(Ok(OpId::from_index(id))),
+                    (_, true) => Some(Err(unread())),
+                    (None, false) => None,
+                }
+            })
+            .ok_or_else(unread)??;
+        let params = &ops[id.index()].params;
+        let args = params
+            .iter()
+            .map(|_| {
+                Expr::unsupported(format!(
+                    "the postcondition {operator} reads its parameter, which TLC evaluates unbound"
+                ))
+            })
+            .collect();
+        if params.iter().any(|&arity| arity > 0) {
+            return Err(unsupported(format!(
+                "the postcondition {operator}, whose parameter is an operator, which TLC evaluates unbound"
+            )));
+        }
+        let at = location(id).ok_or_else(|| {
+            unsupported(format!(
+                "a -postCondition {module}!{operator} whose definition has no source location"
+            ))
+        })?;
+        Ok(ProgramCheck::Postcondition(NamedCheck {
+            name: operator.clone(),
+            op: id,
+            args,
+            at,
+        }))
     }
 
     /// Lower only validated names into the generated module's exported scope
@@ -5230,6 +5407,35 @@ pub(crate) struct PossibleCheck {
     pub(crate) literal: Expr,
     /// Where its definition is written, as TLC names it in its error
     pub(crate) at: Option<String>,
+}
+
+/// A check the command line adds, as the loaded program makes it
+#[derive(Debug)]
+pub(crate) enum ProgramCheck {
+    TraceDump(crate::diag::TraceDump),
+    Postcondition(NamedCheck),
+}
+
+impl ProgramCheck {
+    /// The definition it evaluates
+    pub(crate) fn op(&self) -> Option<OpId> {
+        match self {
+            ProgramCheck::TraceDump(_) => None,
+            ProgramCheck::Postcondition(check) => Some(check.op),
+        }
+    }
+}
+
+/// The operator a `-postCondition` names
+#[derive(Debug)]
+pub(crate) struct NamedCheck {
+    /// Its name as the command gives it
+    pub(crate) name: String,
+    pub(crate) op: OpId,
+    /// What stands for each parameter, which TLC leaves unbound: a refusal where it is read
+    pub(crate) args: Vec<Expr>,
+    /// Where its definition is written, as TLC names it in its error
+    pub(crate) at: String,
 }
 
 /// Non-LOCAL operators exported by [`POSSIBLE_MODULE`], which clash in TLC's synthetic module

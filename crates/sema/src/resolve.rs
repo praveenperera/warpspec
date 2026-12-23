@@ -268,6 +268,9 @@ pub struct Globals<'a> {
     pub op_params: &'a [Vec<u32>],
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
+    /// Declared constants that no cfg value reaches, whose every read is TLC's undefined
+    /// identifier error
+    pub unbound: &'a HashSet<String>,
     /// Java methods keyed by the definition id selected by lexical lookup
     pub natives: &'a HashMap<OpId, BuiltinId>,
     /// The instances not expanded, by name (a bare one's by its module's), whose qualified
@@ -815,6 +818,9 @@ impl<'a> Resolver<'a> {
                 "TLC attempted to evaluate an unbounded CHOOSE or quantifier.",
             )));
         }
+        if let Some(undefined) = self.unbound(name) {
+            return undefined;
+        }
         unsupported(format!(
             "the name {name}, which no loaded definition defines"
         ))
@@ -1077,9 +1083,21 @@ impl<'a> Resolver<'a> {
         {
             return e;
         }
+        if let Some(undefined) = self.unbound(name) {
+            return undefined;
+        }
         unsupported(format!(
             "the operator {name}, which no loaded definition defines"
         ))
+    }
+
+    /// TLC's error for reading `name`, where it is a constant no cfg value reaches
+    fn unbound(&self, name: &str) -> Option<Expr> {
+        self.g.unbound.contains(name).then(|| {
+            mk(ExprKind::EvalError(Arc::from(format!(
+                "In evaluation, the identifier {name} is either undefined or not an operator."
+            ))))
+        })
     }
 
     /// An argument of an operator parameter, whose own parameters' arities are not known: an
@@ -1788,6 +1806,7 @@ mod tests {
         ops: HashMap<String, OpId>,
         op_params: Vec<Vec<u32>>,
         ambiguous: HashMap<String, String>,
+        unbound: HashSet<String>,
         natives: HashMap<OpId, crate::hir::BuiltinId>,
         skipped: HashSet<String>,
         interner: Interner,
@@ -1805,6 +1824,7 @@ mod tests {
                 ops: &self.ops,
                 op_params: &self.op_params,
                 ambiguous: &self.ambiguous,
+                unbound: &self.unbound,
                 natives: &self.natives,
                 skipped: &self.skipped,
                 interner: &self.interner,

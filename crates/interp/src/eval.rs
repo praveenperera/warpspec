@@ -1814,7 +1814,16 @@ impl<'p> Machine<'p> {
         match &e.kind {
             ExprKind::Lit(l) => Ok(self.prog.literal(l)),
             ExprKind::Const(c) => Ok(self.prog.constant(*c).clone()),
-            ExprKind::EvalError(m) => Err(Fault::eval(m.to_string())),
+            ExprKind::EvalError(m) => {
+                let mut reason = m.to_string();
+                if warpspec_value::error::undefined_identifier(m).is_some()
+                    && let Some(at) = self.prog.locations.get(&e.id())
+                {
+                    reason.push('\n');
+                    reason.push_str(&at.location());
+                }
+                Err(Fault::eval(reason))
+            }
             ExprKind::Unsupported(m) => Err(Fault::unsupported(m.to_string())),
             ExprKind::Local(s) => self.local(*s, env, cx),
             ExprKind::Var(i) | ExprKind::Primed(i) => {

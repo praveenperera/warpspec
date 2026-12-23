@@ -35,7 +35,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
 use crate::list::List;
-use crate::load::Program;
+use crate::load::{Program, ProgramCheck};
 use crate::render::{ShownState, show_record, show_state};
 use crate::value::{Atom, Dom, Items, Value};
 
@@ -359,8 +359,10 @@ pub(crate) struct Finalizers {
     alias: Option<CfgOp>,
     /// Whether the cfg names a `_POSSIBLE` predicate ([`Program::possible_checks`])
     possible: bool,
-    /// Whether the command names a trace dump ([`Program::trace_dumps`])
+    /// Whether the command names a trace dump ([`Program::command_checks`])
     dumps: bool,
+    /// Whether the command names a postcondition ([`Program::command_checks`])
+    named: bool,
     postconditions: Vec<CfgOp>,
     output: RefCell<Recorder>,
 }
@@ -397,11 +399,14 @@ impl Finalizers {
     }
 
     fn configured(prog: &Program) -> Self {
+        let commands = |named| {
+            (prog.command_checks.iter()).any(move |c: &ProgramCheck| c.op().is_some() == named)
+        };
         Finalizers {
             alias: prog.plan.alias.clone(),
             possible: prog.possible_checks.is_some(),
-            // TLC's depth-first checker runs no POSTCONDITION
-            dumps: !prog.trace_dumps.is_empty() && prog.dfid.is_none(),
+            dumps: commands(false),
+            named: commands(true),
             postconditions: prog.plan.postconditions.clone(),
             output: RefCell::default(),
         }
@@ -420,6 +425,12 @@ impl Finalizers {
                 .iter()
                 .map(|p| &prog.hir.ops[p.check].body),
         );
+        roots.extend(
+            prog.command_checks
+                .iter()
+                .filter_map(ProgramCheck::op)
+                .map(|op| &prog.hir.ops[op].body),
+        );
         Some(roots)
     }
 
@@ -429,9 +440,9 @@ impl Finalizers {
         self.dumps || self.has_cfg_checks()
     }
 
-    /// Whether the cfg names any of them
+    /// Whether the cfg, or a `-postCondition`, names any of them
     pub(crate) fn has_cfg_checks(&self) -> bool {
-        self.possible || !self.postconditions.is_empty()
+        self.possible || self.named || !self.postconditions.is_empty()
     }
 
     /// The ALIAS on `request` over `states`, resolved as TLC resolves it at each use
@@ -519,10 +530,7 @@ impl Finalizers {
         dumped: DumpedTrace,
     ) -> R<(Postconditions, Vec<TraceDump>)> {
         let count = self.postconditions.len();
-        let dumps = match self.dumps {
-            true => &m.prog.trace_dumps[..],
-            false => &[],
-        };
+        let command = &m.prog.command_checks;
         let totals = post.totals();
         let slots = post.executor().register_slots();
         self.emit(m, OutputEvent::Checking);
@@ -545,7 +553,7 @@ impl Finalizers {
         };
         let checks = m.prog.possible_checks.as_ref();
         let possible = checks.map_or(&[][..], |p| &p.preds[..]);
-        let mut evaluating = match post.resolve(dumps.len(), possible.len(), count, resolve)? {
+        let mut evaluating = match post.resolve(command.len(), possible.len(), count, resolve)? {
             fin::Resolved::Evaluating(e) => e,
             fin::Resolved::Unresolved(unresolved) => {
                 let unresolved = Postconditions::Unresolved {
@@ -558,48 +566,56 @@ impl Finalizers {
         };
         let mut written = Vec::new();
         let last = Final::new(counterexample, totals, slots);
-        let mut out = Vec::with_capacity(possible.len() + count);
+        let mut out = Vec::with_capacity(command.len() + possible.len() + count);
         while let Some(check) = evaluating.current() {
             // `_CheckName("P")` for a `_POSSIBLE` P, the definition for a POSTCONDITION
-            let (name, op, args, at) = match (check, checks) {
-                (Check::TraceDump(i), _) => {
-                    let dump = &dumps[i];
-                    let context = Context::Postcondition(last.clone());
-                    let held = m.in_context(context, || dumped.write(m, dump));
-                    let held = match held {
-                        Ok(DumpWrite::Nothing) => None,
-                        Ok(DumpWrite::Written) => {
-                            written.push(dump.clone());
-                            None
+            let (kind, name, op, args, at) = match (check, checks) {
+                (Check::Command(i), _) => match &command[i] {
+                    ProgramCheck::Postcondition(c) => (
+                        CheckKind::Postcondition,
+                        &c.name,
+                        c.op,
+                        &c.args[..],
+                        c.at.clone(),
+                    ),
+                    ProgramCheck::TraceDump(dump) => {
+                        let context = Context::Postcondition(last.clone());
+                        let held = m.in_context(context, || dumped.write(m, dump));
+                        let held = match held {
+                            Ok(DumpWrite::Nothing) => None,
+                            Ok(DumpWrite::Written) => {
+                                written.push(dump.clone());
+                                None
+                            }
+                            Ok(DumpWrite::False) => Some((PostconditionHeld::False, Held::False)),
+                            Err(f @ Fault::Internal(_)) => return Err(f),
+                            Err(f) if f.is_refusal() => return Err(f),
+                            Err(f) => {
+                                let message = CheckError::raised(f)?;
+                                Some((PostconditionHeld::Failed { message }, Held::Raised))
+                            }
+                        };
+                        let held = match held {
+                            None => Held::True,
+                            Some((held, end)) => {
+                                let (name, at) = dump.format.postcondition();
+                                out.push(PostconditionOutcome {
+                                    kind: CheckKind::TraceDump,
+                                    name: name.into(),
+                                    at: at.into(),
+                                    held,
+                                });
+                                self.emit(m, OutputEvent::Checked);
+                                end
+                            }
+                        };
+                        match evaluating.evaluated(held) {
+                            PostNext::Evaluate(e) => evaluating = e,
+                            PostNext::Done(_) => break,
                         }
-                        Ok(DumpWrite::False) => Some((PostconditionHeld::False, Held::False)),
-                        Err(f @ Fault::Internal(_)) => return Err(f),
-                        Err(f) if f.is_refusal() => return Err(f),
-                        Err(f) => {
-                            let message = CheckError::raised(f)?;
-                            Some((PostconditionHeld::Failed { message }, Held::Raised))
-                        }
-                    };
-                    let held = match held {
-                        None => Held::True,
-                        Some((held, end)) => {
-                            let (name, at) = dump.format.postcondition();
-                            out.push(PostconditionOutcome {
-                                kind: CheckKind::TraceDump,
-                                name: name.into(),
-                                at: at.into(),
-                                held,
-                            });
-                            self.emit(m, OutputEvent::Checked);
-                            end
-                        }
-                    };
-                    match evaluating.evaluated(held) {
-                        PostNext::Evaluate(e) => evaluating = e,
-                        PostNext::Done(_) => break,
+                        continue;
                     }
-                    continue;
-                }
+                },
                 (Check::Possible(i), Some(p)) => {
                     let pred = &p.preds[i];
                     let at = pred.at.clone().ok_or_else(|| {
@@ -608,7 +624,13 @@ impl Finalizers {
                             pred.name
                         ))
                     })?;
-                    (&pred.name, p.check, std::slice::from_ref(&pred.literal), at)
+                    (
+                        CheckKind::Possible,
+                        &pred.name,
+                        p.check,
+                        std::slice::from_ref(&pred.literal),
+                        at,
+                    )
                 }
                 (Check::Possible(_), None) => {
                     return Err(Fault::unsupported(
@@ -617,11 +639,11 @@ impl Finalizers {
                 }
                 (Check::Postcondition(k), _) => {
                     let (name, op, at) = &ops[k];
-                    (name, *op, &[][..], at.clone())
+                    (CheckKind::Postcondition, name, *op, &[][..], at.clone())
                 }
             };
             let outcome = |held| PostconditionOutcome {
-                kind: check.kind(),
+                kind,
                 name: name.clone(),
                 at: at.clone(),
                 held,
@@ -637,7 +659,7 @@ impl Finalizers {
                     out.push(outcome(PostconditionHeld::False));
                     Held::False
                 }
-                Ok(_) => match check.kind() {
+                Ok(_) => match kind {
                     CheckKind::Postcondition => {
                         out.push(outcome(PostconditionHeld::Failed {
                             message: CheckError::non_boolean(&at),

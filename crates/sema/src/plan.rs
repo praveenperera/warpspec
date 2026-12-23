@@ -468,6 +468,7 @@ mod tests {
             startup: crate::evaluation::Startup::PerUse,
             startup_reads_state: false,
             least_level: 0,
+            named_as_variable: false,
             read_once: Vec::new(),
             uses_cfg_replace: false,
             recursive: false,

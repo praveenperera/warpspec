@@ -5,6 +5,10 @@
 //! definition is renamed apart, with each use in its module, once the module's INSTANCEs are
 //! expanded and before another module's INSTANCE copies it. A module nested in it reads the
 //! definition by its new name too, wherever it is instantiated
+//!
+//! A module only a `-postCondition` loads is apart from the spec the same way: neither sees
+//! the other's names. What such a module exports is renamed too where it clashes, with each
+//! use in the other modules the option loads
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,11 +33,20 @@ pub(super) struct Clashes<'s> {
     defs: HashMap<&'s str, HashSet<&'s str>>,
     /// The names some module declares a constant or variable
     declared: HashSet<&'s str>,
+    /// The modules apart from the spec
+    apart: Vec<&'s Module>,
+    /// The modules one of those instantiates, whose copies keep the names they export
+    instantiated: HashSet<&'s str>,
 }
 
 impl<'s> Clashes<'s> {
-    /// The definitions and declarations of `sources`, whose root module is `root`
-    pub(super) fn of(sources: &'s HashMap<String, Result<Module, String>>, root: &'s str) -> Self {
+    /// The definitions and declarations of `sources`, whose root module is `root` and of which
+    /// the spec does not see the modules named in `apart`
+    pub(super) fn of(
+        sources: &'s HashMap<String, Result<Module, String>>,
+        root: &'s str,
+        apart: &HashSet<String>,
+    ) -> Self {
         let mut defs: HashMap<&str, HashSet<&str>> = HashMap::new();
         let mut declared = HashSet::new();
         for (name, m) in sources {
@@ -45,11 +58,30 @@ impl<'s> Clashes<'s> {
             }
             declared.extend(m.constants.iter().chain(&m.variables).map(String::as_str));
         }
+        let mut apart: Vec<&Module> = apart
+            .iter()
+            .filter_map(|m| sources.get(m)?.as_ref().ok())
+            .collect();
+        apart.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let mut instantiated = HashSet::new();
+        for m in &apart {
+            instantiated.extend(m.instances.iter().map(|i| i.module.as_str()));
+            for d in &m.defs {
+                let_instances(&d.body, &mut instantiated);
+            }
+        }
         Clashes {
             root,
             defs,
             declared,
+            apart,
+            instantiated,
         }
+    }
+
+    /// Whether what `module` exports is renamed where it clashes
+    fn renames_exports(&self, module: &str) -> bool {
+        self.apart.iter().any(|m| m.name == module) && !self.instantiated.contains(module)
     }
 
     /// Equal bodies can read different declarations or run separate startup effects
@@ -64,6 +96,16 @@ impl<'s> Clashes<'s> {
     /// Only synthetic symbols and operators computed by name have fixed spellings
     fn kept(&self, x: &str) -> bool {
         (is_symbol(x) && lower::spelling(x).is_none()) || is_standard_op(x)
+    }
+}
+
+/// The modules a `LET I == INSTANCE M` in `a` names
+fn let_instances<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
+    if let Ast::LetInstance(inst, _) = a {
+        out.insert(&inst.module);
+    }
+    for c in lower::children(a) {
+        let_instances(c, out);
     }
 }
 
@@ -90,7 +132,7 @@ pub(super) fn rename_local_clashes(
             .flatten()
             .ok_or_else(|| {
                 unsupported(format!(
-                    "{x}, a LOCAL definition of a module around {}, beside a name {} copies in",
+                    "{x}, which {} reads from another module that keeps it apart, beside a name {} copies in",
                     m.name, m.name
                 ))
             })?;
@@ -98,12 +140,13 @@ pub(super) fn rename_local_clashes(
     if m.name == clashes.root {
         return Ok(());
     }
+    let exports = clashes.renames_exports(&m.name);
     let own = m.decls.iter().filter_map(|d| match d {
         Decl::Sym {
             name,
-            local: true,
+            local,
             var: false,
-        } => Some(name),
+        } if *local || exports => Some(name),
         _ => None,
     });
     // a copy keeps the name it has where it is written, so its origin tells where that is
@@ -122,7 +165,15 @@ pub(super) fn rename_local_clashes(
         .collect();
     for x in todo {
         let y = local_name(&x, &m.name);
-        let readers = nested_readers(m, &x, plan);
+        let mut readers = nested_readers(m, &x, plan);
+        if exports && let Some(own) = plan.symbol(&m.name, &x) {
+            readers.extend(clashes.apart.iter().filter(|n| {
+                n.name != m.name
+                    && plan
+                        .symbol(&n.name, &x)
+                        .is_some_and(|s| s.key() == own.key())
+            }));
+        }
         let (Some(out), true) = (
             rename_module(m, &x, &y, plan),
             readers

@@ -3082,7 +3082,8 @@ fn command_line_postconditions_read_as_tlcs() {
         verdict_text(&text),
         "\"checks\"\n\"cfg\"\nModel checking completed. No error has been found.\n\
          3 states generated, 3 distinct states found, 0 states left on queue.\n\
-         The depth of the complete state graph search is 3.\n"
+         The depth of the complete state graph search is 3.\n\
+         The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).\n"
     );
     for (value, message) in [
         (
@@ -3125,6 +3126,85 @@ fn command_line_postconditions_read_as_tlcs() {
     );
 }
 
+/// TLC (2026.11.28) bounds a definition's level by the names it uses, so one that uses a
+/// definition named as a state variable is no constant to compute at startup: a LOCAL `x`
+/// under a root that declares `x`, and one a `-postCondition` module exports. A constant
+/// such a module declares has no value whatever the cfg says, and one the spec declares too
+/// is refused, since one namespace holds a single value
+#[test]
+fn names_a_module_shares_with_the_root_stay_its_own() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let module = |name: &str, body: &str| {
+        let text = format!("---- MODULE {name} ----\n{body}====\n");
+        std::fs::write(work.path().join(format!("{name}.tla")), text).expect("write the module");
+    };
+    let spec = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\n";
+    module(
+        "Lib",
+        "EXTENDS TLC\nLOCAL x == 7\nA == PrintT(<<\"A\", x>>)\nB == PrintT(\"B\")\n",
+    );
+    module("WithLocal", &format!("EXTENDS Naturals, Lib\n{spec}"));
+    module("Alone", &format!("EXTENDS Naturals\nCONSTANT K\n{spec}"));
+    module(
+        "Addon",
+        "EXTENDS TLC\nCONSTANT Foo\nx == 7\nA == PrintT(<<\"A\", x>>)\nReads == Foo = 1\n",
+    );
+    module("Shares", "CONSTANT K\nReads == K = 1\n");
+    std::fs::write(work.path().join("WithLocal.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    std::fs::write(
+        work.path().join("Alone.cfg"),
+        "INIT Init\nNEXT Next\nCONSTANT K = 1\n",
+    )
+    .unwrap();
+    for backend in BACKENDS {
+        let run = |args: &[&str]| {
+            let out = tlc_on(
+                backend,
+                work.path(),
+                &[&["-workers", "1"][..], args].concat(),
+            );
+            (out.status.code(), stdout(&out))
+        };
+        let (code, text) = run(&["WithLocal"]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        assert!(
+            text.contains("\"B\"\nComputing initial states...\n"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("\"A\""), "{backend}: {text}");
+
+        let (code, text) = run(&["-postCondition", "Addon!A", "Alone"]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        assert!(
+            text.contains("<<\"A\", 7>>\nModel checking completed. No error has been found.\n"),
+            "{backend}: {text}"
+        );
+        assert_eq!(text.matches("<<\"A\", 7>>").count(), 1, "{backend}: {text}");
+
+        let (code, text) = run(&["-postCondition", "Addon!Reads", "Alone"]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains(
+                "Error: Evaluating postcondition Reads at line 6, col 10 to line 6, col 16 of module Addon failed.\n\
+                 In evaluation, the identifier Foo is either undefined or not an operator.\n\
+                 line 6, col 10 to line 6, col 12 of module Addon\n"
+            ),
+            "{backend}: {text}"
+        );
+
+        let (code, text) = run(&["-postCondition", "Shares!Reads", "Alone"]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("Error: the constant K of module Shares, which only -postCondition loads, beside the spec's own K\n"),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("Computing initial states"),
+            "{backend}: {text}"
+        );
+    }
+}
+
 /// `-postCondition MOD!OP` evaluates the body module MOD gives OP, past a cfg substitution
 /// for OP, and `TLCGet("all:named")` holds the named registers the ASSUMEs set and
 /// `_POSSIBLE`'s, as `java tlc2.TLC -workers 1` gives them
@@ -3162,9 +3242,13 @@ fn postconditions_read_what_tlc_reads() {
         text.contains("(\"s:demo\" :> <<17>> @@ \"s:_possible\" :> <<[One |-> 1]>>)\n"),
         "{text}"
     );
-    // TLC gives the register Step sets as it explores, which warpspec does not keep
+    // with the register Step sets as TLC explores
     let (code, text) = run("PostNamedSearch.cfg");
-    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("(\"s:demo\" :> <<17>> @@ \"s:step\" :> <<0>>)\n"),
+        "{text}"
+    );
 
     // the ASSUMEs' writes through a helper and an INSTANCE, on every worker, and none that a
     // constant definition made as TLC computed it at startup
@@ -3724,44 +3808,45 @@ fn an_unknown_possible_replay_stops_before_the_search_verdict() {
     }
 }
 
-/// An unknown `_POSSIBLE` replay stops the check before the command line's postconditions
-/// and its -dumpTrace files, which TLC reaches only when no predicate stopped it first, and
-/// a run that stopped on an initial state leaves unknown which of Init's copies TLC
-/// computed. TLC 2026.12.01: ReplayMasked stops on P's Assert at x = 1 (exit 14), with no
-/// postcondition evaluated and no dump written; InitOrdering stops on Inv at x = 0 (exit 12)
-/// before P fails on x = 1
+/// A `_POSSIBLE` predicate that fails as the search counts it stops the check before the
+/// command line's postconditions and its -dumpTrace files. TLC 2026.12.01: ReplayMasked stops
+/// on P's Assert at x = 1 (exit 14), with no postcondition evaluated and no dump written, and
+/// InitOrdering stops on Inv at x = 0 (exit 12) before P fails on x = 1. Without -fp TLC picks
+/// at random the fingerprint P reads, so ReplayMasked is refused
 #[test]
-fn an_unknown_possible_replay_comes_before_the_postconditions_and_dumps() {
-    let unknown = "so whether TLC stopped evaluating it before what the check found is not known\n";
+fn a_failing_possible_predicate_comes_before_the_postconditions_and_dumps() {
     for backend in BACKENDS {
         let work = workdir(&["ReplayMasked.tla", "ReplayMasked.cfg", "AlwaysFalse.tla"]);
         for extra in [
             &["-postCondition", "AlwaysFalse!Fail"][..],
             &["-dumpTrace", "json", "trace.json"],
         ] {
-            let args = [&["-workers", "1"][..], extra, &["ReplayMasked"]].concat();
-            let out = tlc_on(backend, work.path(), &args);
-            let text = stdout(&out);
-            assert_eq!(out.status.code(), Some(1), "{backend} {extra:?}: {text}");
-            assert!(
-                text.contains(
-                    "Error: _POSSIBLE P: it cannot be evaluated: TLCGet(\"config\").fingerprint"
+            for (fp, exit, error) in [
+                (
+                    &[][..],
+                    1,
+                    "Error: TLCGet(\"config\").fingerprint: TLC picks its fingerprint polynomial at random",
                 ),
-                "{backend} {extra:?}: {text}"
-            );
-            assert!(text.contains(unknown), "{backend} {extra:?}: {text}");
-            assert!(
-                !text.contains("Postcondition Fail"),
-                "{backend} {extra:?}: {text}"
-            );
-            assert!(
-                !text.contains("CounterExample written"),
-                "{backend} {extra:?}: {text}"
-            );
-            assert!(
-                !work.path().join("trace.json").exists(),
-                "{backend} {extra:?}: {text}"
-            );
+                (
+                    &["-fp", "0"],
+                    14,
+                    "Error: The first argument of Assert evaluated to FALSE; the second argument was:\n\
+                     \"possible failed first\"\n",
+                ),
+            ] {
+                let args = [&["-workers", "1"][..], fp, extra, &["ReplayMasked"]].concat();
+                let out = tlc_on(backend, work.path(), &args);
+                let text = stdout(&out);
+                assert_eq!(out.status.code(), Some(exit), "{backend} {args:?}: {text}");
+                assert!(text.contains(error), "{backend} {args:?}: {text}");
+                for later in ["Postcondition Fail", "CounterExample written"] {
+                    assert!(!text.contains(later), "{backend} {args:?}: {text}");
+                }
+                assert!(
+                    !work.path().join("trace.json").exists(),
+                    "{backend} {args:?}: {text}"
+                );
+            }
         }
         let out = tlc_on(
             backend,
@@ -3769,12 +3854,11 @@ fn an_unknown_possible_replay_comes_before_the_postconditions_and_dumps() {
             &["-workers", "1", &format!("{DIR}/InitOrdering")],
         );
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
         assert!(
-            text.contains(&format!("Error: _POSSIBLE P: an initial state fails an invariant, and which initial states TLC computed before it is not known, {unknown}")),
+            text.contains("Error: Invariant Inv is violated by the initial state:\nx = 0\n"),
             "{backend}: {text}"
         );
-        assert!(!text.contains("later initial state"), "{backend}: {text}");
     }
 }
 
@@ -4183,7 +4267,16 @@ fn user_file_takes_the_prints() {
         (&["-userFile", "FILE", "-bogus"][..], 1),
         (&["-bogus", "-userFile", "FILE"][..], 1),
         (&["-userFile", "FILE", "-help"][..], 0),
-        (&["-userFile", "FILE", "-continue"][..], 1),
+        (
+            &[
+                "-userFile",
+                "FILE",
+                "-continue",
+                "-postCondition",
+                "PostChecks!Says",
+            ][..],
+            1,
+        ),
     ] {
         std::fs::write(&first, "stale\n").expect("write the stale file");
         let path = first.to_str().expect("a UTF-8 path");

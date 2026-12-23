@@ -114,14 +114,12 @@ fn a_simulation_s_whole_stats_record_is_refused() {
     )
     .unwrap();
     for b in BACKENDS {
-        let (code, text) = simulate(d, b, "SimExternalStats", &["-postCondition", "Ops!Post"]);
-        assert_eq!(code, Some(1), "{b}: {text}");
-        assert!(
-            text.contains("-postCondition") && !text.contains("is false"),
-            "{b}: {text}"
-        );
-        for name in ["SimDomainStats", "SimWholeStats"] {
-            let (code, text) = simulate(d, b, name, &[]);
+        for (name, args) in [
+            ("SimExternalStats", &["-postCondition", "Ops!Post"][..]),
+            ("SimDomainStats", &[]),
+            ("SimWholeStats", &[]),
+        ] {
+            let (code, text) = simulate(d, b, name, args);
             assert_eq!(code, Some(1), "{b} {name}: {text}");
             assert!(
                 text.contains("TLCGet(\"stats\") in a POSTCONDITION: its field")

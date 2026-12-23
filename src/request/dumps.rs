@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use warpspec_interp::{DumpFormat, TraceDump, TraceFormat};
+use warpspec_interp::{CommandCheck, DumpFormat, TraceDump, TraceFormat};
 
 use super::module_path;
 
@@ -37,12 +37,12 @@ pub(crate) struct StateDump {
     pub format: DumpFormat,
 }
 
-/// What a check writes and reports beside its verdict
+/// What a check writes, evaluates and reports beside its verdict
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Dumps {
     pub state: Option<StateDump>,
-    /// Counterexample files, in the order TLC writes them
-    pub traces: Vec<TraceDump>,
+    /// The counterexample files and `-postCondition`s, in the order TLC checks them
+    pub command: Vec<CommandCheck>,
     pub coverage: bool,
     /// Print each state after the first with only the variables that changed
     pub diff_trace: bool,
@@ -61,9 +61,19 @@ impl Dumps {
         }
     }
 
+    /// The counterexample files, in the order TLC writes them
+    pub fn traces(&self) -> impl Iterator<Item = &TraceDump> {
+        self.command.iter().filter_map(CommandCheck::trace_dump)
+    }
+
+    /// Writes no counterexample file
+    pub fn drop_traces(&mut self) {
+        self.command.retain(|c| c.trace_dump().is_none());
+    }
+
     /// The option a search that prints its own traces does not take
     pub fn trace_flag(&self) -> Option<&'static str> {
-        match self.traces.first().map(|t| &t.format) {
+        match self.traces().next().map(|t| &t.format) {
             Some(TraceFormat::Json) => Some("--dump-trace-json"),
             Some(TraceFormat::Tla { .. }) => Some("--dump-trace-tla"),
             None => self.diff_trace.then_some("--diff-trace"),
@@ -74,7 +84,7 @@ impl Dumps {
     pub fn distinct(self) -> Result<Self, String> {
         let resolved = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
         let mut files: Vec<(PathBuf, String)> = Vec::new();
-        for t in &self.traces {
+        for t in self.traces() {
             let what = match t.format {
                 TraceFormat::Json => "the json counterexample",
                 TraceFormat::Tla { .. } => "the tla counterexample",
@@ -141,7 +151,7 @@ impl TryFrom<DumpArgs> for Dumps {
         }
         Self {
             state,
-            traces,
+            command: traces.into_iter().map(CommandCheck::TraceDump).collect(),
             coverage: a.coverage,
             diff_trace: a.diff_trace,
         }

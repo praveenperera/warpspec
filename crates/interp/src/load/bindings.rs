@@ -506,7 +506,12 @@ impl Loader<'_> {
         // occurrences read, apart from the root table, where a loaded Java method of the same
         // name may sit over it
         let root = plan.root_module();
-        for n in self.modules.iter().flat_map(|m| &m.constants) {
+        for n in self
+            .modules
+            .iter()
+            .filter(|m| !self.option_only.contains(&m.name))
+            .flat_map(|m| &m.constants)
+        {
             let occurrence = LookupSite::Occurrence {
                 module: root,
                 name: n,

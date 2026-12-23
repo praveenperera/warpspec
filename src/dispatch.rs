@@ -131,7 +131,7 @@ impl Plan {
     fn probed(&self, r: &Request) -> bool {
         matches!(r.mode, Mode::Bfs)
             && self.graph.is_none()
-            && r.options.trace_dumps.is_empty()
+            && r.dumps.traces().next().is_none()
             && !self.storage.checkpoint.active()
             && self.interpreter(None).is_ok()
     }
@@ -313,7 +313,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     }
     let dumps = std::mem::take(&mut r.dumps);
     r.options.coverage = dumps.coverage;
-    r.options.trace_dumps = dumps.traces;
+    r.options.command_checks = dumps.command;
     output.diff_trace = dumps.diff_trace;
     if let Some(dump) = dumps.state {
         match report::Staged::new(dump) {

@@ -1854,41 +1854,32 @@ pub struct Evaluating<'r, C> {
     counterexample: Counterexample<'r, C>,
     totals: Totals,
     next: usize,
-    dumps: usize,
+    command: usize,
     possible: usize,
     count: usize,
 }
 
 /// A predicate TLC checks once its search ended. TLC's list holds the command line's first,
-/// one for each `-dumpTrace` file, then the `_POSSIBLE` checks and the cfg's POSTCONDITIONs
+/// one for each `-dumpTrace` file and `-postCondition` in the order given, then the
+/// `_POSSIBLE` checks and the cfg's POSTCONDITIONs
 /// (`SpecProcessor.getPostConditionSpecs`, then `Spec.getPostConditionSpecs`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Check {
-    /// The write of the `-dumpTrace` file at this index
-    TraceDump(usize),
+    /// The command line's at this index: a `-dumpTrace` file's write or a `-postCondition`
+    Command(usize),
     /// `_Possible!_CheckName` of the cfg's `_POSSIBLE` predicate at this index
     Possible(usize),
     /// The cfg's POSTCONDITION at this index
     Postcondition(usize),
 }
 
-/// Which list of the cfg a [`Check`] comes from, which names it in TLC's errors
+/// What a [`Check`] is to the user, which names it in TLC's errors
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CheckKind {
     TraceDump,
     Possible,
+    /// The cfg's or a `-postCondition`
     Postcondition,
-}
-
-impl Check {
-    /// The list it comes from
-    pub const fn kind(self) -> CheckKind {
-        match self {
-            Check::TraceDump(_) => CheckKind::TraceDump,
-            Check::Possible(_) => CheckKind::Possible,
-            Check::Postcondition(_) => CheckKind::Postcondition,
-        }
-    }
 }
 
 /// How one POSTCONDITION evaluated
@@ -1925,7 +1916,7 @@ impl<'r, C> Postconditions<'r, C> {
     }
 
     /// TLC resolves the whole list before evaluating any (`Spec.getPostConditionSpecs`): the
-    /// `dumps` trace dumps, the `possible` `_POSSIBLE` checks startup resolved, then the cfg's
+    /// `command` checks the command line adds, the `possible` `_POSSIBLE` checks startup resolved, then the cfg's
     /// `count` POSTCONDITIONs,
     /// each name as it reaches it. `resolve(k)` resolves the POSTCONDITION at `k`, and the
     /// first that fails ends the resolution as its executor decides, before any check is
@@ -1933,7 +1924,7 @@ impl<'r, C> Postconditions<'r, C> {
     /// resolved
     pub fn resolve<E>(
         self,
-        dumps: usize,
+        command: usize,
         possible: usize,
         count: usize,
         mut resolve: impl FnMut(usize) -> Result<Option<ResolutionFailure>, E>,
@@ -1951,7 +1942,7 @@ impl<'r, C> Postconditions<'r, C> {
             counterexample: self.counterexample,
             totals: self.totals,
             next: 0,
-            dumps,
+            command,
             possible,
             count,
         }))
@@ -1969,8 +1960,8 @@ pub enum Resolved<'r, C> {
 impl<'r, C> Evaluating<'r, C> {
     /// The predicate evaluated next, none once all are
     pub fn current(&self) -> Option<Check> {
-        let Some(i) = self.next.checked_sub(self.dumps) else {
-            return Some(Check::TraceDump(self.next));
+        let Some(i) = self.next.checked_sub(self.command) else {
+            return Some(Check::Command(self.next));
         };
         match i.checked_sub(self.possible) {
             None => Some(Check::Possible(i)),
@@ -2540,7 +2531,7 @@ mod tests {
             e.evaluated(Held::False),
             PostNext::Done(Some(Check::Postcondition(1)))
         ));
-        // the trace dumps and the `_POSSIBLE` checks come first, and a POSTCONDITION that does not resolve
+        // the command line's and the `_POSSIBLE` checks come first, and a POSTCONDITION that does not resolve
         // leaves them unevaluated
         let mut resolved = Vec::new();
         let Ok(Resolved::Evaluating(mut e)) =
@@ -2566,7 +2557,7 @@ mod tests {
         assert_eq!(
             order,
             [
-                Check::TraceDump(0),
+                Check::Command(0),
                 Check::Possible(0),
                 Check::Possible(1),
                 Check::Postcondition(0)
