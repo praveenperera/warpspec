@@ -1189,6 +1189,29 @@ mod tests {
     }
 
     #[test]
+    fn a_permutation_onto_an_unregistered_model_value_is_declined() {
+        let a = InternArena::new();
+        let (m, n) = (a.model_id("m").unwrap(), a.model_id("n").unwrap());
+        let unknown = ModelId::from_raw(99);
+        let x = a.intern_model(m).unwrap();
+        // the model value itself, and one held where only the images are compared
+        let held = a.intern_seq(&[x]).unwrap();
+        let known = Perm::new(&[(m, n), (n, m)]).unwrap();
+        let bad = Perm::new(&[(m, unknown), (unknown, m)]).unwrap();
+        for v in [x, held] {
+            assert_eq!(aligned(&a, v, std::slice::from_ref(&known)), Ok(true));
+            assert_eq!(
+                aligned(&a, v, std::slice::from_ref(&bad)),
+                Err(Decline::Layout("unknown model id 99".into()).into())
+            );
+        }
+        assert_eq!(orbit_ok(&a, held.raw(), &[known]), (true, true));
+        assert_eq!(a.unanswered(), None);
+        assert_eq!(orbit_ok(&a, held.raw(), &[bad]), (false, false));
+        assert!(a.unanswered().is_some(), "the run must end with no verdict");
+    }
+
+    #[test]
     fn c_helpers_leave_outputs_untouched_for_invalid_ids() {
         use crate::RtStatus;
         use crate::ffi::{

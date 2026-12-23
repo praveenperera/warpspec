@@ -926,6 +926,15 @@ struct Report {
     violations: Option<Vec<Found>>,
     cache: Option<ReportCache>,
     cpu_backend: Option<String>,
+    speculative: Option<Speculative>,
+}
+
+/// The speculative run a check took its answer from (`speculative` in the check's schema)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Speculative {
+    /// The interpreter probe beside the compiled pipeline
+    Tier0,
 }
 
 #[derive(Deserialize)]
@@ -1045,7 +1054,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
         && run.backend.as_deref() == Some("interp")
         && match backend {
             CpuBackend::Interp => false,
-            CpuBackend::Auto => raw["speculative"] != "tier0",
+            CpuBackend::Auto => report.speculative != Some(Speculative::Tier0),
             CpuBackend::Jit | CpuBackend::Rustc => true,
         };
     run.before_stop = report.invariants_before_stop;
@@ -1178,6 +1187,10 @@ mod tests {
         let fallback = parse_report_value(&report, Some(0), CpuBackend::Auto);
         assert_eq!(fallback.outcome, Outcome::Pass);
         assert!(fallback.fallback);
+        // a speculative run this oracle does not know must not pass for a fallback
+        report["speculative"] = "tier1".into();
+        let unknown = parse_report_value(&report, Some(0), CpuBackend::Auto);
+        assert_eq!(unknown.outcome, Outcome::Fault);
     }
 
     #[test]

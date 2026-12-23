@@ -41,6 +41,9 @@ impl DeviceCompactConfig {
         }
     }
 
+    /// The capacity errors of an expansion that needed `needed` candidates. The device counts
+    /// the ones its buffer had no room for too, in 64 bits, so the count neither wraps nor
+    /// stops at the buffer's size, and a level that lost one never looks complete
     fn candidate_errors(&self, symmetry: bool, err: u64, needed: u64) -> u64 {
         // winner indices must fit in a device word
         let available = if symmetry {
@@ -82,7 +85,8 @@ pub trait CompactDevice {
     /// with deferred invariant checking.
     fn expand(&mut self, seed: bool, n: u64) -> Result<(), Self::Error>;
 
-    /// Read `(n_cand, err_bits)` after `expand`.
+    /// Read `(n_cand, err_bits)` after `expand`, `n_cand` counting the candidates past the
+    /// buffer's end too.
     fn read_expand_header(&self) -> Result<(u64, u64), Self::Error>;
 
     /// Zero `next_len`.
@@ -754,16 +758,47 @@ mod tests {
         assert_eq!(MemFrontier::new(2, 8).unwrap().chunk_words, 16);
     }
 
-    #[test]
-    fn incomplete_orbits_keep_all_capacity_flags() {
-        let cfg = DeviceCompactConfig {
+    fn config(frontier: u64, cands: u64) -> DeviceCompactConfig {
+        DeviceCompactConfig {
             slots: 64,
-            frontier: 8,
-            cands: 8,
+            frontier,
+            cands,
             buckets: 16,
             levels: false,
             progress: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_candidate_count_past_its_buffer_or_a_device_word_is_a_full_frontier() {
+        let word = u64::from(u32::MAX);
+        let small = config(8, 8);
+        let wide = config(8, 1 << 40);
+        for symmetry in [false, true] {
+            assert_eq!(small.candidate_errors(symmetry, 0, 8), 0);
+            // the low word of each count would fit, so a wrapped one would pass
+            for needed in [9, word + 1, word + 9, u64::MAX] {
+                assert_eq!(
+                    small.candidate_errors(symmetry, 0, needed),
+                    ERR_FRONTIER_FULL,
+                    "{symmetry} {needed}"
+                );
+            }
+        }
+        // a winner's index is one device word, so only an orbit search stops there
+        assert_eq!(wide.candidate_errors(true, 0, word), 0);
+        assert_eq!(wide.candidate_errors(true, 0, word + 1), ERR_FRONTIER_FULL);
+        assert_eq!(wide.candidate_errors(false, 0, word + 1), 0);
+        assert_eq!(
+            wide.level_errors(0, 0, word + 1, false),
+            ERR_FRONTIER_FULL,
+            "the next frontier's count is not truncated either"
+        );
+    }
+
+    #[test]
+    fn incomplete_orbits_keep_all_capacity_flags() {
+        let cfg = config(8, 8);
         let full = cfg.candidate_errors(true, 0, 9);
         assert_eq!(
             cfg.level_errors(full, ERR_SET_FULL | ERR_INVARIANT, 0, true),

@@ -1445,20 +1445,18 @@ mod tests {
     use crate::compile::test_support::unloaded;
     use crate::sim::Simulator;
 
-    /// A probe's model that left out a check: no CUDA search or simulation runs it, which
-    /// each refuses before it opens a device
-    #[test]
-    fn a_model_that_left_out_a_check_never_reaches_a_cuda_device() {
-        let mut meta = ModelMeta::parse(json!({
+    fn metadata() -> ModelMeta {
+        ModelMeta::parse(json!({
             "name": "M", "words": 1, "init": [0], "init_generated": 1,
             "check_deadlock": false, "invariant_names": [],
             "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
             "symmetry": false,
         }))
-        .expect("metadata");
-        meta.dropped_checks = true;
-        let model = || Model::raw_for_test(meta.clone(), String::new());
-        let opts = Options {
+        .expect("metadata")
+    }
+
+    fn options() -> Options {
+        Options {
             device: 0,
             slots: 16,
             max_slots: 16,
@@ -1473,7 +1471,45 @@ mod tests {
             levels: false,
             progress: None,
             dense: false,
-        };
+        }
+    }
+
+    /// Frontier sizes no search can start with are a capacity stop before any device opens, as
+    /// Metal's `invalid_frontier_bounds_take_precedence_over_init_overflow` holds it to
+    #[test]
+    fn invalid_frontier_bounds_stop_before_a_cuda_device_opens() {
+        let kernels = unloaded(
+            Model::raw_for_test(metadata(), String::new()),
+            crate::Program::Search,
+        );
+        for (frontier, max_frontier) in [(0, 8), (0, 0), (1, 0), (8, 4)] {
+            let opts = Options {
+                frontier,
+                max_frontier,
+                ..options()
+            };
+            for stop in [run(&kernels, &opts).err(), verdict(&kernels, &opts).err()] {
+                let Some(SearchError::Capacity(why)) = stop else {
+                    panic!("{frontier} to {max_frontier}: {stop:?}");
+                };
+                assert_eq!(
+                    why,
+                    format!(
+                        "the CUDA frontier holds at least 1 state, so it cannot start at {frontier} and grow to {max_frontier}"
+                    )
+                );
+            }
+        }
+    }
+
+    /// A probe's model that left out a check: no CUDA search or simulation runs it, which
+    /// each refuses before it opens a device
+    #[test]
+    fn a_model_that_left_out_a_check_never_reaches_a_cuda_device() {
+        let mut meta = metadata();
+        meta.dropped_checks = true;
+        let model = || Model::raw_for_test(meta.clone(), String::new());
+        let opts = options();
         assert!(matches!(
             run(&unloaded(model(), crate::Program::Search), &opts),
             Err(SearchError::Checks(

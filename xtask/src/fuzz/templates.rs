@@ -8,7 +8,8 @@
 //!   count overflow directly in `Next` and inside eager function constructors
 //! - `symmetry`: `SYMMETRY` over model values with asymmetric invariants and an optional
 //!   `CONSTRAINT`, whose names are half the time listed out of their text order, so the orbit
-//!   member TLC keeps depends on TLC's own order of them
+//!   member TLC keeps depends on TLC's own order of them, and a function a state holds that a
+//!   `VIEW` leaves unbuilt
 //! - `hostile-text`: identifiers that are Rust, CUDA or MSL keywords or generated helper
 //!   names, strings and comments holding quotes, backslashes, comment and raw-string syntax and
 //!   non-ASCII text, all reaching the generated code through `gen/src/text.rs`
@@ -20,7 +21,8 @@
 //!   methods, definitions another module wrote replaced by printing bodies, variables named
 //!   like a loaded Java method, SPECIFICATION conjuncts replaced by Java methods or
 //!   definitions, uses bound to TLCGet, scoped replacements of a Java method another `<-`
-//!   names, and a scalar value beside a table of the same name
+//!   names, a scalar value beside a table of the same name, and a definition with a literal
+//!   body passed through `INSTANCE ... WITH` to a Java fold or sort
 //! - `multiplicity`: primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate
 //!   one successor many times (often past 16), beside nested and multi-path `EXCEPT`s, and
 //!   unbuilt unions walked with their repeats, held, assigned or converted by `TLCEval`
@@ -28,11 +30,13 @@
 //!   tuple length is fixed by `Init`'s value
 //! - `lazy-function`: `[t \in S |-> body]` with a failing body held in tuples, records,
 //!   `DOMAIN` and operator arguments, which TLC leaves unforced, beside reads that force it
-//!   and lambdas passed through a local instance's own imports
+//!   and lambdas passed through a local instance's own imports, and a function whose body holds
+//!   in two ways applied in `Init` or `Next`, in place or through a record set or a product
 //! - `infinite-compare`: finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC
 //!   fails on, beside comparisons TLC decides before reaching the infinite set
 //! - `subseq`: `SubSeq` with bounds from the state, which TLC's Sequences module fails on
-//!   outside the sequence, plus Java sequence predicates with state-dependent arguments
+//!   outside the sequence, plus Java sequence predicates with state-dependent arguments, and
+//!   operands of `SubSeq`, comparisons and arithmetic that are no integer
 //! - `temporal`: temporal properties (`SPECIFICATION`, `INVARIANT`, `PROPERTY`) covering
 //!   labeled vs unlabeled `[]P`, nested `[][](P)`, `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`,
 //!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
@@ -41,7 +45,8 @@
 //!   including an operand a Boolean fold would short-circuit, written in place, behind a name
 //!   or under a bound variable, labels, and `WF` and `SF` over an action whose `ENABLED`
 //!   raises, beside `Next` and `Inv` evaluation errors, folded temporal properties alone or
-//!   with a remaining action or liveness obligation, the prints of the liveness step after a
+//!   with a remaining action or liveness obligation, a property that folds to FALSE beside a
+//!   misplaced action, the prints of the liveness step after a
 //!   stop beside a printing ALIAS and POSTCONDITION and the replay of `Next`, a particle short
 //!   circuit on states a step reaches under a VIEW, and a safety hit before another solution
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
@@ -51,7 +56,8 @@
 //!   values, disjunctions of register writes in Init, named writes and stop requests
 //!   before a later invariant violation under `--continue`
 //! - `set-quantifier`: competing faults and decisions in packed and sparse sets, and powerset
-//!   and subset tests that walk an unbuilt union in TLC's raw order at any depth
+//!   and subset tests that walk an unbuilt union in TLC's raw order at any depth, and large
+//!   products and record sets with an empty factor
 //! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
@@ -899,8 +905,59 @@ fn value_field(
     }
 }
 
+/// An operator an INSTANCE passes to a Java fold or sort. TLC gives the method the literal of a
+/// definition whose body is a numeral or a string, which it refuses as no operator even where
+/// it would never call one, however many instances pass the definition on
+fn literal_operators(rng: &mut Rng) -> TextSpec {
+    let (body, class) = *rng.pick(&[
+        ("0", "literal_numeral"),
+        ("\"s\"", "literal_string"),
+        ("a", "literal_computed"),
+        // TRUE is no literal node
+        ("TRUE", "literal_boolean"),
+    ]);
+    let seq = *rng.pick(&["<<>>", "<<1>>"]);
+    let set = if seq == "<<>>" { "{}" } else { "{1}" };
+    let base = rng.range(0, 9);
+    let (call, method) = match rng.below(4) {
+        0 => (format!("FoldLeft(F, {base}, {seq})"), "literal_fold_left"),
+        1 => (format!("FoldSet(F, {base}, {set})"), "literal_fold_set"),
+        2 => (
+            format!("FoldFunction(F, {base}, {seq})"),
+            "literal_fold_function",
+        ),
+        _ => (format!("SortSeq({seq}, F)"), "literal_sort_seq"),
+    };
+    let (nested, module, constant, route) = if rng.chance(1, 2) {
+        (
+            "---- MODULE FuzzOuter ----\nCONSTANT H(_, _)\nK == INSTANCE FuzzFold WITH F <- H\n\
+             R == K!R\n====\n",
+            "FuzzOuter",
+            "H",
+            "literal_nested_instance",
+        )
+    } else {
+        ("", "FuzzFold", "F", "literal_direct_instance")
+    };
+    TextSpec {
+        module: format!(
+            "---- MODULE {MODULE} ----\nEXTENDS Naturals\n\
+             ---- MODULE FuzzFold ----\nEXTENDS TLC, Functions, SequencesExt, FiniteSetsExt\n\
+             CONSTANT F(_, _)\nR == {call}\n====\n{nested}\
+             VARIABLE x\nG(a, b) == {body}\nI == INSTANCE {module} WITH {constant} <- G\n\
+             Init == x = 0\nNext == x = 0 /\\ x' = 1\nInv == x = 1 => I!R = I!R\n====\n"
+        ),
+        cfg: cfg(&[], &["Inv".into()], "", false),
+        features: BTreeSet::from(["literal_operator", class, method, route]),
+    }
+}
+
 /// A source wrapper and a Java fallback both have to see their configured helpers
 fn module_overrides_spec(rng: &mut Rng) -> TextSpec {
+    if rng.clone().below(16) == 3 {
+        rng.next_u64();
+        return literal_operators(rng);
+    }
     match rng.below(4) {
         0 => return nested_overrides(rng),
         1 => return startup_overrides(rng),
@@ -2012,7 +2069,47 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
 /// Model value names; several pairs whose text order is not their listing order
 const SYM_NAMES: &[&str] = &["zb", "ya", "m1", "b2", "a9", "q", "p1", "p2", "p3"];
 
+/// A function a symmetric state holds, whose body holds in two ways. Fingerprinting or
+/// permuting the whole state builds it, so an action through it steps once, but a VIEW that
+/// leaves it out can keep it unbuilt, so TLC steps once for each way
+fn symmetric_unbuilt_function(rng: &mut Rng) -> TextSpec {
+    let end = rng.range(1, 5);
+    let (value, read) = if rng.chance(1, 3) {
+        (" = TRUE", "unbuilt_value_read")
+    } else {
+        ("", "unbuilt_predicate")
+    };
+    let (view, extra, class) = *rng.pick(&[
+        ("x", "VIEW View\n", "unbuilt_view_without_model"),
+        ("<<a, x>>", "VIEW View\n", "unbuilt_view_with_model"),
+        ("<<a, x>>", "", "unbuilt_without_view"),
+    ]);
+    let body = format!(
+        r"CONSTANTS p1, p2
+VARIABLES a, f, x
+Perms == Permutations({{p1, p2}})
+Init == a \in {{p1, p2}} /\ x = 0 /\ f = [S \in SUBSET {{1}} |-> TRUE \/ TRUE]
+Next == x < {end} /\ f[{{}}]{value} /\ x' = x + 1 /\ UNCHANGED <<a, f>>
+View == {view}
+"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(
+            &["p1 = p1".into(), "p2 = p2".into()],
+            &[],
+            &format!("SYMMETRY Perms\n{extra}"),
+            false,
+        ),
+        features: BTreeSet::from(["symmetry", "unbuilt_function", read, class]),
+    }
+}
+
 fn symmetry_spec(rng: &mut Rng) -> TextSpec {
+    if rng.clone().below(20) == 7 {
+        rng.next_u64();
+        return symmetric_unbuilt_function(rng);
+    }
     let mut features = BTreeSet::from(["symmetry"]);
     // preserve the original random stream for seeds that still select the hand-off model
     if rng.clone().chance(1, 5) {
@@ -2830,6 +2927,10 @@ Next == UNCHANGED x"
             };
             return small_case("", body, "", check_deadlock, "applied_action");
         }
+        4 | 5 => {
+            rng.next_u64();
+            return kept_lazy(rng);
+        }
         _ => {}
     }
     let mut features = BTreeSet::from(["lazy_function"]);
@@ -3045,6 +3146,60 @@ Plus(n) == Apply(LAMBDA z: z, n)
     }
 }
 
+/// A function whose body holds in two ways, applied by `Init` or by an action. TLC steps once
+/// for each way while it keeps the function unbuilt and once where it built it, which depends
+/// on the domain, the construct the function comes through and which predicate applies it. A
+/// read for its value steps once either way
+fn kept_lazy(rng: &mut Rng) -> TextSpec {
+    let (domain, key, class) = *rng.pick(&[
+        (r"S \in SUBSET {1}", "{}", "kept_over_powerset"),
+        (r"i \in 1..2", "1", "kept_over_interval"),
+        (r"i \in {1, 2}", "2", "kept_over_list"),
+    ]);
+    let f = format!(r"[{domain} |-> TRUE \/ TRUE]");
+    let (held, source) = match rng.below(8) {
+        0 => (f, "kept_literal"),
+        1 => (format!("(LET g == {f} IN g)"), "kept_let"),
+        2 => (
+            format!(r"(CHOOSE r \in [a : {{{f}}}, b : {{0}}] : TRUE).a"),
+            "kept_record_set",
+        ),
+        3 => (
+            format!(r"(CHOOSE t \in {{{f}}} \X {{0}} : TRUE)[1]"),
+            "kept_product",
+        ),
+        4 => (format!(r"(CHOOSE g \in {{{f}}} : TRUE)"), "kept_chosen"),
+        5 => (format!("[a |-> {f}, b |-> 0].a"), "kept_record"),
+        6 => (format!("<<{f}>>[1]"), "kept_tuple"),
+        _ => (format!("(IF TRUE THEN {f} ELSE <<TRUE>>)"), "kept_branch"),
+    };
+    let (value, read) = if rng.chance(1, 4) {
+        (" = TRUE", "kept_value_read")
+    } else {
+        ("", "kept_predicate")
+    };
+    let end = rng.range(1, 6);
+    let applied = format!("{held}[{key}]{value}");
+    let (init, step, place) = if rng.chance(1, 2) {
+        (
+            format!(r"{applied} /\ x = 0"),
+            String::new(),
+            "kept_in_init",
+        )
+    } else {
+        ("x = 0".into(), format!(r"{applied} /\ "), "kept_in_next")
+    };
+    let mut case = small_case(
+        "",
+        format!("Init == {init}\nNext == x < {end} /\\ {step}x' = x + 1"),
+        "",
+        false,
+        "kept_lazy",
+    );
+    case.features.extend([class, source, read, place]);
+    case
+}
+
 /// Finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC cannot compare and so
 /// fails on, beside comparisons it decides before reaching them (#458), and a set of
 /// functions over one, which TLC sizes without listing it, as none of them is empty
@@ -3135,6 +3290,70 @@ fn subseq_bound(rng: &mut Rng) -> &'static str {
     rng.pick(&["0", "1", "2", "3", "Len(q)", "Len(q) + 1", "x"])
 }
 
+/// An operand that is no integer. `SubSeq` and the comparisons raise their module's error,
+/// which exits 255 in an action, arithmetic and intervals raise a Java error, which exits 75,
+/// and so does either in an invariant or in an entry of a function TLC builds
+fn operand_class(rng: &mut Rng) -> TextSpec {
+    let bad = *rng.pick(&["(x = 0)", "\"a\"", "<<x>>"]);
+    let (test, class) = if rng.chance(1, 3) {
+        let (from, to, class) = *rng.pick(&[
+            (bad, "1", "subseq_operand_from"),
+            ("1", bad, "subseq_operand_to"),
+            // the third argument is tested before reversed bounds give the empty sequence
+            ("5", bad, "subseq_operand_reversed"),
+            ("\"a\"", "(x = 0)", "subseq_operand_both"),
+        ]);
+        (format!("SubSeq(<<x>>, {from}, {to}) = <<x>>"), class)
+    } else if rng.chance(2, 3) {
+        let (op, class) = *rng.pick(&[
+            ("<", "operand_lt"),
+            ("<=", "operand_le"),
+            (">", "operand_gt"),
+            (">=", "operand_ge"),
+        ]);
+        let test = if rng.chance(1, 2) {
+            format!("x {op} {bad}")
+        } else {
+            format!("{bad} {op} x")
+        };
+        (test, class)
+    } else {
+        let test = *rng.pick(&["x + # = 0", "# - x = 0", "x * # = 0", r"x \in 0..#"]);
+        (test.replace('#', bad), "operand_arithmetic")
+    };
+    let end = rng.range(2, 5);
+    let at = rng.range(0, end - 1);
+    let (body, extra, place) = match rng.below(4) {
+        0 => (
+            format!("Next == x' = (x + 1) % {end}\nInv == x = {at} => {test}"),
+            "INVARIANT Inv\n",
+            "operand_in_invariant",
+        ),
+        1 => (
+            format!(
+                "Next == x' = (x + 1) % {end} /\\ (x = {at} => \
+                 [i \\in {{1, 2}} |-> IF i = 2 THEN {test} ELSE TRUE] = <<TRUE, TRUE>>)"
+            ),
+            "",
+            "operand_in_built_function",
+        ),
+        _ => (
+            format!("Next == x' = (x + 1) % {end} /\\ (x = {at} => {test})"),
+            "",
+            "operand_in_action",
+        ),
+    };
+    let mut case = small_case(
+        ", Sequences",
+        format!("Init == x = 0\n{body}"),
+        extra,
+        false,
+        "operand_class",
+    );
+    case.features.extend([class, place]);
+    case
+}
+
 /// `SubSeq` with bounds from the state, which TLC's Sequences module fails on outside the
 /// sequence, in `Init`, actions and invariants (#460)
 fn subseq_spec(rng: &mut Rng) -> TextSpec {
@@ -3159,6 +3378,10 @@ Inv == x = <<2, "😀", "😀">>"#
                 true,
                 "utf16_units",
             );
+        }
+        4 | 5 => {
+            rng.next_u64();
+            return operand_class(rng);
         }
         _ => {}
     }
@@ -4031,6 +4254,66 @@ Inv == n <= {steps}
     }
 }
 
+/// A product or record set with an empty factor, which is empty wherever that factor stands and
+/// too large to list without it. TLC tests a member's parts in order up to the empty factor, so
+/// one of another kind fails only when it comes first
+fn empty_factor(rng: &mut Rng) -> TextSpec {
+    let wide = rng.range(3000, 4095);
+    let n = rng.range(3, 4);
+    let empty_at = rng.range(0, n - 1);
+    let place = if empty_at == 0 {
+        "empty_factor_first"
+    } else {
+        "empty_factor_late"
+    };
+    let factors: Vec<String> = (0..n)
+        .map(|i| {
+            if i == empty_at {
+                "{}".into()
+            } else {
+                format!("(0..{wide})")
+            }
+        })
+        .collect();
+    let odd = rng.chance(1, 2).then(|| rng.range(0, n - 1));
+    let parts: Vec<&str> = (0..n)
+        .map(|i| if odd == Some(i) { "(x = 0)" } else { "x" })
+        .collect();
+    let names = ["a", "b", "c", "d"];
+    let fields = |sep: &str, xs: &[&str]| {
+        let xs = names.iter().zip(xs).map(|(n, x)| format!("{n} {sep} {x}"));
+        format!("[{}]", xs.collect::<Vec<_>>().join(", "))
+    };
+    let of: Vec<&str> = factors.iter().map(String::as_str).collect();
+    let (test, shape) = match rng.below(3) {
+        0 => (
+            format!(r"<<{}>> \notin ({})", parts.join(", "), of.join(r" \X ")),
+            "empty_product_member",
+        ),
+        1 => (
+            format!(r"{} \notin {}", fields("|->", &parts), fields(":", &of)),
+            "empty_record_member",
+        ),
+        _ => (
+            format!("Cardinality({}) = 0", fields(":", &of)),
+            "empty_record_count",
+        ),
+    };
+    let end = rng.range(2, 4);
+    let mut case = small_case(
+        ", FiniteSets",
+        format!("Init == x = 0\nNext == x' = (x + 1) % {end}\nInv == {test}"),
+        "INVARIANT Inv\n",
+        false,
+        "empty_factor",
+    );
+    case.features.extend([place, shape]);
+    if odd.is_some() && shape != "empty_record_count" {
+        case.features.insert("empty_factor_odd_part");
+    }
+    case
+}
+
 /// The first bound advances before the second, so swapping them changes which event wins
 fn set_quantifier_spec(rng: &mut Rng) -> TextSpec {
     if rng.clone().chance(1, 16) {
@@ -4043,6 +4326,10 @@ Next == (\E <<a,b>> \in {[i \in 1..2 |-> (x % 2) + i]} : TRUE) /\ x' = (x+1)%3"
             true,
             "tuple_binder",
         );
+    }
+    if rng.clone().below(16) == 3 {
+        rng.next_u64();
+        return empty_factor(rng);
     }
     let (width, storage) = if rng.chance(1, 2) {
         (200, "packed")
@@ -4159,6 +4446,41 @@ Inv == \{op} x, y \in s : IF {first} = {k} THEN {decision} ELSE 1 \div ({k} - {s
     }
 }
 
+/// A PROPERTY that folds to FALSE beside one TLC cannot take, an action outside `<>[]` and
+/// `[]<>`. TLC folds them all together first, so the folded one is violated on the first state
+/// in either order, while an action no folding removes stops the check before any state
+fn folded_beside_action(rng: &mut Rng) -> TextSpec {
+    let end = rng.range(1, 6);
+    let folded = *rng.pick(&[
+        "IF FALSE THEN <>FALSE ELSE FALSE",
+        "IF TRUE THEN FALSE ELSE <>(x = 1)",
+        "IF FALSE THEN [](x < 1) ELSE FALSE",
+        r"L :: ([](x >= 0) /\ FALSE)",
+    ]);
+    let (props, class) = *rng.pick(&[
+        ("Other Folded", "action_before_folded"),
+        ("Folded Other", "folded_before_action"),
+        ("Folded", "folded_alone"),
+        ("Other", "action_alone"),
+        ("Other Taut", "action_beside_tautology"),
+    ]);
+    let body = format!(
+        r"VARIABLE x
+Init == x = 0
+Next == x < {end} /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Folded == {folded}
+Other == <><<x' = x + 1>>_x
+Taut == IF TRUE THEN TRUE ELSE <>FALSE
+"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: format!("SPECIFICATION Spec\nPROPERTY {props}\nCHECK_DEADLOCK FALSE\n"),
+        features: BTreeSet::from(["temporal", "folded_beside_action", class]),
+    }
+}
+
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, nested `IF`s with temporal
@@ -4173,6 +4495,10 @@ Inv == \{op} x, y \in s : IF {first} = {k} THEN {decision} ELSE 1 \div ({k} - {s
 /// and a printing Next a safety-temporal check runs again on a state it revisits, beside
 /// `Next` and `Inv` evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
+    if rng.clone().below(24) == 5 {
+        rng.next_u64();
+        return folded_beside_action(rng);
+    }
     let mut features = BTreeSet::from(["temporal"]);
     if rng.chance(1, 6) {
         if rng.chance(1, 12) {
@@ -4830,8 +5156,13 @@ mod tests {
             // the multiplicity cases pick one of many held or shared unions only one time in 8
             let seeds = match t {
                 Template::Override => 8192,
-                Template::ModuleOverrides => 2000,
-                Template::Temporal | Template::Multiplicity => 2048,
+                Template::ModuleOverrides
+                | Template::Temporal
+                | Template::Multiplicity
+                | Template::Symmetry
+                | Template::LazyFunction
+                | Template::Subseq
+                | Template::SetQuantifier => 2048,
                 _ => 200,
             };
             (0..seeds)
@@ -4897,6 +5228,17 @@ mod tests {
                 "init_after_startup",
                 "constraint_possible",
                 "java_name_constant",
+                "literal_operator",
+                "literal_numeral",
+                "literal_string",
+                "literal_computed",
+                "literal_boolean",
+                "literal_fold_left",
+                "literal_fold_set",
+                "literal_fold_function",
+                "literal_sort_seq",
+                "literal_nested_instance",
+                "literal_direct_instance",
             ])
         );
         let o = features(Template::Override);
@@ -4963,6 +5305,12 @@ mod tests {
             "handoff",
             "asymmetric_invariant",
             "view_with_symmetry",
+            "unbuilt_function",
+            "unbuilt_value_read",
+            "unbuilt_predicate",
+            "unbuilt_view_without_model",
+            "unbuilt_view_with_model",
+            "unbuilt_without_view",
         ] {
             assert!(s.contains(f), "symmetry never reaches {f}");
         }
@@ -5093,6 +5441,22 @@ mod tests {
                     "domain",
                     "set_choice",
                     "let_instance_import",
+                    "kept_lazy",
+                    "kept_over_powerset",
+                    "kept_over_interval",
+                    "kept_over_list",
+                    "kept_literal",
+                    "kept_let",
+                    "kept_record_set",
+                    "kept_product",
+                    "kept_chosen",
+                    "kept_record",
+                    "kept_tuple",
+                    "kept_branch",
+                    "kept_value_read",
+                    "kept_predicate",
+                    "kept_in_init",
+                    "kept_in_next",
                 ][..],
             ),
             (
@@ -5122,6 +5486,19 @@ mod tests {
                     "subseq_ne",
                     "empty_tuple_enum",
                     "sequence_predicate",
+                    "operand_class",
+                    "subseq_operand_from",
+                    "subseq_operand_to",
+                    "subseq_operand_reversed",
+                    "subseq_operand_both",
+                    "operand_lt",
+                    "operand_le",
+                    "operand_gt",
+                    "operand_ge",
+                    "operand_arithmetic",
+                    "operand_in_invariant",
+                    "operand_in_built_function",
+                    "operand_in_action",
                 ][..],
             ),
             (
@@ -5216,6 +5593,12 @@ mod tests {
                     "assumption_before_property",
                     "wf_raising_enabled",
                     "sf_raising_enabled",
+                    "folded_beside_action",
+                    "action_before_folded",
+                    "folded_before_action",
+                    "folded_alone",
+                    "action_alone",
+                    "action_beside_tautology",
                 ][..],
             ),
             (
@@ -5280,6 +5663,13 @@ mod tests {
                     "powerset_nested",
                     "subseteq_raw_order",
                     "quantifier_normalized",
+                    "empty_factor",
+                    "empty_factor_first",
+                    "empty_factor_late",
+                    "empty_factor_odd_part",
+                    "empty_product_member",
+                    "empty_record_member",
+                    "empty_record_count",
                 ][..],
             ),
             (
