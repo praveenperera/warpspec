@@ -1115,27 +1115,99 @@ R == FoldLeft(G, zero, <<>>)
     );
 }
 
-/// An operator parameter an INSTANCE substitutes cannot be named where the instantiated module
-/// binds the same name, so passing it on there is refused rather than read as that other
-/// name. TLC answers both with 2 distinct, 2 generated states
-#[test]
-fn a_captured_operator_parameter_refuses() {
-    let folds = |bound: &str| {
-        format!(
-            "---- MODULE PJ ----
-EXTENDS SequencesExt
+/// Each passes its operator parameter `Op` on to an instance of a module that binds an `Op`
+const PASSES_OP: &str = "Pure(Op(_, _)) == LET I == INSTANCE Pure WITH F <- Op IN I!R
+Java(Op(_, _)) == LET I == INSTANCE Java WITH F <- Op IN I!R
+Nested(Op(_, _)) == LET I == INSTANCE Outer WITH F <- Op IN I!R
+First(a, b) == a
+Second(a, b) == b
+Literal(a, b) == 0";
+
+/// `Pure` passes `F` to a TLA+ operator, and `Java` to a Java method inside each kind of
+/// binding. `Outer` binds an `Op` around the use of its own `F` and passes it to `Inner`, which
+/// binds one too
+const BIND_OP: [(&str, &str); 4] = [
+    (
+        "Pure",
+        "---- MODULE Pure ----
+EXTENDS Naturals
 CONSTANT F(_, _)
-S({bound}(_, _)) == FoldLeft(F, 0, <<>>) + {bound}(1, 2)
+Use(O(_, _)) == O(1, 2)
+S(Op(_, _)) == Use(F) + Op(1, 2)
 R == S(LAMBDA a, b : 5)
 ====
-"
-        )
-    };
-    let tla = two_states(
-        "G(a, b) == a\nT(Op(_, _)) == LET I == INSTANCE PJ WITH F <- Op IN I!R",
-        "T(G) = 5",
-    );
-    for (bound, want) in [("Op", Verdict::Refused), ("Other", Verdict::Ok(2, 2))] {
-        assert_verdict(bound, &tla, TWO_STATES_CFG, &[("PJ", &folds(bound))], want);
+",
+    ),
+    (
+        "Java",
+        "---- MODULE Java ----
+EXTENDS Integers, SequencesExt, FiniteSetsExt
+CONSTANT F(_, _)
+Operator(Op(_, _)) == FoldLeft(F, 3, <<4>>) + Op(1, 2)
+Value(Op) == FoldLeft(F, 3, <<4>>) + Op
+Call(O(_)) == O(5)
+R == <<
+  Operator(LAMBDA a, b : 5),
+  Value(5),
+  LET Op(a, b) == 5 IN FoldLeft(F, 3, <<4>>) + Op(1, 2),
+  LET Q(Op(_, _)) == FoldLeft(F, 3, <<4>>) + Op(1, 2) IN Q(LAMBDA a, b : 5),
+  Call(LAMBDA Op : FoldLeft(F, 3, <<4>>) + Op),
+  IF \\E Op \\in {FoldLeft(F, 3, <<4>>)} : FoldLeft(F, 5, <<4>>) + Op = 8 THEN 8 ELSE 0,
+  CHOOSE Op \\in 1..9 : Op = FoldLeft(F, 3, <<4>>) + 5,
+  Max({Op \\in 1..9 : Op < FoldLeft(F, 3, <<4>>) + 6}),
+  Max({FoldLeft(F, 3, <<4>>) + Op : Op \\in 1..5}),
+  [Op \\in 1..5 |-> FoldLeft(F, 3, <<4>>) + Op][5]
+>>
+====
+",
+    ),
+    (
+        "Outer",
+        "---- MODULE Outer ----
+EXTENDS SequencesExt
+CONSTANT F(_, _)
+S(Op(_, _)) == LET K == INSTANCE Inner WITH F <- Op IN K!R + FoldLeft(F, 5, <<6>>)
+R == S(LAMBDA a, b : a)
+====
+",
+    ),
+    (
+        "Inner",
+        "---- MODULE Inner ----
+EXTENDS SequencesExt
+CONSTANT F(_, _)
+S(Op(_, _)) == FoldLeft(F, 3, <<4>>) + Op(1, 2)
+R == S(LAMBDA a, b : 5)
+====
+",
+    ),
+];
+
+/// An operator parameter and a name the instantiated module binds are two operators, however
+/// alike they are spelled, and a definition nothing uses decides nothing. Reading the first as
+/// the second would be wrong, and each of these was once refused for it. Confirmed with TLC
+/// faafd17: 2 distinct, 2 generated states at depth 2
+#[test]
+fn an_instance_may_bind_the_name_of_the_operator_it_is_given() {
+    let used = "/\\ Pure(First) = 6
+       /\\ Pure(Literal) = 5
+       /\\ Java(First) = <<8, 8, 8, 8, 8, 8, 8, 8, 8, 8>>
+       /\\ Nested(Second) = 14";
+    let unused = format!("{PASSES_OP}\nUnused == Java(Literal)");
+    for (what, defs, inv) in [
+        ("definitions nothing uses", unused.as_str(), "x < 2"),
+        ("definitions the invariant uses", PASSES_OP, used),
+    ] {
+        let tla = two_states(defs, inv);
+        assert_verdict(what, &tla, TWO_STATES_CFG, &BIND_OP, Verdict::Ok(2, 2));
+    }
+}
+
+/// The literal reaches the Java method past the other `Op` as well. Confirmed with TLC faafd17:
+/// exit 75 on the first state
+#[test]
+fn a_literal_operator_reaches_java_where_its_name_is_bound() {
+    for inv in ["Java(Literal) # 0", "Nested(Literal) # 0"] {
+        assert_literal_operator(inv, &two_states(PASSES_OP, inv), &BIND_OP);
     }
 }

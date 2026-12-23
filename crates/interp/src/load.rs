@@ -389,6 +389,10 @@ fn spec_lookup<'s, 'b>(scope: &'s SpecScope<'b>, n: &str) -> Option<&'s SpecBoun
 /// Java method takes a literal for an operator. Each such argument is therefore the operator
 /// at the end of its helpers. A LAMBDA the source writes keeps its own body, as TLC keeps it
 ///
+/// That operator can be a parameter of a definition around the instance, `T(Op(_, _)) == LET I
+/// == INSTANCE M WITH F <- Op IN ...`, where M may bind an `Op` of its own around the argument.
+/// TLC tells the two apart by their nodes. Here the names must, so the outer one is renamed
+///
 /// A library module's definitions take no instance parameters either, so a parameterized
 /// instance in a LET calls each with the arguments its module writes, and so reaches the Java
 /// method TLC computes it with
@@ -396,35 +400,17 @@ struct PassedOperators<'l, 'a> {
     loader: &'l Loader<'a>,
     /// The names bound around the expression being read, outermost first
     scope: Vec<(String, ScopedName)>,
-    /// Why the expression cannot be rewritten
-    unpassed: Option<Unpassed>,
-}
-
-/// Why [`PassedOperators`] cannot rewrite an expression
-#[derive(Debug, PartialEq)]
-enum Unpassed {
-    /// An argument cannot name the operator parameter TLC passes
-    Captured(String),
-    /// A call gives fewer arguments than its instance has parameters, which no checked spec
-    /// holds
-    Arity(String),
-}
-
-impl Unpassed {
-    fn stop(self, at: &str) -> Stop {
-        match self {
-            Self::Captured(why) => unsupported(format!("{at}: {why}")),
-            Self::Arity(why) => Stop::Fault(format!("{at}: {why}")),
-        }
-    }
+    /// The call that gives fewer arguments than its instance has parameters, which no checked
+    /// spec holds
+    malformed: Option<String>,
 }
 
 #[derive(Clone)]
 enum ScopedName {
     /// A LET definition, with the length of the scope its body reads
     Def(Arc<Def>, usize),
-    /// An operator parameter
-    Operator,
+    /// An operator parameter, with the name its definition now gives it
+    Operator(String),
     /// A bound variable or a value parameter
     Value,
 }
@@ -435,7 +421,7 @@ enum PassedOperator {
     /// A definition of these parameters whose body is this literal
     Literal(Vec<String>, Ast),
     /// The operator parameter bound at this position of the scope
-    Parameter(lower::Name, usize),
+    Parameter(usize),
     /// Any other operator, which its helpers apply as TLC does
     Applied,
 }
@@ -445,16 +431,17 @@ impl PassedOperators<'_, '_> {
     fn rewrite(loader: &mut Loader<'_>) -> L<()> {
         let mut rewritten = Vec::new();
         for (id, d) in loader.defs.iter().enumerate() {
-            let read = Self::expression(loader, &d.body, |reader| reader.bind_params(d));
-            if let Some(body) = read.map_err(|why| why.stop(&d.name))? {
-                rewritten.push((id, body));
+            let mut params = Vec::new();
+            let bind = |reader: &mut PassedOperators<'_, '_>| params = reader.bind_params(d);
+            if let Some(body) = Self::expression(loader, &d.name, &d.body, bind)? {
+                rewritten.push((id, params, body));
             }
         }
-        for (id, body) in rewritten {
+        for (id, params, body) in rewritten {
             let d = &loader.defs[id];
             let read = Arc::new(Def {
                 name: d.name.clone(),
-                params: d.params.clone(),
+                params,
                 op_arity: d.op_arity.clone(),
                 body,
                 in_recursive: d.in_recursive,
@@ -467,25 +454,26 @@ impl PassedOperators<'_, '_> {
         Ok(())
     }
 
-    /// `a` with its operator arguments rewritten inside the names `bind` binds, or None where
-    /// it passes none on
+    /// `a`, which `at` holds, with its operator arguments rewritten inside the names `bind`
+    /// binds, or None where it passes none on
     fn expression(
         loader: &Loader<'_>,
+        at: &str,
         a: &Ast,
         bind: impl FnOnce(&mut PassedOperators<'_, '_>),
-    ) -> Result<Option<Ast>, Unpassed> {
+    ) -> L<Option<Ast>> {
         if !Self::passes_helper(a) {
             return Ok(None);
         }
         let mut reader = PassedOperators {
             loader,
             scope: Vec::new(),
-            unpassed: None,
+            malformed: None,
         };
         bind(&mut reader);
         let read = reader.read(a);
-        match reader.unpassed {
-            Some(why) => Err(why),
+        match reader.malformed {
+            Some(why) => Err(Stop::Fault(format!("{at}: {why}"))),
             None => Ok((read != *a).then_some(read)),
         }
     }
@@ -521,13 +509,62 @@ impl PassedOperators<'_, '_> {
         ps.iter().all(own).then(|| (n, &args[..instance]))
     }
 
-    fn bind_params(&mut self, d: &Def) {
+    /// Whether `a` binds `name` anywhere within it
+    fn binds(a: &Ast, name: &str) -> bool {
+        let named = |n: &String| n == name;
+        let bound = match a {
+            Ast::Let(defs, _) => defs
+                .iter()
+                .any(|d| named(&d.name) || d.params.iter().any(named)),
+            Ast::Lambda(ps, _) => ps.iter().any(named),
+            Ast::Quant(_, bs, _) | Ast::SetMap(_, bs) | Ast::FuncCons(bs, _) => {
+                bs.iter().flat_map(|b| &b.names).any(named)
+            }
+            Ast::Choose(b, _) | Ast::SetFilter(b, _) => b.names.iter().any(named),
+            _ => false,
+        };
+        bound || lower::children(a).into_iter().any(|c| Self::binds(c, name))
+    }
+
+    /// Binds the parameters of `d` around its body, and gives the names it now has for them:
+    /// an operator parameter that the body binds again takes one nothing around or in it binds.
+    /// The source cannot write such a body, so an expansion brought the second binding in
+    fn bind_params(&mut self, d: &Def) -> Vec<String> {
+        let mut params = Vec::with_capacity(d.params.len());
         for (p, &arity) in d.params.iter().zip(&d.op_arity) {
+            let name = if arity > 0 && Self::binds(&d.body, p) {
+                let original = lower::strip_hygiene_suffix(p);
+                let taken = |n: &String| {
+                    d.params.contains(n)
+                        || self.scope.iter().any(|(bound, s)| {
+                            bound == n || matches!(s, ScopedName::Operator(now) if now == n)
+                        })
+                        || Self::binds(&d.body, n)
+                };
+                (0..)
+                    .map(|i| format!("{original}${i}"))
+                    .find(|n| !taken(n))
+                    .expect("a body binds finitely many names")
+            } else {
+                p.clone()
+            };
             let bound = match arity {
                 0 => ScopedName::Value,
-                _ => ScopedName::Operator,
+                _ => ScopedName::Operator(name.clone()),
             };
             self.scope.push((p.clone(), bound));
+            params.push(name);
+        }
+        params
+    }
+
+    /// The name an operator parameter now has where `a` reads it as `name`
+    fn renamed(&self, name: &lower::Name) -> lower::Name {
+        match self.lexical(name, self.scope.len()) {
+            Some((_, ScopedName::Operator(now))) if *now != **name => {
+                lower::Name::new(now.as_str())
+            }
+            _ => name.clone(),
         }
     }
 
@@ -547,7 +584,7 @@ impl PassedOperators<'_, '_> {
     fn definition(&self, name: &str, visible: usize) -> Option<(&Arc<Def>, usize)> {
         match self.lexical(name, visible) {
             Some((_, ScopedName::Def(d, around))) => return Some((d, *around)),
-            Some((_, ScopedName::Operator | ScopedName::Value)) => return None,
+            Some((_, ScopedName::Operator(_) | ScopedName::Value)) => return None,
             None => {}
         }
         let loader = self.loader;
@@ -580,8 +617,8 @@ impl PassedOperators<'_, '_> {
         visible: usize,
         path: &mut Vec<&'s Arc<Def>>,
     ) -> PassedOperator {
-        if let Some((at, ScopedName::Operator)) = self.lexical(name, visible) {
-            return PassedOperator::Parameter(name.clone(), at);
+        if let Some((at, ScopedName::Operator(_))) = self.lexical(name, visible) {
+            return PassedOperator::Parameter(at);
         }
         let Some((d, around)) = self.definition(name, visible) else {
             return PassedOperator::Applied;
@@ -639,22 +676,14 @@ impl PassedOperators<'_, '_> {
     }
 
     /// The argument that passes `operator` on, in the place of `helper`
-    fn argument(&mut self, helper: &Ast, operator: PassedOperator) -> Ast {
+    fn argument(&self, helper: &Ast, operator: PassedOperator) -> Ast {
         match operator {
             PassedOperator::Applied => helper.clone(),
             PassedOperator::Literal(params, body) => Ast::Lambda(params, Box::new(body)),
-            PassedOperator::Parameter(name, at) => {
-                let read = self.lexical(&name, self.scope.len()).map(|(i, _)| i);
-                if read != Some(at) {
-                    // a refusal never hides a fault found before it
-                    self.unpassed.get_or_insert(Unpassed::Captured(format!(
-                        "an INSTANCE substitutes the operator parameter {name} where its module \
-                         binds {name} to something else"
-                    )));
-                    return helper.clone();
-                }
-                Ast::Ident(name)
-            }
+            PassedOperator::Parameter(at) => match &self.scope[at].1 {
+                ScopedName::Operator(name) => Ast::Ident(lower::Name::new(name.as_str())),
+                ScopedName::Def(..) | ScopedName::Value => helper.clone(),
+            },
         }
     }
 
@@ -664,7 +693,7 @@ impl PassedOperators<'_, '_> {
             Ast::Ident(n) => {
                 let helper = self.definition(n, around);
                 if helper.is_none_or(|(d, _)| Self::substituted(d).is_none()) {
-                    return a.clone();
+                    return Ast::Ident(self.renamed(n));
                 }
                 let operator = self.passed(n, &[], around);
                 return self.argument(a, operator);
@@ -688,11 +717,11 @@ impl PassedOperators<'_, '_> {
             Ast::Apply(n, args) => {
                 if let Some((_, ScopedName::Def(d, _))) = self.lexical(n, around) {
                     let Some(args) = args.get(self.unread_params(d)..) else {
-                        self.unpassed = Some(Unpassed::Arity(format!(
+                        self.malformed = Some(format!(
                             "{n} takes {} arguments but is given {}",
                             d.params.len(),
                             args.len()
-                        )));
+                        ));
                         return a.clone();
                     };
                     if args.is_empty() {
@@ -701,6 +730,8 @@ impl PassedOperators<'_, '_> {
                     let args = args.iter().map(|x| self.read(x)).collect();
                     return Ast::Apply(n.clone(), args);
                 }
+                let args = args.iter().map(|x| self.read(x)).collect();
+                return Ast::Apply(self.renamed(n), args);
             }
             Ast::Let(defs, body) => {
                 let within = around + defs.len();
@@ -711,13 +742,13 @@ impl PassedOperators<'_, '_> {
                 let defs = defs
                     .iter()
                     .map(|d| {
-                        self.bind_params(d);
+                        let params = self.bind_params(d);
                         let body = self.read(&d.body);
                         self.scope.truncate(within);
                         let unread = self.unread_params(d);
                         Arc::new(Def {
                             name: d.name.clone(),
-                            params: d.params[unread..].to_vec(),
+                            params: params[unread..].to_vec(),
                             op_arity: d.op_arity[unread..].to_vec(),
                             body,
                             in_recursive: d.in_recursive,
@@ -4104,8 +4135,7 @@ impl<'a> Loader<'a> {
             // TLC's `Tool.checkAssumptions()` skips `AXIOM` statements (`!isAxiom[i]`).
             for a in m.assumes.iter().filter(|a| !a.is_axiom) {
                 let at = format!("{} of module {}", a.range, m.name);
-                let read = PassedOperators::expression(&self, &a.expr, |_| {})
-                    .map_err(|why| why.stop(&at))?;
+                let read = PassedOperators::expression(&self, &at, &a.expr, |_| {})?;
                 let expr = top(read.as_ref().unwrap_or(&a.expr))?;
                 assumes.push((at, expr));
             }
@@ -6189,7 +6219,7 @@ mod tests {
 
     /// `body` under a LET of `defs`, as [`PassedOperators`] rewrites it where PJ is a library
     /// module
-    fn passed_operators(tag: &str, defs: Vec<Def>, body: Ast) -> Result<Option<Ast>, Unpassed> {
+    fn passed_operators(tag: &str, defs: Vec<Def>, body: Ast) -> L<Option<Ast>> {
         let dir =
             std::env::temp_dir().join(format!("warpspec-passed-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6225,7 +6255,7 @@ mod tests {
         )
         .unwrap();
         let defs = defs.into_iter().map(Arc::new).collect();
-        PassedOperators::expression(&loader, &Ast::Let(defs, Box::new(body)), |_| {})
+        PassedOperators::expression(&loader, "Inv", &Ast::Let(defs, Box::new(body)), |_| {})
     }
 
     /// A LET definition an expansion makes
@@ -6264,7 +6294,8 @@ mod tests {
         };
         for steps in 1..=3 {
             let cycle = (0..steps).map(|i| ident(&helper((i + 1) % steps)));
-            assert_eq!(chain(cycle.collect()), Ok(None), "{steps} steps");
+            let read = chain(cycle.collect());
+            assert!(matches!(read, Ok(None)), "{steps} steps: {read:?}");
         }
 
         // a chain as long that ends in a literal operator still passes the literal
@@ -6311,10 +6342,7 @@ mod tests {
         assert_eq!(*body, apply("I!S", vec![Ast::Num(3)]));
 
         // one argument would fit the definition once it drops its instance parameters
-        let short = call(vec![Ast::Num(3)]).unwrap_err();
-        let why = "I!S takes 3 arguments but is given 1";
-        assert_eq!(short, Unpassed::Arity(why.into()));
-        let Stop::Fault(why) = short.stop("Inv") else {
+        let Err(Stop::Fault(why)) = call(vec![Ast::Num(3)]) else {
             panic!("a malformed call is no refusal")
         };
         assert_eq!(why, "Inv: I!S takes 3 arguments but is given 1");
