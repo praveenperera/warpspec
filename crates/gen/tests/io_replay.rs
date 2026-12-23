@@ -193,8 +193,7 @@ fn a_finalizer_never_runs_a_startup_process_again() {
 /// Two startup draws, which the ALIAS shows on every state of the trace to the failure of
 /// Inv at `x = 2` and the POSTCONDITION prints, once, as startup checks it as a constant. TLC
 /// draws each once (exit 12) and shows the same pair throughout; warpspec reads the values
-/// startup drew. A compiled engine cannot repeat startup's draws, so a forced one stops,
-/// keeping what startup printed, and the default check searches on the interpreter
+/// startup drew, whichever engine searches
 const DRAWS: &str = r#"---- MODULE Rp ----
 EXTENDS Naturals, TLC
 VARIABLE x
@@ -217,12 +216,6 @@ fn startup_draws_stay_put_in_the_alias_and_postcondition() {
         let printed = v["prints"].as_array().expect("the prints");
         assert_eq!(printed.len(), 1, "{b}: {v}");
         let pair = printed[0].as_str().expect("a print");
-        if matches!(b, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{b}: {v}");
-            assert_eq!(v["result"], "stopped", "{b}: {v}");
-            assert!(v["trace"].is_null(), "{b}: {v}");
-            continue;
-        }
         assert_eq!(code, Some(12), "{b}: {v}");
         assert_eq!(v["violation"], json!({"property": "Inv"}), "{b}: {v}");
         let shown: Vec<String> = v["trace"]
