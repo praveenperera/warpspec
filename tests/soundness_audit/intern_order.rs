@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::gen_error_class::{Answer, Decline};
+use crate::gen_error_class::{Answer, Decline, check_every_mode, forced_run};
 use crate::harness::{AUTO_COLD, counts, json, warpspec};
 use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
 
@@ -194,8 +194,8 @@ Next == UNCHANGED x
 Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
 ",
     );
-    check_all_modes(dir.path(), "FreshJsonMiss", &miss, cfg, |at, code, v| {
-        if !at.contains(AUTO_COLD) {
+    check_every_mode(dir.path(), "FreshJsonMiss", &miss, cfg, |at, code, v| {
+        if forced_run(at) {
             Decline::JavaMethod("Json!ToJson").assert(at, code, v);
             return;
         }
@@ -246,8 +246,8 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
             name,
             &format!("VARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\nInv == x = {expect}\n"),
         );
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            if !at.contains(AUTO_COLD) {
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            if forced_run(at) {
                 why.assert(at, code, v);
                 return;
             }
@@ -286,8 +286,8 @@ Next == UNCHANGED x
 Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
 ",
     );
-    check_all_modes(dir.path(), "FreshLet", &tla, cfg, |at, code, v| {
-        if at.contains(AUTO_COLD) {
+    check_every_mode(dir.path(), "FreshLet", &tla, cfg, |at, code, v| {
+        if !forced_run(at) {
             // tier-0 interpreter preserves TLC's written record order and matches TLC directly
             Answer::new(0, (1, 2, 1)).assert(at, code, v);
         } else {
@@ -642,8 +642,8 @@ fn svg_records_held_either_way_stop_the_check() {
     ];
     for (name, body) in &cases {
         let tla = format!("---- MODULE {name} ----\n{SVG_HEAD}{body}====\n");
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            if at.contains(AUTO_COLD) {
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            if !forced_run(at) {
                 // tier-0 interpreter preserves TLC's record order and matches TLC directly
                 if *name == "SvgFalsePass" {
                     Answer::initial(12, &["x = \"<g alpha='1' zeta='2'></g>\""])
@@ -692,8 +692,8 @@ fn svg_records_held_either_way_stop_the_check() {
             "---- MODULE {name} ----\n{SVG_HEAD}{}====\n",
             state(&init, normalized)
         );
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            if !at.contains(AUTO_COLD) {
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            if forced_run(at) {
                 let draws = Decline::JavaMethod("SVG!SVGElemToString");
                 draws.assert(&format!("{name} {at}"), code, v);
                 return;
@@ -766,8 +766,9 @@ Inv == x = \"<g zeta='2' alpha='1'></g>\"
     ];
     for (name, before, init) in &refused {
         let tla = spec(name, before, init);
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            if at.contains(AUTO_COLD) {
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            // startup computes the constant Draw as TLC does, so every search has its text
+            if !forced_run(at) || *name == "SvgLetShadow" {
                 // tier-0 interpreter preserves TLC's record order and matches TLC directly
                 Answer::initial(12, &["x = \"<g alpha='1' zeta='2'></g>\""]).assert(at, code, v);
                 assert_eq!(v["violation"]["property"], "Inv", "{name} {at}: {v}");
@@ -784,8 +785,8 @@ Inv == x = \"<g zeta='2' alpha='1'></g>\"
         &build,
         &format!("SVGElemToString(Build(IF TRUE THEN {combined} ELSE {attrs}))"),
     );
-    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-        if at.contains(AUTO_COLD) {
+    check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+        if !forced_run(at) {
             Answer::new(0, (1, 2, 1)).assert(at, code, v);
         } else {
             Decline::JavaMethod("SVG!SVGElemToString").assert(at, code, v);
@@ -1015,8 +1016,8 @@ fn a_replaced_definition_computes_its_replacement_at_each_use() {
         let (f, rest) = defs.split_once('\n').expect("F's line");
         let tla = format!("---- MODULE {name} ----\n{head}{f}\n{prints_of}{rest}====\n");
         let cfg = format!("CONSTANT F <- G\nINIT Init\nNEXT Next\n{cfg}CHECK_DEADLOCK FALSE\n");
-        check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
-            if at.contains(AUTO_COLD) {
+        check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
+            if !forced_run(at) {
                 Answer::new(0, (distinct, generated, 1))
                     .prints(printed)
                     .assert(at, code, v);

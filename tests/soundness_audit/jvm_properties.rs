@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::harness::{SelectCpu, cache_dir, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -229,7 +229,7 @@ fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
             .expect("run warpspec java")
     };
     let text = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
-    for backend in BACKENDS {
+    for backend in EVERY_BACKEND {
         // native `warpspec check` uses the native profile (`cdot=true` -> exit 0)
         let native = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["check", arg(&tla), arg(&cfg), "--cpu", "--json"])
@@ -239,11 +239,8 @@ fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
             .output()
             .expect("run warpspec check");
         let v = json(&native);
-        if forced(backend) {
-            Decline::RegisterOrder.assert(backend, native.status.code(), &v);
-        } else {
-            Answer::new(0, (1, 2, 1)).assert(backend, native.status.code(), &v);
-        }
+        // no search changes the property, so each backend must read it
+        Answer::new(0, (1, 2, 1)).assert(backend, native.status.code(), &v);
 
         // `warpspec java` with no `-D` must NOT reuse native cache or synthesize `cdot=true`
         let absent = run_java(backend, &[]);

@@ -5,7 +5,7 @@
 //! read and refused an invariant holding it beside a CONSTRAINT, and refused a runtime one
 //! everywhere
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::support::{BACKENDS, check, modes, write_spec};
 
 /// The module `name` whose definitions `defs` read `TLCGet(key)`, where `@K@` stands
@@ -17,8 +17,9 @@ fn spec(name: &str, defs: &str, key: &str) -> String {
 }
 
 /// TLC 2026.11.28's exit codes (`-workers 1`, breadth-first and `-dfid 3`) for each key at
-/// each site that raises it on the state `x = 1`. Every compiled search, which `--compact` and
-/// `--spill` need, declines to read a register
+/// each site that raises it on the state `x = 1`, on every backend under exact, `--compact` and
+/// `--spill`, which the interpreter lacks. TLC raises it before it reads any register, so no
+/// search may take it for a read whose order it does not know
 #[test]
 fn an_invalid_key_raises_tlcs_error_at_every_site() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -97,23 +98,18 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
                 &spec(&name, defs, key),
                 &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}\n"),
             );
-            for backend in BACKENDS {
+            for backend in EVERY_BACKEND {
                 for mode in modes(dir.path(), &name) {
-                    let (code, v) = check(&tla, &cfg, backend, &mode);
-                    let at = format!("{name} {mode:?} {backend}");
-                    if forced(backend) || !mode.is_empty() {
-                        Decline::RegisterOrder.assert(&at, code, &v);
+                    if backend == "interp" && !mode.is_empty() {
                         continue;
                     }
+                    let (code, v) = check(&tla, &cfg, backend, &mode);
+                    let at = format!("{name} {mode:?} {backend}");
                     Answer::new(bfs, counts).trace(trace).assert(&at, code, &v);
                     assert_eq!(v["error"]["kind"], error, "{at}: {v}");
                 }
                 let (code, v) = check(&tla, &cfg, backend, &["--dfid".into(), "3".into()]);
                 let at = format!("{name} dfid {backend}");
-                if forced(backend) {
-                    Decline::RegisterOrder.assert(&at, code, &v);
-                    continue;
-                }
                 // TLC prints no depth here
                 let depth = v["stats"]["depth"].as_u64().expect(&at);
                 let answer = Answer::new(dfid, (dfid_counts.0, dfid_counts.1, depth))
@@ -142,14 +138,10 @@ fn a_key_that_prints_is_evaluated_once() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
     );
-    for backend in BACKENDS {
+    for backend in EVERY_BACKEND {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        if forced(backend) {
-            Decline::RegisterOrder.assert(backend, code, &v);
-        } else {
-            let answer = Answer::new(0, (1, 2, 1)).prints(&["<<\"c\", 1>>  \"-Dnope\""]);
-            answer.assert(backend, code, &v);
-        }
+        let answer = Answer::new(0, (1, 2, 1)).prints(&["<<\"c\", 1>>  \"-Dnope\""]);
+        answer.assert(backend, code, &v);
     }
 }
 

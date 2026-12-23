@@ -14,7 +14,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, SelectCpu, cache_dir, counts, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -93,7 +93,7 @@ fn an_initial_invariant_error_stops_init_prints() {
         "Bad == IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE\n",
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Bad\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitPrint", &tla, cfg, b, &[]);
         if forced(b) {
             Decline::JavaText.assert(b, code, &v);
@@ -115,7 +115,7 @@ fn an_initial_violation_stops_init_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = printing("InitStopPrint", 3, "Small == x # 1\nInv == x # 2\n");
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitStopPrint", &tla, cfg, b, &[]);
         if forced(b) {
             Decline::JavaText.assert(b, code, &v);
@@ -202,7 +202,7 @@ fn init_prints_interleave_with_initial_invariant_prints() {
         "<<\"init\", 1>>",
         "<<\"inv\", 1>>",
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitInvPrint", &tla, cfg, b, &[]);
         if forced(b) {
             Decline::JavaText.assert(b, code, &v);
@@ -914,12 +914,12 @@ Safe == x # 2
 ";
     let cfg =
         "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANTS Write Safe\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "ConstraintWrongVerdict", tla, cfg, b, &[]);
-        if b == AUTO_COLD {
-            // tier 0 evaluates the CONSTRAINT on x = 1 after the invariants of x = 0 wrote the
-            // register, as TLC does: TLC 2026.11.28 (-workers 1) prunes x = 1 and passes, 1
-            // distinct of 3 generated, 2 of them initial
+        if !forced(b) {
+            // the interpreter evaluates the CONSTRAINT on x = 1 after the invariants of x = 0
+            // wrote the register, as TLC does: TLC 2026.11.28 (-workers 1) prunes x = 1 and
+            // passes, 1 distinct of 3 generated, 2 of them initial
             Answer::new(0, (1, 3, 1)).assert(b, code, &v);
             assert_eq!(v["stats"]["init_generated"], 2, "{b}: {v}");
             continue;
@@ -1669,7 +1669,8 @@ Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
 /// prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at the division (exit 75,
 /// `1 generated, 0 distinct, 0 queued`) and prints nothing, while `-dfid 3` computes all of Init
 /// first, prints `"late-init"` and reports the Assert (exit 75). Init's print is an effect no
-/// compiled search is granted, so each declines, as does every `--compact` run
+/// compiled search is granted, so one asked for by name declines. The default check stops as
+/// TLC does under `--compact` too
 #[test]
 fn dfid_computes_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1686,7 +1687,7 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let stopped =
         serde_json::json!({"depth": 1, "generated": 1, "distinct": 0, "queue": 0, "init": null});
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--dfid", "3"]);
         if forced(b) {
             Decline::Effects.assert(&format!("dfid {b}"), code, &v);
@@ -1720,9 +1721,14 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
             );
         }
 
-        // only a compiled search has a compact table, so the default check declines it too
-        let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
-        Decline::Effects.assert(&format!("compact {b}"), code, &v);
+        if b == AUTO_COLD {
+            let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
+            let answer = Answer::new(75, (0, 1, 1)).trace(&["x = 0"]);
+            answer.assert(&format!("compact {b}"), code, &v);
+            assert_eq!(v["error"]["kind"], "evaluation", "compact {b}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "compact {b}: {v}");
+            assert_eq!(v["runner"]["stopped_bfs"], stopped, "compact {b}: {v}");
+        }
     }
 }
 

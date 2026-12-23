@@ -7,7 +7,7 @@
 //! `RandomElement` of a constant definition once there. Every verdict, count and print here
 //! was confirmed with TLC 2026.11.28
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
     BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
@@ -633,7 +633,7 @@ fn closed_node_memoization_preserves_assume_tlcset_and_print() {
     assert_verdict("closed_tlcset", inc, NO_INV_CFG, &[], Verdict::Ok(1, 2));
 
     let say = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nSay(k) == (\\A i \\in {1} : PrintT(\"hi\")) /\\ k = k\nASSUME Say(1) /\\ Say(2)\nInit == Say(3) /\\ x = 0\nNext == x = 0 /\\ Say(4) /\\ x' = 1\n====\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let dir = tempfile::tempdir().expect("temp dir");
         let (spec, conf) = write_spec(dir.path(), "M", say, NO_INV_CFG);
         let out = run(&[

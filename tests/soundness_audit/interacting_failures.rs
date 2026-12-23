@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::gen_error_class::{Answer, Decline};
 use crate::harness::{AUTO_COLD, json as parse, run};
-use crate::support::{Run, arg, check_every_run, stop_totals, tlc, write_spec};
+use crate::support::{Run, arg, check_every_run, tlc, write_spec};
 
 /// The trace's variable records, or `None` when the report has no trace
 fn trace(v: &Value) -> Option<Vec<Value>> {
@@ -717,7 +717,7 @@ fn the_alias_replays_the_startup_draw() {
                     ]),
                     "{at}"
                 );
-                let stopped = stop_totals(&v);
+                let stopped = &v["stopped_bfs"];
                 let given = ["distinct", "generated", "depth"].map(|k| stopped[k].as_u64());
                 assert_eq!(given, [Some(3); 3], "{at}");
             }

@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
 
@@ -111,7 +111,7 @@ fn a_pruned_initial_state_is_checked_in_inits_order() {
 fn dfid_prints_all_of_init_before_the_constraint() {
     let tla = "---- MODULE InitPrintDfid ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2 /\\ PrintT(<<\"init\", x>>)\nNext == UNCHANGED x\nKeep == PrintT(<<\"keep\", x>>)\nInv == x # 0\n====\n";
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (mode, prints) in [
             (&[][..], &[r#"<<"init", 0>>"#, r#"<<"keep", 0>>"#][..]),
             (

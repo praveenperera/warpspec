@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, stop_totals, tlc, write_spec};
 
@@ -240,7 +240,7 @@ fn a_register_writer_s_stop_is_placed() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(d, "MidLevelSet", (MID_LEVEL_SET, cfg), b, &[]);
         let (tlc_code, text) = tlc(d, b, &["MidLevelSet"]);
         assert_eq!(tlc_code, Some(12), "{b}: {text}");

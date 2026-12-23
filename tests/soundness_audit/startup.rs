@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::gen_error_class::{Answer, Decline, assert_verdict_declined, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, assert_verdict_declined, forced};
 use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, check_modes, write_spec,
@@ -471,7 +471,7 @@ fn subseteq_sorts_its_left_side_first() {
             "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nCONSTANTS A, B, C\nInit == x = 0\nNext == ~({set} \\subseteq {of}) /\\ x' = x\n====\n"
         );
         let cfg = "INIT Init\nNEXT Next\nCONSTANT A = a_1\nCONSTANT B = b_1\nCONSTANT C = b_2\n";
-        for b in BACKENDS {
+        for b in EVERY_BACKEND {
             for (at, (code, v)) in check_modes(&tla, cfg, &[], b) {
                 let at = format!("{set} on {at}");
                 if forced(b) {
@@ -1150,7 +1150,7 @@ fn a_constant_named_like_a_state_reading_operator_stays_constant() {
     let constant = format!("{head}CONSTANT Trace\nD == PrintT(<<\"D\", Trace>>)\n{tail}");
     let level = format!("{head}D == PrintT(<<\"D\", TLCGet(\"level\")>>)\n{tail}");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (at, (code, v)) in check_modes(&constant, &format!("CONSTANT Trace = 5\n{cfg}"), &[], b)
         {
             assert_eq!(code, Some(0), "constant {at}: {v}");

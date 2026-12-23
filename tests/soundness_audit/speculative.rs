@@ -5,9 +5,9 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{json, stdout, warpspec};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{arg, write_spec};
 
 /// A constant definition's print, which TLC computes at startup, and ASSUMEs that print,
 /// append a CSV row, write a JSON file and read it back. TLC (2026.11.28, `-workers 1`) prints
@@ -206,7 +206,7 @@ fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
         routes.push(Route::GpuAfterSlowProbe(&oxide));
     }
     for route in routes {
-        for backend in BACKENDS {
+        for backend in EVERY_BACKEND {
             for json_out in [true, false] {
                 let at = format!("{name} {route:?} {backend} json={json_out}");
                 let _ = std::fs::remove_file(&rows);

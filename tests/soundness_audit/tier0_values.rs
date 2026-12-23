@@ -60,7 +60,7 @@ fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
         ),
     ];
     for (module, answer) in cases {
-        for backend in ["interp", "auto"] {
+        for backend in ["interp", AUTO_COLD, "auto"] {
             let (code, v) = crate::support::check_fixture(module, backend);
             answer.assert(&format!("{module} under {backend}"), code, &v);
         }

@@ -2,7 +2,7 @@
 //! compare: TLC sorts the set before it ranges over it and stops (exit 75 on an initial state,
 //! 76 on a later one), so no compiled tier may pass it, cold, warm, promoted, or under
 //! `--compact` and `--spill` (TLC 2026.11.28); `tier0.rs` checks one cache warm again and
-//! again. No order sorts such a set, so a compiled search declines it
+//! again. No order sorts such a set, so a compiled search asked for by name declines it
 
 use serde_json::json;
 
@@ -20,8 +20,9 @@ fn a_mixed_kind_set_enumeration_stops_every_compiled_run_as_tlc_does() {
     let late = [json!({"x": 0, "s": "a"}), json!({"x": 1, "s": "a"})];
     let want = Tlc::InvReplay(76, &late, (2, 0));
     let second = Answer::new(76, (2, 2, 2)).trace(&["s = \"a\", x = 0", "s = \"a\", x = 1"]);
-    // promoted before tier 0 searches, under each storage. Only a compiled search has a compact
-    // table, so the default check declines it too
+    assert_every_run_declined("SortFalsePassLate", &[], why, want, &second);
+    // promoted before tier 0 searches, under each storage: the default check names no compiled
+    // search, so it stops as TLC does
     let spill = tempfile::tempdir().expect("a spill directory");
     let spill = spill.path().join("spill");
     let storages: [&[&str]; 3] = [
@@ -29,7 +30,6 @@ fn a_mixed_kind_set_enumeration_stops_every_compiled_run_as_tlc_does() {
         &["--compact", "1024"],
         &["--compact", "1024", "--spill", arg(&spill)],
     ];
-    let mut exact = None;
     for storage in storages {
         let mut args: Vec<String> = ["--no-cache", "--cpu-backend", "auto"]
             .map(String::from)
@@ -41,14 +41,7 @@ fn a_mixed_kind_set_enumeration_stops_every_compiled_run_as_tlc_does() {
             &[("WARPSPEC_TIER0_MAX_STATES", "0")],
         );
         let at = format!("SortFalsePassLate promoted {storage:?}");
-        if storage.is_empty() {
-            second.assert(&at, code, &v);
-            exact = Some((at, code, v));
-        } else {
-            why.assert(&at, code, &v);
-        }
+        second.assert(&at, code, &v);
+        assert_report(&at, code, v, &want);
     }
-    assert_every_run_declined("SortFalsePassLate", &[], why, want, &second);
-    let (at, code, v) = exact.expect("the exact promoted run");
-    assert_report(&at, code, v, &want);
 }

@@ -8,7 +8,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::AUTO_COLD;
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -276,7 +276,7 @@ fn init_forks_copies_only_until_every_variable_is_assigned() {
             "---- MODULE {name} ----\nEXTENDS Naturals, TLC, _Possible\nVARIABLE x\nInit == {init}\nNext == x' = x /\\ FALSE\nP == x = 0\nQ == x = 1\nShow == PrintT(_Counts)\n====\n"
         );
         let (tla, cfg) = write_spec(dir.path(), &name, &tla, cfg);
-        for b in BACKENDS {
+        for b in EVERY_BACKEND {
             let out = run(&[
                 "check",
                 arg(&tla),
@@ -337,7 +337,7 @@ C == PrintT(_Counts)
     let branch_cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\nPOSTCONDITION C\n";
     let (bc_tla, bc_cfg) = write_spec(dir.path(), "InitialBranchCount", branch_count, branch_cfg);
 
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let out = run(&[
             "check",
             arg(&cv_tla),

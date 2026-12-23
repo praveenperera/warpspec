@@ -19,11 +19,15 @@ use serde_json::Value;
 
 use crate::harness::AUTO_COLD;
 use crate::support::{
-    Expect, Tlc, Verdict, assert_every_run, assert_verdict_past, check, check_fixture_with,
-    check_modes, stop_totals, write_spec,
+    Expect, Tlc, Verdict, arg, assert_every_run, assert_verdict_past, check, check_all_modes,
+    check_fixture_with, check_modes, write_spec,
 };
 
 const ALL_BACKENDS: [&str; 4] = [AUTO_COLD, "jit", "rustc", "interp"];
+
+/// Every backend, the compiled searches asked for by name first, so a test checks that they
+/// decline before it checks an answer the report may not hold in full
+pub(crate) const EVERY_BACKEND: [&str; 4] = ["jit", "rustc", AUTO_COLD, "interp"];
 
 /// Why a compiled search asked for by name declines a model whose answer TLC takes from Java
 /// internals, or from the order it explores states in, which the interpreter alone follows
@@ -157,12 +161,13 @@ impl<'a> Answer<'a> {
 
     /// The part of the report `v` that holds its counts: the final statistics of a search that
     /// ran to its end (exit 0, or 10 for a POSTCONDITION false after it) or of a `--dfid` run,
-    /// else the totals where a failure stopped the breadth-first search
+    /// else `stopped_bfs`, the totals where a failure stopped the breadth-first search. The
+    /// runner's own record of them is no substitute
     fn totals<'v>(&self, v: &'v Value) -> &'v Value {
         if self.depth_first || matches!(self.exit, 0 | 10) {
             &v["stats"]
         } else {
-            stop_totals(v)
+            &v["stopped_bfs"]
         }
     }
 
@@ -194,7 +199,8 @@ impl<'a> Answer<'a> {
             assert_eq!(given, want, "distinct, generated, depth: {at}: {v}");
         } else {
             assert!(v["stats"].is_null(), "{at}: {v}");
-            assert!(stop_totals(v).is_null(), "{at}: {v}");
+            assert!(v["stopped_bfs"].is_null(), "{at}: {v}");
+            assert!(v["runner"]["stopped_bfs"].is_null(), "{at}: {v}");
         }
     }
 }
@@ -202,6 +208,25 @@ impl<'a> Answer<'a> {
 /// Whether a test names `backend` as a compiled search, which never falls back
 pub(crate) fn forced(backend: &str) -> bool {
     matches!(backend, "jit" | "rustc")
+}
+
+/// Whether `at`, a run as [`check_every_mode`] names it, is a compiled search asked for by name
+pub(crate) fn forced_run(at: &str) -> bool {
+    at.split(' ').any(forced)
+}
+
+/// Checks as [`check_all_modes`] does, then on the interpreter, which has only exact storage
+pub(crate) fn check_every_mode(
+    dir: &std::path::Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    mut assert_case: impl FnMut(&str, Option<i32>, &Value),
+) {
+    check_all_modes(dir, name, tla, cfg, &mut assert_case);
+    let (spec, conf) = write_spec(dir, name, tla, cfg);
+    let (code, v) = check(&spec, &conf, "interp", &[]);
+    assert_case(&format!("{name} interp exact"), code, &v);
 }
 
 /// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `answer` on the
@@ -243,7 +268,7 @@ pub(crate) fn assert_verdict_declined(
 
 /// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the
 /// whole `answer`, on the interpreter and the default backend, and that each compiled search
-/// asked for by name declines it for `why`
+/// asked for by name declines it for `why` under exact, `--compact` and `--spill` storage
 pub(crate) fn assert_every_run_declined(
     module: &str,
     extra: &[&str],
@@ -255,18 +280,30 @@ pub(crate) fn assert_every_run_declined(
         tier0: want,
         ..Expect::everywhere(Tlc::Refused)
     };
-    for backend in ALL_BACKENDS {
-        let args: Vec<String> = [&["--cpu-backend", backend][..], extra]
-            .concat()
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let (code, v) = check_fixture_with(module, &args);
-        let at = format!("{module} {extra:?} on {backend}");
-        if forced(backend) {
-            why.assert(&at, code, &v);
-        } else {
-            answer.assert(&at, code, &v);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for backend in EVERY_BACKEND {
+        let spill = dir.path().join(format!("spill-{backend}"));
+        let storages: [&[&str]; 3] = [
+            &[],
+            &["--compact", "1024"],
+            &["--compact", "1024", "--spill", arg(&spill)],
+        ];
+        for storage in storages {
+            if !forced(backend) && !storage.is_empty() {
+                continue;
+            }
+            let args: Vec<String> = [&["--cpu-backend", backend][..], storage, extra]
+                .concat()
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let (code, v) = check_fixture_with(module, &args);
+            let at = format!("{module} {extra:?} on {backend} {storage:?}");
+            if forced(backend) {
+                why.assert(&at, code, &v);
+            } else {
+                answer.assert(&at, code, &v);
+            }
         }
     }
     assert_every_run(module, extra, &expect);

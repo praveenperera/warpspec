@@ -10,7 +10,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -655,7 +655,7 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             &["x = 0, y = 0"],
         ),
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (name, then, other, kind, exit, totals, trace) in cases {
             let tla = format!(
                 "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n\

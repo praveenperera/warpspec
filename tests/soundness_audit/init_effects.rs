@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -149,7 +149,7 @@ Inv == PrintT(110 + x) /\ x # 1
 #[test]
 fn an_invariant_that_prints_runs_when_init_prints_nothing() {
     let dir = tempfile::tempdir().expect("temp dir");
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
         let (code, v) = check(dir.path(), "InvPrintOnly", INV_PRINTS, cfg, b, &[]);
         if forced(b) {

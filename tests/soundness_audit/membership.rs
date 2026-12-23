@@ -10,8 +10,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline};
-use crate::harness::{AUTO_COLD, counts, json, run};
+use crate::gen_error_class::{Answer, Decline, check_every_mode, forced_run};
+use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, steps_follow_tlc, write_spec,
 };
@@ -419,26 +419,31 @@ fn stops_everywhere(dir: &Path, cases: &[(&str, &str, &str, &str, &str)]) {
     stops_or_declines(dir, cases, None);
 }
 
-/// Each case stops as [`stops_everywhere`] says on the default cold check. Where `why` is
-/// given, that check counts and shows the one initial state it stops at, and each compiled
-/// backend asked for by name declines it for that reason instead
+/// Each case stops as [`stops_everywhere`] says. Where `why` is given, only the default cold
+/// check and the interpreter stop so, counting and showing the one initial state they stop at,
+/// and each compiled backend asked for by name declines the case for that reason instead
 fn stops_or_declines(dir: &Path, cases: &[(&str, &str, &str, &str, &str)], why: Option<Decline>) {
     for &(name, defs, init, inv, state) in cases {
         let (tla, cfg) = spec(name, defs, init, inv);
-        check_all_modes(dir, name, &tla, &cfg, |at, code, v| {
-            if let Some(why) = why {
-                if !at.contains(AUTO_COLD) {
-                    why.assert(at, code, v);
-                    return;
-                }
-                let shown = format!("v = {state}");
-                let answer = Answer::new(75, (1, 1, 1));
-                answer.trace(&[&shown]).assert(at, code, v);
-            }
+        let stops = |at: &str, code, v: &Value| {
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
             assert_eq!(first(v), json!(state), "{at}: {v}");
+        };
+        let Some(why) = why else {
+            check_all_modes(dir, name, &tla, &cfg, stops);
+            continue;
+        };
+        let shown = format!("v = {state}");
+        check_every_mode(dir, name, &tla, &cfg, |at, code, v| {
+            if forced_run(at) {
+                why.assert(at, code, v);
+                return;
+            }
+            stops(at, code, v);
+            let answer = Answer::new(75, (1, 1, 1));
+            answer.trace(&[&shown]).assert(at, code, v);
         });
     }
 }

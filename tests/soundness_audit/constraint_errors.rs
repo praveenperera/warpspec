@@ -6,7 +6,7 @@
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
 
@@ -71,7 +71,7 @@ fn a_constraint_error_preserves_pre_error_prints() {
     let first = "---- MODULE CP1 ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 1\nNext == UNCHANGED x\nCon == PrintT(x) /\\ Assert(FALSE, \"constraint failed\")\n====\n";
     let later = "---- MODULE CP2 ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in {0, 1}\nNext == UNCHANGED x\nCon == PrintT(x) /\\ (IF x = 1 THEN Assert(FALSE, \"constraint failed\") ELSE TRUE)\n====\n";
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (name, tla, want) in [
             ("CP1", first, Answer::new(75, (0, 1, 1)).prints(&["1"])),
             ("CP2", later, Answer::new(75, (1, 2, 1)).prints(&["0", "1"])),

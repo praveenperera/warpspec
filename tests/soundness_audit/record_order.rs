@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::gen_error_class::{Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::AUTO_COLD;
 use crate::support::{
     BACKENDS, Ends, Expect, Tlc, assert_every_run, assert_promoted, between, check, ends_as, tlc,
@@ -89,13 +89,14 @@ fn follows_tlc(case: &Case<'_>) {
 }
 
 /// Runs `case` as [`follows_tlc`] does. Where `why` is given, each compiled backend asked for
-/// by name declines it for that reason instead, and the default check reports the depth beside it
+/// by name declines it for that reason instead, and the default check and the interpreter
+/// report the depth beside it
 fn follows_tlc_or_declines(case: &Case<'_>, why: Option<(Decline, u32)>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.tla);
     write_spec(d, case.name, &tla, case.cfg);
-    for b in BACKENDS {
+    for b in BACKENDS.into_iter().chain(why.map(|_| "interp")) {
         let mut args = case.args.to_vec();
         args.push(case.name);
         let (code, text) = tlc(d, b, &args);
@@ -293,7 +294,19 @@ fn records_crossing_the_parallel_wire_stay_normalized() {
         totals: Some("320 states generated, 256 distinct states found, 0 states left on queue."),
         trace: None,
     };
-    follows_tlc_or_declines(&case, Some((Decline::JavaText, 4)));
+    let why = Decline::JavaText;
+    follows_tlc_or_declines(&case, Some((why, 4)));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.tla);
+    let (spec, cfg) = write_spec(dir.path(), case.name, &tla, case.cfg);
+    for b in EVERY_BACKEND {
+        let (code, v) = check(&spec, &cfg, b, &["--threads".into(), "4".into()]);
+        if forced(b) {
+            why.assert(b, code, &v);
+        } else {
+            Answer::new(0, (256, 320, 4)).assert(b, code, &v);
+        }
+    }
 }
 
 /// An ALIAS that chooses from a record set shows the set's normalized member, alone and

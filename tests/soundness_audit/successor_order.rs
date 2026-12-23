@@ -18,7 +18,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{counts, json, repo, run};
 use crate::support::{BACKENDS, arg};
 
@@ -319,7 +319,7 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
         ],
     ];
     for cfg in ["ForallRegister", "ForallRegisterBefore"] {
-        for backend in BACKENDS {
+        for backend in EVERY_BACKEND {
             let at = format!("{cfg} {backend} exact");
             let (code, v) = check("ForallRegister", cfg, backend);
             if forced(backend) {
@@ -337,11 +337,23 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
                 answer.assert(&at, code, &v);
                 assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
             }
+            if backend == "interp" {
+                continue;
+            }
             for &mode in refused_modes {
                 let at = format!("{cfg} {backend} {mode:?}");
                 let (code, v) = check_with("ForallRegister", cfg, backend, mode);
-                // only a compiled search has a compact table, so the default check declines too
-                Decline::RegisterOrder.assert(&at, code, &v);
+                if forced(backend) {
+                    Decline::RegisterOrder.assert(&at, code, &v);
+                    continue;
+                }
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("TLCSet")),
+                    "{at}: {v}"
+                );
             }
         }
     }
@@ -482,7 +494,7 @@ fn a_powerset_loop_over_scattered_members_walks_tlcs_order() {
     assert_eq!(want.len(), 64);
     assert_eq!(want[7], "{1, 3}");
     let want: Vec<&str> = want.iter().map(String::as_str).collect();
-    for backend in BACKENDS {
+    for backend in EVERY_BACKEND {
         let (code, v) = check("PowersetWalkOrder", "PowersetWalkOrder", backend);
         if forced(backend) {
             Decline::JavaText.assert(backend, code, &v);
@@ -663,7 +675,7 @@ Inv == x = 0
             &tla,
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
         );
-        for backend in BACKENDS {
+        for backend in EVERY_BACKEND {
             let (code, v) = crate::support::check(&p, &f, backend, &[]);
             if forced(backend) {
                 Decline::Effects.assert(&format!("{next} on {backend}"), code, &v);
@@ -686,7 +698,7 @@ Inv == x = 0
             );
         }
     }
-    for backend in BACKENDS {
+    for backend in EVERY_BACKEND {
         let (code, v) = check("InternForallWalk", "InternForallWalk", backend);
         if forced(backend) {
             Decline::RegisterOrder.assert(backend, code, &v);
