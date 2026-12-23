@@ -1084,14 +1084,14 @@ Other == <><<x' = x + 1>>_x
 }
 
 #[test]
-fn a_lone_property_is_judged_on_the_values_tlc_built() {
+fn a_finite_violation_is_judged_on_the_values_tlc_built() {
     use serde_json::json;
     use std::fs;
 
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
-    // `2..2` equals `{2}`, so TLC prints one state, and only TLC's own search sees that the
-    // step rebuilt it as a range, which prints differently
+    // `2..2` equals `{2}`, so TLC prints one state, and only the model's own step rebuilds it as a
+    // range, which prints differently
     fs::write(
         dir.join("Form.tla"),
         r#"---- MODULE Form ----
@@ -1101,27 +1101,41 @@ Init == x = {2}
 Next == x' = 2..2
 View == x
 Prop == [][](ToString(x) = "{2}")
+Taut == TRUE
 ====
 "#,
     )
     .unwrap();
-    fs::write(
-        dir.join("Form.cfg"),
-        "INIT Init\nNEXT Next\nPROPERTY Prop\nVIEW View\n",
-    )
-    .unwrap();
     let oracles = with_report(dir, 12);
-    for (value, agrees) in [("{2}", true), ("{3}", false)] {
-        let report = json!({
-            "result":"violation","exit_code":12,"cpu_backend":"rustc",
-            "violation":{"kind":"safety_temporal","property":"Prop"},
-            "trace":[{"action":"Initial predicate","tla":{"x":value}}]
-        });
-        fs::write(dir.join("report.json"), report.to_string()).unwrap();
-        let result = Session::new(&oracles, dir, "Form", 3)
-            .check(Check::Bfs)
+    for properties in ["Prop", "Prop Taut", "Taut Prop"] {
+        for view in ["", "VIEW View\n"] {
+            fs::write(
+                dir.join("Form.cfg"),
+                format!("INIT Init\nNEXT Next\nPROPERTY {properties}\n{view}"),
+            )
             .unwrap();
-        assert_eq!(result == CheckResult::Agree, agrees, "{value}: {result:?}");
+            for (property, value, agrees) in [
+                ("Prop", "{2}", true),
+                ("Prop", "{3}", false),
+                ("Taut", "{2}", false),
+            ] {
+                let report = json!({
+                    "result":"violation","exit_code":12,"cpu_backend":"rustc",
+                    "violation":{"kind":"safety_temporal","property":property},
+                    "trace":[{"action":"Initial predicate","tla":{"x":value}}]
+                });
+                fs::write(dir.join("report.json"), report.to_string()).unwrap();
+                let result = Session::new(&oracles, dir, "Form", 3)
+                    .check(Check::Bfs)
+                    .unwrap();
+                let context = format!("{properties} {view}: {property} at {value}: {result:?}");
+                if agrees {
+                    assert_eq!(result, CheckResult::Agree, "{context}");
+                } else {
+                    assert!(matches!(result, CheckResult::Mismatch { .. }), "{context}");
+                }
+            }
+        }
     }
 }
 

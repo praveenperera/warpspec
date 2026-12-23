@@ -334,11 +334,9 @@ pub fn validate_report(
     }
 }
 
-/// Validates that the finite trace of a report's `safety_temporal` violation refutes the property
-/// it names; `work` holds the TLC run's files. See [`oracle::validate_prefix`] for what is left
-/// to the caller, which also covers a config's only PROPERTY: TLC's search already checks that one
-/// by itself, on its own values, while a replay of printed states loses how TLC built them, which
-/// `ToString` can tell apart
+/// Validates that the finite trace of a report's `safety_temporal` violation is a path of the
+/// model on which TLC finds the property it names violated, checking that property alone; `work`
+/// holds the TLC run's files. See [`oracle::validate_prefix`]
 pub fn validate_prefix_report(
     oracle: &Oracle,
     spec: &Path,
@@ -351,9 +349,6 @@ pub fn validate_prefix_report(
     let text = fs::read_to_string(cfg)
         .map_err(|e| Failure::Unavailable(format!("reading {}: {e}", cfg.display())))?;
     let cfg = parse_cfg(&text).map_err(Failure::Unavailable)?;
-    if cfg.properties == [prefix.property.as_str()] {
-        return Ok(format!("{} is the only PROPERTY", prefix.property));
-    }
     oracle::validate_prefix(oracle, &Model { spec, cfg: &cfg }, &prefix, work)
 }
 

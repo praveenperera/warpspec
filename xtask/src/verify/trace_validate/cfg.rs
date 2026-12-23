@@ -35,6 +35,10 @@ pub struct TlcCfg {
     pub constraints: Vec<String>,
     /// `ACTION_CONSTRAINT` names in config order
     pub action_constraints: Vec<String>,
+    /// The `VIEW` TLC tells states apart by
+    pub view: Option<String>,
+    /// The `SYMMETRY` set
+    pub symmetry: Option<String>,
     /// Whether TLC reports deadlocks: `CHECK_DEADLOCK`, TRUE when the config does not say
     pub check_deadlock: bool,
 }
@@ -127,6 +131,8 @@ pub fn parse_cfg(text: &str) -> Result<TlcCfg, String> {
         properties: names(&config.properties),
         constraints: names(&config.constraints),
         action_constraints: names(&config.action_constraints),
+        view: name(&config.view),
+        symmetry: name(&config.symmetry),
         check_deadlock: config.deadlock.unwrap_or(true),
     })
 }
@@ -140,7 +146,7 @@ mod tests {
         let cfg = parse_cfg(
             "\\* a comment naming INIT\nCONSTANTS Procs = {p1, p2} (* INVARIANT Bad, café *)\n  N = 3\n  F <- Def\n  \
              S = \"a b\"\n  G = [M] g\nINIT Init NEXT Next\nINVARIANTS TypeOK\n Safe\nPROPERTY Live\n\
-             CONSTRAINT Bound\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
+             CONSTRAINT Bound\nSYMMETRY Perms\nVIEW Seen\nCHECK_DEADLOCK FALSE\n",
         )
         .expect("parses");
         assert_eq!(
@@ -153,6 +159,8 @@ mod tests {
         assert_eq!(cfg.invariants, ["TypeOK", "Safe"]);
         assert_eq!(cfg.properties, ["Live"]);
         assert_eq!(cfg.constraints, ["Bound"]);
+        assert_eq!(cfg.symmetry.as_deref(), Some("Perms"));
+        assert_eq!(cfg.view.as_deref(), Some("Seen"));
         assert_eq!(
             cfg.constants,
             [
@@ -172,11 +180,9 @@ mod tests {
             }]
         );
         assert!(!cfg.check_deadlock);
-        assert!(
-            parse_cfg("INIT Init NEXT Next")
-                .expect("parses")
-                .check_deadlock
-        );
+        let plain = parse_cfg("INIT Init NEXT Next").expect("parses");
+        assert!(plain.check_deadlock);
+        assert_eq!((plain.view, plain.symmetry), (None, None));
     }
 
     #[test]
