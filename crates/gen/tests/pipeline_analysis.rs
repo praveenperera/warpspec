@@ -2787,6 +2787,23 @@ fn an_action_applies_only_a_function_tlc_has_built() {
             "Pick[{}]",
         ),
         declared(
+            &format!(r"F == [S \in SUBSET {{1}} |-> [b \in 1..2 |-> {two}]]"),
+            "F[{}][1]",
+        ),
+        // TLC evaluates the set a target is chosen from under the target's control
+        declared(
+            "",
+            &format!(r"(CHOOSE f \in {{[b \in 1..2 |-> {two}]}} : TRUE)[1]"),
+        ),
+        declared(
+            "",
+            &format!(r"(CHOOSE f \in {{g \in {{[b \in 1..2 |-> {two}]}} : TRUE}} : TRUE)[1]"),
+        ),
+        declared(
+            "",
+            &format!(r"(CHOOSE f \in {{[b \in 1..2 |-> {two}] : i \in {{1}}}} : TRUE)[1]"),
+        ),
+        declared(
             &format!("VARIABLE y\nF == {lazy}"),
             "UNCHANGED y /\\ (IF x = 0 THEN F ELSE F)[{}]",
         )
@@ -2807,9 +2824,28 @@ fn an_action_applies_only_a_function_tlc_has_built() {
                 "INIT Init\nNEXT Next\nVIEW V\n",
                 "Next",
             ),
+            // so does a VIEW under a SYMMETRY, whose comparison of the permutations may end at
+            // a variable before the one holding the function
+            (
+                format!(
+                    "CONSTANTS A, B\nVARIABLES a, x\nSym == Permutations({{A, B}})\n\
+                     Init == a = A /\\ x = {lazy}\nNext == x[{{}}] /\\ UNCHANGED <<a, x>>\n\
+                     V == a"
+                ),
+                "CONSTANTS A = A B = B\nINIT Init\nNEXT Next\nSYMMETRY Sym\nVIEW V\n",
+                "Next",
+            ),
+            (
+                format!(
+                    "VARIABLE x\nInit == x = <<[yes |-> TRUE, f |-> {lazy}]>>\n\
+                     Next == x[1].f[{{}}] /\\ UNCHANGED x\nV == 1"
+                ),
+                "INIT Init\nNEXT Next\nVIEW V\n",
+                "Next",
+            ),
         ]);
     for (body, cfg, owner) in cases {
-        let tla = module("Unbuilt", &format!("EXTENDS Naturals\n{body}"));
+        let tla = module("Unbuilt", &format!("EXTENDS Naturals, TLC\n{body}"));
         with_input(&tla, cfg, |input| match analyze(input, probe()) {
             Err(DeclineReason::IdentitySensitive { op: at, expr, .. }) => {
                 let at = at.expect("the decline names its operator");

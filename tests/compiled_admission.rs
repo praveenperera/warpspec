@@ -188,6 +188,60 @@ Next == F[1, 2] /\ G[2][1] /\ UNCHANGED x";
     holds("Built", body, QUIET, (1, 2, 1));
 }
 
+/// A record, tuple or function TLC built gives its one value whatever unbuilt functions it
+/// holds beside it, also under a VIEW, which leaves them unbuilt
+#[test]
+fn an_action_takes_one_step_past_an_unused_unbuilt_function() {
+    let body = format!(
+        r#"VARIABLE x
+Init == x = [yes |-> TRUE, unused |-> {UNBUILT}]
+Next == x["yes"] /\ UNCHANGED x
+V == 1"#
+    );
+    let view = format!("{QUIET}VIEW V\n");
+    // the interpreter refuses every function of a state it cannot prove built
+    holds_on(COMPILED, "Unused", &body, &view, (1, 2, 1));
+    let body = format!(
+        r#"EXTENDS Naturals
+VARIABLE x
+G == [c \in {{"a"}} |-> [f |-> [i \in 1..2 |-> TRUE], g |-> {UNBUILT}]]
+Init == x = [f |-> [i \in 1..2 |-> TRUE], g |-> {UNBUILT}]
+Next == x.f[1] /\ G["a"]["f"][2] /\ UNCHANGED x
+V == 1"#
+    );
+    holds_on(COMPILED, "Beside", &body, &view, (1, 2, 1));
+}
+
+/// Under a SYMMETRY alone TLC fingerprints the state or permutes all of it, either of which
+/// builds the functions it holds
+#[test]
+fn an_action_takes_one_step_through_a_function_a_symmetric_state_holds() {
+    let body = format!(
+        r"EXTENDS TLC, Naturals
+CONSTANTS A, B
+VARIABLES a, x
+Sym == Permutations({{A, B}})
+Init == a \in {{A, B}} /\ x = {UNBUILT}
+Next == x[{{}}] /\ UNCHANGED <<a, x>>"
+    );
+    let cfg = format!("{QUIET}CONSTANTS A = A B = B\nSYMMETRY Sym\n");
+    holds_on(COMPILED, "Symmetric", &body, &cfg, (1, 3, 1));
+}
+
+/// A function chosen from a set a constant holds is built, and one read for its value steps
+/// once either way
+#[test]
+fn an_action_takes_one_step_through_a_chosen_built_function() {
+    let body = r"EXTENDS Naturals
+VARIABLE x
+S == {[b \in 1..2 |-> TRUE \/ TRUE]}
+Init == x = 0
+Next == /\ (CHOOSE f \in S : TRUE)[1]
+        /\ (CHOOSE f \in {[b \in 1..2 |-> TRUE \/ TRUE]} : TRUE)[1] = TRUE
+        /\ UNCHANGED x";
+    holds_on(COMPILED, "Chosen", body, QUIET, (1, 2, 1));
+}
+
 /// Fingerprinting a state builds the functions it holds, at any depth
 #[test]
 fn an_action_takes_one_step_through_a_function_a_state_holds() {

@@ -45,7 +45,7 @@ use warpspec_sema::startup::{ActiveConstraint, CompilerInput};
 use warpspec_value::canon::{CanonValue, Node, Store};
 
 use super::domain::{Cover, Limits, Lost, Val};
-use super::facts::{SetFacts, StateFacts};
+use super::facts::{Fingerprinted, SetFacts, StateFacts};
 use super::rules::Rules;
 use super::transfer::{Binding, Cx, Env, Flow, Halt, R, Summary, gap};
 use super::{Applications, Capture, SearchPlan};
@@ -285,11 +285,15 @@ impl<'p> Solver<'_, 'p> {
     /// variable says it reads whatever TLC did to it since
     fn normalized(&mut self, values: Vec<Val>) -> Vec<(Val, SetFacts)> {
         self.read_explored = true;
+        let of = match self.input.plan.view {
+            Some(_) => Fingerprinted::View,
+            None => Fingerprinted::State,
+        };
         values
             .into_iter()
             .zip(&self.explored)
             .map(|(v, explored)| {
-                let facts = explored.map_or(SetFacts::UNKNOWN, |e| e.explored(&v));
+                let facts = explored.map_or(SetFacts::UNKNOWN, |e| e.explored(&v, of));
                 (v, facts)
             })
             .collect()

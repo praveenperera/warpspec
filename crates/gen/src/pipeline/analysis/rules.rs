@@ -106,7 +106,12 @@ enum Step<'p> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
     Value,
+    /// A function an application applies
     Target(FunctionTarget),
+    /// A set the function an application applies is a member of. TLC evaluates the set under
+    /// the target's control, so it may keep a function constructed there unbuilt
+    Member,
+    /// A function whose domain alone is read
     Domain,
 }
 
@@ -322,7 +327,7 @@ impl<'p> Rules<'p> {
             self.prove_application(at, entry, Application::EagerFunction(f, args))?;
             return values
                 .bind_with(|fv, facts, c| {
-                    if facts.unbuilt && entry != Entry::Value {
+                    if entry != Entry::Value && facts.may_be_unbuilt(&fv) {
                         return identity(
                             at,
                             "an action applies a function TLC may keep unbuilt, whose body it \
@@ -364,6 +369,15 @@ impl<'p> Rules<'p> {
     /// Evaluate a subexpression outside any enclosing function-target control
     fn without_target<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.controlled(Control::Value, f)
+    }
+
+    /// Evaluate a set an enclosing function target may take a member of
+    fn in_target<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let control = match self.control {
+            Control::Target(_) | Control::Member => Control::Member,
+            Control::Value | Control::Domain => Control::Value,
+        };
+        self.controlled(control, f)
     }
 
     fn controlled<T>(&mut self, control: Control, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
@@ -715,7 +729,7 @@ impl<'p> Rules<'p> {
         // only a selected arm inherits the domain demand, not its guard
         let f = match self.control {
             Control::Domain => self.target_value(x, cx, FunctionTarget::KeepLazy)?,
-            Control::Value | Control::Target(_) => self.eval(x, cx)?,
+            Control::Value | Control::Target(_) | Control::Member => self.eval(x, cx)?,
         };
         f.bind(|v, c| Ok(self.kit.as_bool(x, &v, c)))
     }
@@ -964,7 +978,7 @@ impl<'p> Rules<'p> {
             Application::LazyOperator(OperatorCall::Global(id, args)) => {
                 if args.is_empty()
                     && self.program.ops[id].startup.keeps_value()
-                    && matches!(self.control, Control::Target(_))
+                    && matches!(self.control, Control::Target(_) | Control::Member)
                 {
                     return self.computed_constant(e, id, cx);
                 }
@@ -1152,7 +1166,7 @@ impl<'p> Rules<'p> {
             ExprKind::Quant(forall, binds, body) => {
                 self.without_target(|this| this.quant_value(e, *forall, binds, body, cx))
             }
-            ExprKind::Choose(b, body) => self.without_target(|this| this.choose(e, b, body, cx)),
+            ExprKind::Choose(b, body) => self.in_target(|this| this.choose(e, b, body, cx)),
             ExprKind::SetEnum(xs) => {
                 let f = self.each_with(xs, cx)?;
                 f.bind(|vs, c| {
@@ -1171,9 +1185,9 @@ impl<'p> Rules<'p> {
                         .with_facts(|v| SetFacts::listed(self.sorts(), n, &elems, v)))
                 })
             }
-            ExprKind::SetFilter(b, body) => self.without_target(|this| this.filter(e, b, body, cx)),
+            ExprKind::SetFilter(b, body) => self.in_target(|this| this.filter(e, b, body, cx)),
             ExprKind::SetMap(body, binds) => {
-                self.without_target(|this| this.set_map(e, body, binds, cx))
+                self.in_target(|this| this.set_map(e, body, binds, cx))
             }
             ExprKind::FuncCons(binds, _) if self.control == Control::Domain => {
                 let [b] = binds.as_slice() else {
@@ -1720,13 +1734,11 @@ impl<'p> Rules<'p> {
                         s.push(prev.clone());
                         s
                     })),
-                    (true, None) | (false, _) => {
-                        Ok(self.without_target(|this| this.eval(&b.set, c))?.map(|v| {
-                            let mut s = sets.clone();
-                            s.push(v);
-                            s
-                        }))
-                    }
+                    (true, None) | (false, _) => Ok(self.eval(&b.set, c)?.map(|v| {
+                        let mut s = sets.clone();
+                        s.push(v);
+                        s
+                    })),
                 },
             )?;
         }
@@ -1844,7 +1856,8 @@ impl<'p> Rules<'p> {
             let mut bodies = Vec::new();
             for combo in combos(at, &ms)? {
                 let envs = self.frames(at, binds, &combo, c.clone())?;
-                let t = envs.bind(|env, c| self.truth(body, c.with_env(env)))?;
+                let t = self
+                    .without_target(|this| envs.bind(|env, c| this.truth(body, c.with_env(env))))?;
                 if let [m] = combo.as_slice() {
                     bodies.push((m.clone(), t));
                 }
@@ -1872,7 +1885,9 @@ impl<'p> Rules<'p> {
             let mut parts = Vec::new();
             for combo in &all {
                 let envs = self.frames(at, binds, combo, c.clone())?;
-                parts.push(envs.bind(|env, c| self.truth(body, c.with_env(env)))?);
+                parts.push(self.without_target(|this| {
+                    envs.bind(|env, c| this.truth(body, c.with_env(env)))
+                })?);
             }
             self.kit.each_member(at, true, parts, c, |kept, c| {
                 let members = all
@@ -1935,11 +1950,12 @@ impl<'p> Rules<'p> {
                 tuple_proven(b)?;
             }
         }
+        let member = self.control == Control::Member;
         let (sets, lazy) = if let [bind] = binds {
             let domain = self.eval(&bind.set, cx)?;
             let domain = match self.control {
                 Control::Target(control) => domain.constructor_domain(at, control)?,
-                Control::Value => domain,
+                Control::Value | Control::Member => domain,
                 Control::Domain => return gap(at, "a domain used as a function"),
             };
             let lazy = !domain.builds_entries();
@@ -1948,7 +1964,7 @@ impl<'p> Rules<'p> {
                 (vec![set], Some(facts))
             });
             (domain, lazy)
-        } else if self.control != Control::Value {
+        } else if matches!(self.control, Control::Target(_) | Control::Domain) {
             return gap(at, "a target constructor with multiple bounds");
         } else {
             (self.bind_sets(binds, cx)?.map(|sets| (sets, None)), true)
@@ -2001,14 +2017,15 @@ impl<'p> Rules<'p> {
                     _ => None,
                 };
                 // a target that passed `constructor_domain` is built, and so is any other over
-                // sets TLC computes at once
+                // sets TLC computes at once, unless a target takes it out of a set
                 let reduced = bounds.iter().map(|b| b.class.reduces() == Some(true));
                 let built = match own {
+                    _ if member => false,
                     Some(_) => !lazy,
                     None => Constructor::of(false, reduced).builds(FunctionTarget::Reduce),
                 };
-                let facts = SetFacts::lambda(self.sorts(), bound, &bounds, &body, built);
-                let built = self.kit.each_member(at, lazy, parts, c, |vals, c| {
+                let facts = SetFacts::lambda(self.sorts(), bound, &bounds, &body);
+                let f = self.kit.each_member(at, lazy, parts, c, |vals, c| {
                     let graph = keys
                         .iter()
                         .cloned()
@@ -2017,7 +2034,10 @@ impl<'p> Rules<'p> {
                         .collect::<R<Vec<_>>>()?;
                     self.kit.function(at, graph, c)
                 })?;
-                Ok(built.with_facts(|_| facts))
+                Ok(f.with_facts(|f| match built {
+                    true => facts,
+                    false => facts.kept_unbuilt(f),
+                }))
             })
         })
     }
