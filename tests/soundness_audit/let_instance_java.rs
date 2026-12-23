@@ -1559,3 +1559,230 @@ Inv == {inv}
         Verdict::Violated(12, "Inv"),
     );
 }
+
+/// Passing an operator parameter or operator definition as an argument (`OpArgNode`, such as
+/// `Q(x(_)) == Ignore(x)`, `LOCAL x(a) == a + 1; Q == Ignore(x)`, or `LET x(a) == a + 1 IN
+/// Ignore(x)`) has `getLevelBound == 0` in TLC even when `x` is also a root `VARIABLE`:
+/// startup `PrintT` runs once and a constant FALSE invariant exits 151 without a search
+/// answer. Applying `x(1)` is an `OpApplNode` whose `getVarLoc() >= 0` raises `Q` to state
+/// level (skipping the startup print and exiting 12 on the initial state). Confirmed against
+/// TLC (`-workers 1`)
+#[test]
+fn op_arg_node_named_like_variable_stays_constant() {
+    use crate::harness::{counts, json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+
+    let helper_param = "\
+---- MODULE Helper ----
+Ignore(Op(_)) == 1
+Q(x(_)) == Ignore(x)
+====
+";
+    let helper_local = "\
+---- MODULE Helper ----
+EXTENDS Naturals
+Ignore(Op(_)) == 1
+LOCAL x(a) == a + 1
+Q == Ignore(x)
+====
+";
+    let helper_let = "\
+---- MODULE Helper ----
+EXTENDS Naturals
+Ignore(Op(_)) == 1
+Q == LET x(a) == a + 1 IN Ignore(x)
+====
+";
+    let helper_apply = "\
+---- MODULE Helper ----
+Q(x(_)) == x(1)
+====
+";
+
+    let constant_cases = [
+        (
+            "direct EXTENDS Q(x(_)) == Ignore(x)",
+            helper_param,
+            "EXTENDS Naturals, TLC, Helper",
+            "C == PrintT(\"hi\") /\\ Q(LAMBDA n : n + 1) = 1\nInv == Q(LAMBDA n : n + 1) = 0",
+        ),
+        (
+            "LET INSTANCE Q(x(_)) == Ignore(x)",
+            helper_param,
+            "EXTENDS Naturals, TLC",
+            "C == PrintT(\"hi\") /\\ (LET I == INSTANCE Helper IN I!Q(LAMBDA n : n + 1)) = 1\nInv == (LET I == INSTANCE Helper IN I!Q(LAMBDA n : n + 1)) = 0",
+        ),
+        (
+            "direct EXTENDS LOCAL x(a) passed as OpArgNode",
+            helper_local,
+            "EXTENDS Naturals, TLC, Helper",
+            "C == PrintT(\"hi\") /\\ Q = 1\nInv == Q = 0",
+        ),
+        (
+            "LET INSTANCE LOCAL x(a) passed as OpArgNode",
+            helper_local,
+            "EXTENDS Naturals, TLC",
+            "C == PrintT(\"hi\") /\\ (LET I == INSTANCE Helper IN I!Q) = 1\nInv == (LET I == INSTANCE Helper IN I!Q) = 0",
+        ),
+        (
+            "direct EXTENDS LET x(a) passed as OpArgNode",
+            helper_let,
+            "EXTENDS Naturals, TLC, Helper",
+            "C == PrintT(\"hi\") /\\ Q = 1\nInv == Q = 0",
+        ),
+        (
+            "LET INSTANCE LET x(a) passed as OpArgNode",
+            helper_let,
+            "EXTENDS Naturals, TLC",
+            "C == PrintT(\"hi\") /\\ (LET I == INSTANCE Helper IN I!Q) = 1\nInv == (LET I == INSTANCE Helper IN I!Q) = 0",
+        ),
+    ];
+
+    for (what, helper_src, extends, defs) in constant_cases {
+        let tla = format!(
+            "---- MODULE M ----\n{extends}\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{defs}\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            std::fs::write(d.join("Helper.tla"), helper_src).unwrap();
+            write_spec(d, "M", &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(151), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert_eq!(v["error"]["kind"], "config", "{at}");
+            assert_eq!(
+                v["error"]["message"], "The invariant of Inv is equal to FALSE",
+                "{at}"
+            );
+            assert!(v["stats"].is_null(), "{at}");
+            assert!(v["trace"].is_null(), "{at}");
+            assert_eq!(v["prints"], serde_json::json!(["\"hi\""]), "{at}");
+        }
+    }
+
+    // Applying the operator parameter `x(1)` is an `OpApplNode` -> state level (exit 12,
+    // skips startup print) for both direct EXTENDS and LET INSTANCE
+    let applied_cases = [
+        (
+            "direct EXTENDS Q(x(_)) == x(1)",
+            "EXTENDS Naturals, TLC, Helper",
+            "C == PrintT(\"hi\") /\\ Q(LAMBDA n : n + 1) = 2\nInv == Q(LAMBDA n : n + 1) = 0",
+        ),
+        (
+            "LET INSTANCE Q(x(_)) == x(1)",
+            "EXTENDS Naturals, TLC",
+            "C == PrintT(\"hi\") /\\ (LET I == INSTANCE Helper IN I!Q(LAMBDA n : n + 1)) = 2\nInv == (LET I == INSTANCE Helper IN I!Q(LAMBDA n : n + 1)) = 0",
+        ),
+    ];
+    for (what, extends, defs) in applied_cases {
+        let tla = format!(
+            "---- MODULE M ----\n{extends}\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{defs}\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            std::fs::write(d.join("Helper.tla"), helper_apply).unwrap();
+            write_spec(d, "M", &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            if out.status.code() == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}");
+            } else {
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                let trace = v["trace"].as_array().expect("initial-state trace");
+                assert_eq!(trace.len(), 1, "{at}");
+                assert_eq!(trace[0]["vars"], serde_json::json!({"x": 0}), "{at}");
+                if !v["stats"].is_null() {
+                    assert_eq!(counts(&v), (1, 1, 1), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// A definition whose own name matches a root `VARIABLE` (`LOCAL x == PrintT("local")`) still
+/// evaluates its own constant body at startup because `SpecProcessor.processConstantDefns`
+/// checks `getLevelBound(opDef.getBody())`; only callers referencing `x` (`C == PrintT("outer")
+/// /\ x`) see `opName.getVarLoc() >= 0` and are raised to state level. With `VARIABLE state`,
+/// both run at startup and print `"local"` then `"outer"` in order. Confirmed against TLC
+/// (`-workers 1`)
+#[test]
+fn local_def_named_like_variable_still_runs_its_own_startup_body() {
+    use crate::harness::{counts, json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+
+    let helper = "\
+---- MODULE H ----
+EXTENDS TLC
+LOCAL x == PrintT(\"local\")
+C == PrintT(\"outer\") /\\ x
+====
+";
+    let cases = [
+        (
+            "colliding VARIABLE x prints only local",
+            "x",
+            serde_json::json!(["\"local\""]),
+        ),
+        (
+            "non-colliding VARIABLE state prints local then outer",
+            "state",
+            serde_json::json!(["\"local\"", "\"outer\""]),
+        ),
+    ];
+
+    for (what, var, expected_prints) in cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, H\nVARIABLE {var}\nInit == {var} = 0\nNext == UNCHANGED {var}\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            std::fs::write(d.join("H.tla"), helper).unwrap();
+            write_spec(d, "M", &tla, "INIT Init\nNEXT Next\n");
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(0), "{at}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}");
+            assert_eq!(v["prints"], expected_prints, "{at}");
+        }
+    }
+}

@@ -1934,6 +1934,7 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
     let mut groups: HashMap<String, Option<Vec<Module>>> = HashMap::new();
     let mut ext_names = HashSet::new();
     let mut decl_params = HashMap::new();
+    let base_op_names = collect_module_scope_op_names(scope, m);
     for d in &m.defs {
         if has_let_instance(&d.body) {
             let key = scope
@@ -1943,8 +1944,10 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 .filter(|(owner, _)| owner == &m.name)
                 .cloned()
                 .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
+            let mut op_names = base_op_names.clone();
+            bind_def_op_names(&mut op_names, d);
             let mut names = HashSet::new();
-            collect_pre_expand_names(scope, &d.body, &mut names);
+            collect_pre_expand_names(scope, &d.body, &op_names, &mut names);
             scope
                 .let_instance_names
                 .entry(key)
@@ -1998,16 +2001,115 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
     }
 }
 
-/// Collects every unqualified identifier spelling that TLC's `getLevelBound` visits inside
-/// a definition before `Ast::LetInstance` nodes are expanded into `Ast::Let`, so private
-/// `LOCAL INSTANCE` helpers of instantiated modules are not conflated with `LetInNode.getLets()`
-fn collect_pre_expand_names(scope: &LoadScope<'_>, a: &Ast, out: &mut HashSet<String>) {
+/// Updates `op_names` for a definition's formal parameters: operator parameters (arity > 0)
+/// become `OpArgNode` when passed bare as `Ast::Ident`, while 0-arity value parameters shadow
+/// any outer operator of the same name
+fn bind_def_op_names(op_names: &mut HashSet<String>, d: &Def) {
+    for (p, &arity) in d.params.iter().zip(&d.op_arity) {
+        if arity > 0 {
+            op_names.insert(p.clone());
+        } else {
+            op_names.remove(p.as_str());
+        }
+    }
+}
+
+/// Updates `op_names` for a `LET` block's definitions: parameterized definitions denote
+/// operators (arity >= 1) while 0-arity definitions shadow any outer operator of the same name
+fn bind_let_op_names(op_names: &mut HashSet<String>, defs: &[Arc<Def>]) {
+    for ld in defs {
+        if !ld.params.is_empty() {
+            op_names.insert(ld.name.clone());
+        } else {
+            op_names.remove(ld.name.as_str());
+        }
+    }
+}
+
+/// Collects the arity >= 1 operator names visible unqualified in `m` (its own definitions and
+/// higher-order constants, plus exported ones from modules it transitively EXTENDS or
+/// bare-instantiates)
+fn collect_module_scope_op_names(scope: &LoadScope<'_>, m: &Module) -> HashSet<String> {
+    fn collect_imported(
+        scope: &LoadScope<'_>,
+        module: &str,
+        seen: &mut HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        if !seen.insert(module.to_string()) {
+            return;
+        }
+        let m = match (scope.sources.get(module), scope.standard.get(module)) {
+            (Some(Ok(m)), _) | (_, Some((m, _))) => m,
+            _ => return,
+        };
+        for ext in &m.extends {
+            collect_imported(scope, ext, seen, out);
+        }
+        for inst in &m.instances {
+            if !inst.local && inst.name.is_empty() {
+                collect_imported(scope, &inst.module, seen, out);
+            }
+        }
+        for (name, &arity) in &m.constant_arity {
+            if arity > 0 {
+                out.insert(name.clone());
+            }
+        }
+        for d in &m.defs {
+            let exported = scope
+                .bindings
+                .plan
+                .symbol(&m.name, &d.name)
+                .is_none_or(|s| s.is_exported());
+            if exported && !d.params.is_empty() {
+                out.insert(d.name.clone());
+            }
+        }
+    }
+
+    let mut out = HashSet::new();
+    let mut seen = HashSet::new();
+    seen.insert(m.name.clone());
+    for ext in &m.extends {
+        collect_imported(scope, ext, &mut seen, &mut out);
+    }
+    for inst in &m.instances {
+        if inst.name.is_empty() {
+            collect_imported(scope, &inst.module, &mut seen, &mut out);
+        }
+    }
+    for (name, &arity) in &m.constant_arity {
+        if arity > 0 {
+            out.insert(name.clone());
+        }
+    }
+    for d in &m.defs {
+        if !d.params.is_empty() {
+            out.insert(d.name.clone());
+        }
+    }
+    out
+}
+
+/// Collects every unqualified non-`OpArgNode` identifier spelling that TLC's `getLevelBound`
+/// visits inside a definition before `Ast::LetInstance` nodes are expanded into `Ast::Let`, so
+/// private `LOCAL INSTANCE` helpers of instantiated modules are not conflated with
+/// `LetInNode.getLets()`
+fn collect_pre_expand_names(
+    scope: &LoadScope<'_>,
+    a: &Ast,
+    op_names: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
     match a {
         Ast::Lambda(..) => {}
         Ast::Ident(n) => {
-            let raw = lower::strip_hygiene_suffix(n.as_str());
-            if !raw.contains('!') {
-                out.insert(raw.to_string());
+            if !op_names.contains(n.as_str()) {
+                let raw = lower::strip_hygiene_suffix(n.as_str());
+                if !raw.contains('!') {
+                    out.insert(raw.to_string());
+                }
             }
         }
         Ast::Apply(n, args) => {
@@ -2016,25 +2118,55 @@ fn collect_pre_expand_names(scope: &LoadScope<'_>, a: &Ast, out: &mut HashSet<St
                 out.insert(raw.to_string());
             }
             for arg in args {
-                collect_pre_expand_names(scope, arg, out);
+                collect_pre_expand_names(scope, arg, op_names, out);
             }
         }
         Ast::Let(defs, body) => {
+            let mut let_ops = op_names.clone();
+            bind_let_op_names(&mut let_ops, defs);
             for ld in defs {
-                collect_pre_expand_names(scope, &ld.body, out);
+                let mut ld_ops = let_ops.clone();
+                bind_def_op_names(&mut ld_ops, ld);
+                collect_pre_expand_names(scope, &ld.body, &ld_ops, out);
             }
-            collect_pre_expand_names(scope, body, out);
+            collect_pre_expand_names(scope, body, &let_ops, out);
         }
         Ast::LetInstance(inst, body) => {
             collect_exported_module_names(scope, &inst.module, &mut HashSet::new(), out);
-            for (_, e) in &inst.subs {
-                collect_pre_expand_names(scope, e, out);
+            let mut sub_ops = op_names.clone();
+            for (p, arity) in &inst.params {
+                if *arity > 0 {
+                    sub_ops.insert(p.clone());
+                } else {
+                    sub_ops.remove(p.as_str());
+                }
             }
-            collect_pre_expand_names(scope, body, out);
+            for (_, e) in &inst.subs {
+                collect_pre_expand_names(scope, e, &sub_ops, out);
+            }
+            collect_pre_expand_names(scope, body, op_names, out);
+        }
+        Ast::Quant(_, bounds, body) | Ast::FuncCons(bounds, body) | Ast::SetMap(body, bounds) => {
+            let mut inner_ops = op_names.clone();
+            for b in bounds {
+                collect_pre_expand_names(scope, &b.set, &inner_ops, out);
+                for name in &b.names {
+                    inner_ops.remove(name.as_str());
+                }
+            }
+            collect_pre_expand_names(scope, body, &inner_ops, out);
+        }
+        Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
+            collect_pre_expand_names(scope, &b.set, op_names, out);
+            let mut inner_ops = op_names.clone();
+            for name in &b.names {
+                inner_ops.remove(name.as_str());
+            }
+            collect_pre_expand_names(scope, body, &inner_ops, out);
         }
         _ => {
             for c in lower::children(a) {
-                collect_pre_expand_names(scope, c, out);
+                collect_pre_expand_names(scope, c, op_names, out);
             }
         }
     }
@@ -2093,58 +2225,100 @@ fn collect_exported_module_names(
         }
     }
 
-    fn walk_body(
-        a: &Ast,
-        local_defs: &HashMap<String, &Def>,
-        seen_local: &mut HashSet<String>,
-        scope: &LoadScope<'_>,
-        visited_mods: &mut HashSet<String>,
-        out: &mut HashSet<String>,
-    ) {
+    struct WalkCtx<'a, 's> {
+        scope: &'a LoadScope<'s>,
+        mod_op_names: &'a HashSet<String>,
+        local_defs: &'a HashMap<String, &'s Def>,
+        seen_local: HashSet<String>,
+        visited_mods: &'a mut HashSet<String>,
+        out: &'a mut HashSet<String>,
+    }
+
+    fn walk_body(ctx: &mut WalkCtx<'_, '_>, a: &Ast, op_names: &HashSet<String>) {
         match a {
             // SANY represents LAMBDA as an OpArgNode, whose getLevelBound is 0
             Ast::Lambda(..) => {}
             Ast::Ident(n) => {
-                let raw = lower::strip_hygiene_suffix(n.as_str());
-                if !raw.contains('!') {
-                    out.insert(raw.to_string());
-                }
-                if let Some(ld) = local_defs.get(n.as_str())
-                    && seen_local.insert(n.to_string())
-                {
-                    walk_body(&ld.body, local_defs, seen_local, scope, visited_mods, out);
+                // An arity >= 1 operator referenced bare is an OpArgNode, whose getLevelBound
+                // is 0 without unfolding its body
+                if !op_names.contains(n.as_str()) {
+                    let raw = lower::strip_hygiene_suffix(n.as_str());
+                    if !raw.contains('!') {
+                        ctx.out.insert(raw.to_string());
+                    }
+                    if let Some(&ld) = ctx.local_defs.get(n.as_str())
+                        && ctx.seen_local.insert(n.to_string())
+                    {
+                        let mut ld_ops = ctx.mod_op_names.clone();
+                        bind_def_op_names(&mut ld_ops, ld);
+                        walk_body(ctx, &ld.body, &ld_ops);
+                    }
                 }
             }
             Ast::Apply(n, args) => {
                 let raw = lower::strip_hygiene_suffix(n.as_str());
                 if !raw.contains('!') {
-                    out.insert(raw.to_string());
+                    ctx.out.insert(raw.to_string());
                 }
-                if let Some(ld) = local_defs.get(n.as_str())
-                    && seen_local.insert(n.to_string())
+                if let Some(&ld) = ctx.local_defs.get(n.as_str())
+                    && ctx.seen_local.insert(n.to_string())
                 {
-                    walk_body(&ld.body, local_defs, seen_local, scope, visited_mods, out);
+                    let mut ld_ops = ctx.mod_op_names.clone();
+                    bind_def_op_names(&mut ld_ops, ld);
+                    walk_body(ctx, &ld.body, &ld_ops);
                 }
                 for arg in args {
-                    walk_body(arg, local_defs, seen_local, scope, visited_mods, out);
+                    walk_body(ctx, arg, op_names);
                 }
             }
             Ast::Let(defs, body) => {
+                let mut let_ops = op_names.clone();
+                bind_let_op_names(&mut let_ops, defs);
                 for ld in defs {
-                    walk_body(&ld.body, local_defs, seen_local, scope, visited_mods, out);
+                    let mut ld_ops = let_ops.clone();
+                    bind_def_op_names(&mut ld_ops, ld);
+                    walk_body(ctx, &ld.body, &ld_ops);
                 }
-                walk_body(body, local_defs, seen_local, scope, visited_mods, out);
+                walk_body(ctx, body, &let_ops);
             }
             Ast::LetInstance(nested, body) => {
-                collect_exported_module_names(scope, &nested.module, visited_mods, out);
-                for (_, e) in &nested.subs {
-                    walk_body(e, local_defs, seen_local, scope, visited_mods, out);
+                collect_exported_module_names(ctx.scope, &nested.module, ctx.visited_mods, ctx.out);
+                let mut sub_ops = op_names.clone();
+                for (p, arity) in &nested.params {
+                    if *arity > 0 {
+                        sub_ops.insert(p.clone());
+                    } else {
+                        sub_ops.remove(p.as_str());
+                    }
                 }
-                walk_body(body, local_defs, seen_local, scope, visited_mods, out);
+                for (_, e) in &nested.subs {
+                    walk_body(ctx, e, &sub_ops);
+                }
+                walk_body(ctx, body, op_names);
+            }
+            Ast::Quant(_, bounds, body)
+            | Ast::FuncCons(bounds, body)
+            | Ast::SetMap(body, bounds) => {
+                let mut inner_ops = op_names.clone();
+                for b in bounds {
+                    walk_body(ctx, &b.set, &inner_ops);
+                    for name in &b.names {
+                        inner_ops.remove(name.as_str());
+                    }
+                }
+                walk_body(ctx, body, &inner_ops);
+            }
+            Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
+                walk_body(ctx, &b.set, op_names);
+                let mut inner_ops = op_names.clone();
+                for name in &b.names {
+                    inner_ops.remove(name.as_str());
+                }
+                walk_body(ctx, body, &inner_ops);
             }
             _ => {
                 for c in lower::children(a) {
-                    walk_body(c, local_defs, seen_local, scope, visited_mods, out);
+                    walk_body(ctx, c, op_names);
                 }
             }
         }
@@ -2189,57 +2363,109 @@ fn collect_exported_module_names(
             );
         }
     }
-    let mut seen_local: HashSet<String> = HashSet::new();
+    let mod_op_names = collect_module_scope_op_names(scope, m);
+    let mut ctx = WalkCtx {
+        scope,
+        mod_op_names: &mod_op_names,
+        local_defs: &local_defs,
+        seen_local: HashSet::new(),
+        visited_mods,
+        out,
+    };
     for inst in &m.instances {
         if !inst.local {
-            collect_exported_module_names(scope, &inst.module, visited_mods, out);
+            collect_exported_module_names(ctx.scope, &inst.module, ctx.visited_mods, ctx.out);
+            let mut sub_ops = mod_op_names.clone();
+            for (p, arity) in &inst.params {
+                if *arity > 0 {
+                    sub_ops.insert(p.clone());
+                } else {
+                    sub_ops.remove(p.as_str());
+                }
+            }
             for (_, e) in &inst.subs {
-                walk_body(e, &local_defs, &mut seen_local, scope, visited_mods, out);
+                walk_body(&mut ctx, e, &sub_ops);
             }
         }
     }
     for d in &m.defs {
         if !is_local(&d.name) {
-            walk_body(
-                &d.body,
-                &local_defs,
-                &mut seen_local,
-                scope,
-                visited_mods,
-                out,
-            );
+            let mut def_ops = mod_op_names.clone();
+            bind_def_op_names(&mut def_ops, d);
+            walk_body(&mut ctx, &d.body, &def_ops);
         }
     }
 }
 
-/// Whether `a` contains an unqualified identifier or call whose original TLA+ spelling matches
-/// a state variable in `vars`, matching TLC's `opName.getVarLoc() >= 0` check in
-/// `SymbolNodeValueLookupProvider.getLevelBoundAppl`
-fn ast_hits_var_name(a: &Ast, vars: &HashMap<String, u32>) -> bool {
+/// Whether `a` contains an unqualified non-`OpArgNode` identifier or call whose original TLA+
+/// spelling matches a state variable in `vars`, matching TLC's `opName.getVarLoc() >= 0` check
+/// in `SymbolNodeValueLookupProvider.getLevelBoundAppl`
+fn ast_hits_var_name(a: &Ast, vars: &HashMap<String, u32>, op_names: &HashSet<String>) -> bool {
     if vars.is_empty() {
         return false;
     }
     match a {
         Ast::Lambda(..) => false,
         Ast::Ident(n) => {
+            if op_names.contains(n.as_str()) {
+                return false;
+            }
             let raw = lower::strip_hygiene_suffix(n.as_str());
             !raw.contains('!') && vars.contains_key(raw)
         }
         Ast::Apply(n, args) => {
             let raw = lower::strip_hygiene_suffix(n.as_str());
             (!raw.contains('!') && vars.contains_key(raw))
-                || args.iter().any(|c| ast_hits_var_name(c, vars))
+                || args.iter().any(|c| ast_hits_var_name(c, vars, op_names))
         }
         Ast::Let(defs, body) => {
-            defs.iter().any(|d| ast_hits_var_name(&d.body, vars)) || ast_hits_var_name(body, vars)
+            let mut let_ops = op_names.clone();
+            bind_let_op_names(&mut let_ops, defs);
+            defs.iter().any(|d| {
+                let mut ld_ops = let_ops.clone();
+                bind_def_op_names(&mut ld_ops, d);
+                ast_hits_var_name(&d.body, vars, &ld_ops)
+            }) || ast_hits_var_name(body, vars, &let_ops)
         }
         Ast::LetInstance(inst, body) => {
-            inst.subs.iter().any(|(_, e)| ast_hits_var_name(e, vars))
-                || ast_hits_var_name(body, vars)
+            let mut sub_ops = op_names.clone();
+            for (p, arity) in &inst.params {
+                if *arity > 0 {
+                    sub_ops.insert(p.clone());
+                } else {
+                    sub_ops.remove(p.as_str());
+                }
+            }
+            inst.subs
+                .iter()
+                .any(|(_, e)| ast_hits_var_name(e, vars, &sub_ops))
+                || ast_hits_var_name(body, vars, op_names)
+        }
+        Ast::Quant(_, bounds, body) | Ast::FuncCons(bounds, body) | Ast::SetMap(body, bounds) => {
+            let mut inner_ops = op_names.clone();
+            for b in bounds {
+                if ast_hits_var_name(&b.set, vars, &inner_ops) {
+                    return true;
+                }
+                for name in &b.names {
+                    inner_ops.remove(name.as_str());
+                }
+            }
+            ast_hits_var_name(body, vars, &inner_ops)
+        }
+        Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
+            if ast_hits_var_name(&b.set, vars, op_names) {
+                return true;
+            }
+            let mut inner_ops = op_names.clone();
+            for name in &b.names {
+                inner_ops.remove(name.as_str());
+            }
+            ast_hits_var_name(body, vars, &inner_ops)
         }
         _ => lower::children(a)
             .into_iter()
-            .any(|c| ast_hits_var_name(c, vars)),
+            .any(|c| ast_hits_var_name(c, vars, op_names)),
     }
 }
 
@@ -3660,6 +3886,81 @@ impl<'a> Loader<'a> {
             })
             .map(|(i, _)| OpId::from_index(i))
             .collect();
+        // Arity >= 1 operator names visible unqualified in each loaded module, so bare
+        // references to operators (SANY `OpArgNode`) are not counted as `OpApplNode` uses
+        let mod_index: HashMap<&str, usize> = self
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(mi, m)| (m.name.as_str(), mi))
+            .collect();
+        let renamed_ops: Vec<String> = self
+            .defs
+            .iter()
+            .filter(|d| !d.params.is_empty() && self.renamed.contains_key(&d.name))
+            .map(|d| d.name.clone())
+            .collect();
+        let module_op_names: Vec<HashSet<String>> = (0..self.modules.len())
+            .map(|mi| {
+                fn collect_mod(
+                    modules: &[Module],
+                    mod_index: &HashMap<&str, usize>,
+                    plan: &InitialBindings,
+                    idx: usize,
+                    include_local: bool,
+                    seen: &mut HashSet<usize>,
+                    out: &mut HashSet<String>,
+                ) {
+                    if !seen.insert(idx) {
+                        return;
+                    }
+                    let m = &modules[idx];
+                    for ext in &m.extends {
+                        if let Some(&ei) = mod_index.get(ext.as_str()) {
+                            collect_mod(modules, mod_index, plan, ei, false, seen, out);
+                        }
+                    }
+                    for inst in &m.instances {
+                        if (include_local || !inst.local)
+                            && inst.name.is_empty()
+                            && let Some(&ii) = mod_index.get(inst.module.as_str())
+                        {
+                            collect_mod(modules, mod_index, plan, ii, false, seen, out);
+                        }
+                    }
+                    for (name, &arity) in &m.constant_arity {
+                        if arity > 0 {
+                            out.insert(name.clone());
+                        }
+                    }
+                    for d in &m.defs {
+                        if d.params.is_empty() {
+                            continue;
+                        }
+                        if include_local
+                            || plan
+                                .symbol(&m.name, &d.name)
+                                .is_none_or(|s| s.is_exported())
+                        {
+                            out.insert(d.name.clone());
+                        }
+                    }
+                }
+
+                let mut out = HashSet::new();
+                collect_mod(
+                    self.modules,
+                    &mod_index,
+                    self.plan,
+                    mi,
+                    true,
+                    &mut HashSet::new(),
+                    &mut out,
+                );
+                out.extend(renamed_ops.iter().cloned());
+                out
+            })
+            .collect();
         // each definition, then each copy an instance's ENABLED reads its variables apart in
         let compiled = (0..self.defs.len())
             .map(|id| (id, None))
@@ -3719,13 +4020,27 @@ impl<'a> Loader<'a> {
                 let library = self.library_def(OpId::from_index(id));
                 // TLC's getLevelBoundAppl checks opName.getVarLoc() >= 0 before lookup for any
                 // non-builtin OpApplNode, and LetInNode walks every non-local OpDefNode body
-                // directly (even Java-overridden ones)
-                let named_as_variable = (self.vars.contains_key(on) && !d.name.contains('!'))
-                    || (!is_java_override
-                        && match self.let_instance_names.get(&(om.clone(), on.clone())) {
-                            Some(names) => names.iter().any(|n| self.vars.contains_key(n)),
-                            None => ast_hits_var_name(&d.body, &self.vars),
-                        });
+                // directly (even Java-overridden ones). A definition's own name only affects
+                // callers (`named_as_variable`), while a non-OpArgNode variable-name hit in its
+                // body raises its own `least_level` to `Level::State`
+                let named_as_variable = self.vars.contains_key(on) && !d.name.contains('!');
+                if !is_java_override {
+                    let body_hits_var = match self.let_instance_names.get(&(om.clone(), on.clone()))
+                    {
+                        Some(names) => names.iter().any(|n| self.vars.contains_key(n)),
+                        None => {
+                            let mut op_names = self.homes[id]
+                                .map(|mi| module_op_names[mi].clone())
+                                .or_else(|| module_op_names.last().cloned())
+                                .unwrap_or_default();
+                            bind_def_op_names(&mut op_names, d);
+                            ast_hits_var_name(&d.body, &self.vars, &op_names)
+                        }
+                    };
+                    if body_hits_var {
+                        least_level = least_level.max(level::rank(Level::State));
+                    }
+                }
                 Ok(OpDef {
                     name: d.name.clone(),
                     params: params.clone(),
@@ -3756,12 +4071,7 @@ impl<'a> Loader<'a> {
                 op.least_level = op.least_level.max(self.sany_level(i));
             }
         }
-        let mut levels = crate::level::op_levels(&ops, LevelSemantics::TlcBound);
-        for (i, op) in ops.iter().enumerate() {
-            if op.named_as_variable {
-                levels[i] = levels[i].max(Level::State);
-            }
-        }
+        let levels = crate::level::op_levels(&ops, LevelSemantics::TlcBound);
         let sany_levels = crate::level::op_levels(&ops, LevelSemantics::SanyLexical);
         let volatile = op_volatile(&ops);
         let effectful = op_effectful(&ops);
