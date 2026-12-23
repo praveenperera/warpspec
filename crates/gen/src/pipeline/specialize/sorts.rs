@@ -85,6 +85,13 @@ pub fn join(a: &Sort, b: &Sort) -> Sort {
                 Err(cases) => Sort::Variants(cases),
             }
         }
+        // a tuple is a sequence of one length, of elements of one sort where its positions agree
+        (Sort::Seq(e), Sort::Tuple(xs)) | (Sort::Tuple(xs), Sort::Seq(e)) => {
+            match xs.iter().fold((**e).clone(), |all, x| join(&all, x)) {
+                all if has_dynamic(&all) => Sort::Dynamic,
+                all => Sort::Seq(Box::new(all)),
+            }
+        }
         // the empty function is a sequence and a function on any keys, and TLC compares it
         // with either by its size before any key
         (Sort::Seq(e), f @ Sort::Function { .. }) | (f @ Sort::Function { .. }, Sort::Seq(e))

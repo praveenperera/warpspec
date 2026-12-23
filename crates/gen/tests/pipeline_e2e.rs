@@ -462,15 +462,17 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
 fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("InvOverflow.tla");
-    // x exceeds the exact-value limit so Next widens q's sequence length while keeping seq_cap
-    // at 6; on the pruned 3-element successor, q \o q \o q (length 9) overflows at runtime
+    // x exceeds the exact-value limit and the remainder never falls below 2, which the
+    // analysis cannot tell, so Next widens q's sequence length while keeping seq_cap at 6; on
+    // the pruned 3-element successor, q \o q \o q (length 9) overflows at runtime
     std::fs::write(
         &spec,
         "---- MODULE InvOverflow ----\n\
          EXTENDS Sequences, Integers\n\
          VARIABLES x, q\n\
          Init == x \\in 1..257 /\\ q = <<1, 2>>\n\
-         Next == x' = x /\\ q' = IF x = 99 THEN Append(q, x * 1000000) ELSE q\n\
+         Next == x' = x /\\ q' = IF x = 99 THEN Append(q, x * 1000000)\n\
+         ELSE IF (Len(q) * x * 501) % 1000 < 2 THEN Append(q, x) ELSE q\n\
          Constraint == q[Len(q)] <= 2\n\
          Inv == Len(q \\o q \\o q) >= 6\n\
          ====\n",

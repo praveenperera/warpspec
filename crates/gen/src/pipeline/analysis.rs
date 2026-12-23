@@ -23,9 +23,9 @@
 //!    each state's least image; a VIEW whose value may tell which image TLC picks, where more
 //!    than one variable moves, is [`DeclineReason::IdentitySensitive`]
 //! 6. [`DeclineReason::UnsupportedEffect`]: any effect on a GPU target or where the options
-//!    grant none, and on those a SPECIFICATION's fairness, which TLC evaluates in its
-//!    liveness pass the solve does not follow; elsewhere fairness counts as an effect the
-//!    search may perform
+//!    grant none, and on those the fairness of a check with a temporal PROPERTY, which TLC
+//!    evaluates in its liveness pass the solve does not follow; elsewhere it counts as an
+//!    effect the search may perform
 //!
 //! An expression's class is projected from its proof and never assumed. The solve records a
 //! proof for an expression only where it evaluated it, joining what every evaluation did:
@@ -59,7 +59,7 @@ use warpspec_sema::startup::{
 use warpspec_value::canon::CanonValue;
 
 use self::callgraph::{CallGraph, kept};
-pub(crate) use self::domain::{Cover, Iv};
+pub(crate) use self::domain::{Cover, Iv, Keyed, Keys};
 pub(crate) use self::facts::{Count, LazyForm, Listing, SetClass, SetFacts};
 pub(crate) use self::proof::{Unproven, constructed};
 use self::transfer::{Halt, Summary};
@@ -804,7 +804,7 @@ impl<'a> PreparedPlan<'a> {
         roots.extend(input.checks.action_constraints.iter().map(|c| c.expr));
         roots.extend(&plan.view);
         // startup supplies the evaluated group, only ordinary reads need the definition
-        roots.extend(&plan.fairness);
+        roots.extend(checked_fairness(input));
         roots
     }
 
@@ -1123,7 +1123,7 @@ pub(super) fn survey<'i, 's>(
     })?;
     let mut refusals = runtime_operators(input, &solved);
     if let Err(reason) = effects(input, &solved.analysis.op_facts, reached)
-        && (refusals.is_empty() || !input.plan.fairness.is_empty())
+        && (refusals.is_empty() || !checked_fairness(input).is_empty())
         && input.checks.temporal.is_empty()
     {
         refusals.push(reason.into());
@@ -1259,7 +1259,7 @@ fn solve_check<'i, 's>(
     // TLC evaluates the fairness conjuncts in its liveness pass, which the solve does not
     // follow, so whatever they may do is unproven rather than absent
     let unfollowed = EffectSummary {
-        unknown_call: !plan.fairness.is_empty(),
+        unknown_call: !checked_fairness(input).is_empty(),
         ..EffectSummary::default()
     };
     let reached = graph
@@ -1533,6 +1533,14 @@ fn recursive_lets(
     }
 }
 
+/// The fairness conjuncts TLC reads, which it does only to check a temporal PROPERTY
+fn checked_fairness<'s>(input: &CompilerInput<'s>) -> &'s [Expr] {
+    match input.checks.temporal.is_empty() {
+        true => &[],
+        false => &input.plan.fairness,
+    }
+}
+
 /// Declines effects the target cannot perform
 fn effects(
     input: &CompilerInput<'_>,
@@ -1550,7 +1558,7 @@ fn effects(
             .find(|(id, _)| op_facts[id.index()].effects().is_some_and(&bad))
             .map(|(id, _)| id)
     };
-    if !input.plan.fairness.is_empty() && denied {
+    if !checked_fairness(input).is_empty() && denied {
         return Err(DeclineReason::UnsupportedEffect {
             op: None,
             why: "TLC evaluates the fairness conjuncts in its liveness pass, which the \

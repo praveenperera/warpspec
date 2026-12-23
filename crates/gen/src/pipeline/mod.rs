@@ -87,9 +87,9 @@ impl CompiledPackage {
         }
     }
 
-    /// Whether a run of the package checks temporal properties: its PROPERTIES or fairness
-    /// need a liveness pass, or its verdict module carries one, lowered or not. Every runner
-    /// admits a claim request's `liveness` against this alone
+    /// Whether a run of the package checks temporal properties: its PROPERTIES need a liveness
+    /// pass, or its verdict module carries one, lowered or not. Every runner admits a claim
+    /// request's `liveness` against this alone
     pub fn checks_liveness(&self) -> bool {
         self.plan().has_liveness
             || self

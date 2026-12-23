@@ -34,13 +34,13 @@ use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node, Sorts, Store, ops};
 
 use super::callgraph::kept;
-use super::domain::{Lazy, Limits, Val};
+use super::domain::{Iv, Keys, Lazy, Limits, Val};
 use super::facts::{Listing, SetFacts};
 use super::proof::{Operation, converted};
 use super::transfer::{
     AsSequence, Binding, BooleanResult, Closure, Cx, Env, Flow, Halt, IntCmp, IntOp, Kit,
-    MEMBER_LIMIT, NormalizedMembers, Operand, R, SetOp, SetUnary, Summary, Target, Tested, Uses,
-    gap, identity, proven, too_large,
+    MEMBER_LIMIT, NormalizedMembers, Operand, R, Selected, SetOp, SetUnary, Spot, Summary, Target,
+    Tested, Update, Uses, gap, identity, proven, too_large,
 };
 use super::{
     Application, Applications, Cover, FoldMethod, FoldProof, FoldWalk, MemberShape, OperatorCall,
@@ -682,12 +682,16 @@ impl<'p> Rules<'p> {
                 *bound = (*bound).max(n);
             }
         }
+        if matches!(e.kind, ExprKind::Builtin(BuiltinId::SubSeq, _)) {
+            let bound = self.applications.sequence_walks.entry(e.id()).or_default();
+            *bound = (*bound).max(f.sequence_room());
+        }
         self.record(e, f.summary());
         let f = match keeps_guards(e) {
             true => f,
             false => f.guarded_by(&guards),
         };
-        Ok(f.after(before))
+        Ok(f.distinct().after(before))
     }
 
     /// Joins how every path holds the set `e` evaluates to into `e`'s facts, and whether its
@@ -813,6 +817,11 @@ impl<'p> Rules<'p> {
         self.reading(Reads::Constraint, |this| this.predicate(e, cx))
     }
 
+    /// The state `cx` reads within what its comparisons proved
+    pub fn narrowed(&self, cx: &Cx<'p>) -> Vec<Option<Val>> {
+        self.kit.narrowed_state(cx)
+    }
+
     fn enumerating<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         match self.reads {
             Reads::Successor(root) => self.reading(Reads::Domain(root), f),
@@ -934,7 +943,7 @@ impl<'p> Rules<'p> {
         fx: SetFacts,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
-        if let (MemberShape::Subsets(base), Val::Canon(_)) = (shape, x) {
+        if let (MemberShape::Subsets(base), Val::Canon(_) | Val::Set { .. }) = (shape, x) {
             Self::fields_compared(at, &[fx.of_value(x)])?;
             let listing = fx.settle(x).listing;
             return self.tested(b, base, cx)?.bind(|base, c| {
@@ -1215,8 +1224,80 @@ impl<'p> Rules<'p> {
     fn equality(&mut self, e: &'p Expr, a: &'p Expr, b: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         self.pair_with(a, b, cx)?.bind(|((x, fx), (y, fy)), c| {
             Self::fields_compared(e, &[fx.of_value(&x), fy.of_value(&y)])?;
-            self.kit.equal(e, &x, &y, c)
+            let (p, q) = (self.spot(a, &c.env), self.spot(b, &c.env));
+            let equal = self.kit.equal(e, &x, &y, c)?;
+            Ok(Kit::guarded_equal(equal, (p, &x), (q, &y)))
         })
+    }
+
+    /// The part of the state `e` reads by applying a variable to keys fixed before the state
+    /// is known, or its size, none for any other expression
+    fn spot(&self, e: &Expr, env: &Env<'p>) -> Option<Spot> {
+        let part = |x: &Expr, k: CanonValue| {
+            let mut spot = self.spot(x, env).filter(|s| !s.size)?;
+            spot.keys.push(k);
+            Some(spot)
+        };
+        if let ExprKind::Var(var) = e.kind {
+            Some(Spot {
+                var,
+                keys: Vec::new(),
+                size: false,
+            })
+        } else if let ExprKind::Label(x) = &e.kind {
+            self.spot(x, env)
+        } else if let ExprKind::Local(slot) = &e.kind {
+            match env.lookup(*slot)? {
+                (Binding::Deferred { e, env }, _) => self.spot(e, &env),
+                (Binding::Val(..) | Binding::Def { .. } | Binding::Op(_), _) => None,
+            }
+        } else if let ExprKind::App(f, args) = &e.kind {
+            let [k] = args.as_slice() else {
+                return None;
+            };
+            part(f, self.fixed_key(k, env)?)
+        } else if let ExprKind::Field(r, n) = &e.kind {
+            let name = self.tree().names().get(self.program.names.text(*n))?;
+            part(r, self.tree().str(name).ok()?)
+        } else if let ExprKind::Builtin(BuiltinId::Len | BuiltinId::Cardinality, args) = &e.kind {
+            let [x] = args.as_slice() else {
+                return None;
+            };
+            let spot = self.spot(x, env).filter(|s| !s.size)?;
+            Some(Spot { size: true, ..spot })
+        } else {
+            None
+        }
+    }
+
+    /// The one value the key `e` has whatever the state is, none where the analysis does not
+    /// see one
+    fn fixed_key(&self, e: &Expr, env: &Env<'p>) -> Option<CanonValue> {
+        if let ExprKind::Label(x) = &e.kind {
+            self.fixed_key(x, env)
+        } else if let ExprKind::Lit(Literal::Int(i)) = &e.kind {
+            Some(self.tree().int(i32::try_from(*i).ok()?))
+        } else if let ExprKind::Lit(Literal::Str(n)) = &e.kind {
+            let name = self.tree().names().get(self.program.names.text(*n))?;
+            self.tree().str(name).ok()
+        } else if let ExprKind::Const(c) = &e.kind {
+            match self.input.startup.cfg.get(c.index()) {
+                Some(Ok(v)) => Some(v.clone()),
+                Some(Err(_)) | None => None,
+            }
+        } else if let ExprKind::Local(slot) = &e.kind {
+            match env.lookup(*slot)? {
+                (Binding::Val(Val::Canon(v), _), _) => Some(v),
+                (Binding::Deferred { e, env }, _) => self.fixed_key(e, &env),
+                (Binding::Val(..) | Binding::Def { .. } | Binding::Op(_), _) => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    fn tree(&self) -> &'p warpspec_value::canon::Tree {
+        &self.input.startup.tree
     }
 
     /// Every other form [`Self::value`] evaluates in place
@@ -1531,9 +1612,9 @@ impl<'p> Rules<'p> {
                 Ok(f.rescope(&caller))
             }
             Binding::Def { group, idx, uses } => match uses {
-                Uses::Own => self.def_value(at, group, idx, frame, cx),
+                Uses::Own => self.def_value(at, s, group, frame, cx),
                 Uses::Shared => self.kept_value(&group.defs[idx].body, |this| {
-                    this.def_value(at, group, idx, frame, cx)
+                    this.def_value(at, s, group, frame, cx)
                 }),
             },
             Binding::Op(c) => {
@@ -1548,11 +1629,12 @@ impl<'p> Rules<'p> {
     fn def_value(
         &mut self,
         at: &'p Expr,
+        s: LocalSlot,
         group: &'p LetGroup,
-        idx: usize,
         frame: Env<'p>,
         cx: Cx<'p>,
     ) -> R<Flow<'p, Val>> {
+        let idx = s.idx as usize;
         let d = &group.defs[idx];
         if !d.params.is_empty() {
             return gap(at, "a LET operator used as a value");
@@ -1564,7 +1646,7 @@ impl<'p> Rules<'p> {
                 || self.control == Control::Cached && self.kept_reads.shared.contains(&d.body.id()))
         {
             if let Some(m) = frame.memo(idx) {
-                return Ok(Flow::replay(&m, &cx));
+                return Ok(Flow::replay(&m, s, &cx));
             }
             self.enter(at)?;
             // every path that uses the frame reads the value kept here
@@ -1573,7 +1655,7 @@ impl<'p> Rules<'p> {
             self.leave();
             let m = Rc::new(f.memo());
             frame.keep(idx, m.clone());
-            return Ok(Flow::replay(&m, &cx));
+            return Ok(Flow::replay(&m, s, &cx));
         }
         self.enter(at)?;
         let f = self.eval(&d.body, cx.with_env(frame))?;
@@ -2044,18 +2126,11 @@ impl<'p> Rules<'p> {
                 let envs = self.frames(at, binds, combo, c.clone())?;
                 parts.push(envs.bind(|env, c| self.truth(body, c.with_env(env)))?);
             }
-            self.kit.each_member(at, true, parts, c, |kept, c| {
-                let members = all
-                    .iter()
-                    .zip(kept)
-                    .filter(|(_, t)| t.holds())
-                    .filter_map(|(combo, _)| combo.first().cloned())
-                    .collect();
-                Ok(self
-                    .kit
-                    .collected(at, members, c)?
-                    .with_facts(|v| SetFacts::filter(self.sorts(), &base, tested, v)))
-            })
+            let members = all.into_iter().filter_map(|combo| combo.into_iter().next());
+            Ok(self
+                .kit
+                .kept(at, members.collect(), parts, c)?
+                .with_facts(|v| SetFacts::filter(self.sorts(), &base, tested, v)))
         })
     }
 
@@ -2175,13 +2250,8 @@ impl<'p> Rules<'p> {
                     _ => None,
                 };
                 let facts = SetFacts::lambda(self.sorts(), bound, &bounds, &body);
-                let f = self.kit.each_member(at, lazy, parts, c, |vals, c| {
-                    let graph = keys
-                        .iter()
-                        .cloned()
-                        .zip(vals.iter().map(|v| Kit::exact(at, v)))
-                        .map(|(k, v)| v.map(|v| (k, v)))
-                        .collect::<R<Vec<_>>>()?;
+                let f = self.kit.each_entry(at, lazy, parts, c, |vals, c| {
+                    let graph = keys.iter().cloned().zip(vals).collect();
                     self.kit.function(at, graph, c)
                 })?;
                 if control == Control::Cached && f.summary().may_fault {
@@ -2260,20 +2330,22 @@ impl<'p> Rules<'p> {
             return Ok(self.eval(rhs, cx.with_env(env))?.rescope(&caller));
         };
         let sel = self.kit.select(at, v, k, cx)?;
-        sel.bind(|old, c| match old {
-            None => Ok(self.kit.bound(v, facts, c)),
-            Some(old) => {
-                let inner = self.except_at(at, &Val::Canon(old), facts.taken(), rest, rhs, c)?;
-                let (fv, kv) = (Kit::exact(at, v)?, Kit::exact(at, k)?);
+        let news = sel.bind(|old, c| match old {
+            None => Ok(self.kit.pass(c).map(|()| None).with_facts(|_| facts)),
+            Some(Selected { place, old }) => {
+                let inner = self.except_at(at, &old, facts.taken(), rest, rhs, c)?;
                 inner.bind_with(|new, held, c| {
                     let rebuilt = facts.excepted(self.sorts(), held.element(&new).as_ref());
+                    let new = Update::new(at, place, &new)?;
                     Ok(self
                         .kit
-                        .except(at, &fv, &kv, &new, c)?
+                        .pass(c)
+                        .map(|()| Some(new.clone()))
                         .with_facts(|_| rebuilt))
                 })
             }
-        })
+        })?;
+        self.kit.except(at, v, news)
     }
 
     // ---- built-in operators ----
@@ -2425,12 +2497,14 @@ impl<'p> Rules<'p> {
                 let span = spans.or_insert((lo, hi));
                 *span = (span.0.min(lo), span.1.max(hi));
             }
+            let env = c.env.clone();
             let out = self.prim(at, &prim, &vals, &facts, c)?;
             if let (Prim::Cmp(op), [a, b], [x, y]) = (&prim, args, vals.as_slice()) {
                 if let Some(n) = Kit::limit(x, y).or_else(|| Kit::limit(y, x)) {
                     self.limits.compared(n);
                 }
-                return Ok(Kit::guarded(out, *op, (variable(a), x), (variable(b), y)));
+                let (a, b) = (self.spot(a, &env), self.spot(b, &env));
+                return Ok(Kit::guarded(out, *op, (a, x), (b, y)));
             }
             Ok(self.built(&prim, &vals, &facts, out))
         })
@@ -2935,7 +3009,19 @@ impl<'p> Rules<'p> {
                     let applied = self.kit.apply_operand(at, &test, c);
                     applied.bind(|test, c| self.select_each(at, &xs, facts.taken(), test, c))
                 }
-                AsSequence::Abstract { .. } => gap(at, "SelectSeq of a sequence not held exactly"),
+                AsSequence::Positions(xs) => {
+                    let one = Iv::closed(1, 1);
+                    let runs = xs.into_iter().map(|x| (x, one)).collect();
+                    self.select_covered(at, runs, facts.taken(), &test, c)
+                }
+                AsSequence::Abstract { elem: None, .. } => self.kit.tuple(at, Vec::new(), c),
+                AsSequence::Abstract {
+                    len,
+                    elem: Some(elem),
+                } => {
+                    let runs = vec![((*elem).clone(), len)];
+                    self.select_covered(at, runs, facts.taken(), &test, c)
+                }
             })?;
             Ok(kept.with_facts(|_| rebuilt))
         })
@@ -2971,6 +3057,44 @@ impl<'p> Rules<'p> {
             })?;
         }
         kept.bind(|ks, c| self.kit.tuple(at, ks, c))
+    }
+
+    /// `SelectSeq` of a sequence made of `runs`, each cover holding every element of as many
+    /// positions as its interval says: a cover whose test may go either way keeps from none
+    /// to all of them
+    fn select_covered(
+        &mut self,
+        at: &'p Expr,
+        runs: Vec<(Cover, Iv)>,
+        facts: SetFacts,
+        test: &Operand<'p, 1>,
+        c: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let longest = runs
+            .iter()
+            .fold(0i64, |n, (_, times)| n.saturating_add(times.max()));
+        let walked = u32::try_from(longest).ok();
+        let Some(walked) = walked.filter(|n| *n as usize <= MEMBER_LIMIT) else {
+            return gap(at, "SelectSeq of a sequence of no known greatest length");
+        };
+        let bound = self.applications.sequence_walks.entry(at.id()).or_default();
+        *bound = (*bound).max(walked);
+        // TLC raises its size error at the element that passes the limit
+        let max_set_size = self.input.config.max_set_size;
+        proven(at, Operation::Grow(walked.into()), None, max_set_size)?;
+        let mut tested = Vec::with_capacity(runs.len());
+        for (cover, times) in runs {
+            let answers = self.kit.held(&cover, c.clone()).bind(|x, c| {
+                self.kit.apply_operand(at, test, c).bind(|test, c| {
+                    let arg = vec![Binding::Val(x.clone(), facts)];
+                    let r = self.cleared(|this| this.apply_value(at, test, arg, c))?;
+                    let t = r.bind(|v, c| Ok(self.kit.as_bool(at, &v, c)))?;
+                    Ok(t.map(|t| (x.clone(), t)))
+                })
+            })?;
+            tested.push((times, answers));
+        }
+        self.kit.selected(at, tested, c)
     }
 
     // ---- action mode ----
@@ -3595,7 +3719,12 @@ pub(crate) fn kept_domain<'p>(input: &'p CompilerInput<'p>, owner: OpId) -> Opti
             | Node::Rec(_)
             | Node::Fun(_) => None,
         },
-        Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => None,
+        Val::Int(_)
+        | Val::Seq { .. }
+        | Val::Set { .. }
+        | Val::Keyed(_)
+        | Val::Atoms(_)
+        | Val::Lazy(_) => None,
     }
 }
 
@@ -3721,59 +3850,6 @@ fn tuple_proven(b: &Bind) -> R<()> {
     }
 }
 
-/// The state variable `e` reads and nothing else
-fn variable(e: &Expr) -> Option<VarId> {
-    match e.kind {
-        ExprKind::Var(v) => Some(v),
-        ExprKind::Lit(_)
-        | ExprKind::Const(_)
-        | ExprKind::EvalError(_)
-        | ExprKind::Unsupported(_)
-        | ExprKind::Local(_)
-        | ExprKind::Label(_)
-        | ExprKind::Primed(_)
-        | ExprKind::Prime(_)
-        | ExprKind::Fresh(_)
-        | ExprKind::Call(..)
-        | ExprKind::CallLocal(..)
-        | ExprKind::Lambda(_)
-        | ExprKind::OpRef(_)
-        | ExprKind::Builtin(..)
-        | ExprKind::And(_)
-        | ExprKind::Or(_)
-        | ExprKind::Not(_)
-        | ExprKind::Implies(..)
-        | ExprKind::Equiv(..)
-        | ExprKind::Eq(..)
-        | ExprKind::Neq(..)
-        | ExprKind::In(..)
-        | ExprKind::NotIn(..)
-        | ExprKind::If(..)
-        | ExprKind::Case(..)
-        | ExprKind::Let(..)
-        | ExprKind::Quant(..)
-        | ExprKind::Choose(..)
-        | ExprKind::SetEnum(_)
-        | ExprKind::SetFilter(..)
-        | ExprKind::SetMap(..)
-        | ExprKind::FuncCons(..)
-        | ExprKind::FuncSet(..)
-        | ExprKind::Record(_)
-        | ExprKind::RecordSet(_)
-        | ExprKind::Except(..)
-        | ExprKind::App(..)
-        | ExprKind::Field(..)
-        | ExprKind::Tuple(_)
-        | ExprKind::Product(_)
-        | ExprKind::Unchanged(_)
-        | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..)
-        | ExprKind::Compose(..)
-        | ExprKind::Enabled(_)
-        | ExprKind::Temporal(..) => None,
-    }
-}
-
 /// A Boolean, integer, string or model value
 fn is_atom(v: &Val) -> bool {
     match v {
@@ -3781,8 +3857,8 @@ fn is_atom(v: &Val) -> bool {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => true,
             Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
         },
-        Val::Int(_) => true,
-        Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => false,
+        Val::Int(_) | Val::Atoms(_) => true,
+        Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Lazy(_) => false,
     }
 }
 
@@ -3798,14 +3874,19 @@ fn is_keyed_by_atoms(f: &Val) -> bool {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => false,
         },
         Val::Seq { len, .. } => len.lo > 0,
-        Val::Int(_) | Val::Set { .. } | Val::Lazy(_) => false,
+        Val::Keyed(k) => match k.keys() {
+            Keys::Positions(n) => *n > 0,
+            Keys::Fields(_) => true,
+            Keys::Points(keys) => keys.iter().all(|k| is_atom(&Val::Canon(k.clone()))),
+        },
+        Val::Int(_) | Val::Set { .. } | Val::Atoms(_) | Val::Lazy(_) => false,
     }
 }
 
 /// Whether what a path through `e` compared still bounds the variables read after `e`: a
 /// comparison itself, or a connective, branch or definition whose every path evaluated the
-/// comparisons it took. An operator that stands one evaluation for several, such as a
-/// quantifier over members known by their bounds, keeps none
+/// comparisons it took. A quantifier keeps what every member's evaluation proved where all of
+/// them ran ([`Kit::quantify`]), and an equality what it says of two integers
 fn keeps_guards(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Builtin(op, _) => matches!(
@@ -3820,6 +3901,9 @@ fn keeps_guards(e: &Expr) -> bool {
         | ExprKind::Not(_)
         | ExprKind::Implies(..)
         | ExprKind::If(..)
+        | ExprKind::Eq(..)
+        | ExprKind::Neq(..)
+        | ExprKind::Quant(..)
         | ExprKind::Let(..) => true,
         ExprKind::Var(_)
         | ExprKind::Lit(_)
@@ -3833,12 +3917,9 @@ fn keeps_guards(e: &Expr) -> bool {
         | ExprKind::Lambda(_)
         | ExprKind::OpRef(_)
         | ExprKind::Equiv(..)
-        | ExprKind::Eq(..)
-        | ExprKind::Neq(..)
         | ExprKind::In(..)
         | ExprKind::NotIn(..)
         | ExprKind::Case(..)
-        | ExprKind::Quant(..)
         | ExprKind::Choose(..)
         | ExprKind::SetEnum(_)
         | ExprKind::SetFilter(..)
@@ -3864,7 +3945,12 @@ fn keeps_guards(e: &Expr) -> bool {
 fn matches_lazy(v: &Val) -> bool {
     match v {
         Val::Lazy(_) => true,
-        Val::Canon(_) | Val::Int(_) | Val::Seq { .. } | Val::Set { .. } => false,
+        Val::Canon(_)
+        | Val::Int(_)
+        | Val::Seq { .. }
+        | Val::Set { .. }
+        | Val::Keyed(_)
+        | Val::Atoms(_) => false,
     }
 }
 

@@ -2,7 +2,9 @@
 //! output: an interval TLC holds unlisted, a record updated at a field chosen at run time, a
 //! record set tested against records on several field sets, an interval whose ends a state
 //! decides, a guarded counter of more values than the analysis lists, an invariant after one
-//! that always fails and an action that applies a built function
+//! that always fails, an action that applies a built function and functions, records and
+//! sequences of more values than the analysis lists, known key by key, and an error in an entry
+//! of a function TLC builds
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -365,4 +367,245 @@ Init == /\ Nested([b \in {1, 2} |-> F])
         /\ x = 0
 Next == Constant(K) = TRUE /\ (\E g \in {K} : g[1]) /\ UNCHANGED x";
     holds_on(COMPILED, "InitArguments", body, QUIET, (1, 2, 1));
+}
+
+/// Every function from four keys to `0..5`, more of them than the analysis lists
+const GRID: &str = r"EXTENDS Integers, Sequences, FiniteSets
+VARIABLE f
+Init == f \in [1..4 -> 0..5]
+";
+
+/// A set of more functions than the analysis lists starts a state from each and tests a
+/// function key by key. An update keeps the keys the function has, so one at an absent key
+/// changes nothing
+#[test]
+fn a_function_set_too_large_to_list_is_searched_key_by_key() {
+    let cfg = format!("{QUIET}INVARIANT Inv\n");
+    let stepped = format!(
+        r"{GRID}Next == \E i \in 1..4 : f[i] < 5 /\ f' = [f EXCEPT ![i] = @ + 1]
+Inv == f \in [1..4 -> 0..5]"
+    );
+    holds("Stepped", &stepped, &cfg, (1296, 5616, 1));
+    let absent = format!(
+        r"{GRID}Next == \E i \in 3..6 : f[1] < 5 /\ f' = [f EXCEPT ![i] = 0]
+Inv == DOMAIN f = 1..4"
+    );
+    holds("Absent", &absent, &cfg, (1296, 5616, 1));
+    let swapped = format!(
+        r"{GRID}Next == \E i, j \in 1..4 : i < j /\ f' = [f EXCEPT ![i] = f[j], ![j] = f[i]]
+Inv == f[1] + f[2] + f[3] + f[4] <= 20"
+    );
+    holds("Swapped", &swapped, &cfg, (1296, 9072, 1));
+}
+
+/// A value past the range a key was given breaks a membership test of the whole function, and
+/// a read at a key it lacks fails as it does in TLC
+#[test]
+fn a_function_known_key_by_key_still_fails_where_tlc_does() {
+    let past = format!(
+        r"{GRID}Next == \E i \in 1..4 : f[i] < 6 /\ f' = [f EXCEPT ![i] = @ + 1]
+Inv == f \in [1..4 -> 0..5]"
+    );
+    let cfg = format!("{QUIET}INVARIANT Inv\n");
+    for (backend, v) in reports(ENGINES, "Past", &past, &cfg, &[]) {
+        assert_eq!(v["result"], "violation", "{backend}: {v}");
+        assert_eq!(v["exit_code"], 12, "{backend}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}");
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{backend}");
+    }
+    let lacks = format!(r"{GRID}Next == \E i \in 1..5 : f[i] < 5 /\ f' = [f EXCEPT ![1] = 0]");
+    for (backend, v) in reports(ENGINES, "Lacks", &lacks, QUIET, &[]) {
+        assert_eq!(v["result"], "error", "{backend}: {v}");
+        assert_eq!(v["exit_code"], 75, "{backend}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("to argument 5"), "{backend}: {message}");
+    }
+}
+
+/// TLC wraps an error raised in an entry of a function it builds in one of its evaluator's own,
+/// so a standard module's error or a failed `Assert` there exits as that one does, while a
+/// function applied where it is made evaluates one entry and keeps the error's class
+#[test]
+fn an_error_in_a_function_tlc_builds_is_reported_as_its_evaluators() {
+    let cases = [
+        (ENGINES, r"1 \div (x - x)", 255),
+        (&["jit", "interp"], r#"Assert(FALSE, "boom")"#, 14),
+        (&["jit", "interp"], "Head(SubSeq(<<x>>, 2, 1))", 255),
+    ];
+    for (engines, error, own) in cases {
+        let f = format!(r"[i \in {{1, 2}} |-> IF i = 2 THEN {error} ELSE 0]");
+        let steps = [
+            ("Compared", format!("{f} = <<0, 0>>"), 75),
+            ("Updated", format!("[{f} EXCEPT ![1] = 5] = <<0, 0>>"), 75),
+            (
+                "Inner",
+                format!(r"[j \in {{1, 2}} |-> {f}[j]] = <<0, 0>>"),
+                75,
+            ),
+            ("Applied", format!("{f}[2] = 0"), own),
+        ];
+        for (name, test, exit) in steps {
+            let body = format!(
+                r"EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1 /\ (x = 1 => {test})"
+            );
+            for (backend, v) in reports(engines, name, &body, QUIET, &[]) {
+                assert_eq!(v["result"], "error", "{name} {error} {backend}: {v}");
+                assert_eq!(v["exit_code"], exit, "{name} {error} {backend}");
+                assert_eq!(counts(&v), (2, 2, 2), "{name} {error} {backend}");
+                assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{backend}");
+            }
+        }
+    }
+}
+
+/// Records of more values than the analysis lists are known field by field, nested ones too
+#[test]
+fn records_past_the_exact_limit_are_known_field_by_field() {
+    let cfg = format!("{QUIET}INVARIANT Inv\n");
+    let swapped = r#"EXTENDS Integers
+VARIABLE r
+Init == r \in [a : 0..20, b : 0..20, t : {"x", "y"}]
+Next == r.a < r.b /\ r' = [r EXCEPT !.a = r.b, !.b = r.a, !.t = "x"]
+Inv == r \in [a : 0..20, b : 0..20, t : {"x", "y"}]"#;
+    holds("Fields", swapped, &cfg, (882, 1302, 1));
+    let nested = r"EXTENDS Integers
+VARIABLE t
+Init == t = [k |-> <<0, [f |-> 0]>>]
+Next == t.k[2].f < 20 /\ \/ t' = [t EXCEPT !.k[2].f = @ + 1]
+                         \/ t.k[1] < 20 /\ t' = [t EXCEPT !.k[1] = @ + 1]
+Inv == t.k[1] + t.k[2].f <= 40";
+    holds("Nested", nested, &cfg, (441, 821, 41));
+}
+
+/// A sequence of values the analysis covers by a range is cut and filtered at run time
+#[test]
+fn a_sequence_past_the_exact_limit_is_cut_and_filtered() {
+    let body = |step: &str| {
+        format!(
+            r"EXTENDS Integers, Sequences
+VARIABLES q, n
+Big(e) == e > n % 3
+Init == q = <<>> /\ n = 0
+Next == n < 300 /\ n' = n + 1 /\ q' = IF Len(q) < 4 THEN Append(q, n % 5) ELSE {step}"
+        )
+    };
+    let cut = body("SubSeq(q, (n % 3) + 1, 4)");
+    holds("Cut", &cut, QUIET, (301, 301, 301));
+    // TLC returns the empty sequence before it subtracts bounds too far apart to subtract
+    let empty = body("SubSeq(q, 2147483647 - (n % 3), (n % 3) - 2147483647)");
+    holds("Emptied", &empty, QUIET, (301, 301, 301));
+    let filtered = body("SelectSeq(q, Big)");
+    holds("Selected", &filtered, QUIET, (301, 301, 301));
+}
+
+/// A permutation renames the keys of a function as well as its values, so an orbit counts
+/// once whichever key moved, also under a VIEW and for steps that favor one key
+#[test]
+fn a_symmetry_permutes_the_keys_of_a_function_known_key_by_key() {
+    let body = |init: &str, next: &str| {
+        format!(
+            r"EXTENDS Integers, TLC
+CONSTANTS A, B, D
+Sym == Permutations({{A, B, D}})
+VARIABLES f, h
+Init == h = 0 /\ f = [x \in {{A, B, D}} |-> {init}]
+Next == {next}
+V == f"
+        )
+    };
+    let cfg = format!("{QUIET}CONSTANTS A = A B = B D = D\nSYMMETRY Sym\n");
+    let counted = body(
+        "0",
+        r"h' = h /\ \E x \in {A, B, D} : f[x] < 9 /\ f' = [f EXCEPT ![x] = @ + 1]",
+    );
+    holds("Counted", &counted, &cfg, (220, 595, 28));
+    let pointed = body(
+        "[n |-> 0, to |-> x]",
+        r"h' = h /\ \E x, y \in {A, B, D} :
+             f[x].n < 4 /\ f' = [f EXCEPT ![x] = [n |-> @.n + 1, to |-> y]]",
+    );
+    holds("Pointed", &pointed, &cfg, (403, 2794, 13));
+    let favored = body(
+        "0",
+        r"h' = h /\ ((f[A] < 9 /\ f' = [f EXCEPT ![A] = @ + 1])
+             \/ (f[B] < 3 /\ f' = [f EXCEPT ![B] = @ + 1]))",
+    );
+    holds("Favored", &favored, &cfg, (34, 58, 13));
+    let viewed = body(
+        "0",
+        r"h' = (h + 1) % 2 /\ \E x \in {A, B, D} : f[x] < 7 /\ f' = [f EXCEPT ![x] = @ + 1]",
+    );
+    holds("Viewed", &viewed, &format!("{cfg}VIEW V\n"), (120, 316, 22));
+}
+
+/// An unbuilt function beside values known key by key is built once TLC fingerprints the
+/// state that holds it, so an action through it steps once
+#[test]
+fn a_function_inside_a_value_known_key_by_key_is_built_with_its_state() {
+    let field = format!(
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = [n |-> 0, f |-> {UNBUILT}]
+Next == x.n < 300 /\ x.f[{{}}] /\ x' = [x EXCEPT !.n = @ + 1]"
+    );
+    // the interpreter refuses every function of a state it cannot prove built
+    holds_on(COMPILED, "BuiltField", &field, QUIET, (301, 301, 301));
+    let nested = format!(
+        r"EXTENDS Integers
+VARIABLE x
+Init == x = [i \in 1..3 |-> [n |-> 0, g |-> {UNBUILT}]]
+Next == \E i \in 1..3 : x[i].n < 9 /\ x[i].g[{{}}] /\ x' = [x EXCEPT ![i].n = @ + 1]"
+    );
+    holds_on(COMPILED, "BuiltNested", &nested, QUIET, (1000, 2701, 28));
+}
+
+/// Under a VIEW no fingerprint builds the function a state holds, so TLC steps once for each
+/// way its body holds until something builds it: 601 states generated for the record, where a
+/// function that looked built would give 301
+#[test]
+fn a_function_a_view_leaves_unbuilt_is_refused_inside_a_value_known_key_by_key() {
+    let cfg = format!("{QUIET}VIEW V\n");
+    let init = format!(r"x = [n |-> 0, f |-> {UNBUILT}]");
+    let grown = r"x' = [x EXCEPT !.n = @ + 1]";
+    let renewed = format!(r"x' = [x EXCEPT !.n = @ + 1, !.f = {UNBUILT}]");
+    let either = format!(r"x' = [n |-> x.n + 1, f |-> IF x.n % 2 = 0 THEN x.f ELSE {UNBUILT}]");
+    let copied = r"x' = [n |-> x.n + 1, f |-> x.f]";
+    for (name, step) in [
+        ("Grown", grown),
+        ("Renewed", &renewed),
+        ("Either", &either),
+        ("Copied", copied),
+    ] {
+        let body = format!(
+            r"EXTENDS Integers
+VARIABLE x
+Init == {init}
+Next == x.n < 300 /\ x.f[{{}}] /\ {step}
+V == x.n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join(format!("{name}.tla"));
+        std::fs::write(&spec, format!("---- MODULE {name} ----\n{body}\n====\n")).unwrap();
+        std::fs::write(spec.with_extension("cfg"), &cfg).unwrap();
+        for backend in COMPILED {
+            let spec = spec.to_str().unwrap();
+            let v = json(&run(&[
+                "check",
+                spec,
+                "--cpu",
+                "--json",
+                "--cpu-backend",
+                backend,
+            ]));
+            assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{name} {backend}: {v}");
+            assert!(v["stats"].is_null() && v["violation"].is_null(), "{name}");
+        }
+        // a read for its value steps once whether or not TLC has built the function
+        let read = body.replace("x.f[{}] /", "x.f[{}] = TRUE /");
+        holds(name, &read, &cfg, (301, 301, 301));
+    }
 }

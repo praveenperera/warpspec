@@ -47,7 +47,7 @@ use std::fmt;
 
 use warpspec_value::canon::{CanonValue, Node, SortId, Sorts};
 
-use super::domain::{Lazy, Val};
+use super::domain::{Keys as Keyset, Lazy, Val};
 
 /// An upper bound on a count, or none proven
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -363,10 +363,15 @@ impl Delegates {
         }
     }
 
-    /// How a product `v` shows its parts, which an empty product does not
+    /// How a product `v` shows its parts, which an empty product does not. One too large to
+    /// list is held as its parts themselves, and tested in each
     fn multiplied(self, v: &Val) -> Shown {
+        let parts = matches!(
+            v,
+            Val::Lazy(Lazy::Functions { .. } | Lazy::Tuples(_) | Lazy::Records(_))
+        );
         match floor(v) {
-            0 => Shown::Hidden,
+            0 if !parts => Shown::Hidden,
             _ => self.shown,
         }
     }
@@ -549,7 +554,12 @@ impl Unbuilt {
         match v {
             Val::Canon(c) => Unbuilt::keys(c),
             Val::Seq { .. } => Unbuilt::INT,
-            Val::Int(_) | Val::Set { .. } | Val::Lazy(_) => Unbuilt::NONE,
+            Val::Keyed(k) => match k.keys() {
+                Keyset::Positions(_) => Unbuilt::INT,
+                Keyset::Fields(_) => Unbuilt::STR,
+                Keyset::Points(keys) => Unbuilt::all(keys.iter().map(Unbuilt::key)),
+            },
+            Val::Int(_) | Val::Set { .. } | Val::Atoms(_) | Val::Lazy(_) => Unbuilt::NONE,
         }
     }
 
@@ -802,8 +812,9 @@ impl SetFacts {
     pub fn kept_unbuilt(self, v: &Val) -> SetFacts {
         let kept = match v {
             Val::Canon(c) => Unbuilt::kept(c),
-            Val::Int(_) => Unbuilt::NONE,
-            Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => Unbuilt::ANY,
+            Val::Int(_) | Val::Atoms(_) => Unbuilt::NONE,
+            // its covers no longer say which functions its values hold
+            Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Lazy(_) => Unbuilt::ANY,
         };
         SetFacts {
             unbuilt: self.unbuilt.or(kept),
@@ -884,8 +895,8 @@ impl SetFacts {
                 Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Some(container),
             },
             Val::Set { .. } | Val::Lazy(_) => Some(self.settle(v)),
-            Val::Int(_) => None,
-            Val::Seq { .. } => Some(container),
+            Val::Int(_) | Val::Atoms(_) => None,
+            Val::Seq { .. } | Val::Keyed(_) => Some(container),
         }
     }
 
@@ -1598,8 +1609,8 @@ impl SetFacts {
                 Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => SetFacts::SCALAR,
                 Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => self,
             },
-            Val::Int(_) => SetFacts::SCALAR,
-            Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => self,
+            Val::Int(_) | Val::Atoms(_) => SetFacts::SCALAR,
+            Val::Seq { .. } | Val::Set { .. } | Val::Keyed(_) | Val::Lazy(_) => self,
         }
     }
 
@@ -1834,10 +1845,8 @@ fn size(v: &Val) -> Count {
         Val::Set { card, .. } if !card.open_hi => {
             Count::AtMost(u64::try_from(card.hi.max(0)).unwrap_or(0))
         }
-        Val::Set { .. } | Val::Lazy(Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_)) => {
-            Count::Unknown
-        }
-        Val::Int(_) | Val::Seq { .. } => Count::ZERO,
+        Val::Set { .. } | Val::Lazy(_) => Count::Unknown,
+        Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => Count::ZERO,
     }
 }
 
@@ -1855,7 +1864,7 @@ fn floor(v: &Val) -> u64 {
             | Node::Fun(_) => 0,
         },
         Val::Set { card, .. } => u64::try_from(card.min().max(0)).unwrap_or(0),
-        Val::Lazy(_) | Val::Int(_) | Val::Seq { .. } => 0,
+        Val::Lazy(_) | Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => 0,
     }
 }
 
@@ -1882,8 +1891,8 @@ fn member_sizes(v: &Val) -> Count {
             Node::Fun(kv) => kv.iter().fold(Count::ZERO, |n, (_, x)| n.join(own(x))),
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => Count::ZERO,
         },
-        Val::Set { .. } | Val::Lazy(_) | Val::Seq { .. } => Count::Unknown,
-        Val::Int(_) => Count::ZERO,
+        Val::Set { .. } | Val::Lazy(_) | Val::Seq { .. } | Val::Keyed(_) => Count::Unknown,
+        Val::Int(_) | Val::Atoms(_) => Count::ZERO,
     }
 }
 
@@ -1902,7 +1911,7 @@ pub(crate) fn is_set(v: &Val) -> bool {
     match v {
         Val::Canon(c) => matches!(c.node(), Node::Set(_)),
         Val::Set { .. } | Val::Lazy(_) => true,
-        Val::Int(_) | Val::Seq { .. } => false,
+        Val::Int(_) | Val::Seq { .. } | Val::Keyed(_) | Val::Atoms(_) => false,
     }
 }
 

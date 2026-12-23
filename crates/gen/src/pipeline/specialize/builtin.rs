@@ -11,7 +11,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::JavaOperator;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
@@ -71,12 +71,13 @@ impl<'a> Spec<'a> {
         }
         // a subset test against a set membership tests by its definition, or of a set TLC
         // lists in an order of its own, walks the left set's members one at a time in TLC's
-        // order
+        // order. An interval and a product stay unlisted: TLC tests each member by its bounds
+        // and by its components
         if let (B::Subseteq, [left, right]) = (b, args) {
             let shape = member_shape(self.input, right, env.clone());
             if matches!(
                 right.kind,
-                warpspec_sema::hir::ExprKind::Builtin(B::Range, _)
+                ExprKind::Builtin(B::Range, _) | ExprKind::Product(_)
             ) || shape.walks_fields()
                 || self.tests_subsets(&shape)
                 || self.set_facts(left).listing != Listing::Canonical
@@ -208,11 +209,7 @@ impl<'a> Spec<'a> {
             B::AtAt => self.computed(&vals, "a merge of functions", id, |s, v| {
                 ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
             }),
-            B::SubSeq => self.computed(&vals, "SubSeq", id, |s, v| {
-                let m = ops::as_int(s.tree, &v[1]).map_err(OpError::Tlc)?;
-                let n = ops::as_int(s.tree, &v[2]).map_err(OpError::Tlc)?;
-                ops::subseq::<_, OpError>(s.tree, &v[0], i64::from(m), i64::from(n))
-            }),
+            B::SubSeq => self.sub_seq(arg(0), arg(1), arg(2), id),
             B::TlcEval => Ok(arg(0)),
             B::Print => {
                 // TLC prints both arguments and returns the second
@@ -798,6 +795,65 @@ impl<'a> Spec<'a> {
             return unsupported("Head or Tail of a sequence of values of varying shape");
         }
         Ok(self.b.bind(CoreExpr::Unary(op, s), sort))
+    }
+
+    /// `SubSeq(s, m, n)`, its positions walked up to the longest result the analysis proved
+    fn sub_seq(&mut self, s: CoreVal, m: CoreVal, n: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let vals = [s, m, n];
+        if all_static(&vals).is_some() {
+            return self.computed(&vals, "SubSeq", id, |s, v| {
+                let m = ops::as_int(s.tree, &v[1]).map_err(OpError::Tlc)?;
+                let n = ops::as_int(s.tree, &v[2]).map_err(OpError::Tlc)?;
+                ops::subseq::<_, OpError>(s.tree, &v[0], i64::from(m), i64::from(n))
+            });
+        }
+        let [s, m, n] = vals;
+        if !is_sequence(&sorts::of(&s)) {
+            return unsupported("SubSeq of a value whose sort is no sequence");
+        }
+        let Some(&cap) = id.and_then(|id| self.applications.sequence_walks.get(&id)) else {
+            return unsupported("SubSeq without a proved result length");
+        };
+        let one = CoreVal::Static(self.tree.int(1));
+        let len = match &s {
+            CoreVal::Static(v) => {
+                let n = self.op(ops::len(self.tree, v), FaultCause::ModuleError, id)?;
+                let Ok(n) = i32::try_from(n) else {
+                    return unsupported("a length past 32 bits");
+                };
+                CoreVal::Static(self.tree.int(n))
+            }
+            CoreVal::Dynamic(..) => self
+                .b
+                .bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int),
+        };
+        // TLC returns the empty sequence before it looks at either bound
+        let empty = self.compare(CoreBinOp::Gt, m.clone(), n.clone(), id)?;
+        let inside = self.short(false, empty.clone(), |b| {
+            let from = b.compare(CoreBinOp::Ge, m.clone(), one.clone(), id)?;
+            b.short(true, from, |b| b.compare(CoreBinOp::Le, n.clone(), len, id))
+        })?;
+        self.check(
+            inside,
+            FaultCause::ModuleError,
+            "A bound of SubSeq is outside the domain of its sequence".into(),
+            id,
+        )?;
+        // the bounds of an empty result may lie too far apart to subtract
+        let taken = self.cond(
+            empty,
+            |b| Ok(CoreVal::Static(b.tree.int(0))),
+            |b| {
+                let span = b.arith(CoreBinOp::Sub, n, m.clone(), id)?;
+                b.arith(CoreBinOp::Add, span, one.clone(), id)
+            },
+        )?;
+        self.sequence_walk(taken, cap, id, |b, i, acc| {
+            let past = b.arith(CoreBinOp::Add, m.clone(), i, id)?;
+            let at = b.arith(CoreBinOp::Sub, past, one.clone(), id)?;
+            let x = b.apply(s.clone(), at, id)?;
+            b.extend(true, acc, x, id)
+        })
     }
 
     /// `lo..hi` as the set of its members. Bounds known only at run time choose them among the

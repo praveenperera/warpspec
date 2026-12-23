@@ -320,6 +320,7 @@ fn build_raw(
     } else {
         view_key(program, input, layout, &u, core.layout().solved().view())?
     };
+    let tested = rep::tested_sets(program);
     let l = Lowering {
         u: &u,
         fields: &fields,
@@ -328,6 +329,7 @@ fn build_raw(
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().solved().symmetry(),
+        tested: &tested,
     };
     if l.view.is_some() {
         initial_views(budget, &l, &mut init, words)?;

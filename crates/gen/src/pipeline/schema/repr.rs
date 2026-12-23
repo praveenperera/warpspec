@@ -15,7 +15,7 @@ use std::sync::Arc;
 use warpspec_sema::{IntegerPolicy, hir::VarId, startup::CompilerInput};
 use warpspec_value::canon::{CanonValue, CheckedSet, Node, Tree};
 
-use crate::pipeline::analysis::{Cover, Iv};
+use crate::pipeline::analysis::{Cover, Iv, Keyed, Keys};
 use crate::pipeline::lower::rep::MAX_UNIVERSE;
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::{
@@ -92,7 +92,8 @@ impl Maps {
 /// says
 pub(crate) fn project(c: &Cover, tree: &Tree, maps: Maps) -> (Sort, Bounds) {
     match c {
-        Cover::Exact(vs) => exact(vs, tree, maps),
+        Cover::Exact(vs) | Cover::Atoms(vs) => exact(vs, tree, maps),
+        Cover::Keyed(rows) => keyed(rows, tree, maps),
         Cover::Int(iv) => (Sort::Int, int_bounds(*iv)),
         Cover::Seq { len, elem } => {
             let (s, b) = elem_of(elem.as_deref(), tree, maps);
@@ -124,6 +125,157 @@ pub(crate) fn project(c: &Cover, tree: &Tree, maps: Maps) -> (Sort, Bounds) {
             )
         }
     }
+}
+
+/// The sort and bounds of the functions, records or tuples `rows` covers: what [`exact`] gives
+/// of all of them listed, had they been few enough to list
+fn keyed(rows: &[Keyed], tree: &Tree, maps: Maps) -> (Sort, Bounds) {
+    let [row] = rows else {
+        return match maps {
+            Maps::Stored => varying_rows(rows, tree).unwrap_or_else(dynamic_shape),
+            Maps::Interned => dynamic_shape(),
+        };
+    };
+    let each = |row: &Keyed| -> Vec<(Sort, Bounds)> {
+        let vals = row.vals().iter();
+        vals.map(|c| project(c, tree, maps)).collect()
+    };
+    match row.keys() {
+        // a tuple even where its positions agree in sort, so no register gives the positions
+        // the capacity of the longest sequence the model holds
+        Keys::Positions(n) if *n > 0 => {
+            let mut positions = each(row);
+            if !apart(&positions) && positions.windows(2).any(|w| w[0].0 != w[1].0) {
+                let Some(shared) = range_of(rows, tree, maps) else {
+                    return dynamic_shape();
+                };
+                positions = vec![shared; *n];
+            }
+            let (sorts, bounds) = positions.into_iter().unzip();
+            (Sort::Tuple(sorts), Bounds::Tuple(bounds))
+        }
+        Keys::Positions(_) => (
+            Sort::Seq(Box::new(Sort::Bottom)),
+            Bounds::SeqLen {
+                max_len: 0,
+                elem: Box::new(Bounds::None),
+            },
+        ),
+        Keys::Fields(names) => {
+            let (mut sorts, mut bounds) = (BTreeMap::new(), BTreeMap::new());
+            for (n, (s, b)) in names.iter().zip(each(row)) {
+                sorts.insert(n.as_str().to_string(), s);
+                bounds.insert(n.as_str().to_string(), b);
+            }
+            (Sort::Record(sorts), Bounds::Record(bounds))
+        }
+        Keys::Points(keys) => {
+            let shape = tlc_sorted(tree, keys).zip(range_of(rows, tree, maps));
+            let Some((sorted, (range, bounds))) = shape else {
+                return dynamic_shape();
+            };
+            let (dom, _) = exact(keys, tree, Maps::Interned);
+            (
+                Sort::Function {
+                    dom: Box::new(dom),
+                    range: Box::new(range),
+                },
+                Bounds::Tuple(vec![Bounds::FiniteDomain(sorted), bounds]),
+            )
+        }
+    }
+}
+
+/// Whether the positions of a tuple need a sort each. A position that only ever holds the empty
+/// sequence has no element to lay out alone, so it takes the sort of the others where theirs
+/// covers it
+fn apart(positions: &[(Sort, Bounds)]) -> bool {
+    if positions.windows(2).all(|w| w[0].0 == w[1].0) {
+        return false;
+    }
+    let shared = sorts::join_all(positions.iter().map(|(s, _)| s.clone()));
+    let covered = positions.iter().any(|(s, _)| holds_only_empty(s))
+        && !holds_only_empty(&shared)
+        && !sorts::has_dynamic(&shared);
+    !covered
+}
+
+/// Whether some sequence within values of sort `s` is always empty
+fn holds_only_empty(s: &Sort) -> bool {
+    match s {
+        Sort::Seq(e) => **e == Sort::Bottom || holds_only_empty(e),
+        Sort::Set(e) => holds_only_empty(e),
+        Sort::Tuple(xs) => xs.iter().any(holds_only_empty),
+        Sort::Record(fs) => fs.values().any(holds_only_empty),
+        Sort::Variants(rows) => rows.iter().flat_map(|r| r.values()).any(holds_only_empty),
+        Sort::Function { range, .. } => holds_only_empty(range),
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => false,
+    }
+}
+
+/// The one shape of the values at every key of `rows`, none where no cover holds them all
+fn range_of(rows: &[Keyed], tree: &Tree, maps: Maps) -> Option<(Sort, Bounds)> {
+    let mut all: Option<Cover> = None;
+    for c in rows.iter().flat_map(Keyed::vals) {
+        all = Some(match all {
+            Some(a) => a.join(c).ok()?,
+            None => c.clone(),
+        });
+    }
+    Some(elem_of(all.as_ref(), tree, maps))
+}
+
+/// [`varying`] of functions known key by key
+fn varying_rows(rows: &[Keyed], tree: &Tree) -> Option<(Sort, Bounds)> {
+    // records on several sets of names are variants, not one map, unless one has no field
+    let records = rows.iter().all(|r| matches!(r.keys(), Keys::Fields(_)));
+    if records {
+        return None;
+    }
+    let mut keys: Vec<CanonValue> = Vec::new();
+    for row in rows {
+        match row.keys() {
+            Keys::Positions(n) => {
+                let n = i32::try_from(*n).ok()?;
+                keys.extend((1..=n).map(|i| tree.int(i)));
+            }
+            Keys::Fields(names) => {
+                for n in names.iter() {
+                    keys.push(tree.str(n.clone()).ok()?);
+                }
+            }
+            Keys::Points(points) => keys.extend(points.iter().cloned()),
+        }
+    }
+    let range = range_of(rows, tree, Maps::Interned)?;
+    mapped(&keys, range, tree)
+}
+
+/// The shape of functions on some of `keys`, their values in `range`, as a map whose register
+/// tells which keys are present
+fn mapped(
+    keys: &[CanonValue],
+    (range, bounds): (Sort, Bounds),
+    tree: &Tree,
+) -> Option<(Sort, Bounds)> {
+    let universe = tlc_sorted(tree, keys)?;
+    if universe.len() > MAX_UNIVERSE {
+        return None;
+    }
+    let dom = sorts::join_all(universe.iter().map(sorts::of_value));
+    if sorts::has_dynamic(&dom) || sorts::has_dynamic(&range) || !one_leaf(&range, &bounds, tree) {
+        return None;
+    }
+    Some((
+        Sort::Function {
+            dom: Box::new(dom),
+            range: Box::new(range),
+        },
+        Bounds::Map {
+            universe,
+            range: Box::new(bounds),
+        },
+    ))
 }
 
 fn int_bounds(iv: Iv) -> Bounds {
@@ -220,25 +372,7 @@ fn varying(vs: &[CanonValue], tree: &Tree) -> Option<(Sort, Bounds)> {
         return None;
     }
     let (keys, values): (Vec<_>, Vec<_>) = graphs.into_iter().flatten().unzip();
-    let universe = tlc_sorted(tree, &keys)?;
-    if universe.len() > MAX_UNIVERSE {
-        return None;
-    }
-    let dom = sorts::join_all(universe.iter().map(sorts::of_value));
-    let (range, bounds) = exact(&values, tree, Maps::Interned);
-    if sorts::has_dynamic(&dom) || sorts::has_dynamic(&range) || !one_leaf(&range, &bounds, tree) {
-        return None;
-    }
-    Some((
-        Sort::Function {
-            dom: Box::new(dom),
-            range: Box::new(range),
-        },
-        Bounds::Map {
-            universe,
-            range: Box::new(bounds),
-        },
-    ))
+    mapped(&keys, exact(&values, tree, Maps::Interned), tree)
 }
 
 /// Whether some value within `bounds` is a function whose domain changes. A VIEW holds none: its
@@ -353,7 +487,7 @@ fn exact(vs: &[CanonValue], tree: &Tree, maps: Maps) -> (Sort, Bounds) {
                         exact(&at, tree, maps)
                     })
                     .collect();
-                if positions.windows(2).any(|w| w[0].0 != w[1].0) {
+                if apart(&positions) {
                     let (sorts, bounds) = positions.into_iter().unzip();
                     return (Sort::Tuple(sorts), Bounds::Tuple(bounds));
                 }

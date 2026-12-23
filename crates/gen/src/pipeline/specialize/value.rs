@@ -1168,7 +1168,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Visit only live positions in index order, including the checks in each body
-    fn sequence_walk(
+    pub(super) fn sequence_walk(
         &mut self,
         len: CoreVal,
         cap: u32,
@@ -1641,13 +1641,13 @@ impl<'a> Spec<'a> {
                 let mut xs = Vec::new();
                 for j in 1..=n {
                     let inner = push(env, vec![Bound::Val(CoreVal::Static(self.tree.int(j)))]);
-                    xs.push(self.value(body, &inner, st)?);
+                    xs.push(self.built_entry(body, &inner, st)?);
                 }
                 return self.make_seq(xs, id);
             } else {
                 return self.sequence_walk(upper, cap, id, |s, i, acc| {
                     let inner = push(env, vec![Bound::Val(i)]);
-                    let x = s.value(body, &inner, st)?;
+                    let x = s.built_entry(body, &inner, st)?;
                     s.extend(true, acc, x, id)
                 });
             }
@@ -1670,10 +1670,16 @@ impl<'a> Spec<'a> {
                 Err(ks) => self.op(self.tree.seq(ks), FaultCause::EvalError, id)?,
             };
             let benv = push_frames(env, frames);
-            let v = self.value(body, &benv, st)?;
+            let v = self.built_entry(body, &benv, st)?;
             keyed.push((key, v));
         }
         self.make_function(keyed, id)
+    }
+
+    /// The entry `body` of a function TLC builds. An entry that may fail in a function TLC may
+    /// leave unbuilt never gets here: the analysis declines it
+    fn built_entry(&mut self, body: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        self.raising(self.raising.entry(), |s| s.value(body, env, st))
     }
 
     /// `[x \in S |-> e]` over a set known only at run time, unrolled over every key the
@@ -1742,7 +1748,7 @@ impl<'a> Spec<'a> {
                 has,
                 |s| {
                     let frames = s.bind_frames(binds, std::slice::from_ref(&key), id)?;
-                    let v = s.value(body, &push_frames(env, frames), st)?;
+                    let v = s.built_entry(body, &push_frames(env, frames), st)?;
                     s.insert(acc, key, v, &sort)
                 },
                 |_| Ok(keep),
@@ -1848,7 +1854,7 @@ fn except_sort(f: &Sort, k: &CoreVal, v: &Sort) -> Option<Sort> {
                 xs.iter()
                     .enumerate()
                     .map(|(i, x)| match at {
-                        Some(j) if j == i => v.clone(),
+                        Some(j) if j == i => replaced(x, v),
                         Some(_) => x.clone(),
                         None => sorts::join(x, v),
                     })
@@ -1864,7 +1870,7 @@ fn except_sort(f: &Sort, k: &CoreVal, v: &Sort) -> Option<Sort> {
                 fs.iter()
                     .map(|(n, x)| {
                         let s = match &name {
-                            Some(m) if m == n => v.clone(),
+                            Some(m) if m == n => replaced(x, v),
                             Some(_) => x.clone(),
                             None => sorts::join(x, v),
                         };
@@ -1885,6 +1891,15 @@ fn except_sort(f: &Sort, k: &CoreVal, v: &Sort) -> Option<Sort> {
         | Sort::Set(_)
         | Sort::Variants(_)
         | Sort::Dynamic => None,
+    }
+}
+
+/// The sort of a part of sort `old` once `new` replaces it: one that covers both where there is
+/// one, so an empty set or sequence put in leaves the function's register form as it was
+fn replaced(old: &Sort, new: &Sort) -> Sort {
+    match sorts::join(old, new) {
+        joined if sorts::has_dynamic(&joined) => new.clone(),
+        joined => joined,
     }
 }
 

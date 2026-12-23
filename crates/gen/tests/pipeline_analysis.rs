@@ -645,14 +645,14 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
 }
 
 #[test]
-fn a_view_gets_its_own_schema_and_fairness_marks_liveness() {
+fn a_view_gets_its_own_schema_and_fairness_alone_marks_no_liveness() {
     let tla = module(
         "Viewed",
         "EXTENDS Naturals\nCONSTANT P\nVARIABLES x, y\nInit == x = 0 /\\ y \\in P\n\
          Next == x' = (x + 1) % 5 /\\ \\E p \\in P : y' = p\nV == <<x % 2, y>>\n\
          Spec == Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)\nLive == <>(x = 0)",
     );
-    // no temporal PROPERTY is active, so a verdict compiles; the fairness alone marks liveness
+    // TLC reads the fairness only to check a temporal PROPERTY, and none is active
     let cfg = "CONSTANT P = {p1, p2}\nSPECIFICATION Spec\nVIEW V\n";
     with_input(&tla, cfg, |input| {
         let (_, plan) = compile(input, &probe());
@@ -673,7 +673,7 @@ fn a_view_gets_its_own_schema_and_fairness_marks_liveness() {
         };
         assert_eq!(parts[0], int(0, 1, 1));
         assert_eq!(key.bit_width, Width::new(2));
-        assert!(plan.has_liveness);
+        assert!(!plan.has_liveness);
         assert!(!plan.has_symmetry && !plan.has_constraints);
     });
 }
@@ -2086,11 +2086,12 @@ fn choose_fails_unless_some_member_surely_satisfies() {
 #[test]
 fn a_set_map_keeps_the_success_beside_its_possible_failure() {
     // the map's one member is 2147483647 only where x = 260, else past TLC's integers: TLC
-    // (525 generated, 262 distinct) reaches z = 1 from x = 260
+    // (525 generated, 262 distinct) reaches z = 1 from x = 260. The remainder keeps the
+    // analysis from reading that value off the guard
     solved(
         "MapFault",
         "EXTENDS Naturals\nVARIABLES x, z\nInit == x \\in 0..260 /\\ z = 0\n\
-         Next == (x = 260 /\\ x' = x /\\ z' = IF {(260 - x) + 2147483647 : i \\in {1}} = \
+         Next == (x % 1000 = 260 /\\ x' = x /\\ z' = IF {(260 - x) + 2147483647 : i \\in {1}} = \
          {2147483647} THEN 1 ELSE 0) \\/ UNCHANGED <<x, z>>",
         PLAIN,
         |input, a, plan| {
@@ -3580,4 +3581,24 @@ Next == LET z == y IN
         assert_eq!(var(&plan, "y").bounds, closed(0, 600));
         assert_eq!(var(&plan, "x").bounds, closed(0, 600));
     });
+}
+
+#[test]
+fn a_sequence_growing_past_every_listed_length_settles() {
+    // the remainder is never below 2, which the analysis cannot tell, so to it q may grow by
+    // one constant for ever. TLC: 514 generated, 257 distinct
+    solved(
+        "Grows",
+        "EXTENDS Integers, Sequences\nVARIABLES x, q\nInit == x \\in 1..257 /\\ q = <<1, 2>>\n\
+         Next == x' = x /\\ q' = IF (Len(q) * x * 501) % 1000 < 2 THEN Append(q, 1) ELSE q",
+        PLAIN,
+        |_, _, plan| {
+            let q = var(plan, "q");
+            assert_eq!(q.sort, Sort::Seq(Box::new(Sort::Int)));
+            let Bounds::SeqLen { elem, .. } = &q.bounds else {
+                panic!("expected a sequence, got {:?}", q.bounds);
+            };
+            assert_eq!(**elem, closed(1, 2));
+        },
+    );
 }
