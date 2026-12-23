@@ -8,10 +8,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use xtask::tlc_cache::{CacheSettings, DIR_VAR, TlcCache};
-use xtask::verify::trace_validate::oracle::Oracle;
+use xtask::verify::trace_validate::oracle::{Failure, Oracle};
 use xtask::verify::trace_validate::report::Witness;
 use xtask::verify::trace_validate::{
-    Expect, Row, RowVerdict, ValidateOpts, report_case, tools_dir, validate_report, validate_traces,
+    Expect, Row, RowVerdict, ValidateOpts, report_case, tools_dir, validate_prefix_report,
+    validate_report, validate_traces,
 };
 
 fn root() -> PathBuf {
@@ -1223,4 +1224,164 @@ fn pins_an_evaluation_error_on_the_clause_that_raises_it() {
         &c.check(&error("Okay")),
         "evaluating a check TLC makes before property Okay (of PROPERTY Combo) is an error in state 2",
     );
+}
+
+#[test]
+fn a_finite_prefix_must_refute_its_property_at_its_last_state() {
+    let c = Counter::with_spec(
+        "Prefix",
+        r"---- MODULE Prefix ----
+EXTENDS Naturals
+CONSTANT Tag
+VARIABLES x, tag
+Init == x = 0 /\ tag = Tag
+Next == x < 3 /\ x' = x + 1 /\ UNCHANGED tag
+Spec == Init /\ [][Next]_<<x, tag>>
+StaysLow == []((x = 0) => [](x < 2))
+Reaches == <>(x = 3)
+====
+",
+        "CONSTANT Tag = mv\nSPECIFICATION Spec\nPROPERTY StaysLow Reaches\nCHECK_DEADLOCK FALSE\n",
+    );
+    let d = c.dir.path();
+    let check = |property: &str, len: usize| {
+        let trace: Vec<_> = (0..len)
+            .map(|k| {
+                let action = if k == 0 { "Initial predicate" } else { "Next" };
+                (action, json!({"x": k.to_string(), "tag": "mv"}))
+            })
+            .collect();
+        let report = json!({
+            "result": "violation",
+            "violation": {"kind": "safety_temporal", "property": property},
+            "trace": steps(&trace),
+        });
+        validate_prefix_report(
+            &oracle(d),
+            &d.join("Prefix.tla"),
+            &d.join("Prefix.cfg"),
+            &report,
+            &d.join("work"),
+        )
+    };
+    assert_eq!(
+        check("StaysLow", 3).unwrap(),
+        "TLC confirms that the prefix of 3 states violates StaysLow"
+    );
+    for (property, len, why) in [
+        (
+            "StaysLow",
+            2,
+            "the prefix of 2 states does not violate StaysLow",
+        ),
+        ("StaysLow", 4, "state 3 already violates StaysLow"),
+        ("Reaches", 3, "TLC needs a cycle after it"),
+        ("Init", 1, "Init is not a PROPERTY of the config"),
+    ] {
+        let Err(Failure::Refuted(detail)) = check(property, len) else {
+            panic!("{property} was accepted on {len} states");
+        };
+        assert!(detail.contains(why), "{detail}");
+    }
+}
+
+#[test]
+fn a_finite_prefix_replays_under_the_models_own_steps_and_view() {
+    let check = |tla: &str, cfg: &str, states: &[&str]| {
+        let c = Counter::with_spec("Steps", tla, cfg);
+        let d = c.dir.path();
+        let trace: Vec<_> = states
+            .iter()
+            .enumerate()
+            .map(|(k, x)| {
+                let action = if k == 0 { "Initial predicate" } else { "Next" };
+                (action, json!({"x": x}))
+            })
+            .collect();
+        let report = json!({
+            "result": "violation",
+            "violation": {"kind": "safety_temporal", "property": "Prop"},
+            "trace": steps(&trace),
+        });
+        validate_prefix_report(
+            &oracle(d),
+            &d.join("Steps.tla"),
+            &d.join("Steps.cfg"),
+            &report,
+            &d.join("work"),
+        )
+    };
+    let refuted = |verdict: Result<String, Failure>, why: &str| {
+        let Err(Failure::Refuted(detail)) = verdict else {
+            panic!("expected a refutation with {why:?}: {verdict:?}");
+        };
+        assert!(detail.contains(why), "{detail}");
+    };
+
+    // the violating step returns to the first state, which TLC has already seen
+    let flip = r"---- MODULE Steps ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Prop == []((x = 1) => [](x = 1))
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
+    assert_eq!(
+        check(flip, cfg, &["0", "1", "0"]).unwrap(),
+        "TLC confirms that the prefix of 3 states violates Prop"
+    );
+    refuted(
+        check(flip, cfg, &["0", "1"]),
+        "TLC violates it only at state 3",
+    );
+    // no step of the model leads to the second state
+    refuted(
+        check(flip, cfg, &["0", "2", "0"]),
+        "the prefix of 3 states does not violate Prop",
+    );
+
+    // the failing successor has the view of the first state, so TLC prints only that one
+    let hidden = r"---- MODULE Steps ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\ x' = 1
+View == 0
+Prop == [][](x = 0)
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nVIEW View\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+    assert_eq!(
+        check(hidden, cfg, &["0"]).unwrap(),
+        "TLC confirms that the prefix of 1 state violates Prop"
+    );
+    refuted(
+        check(hidden, cfg, &["0", "1"]),
+        "state 1 already violates Prop",
+    );
+
+    // the model's constraints still bound the replay
+    let bounded = r"---- MODULE Steps ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Low == x < 2
+Small == x' < 2
+Prop == []((x = 0) => [](x < 2))
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
+    assert_eq!(
+        check(bounded, cfg, &["0", "1", "2"]).unwrap(),
+        "TLC confirms that the prefix of 3 states violates Prop"
+    );
+    for constraint in ["CONSTRAINT Low", "ACTION_CONSTRAINT Small"] {
+        refuted(
+            check(bounded, &format!("{cfg}{constraint}\n"), &["0", "1", "2"]),
+            "the prefix of 3 states does not violate Prop",
+        );
+    }
 }

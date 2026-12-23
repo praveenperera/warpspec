@@ -19,10 +19,19 @@
 //! and violates the property. With deadlock checking on, a state the lasso stutters on
 //! forever must have a successor, or TLC would report a deadlock first.
 //!
+//! A finite prefix said to violate a temporal property replays under the model's own behavior,
+//! constraints, `VIEW` and `SYMMETRY`, pinned to the prefix's states and checked against that
+//! property alone. TLC then judges the values the model builds, which can differ from equal
+//! printed ones (`2..2` and `{2}` under `ToString`). It may take one step past the prefix, since a
+//! successor with the last state's fingerprint can be what fails, and TLC prints no state for it.
+//! TLC exits 12 at the last state only when no continuation can satisfy the property: one that
+//! merely fails when the last state repeats forever is a liveness violation, which exits 13.
+//!
 //! Every state must give exactly the spec's variables, and each model value a trace prints is
 //! bound to a wrapper constant of its own (`_TV_MV_p1 = p1`), so no identifier in a value can
 //! name a constant or definition of the spec
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -33,7 +42,9 @@ use std::time::Duration;
 use regex::Regex;
 
 use super::cfg::{Behavior, TlcCfg};
-use super::report::{Action, Closing, Lasso, SafetyTrace, Search, State, Step, Witness};
+use super::report::{
+    Action, Closing, Lasso, PropertyPrefix, SafetyTrace, Search, State, Step, Witness,
+};
 use super::spec::{Clause, ClauseKind, SpecInfo};
 use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
 use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
@@ -162,6 +173,9 @@ enum TlcError {
     /// A property's initial predicate (TLC names the conjunct)
     InitialProperty(String),
     Temporal(String),
+    /// A temporal property TLC does not name, as when evaluating the printed states again does
+    /// not reproduce the failure
+    TemporalProperties,
     Deadlock,
     /// Anything else, as TLC printed it
     Other(String),
@@ -169,6 +183,7 @@ enum TlcError {
 
 struct TlcRun {
     error: TlcError,
+    exit_code: i32,
     /// The error trace, when TLC printed one
     trace: Vec<TlcState>,
     /// The number of states in the error trace, 1 for an error in an initial state
@@ -179,7 +194,7 @@ struct TlcRun {
 
 static ERROR_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?m)^Error: (?:Invariant (\S+) is violated|Evaluating invariant (\S+) failed|Action property (.+) is violated|Property (\S+) is violated by the initial state|Temporal property (\S+) was violated|Evaluating action property (\S+) failed|(Deadlock reached))",
+        r"(?m)^Error: (?:Invariant (\S+) is violated|Evaluating invariant (\S+) failed|Action property (.+) is violated|Property (\S+) is violated by the initial state|Temporal property (\S+) was violated|Evaluating action property (\S+) failed|(Deadlock reached)|(Temporal properties were violated))",
     )
     .expect("static regex")
 });
@@ -251,6 +266,9 @@ fn classify(out: &str, module: &str) -> TlcError {
         }
         if let Some(n) = get(6) {
             return TlcError::ActionPropertyEval(n);
+        }
+        if get(8).is_some() {
+            return TlcError::TemporalProperties;
         }
         return TlcError::Deadlock;
     }
@@ -329,8 +347,8 @@ impl Oracle {
             |out| out.stdout.contains("TLC2 Version "),
         )
         .map_err(|e| format!("running TLC: {e:#}"))?;
-        let out = match outcome {
-            Outcome::Exited(out) => out.both(),
+        let (out, exit_code) = match outcome {
+            Outcome::Exited(out) => (out.both(), out.exit_code),
             Outcome::Killed { .. } => return Err("TLC was killed during replay".into()),
             Outcome::TimedOut { .. } => {
                 return Err(format!(
@@ -356,6 +374,7 @@ impl Oracle {
         let initial = out.contains("While working on the initial state:");
         Ok(TlcRun {
             error: classify(&out, module),
+            exit_code,
             level: if initial { 1 } else { trace.len() },
             trace,
             distinct: DISTINCT
@@ -751,10 +770,25 @@ fn at_most(tlc_get: &str, upto: usize) -> String {
     if upto == 0 {
         return "FALSE".to_string();
     }
-    let arms: Vec<String> = (1..=upto)
+    format!("(CASE {} [] OTHER -> FALSE)", level_arms(tlc_get, upto))
+}
+
+/// The `CASE` arms that give each level up to `upto` the trace's state there
+fn level_arms(tlc_get: &str, upto: usize) -> String {
+    (1..=upto)
         .map(|k| format!("{tlc_get}(\"level\") = {k} -> {MODULE}_S{k}"))
-        .collect();
-    format!("(CASE {} [] OTHER -> FALSE)", arms.join(" [] "))
+        .collect::<Vec<_>>()
+        .join(" [] ")
+}
+
+/// A constraint that keeps the trace's states up to level `upto` and any state one level after
+/// it, so TLC expands the last state and no further
+fn pinned_and_after(tlc_get: &str, upto: usize) -> String {
+    format!(
+        "(CASE {} [] {tlc_get}(\"level\") = {} -> TRUE [] OTHER -> FALSE)",
+        level_arms(tlc_get, upto),
+        upto + 1
+    )
 }
 
 /// A constraint that keeps the trace's states up to level `upto`; TLC rejects a constraint
@@ -787,6 +821,20 @@ fn same_state(a: &State, b: &State) -> bool {
             .get(var)
             .is_some_and(|y| canon_tla(x) == canon_tla(y))
     })
+}
+
+/// Whether TLC's error trace is exactly the states of `steps`
+fn same_trace(trace: &[TlcState], steps: &[Step]) -> bool {
+    trace.len() == steps.len()
+        && trace.iter().zip(steps).all(|(tlc, step)| {
+            let given = step.state.vars();
+            tlc.vars.len() == given.len()
+                && given.iter().all(|(var, value)| {
+                    tlc.vars
+                        .get(var)
+                        .is_some_and(|v| canon_tla(v) == canon_tla(value))
+                })
+        })
 }
 
 /// The wrapper module's header: the root module copied under the wrapper's name, then the
@@ -1338,6 +1386,9 @@ fn diagnose_safety(
         TlcError::InitialProperty(p) | TlcError::Temporal(p) => {
             format!("TLC reports property {p}{at}")
         }
+        TlcError::TemporalProperties => {
+            format!("TLC reports a temporal property it does not name{at}")
+        }
         TlcError::Other(text) => format!("TLC: {}{at}", short(text, 300)),
     }
 }
@@ -1613,6 +1664,9 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             )),
             _ => refuted(format!("TLC reports temporal property {name}{at}")),
         },
+        TlcError::TemporalProperties => refuted(format!(
+            "TLC reports a temporal property it does not name{at}"
+        )),
         TlcError::Invariant(name) | TlcError::InvariantEval(name) => {
             let state = if run.level == 1 {
                 1
@@ -1648,6 +1702,92 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             refuted(format!("evaluating {what} on {} is an error{at}", step()))
         }
         TlcError::Other(text) => refuted(format!("TLC: {}{at}", short(text, 300))),
+    }
+}
+
+/// Validates that `prefix` is a path of the model whose last state shows that the model violates
+/// its property, whatever follows; `work` holds the run's files
+pub fn validate_prefix(
+    oracle: &Oracle,
+    model: &Model,
+    prefix: &PropertyPrefix,
+    work: &Path,
+) -> Verdict {
+    let PropertyPrefix { property, steps } = prefix;
+    if !model.cfg.properties.contains(property) {
+        return refuted(format!("{property} is not a PROPERTY of the config"));
+    }
+    let info = spec_info(oracle, model, work).map_err(Failure::Unavailable)?;
+    check_variables(steps.iter(), &info.variables)?;
+    let mut values = Values::default();
+    let states: Vec<Rendered> = steps
+        .iter()
+        .map(|s| render(&s.state, &mut values))
+        .collect();
+    let mut module = header(&info, &values);
+    for (k, state) in states.iter().enumerate() {
+        let _ = writeln!(
+            module,
+            "{MODULE}_S{} == {}",
+            k + 1,
+            state_pred(state, false)
+        );
+    }
+    let _ = writeln!(
+        module,
+        "{MODULE}_Pinned == {}\n====",
+        pinned_and_after(info.tlc_get, states.len())
+    );
+    // the property is checked by itself, since TLC names each one beside it that fails when the
+    // last state repeats forever
+    let mut cfg = cfg_header(model, &values, false);
+    let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned");
+    for (section, names) in [
+        ("CONSTRAINT", model.cfg.constraints.as_slice()),
+        ("ACTION_CONSTRAINT", model.cfg.action_constraints.as_slice()),
+        ("VIEW", model.cfg.view.as_slice()),
+        ("SYMMETRY", model.cfg.symmetry.as_slice()),
+    ] {
+        if !names.is_empty() {
+            let _ = writeln!(cfg, "{section} {}", names.join(" "));
+        }
+    }
+    let _ = writeln!(cfg, "PROPERTY {property}\nCHECK_DEADLOCK FALSE");
+    let run = oracle.run(model, &work.join("prefix"), &module, &cfg)?;
+    let at = location(&run);
+    let len = plural(steps.len(), "state", "states");
+    match (&run.error, run.exit_code) {
+        (TlcError::Temporal(_) | TlcError::TemporalProperties | TlcError::Invariant(_), 12) => {
+            match run.level.cmp(&steps.len()) {
+                Ordering::Less => refuted(format!(
+                    "state {} already violates {property}, before the end of the prefix of {len}{at}",
+                    run.level
+                )),
+                Ordering::Greater => refuted(format!(
+                    "the prefix of {len} does not violate {property}: TLC violates it only at state {}{at}",
+                    run.level
+                )),
+                Ordering::Equal if same_trace(&run.trace, steps) => Ok(format!(
+                    "TLC confirms that the prefix of {len} violates {property}"
+                )),
+                Ordering::Equal => refuted(format!(
+                    "TLC's counterexample for {property} does not match the reported prefix{at}"
+                )),
+            }
+        }
+        (TlcError::Temporal(_) | TlcError::TemporalProperties, _) => refuted(format!(
+            "the prefix of {len} does not violate {property}: TLC needs a cycle after it{at}"
+        )),
+        (TlcError::None, _) => refuted(format!(
+            "the prefix of {len} does not violate {property}{at}"
+        )),
+        (TlcError::Other(text), _) => refuted(format!(
+            "TLC finds no violation of {property} by itself: {}{at}",
+            short(text, 300)
+        )),
+        (err, code) => refuted(format!(
+            "TLC reports {err:?} (exit {code}) for {property}, not a violation by the prefix{at}"
+        )),
     }
 }
 
@@ -1743,6 +1883,10 @@ mod tests {
         assert_eq!(
             classify("Error: Temporal property _TV_Neg was violated.\n", ""),
             TlcError::Temporal("_TV_Neg".into())
+        );
+        assert_eq!(
+            classify("Error: Temporal properties were violated.\n", ""),
+            TlcError::TemporalProperties
         );
         assert_eq!(
             classify("Error: Deadlock reached.\n", ""),

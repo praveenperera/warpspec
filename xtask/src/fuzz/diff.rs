@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
@@ -48,7 +48,10 @@ use serde_json::json;
 
 use super::adapter::WarpspecBin;
 use super::minimize::{self, Shrink, TextCase};
-use super::oracle::{CpuBackend, Outcome, Run, Tlc, TlcMode, Unanswered, Walk, Warpspec, WsMode};
+use super::oracle::{
+    CpuBackend, CreatedModels, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered, Walk, Warpspec,
+    WsMode,
+};
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
 use crate::util;
@@ -509,7 +512,7 @@ impl<'a> Session<'a> {
                 && found.get(name) == Some(&depth)
                 && ws.trace == Some(depth)
                 && ws.replay_failure.is_none()
-                && (ws.trace_check == Some(super::oracle::TraceCheck::Safety)
+                && (ws.trace_check == Some(TraceCheck::Safety)
                     || cont.continued_traces.get(name).is_some_and(|trace| {
                         trace.trace_len() as u64 == depth
                             && trace.trace_difference(&ws.evidence).is_none()
@@ -537,11 +540,8 @@ impl Drop for Session<'_> {
     fn drop(&mut self) {
         // a run reports its model directory only when it created it, so a model the
         // --cache-dir held before the session stays
-        for r in self.ws.values() {
-            if let Some(dir) = &r.model_dir {
-                let _ = fs::remove_dir_all(dir);
-            }
-        }
+        let created = self.ws.values().filter_map(|r| r.model_dir.clone());
+        self.oracles.warpspec.created.release(created);
     }
 }
 
@@ -764,7 +764,20 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         }
         if rules.invariant {
             match (&reference.outcome, &ws.outcome) {
-                (Outcome::Invariant(a), Outcome::Invariant(b)) if a != b => {
+                // TLC's list only bounds the answer; the replay shows which property failed
+                (Outcome::Invariant(_), Outcome::Invariant(b))
+                | (Outcome::Temporal(_), Outcome::Temporal(b))
+                    if !reference.one_of.is_empty() =>
+                {
+                    if !reference.one_of.contains(b) {
+                        out.push(mismatch(
+                            Field::Invariant,
+                            format!("one of {}", reference.one_of.join(", ")),
+                            b.clone(),
+                        ));
+                    }
+                }
+                (Outcome::Invariant(a), Outcome::Invariant(b)) if !a.is_empty() && a != b => {
                     out.push(mismatch(Field::Invariant, a.clone(), b.clone()));
                 }
                 (Outcome::Temporal(a), Outcome::Temporal(b))
@@ -838,6 +851,16 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     // keep disagreements about startup errors, but two rejections exercised no search
     if matches!(reference.outcome, Outcome::Rejected(_)) {
         return unanswered(Unanswered::Tlc, reference);
+    }
+    // no replay has shown which of the properties TLC lists the native trace violates
+    if !reference.one_of.is_empty() && matches!(ws.trace_check, None | Some(TraceCheck::Prefix)) {
+        return CheckResult::Unanswered {
+            why: Unanswered::Tlc,
+            detail: format!(
+                "TLC lists {} together, and no replay shows which failed",
+                reference.one_of.join(", ")
+            ),
+        };
     }
     for run in [reference, ws] {
         if let Some(Failure::Unavailable(detail)) = &run.replay_failure {
@@ -1023,6 +1046,7 @@ pub fn oracles(
     let root = util::absolute(root)?;
     let (jar, community) = super::setup::differential_jars(&root, tla2tools)?;
     fs::create_dir_all(&cache_dir)?;
+    let cache_dir = util::absolute(&cache_dir)?;
     let timeout = Duration::from_secs(timeout);
     Ok(Oracles {
         tlc: Tlc {
@@ -1039,7 +1063,8 @@ pub fn oracles(
         },
         warpspec: Warpspec {
             bin,
-            cache_dir: util::absolute(&cache_dir)?,
+            created: Arc::new(CreatedModels::new(&cache_dir)),
+            cache_dir,
             timeout,
         },
     })
@@ -2541,6 +2566,52 @@ mod tests {
             compare(Check::Bfs, &bfs, &lasso_short, &lasso_long),
             CheckResult::Agree
         );
+        // TLC names every property it checked together: ours has to be one of them
+        let several = crate::fuzz::oracle::parse_tlc(
+            "Error: Temporal properties Folded and Other were violated.\n\n\
+             Error: The following behavior constitutes a counter-example:\n\n\
+             State 1: <Initial predicate>\nx = 0\n\n",
+            Some(12),
+            TlcMode::Bfs,
+        );
+        let named = |name: &str| Run {
+            outcome: Outcome::Invariant(name.into()),
+            one_of: vec![],
+            trace_check: Some(TraceCheck::TemporalPrefix),
+            ..several.clone()
+        };
+        assert_eq!(
+            compare(Check::Bfs, &bfs, &several, &named("Folded")),
+            CheckResult::Agree
+        );
+        // a listed name is no evidence without a replay, and a replay that refutes it wins
+        let unproved = Run {
+            trace_check: None,
+            ..named("Folded")
+        };
+        assert!(matches!(
+            compare(Check::Bfs, &bfs, &several, &unproved),
+            CheckResult::Unanswered {
+                why: Unanswered::Tlc,
+                ..
+            }
+        ));
+        let refuted = Run {
+            replay_failure: Some(Failure::Refuted("TLC needs a cycle".into())),
+            ..named("Other")
+        };
+        let CheckResult::Mismatch { mismatches } = compare(Check::Bfs, &bfs, &several, &refuted)
+        else {
+            panic!("expected a refuted prefix to mismatch");
+        };
+        assert_eq!(mismatches[0].field, Field::Trace);
+        let CheckResult::Mismatch { mismatches } =
+            compare(Check::Bfs, &bfs, &several, &named("Inv"))
+        else {
+            panic!("expected a property TLC did not name to mismatch");
+        };
+        assert_eq!(mismatches[0].field, Field::Invariant);
+        assert_eq!(mismatches[0].reference, "one of Folded, Other");
         // a violation one side lists is still a mismatch
         let listed = Run {
             violations: Some(BTreeMap::from([("Inv".to_string(), 1)])),
