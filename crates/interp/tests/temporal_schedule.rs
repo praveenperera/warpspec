@@ -50,6 +50,11 @@ V == x
 Collapsed == IF x < 2 THEN 0 ELSE x
 Spec == Init /\ [][Next]_x /\ WF_x(Next)
 Reached == <>(x = 2)
+Step == <><<x' = x + 1>>_x
+Folded == IF FALSE THEN <>FALSE ELSE FALSE
+Sure == IF TRUE THEN TRUE ELSE <>FALSE
+FalseSpec == Init /\ [][Next]_x /\ Folded
+StepSpec == Init /\ [][Next]_x /\ Step
 BadLater == <>(x = 2 /\ 1 \div (x - 1) = 1)
 ====
 "
@@ -396,6 +401,123 @@ fn a_property_that_folds_to_false_decides_the_check_for_the_others() {
             "{config}"
         );
         assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)], "{config}");
+    }
+}
+
+/// TLC looks for an action it takes nowhere only in what is left once its whole liveness
+/// formula is folded, so a PROPERTY that folds to FALSE hides one in another PROPERTY
+/// whichever comes first in the cfg, and the check goes on
+#[test]
+fn an_action_form_beside_a_property_that_folds_to_false_is_no_error() {
+    let step = "<><<x' = x + 1>>_x";
+    let folded = "IF FALSE THEN <>FALSE ELSE FALSE";
+    let cases = [
+        // the cfg lists its PROPERTYs before Prop
+        (folded, "PROPERTY Step", "Prop"),
+        (step, "PROPERTY Folded", "Folded"),
+        (folded, "PROPERTY Step Sure", "Prop"),
+        (step, "PROPERTY Reached Folded", "Folded"),
+        (
+            r"<><<x' = x + 1>>_x /\ (IF FALSE THEN <>FALSE ELSE FALSE)",
+            "",
+            "Prop",
+        ),
+    ];
+    // generated, distinct and queued states as TLC counts them where it stops
+    let nexts = [
+        ("x' = x + 1", (2, 2, 1)),
+        (r"x < 2 /\ x' = <<1>>[x + 1]", (2, 2, 1)),
+        ("UNCHANGED x", (2, 1, 0)),
+    ];
+    for (formula, properties, violated) in cases {
+        let config = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{properties}");
+        for (next, counts) in nexts {
+            let at = format!("{formula} with {properties} and Next == {next}");
+            let r = Model::configured(formula, "x = 0", next, &config)
+                .run(12)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert_eq!(
+                r.verdict,
+                Verdict::PropertyViolated {
+                    kind: PropertyKind::SafetyTemporal,
+                    property: violated.into()
+                },
+                "{at}"
+            );
+            assert_eq!(
+                (r.stats.generated, r.stats.distinct, r.stats.queue),
+                counts,
+                "{at}"
+            );
+            assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)], "{at}");
+        }
+    }
+
+    // `Spec` assumes WF_x(Next), which needs a cycle
+    let r = Model::configured(
+        folded,
+        "x = 0",
+        r"x < 2 /\ x' = x + 1",
+        "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Step",
+    )
+    .run(13)
+    .unwrap();
+    assert!(
+        matches!(&r.verdict, Verdict::LivenessViolated { property, .. } if property == "Prop"),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (3, 3));
+}
+
+/// An action TLC takes nowhere stays an error (exit 255, before any state) where folding keeps
+/// it: a PROPERTY that folds to TRUE drops only itself, and one that folds to FALSE leaves the
+/// SPECIFICATION's conjuncts
+#[test]
+fn an_action_form_that_folding_keeps_is_an_error() {
+    let step = "<><<x' = x + 1>>_x";
+    let folded = "IF FALSE THEN <>FALSE ELSE FALSE";
+    let sure = "IF TRUE THEN TRUE ELSE <>FALSE";
+    let init_next = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+    let step_spec = "SPECIFICATION StepSpec\nCHECK_DEADLOCK FALSE";
+    let cases = [
+        (step, format!("{init_next}\n"), "Prop"),
+        (step, format!("{init_next}\nPROPERTY Sure"), "Prop"),
+        (step, format!("{init_next}\nPROPERTY Reached"), "Prop"),
+        (sure, format!("{init_next}\nPROPERTY Step"), "Step"),
+        (folded, step_spec.to_string(), "SPECIFICATION"),
+        ("<>(x = 2)", step_spec.to_string(), "SPECIFICATION"),
+    ];
+    for (formula, config, property) in cases {
+        let at = format!("{formula} with {config}");
+        let r = Model::configured(formula, "x = 0", r"x < 2 /\ x' = x + 1", &config)
+            .run(255)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert_eq!(
+            r.verdict,
+            Verdict::TemporalError {
+                property: property.into(),
+                failure: TableauError::ActionForm
+            },
+            "{at}"
+        );
+        assert_eq!((r.stats.generated, r.stats.distinct), (0, 0), "{at}");
+        assert!(r.trace.is_none(), "{at}");
+    }
+
+    // a SPECIFICATION conjunct that folds to FALSE, or only PROPERTYs that fold to TRUE, leave
+    // nothing to check, which TLC calls a tautology (exit 77) and not a wrong form
+    for (formula, spec) in [
+        (step, "FalseSpec"),
+        (folded, "FalseSpec"),
+        (sure, "StepSpec"),
+    ] {
+        let config = format!("SPECIFICATION {spec}\nCHECK_DEADLOCK FALSE");
+        let r = Model::configured(formula, "x = 0", r"x < 2 /\ x' = x + 1", &config).run(1);
+        assert!(
+            matches!(&r, Err(Stop::Unsupported(why)) if why.contains("tautology")),
+            "{formula} with {spec}: {r:?}"
+        );
     }
 }
 

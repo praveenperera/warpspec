@@ -14,8 +14,8 @@ use warpspec_sema::level::LevelSemantics;
 use warpspec_sema::liveness::{self, Property, PropertyScope, Setup};
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{
-    self, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape, TableauError, TemporalCheck,
-    Translator,
+    self, AssembleError, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape, TableauError,
+    TemporalCheck, Translator,
 };
 use warpspec_value::ArithmeticFault;
 
@@ -1167,16 +1167,6 @@ impl<'m, 'p> Build<'m, 'p> {
                 }
             }
         }
-        if assume.iter().any(Tf::has_illegal_step) {
-            return Err(PlanError::Fault(refuse(
-                "SPECIFICATION: temporal formulas containing actions must be of forms <>[]A or []<>A",
-            )));
-        }
-        for (name, f) in &self.temporal {
-            if f.neg().has_illegal_step() {
-                return Err(self.host.tableau_error(name, TableauError::ActionForm));
-            }
-        }
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
         // deadline as evaluation does, which the check reads as its limit
         let budget = m.budget();
@@ -1193,7 +1183,12 @@ impl<'m, 'p> Build<'m, 'p> {
             },
             &mut tick,
         )
-        .map_err(|e| PlanError::Fault(refuse(e)))?;
+        .map_err(|e| match e {
+            AssembleError::ActionForm(name) => {
+                self.host.tableau_error(&name, TableauError::ActionForm)
+            }
+            AssembleError::Refused(why) => PlanError::Fault(refuse(why)),
+        })?;
         // only a proven FALSE negation gives zero solutions here. A tableau with
         // no nodes, such as <>TRUE's, is still a different case
         if plan.tautology {
