@@ -6279,7 +6279,11 @@ fn walks_sorted(v: &Value) -> bool {
     match v {
         Value::Set(_) => true,
         Value::Lazy(l) => match &**l {
-            Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Unreduced(_, Walk::Sorted, _) => true,
+            Lazy::Interval(..)
+            | Lazy::Subset(_)
+            | Lazy::Unreduced(_, Walk::Sorted, _)
+            // written out of order, and still normalized before it is walked
+            | Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => true,
             Lazy::Cup(..) | Lazy::Union(_) => l.union_listing().is_some_and(Listed::known),
             Lazy::Held(_, held) => walks_sorted(held),
             _ => false,

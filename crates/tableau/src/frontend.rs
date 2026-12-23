@@ -28,6 +28,9 @@ use crate::gba::{R, Tableau, tableau_with};
 use crate::tf::Tf;
 use crate::tlc_schedule::{Fair, Schedule, build_solutions};
 
+/// The name errors give the SPECIFICATION's own temporal conjuncts, in place of a PROPERTY's
+pub const SPECIFICATION: &str = "SPECIFICATION";
+
 /// Why TLC fails to build the liveness tableau of a temporal formula, each with TLC's own
 /// message (`Liveness.astToLive`), which the CLI reads back to give TLC's message code
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -886,7 +889,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         assume: &mut Vec<Tf>,
         depth: u32,
     ) -> Result<(), H::Error> {
-        const SPEC: &str = "SPECIFICATION";
+        const SPEC: &str = SPECIFICATION;
         if depth > MAX_UNFOLD_DEPTH {
             return Err(self.too_deep(SPEC));
         }
@@ -973,7 +976,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         env: &H::Env,
         assume: &mut Vec<Tf>,
     ) -> Result<(), H::Error> {
-        let f = self.formula("SPECIFICATION", e, env)?;
+        let f = self.formula(SPECIFICATION, e, env)?;
         assume.push(f);
         Ok(())
     }
@@ -996,6 +999,22 @@ pub struct TemporalCheck {
     pub source_atoms: Vec<usize>,
     /// Its step atoms (`checkAction`), ascending
     pub step_atoms: Vec<usize>,
+}
+
+/// Why [`assemble`] builds no plan
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssembleError {
+    /// The PROPERTY, or [`SPECIFICATION`] for an assumption, that keeps an action where TLC
+    /// takes none (`TableauError::ActionForm`)
+    ActionForm(String),
+    /// The caller's limit, or a formula past the tableau's size
+    Refused(String),
+}
+
+impl From<String> for AssembleError {
+    fn from(why: String) -> Self {
+        Self::Refused(why)
+    }
 }
 
 /// What [`assemble`] builds checks from: the translated formulas over the translation's atom
@@ -1049,23 +1068,50 @@ pub struct PropertyPlan {
 /// Builds the checks of `input`'s temporal conjuncts: each disjunct of a conjunct's negation,
 /// with the SPECIFICATION's assumptions, becomes a check with its tableau, except one that
 /// reads no atom and whose tableau has no node, which no behavior can satisfy, without a
-/// fairness constraint whose atoms TLC would read for it. `tick` is called through each
-/// tableau's expansion and TLC's evaluation schedule ([`build_solutions`]), which a caller
-/// with a deadline stops through its error
+/// fairness constraint whose atoms TLC would read for it. A conjunct that folds to FALSE is
+/// violated by every behavior the assumptions allow, so it is the only one checked. `tick` is
+/// called through each tableau's expansion and TLC's evaluation schedule ([`build_solutions`]),
+/// which a caller with a deadline stops through its error.
+///
+/// TLC folds its whole liveness formula before it looks at any part's form
+/// (`Liveness.processLiveness`), so an action it takes nowhere is an error only in a part the
+/// folding keeps: not in a tautology, nor in a conjunct beside one that folds to FALSE
 pub fn assemble<X, E>(
     input: &PlanInput<'_, X, E>,
     tick: &mut dyn FnMut() -> R<()>,
-) -> R<PropertyPlan> {
+) -> Result<PropertyPlan, AssembleError> {
     let mut checks_tf: Vec<(String, Tf)> = Vec::new();
-    let mut tautology = !input.temporal.is_empty();
-    for (name, f) in input.temporal {
-        // TLC refuses the PROPERTYs as a tautology where its whole liveness formula, the
-        // assumptions with the negations, folds to FALSE
+    // the assumptions with the negations fold to FALSE where either of them does
+    let tautology = !input.temporal.is_empty()
+        && (Tf::and(input.assume.to_vec()) == Tf::Bool(false)
+            || input
+                .temporal
+                .iter()
+                .all(|(_, f)| f.neg() == Tf::Bool(false)));
+    // TLC checks the negation of all the PROPERTIES at once (`Liveness.parseLiveness`), so one
+    // that folds to FALSE makes that TRUE whatever the others say, and TLC reads none of them
+    let decided = input
+        .temporal
+        .iter()
+        .find(|(_, f)| f.neg() == Tf::Bool(true));
+    let temporal = decided.map_or(input.temporal, std::slice::from_ref);
+    if !tautology {
+        let assumed = input.assume.iter().any(Tf::has_illegal_step);
+        let refused = assumed.then_some(SPECIFICATION).or_else(|| {
+            temporal
+                .iter()
+                .find(|(_, f)| f.neg().has_illegal_step())
+                .map(|(name, _)| name.as_str())
+        });
+        if let Some(name) = refused {
+            return Err(AssembleError::ActionForm(name.to_string()));
+        }
+    }
+    for (name, f) in temporal {
         for d in f.neg().disjuncts() {
             let mut all = input.assume.to_vec();
             all.push(d);
             let conj = Tf::and(all);
-            tautology &= conj == Tf::Bool(false);
             if input.fair.is_empty() {
                 let (mut ds, mut dp) = (BTreeSet::new(), BTreeSet::new());
                 conj.atoms(&mut ds, &mut dp);
@@ -1226,6 +1272,95 @@ mod tests {
             ]
         );
         assert_eq!(solution.state, [1]);
+    }
+
+    #[test]
+    fn a_conjunct_that_folds_to_false_is_the_only_one_checked() {
+        let mut atoms = Atoms::<(), ()>::default();
+        for _ in 0..2 {
+            atoms.state_atom(AtomKind::Pred(()), &(), String::new());
+        }
+        let temporal = [
+            ("Q".into(), Tf::eventually(Tf::State(0, true))),
+            ("P".into(), Tf::Bool(false)),
+            ("R".into(), Tf::eventually(Tf::State(1, true))),
+        ];
+        let plan = |temporal: &[(String, Tf)]| {
+            assemble(
+                &PlanInput {
+                    state_atoms: 2,
+                    step_atoms: &atoms.step,
+                    temporal,
+                    assume: &[],
+                    fair: &[],
+                    leading_state: &[],
+                    extra_step: &[],
+                },
+                &mut || Ok(()),
+            )
+            .unwrap()
+        };
+        let checked = |p: &PropertyPlan| -> Vec<String> {
+            p.checks.iter().map(|c| c.property.clone()).collect()
+        };
+
+        let decided = plan(&temporal);
+        assert_eq!(checked(&decided), ["P"]);
+        assert_eq!(decided.state_order, [0; 0]);
+        assert!(!decided.tautology);
+
+        let both = plan(&[temporal[0].clone(), temporal[2].clone()]);
+        assert_eq!(checked(&both), ["Q", "R"]);
+        assert_eq!(both.state_order, [0, 1]);
+    }
+
+    #[test]
+    fn an_action_form_is_refused_only_where_folding_keeps_it() {
+        let mut atoms = Atoms::<(), ()>::default();
+        atoms.step_atom(AtomKind::Square { act: (), sub: () }, &(), String::new());
+        let step = Tf::eventually(Tf::Step(0, true));
+        let plan = |temporal: &[Tf], assume: &[Tf]| {
+            let temporal: Vec<(String, Tf)> = temporal
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (format!("P{i}"), f.clone()))
+                .collect();
+            assemble(
+                &PlanInput {
+                    state_atoms: 0,
+                    step_atoms: &atoms.step,
+                    temporal: &temporal,
+                    assume,
+                    fair: &[],
+                    leading_state: &[],
+                    extra_step: &[],
+                },
+                &mut || Ok(()),
+            )
+            .map(|p| {
+                let checked: Vec<String> = p.checks.into_iter().map(|c| c.property).collect();
+                (checked, p.tautology)
+            })
+        };
+        let refused = |name: &str| Err(AssembleError::ActionForm(name.to_string()));
+        let (yes, no) = (Tf::Bool(true), Tf::Bool(false));
+        let one = |name: &str| Ok((vec![name.to_string()], false));
+
+        assert_eq!(plan(&[step.clone(), no.clone()], &[]), one("P1"));
+        assert_eq!(plan(&[no.clone(), step.clone()], &[]), one("P0"));
+        assert_eq!(plan(&[yes.clone(), step.clone()], &[]), refused("P1"));
+        assert_eq!(plan(std::slice::from_ref(&step), &[]), refused("P0"));
+        // an assumption stays beside a PROPERTY that folds to FALSE
+        let assumed = std::slice::from_ref(&step);
+        assert_eq!(
+            plan(std::slice::from_ref(&no), assumed),
+            refused(SPECIFICATION)
+        );
+        // nothing is left of a tautology to refuse
+        let nothing = Ok((vec![], true));
+        assert_eq!(plan(std::slice::from_ref(&yes), assumed), nothing);
+        assert_eq!(plan(assumed, std::slice::from_ref(&no)), nothing);
+        assert_eq!(plan(assumed, &[step.clone(), no]), nothing);
     }
 
     #[derive(Clone, Debug)]

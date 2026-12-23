@@ -137,6 +137,20 @@ fn is_scalar(v: &Value) -> bool {
     )
 }
 
+/// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records
+/// and sets it builds, but a function it builds never keeps one
+fn holds_no_source(v: &Value) -> bool {
+    match v {
+        Value::Fun(kv, _) => kv
+            .iter()
+            .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
+        Value::Set(_) | Value::Seq(..) | Value::Rec(..) | Value::Lazy(_) | Value::LazyFun(_) => {
+            false
+        }
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+    }
+}
+
 /// Whether TLC can print the value without normalizing a set or materializing a lazy value
 fn formats_without_source(v: &Value) -> bool {
     match v {
@@ -270,6 +284,18 @@ impl Machine<'_> {
             && let Ok(raised) = CheckError::raised(fault.clone())
         {
             self.freeze(raised, None);
+        }
+        fault
+    }
+
+    /// `fault`, raised comparing the permuted images of state `built` under SYMMETRY. TLC
+    /// raises it through the innermost value holding a source, which a part a permutation
+    /// leaves as it is keeps, so an error is raised where it is only where no part of the
+    /// state can hold one
+    pub(crate) fn orbit_fault(&self, fault: Fault, built: &[Value]) -> Fault {
+        if self.calls.pass.get() == Some(DiagnosticPass::Init) && built.iter().all(holds_no_source)
+        {
+            self.raised_here(&fault);
         }
         fault
     }

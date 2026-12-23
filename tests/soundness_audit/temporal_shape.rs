@@ -1907,6 +1907,156 @@ fn fairness_does_not_renumber_property_errors() {
     }
 }
 
+/// TLC folds each of these PROPERTYs to FALSE and finds the violation as it expands the first
+/// state: exit 12 with the trace `[0]`, before `Next` fails on the state after it and before
+/// the liveness check of the finished graph, which a `[]<>` or `<>[]` part waits for (exit 13).
+/// A compiled backend may decline, without an answer
+#[test]
+fn a_property_that_folds_to_false_is_decided_on_the_first_expansion() {
+    let folded = [
+        "IF FALSE THEN <>FALSE ELSE FALSE",
+        "IF FALSE THEN [](x < 1) ELSE FALSE",
+        "IF FALSE THEN <>(x = 1) ELSE 1 = 2",
+        "IF TRUE THEN FALSE ELSE <>(x = 1)",
+        r"L :: ([](x >= 0) /\ FALSE)",
+        r"L :: (1 = 2 /\ [](x < 9))",
+        "IF FALSE THEN <>FALSE ELSE x = 1",
+        "IF x = 1 THEN <>(x = 1) ELSE FALSE",
+        "L :: ([]([]FALSE))",
+    ];
+    let step = r"x < 2 /\ x' = x + 1";
+    let failing = r"x < 2 /\ x' = <<1>>[x + 1]";
+    let mut cases = Vec::new();
+    for prop in folded {
+        cases.push((prop, step, 12, (2, 2)));
+        cases.push((prop, failing, 12, (2, 2)));
+        cases.push((prop, "UNCHANGED x", 12, (2, 1)));
+    }
+    cases.push(("[]<>FALSE", step, 13, (3, 3)));
+    cases.push((r"[](x = 0) \/ <>[]FALSE", step, 13, (3, 3)));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (prop, next, exit, totals) in cases {
+        let tla = format!(
+            "---- MODULE Folded ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == {next}\nSpec == Init /\\ [][Next]_x\nProp == {prop}\n====\n"
+        );
+        let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        let (spec, conf) = write_spec(dir.path(), "Folded", &tla, cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
+            let at = format!("{prop} with Next == {next} on {backend}: {v}");
+            if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["violation"].is_null() && v["trace"].is_null(), "{at}");
+                continue;
+            }
+            assert_eq!(code, Some(exit), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["violation"]["property"], "Prop", "{at}");
+            let stats = if v["stopped_bfs"].is_object() {
+                &v["stopped_bfs"]
+            } else {
+                &v["stats"]
+            };
+            assert_eq!(
+                (stats["generated"].as_u64(), stats["distinct"].as_u64()),
+                (Some(totals.0), Some(totals.1)),
+                "{at}"
+            );
+            if exit == 12 {
+                assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}");
+                assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}");
+                assert!(v["lasso_trace"].is_null(), "{at}");
+            } else {
+                assert!(v["lasso_trace"].is_object(), "{at}");
+            }
+        }
+    }
+}
+
+/// TLC folds the PROPERTYs and the SPECIFICATION together before it looks for an action it takes
+/// nowhere (`<><<A>>_v` outside `[]`): beside a PROPERTY that folds to FALSE there is no error, in
+/// either order, and one the folding keeps stops the check before any state (exit 255). A
+/// simulation walks on where the folding leaves nothing to check. A compiled backend may
+/// decline, without an answer
+#[test]
+fn an_action_form_is_an_error_only_where_folding_keeps_it() {
+    let tla = r"---- MODULE Adjacent ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Folded == IF FALSE THEN <>FALSE ELSE FALSE
+Other == <><<x' = x + 1>>_x
+Taut == IF TRUE THEN TRUE ELSE <>FALSE
+Plain == Init /\ [][Next]_x
+FalseSpec == Plain /\ Folded
+====
+";
+    // the SPECIFICATION, the PROPERTYs, and TLC's exit code for the search and a simulation
+    let cases = [
+        ("Plain", "Other Folded", 12, 13),
+        ("Plain", "Folded Other", 12, 13),
+        ("Plain", "Folded", 12, 13),
+        ("Plain", "Other", 255, 255),
+        ("Plain", "Other Taut", 255, 255),
+        ("Plain", "Taut Other", 255, 255),
+        // TLC's exit 77 for a tautology, which the interpreter refuses
+        ("FalseSpec", "Other", 1, 0),
+        ("FalseSpec", "Other Folded", 1, 0),
+    ];
+    let simulation = [
+        "--simulate",
+        "--num-traces",
+        "5",
+        "--depth",
+        "5",
+        "--seed",
+        "23",
+    ]
+    .map(String::from);
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (behavior, props, search, walk) in cases {
+        let cfg = format!("SPECIFICATION {behavior}\nPROPERTY {props}\nCHECK_DEADLOCK FALSE\n");
+        let (spec, conf) = write_spec(dir.path(), "Adjacent", tla, &cfg);
+        for (exit, extra) in [(search, &[][..]), (walk, &simulation[..])] {
+            for backend in BACKENDS.into_iter().chain(["interp"]) {
+                let (code, v) = crate::support::check(&spec, &conf, backend, extra);
+                let at = format!("{behavior} with {props} on {backend} {extra:?}: {v}");
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                    assert!(v["violation"].is_null() && v["trace"].is_null(), "{at}");
+                    continue;
+                }
+                assert_eq!(code, Some(exit), "{at}");
+                match exit {
+                    12 => {
+                        assert_eq!(v["violation"]["property"], "Folded", "{at}");
+                        assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}");
+                        assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}");
+                        let stats = if v["stopped_bfs"].is_object() {
+                            &v["stopped_bfs"]
+                        } else {
+                            &v["stats"]
+                        };
+                        assert_eq!(stats["generated"], 2, "{at}");
+                        assert_eq!(stats["distinct"], 2, "{at}");
+                    }
+                    13 => assert_eq!(v["violation"]["property"], "Folded", "{at}"),
+                    255 => {
+                        assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+                        assert!(v["trace"].is_null() && v["lasso_trace"].is_null(), "{at}");
+                    }
+                    1 => assert_eq!(v["error"]["reason"], "unsupported", "{at}"),
+                    _ => assert!(v["violation"].is_null() && v["error"].is_null(), "{at}"),
+                }
+            }
+        }
+    }
+}
+
 pub(super) enum Expected {
     Pass,
     InitialInvariant,

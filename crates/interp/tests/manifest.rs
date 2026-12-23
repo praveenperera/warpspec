@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use warpspec_interp::{Limits, Options, PropertyKind, Stop, Verdict, check};
+use warpspec_interp::{IntegerPolicy, Limits, Options, PropertyKind, Stop, Verdict, check};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -81,8 +81,14 @@ fn agrees(v: &Verdict, result: &str) -> bool {
         | Verdict::InitTemporalError { .. }
         | Verdict::Assumption { .. }
         | Verdict::TemporalError { .. }
-        | Verdict::SpecError { .. }
-        | Verdict::LivenessError { .. } => result == "evaluation error",
+        | Verdict::SpecError { .. } => result == "evaluation error",
+        // an atom is labelled with the PROPERTY it is of, which TLC's result names sometimes
+        Verdict::LivenessError { atom, .. } => {
+            result == "evaluation error"
+                || atom
+                    .split_once(": ")
+                    .is_some_and(|(property, _)| result == format!("evaluation error: {property}"))
+        }
         // TLC's result names the property only sometimes
         Verdict::LivenessViolated { property, .. } => {
             result == format!("liveness failure: {property}") || result == "liveness failure"
@@ -95,9 +101,14 @@ fn agrees(v: &Verdict, result: &str) -> bool {
 fn the_interpreter_agrees_with_tlc_on_the_regression_models() {
     let (mut checked, mut declined) = (0, 0);
     let mut wrong = Vec::new();
+    // the manifest records TLC's results, which its 32-bit integers decide
+    let options = Options {
+        integers: IntegerPolicy::Tlc32,
+        ..Options::default()
+    };
     for w in models() {
         let (spec, cfg) = (repo().join(&w.spec), repo().join(&w.cfg));
-        match check(&spec, &cfg, &Options::default(), Limits::default()) {
+        match check(&spec, &cfg, &options, Limits::default()) {
             Ok(r) => {
                 checked += 1;
                 if !agrees(&r.verdict, &w.result) {
