@@ -2025,7 +2025,10 @@ fn a_false_assert_in_a_constraint_traces_the_successor() {
         assert_eq!(out.status.code(), Some(14), "{cfg}: {text}");
         let last = trace.last().expect("a state");
         assert!(
-            text.contains(&format!("<Next>\nx = {last}")),
+            text.contains(&format!(
+                "State {}: <Next line 7, col 9 to line 7, col 27 of module {spec}>\nx = {last}",
+                trace.len()
+            )),
             "{cfg}: {text}"
         );
 
@@ -2064,9 +2067,12 @@ fn continue_reports_violations_before_an_init_error() {
     assert!(inv < init, "{text}");
 }
 
+/// A step that writes a register and then fails keeps the failure's own class. No compiled
+/// search fixes the order TLC reads its registers in, so one asked for by name declines
+/// (TLC 2026.11.28: exit 14 with 2 generated, 2 distinct and none left, at depth 2)
 #[test]
 fn a_register_write_does_not_reclassify_the_failing_expansion() {
-    for backend in ["jit", "rustc", harness::AUTO_COLD] {
+    let check = |backend: &str| {
         let out = harness::run(&[
             "check",
             "tests/specs/tlc/RegisterSimulation.tla",
@@ -2075,21 +2081,37 @@ fn a_register_write_does_not_reclassify_the_failing_expansion() {
             backend,
             "--json",
         ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(14), "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "assert");
-        let totals = v["stopped_bfs"]
-            .as_object()
-            .or_else(|| v["compiled_bfs"].as_object())
-            .unwrap();
-        assert_eq!(totals["generated"], 2);
-        assert_eq!(totals["distinct"], 2);
-        assert_eq!(totals["queue"], 0);
-        assert_eq!(totals["depth"], 2);
+        (out.status.code(), json(&out))
+    };
+    for backend in ["interp", harness::AUTO_COLD] {
+        let (code, v) = check(backend);
+        assert_eq!(code, Some(14), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "assert", "{backend}: {v}");
+        let totals = &v["stats"];
+        assert_eq!(totals["generated"], 2, "{backend}: {v}");
+        assert_eq!(totals["distinct"], 2, "{backend}: {v}");
+        assert_eq!(totals["queue"], 0, "{backend}: {v}");
+        assert_eq!(totals["depth"], 2, "{backend}: {v}");
+        assert_eq!(v["prints"], serde_json::json!([]), "{backend}: {v}");
         let trace = v["trace"].as_array().unwrap();
-        assert_eq!(trace.len(), 2);
-        assert_eq!(trace[0]["vars"]["x"], 0);
-        assert_eq!(trace[1]["vars"]["x"], 1);
+        assert_eq!(trace.len(), 2, "{backend}: {v}");
+        assert_eq!(trace[0]["vars"]["x"], 0, "{backend}: {v}");
+        assert_eq!(trace[1]["vars"]["x"], 1, "{backend}: {v}");
+    }
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check(backend);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        assert!(
+            v["error"]["message"].as_str().is_some_and(
+                |m| m.contains("TLCGet reads TLC's registers or statistics, whose order")
+            ),
+            "{backend}: {v}"
+        );
+        for part in ["stats", "violation", "trace"] {
+            assert!(v[part].is_null(), "{backend} {part}: {v}");
+        }
     }
 }
 
@@ -2645,11 +2667,11 @@ fn random_element_function_domain_is_listed() {
     )
     .expect("write RandFunDom.tla");
     std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write RandFunDom.cfg");
-    for (backend, tier0_off, must_answer) in [
-        ("interp", false, true),
-        ("auto", false, true),
-        ("jit", true, false),
-        ("rustc", true, false),
+    for (backend, tier0_off) in [
+        ("interp", false),
+        ("auto", false),
+        ("jit", true),
+        ("rustc", true),
     ] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
@@ -2669,12 +2691,10 @@ fn random_element_function_domain_is_listed() {
         }
         let out = cmd.output().expect("run RandFunDom");
         let v: Value = serde_json::from_slice(&out.stdout).expect("RandFunDom json");
-        if must_answer {
-            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-            assert_eq!(v["result"], "ok", "{backend}: {v}");
-        } else {
-            assert_refused_generation(&out, &v, backend);
-        }
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{backend}: {v}");
     }
 }
 
@@ -2814,28 +2834,45 @@ fn possible_counts_every_state_and_step_tlc_evaluates() {
     );
 }
 
-/// A `_POSSIBLE` predicate that fails to evaluate on a state the search meets stops TLC's
-/// search there, before that state's invariants (TLC exits 14 on PossibleBadWitness's false
-/// Assert, not 12 on its invariant), and one that prints prints as TLC explores (PossiblePrint
-/// prints `0`, `1`, `0`); warpspec reproduces neither, so it refuses both rather than report
-/// another verdict or drop the prints
+/// A `_POSSIBLE` predicate that fails to evaluate on a state the search meets stops the search
+/// there, before that state's invariants (TLC exits 14 on PossibleBadWitness's false Assert,
+/// not 12 on its invariant), and one that prints prints as the search explores (PossiblePrint
+/// prints `0`, `1`, `0`)
 #[test]
-fn possible_refuses_what_tlc_does_as_it_explores() {
-    for (spec, why) in [
-        (
-            "PossibleBadWitness",
-            "_POSSIBLE Can: evaluating it on a state the search met fails",
-        ),
-        (
-            "PossiblePrint",
-            "_POSSIBLE PrintWitnessed: it prints or sets TLC's registers as the search evaluates it",
-        ),
-    ] {
+fn possible_predicates_fail_and_print_as_tlc_explores() {
+    let run = |spec: &str| {
         let out = tlc(&["-workers", "1", &format!("tests/specs/tlc/{spec}")]);
-        let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
-        assert!(text.contains(why), "{spec}: {text}");
-    }
+        (out.status.code(), stdout(&out))
+    };
+    let (code, text) = run("PossibleBadWitness");
+    assert_eq!(code, Some(14), "{text}");
+    assert!(
+        text.contains(
+            "Error: The first argument of Assert evaluated to FALSE; the second argument was:\n\
+             \"witness assert\"\n\
+             Error: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\n\
+             State 2: <Next line 5, col 9 to line 5, col 14 of module PossibleBadWitness>\nx = 1\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("is violated"), "{text}");
+
+    let (code, text) = run("PossiblePrint");
+    assert_eq!(code, Some(10), "{text}");
+    let printed: Vec<&str> = text
+        .lines()
+        .filter(|l| ["0", "1"].contains(l) || l.starts_with("[PrintWitnessed"))
+        .collect();
+    assert_eq!(
+        printed,
+        ["0", "1", "0", "[PrintWitnessed |-> 3, Never |-> 0]"],
+        "{text}"
+    );
+    assert!(
+        text.contains("3 states generated, 2 distinct states found, 0 states left on queue."),
+        "{text}"
+    );
 }
 
 /// `_POSSIBLE` predicates read TLC's settings as the run has them, `_Counts` sums the
@@ -3019,7 +3056,7 @@ fn possible_fails_on_an_initial_state_before_the_search_errs() {
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
         assert!(
-            text.contains("Computing initial states...\nError: Evaluating _POSSIBLE Witness on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
+            text.contains("Computing initial states...\nError: The first argument of Assert evaluated to FALSE; the second argument was:\n\"WITNESS ERROR\"\n"),
             "{backend}: {text}"
         );
         assert!(!text.contains("NEXT ERROR"), "{backend}: {text}");
@@ -3943,12 +3980,13 @@ fn checks_after_the_run_read_the_disk_and_startup_as_tlc() {
     }
 }
 
-/// A `_POSSIBLE` predicate that fails where TLC evaluates it stops TLC before what the search
-/// finds after it: on the initial state, before a PROPERTY that state breaks (TLC's exit 75);
-/// on a successor, before Next fails expanding it, which warpspec refuses rather than report
-/// Next's error (TLC 2026.11.28 stops with WITNESS ERROR, exit 14)
+/// A `_POSSIBLE` predicate that fails where TLC evaluates it stops the check before what the
+/// search finds after it: on the initial state, before a PROPERTY that state breaks (TLC's
+/// exit 75); on a successor, before Next fails expanding it (TLC 2026.11.28 stops with WITNESS
+/// ERROR, exit 14)
 #[test]
 fn possible_failures_come_before_what_the_search_finds_after() {
+    const FAILED: &str = "Error: The first argument of Assert evaluated to FALSE; the second argument was:\n\"WITNESS ERROR\"\n";
     for backend in BACKENDS {
         let run = |spec: &str| {
             let spec = format!("tests/specs/tlc/{spec}");
@@ -3957,59 +3995,66 @@ fn possible_failures_come_before_what_the_search_finds_after() {
         };
         let (code, text) = run("BeforeProperty");
         assert_eq!(code, Some(75), "{backend}: {text}");
-        assert!(
-            text.contains("Error: Evaluating _POSSIBLE Witness on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
-            "{backend}: {text}"
-        );
+        assert!(text.contains(FAILED), "{backend}: {text}");
         assert!(
             !text.contains("Property P is violated"),
             "{backend}: {text}"
         );
         let (code, text) = run("BeforeNext");
-        assert_eq!(code, Some(1), "{backend}: {text}");
-        assert!(
-            text.contains("Error: _POSSIBLE Witness: evaluating it on a state the search met fails (the first argument of Assert evaluated to FALSE)"),
+        assert_eq!(code, Some(14), "{backend}: {text}");
+        assert!(text.contains(FAILED), "{backend}: {text}");
+        assert_eq!(
+            text.matches("Error: The first argument").count(),
+            1,
             "{backend}: {text}"
         );
-        assert!(!text.contains("computing a successor"), "{backend}: {text}");
     }
 }
 
-/// A `_POSSIBLE` predicate TLC may have failed on before what the search found, where the
-/// witness log cannot say, or did fail on with an error warpspec does not give, stops the
-/// check rather than giving a verdict TLC does not give.
-/// TLC 2026.11.28: HiddenWitness's W fails on x = 1 before the pruned x = 2 (exit 14);
-/// UnknownNext's P fails on x = 1 before Next's Assert (exit 75); EarlyInit's P fails on the
-/// initial x = 0 before Inv on x = 1 (exit 75)
+/// A `_POSSIBLE` predicate that fails on a state the search meets gives TLC's error and exit
+/// code before anything the search would find after it. TLC 2026.11.28: HiddenWitness's W
+/// fails on x = 1 before the pruned x = 2 (exit 14); UnknownNext's P fails on x = 1 before
+/// Next's Assert (exit 75); EarlyInit's P fails on the initial x = 0 before Inv on x = 1
+/// (exit 75)
 #[test]
-fn an_unknown_possible_replay_stops_before_the_search_verdict() {
+fn a_failing_possible_predicate_comes_before_the_search_verdict() {
+    // (spec, exit, what it says, its closing totals, the later failure it hides)
     let cases = [
         (
             "HiddenWitness",
-            "Error: _POSSIBLE W: evaluating it on a state the search met fails (the first argument of Assert evaluated to FALSE), where TLC stops its search with that error, before the state's invariants, which warpspec does not reproduce\n",
+            14,
+            &[
+                "\"WITNESS\"\nError: The behavior up to this point is:\n",
+                "x = 1\n",
+            ][..],
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
             "Invariant Good is violated",
         ),
-        // the generator raises TLC's error on membership in a non-set, so P fails on x = 1
-        // as TLC's does, and on EarlyInit's two initial states with two errors, of which TLC
-        // computes one first
         (
             "UnknownNext",
-            "Error: _POSSIBLE P: evaluating it on a state the search met fails (membership in a non-set 1), where TLC stops its search with that error, before the state's invariants, which warpspec does not reproduce\n",
+            75,
+            &["integer 1, which is not a set\n", "x = 1\n"],
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
             "LATE",
         ),
         (
             "EarlyInit",
-            "Error: _POSSIBLE P: the _POSSIBLE predicates fail to evaluate on initial states with different errors, and which of them TLC computes first is not known, so whether TLC stopped evaluating it before what the check found is not known\n",
+            75,
+            &["the second argument was:\n\"FIRST\"\n"],
+            "1 states generated, 0 distinct states found, 0 states left on queue.",
             "Invariant Inv is violated",
         ),
     ];
     for backend in BACKENDS {
-        for (spec, stop, hidden) in cases {
+        for (spec, exit, says, totals, hidden) in cases {
             let spec = format!("{DIR}/{spec}");
             let out = tlc_on(backend, &repo(), &["-workers", "1", &spec]);
             let text = stdout(&out);
-            assert_eq!(out.status.code(), Some(1), "{backend} {spec}: {text}");
-            assert!(text.contains(stop), "{backend} {spec}: {text}");
+            assert_eq!(out.status.code(), Some(exit), "{backend} {spec}: {text}");
+            for line in says {
+                assert!(text.contains(line), "{backend} {spec}: {line}\n{text}");
+            }
+            assert!(text.contains(totals), "{backend} {spec}: {text}");
             assert!(!text.contains(hidden), "{backend} {spec}: {text}");
         }
     }
@@ -4737,24 +4782,26 @@ fn view_prints_the_states_as_tlc_does() {
 }
 
 /// Specs TLC stops on, or checks, in a way warpspec cannot reproduce, which it refuses as
-/// unsupported rather than check: a call the cfg's substitution makes endless, `AssertError`, whose Java catches the error of
-/// its argument, a `TLCGet` key warpspec does not compute before checking, and a `<-` whose right side
-/// is overridden too
+/// unsupported rather than check: a call the cfg's substitution makes endless, `AssertError`,
+/// whose Java catches its argument's error and compares the words, and a `TLCGet` key warpspec
+/// does not compute before checking
 #[test]
 fn refuses_errors_it_cannot_reproduce() {
     for (cfg, spec, want) in [
-        ("CyclicRedefine", "CyclicRedefine", "calls nest past"),
+        (
+            "CyclicRedefine",
+            "CyclicRedefine",
+            "evaluation recursed deeper than the interpreter allows",
+        ),
         (
             "AssertErrorArg",
             "AssertErrorArg",
-            "TLCExt!AssertError is implemented by TLC in Java",
+            "TLCExt!AssertError over an error the interpreter words as",
         ),
-        ("M", "cases/rhs_cfg_value/M", "also overrides"),
-        ("M", "cases/rhs_scoped_override/M", "also overrides"),
         (
             "TLCGetUndefinedRevision",
             "TLCGetUndefined",
-            "TLCGet(\"revision\") is not supported",
+            "TLCGet(\"revision\")",
         ),
     ] {
         let path = format!("tests/specs/tlc/{spec}");
@@ -4764,6 +4811,23 @@ fn refuses_errors_it_cannot_reproduce() {
         assert_eq!(v["result"], "stopped", "{cfg}: {v}");
         let message = v["error"]["message"].as_str().unwrap_or_default();
         assert!(message.contains(want), "{cfg}: {v}");
+    }
+}
+
+/// A cfg's substitutions do not chain: `K <- Len` calls the Sequences module's `Len` even where
+/// the cfg replaces `Len` too, so the invariant, which holds only of the replacement, fails on
+/// the initial state (TLC 2026.11.28: exit 12)
+#[test]
+fn a_substitute_the_cfg_replaces_too_keeps_its_own_definition() {
+    for case in ["rhs_cfg_value", "rhs_scoped_override"] {
+        let path = format!("tests/specs/tlc/cases/{case}/M");
+        let out = check(&["-config", "M.cfg", &path]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{case}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{case}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 1, "{case}: {v}");
+        assert_eq!(trace[0]["vars"], serde_json::json!({"x": 0}), "{case}: {v}");
     }
 }
 
@@ -4826,7 +4890,10 @@ fn a_view_checks_in_one_workers_order() {
         (
             "ViewInitRank",
             75,
-            &["Evaluating invariant A failed on an initial state"],
+            &[
+                "Error: The second argument of \\div is 0.",
+                "1 states generated, 1 distinct states found, 1 states left on queue.",
+            ],
         ),
     ];
     for (name, exit, lines) in cases {
@@ -6957,11 +7024,10 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
 
 #[test]
 fn a_quantifier_lists_its_set_under_max_set_size() {
-    // Under -maxSetSize 10 TLC 2026.12.01 lists the 16 functions of [1..4 -> BOOLEAN] for
-    // `\E f \in ...` and raises its evaluation error (exit 75), naming the state in its message
-    // with no behavior trace. The compiled tier walks the set and passes, so a cold default
-    // check stops on the dispute (exit 1) rather than pass
-    for (backend, code) in [("interp", 75), ("auto", 1)] {
+    // Under -maxSetSize 10 TLC lists the 16 functions of [1..4 -> BOOLEAN] for `\E f \in ...`
+    // and raises its evaluation error (exit 75), naming the state in its message with no
+    // behavior trace
+    for backend in ["interp", "auto"] {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .arg("tlc")
             .args([
@@ -6978,14 +7044,18 @@ fn a_quantifier_lists_its_set_under_max_set_size() {
             .output()
             .expect("run warpspec tlc");
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(code), "{backend}: {text}");
-        if code == 75 {
-            assert!(
-                text.contains("Error: Evaluating invariant Inv failed on an initial state.")
-                    && !text.contains("State 1: <Initial predicate>"),
-                "{backend}: {text}"
-            );
+        assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
+        for line in [
+            "Error: Attempted to construct a set with too many elements (>10).\n\
+             While working on the initial state:\nx = 0\n",
+            "1 states generated, 1 distinct states found, 1 states left on queue.",
+        ] {
+            assert!(text.contains(line), "{backend}: {line}\n{text}");
         }
+        assert!(
+            !text.contains("State 1: <Initial predicate>"),
+            "{backend}: {text}"
+        );
     }
 }
 
@@ -7072,7 +7142,7 @@ fn the_install_path_is_not_known() {
         let (code, text) = one_worker(backend, "InstallPossible", &["-fp", "0", "-seed", "1"]);
         assert_eq!(code, Some(1), "{backend}: {text}");
         assert!(
-            text.contains("TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know"),
+            text.contains("Error: TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"),
             "{backend}: {text}"
         );
     }
@@ -7113,16 +7183,16 @@ fn a_simulation_reads_its_mode_from_startup() {
 
 /// TLC evaluates the `_POSSIBLE` predicates on each initial state as it computes it, before
 /// that state's invariants and VIEW, so a predicate that fails there is TLC's error, with no
-/// counterexample; an Init that fails after its first states leaves which ones TLC computed
-/// unknown (TLC 2026.11.28: BeforeInitInv, BeforeInitView and InitErrOrder all report the
-/// predicate's failed Assert and exit 75)
+/// counterexample, and closes with the totals of the states computed so far (TLC 2026.11.28:
+/// BeforeInitInv, BeforeInitView and InitErrOrder all report the predicate's failed Assert and
+/// exit 75)
 #[test]
 fn an_initial_state_s_possible_failure_comes_before_its_checks() {
     for backend in BACKENDS {
         let (code, text) = one_worker(backend, "BeforeInitInv", &[]);
         assert_eq!(code, Some(75), "{backend}: {text}");
         assert!(
-            text.contains("Error: Evaluating _POSSIBLE Seen on an initial state failed: the first argument of Assert evaluated to FALSE."),
+            text.contains("Error: The first argument of Assert evaluated to FALSE; the second argument was:\n\"possible-before-invariant\"\n"),
             "{backend}: {text}"
         );
         assert!(
@@ -7151,14 +7221,16 @@ fn an_initial_state_s_possible_failure_comes_before_its_checks() {
         );
 
         let (code, text) = one_worker(backend, "InitErrOrder", &[]);
-        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert_eq!(code, Some(75), "{backend}: {text}");
         assert!(
-            text.contains("_POSSIBLE Seen: which of Init's states TLC computed is not known"),
+            text.contains("the second argument was:\n\"possible-before-init-error\"\n")
+                && text.contains(
+                    "1 states generated, 0 distinct states found, 0 states left on queue."
+                ),
             "{backend}: {text}"
         );
 
-        // when only one of multiple initial states fails _POSSIBLE, TLC's init order and
-        // generated/distinct counts at the stop are unknown, so warpspec refuses
+        // only the second of two initial states fails, after the first is kept
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(
             dir.path().join("PartialInitPossible.tla"),
@@ -7184,9 +7256,10 @@ Seen == IF x = 1 THEN Assert(FALSE, \"second-init\") ELSE TRUE
             &["-workers", "1", "PartialInitPossible"],
         );
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend} partial: {text}");
+        assert_eq!(out.status.code(), Some(75), "{backend} partial: {text}");
         assert!(
-            text.contains("which initial states TLC computed before it is not known"),
+            text.contains("the second argument was:\n\"second-init\"\n")
+                && text.contains("2 states generated, 1 distinct states found, 1 states left on queue.\nThe depth of the complete state graph search is 1.\n"),
             "{backend} partial: {text}"
         );
     }
@@ -7194,7 +7267,7 @@ Seen == IF x = 1 THEN Assert(FALSE, \"second-init\") ELSE TRUE
         let (code, text) = one_worker(backend, "BeforeInitView", &[]);
         assert_eq!(code, Some(75), "{backend}: {text}");
         assert!(
-            text.contains("Error: Evaluating _POSSIBLE Seen on an initial state failed: the first argument of Assert evaluated to FALSE."),
+            text.contains("the second argument was:\n\"possible-before-view\"\n"),
             "{backend}: {text}"
         );
         assert!(!text.contains("VIEW"), "{backend}: {text}");
@@ -7825,40 +7898,20 @@ fn the_agreed_answers_are_tlcs() {
     });
 }
 
-/// Where warpspec cannot know TLC's answer it stops with an error: two initial states break
-/// an invariant and a `_POSSIBLE` needs the one TLC checks first (TLC exits 12 with B)
+/// Two initial states break an invariant each: TLC reports the first it generates, and a
+/// `_POSSIBLE` counts only what it evaluated by then (TLC 2026.11.28: exit 12 with B at x = 0)
 #[test]
-fn what_tlc_would_answer_unknowably_is_refused() {
-    type Refusal = (
-        &'static [&'static str],
-        &'static [&'static str],
-        &'static [&'static str],
-        i32,
-        &'static [&'static str],
-        &'static [&'static str],
-    );
-    let cases: [Refusal; 1] = [(
-        &["InitFirst.tla", "InitFirst.cfg"],
-        &["InitFirst"],
-        &BACKENDS,
-        1,
-        &["Error: _POSSIBLE Never: more than one initial state fails an invariant"],
-        &["is violated", "[Never |->"],
-    )];
-    for (files, args, backends, exit, says, lacks) in cases {
-        for backend in backends {
-            let work = workdir(files);
-            let args = [&["-workers", "1"][..], args].concat();
-            let out = tlc_on(backend, work.path(), &args);
-            let text = stdout(&out);
-            assert_eq!(out.status.code(), Some(exit), "{backend} {args:?}: {text}");
-            for s in says {
-                assert!(text.contains(s), "{backend} {args:?}: {text}");
-            }
-            for s in lacks {
-                assert!(!text.contains(s), "{backend} {args:?}: {text}");
-            }
-        }
+fn the_first_failing_initial_state_ends_the_possible_counts() {
+    for backend in BACKENDS {
+        let work = workdir(&["InitFirst.tla", "InitFirst.cfg"]);
+        let out = tlc_on(backend, work.path(), &["-workers", "1", "InitFirst"]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Invariant B is violated by the initial state:\nx = 0\n"),
+            "{backend}: {text}"
+        );
+        assert!(text.contains("\n[Never |-> 0]\n"), "{backend}: {text}");
     }
 }
 
@@ -8121,8 +8174,25 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
         (out.status.code(), json(&out))
     };
 
+    // _Possible counts with TLCExt!TLCGetOrDefault, a Java method whose operands the compiler
+    // has no proven evaluation order for, so a forced JIT declines before giving any answer
+    let assert_jit_declines = |spec: &str, cfg: &str, threads: &str| {
+        let (code, v) = run_check(spec, cfg, &["--cpu-backend", "jit", "--threads", threads]);
+        assert_eq!(code, Some(1), "{spec} threads={threads}: {v}");
+        assert_eq!(v["result"], "stopped", "{spec} threads={threads}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
+        assert!(
+            v["error"]["message"].as_str().is_some_and(|m| m
+                .contains("TLCExt!TLCGetOrDefault, a Java method without a proven operand plan")),
+            "{spec}: {v}"
+        );
+        for part in ["stats", "violation", "trace"] {
+            assert!(v[part].is_null(), "{spec} {part}: {v}");
+        }
+    };
+
     // 1. State + action _POSSIBLE with TLCGet("all:named")["s:_possible"] on --threads 1, 2, 3
-    //    on both cold tier 0, explicit interp, and compiled jit
+    //    on both cold tier 0 and explicit interp
     std::fs::write(
         d.join("MultiWorker.tla"),
         "---- MODULE MultiWorker ----\n\
@@ -8149,8 +8219,9 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
         "INIT Init\nNEXT Next\n_POSSIBLE Zero Wrap\nPOSTCONDITION CheckWorkers\n",
     )
     .expect("write MultiWorker.cfg");
-    for backend in ["auto", "interp", "jit"] {
-        for threads in ["1", "2", "3"] {
+    for threads in ["1", "2", "3"] {
+        assert_jit_declines("MultiWorker.tla", "MultiWorker.cfg", threads);
+        for backend in ["auto", "interp"] {
             let (code, v) = run_check(
                 "MultiWorker.tla",
                 "MultiWorker.cfg",
@@ -8166,12 +8237,10 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
                 "{backend} threads={threads}: {v}"
             );
             assert_eq!(v["stats"]["depth"], 3, "{backend} threads={threads}: {v}");
-            if backend != "jit" {
-                assert_eq!(
-                    v["cpu_backend"], "interp",
-                    "{backend} threads={threads}: {v}"
-                );
-            }
+            assert_eq!(
+                v["cpu_backend"], "interp",
+                "{backend} threads={threads}: {v}"
+            );
         }
     }
 
@@ -8314,7 +8383,8 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n",
     )
     .expect("write PossibleOrder.cfg");
-    for backend in ["auto", "interp", "jit"] {
+    assert_jit_declines("PossibleOrder.tla", "PossibleOrder.cfg", "2");
+    for backend in ["auto", "interp"] {
         let (code, v) = run_check(
             "PossibleOrder.tla",
             "PossibleOrder.cfg",

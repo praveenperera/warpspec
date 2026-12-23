@@ -145,21 +145,23 @@ fn trace_settings_leave_the_failure_as_it_is() {
             serde_json::json!({"depth": 3, "generated": 3, "distinct": 3, "queue": 0, "init": 1, "init_generated": 1}),
             "{backend}: {v}"
         );
-        // TLC's -continue stop is at depth 3, past --trace-limit 1, so the check cannot place
-        // it and stops rather than guess
-        let out = run(&[&base[..], &["--continue", "--trace-limit", "1"]].concat());
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("--trace-limit")),
-            "{backend}: {v}"
-        );
-        assert_eq!(v["error_before_stop"], Value::Null, "{backend}: {v}");
-        assert_eq!(v["violations"], Value::Null, "{backend}: {v}");
+        // the stop's trace has 3 states: --trace-limit hides a longer trace than it allows and
+        // keeps TLC's exit code and totals either way
+        for (limit, shown) in [("1", None), ("3", Some(3))] {
+            let out = run(&[&base[..], &["--continue", "--trace-limit", limit]].concat());
+            let v = json(&out);
+            let at = format!("{backend} --trace-limit {limit}: {v}");
+            assert_eq!(out.status.code(), Some(11), "{at}");
+            assert_eq!(v["result"], "deadlock", "{at}");
+            assert_eq!(v["error"], Value::Null, "{at}");
+            assert_eq!(v["error_before_stop"]["kind"], "assert", "{at}");
+            assert_eq!(v["trace"].as_array().map(Vec::len), shown, "{at}");
+            assert_eq!(
+                v["compiled_bfs"],
+                serde_json::json!({"depth": 3, "generated": 3, "distinct": 3, "queue": 0, "init": 1, "init_generated": 1}),
+                "{at}"
+            );
+        }
     }
 }
 

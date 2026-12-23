@@ -820,18 +820,64 @@ mod tests {
 
         // exercise the same boundary with a six-temporary model instead of allocating millions
         for (flags, exit) in [
-            (&["--cpu"][..], ExitCode::SUCCESS),
-            (&["--cpu", "--max-temps", "5"], ExitCode::FAILURE),
-            (&["--cpu", "--cpu-backend", "jit"], ExitCode::FAILURE),
+            (&["--cpu"][..], 0),
+            (&["--cpu", "--max-temps", "5"], 1),
+            (&["--cpu", "--cpu-backend", "jit"], 1),
         ] {
-            let mut r = request(flags);
-            r.spec = "tests/specs/WidenCount.tla".into();
-            r.cfg = r.spec.with_extension("cfg");
-            if let Some(GenerationLimit::Automatic(n)) = &mut r.compile.max_temps {
-                *n = NonZeroU64::new(5).unwrap();
+            let v = with_five_temporaries(flags);
+            assert_eq!(v["exit_code"], exit, "{flags:?}: {v}");
+            if exit == 0 {
+                assert_eq!(v["result"], "ok", "{flags:?}: {v}");
+                assert_eq!(v["cpu_backend"], "interp", "{flags:?}: {v}");
+                for count in ["generated", "distinct", "depth"] {
+                    assert_eq!(v["stats"][count], 101, "{flags:?}: {v}");
+                }
+            } else {
+                assert_eq!(v["result"], "stopped", "{flags:?}: {v}");
+                assert!(v["stats"].is_null(), "{flags:?}: {v}");
             }
-            assert_eq!(crate::dispatch::check(r), exit, "{flags:?}");
         }
+    }
+
+    /// The flags [`checks_with_five_temporaries`] checks under, separated by spaces
+    const FIVE_TEMPORARIES: &str = "WARPSPEC_TEST_FIVE_TEMPORARIES";
+
+    /// The report of WidenCount checked under `flags`, by a child that may lower only five
+    /// temporaries where the limit is automatic
+    fn with_five_temporaries(flags: &[&str]) -> serde_json::Value {
+        let out = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("request::tests::checks_with_five_temporaries")
+            .env(FIVE_TEMPORARIES, flags.join(" "))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flags:?}: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        // the test harness may leave its own text before the report on the line
+        let report = stdout.lines().find_map(|line| {
+            let start = line.find("{\"tool\"")?;
+            serde_json::from_str(&line[start..]).ok()
+        });
+        report.unwrap_or_else(|| panic!("{flags:?} printed no report: {stdout}"))
+    }
+
+    /// Prints a report only as the child of [`with_five_temporaries`], as a check writes its
+    /// answer to the process's own stdout
+    #[test]
+    fn checks_with_five_temporaries() {
+        use std::num::NonZeroU64;
+        use warpspec_gen::pipeline::types::GenerationLimit;
+
+        let Ok(flags) = env::var(FIVE_TEMPORARIES) else {
+            return;
+        };
+        let mut r = request(&flags.split(' ').chain(["--json"]).collect::<Vec<_>>());
+        r.spec = "tests/specs/WidenCount.tla".into();
+        r.cfg = r.spec.with_extension("cfg");
+        if let Some(GenerationLimit::Automatic(n)) = &mut r.compile.max_temps {
+            *n = NonZeroU64::new(5).unwrap();
+        }
+        let _ = crate::dispatch::check(r);
     }
 
     #[test]

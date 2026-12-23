@@ -406,39 +406,43 @@ fn continue_prints_a_trace_whose_rebuild_stops_before_a_later_action_s_error() {
     }
 }
 
-/// A continued search's stop with a requested trace it cannot give within `--trace-limit`
-/// exits 1 without a verdict or totals, and with `--no-trace` gives TLC's: the first of
-/// Init's six states deadlocks, where TLC 2026.11.28's -continue exits 11 with 6 generated, 6
-/// distinct and 5 left on the queue, at depth 1. The verdict once stood without its trace
+/// `--trace-limit` hides a continued stop's trace that has more states than it, never TLC's
+/// verdict or totals: the first of Init's six states deadlocks, where TLC 2026.11.28's
+/// -continue exits 11 with 6 generated, 6 distinct and 5 left on the queue, at depth 1. The
+/// limit counts the trace's states, not the search's, so 2 shows the one-state trace. From
+/// `x = 1` alone the deadlock is TLC's second state (exit 11; 2 generated, 2 distinct, none
+/// left, at depth 2), whose trace a limit of 1 hides
 #[test]
 fn a_continued_stop_s_trace_past_the_trace_limit_stops_the_run() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let (p, c) = write_spec(
-        dir.path(),
-        "ContinueInitDeadlock",
-        "---- MODULE ContinueInitDeadlock ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in 0..5\nNext == x > 0 /\\ x' = x - 1\n====\n",
-        "INIT Init\nNEXT Next\n",
-    );
-    let limit = ["--continue", "--trace-limit", "2"].map(String::from);
-    for b in CONTINUE {
-        let (code, v) = check(&p, &c, b, &limit);
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["result"], "stopped", "{b}: {v}");
-        assert!(v["trace"].is_null(), "{b}: {v}");
-        let mut quiet = limit.to_vec();
-        quiet.push("--no-trace".into());
-        let (code, v) = check(&p, &c, b, &quiet);
-        assert_eq!(code, Some(11), "{b} --no-trace: {v}");
-        let s = ["stopped_bfs", "compiled_bfs"]
-            .into_iter()
-            .map(|k| &v[k])
-            .find(|s| !s.is_null())
-            .unwrap_or_else(|| panic!("{b} --no-trace: {v}"));
-        assert_eq!(
-            (&s["generated"], &s["distinct"], &s["queue"], &s["depth"]),
-            (&6.into(), &6.into(), &5.into(), &1.into()),
-            "{b} --no-trace: {v}"
+    let cases = [
+        ("ContinueInitDeadlock", "0..5", "2", [6, 6, 5, 1], Some(1)),
+        ("ContinueNextDeadlock", "{1}", "1", [2, 2, 0, 2], None),
+    ];
+    for (name, init, limit, totals, shown) in cases {
+        let (p, c) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in {init}\nNext == x > 0 /\\ x' = x - 1\n====\n"
+            ),
+            "INIT Init\nNEXT Next\n",
         );
+        for b in CONTINUE {
+            for (hide, shown) in [(None, shown), (Some("--no-trace"), None)] {
+                let mut flags = ["--continue", "--trace-limit", limit].to_vec();
+                flags.extend(hide);
+                let flags: Vec<String> = flags.into_iter().map(String::from).collect();
+                let (code, v) = check(&p, &c, b, &flags);
+                let at = format!("{name} {flags:?} on {b}: {v}");
+                assert_eq!(code, Some(11), "{at}");
+                assert_eq!(v["result"], "deadlock", "{at}");
+                assert_eq!(v["trace"].as_array().map(Vec::len), shown, "{at}");
+                let s = crate::harness::continued_stop(&v);
+                let got = ["generated", "distinct", "queue", "depth"].map(|k| s[k].as_u64());
+                assert_eq!(got, totals.map(Some), "{at}");
+            }
+        }
     }
 }
 
