@@ -1786,3 +1786,242 @@ C == PrintT(\"outer\") /\\ x
         }
     }
 }
+
+/// When a `LET INSTANCE Helper` calls into a `LOCAL [J ==] INSTANCE Inner`, `Inner`'s bodies
+/// must be walked in `Inner`'s own scope (its own operator names, `LOCAL` helpers, and `WITH`
+/// substitutions) rather than `Helper`'s scope, and qualified arity >= 1 `OpArgNode`
+/// references (`Ignore(J!x)`) must not unfold `Inner!x`'s body. Confirmed against TLC
+/// (`-workers 1`)
+#[test]
+fn let_instance_nested_local_instance_uses_defining_module_scope() {
+    use crate::harness::{counts, json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+
+    let input_a_inner = "\
+---- MODULE Inner ----
+LOCAL x == 1
+Q == x
+====
+";
+    let input_a_helper = "\
+---- MODULE Helper ----
+LOCAL x(a) == a
+LOCAL J == INSTANCE Inner
+R == J!Q
+====
+";
+    let input_b_inner_local = "\
+---- MODULE Inner ----
+EXTENDS Naturals
+LOCAL x(a) == a + 1
+Ignore(Op(_)) == 1
+Q == Ignore(x)
+====
+";
+    let input_b_inner_exported = "\
+---- MODULE Inner ----
+EXTENDS Naturals
+x(a) == a + 1
+Ignore(Op(_)) == 1
+Q == Ignore(x)
+====
+";
+    let input_b_helper = "\
+---- MODULE Helper ----
+LOCAL J == INSTANCE Inner
+R == J!Q
+====
+";
+    let private_helper_inner = "\
+---- MODULE Inner ----
+LOCAL x == 1
+LOCAL helper == x
+Q == helper
+====
+";
+    let private_helper_helper = "\
+---- MODULE Helper ----
+EXTENDS Naturals
+LOCAL helper == 0
+LOCAL J == INSTANCE Inner
+R == helper + J!Q
+====
+";
+    let qualified_op_arg_inner = "\
+---- MODULE Inner ----
+EXTENDS Naturals
+LOCAL y == 1
+x(a) == a + y
+====
+";
+    let qualified_op_arg_helper = "\
+---- MODULE Helper ----
+Ignore(Op(_)) == 1
+LOCAL J == INSTANCE Inner
+R == Ignore(J!x)
+====
+";
+    let with_subst_inner = "\
+---- MODULE Inner ----
+CONSTANT P
+Q == P
+U == 1
+====
+";
+    let with_subst_used_helper = "\
+---- MODULE Helper ----
+LOCAL x == 1
+LOCAL J == INSTANCE Inner WITH P <- x
+R == J!Q
+====
+";
+    let with_subst_unused_helper = "\
+---- MODULE Helper ----
+LOCAL x == 1
+LOCAL J == INSTANCE Inner WITH P <- x
+R == J!U
+====
+";
+
+    let state_level_cases = [
+        (
+            "Inner 0-arity LOCAL x not shadowed by Helper LOCAL x(a)",
+            input_a_inner,
+            input_a_helper,
+            "x",
+        ),
+        (
+            "Inner private LOCAL helper referencing x not shadowed by Helper LOCAL helper",
+            private_helper_inner,
+            private_helper_helper,
+            "x",
+        ),
+        (
+            "LOCAL INSTANCE WITH P <- x referenced through J!Q",
+            with_subst_inner,
+            with_subst_used_helper,
+            "x",
+        ),
+    ];
+
+    for (what, inner, helper, var) in state_level_cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE {var}\nInit == {var} = 0\nNext == UNCHANGED {var}\nC == PrintT(\"hi\") /\\ (LET I == INSTANCE Helper IN I!R) = 1\nInv == (LET I == INSTANCE Helper IN I!R) = 0\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            std::fs::write(d.join("Inner.tla"), inner).unwrap();
+            std::fs::write(d.join("Helper.tla"), helper).unwrap();
+            write_spec(d, "M", &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            if out.status.code() == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}");
+            } else {
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                let trace = v["trace"].as_array().expect("initial-state trace");
+                assert_eq!(trace.len(), 1, "{at}");
+                assert_eq!(trace[0]["vars"], serde_json::json!({var: 0}), "{at}");
+                if !v["stats"].is_null() {
+                    assert_eq!(counts(&v), (1, 1, 1), "{at}");
+                }
+            }
+        }
+    }
+
+    let constant_cases = [
+        (
+            "Input A control with VARIABLE state",
+            input_a_inner,
+            input_a_helper,
+            "state",
+        ),
+        (
+            "Inner LOCAL x(a) OpArgNode with VARIABLE x",
+            input_b_inner_local,
+            input_b_helper,
+            "x",
+        ),
+        (
+            "Inner LOCAL x(a) OpArgNode control with VARIABLE state",
+            input_b_inner_local,
+            input_b_helper,
+            "state",
+        ),
+        (
+            "Inner exported x(a) OpArgNode with VARIABLE x",
+            input_b_inner_exported,
+            input_b_helper,
+            "x",
+        ),
+        (
+            "Inner private LOCAL helper control with VARIABLE state",
+            private_helper_inner,
+            private_helper_helper,
+            "state",
+        ),
+        (
+            "Qualified Ignore(J!x) OpArgNode does not unfold Inner!x body",
+            qualified_op_arg_inner,
+            qualified_op_arg_helper,
+            "y",
+        ),
+        (
+            "LOCAL INSTANCE WITH P <- x unused by J!U stays constant",
+            with_subst_inner,
+            with_subst_unused_helper,
+            "x",
+        ),
+    ];
+
+    for (what, inner, helper, var) in constant_cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE {var}\nInit == {var} = 0\nNext == UNCHANGED {var}\nC == PrintT(\"hi\") /\\ (LET I == INSTANCE Helper IN I!R) = 1\nInv == (LET I == INSTANCE Helper IN I!R) = 0\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            std::fs::write(d.join("Inner.tla"), inner).unwrap();
+            std::fs::write(d.join("Helper.tla"), helper).unwrap();
+            write_spec(d, "M", &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(d)
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{what} on {backend}: {v}");
+            assert_eq!(out.status.code(), Some(151), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert_eq!(v["error"]["kind"], "config", "{at}");
+            assert_eq!(
+                v["error"]["message"], "The invariant of Inv is equal to FALSE",
+                "{at}"
+            );
+            assert!(v["stats"].is_null(), "{at}");
+            assert!(v["trace"].is_null(), "{at}");
+            assert_eq!(v["prints"], serde_json::json!(["\"hi\""]), "{at}");
+        }
+    }
+}
