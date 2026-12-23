@@ -8,13 +8,13 @@
 //! the compiled check refuses it, while the default check's tier 0 walks the value TLC holds
 //! and gives TLC's answer where it can
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use std::process::Command;
 
-use crate::harness::{AUTO_COLD, cache_dir, counts, gen_cmd, stdout};
+use crate::harness::{AUTO_COLD, cache_dir, counts, gen_cmd, json, run, stdout};
 use crate::support::{
-    BACKENDS, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past,
+    BACKENDS, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
     assert_verdict_printing, assert_verdicts, check, modes, write_spec,
 };
 
@@ -400,15 +400,12 @@ fn a_union_with_a_filter_over_a_state_variable_lowers_for_the_gpu() {
             let out_dir = dir.path().join(format!("{name}-{ext}"));
             std::fs::create_dir_all(&out_dir).expect("an output dir");
             let lowered = out_dir.join(format!("model.{ext}"));
-            let gpu = out_dir.join("gpu.json");
             let out = gen_cmd()
                 .arg(&tla)
                 .arg(&cfg)
                 .arg(out_dir.join("model.rs"))
                 .arg(flag)
                 .arg(&lowered)
-                .arg("--gpu-eligibility")
-                .arg(&gpu)
                 .output()
                 .expect("run the generator");
             let at = format!("{name} {flag}");
@@ -417,14 +414,20 @@ fn a_union_with_a_filter_over_a_state_variable_lowers_for_the_gpu() {
                 "{at}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(&gpu).expect("gpu.json"))
-                .expect("JSON");
-            assert_eq!(v["blockers"], json!([]), "{at}: {v}");
             assert!(
                 std::fs::metadata(&lowered).is_ok_and(|m| m.len() > 0),
                 "{at}: no lowered model"
             );
         }
+        let v = json(&run(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--gpu-report",
+            "--json",
+        ]));
+        assert_eq!(v["eligible"], true, "{name}: {v}");
+        assert_eq!(v["blockers"], json!([]), "{name}: {v}");
     }
     // the cold default check gives TLC's answer on the same spec, so the lowering above
     // checks the model it does

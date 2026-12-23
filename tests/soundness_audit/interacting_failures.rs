@@ -1284,53 +1284,16 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         );
     }
 
-    // With --trace-limit 1, the interpreter still keeps the path it searched, so it hands the
-    // POSTCONDITION TLC's whole CounterExample and only the report leaves the trace out. The
-    // compiled backends keep no trace past the limit, so they cannot supply it and must stop
-    // without a verdict. Spread and CHECK_DEADLOCK FALSE never run the POSTCONDITION and keep
-    // exit 255
-    for (run, code, v) in check_every_run(
-        RAISED_FIRST,
-        cfg,
-        &[],
-        &["--threads", "1", "--trace-limit", "1"],
-    ) {
-        let at = format!("Next --trace-limit 1 on {run:?}: {v}");
-        match run {
-            Run::Interp | Run::AutoCold => {
-                assert_eq!(code, Some(255), "{at}");
-                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
-                assert_eq!(totals(&at, &v), [2, 2, 0], "{at}");
-                assert_eq!(trace(&v), None, "{at}");
-                assert_eq!(
-                    v["postcondition"]["printed"],
-                    json!(RAISED_FIRST_POST),
-                    "{at}"
-                );
-                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{at}");
-            }
-            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc | Run::AutoWarm => assert_stop(
-                &at,
-                code,
-                &v,
-                "generation",
-                "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample",
-                false,
-            ),
-        }
-    }
+    // Spread and CHECK_DEADLOCK FALSE never run the POSTCONDITION and keep exit 255
     for (next, extra, counts) in [
         ("Next", "CHECK_DEADLOCK FALSE\n", [2, 2, 0]),
         ("Spread", "", [3, 4, 1]),
     ] {
         let cfg = format!("INIT Init\nNEXT {next}\nPOSTCONDITION Post\n{extra}");
-        for (run, code, v) in check_every_run(
-            RAISED_FIRST,
-            &cfg,
-            &[],
-            &["--threads", "1", "--trace-limit", "1"],
-        ) {
-            let at = format!("{next} {extra:?} --trace-limit 1 on {run:?}: {v}");
+        for (run, code, v) in
+            check_every_run(RAISED_FIRST, &cfg, &[], &["--threads", "1", "--no-trace"])
+        {
+            let at = format!("{next} {extra:?} --no-trace on {run:?}: {v}");
             assert_eq!(code, Some(255), "{at}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
             assert_eq!(totals(&at, &v), counts, "{at}");

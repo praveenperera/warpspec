@@ -220,16 +220,13 @@ pub fn check_fixture(module: &str, backend: &str) -> (Option<i32>, Value) {
 /// backend, with tier 0 enabled for the default backend. Its exit
 /// code and what it printed
 pub fn tlc_fixture(module: &str, backend: &str) -> (Option<i32>, String) {
-    assert!(
-        matches!(backend, "auto" | AUTO_COLD),
-        "warpspec tlc ignores WARPSPEC_CPU_BACKEND; cannot select {backend:?}"
-    );
     let (s, c) = (
         format!("{TIER0_SPECS}/{module}.tla"),
         format!("{TIER0_SPECS}/{module}.cfg"),
     );
-    let out = crate::harness::tier0(&["tlc", "-workers", "1", "-config", &c, &s])
-        .cpu_backend_env(backend)
+    let out = crate::harness::tier0(&["tlc", "-workers", "1", "-config", &c])
+        .cpu_backend_arg(backend)
+        .arg(&s)
         .env("WARPSPEC_NO_GPU", "1")
         .output()
         .expect("run warpspec tlc");

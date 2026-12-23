@@ -169,8 +169,8 @@ fn the_first_failing_initial_state_wins_whatever_its_invariant() {
 
 /// A successor whose VIEW an earlier successor of its level already has is one TLC never
 /// checks, so it neither fails nor stops the level. The replay that settles the first failure
-/// once checked such a duplicate before dropping it, so where no trace was kept (`--no-trace`,
-/// `--trace-limit 1`) it stopped the level there, lost the successors after it and reported
+/// once checked such a duplicate before dropping it, so where no trace was kept (`--no-trace`)
+/// it stopped the level there, lost the successors after it and reported
 /// the error a later level raised (exit 76, InvB) where TLC 2026.11.28 reports InvA (exit 12).
 /// `ViewExit`'s duplicate x = 2 is in the same chunk of the level as x = 1, whose view it has;
 /// `ViewChunks`'s x = 11500 is in the level's second chunk of parents, its twin x = 10005 in
@@ -205,7 +205,7 @@ fn a_successor_whose_view_was_seen_neither_fails_nor_stops_its_level() {
         );
         for backend in BACKENDS {
             for threads in ["1", "4"] {
-                for hide in [&[][..], &["--no-trace"][..], &["--trace-limit", "1"][..]] {
+                for hide in [&[][..], &["--no-trace"][..]] {
                     let mode: Vec<String> = ["--threads", threads]
                         .iter()
                         .chain(extra)

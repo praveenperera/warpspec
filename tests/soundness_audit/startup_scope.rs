@@ -534,7 +534,6 @@ Post == PrintT(<<TLCGet("distinct"), Pick>>) /\ TLCGet("distinct") {op} Pick + 1
             ]);
             let v = json(&out);
             let prints = v["prints"].as_array().expect("startup prints");
-            assert_eq!(prints.len(), 1, "{backend}: {v}");
             let n = prints[0].as_str().unwrap().parse::<u64>().unwrap();
             assert!((1..=1000).contains(&n), "{backend}: {v}");
             if pick == "7" {
@@ -542,9 +541,16 @@ Post == PrintT(<<TLCGet("distinct"), Pick>>) /\ TLCGet("distinct") {op} Pick + 1
             }
             assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
             assert_eq!(counts(&v), (n + 1, n + 1, n + 1), "{backend}: {v}");
+            // the report lists the postcondition's print with the run's others too
+            let post = format!("<<{}, {n}>>", n + 1);
+            assert_eq!(
+                v["prints"],
+                serde_json::json!([n.to_string(), post]),
+                "{backend}: {v}"
+            );
             assert_eq!(
                 v["postcondition"]["printed"],
-                serde_json::json!([format!("<<{}, {n}>>", n + 1)]),
+                serde_json::json!([post]),
                 "{backend}: {v}"
             );
             if exit == 10 {

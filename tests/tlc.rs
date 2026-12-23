@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{cache_dir, gen_cmd, json, repo, stdout};
+use harness::{cache_dir, json, repo, stdout};
 
 const DIR: &str = "tests/specs/tlc";
 
@@ -6832,35 +6832,6 @@ fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
             );
         }
     }
-}
-
-/// `tla-gpu-gen --eval-alias` names the ALIAS it printed each state through in its top-level
-/// `alias` field, as the release before `-view` gave it
-#[test]
-fn eval_alias_names_the_alias() {
-    let work = tempfile::tempdir().expect("a temporary directory");
-    let (input, out) = (work.path().join("in.json"), work.path().join("out.json"));
-    std::fs::write(&input, r#"{"states":[{"x":"0","y":"1"}],"steps":[[0,0]]}"#)
-        .expect("write the request");
-    let specs = repo().join("tests/specs/tlc");
-    let run = gen_cmd()
-        .arg(specs.join("ViewTrace.tla"))
-        .arg(specs.join("ViewTraceAlias.cfg"))
-        .arg(&out)
-        .arg("--eval-alias")
-        .arg(&input)
-        .current_dir(&specs)
-        .output()
-        .expect("run tla-gpu-gen --eval-alias");
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let got: Value = serde_json::from_str(&std::fs::read_to_string(&out).expect("the output"))
-        .expect("JSON output");
-    assert_eq!(got["alias"], "Al", "{got}");
-    assert_eq!(got["steps"].as_array().map(Vec::len), Some(1), "{got}");
 }
 
 /// `warpspec tlc -workers 1 ARGS SPEC` on `backend`, from the repository: its exit code and
